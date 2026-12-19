@@ -15,6 +15,11 @@ import {
   type ShellTranslate,
 } from '../i18n.js'
 import {
+  resolveSessionCompactionState,
+  type ApsisClientsBundle,
+  type ApsisStoreHooks,
+} from '../chat/apsis-stores.js'
+import {
   AnchoredPrismPopover,
   clampNumber,
   formatCompactTokens,
@@ -160,6 +165,9 @@ export interface ApsisContextVialProps {
   readonly streaming?: boolean
   readonly compacting?: boolean
   readonly compactDisabled?: boolean
+  readonly autoThresholdRatio?: number
+  readonly compactionErrorMessage?: string | null
+  readonly onDismissCompactionError?: () => void
   readonly onCompact?: () => void | Promise<unknown>
   readonly reducedMotion?: boolean
   readonly t?: ShellTranslate
@@ -178,6 +186,9 @@ export function ApsisContextVial({
   streaming = false,
   compacting: controlledCompacting,
   compactDisabled = false,
+  autoThresholdRatio,
+  compactionErrorMessage,
+  onDismissCompactionError,
   onCompact,
   reducedMotion: reducedMotionOverride,
   t: providedT,
@@ -246,10 +257,14 @@ export function ApsisContextVial({
   if (!occupancy) return null
 
   const { percent, usedTokens, contextWindow, level } = occupancy
-  const bubbling = streaming && !reducedMotion && percent > 0
+  const bubbling = (streaming || isCompacting) && !reducedMotion && percent > 0
   const reading = `${percent}%`
   const ariaLabel = t('chat.context.percent', { percent })
-  const statusText = t(LEVEL_STATUS_KEY[level])
+  const statusText = isCompacting ? t('vial.compacting') : t(LEVEL_STATUS_KEY[level])
+  const autoThresholdPercent =
+    typeof autoThresholdRatio === 'number' && Number.isFinite(autoThresholdRatio)
+      ? Math.round(clampNumber(autoThresholdRatio, 0.15, 0.85) * 100)
+      : null
 
   const liquidStyle: CSSProperties = {
     height: `${percent}%`,
@@ -383,11 +398,33 @@ export function ApsisContextVial({
           <span>{formatCompactTokens(contextWindow)}</span>
         </div>
 
-        {segments.length > 0 ? <div className={styles.hoverHint}>{t('vial.hoverHint')}</div> : null}
+        {autoThresholdPercent !== null ? (
+          <div className={styles.windowRow} data-apsis-vial-threshold="true">
+            <span>{t('vial.autoThreshold')}</span>
+            <span>{`${autoThresholdPercent}%`}</span>
+          </div>
+        ) : null}
 
-        {compactError ? (
+        {compactError || compactionErrorMessage ? (
           <div className={styles.errorNotice} role="alert">
-            {compactError}
+            <span>{compactError ?? `${t('vial.compactionFailed')}：${compactionErrorMessage}`}</span>
+            {!compactError && compactionErrorMessage && onDismissCompactionError ? (
+              <button
+                type="button"
+                className={styles.compactBtn}
+                onClick={() => {
+                  void Promise.resolve(onDismissCompactionError()).catch(err => {
+                    setCompactError(
+                      err instanceof Error && err.message.trim().length > 0
+                        ? err.message
+                        : t('chat.memory.actionFailed'),
+                    )
+                  })
+                }}
+              >
+                {t('chat.compaction.dismiss')}
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -426,14 +463,22 @@ export interface ContextVialSlotRuntimeProps {
 export interface ContextVialSlotFactoryDeps {
   readonly resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate
   readonly runCommand?: (sessionId: string, commandLine: string) => Promise<unknown>
+  readonly hooks?: Pick<ApsisStoreHooks, 'useCoreInfra'>
+  readonly getClients?: () => Pick<ApsisClientsBundle, 'coreInfra'>
 }
 
 export function createApsisContextVialSlot(
   deps: ContextVialSlotFactoryDeps,
 ): (props: ContextVialSlotRuntimeProps) => ReactNode {
+  const useCoreInfraHook = deps.hooks?.useCoreInfra
   function ApsisContextVialSlotInner(props: ContextVialSlotRuntimeProps): ReactNode {
     const t = deps.resolveT(props.t)
     const sessionId = props.sessionId
+    const coreInfraSnapshot = useCoreInfraHook ? useCoreInfraHook() : null
+    const compactionState = useMemo(
+      () => resolveSessionCompactionState(coreInfraSnapshot, sessionId),
+      [coreInfraSnapshot, sessionId],
+    )
     const running =
       typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.running)) : false
     const pressure =
@@ -454,12 +499,24 @@ export function createApsisContextVialSlot(
       await deps.runCommand(sessionId, '/compact')
     }, [sessionId])
 
+    const handleDismissError = useCallback(async () => {
+      if (!sessionId) return
+      const cleared = await deps.getClients?.().coreInfra?.clearCompactionError?.(sessionId)
+      if (cleared === false) {
+        throw new Error(t('chat.memory.actionFailed'))
+      }
+    }, [sessionId, t])
+
     return (
       <ApsisContextVial
         pressure={pressure}
         breakdown={breakdown}
         streaming={running}
-        compactDisabled={running || !sessionId}
+        compacting={Boolean(compactionState.active)}
+        autoThresholdRatio={compactionState.autoThresholdRatio}
+        compactionErrorMessage={compactionState.lastError?.message ?? null}
+        onDismissCompactionError={compactionState.lastError ? handleDismissError : undefined}
+        compactDisabled={running || Boolean(compactionState.active) || !sessionId}
         onCompact={sessionId && deps.runCommand ? handleCompact : undefined}
         t={t}
       />

@@ -126,6 +126,32 @@ const KNOWN_CONTEXT_LABELS: Readonly<Record<string, { readonly zh: string; reado
   'mcp-catalog': { zh: 'MCP 工具目录', en: 'MCP catalog' },
   'memory-context': { zh: '记忆上下文', en: 'Memory context' },
   'tool-catalog': { zh: '工具目录', en: 'Tool catalog' },
+  'tool-registry': { zh: '工具列表更新', en: 'Tool registry update' },
+  'subagent-settled': { zh: '子任务已完成', en: 'Subagent finished' },
+  'tool-jobs': { zh: '后台任务通知', en: 'Background job notice' },
+  'apsis:task-handoff': { zh: '交接至任务模式', en: 'Task mode handoff' },
+  'apsis:memory-recall': { zh: '长期记忆召回', en: 'Memory recall' },
+  'model-selection': { zh: '模型切换', en: 'Model selection' },
+  'plan-mode': { zh: '规划模式', en: 'Plan mode' },
+  'user-approval': { zh: '用户审批结果', en: 'User approval' },
+  'repeat-tool-reminder': { zh: '重复调用提醒', en: 'Repeated tool reminder' },
+  'ptc-mode': { zh: '代码执行环境', en: 'Code execution mode' },
+  'tool-goal': { zh: '目标进度', en: 'Goal status' },
+  goal: { zh: '目标状态', en: 'Goal status' },
+  'cordis-host-runner': { zh: '宿主运行器', en: 'Host runner' },
+  'team-message': { zh: '团队消息', en: 'Team message' },
+  'agent-message': { zh: '伙伴消息', en: 'Agent message' },
+  schedule: { zh: '定时日程', en: 'Schedule' },
+  webhook: { zh: '外部事件通知', en: 'Webhook event' },
+  'dsh-session-title-llm': { zh: '会话标题生成', en: 'Session title' },
+  'action-cards': { zh: '交互卡片状态', en: 'Action cards' },
+  'timeline-priority': { zh: '时间线优先级', en: 'Timeline priority' },
+  'hooks-codex': { zh: '工作流钩子', en: 'Workflow hook' },
+  'hooks-claude-code': { zh: '工作流钩子', en: 'Workflow hook' },
+  'subagent:identity': { zh: '子智能体身份', en: 'Subagent identity' },
+  'subagent:delegation': { zh: '子任务委派规则', en: 'Subagent delegation' },
+  'timeline:maintenance': { zh: '时间线维护', en: 'Timeline maintenance' },
+  'timeline:state': { zh: '时间线状态', en: 'Timeline state' },
   'system-context': { zh: '系统上下文', en: 'System context' },
   'git-context': { zh: '仓库上下文', en: 'Repository context' },
   'project-context': { zh: '项目上下文', en: 'Project context' },
@@ -136,7 +162,61 @@ function humanizeContextLabel(raw: string, isEn: boolean): string {
   const normalized = raw.trim().toLowerCase()
   const known = KNOWN_CONTEXT_LABELS[normalized]
   if (known) return isEn ? known.en : known.zh
+  if (/^tool:[^:]+:depth$/i.test(normalized)) {
+    return isEn ? 'Tool call depth' : '工具调用深度'
+  }
   return raw
+}
+
+function humanizeContextNoticeSummary(raw: string | null, isEn: boolean): string | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed || isEn) return trimmed || null
+  const subagentMatch = /^Background subagent\s+(.+?)\s+finished\.?/i.exec(trimmed)
+  if (subagentMatch) {
+    return `后台子任务 ${subagentMatch[1]!.trim()} 已完成`
+  }
+  const handoffMatch = /^Task handoff from\s+(.+)$/i.exec(trimmed)
+  if (handoffMatch) {
+    return `来自 ${handoffMatch[1]!.trim()} 的任务交接`
+  }
+  if (/switched this session to plan mode/i.test(trimmed)) {
+    return '已切换至规划模式'
+  }
+  if (/exited plan mode/i.test(trimmed)) {
+    return '已退出规划模式'
+  }
+  return trimmed
+}
+
+function computeToolRegistrySummary(
+  sourceRec: Record<string, unknown> | null,
+  catalogCount: number | null,
+  isEn: boolean,
+): string | null {
+  if (!sourceRec) return null
+  const addedRaw = sourceRec.added
+  const removedRaw = sourceRec.removed
+  const added = Array.isArray(addedRaw)
+    ? addedRaw.length
+    : typeof addedRaw === 'number' && Number.isFinite(addedRaw)
+      ? addedRaw
+      : 0
+  const removed = Array.isArray(removedRaw)
+    ? removedRaw.length
+    : typeof removedRaw === 'number' && Number.isFinite(removedRaw)
+      ? removedRaw
+      : 0
+  if (added > 0 || removed > 0) {
+    const parts: string[] = []
+    if (added > 0) parts.push(`+${added}`)
+    if (removed > 0) parts.push(`-${removed}`)
+    return parts.join(' / ')
+  }
+  if (typeof catalogCount === 'number' && catalogCount > 0) {
+    return isEn ? `${catalogCount} tools` : `${catalogCount} 项工具`
+  }
+  return null
 }
 
 type RecallForgetOutcomeStatus = ForgottenMemoryStatus
@@ -968,6 +1048,12 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
     t('chat.process.step.tool')
   const title = humanizeContextLabel(rawTitle, isEn)
 
+  const displaySummary =
+    humanizeContextNoticeSummary(noticeSummary, isEn) ??
+    (sourceKind === 'tool-registry'
+      ? computeToolRegistrySummary(sourceRec, catalog ? catalog.length : null, isEn)
+      : null)
+
   const catalogUpdate = sourceRec?.update === true
   const instructionsBaseline = sourceRec?.baseline === true
 
@@ -1001,9 +1087,9 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
       >
         {CONTEXT_ICON}
         <span className={styles.headerTitle}>{title}</span>
-        {noticeSummary ? (
+        {displaySummary ? (
           <span className={styles.metaHint} data-context-summary="">
-            · {noticeSummary}
+            · {displaySummary}
           </span>
         ) : null}
         {hasBody ? CHEVRON_RIGHT_ICON : null}

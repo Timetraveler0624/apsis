@@ -15,6 +15,11 @@ import {
   type ApsisShellLocaleKey,
   type ShellTranslate,
 } from '../i18n.js'
+import {
+  resolveSessionCompactionState,
+  type ApsisClientsBundle,
+  type ApsisStoreHooks,
+} from './apsis-stores.js'
 import { buildProcessSummary, classifyProcessStep } from './process-model.js'
 import styles from './TurnProcessNode.module.css'
 
@@ -419,6 +424,7 @@ export interface DshTurnProcessOwnerStateLike {
 }
 
 export interface ApsisTurnProcessSlotProps {
+  readonly sessionId?: string
   readonly node: {
     readonly kind: 'turn-process'
     readonly key?: string
@@ -431,10 +437,18 @@ export interface ApsisTurnProcessSlotProps {
   readonly t?: (key: string, params?: Record<string, unknown>) => string
 }
 
+export interface ApsisTurnProcessSlotOptions {
+  readonly hooks?: Pick<ApsisStoreHooks, 'useCoreInfra'>
+  readonly getClients?: () => Pick<ApsisClientsBundle, 'coreInfra'>
+}
+
 export function createApsisTurnProcessSlot(
   resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
+  options?: ApsisTurnProcessSlotOptions,
 ): (props: ApsisTurnProcessSlotProps) => ReactNode {
+  const useCoreInfraHook = options?.hooks?.useCoreInfra
   const ApsisTurnProcessSlotInner = memo(function ApsisTurnProcessSlotInner({
+    sessionId,
     node,
     turnProcess,
     useSession,
@@ -442,6 +456,11 @@ export function createApsisTurnProcessSlot(
     t: slotT,
   }: ApsisTurnProcessSlotProps): ReactNode {
     const t = resolveT(slotT)
+    const coreInfraSnapshot = useCoreInfraHook ? useCoreInfraHook() : null
+    const compactionState = useMemo(
+      () => resolveSessionCompactionState(coreInfraSnapshot, sessionId),
+      [coreInfraSnapshot, sessionId],
+    )
     const location = node?.location
     const turnInfo =
       location && (location.kind === 'turn' || location.kind === 'step') ? location.turn : undefined
@@ -577,18 +596,21 @@ export function createApsisTurnProcessSlot(
     }, [shouldMountTailOrb])
 
     if (!isClosed) {
-      if (!sessionRunning) {
+      if (!sessionRunning && !compactionState.active) {
         return null
       }
+      const isCompactingNow = Boolean(compactionState.active)
       const liveView = (
         <ApsisTurnProcessView
           status="running"
-          isStreamingProse={livePhase.isStreamingProse}
-          orbState={livePhase.orbState ?? 'solving'}
+          isStreamingProse={!isCompactingNow && livePhase.isStreamingProse}
+          orbState={isCompactingNow ? 'solving' : (livePhase.orbState ?? 'solving')}
           activeStepLabel={
-            livePhase.stepLabelKey
-              ? t(livePhase.stepLabelKey)
-              : t('chat.process.step.thinkingRunning')
+            isCompactingNow
+              ? t('chat.process.step.compacting')
+              : livePhase.stepLabelKey
+                ? t(livePhase.stepLabelKey)
+                : t('chat.process.step.thinkingRunning')
           }
           turn={targetTurn}
           placement={tailPortalHost ? 'tail' : 'inline'}
@@ -601,12 +623,28 @@ export function createApsisTurnProcessSlot(
             ref={anchorRef}
             className={styles.tailAnchor}
             data-apsis-turn-running="true"
-            data-apsis-streaming-prose={livePhase.isStreamingProse ? 'true' : 'false'}
+            data-apsis-streaming-prose={!isCompactingNow && livePhase.isStreamingProse ? 'true' : 'false'}
             aria-hidden="true"
           />
           {tailPortalHost && typeof document !== 'undefined'
             ? createPortal(liveView, tailPortalHost)
             : liveView}
+          {compactionState.lastError && !isCompactingNow ? (
+            <div className={styles.compactionWarn} role="status" data-apsis-compaction-warn="true">
+              <span>{t('chat.compaction.failed')}</span>
+              {sessionId ? (
+                <button
+                  type="button"
+                  className={styles.compactionWarnDismiss}
+                  onClick={() => {
+                    void options?.getClients?.().coreInfra?.clearCompactionError?.(sessionId)
+                  }}
+                >
+                  {t('chat.compaction.dismiss')}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </>
       )
     }

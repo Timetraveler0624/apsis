@@ -58,11 +58,15 @@ import {
 } from './store.js'
 import {
   REGENERATE_SENTINEL_SOURCE_KIND,
+  collectSafeReadOnlyToolCallIds,
   computeTurnVersionsSummaryFromEvents,
   extractAssistantTextFromEvents,
+  extractUserPromptText,
+  hasNonEmptyUserContent,
+  isExternalSideEffectToolEvent,
   isOrdinaryUserSurfaceEvent,
   isRegenerateSentinelMessage,
-  isToolEventOrMessage,
+  replaceUserContentText,
   turnVersionsProjectionDefinition,
 } from './turn-versions.js'
 import type {
@@ -75,6 +79,9 @@ import type {
   CustomBundleBackupSummary,
   DeleteAgentProfileOptions,
   DeleteAgentProfileResult,
+  EditUserPromptInput,
+  EditUserPromptResult,
+  EditedPromptEntry,
   ManagedPersonaVersionDetail,
   ManagedPersonaVersionSummary,
   ModePresetView,
@@ -380,6 +387,11 @@ export interface ApsisAgentProfileService {
 
   /** Path-A in-place regeneration of the trailing completed turn with durable version snapshots. */
   regenerateLastTurn(sessionOrId: Session | string): Promise<RegenerateLastTurnResult>
+  /** Choice-A prompt editing: Path-A in-place replace on clean trailing turn, or auto-fork for earlier/tool turns. */
+  editUserPrompt(
+    sessionOrId: Session | string,
+    input: EditUserPromptInput,
+  ): Promise<EditUserPromptResult>
   /** Pure read-only query of superseded assistant reply versions, superseded turns, and tool-turn state. */
   listTurnVersions(sessionOrId: Session | string): Promise<TurnVersionsListResult>
 
@@ -2071,7 +2083,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      if (ev.type === 'assistant/message' && (sliceSeqSet.has(seq) || (seq >= startSeq && seq <= endSeq))) {
+      if (
+        (ev.type === 'assistant/message' || (ev.type === 'user/message' && seq === startSeq)) &&
+        (sliceSeqSet.has(seq) || (seq >= startSeq && seq <= endSeq))
+      ) {
         const explicitMsgTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
         if (Number.isInteger(explicitMsgTurn) && explicitMsgTurn >= 1) {
           turns.add(explicitMsgTurn)
@@ -2390,10 +2405,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           .map(seq => eventBySeq.get(Number(seq)))
           .filter((ev): ev is SessionEvent => ev !== undefined)
 
+        const safeCallIds = collectSafeReadOnlyToolCallIds(events)
         const hasAssistantReply = trailingEvents.some(ev => ev.type === 'assistant/message')
+        // P1-04: Inspect the full owning turn (including steps before any mid-turn steering message)
+        const owningTurnStartSeq = findOwningTurnStartSeq(events, Number(tailUserSeq))
         const hasToolsInTrailingTurn =
-          trailingEvents.some(isToolEventOrMessage) ||
-          events.some(ev => Number(ev.seq) > Number(tailUserSeq) && isToolEventOrMessage(ev))
+          trailingEvents.some(ev => isExternalSideEffectToolEvent(ev, safeCallIds)) ||
+          events.some(
+            ev =>
+              Number(ev.seq) >= owningTurnStartSeq &&
+              isExternalSideEffectToolEvent(ev, safeCallIds),
+          )
 
         let replacementEvent: SessionEvent
         let effectiveStartSeq: number
@@ -2586,6 +2608,866 @@ export function apply(ctx: Context, config: Config = {}): void {
       supersededTurns: maintenanceOut.summary.supersededTurns,
       lastTurnHasTools: maintenanceOut.summary.lastTurnHasTools,
       previousVersions: maintenanceOut.summary.versions,
+    }
+  }
+
+  const findOwningTurnStartSeq = (
+    events: readonly SessionEvent[],
+    userSeq: number,
+  ): number => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]!
+      const seq = Number(ev.seq)
+      if (seq > userSeq) continue
+      if (ev.type === 'turn/start') {
+        return seq
+      }
+      if (ev.type === 'turn/end' && seq < userSeq) {
+        return userSeq
+      }
+    }
+    return userSeq
+  }
+
+  const findAdjacentTurnRecallStartIdx = (
+    surfaceNodes: readonly SessionSeq[],
+    eventBySeq: ReadonlyMap<number, SessionEvent>,
+    userIdx: number,
+    owningTurnStartSeq: number,
+  ): number => {
+    let startIdx = userIdx
+    for (let i = userIdx - 1; i >= 0; i -= 1) {
+      const seq = Number(surfaceNodes[i])
+      if (seq < owningTurnStartSeq) break
+      const ev = eventBySeq.get(seq)
+      if (
+        ev?.type === 'user/message' &&
+        (ev.data as { source?: { kind?: unknown } } | undefined)?.source?.kind ===
+          'apsis:memory-recall'
+      ) {
+        startIdx = i
+      } else {
+        break
+      }
+    }
+    return startIdx
+  }
+
+  const resolveEffectiveSessionCwd = (
+    session: Session,
+    events: readonly SessionEvent[],
+  ): string | undefined => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]!
+      const evType: string = ev.type
+      if (evType === 'working-directory/change') {
+        const data = (ev as { readonly data?: { readonly cwd?: unknown; readonly path?: unknown } })
+          .data
+        const nextCwd =
+          typeof data?.cwd === 'string' && data.cwd.trim()
+            ? data.cwd.trim()
+            : typeof data?.path === 'string' && data.path.trim()
+              ? data.path.trim()
+              : undefined
+        if (nextCwd) return nextCwd
+      }
+    }
+    return session.header?.cwd
+  }
+
+  const resolveUserReplacementChain = (
+    eventBySeq: ReadonlyMap<number, SessionEvent>,
+    startSeq: number,
+  ): {
+    readonly rootSeq: number
+    readonly rootMessageId?: string
+    readonly chainSeqs: ReadonlySet<number>
+  } => {
+    const chainSeqs = new Set<number>([startSeq])
+    let curSeq = startSeq
+    let curEv = eventBySeq.get(curSeq)
+    for (let depth = 0; depth < 128 && curEv && isReplacementSurfaceEvent(curEv); depth += 1) {
+      const parentSeq = Number(curEv.surfaceOp.startSeq)
+      if (!Number.isFinite(parentSeq) || chainSeqs.has(parentSeq)) break
+      const parentEv = eventBySeq.get(parentSeq)
+      if (!parentEv || parentEv.type !== 'user/message') break
+      chainSeqs.add(parentSeq)
+      curSeq = parentSeq
+      curEv = parentEv
+    }
+    const rawId =
+      curEv?.type === 'user/message'
+        ? (curEv.data as { readonly id?: unknown } | undefined)?.id
+        : undefined
+    return {
+      rootSeq: curSeq,
+      ...(typeof rawId === 'string' && rawId.trim() ? { rootMessageId: rawId } : {}),
+      chainSeqs,
+    }
+  }
+
+  const editUserPrompt: ApsisAgentProfileService['editUserPrompt'] = async (sessionOrId, input) => {
+    const cleanSid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
+      .trim()
+      .replace(/^s_/, '')
+    if (!cleanSid) {
+      throw new AgentProfileError(
+        'sessionId cannot be empty.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+    if (!input || typeof input.text !== 'string') {
+      throw new AgentProfileError(
+        'text must be a string.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const liveAgent = await resolveOrResumeLiveAgent(sessionOrId, cleanSid)
+    if (!isForegroundAgent(liveAgent) || isSharedGroupSession(liveAgent.session)) {
+      throw new AgentProfileError(
+        `Session "${cleanSid}" does not support single-chat prompt editing.`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const initialEvents = readSessionEventsSafe(liveAgent.session)
+    const initialSurfaceNodes = resolveActiveSurfaceNodes(liveAgent.session, initialEvents)
+    const initialEventBySeq = new Map<number, SessionEvent>()
+    for (const ev of initialEvents) {
+      initialEventBySeq.set(Number(ev.seq), ev)
+    }
+
+    let initialLastUserIdx = -1
+    for (let i = initialSurfaceNodes.length - 1; i >= 0; i -= 1) {
+      const seq = Number(initialSurfaceNodes[i])
+      if (isOrdinaryUserSurfaceEvent(initialEventBySeq.get(seq))) {
+        initialLastUserIdx = i
+        break
+      }
+    }
+
+    if (initialLastUserIdx === -1) {
+      throw new AgentProfileError(
+        `Session "${cleanSid}" has no editable user message.`,
+        'APSIS_AGENT_NO_EDITABLE_TURN',
+        400,
+      )
+    }
+
+    const initialTailUserSeq = Number(initialSurfaceNodes[initialLastUserIdx]!)
+    const initialTailChain = resolveUserReplacementChain(initialEventBySeq, initialTailUserSeq)
+
+    const requestedTargetSeq =
+      typeof input.targetSeq === 'number' && Number.isFinite(input.targetSeq)
+        ? Math.trunc(input.targetSeq)
+        : undefined
+    const requestedTargetMessageId =
+      typeof input.targetMessageId === 'string' && input.targetMessageId.trim().length > 0
+        ? input.targetMessageId.trim()
+        : undefined
+    const requestedExpectedCurrentSeq =
+      typeof input.expectedCurrentSeq === 'number' && Number.isFinite(input.expectedCurrentSeq)
+        ? Math.trunc(input.expectedCurrentSeq)
+        : undefined
+
+    let resolvedTargetSeq: number | undefined
+    let resolvedTargetEvent: SessionEvent<'user/message'> | undefined
+    let resolvedTargetChain: ReturnType<typeof resolveUserReplacementChain> | undefined
+    let isTailTarget = false
+
+    if (requestedTargetSeq === undefined || initialTailChain.chainSeqs.has(requestedTargetSeq)) {
+      resolvedTargetSeq = initialTailUserSeq
+      resolvedTargetEvent = initialEventBySeq.get(initialTailUserSeq) as SessionEvent<'user/message'>
+      resolvedTargetChain = initialTailChain
+      isTailTarget = true
+    } else {
+      for (let i = initialSurfaceNodes.length - 1; i >= 0; i -= 1) {
+        const seq = Number(initialSurfaceNodes[i])
+        const ev = initialEventBySeq.get(seq)
+        if (!isOrdinaryUserSurfaceEvent(ev)) continue
+        const chain = resolveUserReplacementChain(initialEventBySeq, seq)
+        if (seq === requestedTargetSeq || chain.chainSeqs.has(requestedTargetSeq)) {
+          resolvedTargetSeq = seq
+          resolvedTargetEvent = ev
+          resolvedTargetChain = chain
+          isTailTarget = i === initialLastUserIdx
+          break
+        }
+      }
+      if (!resolvedTargetEvent) {
+        const directEv = initialEventBySeq.get(requestedTargetSeq)
+        if (isOrdinaryUserSurfaceEvent(directEv)) {
+          resolvedTargetSeq = requestedTargetSeq
+          resolvedTargetEvent = directEv
+          resolvedTargetChain = resolveUserReplacementChain(initialEventBySeq, requestedTargetSeq)
+        }
+      }
+    }
+
+    if (!resolvedTargetEvent || resolvedTargetSeq === undefined || !resolvedTargetChain) {
+      throw new AgentProfileError(
+        `User message at seq ${String(requestedTargetSeq)} was not found in session "${cleanSid}".`,
+        'APSIS_AGENT_USER_MESSAGE_NOT_FOUND',
+        404,
+      )
+    }
+    if (
+      requestedTargetMessageId !== undefined &&
+      resolvedTargetChain.rootMessageId !== undefined &&
+      resolvedTargetChain.rootMessageId !== requestedTargetMessageId
+    ) {
+      throw new AgentProfileError(
+        `Target message identity mismatch for seq ${String(resolvedTargetSeq)}.`,
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+
+    const nextContent = replaceUserContentText(resolvedTargetEvent.data.content, input.text)
+    if (!hasNonEmptyUserContent(nextContent)) {
+      throw new AgentProfileError(
+        'Edited prompt cannot be empty.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+    const nextPromptText = extractUserPromptText(nextContent)
+
+    const isAgentBusy =
+      liveAgent.status === 'running' ||
+      (liveAgent as unknown as { running?: unknown }).running === true
+
+    const initialSafeCallIds = collectSafeReadOnlyToolCallIds(initialEvents)
+    const initialOwningTurnStartSeq = findOwningTurnStartSeq(initialEvents, initialTailUserSeq)
+    const initialTrailingSeqs = initialSurfaceNodes.slice(initialLastUserIdx + 1)
+    const initialHasExternalTools =
+      initialTrailingSeqs.some(s =>
+        isExternalSideEffectToolEvent(initialEventBySeq.get(Number(s)), initialSafeCallIds),
+      ) ||
+      initialEvents.some(
+        ev =>
+          Number(ev.seq) >= initialOwningTurnStartSeq &&
+          isExternalSideEffectToolEvent(ev, initialSafeCallIds),
+      )
+
+    const tryPathAReplace =
+      !input.forceFork &&
+      isTailTarget &&
+      !isAgentBusy &&
+      !initialHasExternalTools &&
+      typeof liveAgent.runMaintenance === 'function' &&
+      typeof liveAgent.followup === 'function'
+
+    if (tryPathAReplace) {
+      type PathAOutcome =
+        | { readonly fallbackToFork: true }
+        | {
+            readonly fallbackToFork: false
+            readonly startSeq: number
+            readonly endSeq: number
+            readonly editedPrompt: EditedPromptEntry
+            readonly summary: TurnVersionsListResult
+          }
+
+      let pathAOut: PathAOutcome
+      try {
+        pathAOut = await liveAgent.runMaintenance(async (signal?: AbortSignal): Promise<PathAOutcome> => {
+          const assertNotAborted = (): void => {
+            if (signal?.aborted) {
+              throw new AgentProfileError(
+                `Prompt edit on session "${cleanSid}" was cancelled.`,
+                'APSIS_AGENT_CONFLICT',
+                409,
+              )
+            }
+          }
+          assertNotAborted()
+
+          const liveInbox = (
+            liveAgent as unknown as {
+              inbox?: {
+                readonly nextTurn?: readonly unknown[]
+                readonly nextStep?: readonly { readonly source?: { readonly kind?: string } }[]
+              }
+            }
+          ).inbox
+          if (
+            liveInbox &&
+            ((Array.isArray(liveInbox.nextTurn) && liveInbox.nextTurn.length > 0) ||
+              (Array.isArray(liveInbox.nextStep) &&
+                liveInbox.nextStep.some(m => m?.source?.kind === 'user')))
+          ) {
+            throw new AgentProfileError(
+              `Session "${cleanSid}" already has queued input waiting to run.`,
+              'APSIS_AGENT_SESSION_BUSY',
+              409,
+            )
+          }
+
+          const events = readSessionEventsSafe(liveAgent.session)
+          const surfaceNodes = resolveActiveSurfaceNodes(liveAgent.session, events)
+          const eventBySeq = new Map<number, SessionEvent>()
+          for (const ev of events) {
+            eventBySeq.set(Number(ev.seq), ev)
+          }
+
+          let lastUserIdx = -1
+          for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+            const seq = Number(surfaceNodes[i])
+            if (isOrdinaryUserSurfaceEvent(eventBySeq.get(seq))) {
+              lastUserIdx = i
+              break
+            }
+          }
+          if (lastUserIdx === -1) return { fallbackToFork: true }
+
+          const tailUserSeq = surfaceNodes[lastUserIdx]!
+          const tailChain = resolveUserReplacementChain(eventBySeq, Number(tailUserSeq))
+          if (
+            requestedTargetSeq !== undefined &&
+            !tailChain.chainSeqs.has(requestedTargetSeq)
+          ) {
+            return { fallbackToFork: true }
+          }
+          if (
+            requestedTargetMessageId !== undefined &&
+            tailChain.rootMessageId !== undefined &&
+            tailChain.rootMessageId !== requestedTargetMessageId
+          ) {
+            throw new AgentProfileError(
+              `Target message identity mismatch for seq ${String(tailUserSeq)}.`,
+              'APSIS_AGENT_CONFLICT',
+              409,
+            )
+          }
+
+          const origUserEvent = eventBySeq.get(Number(tailUserSeq)) as SessionEvent<'user/message'>
+          const trailingEvents = surfaceNodes
+            .slice(lastUserIdx + 1)
+            .map(seq => eventBySeq.get(Number(seq)))
+            .filter((ev): ev is SessionEvent => ev !== undefined)
+
+          const safeCallIds = collectSafeReadOnlyToolCallIds(events)
+          const owningTurnStartSeq = findOwningTurnStartSeq(events, Number(tailUserSeq))
+          const hasExternalTools =
+            trailingEvents.some(ev => isExternalSideEffectToolEvent(ev, safeCallIds)) ||
+            events.some(
+              ev =>
+                Number(ev.seq) >= owningTurnStartSeq &&
+                isExternalSideEffectToolEvent(ev, safeCallIds),
+            )
+          if (hasExternalTools) return { fallbackToFork: true }
+
+          const hasTailResponseOrEnd =
+            trailingEvents.some(ev => ev.type === 'assistant/message') ||
+            events.some(
+              ev => Number(ev.seq) > Number(tailUserSeq) && ev.type === 'turn/end',
+            )
+          const isDanglingReplacement =
+            !hasTailResponseOrEnd && isReplacementSurfaceEvent(origUserEvent)
+
+          // P2-02: Prevent stale concurrent/delayed edits from overwriting a newer committed edit.
+          if (
+            requestedExpectedCurrentSeq !== undefined &&
+            Number(tailUserSeq) !== requestedExpectedCurrentSeq &&
+            !(
+              isDanglingReplacement &&
+              Number(origUserEvent.surfaceOp.startSeq) === requestedExpectedCurrentSeq &&
+              extractUserPromptText(origUserEvent.data.content) === nextPromptText
+            )
+          ) {
+            throw new AgentProfileError(
+              `Prompt at seq ${String(tailChain.rootSeq)} was already updated by a newer edit.`,
+              'APSIS_AGENT_CONFLICT',
+              409,
+            )
+          }
+
+          const memSvc = getMemorySvc()
+          const reconcileMem = async (
+            evToReconcile: SessionEvent,
+            fallbackTurns: readonly number[],
+            rewindStartSeq: number,
+          ): Promise<void> => {
+            if (!memSvc) return
+            if (typeof memSvc.reconcileReplacementEvent === 'function') {
+              await memSvc.reconcileReplacementEvent(liveAgent.session, evToReconcile)
+            } else if (
+              typeof memSvc.reconcileSessionTurnReplacement === 'function' &&
+              fallbackTurns.length > 0
+            ) {
+              await memSvc.reconcileSessionTurnReplacement({
+                sessionId: cleanSid,
+                agentId: resolveAgentIdForSession(liveAgent.session),
+                replacedTurnNumbers: fallbackTurns,
+                rewindDreamSeqTo: Math.max(0, rewindStartSeq - 1),
+              })
+            }
+          }
+
+          const collectSupersededTurns = (
+            allEvs: readonly SessionEvent[],
+            sliceEvs: readonly SessionEvent[],
+            sSeq: number,
+            eSeq: number,
+          ): number[] => {
+            const turnSet = new Set<number>(
+              extractTurnNumbersFromEventSlice(allEvs, sliceEvs, sSeq, eSeq),
+            )
+            // P1-05: Capture both the open turn owning `sSeq` (where `turn/start` precedes `user/message`)
+            // and any subsequent retry turns started at or after `sSeq`!
+            let curTurn = 0
+            let openTurnAtStart: number | null = null
+            for (const ev of allEvs) {
+              const evSeq = Number(ev.seq)
+              if (ev.type === 'turn/start') {
+                const explicit = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+                curTurn = explicit >= 1 ? explicit : curTurn + 1
+                if (evSeq <= sSeq) {
+                  openTurnAtStart = curTurn
+                } else if (curTurn >= 1) {
+                  turnSet.add(curTurn)
+                }
+              } else if (ev.type === 'turn/end' && evSeq < sSeq) {
+                openTurnAtStart = null
+              }
+            }
+            if (openTurnAtStart !== null && openTurnAtStart >= 1) {
+              turnSet.add(openTurnAtStart)
+            }
+            return [...turnSet].sort((a, b) => a - b)
+          }
+
+          let replacementEvent: SessionEvent
+          let effectiveStartSeq: number
+          let effectiveEndSeq: number
+          let editedText: string
+          let editedAt: string
+          let replacedTurnNumbers: number[]
+
+          if (
+            isDanglingReplacement &&
+            extractUserPromptText(origUserEvent.data.content) === nextPromptText
+          ) {
+            // P1-02: Idempotent recovery of a prior uncommitted/failed-reconcile edit with identical text!
+            replacementEvent = origUserEvent
+            effectiveStartSeq = Number(origUserEvent.surfaceOp.startSeq)
+            effectiveEndSeq = Number(origUserEvent.surfaceOp.endSeq)
+            editedText = nextPromptText
+            editedAt = new Date().toISOString()
+
+            const priorCitedSeqs = new Set<number>(
+              Array.isArray(origUserEvent.sourceEventSeqs)
+                ? origUserEvent.sourceEventSeqs.map(s => Number(s))
+                : [],
+            )
+            const priorShadowedEvents = events.filter(ev => {
+              const s = Number(ev.seq)
+              return (
+                s < Number(origUserEvent.seq) &&
+                ((s >= effectiveStartSeq && s <= effectiveEndSeq) || priorCitedSeqs.has(s))
+              )
+            })
+            replacedTurnNumbers = collectSupersededTurns(
+              events,
+              priorShadowedEvents,
+              effectiveStartSeq,
+              effectiveEndSeq,
+            )
+
+            const existingSummary = computeTurnVersionsSummaryFromEvents(events)
+            if (!existingSummary.versions.some(v => v.startSeq === effectiveStartSeq)) {
+              const assistantText = extractAssistantTextFromEvents(priorShadowedEvents)
+              const nextVersion =
+                existingSummary.versions.length > 0
+                  ? existingSummary.versions[existingSummary.versions.length - 1]!.version + 1
+                  : 1
+              const primaryTurn =
+                replacedTurnNumbers.length > 0
+                  ? replacedTurnNumbers[replacedTurnNumbers.length - 1]
+                  : undefined
+              appendPluginRecord(liveAgent.session, 'plugin:apsis-agent-profile/turn-versions', {
+                version: nextVersion,
+                replacedAt: editedAt,
+                startSeq: effectiveStartSeq,
+                endSeq: effectiveEndSeq,
+                assistantText,
+                ...(primaryTurn !== undefined ? { turn: primaryTurn } : {}),
+                ...(replacedTurnNumbers.length > 0
+                  ? { supersededTurns: replacedTurnNumbers }
+                  : {}),
+                editedPrompt: true,
+                promptText: editedText,
+                rootUserSeq: tailChain.rootSeq,
+                ...(tailChain.rootMessageId !== undefined
+                  ? { rootUserMessageId: tailChain.rootMessageId }
+                  : {}),
+              })
+            }
+          } else {
+            // If an earlier dangling replacement had different text, settle its memory reconciliation first (`P1-02`).
+            if (isDanglingReplacement) {
+              const priorStart = Number(origUserEvent.surfaceOp.startSeq)
+              const priorEnd = Number(origUserEvent.surfaceOp.endSeq)
+              const priorTurns = collectSupersededTurns(events, [], priorStart, priorEnd)
+              await reconcileMem(origUserEvent, priorTurns, priorStart)
+              assertNotAborted()
+            }
+
+            // P2-03: Retire immediately preceding turn-local `apsis:memory-recall` block so stale recall
+            // from the original question is never carried into the edited prompt's generation.
+            const recallStartIdx = findAdjacentTurnRecallStartIdx(
+              surfaceNodes,
+              eventBySeq,
+              lastUserIdx,
+              owningTurnStartSeq,
+            )
+            const shadowedSeqs = surfaceNodes.slice(recallStartIdx)
+            const replaceStartSeq = shadowedSeqs[0]!
+            const endSeq = shadowedSeqs[shadowedSeqs.length - 1]!
+
+            effectiveStartSeq = Number(replaceStartSeq)
+            effectiveEndSeq = Number(endSeq)
+            const replacementContent = replaceUserContentText(origUserEvent.data.content, input.text)
+            editedText = extractUserPromptText(replacementContent)
+            editedAt = new Date().toISOString()
+
+            const priorSummary = computeTurnVersionsSummaryFromEvents(events)
+            const nextVersion =
+              priorSummary.versions.length > 0
+                ? priorSummary.versions[priorSummary.versions.length - 1]!.version + 1
+                : 1
+            const assistantText = extractAssistantTextFromEvents(trailingEvents)
+            replacedTurnNumbers = collectSupersededTurns(
+              events,
+              trailingEvents,
+              Number(tailUserSeq),
+              effectiveEndSeq,
+            )
+            const primaryTurn =
+              replacedTurnNumbers.length > 0
+                ? replacedTurnNumbers[replacedTurnNumbers.length - 1]
+                : undefined
+
+            const replacementMessage = createUserMessage({
+              content: replacementContent,
+              source: { kind: 'user' },
+            })
+
+            replacementEvent = liveAgent.session.append('user/message', replacementMessage, {
+              surfaceOp: { op: 'replace', startSeq: replaceStartSeq, endSeq },
+              sourceEventSeqs: [...shadowedSeqs],
+            })
+
+            const versionRecord: TurnVersionRecord = {
+              version: nextVersion,
+              replacedAt: editedAt,
+              startSeq: effectiveStartSeq,
+              endSeq: effectiveEndSeq,
+              assistantText,
+              ...(primaryTurn !== undefined ? { turn: primaryTurn } : {}),
+              ...(replacedTurnNumbers.length > 0 ? { supersededTurns: replacedTurnNumbers } : {}),
+              editedPrompt: true,
+              promptText: editedText,
+              rootUserSeq: tailChain.rootSeq,
+              ...(tailChain.rootMessageId !== undefined
+                ? { rootUserMessageId: tailChain.rootMessageId }
+                : {}),
+            }
+            appendPluginRecord(
+              liveAgent.session,
+              'plugin:apsis-agent-profile/turn-versions',
+              versionRecord,
+            )
+          }
+
+          await reconcileMem(replacementEvent, replacedTurnNumbers, effectiveStartSeq)
+          assertNotAborted()
+
+          // P1-06: Re-check inbox and enqueue guarded sentinel wake INSIDE maintenance so cancellation
+          // during maintenance or concurrent input cleanly prevents a stray post-cancel wake!
+          if (
+            liveInbox &&
+            ((Array.isArray(liveInbox.nextTurn) && liveInbox.nextTurn.length > 0) ||
+              (Array.isArray(liveInbox.nextStep) &&
+                liveInbox.nextStep.some(m => m?.source?.kind === 'user')))
+          ) {
+            throw new AgentProfileError(
+              `Session "${cleanSid}" received new input while preparing the edit.`,
+              'APSIS_AGENT_SESSION_BUSY',
+              409,
+            )
+          }
+
+          const sentinel = createUserMessage({
+            content: [],
+            source: {
+              kind: REGENERATE_SENTINEL_SOURCE_KIND,
+              sessionId: cleanSid,
+              token: randomUUID(),
+            },
+          })
+          liveAgent.followup(sentinel)
+
+          const finalSummary = computeTurnVersionsSummaryFromEvents(
+            readSessionEventsSafe(liveAgent.session),
+          )
+          return {
+            fallbackToFork: false,
+            startSeq: effectiveStartSeq,
+            endSeq: effectiveEndSeq,
+            editedPrompt: {
+              rootSeq: tailChain.rootSeq,
+              ...(tailChain.rootMessageId !== undefined
+                ? { rootMessageId: tailChain.rootMessageId }
+                : {}),
+              currentSeq: Number(replacementEvent.seq),
+              text: editedText,
+              editedAt,
+            },
+            summary: finalSummary,
+          }
+        })
+      } catch (err) {
+        if (err instanceof AgentProfileError) throw err
+        const msg = err instanceof Error ? err.message : String(err)
+        if (/already has active work/i.test(msg)) {
+          throw new AgentProfileError(
+            `Session "${cleanSid}" is currently busy and cannot replace the last turn right now.`,
+            'APSIS_AGENT_SESSION_BUSY',
+            409,
+          )
+        }
+        throw err
+      }
+
+      if (!pathAOut.fallbackToFork) {
+        emitChange()
+
+        return {
+          mode: 'replace',
+          sessionId: cleanSid,
+          targetSessionId: cleanSid,
+          startSeq: pathAOut.startSeq,
+          endSeq: pathAOut.endSeq,
+          editedPrompt: pathAOut.editedPrompt,
+          supersededTurns: pathAOut.summary.supersededTurns,
+          lastTurnHasTools: pathAOut.summary.lastTurnHasTools,
+          previousVersions: pathAOut.summary.versions,
+        }
+      }
+    }
+
+    // Path B: Auto-fork before the targeted user message into a new session (original stays intact).
+    const targetRootSeq = resolvedTargetChain.rootSeq
+    let forkBoundary: number | null = null
+    for (let i = initialEvents.length - 1; i >= 0; i -= 1) {
+      const ev = initialEvents[i]!
+      const evSeq = Number(ev.seq)
+      if (evSeq >= targetRootSeq) continue
+      if (ev.type === 'turn/end') {
+        forkBoundary = evSeq
+        break
+      }
+    }
+
+    const sessionController = (
+      ctx as unknown as {
+        get(k: 'sessionController'): Context['sessionController'] | undefined
+      }
+    ).get('sessionController')
+    const agentsSvc = getAgentsSvc()
+    const presetsSvc = getPresetsSvc()
+    const sourceAgentId = resolveAgentIdForSession(liveAgent.session)
+    const sourcePresetId = resolvePresetForSession(liveAgent.session, liveAgent) ?? undefined
+    const sourceCwd = resolveEffectiveSessionCwd(liveAgent.session, initialEvents)
+    const sourceModel =
+      typeof (liveAgent as unknown as { model?: { current?: () => unknown } }).model?.current ===
+      'function'
+        ? (
+            liveAgent as unknown as {
+              model: {
+                current(): {
+                  provider: string
+                  model: string
+                  reasoningEffort?: string
+                } | undefined
+              }
+            }
+          ).model.current()
+        : undefined
+    const inheritedMemoryMode = resolveInheritedMemoryModeForHandoff(cleanSid, {
+      eventInferredMemoryMode: inferMemoryModeFromEvents(initialEvents),
+      isGroup: false,
+    })
+
+    let childSessionId: SessionId
+    if (forkBoundary !== null) {
+      if (!sessionController || typeof sessionController.fork !== 'function') {
+        throw new AgentProfileError(
+          'Host sessionController.fork is unavailable to branch this conversation.',
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+      const forked = await sessionController.fork({
+        sessionId: liveAgent.id,
+        atSeq: forkBoundary,
+      })
+      childSessionId = forked.sessionId
+    } else {
+      const canUseControllerCreate = Boolean(
+        sessionController && typeof sessionController.create === 'function',
+      )
+      const canUseAgentsCreate = Boolean(agentsSvc && typeof agentsSvc.create === 'function')
+      if (!canUseControllerCreate && !canUseAgentsCreate) {
+        throw new AgentProfileError(
+          'Host session creation is unavailable to branch from the first turn.',
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+
+      childSessionId = await createRequestContext.run(
+        { explicitPreset: true, suppressAutoDefaultMode: true },
+        async () => {
+          if (canUseControllerCreate) {
+            const created = await sessionController!.create({
+              ...(sourceCwd ? { cwd: sourceCwd } : {}),
+              ...(sourcePresetId ? { agentPreset: sourcePresetId } : {}),
+            })
+            return created.sessionId
+          }
+          const mintedId = brandString<SessionId>(`session-${randomUUID()}`)
+          const defaultModelSvc = (
+            ctx as unknown as {
+              get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined
+            }
+          ).get('agentDefaultModel')
+          const profile = store.getProfile(sourceAgentId)
+          const fallbackSel = sourceModel ??
+            profile?.primaryModel ??
+            defaultModelSvc?.currentSelection() ?? { provider: 'mock', model: 'mock-model' }
+          await agentsSvc!.create({
+            sessionId: mintedId,
+            meta: {
+              ...(sourceCwd ? { cwd: sourceCwd } : {}),
+              ...(sourcePresetId ? { agentPreset: sourcePresetId } : {}),
+            },
+            agentOptions: {
+              provider: fallbackSel.provider,
+              model: fallbackSel.model,
+            },
+            setup: async agentCtx => {
+              installModelSelection(agentCtx)
+              if (presetsSvc && sourcePresetId) {
+                try {
+                  await presetsSvc.mount(agentCtx, sourcePresetId)
+                } catch {
+                  // Allow minimal unit test harnesses
+                }
+              }
+            },
+          })
+          return mintedId
+        },
+      )
+    }
+
+    const cleanChildId = String(childSessionId).replace(/^s_/, '')
+    const childAgent = await resolveOrResumeLiveAgent(childSessionId, cleanChildId)
+
+    // P2-01: Ensure partner identity matches source partner before sending any prompt!
+    try {
+      await bindSessionToAgent(cleanChildId, sourceAgentId, { preservePreset: true })
+    } catch (bindErr) {
+      const effectiveChildAgentId = resolveAgentIdForSession(childAgent.session)
+      if (effectiveChildAgentId !== sourceAgentId) {
+        throw new AgentProfileError(
+          `Failed to inherit partner "${sourceAgentId}" on branched session "${cleanChildId}": ${
+            bindErr instanceof Error ? bindErr.message : String(bindErr)
+          }`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+    }
+
+    // P1-01 (PRIVACY CRITICAL): Propagate and VERIFY restrictive memory modes (`incognito`/`readonly`)
+    // via real `@apsis-ai/memory` `setSessionMode` / `getSessionMode` BEFORE sending the edited prompt!
+    if (inheritedMemoryMode === 'incognito' || inheritedMemoryMode === 'readonly') {
+      const memSvc = getMemorySvc()
+      if (memSvc) {
+        const currentChildMode = memSvc.getSessionMode?.(childAgent.session)
+        if (currentChildMode !== inheritedMemoryMode) {
+          if (typeof memSvc.setSessionMode !== 'function') {
+            throw new AgentProfileError(
+              `Cannot preserve "${inheritedMemoryMode}" memory mode on branched session "${cleanChildId}".`,
+              'APSIS_AGENT_CONFLICT',
+              409,
+            )
+          }
+          memSvc.setSessionMode(childAgent.session, inheritedMemoryMode)
+          const verifiedMode = memSvc.getSessionMode?.(childAgent.session)
+          if (verifiedMode !== undefined && verifiedMode !== inheritedMemoryMode) {
+            throw new AgentProfileError(
+              `Failed to verify "${inheritedMemoryMode}" memory mode on branched session "${cleanChildId}".`,
+              'APSIS_AGENT_CONFLICT',
+              409,
+            )
+          }
+        }
+      }
+    }
+
+    if (
+      sourceModel &&
+      typeof (childAgent as unknown as { model?: { select?: (m: unknown) => void } }).model
+        ?.select === 'function'
+    ) {
+      try {
+        ;(
+          childAgent as unknown as { model: { select(m: unknown): void } }
+        ).model.select(sourceModel)
+      } catch {
+        // Ignore optional model selection fallback when target model is no longer registered
+      }
+    }
+
+    if (typeof childAgent.followup !== 'function') {
+      throw new AgentProfileError(
+        `Branched session "${cleanChildId}" cannot accept the edited prompt.`,
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+
+    childAgent.followup(
+      createUserMessage({
+        content: nextContent,
+        source: { kind: 'user' },
+      }),
+    )
+    emitChange()
+
+    return {
+      mode: 'fork',
+      sessionId: cleanSid,
+      targetSessionId: cleanChildId,
+      forkedFromSeq: forkBoundary,
+      editedPrompt: {
+        rootSeq: targetRootSeq,
+        ...(resolvedTargetChain.rootMessageId !== undefined
+          ? { rootMessageId: resolvedTargetChain.rootMessageId }
+          : {}),
+        currentSeq: resolvedTargetSeq,
+        text: nextPromptText,
+        editedAt: new Date().toISOString(),
+      },
     }
   }
 
@@ -3277,6 +4159,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     handoffToTaskSession,
     getTaskHandoffForSession,
     regenerateLastTurn,
+    editUserPrompt,
     listTurnVersions,
     createCustomBundleBackup(bundleId, note) {
       const snap = store.createCustomBundleBackup(bundleId, note)
@@ -4547,6 +5430,18 @@ export function apply(ctx: Context, config: Config = {}): void {
           return service.rollbackCustomBundleBackup(payload.backupId)
         case 'regenerate_last_turn':
           return regenerateLastTurn(payload.sessionId)
+        case 'edit_user_prompt':
+          return editUserPrompt(payload.sessionId, {
+            text: payload.text,
+            ...(payload.targetSeq === undefined ? {} : { targetSeq: payload.targetSeq }),
+            ...(payload.targetMessageId === undefined
+              ? {}
+              : { targetMessageId: payload.targetMessageId }),
+            ...(payload.expectedCurrentSeq === undefined
+              ? {}
+              : { expectedCurrentSeq: payload.expectedCurrentSeq }),
+            ...(payload.forceFork === undefined ? {} : { forceFork: payload.forceFork }),
+          })
         case 'list_turn_versions':
           return listTurnVersions(payload.sessionId)
         case 'list_user_personas':

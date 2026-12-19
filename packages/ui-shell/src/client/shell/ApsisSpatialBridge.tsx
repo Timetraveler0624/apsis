@@ -11,6 +11,10 @@ import {
 } from 'react'
 import { isInternalBackgroundTask } from '../chat/background-task-policy.js'
 import {
+  ApsisConnectionBanner,
+  type HostConnectionHandleLike,
+} from '../chat/ApsisConnectionBanner.js'
+import {
   classifyApsisPresetModeKind,
   createApsisStoreHooks,
   normalizeApsisSessionId,
@@ -80,6 +84,7 @@ import {
   ApsisEdgeOutline,
   attachLongCodeFoldManager,
   createInkFadeController,
+  isSingleChatCodeBlock,
   type AmbientAuraState,
   type EdgeOutlineTurnItem,
   type InkFadeController,
@@ -99,6 +104,183 @@ import {
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 const HOME_TRANSITION_TIMEOUT_MS = 1800
+const NATIVE_SESSION_IN_USE_RE =
+  /session\/writer-held|\bdsh\s+web\b|正在运行的\s*DSH|running\s+DSH/i
+
+/**
+ * UX-3 approval card keyboard ergonomics bridge (P2-06):
+ * - Auto-focuses `[data-approval-scroll]` once per live `requestKey` ONLY when focus is neutral
+ *   (body/documentElement/composer) and no modal dialog is open, so Enter/Esc shortcuts work
+ *   immediately without ever stealing keyboard consent from unrelated controls.
+ * - Injects quiet `Esc` / `Enter` `<kbd>` hints, always removing disconnected `<kbd>` elements
+ *   before dropping references so detached-then-reattached nodes never leak keycaps on dispose.
+ */
+export function attachApprovalKeyboardBridge(rootEl: Element): () => void {
+  if (typeof document === 'undefined') return () => {}
+  const focusedKeys = new Set<string>()
+  const injectedKbds = new Set<HTMLElement>()
+
+  const enhanceApprovals = (): void => {
+    const cards = rootEl.querySelectorAll<HTMLElement>('[data-approval-key]')
+    const liveKeys = new Set<string>()
+
+    for (const card of Array.from(cards)) {
+      const key = card.getAttribute('data-approval-key') ?? ''
+      if (key) liveKeys.add(key)
+
+      const scrollEl = card.querySelector<HTMLElement>('[data-approval-scroll]')
+      if (key && scrollEl && !focusedKeys.has(key)) {
+        focusedKeys.add(key)
+        const inActiveMain =
+          typeof card.closest !== 'function' ||
+          rootEl.querySelector('[data-apsis-slot="main"]') === null ||
+          card.closest('[data-apsis-slot="main"]') !== null
+        const hasOpenModal =
+          document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !==
+          null
+        const active = document.activeElement
+        const activeClosest =
+          active && typeof (active as { readonly closest?: unknown }).closest === 'function'
+            ? (active as Element).closest('[data-composer-card]')
+            : null
+        const isNeutralFocus =
+          active === null ||
+          active === document.body ||
+          active === document.documentElement ||
+          activeClosest !== null
+        if (inActiveMain && !hasOpenModal && isNeutralFocus && !card.contains(active)) {
+          try {
+            scrollEl.focus({ preventScroll: true })
+          } catch {
+            // Ignore focus errors in minimal DOM environments
+          }
+        }
+      }
+
+      const actionRow = card.querySelector<HTMLElement>(':scope > div > div:last-child')
+      if (!actionRow) continue
+      const buttons = actionRow.querySelectorAll<HTMLButtonElement>('button')
+      if (buttons.length >= 2) {
+        const rejectBtn = buttons[0]!
+        const allowBtn = buttons[1]!
+        if (!rejectBtn.querySelector('[data-apsis-approval-kbd]')) {
+          const kbd = document.createElement('kbd')
+          kbd.setAttribute('data-apsis-approval-kbd', 'true')
+          kbd.setAttribute('aria-hidden', 'true')
+          kbd.textContent = 'Esc'
+          rejectBtn.appendChild(kbd)
+          injectedKbds.add(kbd)
+        }
+        if (!allowBtn.querySelector('[data-apsis-approval-kbd]')) {
+          const kbd = document.createElement('kbd')
+          kbd.setAttribute('data-apsis-approval-kbd', 'true')
+          kbd.setAttribute('aria-hidden', 'true')
+          kbd.textContent = 'Enter'
+          allowBtn.appendChild(kbd)
+          injectedKbds.add(kbd)
+        }
+      }
+    }
+
+    // Prune keys for approvals that have unmounted so the set stays lifecycle-scoped.
+    for (const prevKey of [...focusedKeys]) {
+      if (!liveKeys.has(prevKey)) focusedKeys.delete(prevKey)
+    }
+
+    // Always detach disconnected injected `<kbd>` elements from their parent before dropping refs
+    // so a detached-then-reattached card can never retain orphaned keycaps after dispose.
+    for (const kbd of [...injectedKbds]) {
+      if (!kbd.isConnected || !rootEl.contains(kbd)) {
+        kbd.remove()
+        injectedKbds.delete(kbd)
+      }
+    }
+  }
+
+  enhanceApprovals()
+  let observer: MutationObserver | null = null
+  if (typeof MutationObserver !== 'undefined') {
+    observer = new MutationObserver(() => {
+      enhanceApprovals()
+    })
+    observer.observe(rootEl, { childList: true, subtree: true })
+  }
+
+  return () => {
+    observer?.disconnect()
+    for (const kbd of [...injectedKbds]) {
+      kbd.remove()
+    }
+    injectedKbds.clear()
+    focusedKeys.clear()
+  }
+}
+
+/**
+ * UX-3 native branding sanitizer (P2-11):
+ * Replaces leaked upstream `DSH` / `dsh web` session-in-use copy rendered by native body-portaled
+ * `<Toast role="alert">` notices while Apsis UI shell is active (subtree: false, zero chat-flow cost).
+ */
+export function attachNativeBrandingSanitizer(t: ShellTranslate): () => void {
+  if (typeof document === 'undefined' || !document.body) return () => {}
+  const replacement = t('chat.error.sessionInUse')
+
+  const sanitizeAlertNode = (el: Element): void => {
+    if (el.getAttribute('role') !== 'alert') return
+    const text = el.textContent ?? ''
+    if (!NATIVE_SESSION_IN_USE_RE.test(text)) return
+    const walker =
+      typeof document.createTreeWalker === 'function'
+        ? document.createTreeWalker(el, 4 /* NodeFilter.SHOW_TEXT */)
+        : null
+    if (walker) {
+      let current = walker.nextNode()
+      while (current) {
+        if (current.nodeValue && NATIVE_SESSION_IN_USE_RE.test(current.nodeValue)) {
+          current.nodeValue = replacement
+        }
+        current = walker.nextNode()
+      }
+      return
+    }
+    // Minimal DOM fallback (e.g. pure-Node FakeDom without TreeWalker)
+    const walkChildren = (node: Node): void => {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === 3 && child.nodeValue && NATIVE_SESSION_IN_USE_RE.test(child.nodeValue)) {
+          child.nodeValue = replacement
+        } else if (child.nodeType === 1) {
+          walkChildren(child)
+        }
+      }
+    }
+    walkChildren(el)
+  }
+
+  const bodyChildren = document.body.children ?? document.body.childNodes ?? []
+  for (const child of Array.from(bodyChildren)) {
+    if (child && child.nodeType === 1) {
+      sanitizeAlertNode(child as Element)
+    }
+  }
+
+  let observer: MutationObserver | null = null
+  if (typeof MutationObserver !== 'undefined') {
+    observer = new MutationObserver(mutations => {
+      for (const m of mutations) {
+        for (const added of Array.from(m.addedNodes)) {
+          if (added.nodeType === 1) {
+            sanitizeAlertNode(added as Element)
+          }
+        }
+      }
+    })
+    observer.observe(document.body, { childList: true, subtree: false })
+  }
+
+  return () => {
+    observer?.disconnect()
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Defensive DSH runtime host interfaces (zero hard coupling)
@@ -3750,15 +3932,30 @@ export function useSpatialShellBridge({
     t,
   ])
 
-  // Long code block sticky manual folding manager (zero residue on unmount)
+  // Long code block sticky manual folding manager (zero residue on unmount; default-folded strictly in single-chat)
   useEffect(() => {
     const shellEl = shellRef.current
     if (!shellEl) return
-    const controller = attachLongCodeFoldManager(shellEl, { t })
+    const controller = attachLongCodeFoldManager(shellEl, {
+      t,
+      defaultFolded: true,
+      shouldDefaultFold: isSingleChatCodeBlock,
+    })
     return () => {
       controller.dispose()
     }
   }, [shellRef, t])
+
+  // UX-3: Approval card keyboard ergonomics (auto-focus `[data-approval-scroll]` once per live requestKey
+  // only from neutral focus without open modals, plus quiet Esc/Enter keycap hints; 100% zero residue on dispose).
+  useEffect(() => {
+    const shellEl = shellRef.current
+    if (!shellEl) return
+    return attachApprovalKeyboardBridge(shellEl)
+  }, [shellRef])
+
+  // UX-3: Sanitize native body-portaled writer-held Toast branding (`DSH` / `dsh web` -> Apsis) while shell is active.
+  useEffect(() => attachNativeBrandingSanitizer(t), [t])
 
   // Low 1: Live streaming ink character fade-in (0fps when idle/off, 100% cleared on stop/unmount)
   useEffect(() => {
@@ -4129,15 +4326,26 @@ export function useSpatialShellBridge({
     ],
   )
 
+  const hostConnection = useMemo<HostConnectionHandleLike | undefined>(() => {
+    try {
+      return ctx?.get?.('connection') as HostConnectionHandleLike | undefined
+    } catch {
+      return undefined
+    }
+  }, [ctx])
+
   const bottomAuraContent = useMemo(
     () => (
-      <ApsisAmbientAura
-        state={auraState}
-        onDoneAutoFade={handleDoneAutoFade}
-        t={t}
-      />
+      <>
+        <ApsisConnectionBanner connection={hostConnection} t={t} />
+        <ApsisAmbientAura
+          state={auraState}
+          onDoneAutoFade={handleDoneAutoFade}
+          t={t}
+        />
+      </>
     ),
-    [auraState, handleDoneAutoFade, t],
+    [hostConnection, auraState, handleDoneAutoFade, t],
   )
 
   const edgeOutlineContent = useMemo(

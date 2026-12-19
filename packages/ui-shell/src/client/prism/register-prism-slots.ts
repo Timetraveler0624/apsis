@@ -408,6 +408,8 @@ export function registerBatch2PrismSlots(
   const ApsisContextVialSlot = createApsisContextVialSlot({
     resolveT,
     runCommand,
+    hooks,
+    getClients,
   })
 
   const ApsisRegenerateActionSlot = createApsisRegenerateActionSlot({

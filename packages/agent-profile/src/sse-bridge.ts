@@ -313,6 +313,17 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       sessionId: z.string().required(),
     }),
   },
+  edit_user_prompt: {
+    schema: z.object({
+      action: z.const('edit_user_prompt').required(),
+      sessionId: z.string().required(),
+      text: z.string().required(),
+      targetSeq: z.number(),
+      targetMessageId: z.string(),
+      expectedCurrentSeq: z.number(),
+      forceFork: z.boolean(),
+    }),
+  },
   list_turn_versions: {
     schema: z.object({
       action: z.const('list_turn_versions').required(),

@@ -217,11 +217,28 @@ export interface ApsisUsageLedgerSnapshotLike {
   readonly updatedAt?: number
 }
 
+export type ApsisCompactionTriggerKind = 'pressure' | 'context-overflow' | 'model-switch' | 'manual'
+
+export interface ApsisCompactionActivityEntryLike {
+  readonly sessionId: string
+  readonly trigger: ApsisCompactionTriggerKind
+  readonly startedAt: number
+}
+
+export interface ApsisCompactionErrorEntryLike {
+  readonly sessionId: string
+  readonly trigger: ApsisCompactionTriggerKind
+  readonly at: number
+  readonly message: string
+}
+
 export interface ApsisCompactionConfigSnapshotLike {
   readonly autoThresholdRatio?: number
   readonly defaultThresholdRatio?: number
   readonly minThresholdRatio?: number
   readonly maxThresholdRatio?: number
+  readonly activeSessions?: Readonly<Record<string, ApsisCompactionActivityEntryLike>>
+  readonly lastErrors?: Readonly<Record<string, ApsisCompactionErrorEntryLike>>
 }
 
 export interface ApsisCoreInfraSnapshotLike {
@@ -238,6 +255,7 @@ export interface ApsisCoreInfraClientLike {
   readonly store: HostObservable<ApsisCoreInfraSnapshotLike | null>
   topicStore?<T>(topic: string, fallbackSnapshotUrl?: string): HostObservable<T | null>
   refresh?(topic?: string): Promise<void>
+  clearCompactionError?(sessionId: string): Promise<boolean | void>
 }
 
 // -- @apsis-ai/memory -------------------------------------------------------
@@ -714,6 +732,7 @@ export interface ApsisMemoryClientLike {
     agentId?: string,
   ): Promise<ApsisPersonaVersionBackupSummaryLike>
   runDreaming?(agentId?: string): Promise<unknown>
+  clearLastError?(): Promise<{ readonly cleared: boolean }>
   previewHistoricalSessions?(
     options?: string | ApsisPreviewHistoricalSessionsOptionsLike,
   ): Promise<ApsisHistoricalSessionsPreviewLike>
@@ -912,6 +931,27 @@ export interface ApsisTurnVersionsListResultLike {
   readonly lastTurnHasTools?: boolean
 }
 
+export interface ApsisEditedPromptEntryLike {
+  readonly rootSeq: number
+  readonly rootMessageId?: string
+  readonly currentSeq: number
+  readonly text: string
+  readonly editedAt?: string
+}
+
+export interface ApsisEditUserPromptResultLike {
+  readonly mode: 'replace' | 'fork'
+  readonly sessionId: string
+  readonly targetSessionId: string
+  readonly startSeq?: number
+  readonly endSeq?: number
+  readonly forkedFromSeq?: number | null
+  readonly editedPrompt?: ApsisEditedPromptEntryLike
+  readonly supersededTurns?: readonly number[]
+  readonly lastTurnHasTools?: boolean
+  readonly previousVersions?: readonly ApsisTurnVersionEntryLike[]
+}
+
 export interface ApsisRegenerateLastTurnResultLike {
   readonly sessionId: string
   readonly startSeq: number
@@ -1092,6 +1132,16 @@ export interface ApsisAgentProfileClientLike {
     readonly cwd?: string
   }): Promise<unknown>
   regenerateLastTurn?(sessionId: string): Promise<ApsisRegenerateLastTurnResultLike>
+  editUserPrompt?(
+    sessionId: string,
+    input: {
+      readonly text: string
+      readonly targetSeq?: number
+      readonly targetMessageId?: string
+      readonly expectedCurrentSeq?: number
+      readonly forceFork?: boolean
+    },
+  ): Promise<ApsisEditUserPromptResultLike>
   listTurnVersions?(
     sessionId: string,
   ): Promise<readonly ApsisTurnVersionEntryLike[] | ApsisTurnVersionsListResultLike>
@@ -2205,6 +2255,38 @@ export interface ResolvedBackgroundActivityView {
 /**
  * Extracts background scheduler & memory dreaming activity for lightweight header status pills.
  */
+export interface ResolvedSessionCompactionState {
+  readonly autoThresholdRatio: number
+  readonly active: ApsisCompactionActivityEntryLike | null
+  readonly lastError: ApsisCompactionErrorEntryLike | null
+}
+
+export function resolveSessionCompactionState(
+  coreInfraSnapshot: ApsisCoreInfraSnapshotLike | null | undefined,
+  sessionId?: string | null,
+): ResolvedSessionCompactionState {
+  const compaction = coreInfraSnapshot?.compaction
+  const autoThresholdRatio =
+    typeof compaction?.autoThresholdRatio === 'number' &&
+    Number.isFinite(compaction.autoThresholdRatio)
+      ? compaction.autoThresholdRatio
+      : 0.3
+  const norm = sessionId ? normalizeApsisSessionId(sessionId) : ''
+  const active =
+    (norm && compaction?.activeSessions?.[norm]) ||
+    (sessionId && compaction?.activeSessions?.[sessionId]) ||
+    null
+  const lastError =
+    (norm && compaction?.lastErrors?.[norm]) ||
+    (sessionId && compaction?.lastErrors?.[sessionId]) ||
+    null
+  return {
+    autoThresholdRatio,
+    active,
+    lastError,
+  }
+}
+
 export function resolveBackgroundActivityView(
   coreInfraSnapshot: ApsisCoreInfraSnapshotLike | null | undefined,
   memorySnapshot?: ApsisMemorySnapshotLike | null,

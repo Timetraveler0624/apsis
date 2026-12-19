@@ -13,4 +13,90 @@
     display: block;
     flex: none;
   }
+
+  .companionStopBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-send);
+    height: var(--apsis-send);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .companionStopBtn:hover:not(:disabled) {
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+    color: var(--apsis-danger);
+  }
+
+  .companionStopBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .companionStopBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .companionStopIcon {
+    width: var(--apsis-send-icon);
+    height: var(--apsis-send-icon);
+    display: block;
+    flex: none;
+  }
+
+  .doubleEscPill {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + var(--apsis-space-2));
+    transform: translateX(-50%);
+    z-index: var(--apsis-z-tooltip);
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-surface-2);
+    box-shadow: var(--apsis-card-ring), var(--apsis-shadow-glass);
+    color: var(--apsis-text-strong);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    white-space: nowrap;
+    animation: apsisDoubleEscIn var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  @supports (backdrop-filter: blur(1px)) {
+    .doubleEscPill {
+      background: var(--apsis-glass-fill);
+      backdrop-filter: var(--apsis-glass-filter);
+      -webkit-backdrop-filter: var(--apsis-glass-filter);
+    }
+  }
+
+  @keyframes apsisDoubleEscIn {
+    from {
+      opacity: 0;
+      transform: translate(-50%, var(--apsis-space-1));
+    }
+    to {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+  }
 }

@@ -41,6 +41,9 @@ import type {
   ApsisUiModeStatus,
   ApsisUiModeSwitchResult,
   AuxiliaryModelSlotId,
+  CompactionActivityEntry,
+  CompactionErrorEntry,
+  CompactionTriggerKind,
   ModelRouteConfig,
   ModelSlotView,
   ResolvedModelRoute,
@@ -113,6 +116,12 @@ export interface ApsisCoreInfraService {
   isDailyForegroundBudgetExceeded(): boolean
   /** Current live automatic context-compaction trigger ratio (`0.15–0.85`, default `0.3`). */
   getAutoCompactionThresholdRatio(): number
+  /** Record that context compaction started for `sessionId` (published over SSE for live UI feedback). */
+  reportCompactionStart(sessionId: string, trigger: CompactionTriggerKind): void
+  /** Record that context compaction ended for `sessionId` (clears active state; optionally records error). */
+  reportCompactionEnd(sessionId: string, errorMessage?: string, trigger?: CompactionTriggerKind): void
+  /** Dismiss any recorded compaction error notice for `sessionId` (returns true if cleared). */
+  clearCompactionError(sessionId: string): boolean
   registerPricingRate(rate: ModelPricingRatePerMillion): void
   getUsageRecordsPage(offset?: number, limit?: number): UsageRecordsPage
 
@@ -286,6 +295,23 @@ export function apply(ctx: Context, config: Config = {}): void {
   let snapshotRevision = 1
   let modelSlotsRevision = 1
   let lastError: ApsisLastError | null = null
+  const activeCompactions = new Map<string, CompactionActivityEntry>()
+  const engineOwnedCompactions = new Set<string>()
+  const compactionLastErrors = new Map<string, CompactionErrorEntry>()
+  const MAX_COMPACTION_ERROR_ENTRIES = 64
+  const MAX_COMPACTION_ERROR_MESSAGE_LEN = 240
+
+  const sanitizeCompactionErrorMessage = (raw: string): string => {
+    const cleaned = raw
+      .replace(/\s+/g, ' ')
+      .replace(/\bdsh\s+web\b/gi, 'Apsis')
+      .replace(/\bDSH\b/g, 'Apsis')
+      .trim()
+    if (cleaned.length <= MAX_COMPACTION_ERROR_MESSAGE_LEN) return cleaned
+    return `${cleaned.slice(0, MAX_COMPACTION_ERROR_MESSAGE_LEN - 1)}…`
+  }
+
+  const normalizeCompactionSessionId = (raw: string): string => raw.trim().replace(/^s_/, '')
 
   const emitChange = (): void => {
     if (disposed) return
@@ -318,6 +344,65 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (lastError === null) return
     lastError = null
     emitChange()
+  }
+
+  const reportCompactionStart = (sessionId: string, trigger: CompactionTriggerKind): void => {
+    const cleanSid = normalizeCompactionSessionId(sessionId)
+    if (!cleanSid || disposed) return
+    if (trigger !== 'manual') {
+      engineOwnedCompactions.add(cleanSid)
+    }
+    const existing = activeCompactions.get(cleanSid)
+    if (existing && existing.trigger === trigger) return
+    activeCompactions.set(cleanSid, {
+      sessionId: cleanSid,
+      trigger,
+      startedAt: Date.now(),
+    })
+    emitChange()
+  }
+
+  const reportCompactionEnd = (
+    sessionId: string,
+    errorMessage?: string,
+    trigger?: CompactionTriggerKind,
+  ): void => {
+    const cleanSid = normalizeCompactionSessionId(sessionId)
+    if (!cleanSid || disposed) return
+    const active = activeCompactions.get(cleanSid)
+    engineOwnedCompactions.delete(cleanSid)
+    let changed = activeCompactions.delete(cleanSid)
+    const trimmedErr =
+      typeof errorMessage === 'string' ? sanitizeCompactionErrorMessage(errorMessage) : ''
+    if (trimmedErr.length > 0) {
+      const effectiveTrigger = trigger ?? active?.trigger ?? 'pressure'
+      compactionLastErrors.delete(cleanSid)
+      compactionLastErrors.set(cleanSid, {
+        sessionId: cleanSid,
+        trigger: effectiveTrigger,
+        at: Date.now(),
+        message: trimmedErr,
+      })
+      while (compactionLastErrors.size > MAX_COMPACTION_ERROR_ENTRIES) {
+        const oldest = compactionLastErrors.keys().next().value
+        if (oldest === undefined) break
+        compactionLastErrors.delete(oldest)
+      }
+      changed = true
+    } else if (compactionLastErrors.delete(cleanSid)) {
+      changed = true
+    }
+    if (changed) emitChange()
+  }
+
+  const clearCompactionError = (sessionId: string): boolean => {
+    const cleanSid = normalizeCompactionSessionId(sessionId)
+    if (!cleanSid || disposed) return false
+    if (compactionLastErrors.delete(cleanSid)) {
+      emitChange()
+      return true
+    }
+    return false
   }
 
   const isHostForegroundBusy = (): boolean => {
@@ -424,10 +509,53 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.on('agent/disposed', ({ agent }) => {
     try {
+      const cleanSid = normalizeCompactionSessionId(String(agent.session?.id ?? agent.id ?? ''))
+      if (cleanSid) {
+        engineOwnedCompactions.delete(cleanSid)
+        if (activeCompactions.delete(cleanSid)) {
+          emitChange()
+        }
+      }
       if (!isForegroundAgent(agent)) return
       scheduler.notifyForegroundActivity()
     } catch (err) {
       reportError('core-infra:agent-disposed', err)
+    }
+  })
+
+  ctx.on('session/event' as never, (session: { readonly id?: unknown }, event: { readonly type?: unknown; readonly data?: unknown }) => {
+    try {
+      if (!event || typeof event !== 'object') return
+      const sid = normalizeCompactionSessionId(String(session?.id ?? ''))
+      if (!sid) return
+      // P2-04: Single telemetry owner per logical compaction — ignore inner-region host events
+      // while `ApsisCompactionEngine` owns an outer pressure / overflow / model-switch operation.
+      if (engineOwnedCompactions.has(sid)) return
+      if (event.type === 'compaction/start') {
+        const data = event.data as
+          | { readonly trigger?: unknown; readonly sourceCommandId?: unknown }
+          | undefined
+        const rawTrigger = data?.trigger
+        const trigger: CompactionTriggerKind =
+          rawTrigger === 'manual' ||
+          rawTrigger === 'context-overflow' ||
+          rawTrigger === 'model-switch' ||
+          rawTrigger === 'pressure'
+            ? rawTrigger
+            : 'manual'
+        reportCompactionStart(sid, trigger)
+      } else if (event.type === 'compaction/end') {
+        const data = event.data as { readonly error?: unknown; readonly outcome?: unknown } | undefined
+        const errMsg =
+          typeof data?.error === 'string'
+            ? data.error
+            : data?.error && typeof data.error === 'object' && typeof (data.error as { message?: unknown }).message === 'string'
+              ? String((data.error as { message: string }).message)
+              : undefined
+        reportCompactionEnd(sid, errMsg)
+      }
+    } catch {
+      // Never propagate telemetry hook errors into session event pipeline
     }
   })
 
@@ -482,6 +610,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         webServer: child.webServer,
         getCoreSnapshot: buildSnapshot,
         getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
+        clearCompactionError,
         rejectUnauthorized,
         topicRevisions: topicRevisionHighWater,
       })
@@ -552,6 +681,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         defaultThresholdRatio: DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
         minThresholdRatio: MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
         maxThresholdRatio: MAX_AUTO_COMPACTION_THRESHOLD_RATIO,
+        ...(activeCompactions.size > 0
+          ? { activeSessions: Object.fromEntries(activeCompactions.entries()) }
+          : {}),
+        ...(compactionLastErrors.size > 0
+          ? { lastErrors: Object.fromEntries(compactionLastErrors.entries()) }
+          : {}),
       },
       lastError,
     }
@@ -586,6 +721,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     isDailyForegroundBudgetExceeded: () =>
       ledger.isDailyForegroundBudgetExceeded(getDailyForegroundTokenBudget()),
     getAutoCompactionThresholdRatio,
+    reportCompactionStart,
+    reportCompactionEnd,
+    clearCompactionError,
     registerPricingRate: rate => ledger.registerPricingRate(rate),
     getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
     registerStreamTopic,
@@ -614,6 +752,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     bridgeDisposers.clear()
     externalTopics.clear()
+    activeCompactions.clear()
+    compactionLastErrors.clear()
     sseBridge?.dispose()
     sseBridge = undefined
     listeners.clear()

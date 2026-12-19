@@ -1,0 +1,674 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import ApsisCoreInfra from '@apsis-ai/core-infra'
+import ApsisMemory from '@apsis-ai/memory'
+import { Context } from '@deepseek-ai/cordis'
+import {
+  createToolResultMessage,
+  createUserMessage,
+  LlmAdapter,
+  type ContentBlock,
+  type GenerateOptions,
+  type RequestMessage,
+} from '@deepseek-ai/dsh-llm'
+import {
+  SessionId,
+  SessionSeq,
+  type Session,
+  type SessionEvent,
+} from '@deepseek-ai/dsh-session'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import ApsisAgentProfile, {
+  AGENT_PROFILE_ACTIONS_PATH,
+  TURN_VERSIONS_PROJECTION_KEY,
+  type EditUserPromptResult,
+} from '../src/index.js'
+import {
+  collectSafeReadOnlyToolCallIds,
+  computeTurnVersionsSummaryFromEvents,
+  isExternalSideEffectToolEvent,
+  replaceUserContentText,
+  SAFE_READ_ONLY_TURN_TOOLS,
+} from '../src/turn-versions.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const repoRoot = resolve(here, '../../..')
+const req = createRequire(join(here, '../package.json'))
+const baseReq = createRequire(
+  realpathSync(
+    join(repoRoot, 'packages/bundle-app/node_modules/@deepseek-ai/dsh-base/package.json'),
+  ),
+)
+const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
+
+const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
+const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
+const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
+const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
+const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
+const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
+const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
+const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Ignore Windows temp cleanup locks
+    }
+  }
+})
+
+describe('UX-3 Read-Only Tool Whitelist & Turn Versions Projection', () => {
+  it('treats memory_search, memory_read_origin, and session_history_lookup as non-side-effecting while keeping memory_remember and bash blocked', () => {
+    expect(SAFE_READ_ONLY_TURN_TOOLS.has('memory_search')).toBe(true)
+    expect(SAFE_READ_ONLY_TURN_TOOLS.has('memory_read_origin')).toBe(true)
+    expect(SAFE_READ_ONLY_TURN_TOOLS.has('session_history_lookup')).toBe(true)
+    expect(SAFE_READ_ONLY_TURN_TOOLS.has('memory_remember')).toBe(false)
+    expect(SAFE_READ_ONLY_TURN_TOOLS.has('bash')).toBe(false)
+
+    // P1-03: Verify real DSH `createToolResultMessage` envelopes (carries `message.toolCallId`
+    // and `message.source.callId`, with NO synthetic top-level `data.name`) across all 5 tools!
+    for (const safeTool of ['memory_search', 'memory_read_origin', 'session_history_lookup'] as const) {
+      const callId = `tc-real-${safeTool}`
+      const realEvents = [
+        {
+          seq: SessionSeq(1),
+          type: 'user/message',
+          surfaceOp: { op: 'append' },
+          data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Q1' }] },
+        },
+        {
+          seq: SessionSeq(2),
+          type: 'assistant/message',
+          surfaceOp: { op: 'append' },
+          data: {
+            message: {
+              role: 'assistant',
+              content: [{ type: 'tool-call', id: callId, name: safeTool, args: {} }],
+            },
+          },
+        },
+        {
+          seq: SessionSeq(3),
+          type: 'tool/result',
+          surfaceOp: { op: 'append' },
+          data: {
+            message: createToolResultMessage({
+              callId,
+              content: [{ type: 'text', text: 'ok' }],
+              isError: false,
+            }),
+          },
+        },
+        {
+          seq: SessionSeq(4),
+          type: 'assistant/message',
+          surfaceOp: { op: 'append' },
+          data: { message: { role: 'assistant', content: [{ type: 'text', text: 'A1' }] } },
+        },
+      ] as unknown as SessionEvent[]
+
+      const safeIds = collectSafeReadOnlyToolCallIds(realEvents)
+      expect(safeIds.has(callId)).toBe(true)
+      expect(isExternalSideEffectToolEvent(realEvents[1]!, safeIds)).toBe(false)
+      expect(isExternalSideEffectToolEvent(realEvents[2]!, safeIds)).toBe(false)
+      expect(computeTurnVersionsSummaryFromEvents(realEvents).lastTurnHasTools).toBe(false)
+    }
+
+    for (const unsafeTool of ['memory_remember', 'bash'] as const) {
+      const callId = `tc-real-${unsafeTool}`
+      const realUnsafeEvents = [
+        {
+          seq: SessionSeq(1),
+          type: 'user/message',
+          surfaceOp: { op: 'append' },
+          data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Q1' }] },
+        },
+        {
+          seq: SessionSeq(2),
+          type: 'assistant/message',
+          surfaceOp: { op: 'append' },
+          data: {
+            message: {
+              role: 'assistant',
+              content: [{ type: 'tool-call', id: callId, name: unsafeTool, args: {} }],
+            },
+          },
+        },
+        {
+          seq: SessionSeq(3),
+          type: 'tool/result',
+          surfaceOp: { op: 'append' },
+          data: {
+            message: createToolResultMessage({
+              callId,
+              content: [{ type: 'text', text: 'done' }],
+              isError: false,
+            }),
+          },
+        },
+      ] as unknown as SessionEvent[]
+      expect(computeTurnVersionsSummaryFromEvents(realUnsafeEvents).lastTurnHasTools).toBe(true)
+    }
+
+    // P1-04: Steering user/message mid-turn after `bash` MUST NOT erase side-effect evidence!
+    const steeringAfterBashEvents = [
+      { seq: SessionSeq(1), type: 'turn/start', data: { turn: 1 } },
+      {
+        seq: SessionSeq(2),
+        type: 'user/message',
+        surfaceOp: { op: 'append' },
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Run bash' }] },
+      },
+      {
+        seq: SessionSeq(3),
+        type: 'assistant/message',
+        surfaceOp: { op: 'append' },
+        data: {
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool-call', id: 'tc-b', name: 'bash', args: { cmd: 'ls' } }],
+          },
+        },
+      },
+      {
+        seq: SessionSeq(4),
+        type: 'tool/result',
+        surfaceOp: { op: 'append' },
+        data: {
+          message: createToolResultMessage({
+            callId: 'tc-b',
+            content: [{ type: 'text', text: 'files' }],
+            isError: false,
+          }),
+        },
+      },
+      {
+        seq: SessionSeq(5),
+        type: 'user/message',
+        surfaceOp: { op: 'append' },
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Steering note' }] },
+      },
+      {
+        seq: SessionSeq(6),
+        type: 'assistant/message',
+        surfaceOp: { op: 'append' },
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Done' }] } },
+      },
+      { seq: SessionSeq(7), type: 'turn/end', data: { turn: 1, reason: 'stop' } },
+    ] as unknown as SessionEvent[]
+    expect(computeTurnVersionsSummaryFromEvents(steeringAfterBashEvents).lastTurnHasTools).toBe(true)
+
+    // P1-09: Post-compaction retention of `editedPrompts` even after compaction replaces model surface
+    const postCompactEditedEvents = [
+      { seq: SessionSeq(1), type: 'turn/start', data: { turn: 1 } },
+      {
+        seq: SessionSeq(2),
+        type: 'user/message',
+        surfaceOp: { op: 'append' },
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Original sensitive prompt' }] },
+      },
+      {
+        seq: SessionSeq(3),
+        type: 'assistant/message',
+        surfaceOp: { op: 'append' },
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Old answer' }] } },
+      },
+      { seq: SessionSeq(4), type: 'turn/end', data: { turn: 1, reason: 'stop' } },
+      {
+        seq: SessionSeq(5),
+        type: 'user/message',
+        surfaceOp: { op: 'replace', startSeq: SessionSeq(2), endSeq: SessionSeq(3) },
+        data: {
+          role: 'user',
+          source: { kind: 'user', origin: 'apsis:edit-prompt', rootSeq: 2, editedAt: '2026-12-19T00:00:00Z' },
+          content: [{ type: 'text', text: 'Sanitized edited prompt' }],
+        },
+      },
+      {
+        seq: SessionSeq(6),
+        type: 'assistant/message',
+        surfaceOp: { op: 'append' },
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: 'New answer' }] } },
+      },
+      // Compaction checkpoint replaces earlier surface nodes [2..6]
+      {
+        seq: SessionSeq(7),
+        type: 'user/message',
+        surfaceOp: { op: 'replace', startSeq: SessionSeq(5), endSeq: SessionSeq(6) },
+        data: {
+          role: 'user',
+          source: { kind: 'compaction' },
+          content: [{ type: 'text', text: '<compaction-summary>summary</compaction-summary>' }],
+        },
+      },
+    ] as unknown as SessionEvent[]
+    const postCompactSummary = computeTurnVersionsSummaryFromEvents(postCompactEditedEvents)
+    expect(postCompactSummary.editedPrompts).toHaveLength(1)
+    expect(postCompactSummary.editedPrompts[0]).toMatchObject({
+      rootSeq: 2,
+      currentSeq: 5,
+      text: 'Sanitized edited prompt',
+    })
+
+    // P2-09: Share-viewer user messages must not be treated as ordinary editable prompts
+    const shareViewerEvents = [
+      {
+        seq: SessionSeq(1),
+        type: 'user/message',
+        surfaceOp: { op: 'append' },
+        data: {
+          role: 'user',
+          source: { kind: 'user', principal: { kind: 'share-viewer', id: 'v1' } },
+          content: [{ type: 'text', text: 'Viewer comment' }],
+        },
+      },
+    ] as unknown as SessionEvent[]
+    expect(computeTurnVersionsSummaryFromEvents(shareViewerEvents).editedPrompts ?? []).toHaveLength(0)
+  })
+
+  it('preserves non-text attachments while replacing user prompt text cleanly', () => {
+    const original = [
+      { type: 'image', attachment: { id: 'img-1', mediaType: 'image/png' } },
+      { type: 'text', text: '旧问题' },
+      { type: 'file', attachment: { id: 'file-1', name: 'spec.md' } },
+    ] as unknown as readonly ContentBlock[]
+    const updated = replaceUserContentText(original, '修改后的新问题')
+    expect(updated).toEqual([
+      { type: 'image', attachment: { id: 'img-1', mediaType: 'image/png' } },
+      { type: 'file', attachment: { id: 'file-1', name: 'spec.md' } },
+      { type: 'text', text: '修改后的新问题' },
+    ])
+  })
+})
+
+describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', () => {
+  it('replaces trailing clean prompt in-place with attachment preservation, memory rollback, editedPrompts projection, repeated edit, and forks earlier turns cleanly', async () => {
+    const root = makeTempDir('apsis-edit-prompt-e2e-')
+    const dshHome = join(root, 'dsh')
+    const userHome = join(root, 'home')
+
+    const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const httpServer = createServer((httpReq: IncomingMessage, httpRes: ServerResponse) => {
+      const urlObj = new URL(httpReq.url ?? '/', 'http://127.0.0.1')
+      const handler = routes.get(urlObj.pathname)
+      if (!handler) {
+        httpRes.writeHead(404).end()
+        return
+      }
+      handler(httpReq, httpRes)
+    })
+    await new Promise<void>(resolveListen => httpServer.listen(0, '127.0.0.1', resolveListen))
+    const port = (httpServer.address() as { port: number }).port
+    const baseUrl = `http://127.0.0.1:${String(port)}`
+
+    const llmRequests: { messages: readonly RequestMessage[] }[] = []
+    let replySeq = 0
+
+    const ctx = new Context()
+    await ctx.plugin(LlmMod.default)
+    await ctx.plugin(SessionModule.default)
+    await ctx.plugin(Projections)
+    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, personaPrefix: '' })
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(AgentLoop, { agents: [] })
+
+    class ScriptedAdapter extends LlmAdapter {
+      resolveModel(provider: string, model: string) {
+        return Promise.resolve({ provider, id: model, name: model })
+      }
+      async *stream(request: GenerateOptions) {
+        llmRequests.push({ messages: request.messages })
+        const text = `回复 #${String(++replySeq)}`
+        yield { type: 'block-start' as const, index: 0, blockType: 'text' as const }
+        yield { type: 'text-delta' as const, index: 0, text }
+        yield { type: 'block-end' as const, index: 0, block: { type: 'text' as const, text } }
+        yield { type: 'usage' as const, usage: { inputTokens: 12, outputTokens: 8 } }
+        yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new ScriptedAdapter()))
+
+    // Mock sessionController.fork so Path B mid-conversation fork works end-to-end
+    const forkCalls: Array<{ sessionId: string; atSeq: number }> = []
+    let createCount = 0
+    ctx.provide('sessionController', {
+      async create(opts?: { cwd?: string; agentPreset?: string }) {
+        createCount += 1
+        const newId = SessionId(`fork-created-${String(createCount)}`)
+        await ctx.agents.create({
+          sessionId: newId,
+          meta: { cwd: opts?.cwd ?? root, ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}) },
+          agentOptions: { provider: 'mock', model: 'm-1' },
+        })
+        return { sessionId: newId }
+      },
+      async fork(opts: { sessionId: SessionId; atSeq: number }) {
+        forkCalls.push({ sessionId: String(opts.sessionId), atSeq: opts.atSeq })
+        const newId = SessionId(`forked-${String(forkCalls.length)}`)
+        await ctx.agents.create({
+          sessionId: newId,
+          meta: { cwd: root },
+          agentOptions: { provider: 'mock', model: 'm-1' },
+        })
+        return { sessionId: newId }
+      },
+    } as never)
+
+    ctx.provide('connection', {
+      requestRejection(httpReq: IncomingMessage) {
+        return httpReq.headers['x-apsis-token'] === 'ok' ? undefined : 401
+      },
+    } as never)
+    ctx.provide('webServer', {
+      register(spec: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+        routes.set(spec.path, spec.handler)
+        return () => {
+          routes.delete(spec.path)
+        }
+      },
+    } as never)
+
+    ctx.plugin(ApsisCoreInfra, {
+      storageDir: join(dshHome, 'infra'),
+      yieldCooldownMs: 0,
+    })
+    ctx.plugin(ApsisMemory, {
+      enabled: true,
+      memoryRootDir: join(dshHome, 'memory'),
+      externalIndexRootDir: join(dshHome, 'cache', 'memory-index'),
+      externalModelsCacheDir: join(dshHome, 'cache', 'models'),
+      externalTraceLogFile: join(dshHome, 'logs', 'memory-trace.jsonl'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    })
+    ctx.plugin(ApsisAgentProfile, {
+      dshHomeDir: dshHome,
+      userHomeDir: userHome,
+      defaultAgentId: 'liora',
+    })
+    await sleep(100)
+
+    const postAction = async (body: Record<string, unknown>) => {
+      const resp = await fetch(`${baseUrl}${AGENT_PROFILE_ACTIONS_PATH}`, {
+        method: 'POST',
+        headers: { 'x-apsis-token': 'ok', 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      return {
+        status: resp.status,
+        body: (await resp.json()) as Record<string, unknown>,
+      }
+    }
+
+    try {
+      const { agent } = await ctx.agents.create({
+        sessionId: SessionId('edit-e2e-1'),
+        meta: { cwd: root },
+        agentOptions: { provider: 'mock', model: 'm-1' },
+      })
+      const sid = String(agent.session.id)
+
+      // Turn 1 with text + synthetic attachment block
+      agent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [
+            { type: 'text', text: '第一轮原始提问' },
+            { type: 'file', attachment: { id: 'f-1', name: 'design.md', bytes: 120 } } as never,
+          ],
+        }),
+      )
+      await agent.whenIdle()
+
+      const turn1UserEvent = agent.session
+        .snapshotEvents()
+        .find(ev => ev.type === 'user/message')!
+      const turn1Seq = Number(turn1UserEvent.seq)
+
+      // Save a Turn 1 memory item to verify Path-A edit rolls it back synchronously
+      await ctx.apsisMemory.rememberItem({
+        agentId: 'liora',
+        sessionId: sid,
+        turnNumber: 1,
+        text: '编辑前临时记住的内容',
+      })
+      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'liora' })).toHaveLength(1)
+
+      // Path A Edit #1 on Turn 1 via HTTP
+      const edit1Resp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: `s_${sid}`,
+        targetSeq: turn1Seq,
+        text: '第一轮改写后的提问',
+      })
+      expect(edit1Resp.status).toBe(200)
+      const edit1 = edit1Resp.body.result as EditUserPromptResult
+      expect(edit1.mode).toBe('replace')
+      expect(edit1.targetSessionId).toBe(sid)
+      expect(edit1.editedPrompt).toMatchObject({
+        rootSeq: turn1Seq,
+        text: '第一轮改写后的提问',
+      })
+      expect(edit1.supersededTurns).toContain(1)
+
+      // Memory from superseded Turn 1 was rolled back synchronously
+      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'liora' })).toHaveLength(0)
+
+      await agent.whenIdle()
+      await sleep(80)
+
+      // Verify projection carries editedPrompts AND attachment survived on replacement user/message
+      const projSvc = (
+        ctx as unknown as {
+          sessionProjections: {
+            snapshot(session: Session): { values: Record<string, unknown> }
+          }
+        }
+      ).sessionProjections
+      const projVal = projSvc.snapshot(agent.session).values[TURN_VERSIONS_PROJECTION_KEY] as {
+        editedPrompts?: readonly { rootSeq: number; currentSeq: number; text: string }[]
+      }
+      expect(projVal.editedPrompts).toHaveLength(1)
+      expect(projVal.editedPrompts?.[0]).toMatchObject({
+        rootSeq: turn1Seq,
+        text: '第一轮改写后的提问',
+      })
+
+      expect(edit1.editedPrompt).toBeDefined()
+      const replacedEvent = agent.session
+        .snapshotEvents()
+        .find(ev => Number(ev.seq) === edit1.editedPrompt!.currentSeq) as SessionEvent<'user/message'>
+      expect(replacedEvent.data.content).toEqual([
+        { type: 'file', attachment: { id: 'f-1', name: 'design.md', bytes: 120 } },
+        { type: 'text', text: '第一轮改写后的提问' },
+      ])
+
+      // Path A Edit #2 (repeated edit passing original rootSeq & current expectedCurrentSeq!)
+      const edit2Resp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: sid,
+        targetSeq: turn1Seq,
+        expectedCurrentSeq: edit1.editedPrompt!.currentSeq,
+        text: '第一轮二次改写',
+      })
+      expect(edit2Resp.status).toBe(200)
+      const edit2 = edit2Resp.body.result as EditUserPromptResult
+      expect(edit2.mode).toBe('replace')
+      expect(edit2.editedPrompt).toBeDefined()
+      expect(edit2.editedPrompt!.rootSeq).toBe(turn1Seq)
+      expect(edit2.editedPrompt!.text).toBe('第一轮二次改写')
+      await agent.whenIdle()
+
+      // P2-02: Stale edit supplying superseded expectedCurrentSeq MUST be rejected with 409!
+      const staleEditResp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: sid,
+        targetSeq: turn1Seq,
+        expectedCurrentSeq: edit1.editedPrompt!.currentSeq,
+        text: '过时的覆盖尝试',
+      })
+      expect(staleEditResp.status).toBe(409)
+
+      // Now add Turn 2 and Turn 3 so Turn 1 & Turn 2 become earlier turns
+      agent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: '第二轮原始提问' }],
+        }),
+      )
+      await agent.whenIdle()
+      const turn2Seq = Number(
+        [...agent.session.snapshotEvents()].reverse().find(ev => ev.type === 'user/message')!.seq,
+      )
+
+      agent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: '第三轮提问' }],
+        }),
+      )
+      await agent.whenIdle()
+
+      // Path B Edit on Turn 2 (earlier turn -> forks at previous turn/end!)
+      const forkTurn2Resp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: sid,
+        targetSeq: turn2Seq,
+        text: '从第二轮分叉的新提问',
+      })
+      expect(forkTurn2Resp.status).toBe(200)
+      const forkTurn2 = forkTurn2Resp.body.result as EditUserPromptResult
+      expect(forkTurn2.mode).toBe('fork')
+      expect(forkTurn2.targetSessionId).not.toBe(sid)
+      expect(typeof forkTurn2.forkedFromSeq).toBe('number')
+      expect(forkCalls).toHaveLength(1)
+
+      // Path B Edit on Turn 1 (first turn -> forkBoundary is null, creates fresh child session!)
+      const forkTurn1Resp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: sid,
+        targetSeq: turn1Seq,
+        text: '从第一轮开启的全新分支',
+      })
+      expect(forkTurn1Resp.status).toBe(200)
+      const forkTurn1 = forkTurn1Resp.body.result as EditUserPromptResult
+      expect(forkTurn1.mode).toBe('fork')
+      expect(forkTurn1.targetSessionId).not.toBe(sid)
+      expect(forkTurn1.forkedFromSeq).toBeNull()
+
+      // P1-01: First-turn fork from an `incognito` source session MUST preserve `incognito` on child!
+      const { agent: incogAgent } = await ctx.agents.create({
+        sessionId: SessionId('edit-incog-src'),
+        meta: { cwd: root },
+        agentOptions: { provider: 'mock', model: 'm-1' },
+      })
+      await ctx.apsisMemory.setSessionMode(incogAgent.session, 'incognito', {
+        agentId: 'liora',
+        reason: 'explicit',
+      })
+      expect(ctx.apsisMemory.getSessionMode(incogAgent.session)).toBe('incognito')
+
+      incogAgent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: '隐私首轮提问' }],
+        }),
+      )
+      await incogAgent.whenIdle()
+      const incogSeq = Number(
+        incogAgent.session.snapshotEvents().find(ev => ev.type === 'user/message')!.seq,
+      )
+      const incogForkResp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: String(incogAgent.session.id),
+        targetSeq: incogSeq,
+        text: '改写后的隐私提问',
+        forceFork: true,
+      })
+      expect(incogForkResp.status).toBe(200)
+      const incogFork = incogForkResp.body.result as EditUserPromptResult
+      expect(incogFork.mode).toBe('fork')
+      const incogChild = ctx.agents.get(SessionId(incogFork.targetSessionId))
+      expect(incogChild).toBeDefined()
+      expect(ctx.apsisMemory.getSessionMode(incogChild!.session)).toBe('incognito')
+      await incogChild!.whenIdle()
+
+      // P1-02 + P1-05: Failed turn (no assistant reply) + reconciliation failure -> idempotent retry supersedes Turn 1!
+      const { agent: failAgent } = await ctx.agents.create({
+        sessionId: SessionId('edit-fail-turn'),
+        meta: { cwd: root },
+        agentOptions: { provider: 'mock', model: 'm-1' },
+      })
+      failAgent.session.append('turn/start', { turn: 1 } as never)
+      const failUserEv = failAgent.session.append(
+        'user/message',
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: '失败轮次原提问' }],
+        }),
+        { surfaceOp: 'append' },
+      )
+      failAgent.session.append('turn/end', { turn: 1, reason: 'error' } as never)
+
+      let failReconcileOnce = true
+      const origReconcile = ctx.apsisMemory.reconcileReplacementEvent.bind(ctx.apsisMemory)
+      const reconcileSpy = vi
+        .spyOn(ctx.apsisMemory, 'reconcileReplacementEvent')
+        .mockImplementation(async (sessionOrId, replacementEvent) => {
+          if (failReconcileOnce) {
+            failReconcileOnce = false
+            throw new Error('injected reconciliation failure')
+          }
+          return origReconcile(sessionOrId, replacementEvent)
+        })
+
+      const failAttempt1 = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: String(failAgent.session.id),
+        targetSeq: Number(failUserEv.seq),
+        text: '失败轮次改写提问',
+      })
+      expect(failAttempt1.status).toBe(500)
+      expect(reconcileSpy).toHaveBeenCalledTimes(1)
+
+      // Retry exact same edit -> idempotent recovery finishes reconciliation for Turn 1 and wakes cleanly!
+      const failAttempt2 = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: String(failAgent.session.id),
+        targetSeq: Number(failUserEv.seq),
+        text: '失败轮次改写提问',
+      })
+      expect(failAttempt2.status).toBe(200)
+      const recovered = failAttempt2.body.result as EditUserPromptResult
+      expect(recovered.mode).toBe('replace')
+      expect(recovered.supersededTurns).toContain(1)
+      expect(reconcileSpy).toHaveBeenCalledTimes(2)
+      await failAgent.whenIdle()
+    } finally {
+      await ctx.fiber.dispose()
+      await new Promise<void>(r => httpServer.close(() => r()))
+    }
+  })
+})

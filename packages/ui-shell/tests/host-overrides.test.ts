@@ -244,8 +244,8 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     expect(strippedCss).not.toMatch(/_[A-Za-z0-9]{5,}/u)
 
     // Any class selector `.foo` in host-overrides.css must be an explicitly verified global class.
-    // `md-code-block`: DSH markdown fenced code block; `xterm` / `xterm-viewport`: `@xterm/xterm` globals.
-    const allowedGlobalClasses = new Set(['md-code-block', 'xterm', 'xterm-viewport'])
+    // `md-code-block` & `md-table-wide`: DSH markdown global wrappers; `xterm` / `xterm-viewport`: `@xterm/xterm` globals.
+    const allowedGlobalClasses = new Set(['md-code-block', 'md-table-wide', 'xterm', 'xterm-viewport'])
     const unexpectedClasses: string[] = []
     for (const rule of rules) {
       for (const selector of rule.selectors) {
@@ -464,7 +464,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     const inventoryRows = parseInventoryTable(docMarkdown)
     const docIds = inventoryRows.map(row => row.id)
 
-    expect(inventoryRows.length).toBe(37)
+    expect(inventoryRows.length).toBe(38)
     expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
     expect(docIds.length).toBe(new Set(docIds).size)
 
@@ -898,8 +898,13 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'overflow-wrap': 'anywhere',
     })
 
-    // Sticky code block banners sit below the soft top scroll fade so mask never dims them (`P2-08`)
-    expect(getDeclMap('[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content])')).toMatchObject({
+    // Sticky code block banners sit below the soft top scroll fade so mask never dims them (`P2-08`),
+    // while excluding Apsis's bottom frosted fold bar (`[data-apsis-code-fold-bar]`).
+    expect(
+      getDeclMap(
+        '[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content]):not([data-apsis-code-fold-bar])',
+      ),
+    ).toMatchObject({
       top: 'var(--apsis-scroll-top-fade)',
     })
 

@@ -114,6 +114,7 @@ export {
   countCodeBlockLines,
   findCodeFoldScrollContainer,
   isCodeBlockStreaming,
+  isSingleChatCodeBlock,
   LONG_CODE_FOLD_MIN_LINES,
   type LongCodeFoldController,
   type LongCodeFoldManagerOptions,

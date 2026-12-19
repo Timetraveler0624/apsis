@@ -246,16 +246,57 @@ export interface TurnVersionRecord {
   readonly turn?: number
   /** All DSH turn numbers shadowed by this replacement, when multiple. */
   readonly supersededTurns?: readonly number[]
+  /** True when this replacement was triggered by in-place user prompt editing (`UX-3`). */
+  readonly editedPrompt?: boolean
+  /** Updated user prompt text persisted with an in-place prompt edit. */
+  readonly promptText?: string
+  /** Original append `user/message` seq of the edited prompt chain. */
+  readonly rootUserSeq?: number
+  /** Original append `user/message` ID of the edited prompt chain. */
+  readonly rootUserMessageId?: string
 }
 
-/** Wire-safe projection & `list_turn_versions` payload for trailing turn regeneration UI. */
+/** Active prompt-edit overlay keyed back to the original append user message rendered by DSH ChatView. */
+export interface EditedPromptEntry {
+  readonly rootSeq: number
+  readonly rootMessageId?: string
+  readonly currentSeq: number
+  readonly text: string
+  readonly editedAt?: string
+}
+
+/** Wire-safe projection & `list_turn_versions` payload for trailing turn regeneration & prompt-edit UI. */
 export interface TurnVersionsProjectionValue {
   readonly versions: readonly TurnVersionRecord[]
   readonly supersededTurns: readonly number[]
   readonly lastTurnHasTools: boolean
+  readonly editedPrompts?: readonly EditedPromptEntry[]
 }
 
 export type TurnVersionsListResult = TurnVersionsProjectionValue
+
+/** Input for editing a user prompt (Choice A: Path-A in-place replace on clean last turn; auto-fork otherwise). */
+export interface EditUserPromptInput {
+  readonly text: string
+  readonly targetSeq?: number
+  readonly targetMessageId?: string
+  readonly expectedCurrentSeq?: number
+  readonly forceFork?: boolean
+}
+
+/** Result returned by `editUserPrompt`. */
+export interface EditUserPromptResult {
+  readonly mode: 'replace' | 'fork'
+  readonly sessionId: string
+  readonly targetSessionId: string
+  readonly startSeq?: number
+  readonly endSeq?: number
+  readonly forkedFromSeq?: number | null
+  readonly editedPrompt?: EditedPromptEntry
+  readonly supersededTurns?: readonly number[]
+  readonly lastTurnHasTools?: boolean
+  readonly previousVersions?: readonly TurnVersionRecord[]
+}
 
 /** Result returned by `regenerateLastTurn`. */
 export interface RegenerateLastTurnResult {
@@ -515,6 +556,15 @@ export type AgentProfileClientActionRequest =
   | {
       readonly action: 'regenerate_last_turn'
       readonly sessionId: string
+    }
+  | {
+      readonly action: 'edit_user_prompt'
+      readonly sessionId: string
+      readonly text: string
+      readonly targetSeq?: number
+      readonly targetMessageId?: string
+      readonly expectedCurrentSeq?: number
+      readonly forceFork?: boolean
     }
   | {
       readonly action: 'list_turn_versions'

@@ -14,6 +14,8 @@ import type {
   CustomBundleBackupSummary,
   DeleteAgentProfileOptions,
   DeleteAgentProfileResult,
+  EditUserPromptInput,
+  EditUserPromptResult,
   GetAgentProfileResult,
   ManagedPersonaVersionDetail,
   ManagedPersonaVersionSummary,
@@ -144,6 +146,7 @@ export interface ApsisAgentProfileClientService {
     readonly cwd?: string
   }): Promise<TaskHandoffResult>
   regenerateLastTurn(sessionId: string): Promise<RegenerateLastTurnResult>
+  editUserPrompt(sessionId: string, input: EditUserPromptInput): Promise<EditUserPromptResult>
   listTurnVersions(sessionId: string): Promise<TurnVersionsListResult>
   listCustomBundleBackups(): Promise<readonly CustomBundleBackupSummary[]>
   backupCustomBundle(bundleId: string, note?: string): Promise<CustomBundleBackupSummary>
@@ -542,6 +545,18 @@ export function apply(ctx: Context): () => void {
       invokeAction<RegenerateLastTurnResult>({
         action: 'regenerate_last_turn',
         sessionId,
+      }),
+    editUserPrompt: (sessionId, input) =>
+      invokeAction<EditUserPromptResult>({
+        action: 'edit_user_prompt',
+        sessionId,
+        text: input.text,
+        ...(input.targetSeq === undefined ? {} : { targetSeq: input.targetSeq }),
+        ...(input.targetMessageId === undefined ? {} : { targetMessageId: input.targetMessageId }),
+        ...(input.expectedCurrentSeq === undefined
+          ? {}
+          : { expectedCurrentSeq: input.expectedCurrentSeq }),
+        ...(input.forceFork === undefined ? {} : { forceFork: input.forceFork }),
       }),
     listTurnVersions: sessionId =>
       invokeAction<TurnVersionsListResult>(

@@ -64,6 +64,7 @@ export {
 const MULTIPLEX_STREAM_ENDPOINT = '/api/apsis/stream'
 const MULTIPLEX_SNAPSHOT_ENDPOINT = '/api/apsis/snapshot'
 const CORE_SNAPSHOT_ENDPOINT = '/api/apsis/core-infra/snapshot'
+const COMPACTION_CLEAR_ERROR_ENDPOINT = '/api/apsis/core-infra/compaction/clear-error'
 const SETTINGS_FORM_ID = 'apsis-core-infra'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -80,6 +81,7 @@ export interface ApsisCoreInfraClientService {
    */
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
   refresh(topic?: string): Promise<void>
+  clearCompactionError(sessionId: string): Promise<void>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -232,10 +234,26 @@ export function apply(ctx: Context): () => void {
   const coreStore = getOrCreateTopicStore<ApsisCoreInfraSnapshot>('core-infra', CORE_SNAPSHOT_ENDPOINT)
   connectStream()
 
+  const clearCompactionError = async (sessionId: string): Promise<void> => {
+    const trimmed = sessionId.trim()
+    if (!trimmed) return
+    const res = await fetch(COMPACTION_CLEAR_ERROR_ENDPOINT, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: trimmed }),
+    })
+    if (!res.ok) {
+      throw new Error(`Failed to clear compaction error (${String(res.status)})`)
+    }
+    await refreshAll('core-infra')
+  }
+
   const clientService: ApsisCoreInfraClientService = {
     store: coreStore,
     topicStore: getOrCreateTopicStore,
     refresh: refreshAll,
+    clearCompactionError,
   }
   ctx.provide('apsisCoreInfraClient', clientService)
   ctx.slots.provideRoot({ hooks: { apsisCoreInfra: coreStore } })

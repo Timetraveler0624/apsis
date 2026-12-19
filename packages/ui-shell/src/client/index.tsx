@@ -54,6 +54,7 @@ import {
   registerBatch1ChatSlots,
   registerHistoryLookupToolView,
   registerStep5bChatSlots,
+  registerUx3ChatSlots,
   type ApsisTriggersSnapshotLike,
 } from './chat/index.js'
 import {
@@ -1245,8 +1246,16 @@ export function apply(ctx: ClientContextLike): void {
   // Shared persistent draft store coordinating single-chat, Home (partner × workspace), Lounge & Star Atlas (`W-10`).
   const draftStore = createApsisDraftStore()
   const onboardingControllerRef: { current: ApsisOnboardingController | null } = { current: null }
+  const openSettingsPanelRef: {
+    current: ((target?: SettingsDeepLinkTarget) => boolean) | null
+  } = { current: null }
+  const openHomeSessionRef: {
+    current: ((sessionId: string) => void | Promise<void>) | null
+  } = { current: null }
   ctx.effect(() => () => {
     onboardingControllerRef.current = null
+    openSettingsPanelRef.current = null
+    openHomeSessionRef.current = null
     draftStore.dispose()
   }, 'apsis-ui-shell: persistent draft store')
 
@@ -1635,6 +1644,8 @@ export function apply(ctx: ClientContextLike): void {
       layoutStore.setPosture('focus')
       return uiWorkspace?.openSession?.(trimmed)
     }
+    openSettingsPanelRef.current = openSettingsPanel
+    openHomeSessionRef.current = openHomeSession
     const safeGetService = <T,>(serviceName: string): T | undefined => {
       try {
         return ctx.get?.(serviceName) as T | undefined
@@ -2465,6 +2476,12 @@ export function apply(ctx: ClientContextLike): void {
       if (onboardingControllerRef.current === onboardingController) {
         onboardingControllerRef.current = null
       }
+      if (openSettingsPanelRef.current === openSettingsPanel) {
+        openSettingsPanelRef.current = null
+      }
+      if (openHomeSessionRef.current === openHomeSession) {
+        openHomeSessionRef.current = null
+      }
       onboardingController.dispose()
       liveLoungeAdapter.dispose()
       loungeDeepLink.clear()
@@ -2516,7 +2533,14 @@ export function apply(ctx: ClientContextLike): void {
     })
     const disposeStep5bSlots = registerStep5bChatSlots(ctx, resolveChatT)
     const disposeHistoryLookupToolView = registerHistoryLookupToolView(ctx, resolveChatT)
+    const disposeUx3Slots = registerUx3ChatSlots(ctx, resolveChatT, {
+      onOpenModelSettings: () => {
+        openSettingsPanelRef.current?.({ section: 'models' })
+      },
+      onOpenSession: sessionId => openHomeSessionRef.current?.(sessionId),
+    })
     return () => {
+      disposeUx3Slots()
       disposeHistoryLookupToolView()
       disposeStep5bSlots()
       disposeChatSlots()

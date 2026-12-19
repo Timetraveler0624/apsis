@@ -1311,6 +1311,7 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       // Batch 2 Track 3: `tool.call.toolview[key='session_history_lookup']` restrained history-lookup row (1 registration)
       // UX-1: `settings.onboarding` silent upstream gate (`apsis-onboarding-gate`, 1 registration)
       // UX-2: `conversation.hero.workspace` crystal-glass workspace picker takeover (1 registration, zero child slots)
+      // UX-3: compaction (2) + turn status/retry (3) + inline prompt edit chain (1) + 17 localized tool views (23 registrations)
       expect(registeredNames).toContain('main')
       expect(registeredNames).toContain('conversation.chat.markdown.fence')
       expect(registeredNames).toContain('sidebar.right.pane.tab.title')
@@ -1319,7 +1320,8 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('tool.call.toolview')
       expect(registeredNames).toContain('settings.onboarding')
       expect(registeredNames).toContain('conversation.hero.workspace')
-      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1)
+      expect(registeredNames).toContain('conversation.chat.user.before')
+      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

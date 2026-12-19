@@ -960,6 +960,9 @@ export function createApsisHeaderMemorySlot(
 export interface ApsisHeaderStatusUtilitiesProps {
   readonly web: ResolvedWebStatusView
   readonly background: ResolvedBackgroundActivityView
+  readonly memoryError?: { readonly where: string; readonly message: string } | null
+  readonly onRetryDreaming?: () => Promise<unknown> | void
+  readonly onDismissMemoryError?: () => Promise<unknown> | void
   readonly btwBranchCount?: number
   readonly btwRunning?: boolean
   readonly onOpenBtwCard?: () => void
@@ -971,6 +974,9 @@ export interface ApsisHeaderStatusUtilitiesProps {
 export function ApsisHeaderStatusUtilities({
   web,
   background,
+  memoryError = null,
+  onRetryDreaming,
+  onDismissMemoryError,
   btwBranchCount = 0,
   btwRunning = false,
   onOpenBtwCard,
@@ -980,22 +986,30 @@ export function ApsisHeaderStatusUtilities({
 }: ApsisHeaderStatusUtilitiesProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
-  const [openPanel, setOpenPanel] = useState<'web' | 'background' | null>(null)
+  const [openPanel, setOpenPanel] = useState<'web' | 'background' | 'memError' | null>(null)
+  const [retryingDream, setRetryingDream] = useState(false)
+  const [memErrActionError, setMemErrActionError] = useState<string | null>(null)
   const webAnchorRef = useRef<HTMLButtonElement | null>(null)
   const bgAnchorRef = useRef<HTMLButtonElement | null>(null)
+  const memErrAnchorRef = useRef<HTMLButtonElement | null>(null)
   const webPopoverId = useId()
   const bgPopoverId = useId()
+  const memErrPopoverId = useId()
 
   const showWeb = web.hasSnapshot
   const showBg = background.isActive
+  const showMemErr = Boolean(memoryError?.message)
+  const isDreamingError =
+    typeof memoryError?.where === 'string' && /dream/i.test(memoryError.where)
   const showBtw = btwBranchCount > 0 && Boolean(onOpenBtwCard)
   const showMinimizeAtlas = Boolean(onMinimizeToAtlas)
 
   const handleClose = useCallback(() => {
     setOpenPanel(null)
+    setMemErrActionError(null)
   }, [])
 
-  if (!showWeb && !showBg && !showBtw && !showMinimizeAtlas) {
+  if (!showWeb && !showBg && !showMemErr && !showBtw && !showMinimizeAtlas) {
     return null
   }
 
@@ -1079,6 +1093,14 @@ export function ApsisHeaderStatusUtilities({
                 <span className={`${styles.statusDot} ${styles.statusDotPulse}`} aria-hidden="true" />
                 <span>{bgLabel}</span>
               </div>
+              {background.dreamingProgress && background.dreamingProgress.total > 0 ? (
+                <div className={styles.infoLine} data-apsis-dreaming-progress="true">
+                  {t('chat.dreaming.progress', {
+                    done: background.dreamingProgress.done,
+                    total: background.dreamingProgress.total,
+                  })}
+                </div>
+              ) : null}
               <div className={styles.infoLine}>{bgTooltip}</div>
               {(background.runningTasks && background.runningTasks.length > 0) ||
               background.runningTaskLabels.length > 0 ? (
@@ -1095,6 +1117,109 @@ export function ApsisHeaderStatusUtilities({
                     ))}
                 </ul>
               ) : null}
+            </div>
+          </AnchoredPortalPopover>
+        </>
+      )}
+
+      {showMemErr && memoryError && (
+        <>
+          <button
+            ref={memErrAnchorRef}
+            type="button"
+            className={`${styles.utilBtn} ${styles.utilBtnDanger}`}
+            data-apsis-memory-error-pill="true"
+            data-apsis-memory-error-kind={isDreamingError ? 'dreaming' : 'general'}
+            aria-haspopup="dialog"
+            aria-expanded={openPanel === 'memError'}
+            aria-controls={openPanel === 'memError' ? memErrPopoverId : undefined}
+            title={memoryError.message}
+            onClick={() => {
+              setMemErrActionError(null)
+              setOpenPanel(cur => (cur === 'memError' ? null : 'memError'))
+            }}
+          >
+            <span className={`${styles.statusDot} ${styles.statusDotDanger}`} aria-hidden="true" />
+            <span>
+              {isDreamingError ? t('chat.dreaming.errorPill') : t('chat.memory.errorPill')}
+            </span>
+          </button>
+
+          <AnchoredPortalPopover
+            open={openPanel === 'memError'}
+            anchorRef={memErrAnchorRef}
+            align="end"
+            id={memErrPopoverId}
+            role="dialog"
+            ariaLabel={isDreamingError ? t('chat.dreaming.errorTitle') : t('chat.memory.errorTitle')}
+            onClose={handleClose}
+          >
+            <div className={styles.infoBlock}>
+              <div className={styles.infoHeader}>
+                <span className={`${styles.statusDot} ${styles.statusDotDanger}`} aria-hidden="true" />
+                <span>
+                  {isDreamingError ? t('chat.dreaming.errorTitle') : t('chat.memory.errorTitle')}
+                </span>
+              </div>
+              <div className={styles.infoLine}>{memoryError.message}</div>
+              {memErrActionError ? (
+                <div className={styles.infoWarn} role="alert">
+                  {memErrActionError}
+                </div>
+              ) : null}
+              <div className={styles.infoActionsRow}>
+                {isDreamingError && onRetryDreaming ? (
+                  <button
+                    type="button"
+                    className={styles.infoActionBtn}
+                    data-apsis-dreaming-retry="true"
+                    disabled={retryingDream}
+                    onClick={() => {
+                      setRetryingDream(true)
+                      setMemErrActionError(null)
+                      void Promise.resolve(onRetryDreaming())
+                        .then(() => {
+                          handleClose()
+                        })
+                        .catch(err => {
+                          setMemErrActionError(
+                            err instanceof Error && err.message.trim().length > 0
+                              ? err.message
+                              : t('chat.memory.actionFailed'),
+                          )
+                        })
+                        .finally(() => {
+                          setRetryingDream(false)
+                        })
+                    }}
+                  >
+                    {t('chat.dreaming.retry')}
+                  </button>
+                ) : null}
+                {onDismissMemoryError ? (
+                  <button
+                    type="button"
+                    className={styles.infoActionBtn}
+                    data-apsis-memory-error-dismiss="true"
+                    onClick={() => {
+                      setMemErrActionError(null)
+                      void Promise.resolve(onDismissMemoryError())
+                        .then(() => {
+                          handleClose()
+                        })
+                        .catch(err => {
+                          setMemErrActionError(
+                            err instanceof Error && err.message.trim().length > 0
+                              ? err.message
+                              : t('chat.memory.actionFailed'),
+                          )
+                        })
+                    }}
+                  >
+                    {t('chat.dreaming.dismiss')}
+                  </button>
+                ) : null}
+              </div>
             </div>
           </AnchoredPortalPopover>
         </>
@@ -1241,10 +1366,32 @@ export function createApsisHeaderUtilitiesSlot(
       deps.onMinimizeToAtlas(sessionId)
     }, [canMinimizeToAtlas, sessionId])
 
+    const memoryError = memorySnapshot?.lastError ?? null
+    const isDreamingError =
+      typeof memoryError?.where === 'string' && /dream/i.test(memoryError.where)
+
+    const handleRetryDreaming = useCallback(async () => {
+      const mem = deps.getClients().memory
+      if (!mem) return
+      const runTargetAgentId =
+        typeof memoryError?.where === 'string'
+          ? /agent:([a-zA-Z0-9_-]+)/.exec(memoryError.where)?.[1] ?? agentId ?? undefined
+          : agentId ?? undefined
+      await mem.runDreaming?.(runTargetAgentId)
+      await mem.clearLastError?.()
+    }, [agentId, memoryError?.where])
+
+    const handleDismissMemoryError = useCallback(async () => {
+      await deps.getClients().memory?.clearLastError?.()
+    }, [])
+
     return (
       <ApsisHeaderStatusUtilities
         web={web}
         background={background}
+        memoryError={memoryError}
+        onRetryDreaming={memoryError && isDreamingError ? handleRetryDreaming : undefined}
+        onDismissMemoryError={memoryError ? handleDismissMemoryError : undefined}
         btwBranchCount={btwBranches.length}
         btwRunning={btwRunning}
         onOpenBtwCard={btwBranches.length > 0 ? handleOpenBtw : undefined}

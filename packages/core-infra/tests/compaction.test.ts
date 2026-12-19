@@ -1,9 +1,14 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context, type Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import { SessionSeq, type EpochHeader, type Session } from '@deepseek-ai/dsh-session'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import { describe, expect, it, vi } from 'vitest'
+import ApsisCoreInfra, { CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH } from '../src/index.js'
 import {
   AdaptivePressureConfigError,
   ApsisCompactionEngine,
@@ -595,5 +600,261 @@ describe('ApsisCompactionEngine Live Threshold Hot-Update & Preset Compatibility
     ).rejects.toThrow(/Cannot switch to prov-128k\/target-128k/)
 
     await ctx.fiber.dispose()
+  })
+})
+
+describe('Live Compaction Telemetry & Clear-Error Route (UX-3)', () => {
+  it('tracks live activeSessions, records & clears compaction errors over HTTP, reacts to session/event, and cleans up on agent/disposed', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'apsis-compaction-telemetry-'))
+    const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const httpServer = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const handler = routes.get(url.pathname)
+      if (!handler) {
+        res.writeHead(404).end()
+        return
+      }
+      handler(req, res)
+    })
+    await new Promise<void>(r => httpServer.listen(0, '127.0.0.1', r))
+    const port = (httpServer.address() as { port: number }).port
+    const baseUrl = `http://127.0.0.1:${String(port)}`
+
+    const ctx = new Context()
+    ctx.provide('connection', {
+      requestRejection(req: IncomingMessage) {
+        return req.headers['x-apsis-token'] === 'ok' ? undefined : 401
+      },
+    } as never)
+    ctx.provide('webServer', {
+      register(spec: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+        routes.set(spec.path, spec.handler)
+        return () => {
+          routes.delete(spec.path)
+        }
+      },
+    } as never)
+
+    try {
+      ctx.plugin(ApsisCoreInfra, {
+        storageDir: join(tmpDir, 'infra'),
+        yieldCooldownMs: 0,
+      })
+      await new Promise(r => setTimeout(r, 60))
+
+      const svc = (
+        ctx as unknown as {
+          apsisCoreInfra: {
+            getSnapshot(): {
+              compaction: {
+                activeSessions?: Record<string, { trigger: string; startedAt: number }>
+                lastErrors?: Record<string, { trigger: string; message: string; at: number }>
+              }
+            }
+            reportCompactionStart(sessionId: string, trigger: 'pressure' | 'manual' | 'context-overflow' | 'model-switch'): void
+            reportCompactionEnd(
+              sessionId: string,
+              errorMessage?: string,
+              trigger?: 'pressure' | 'manual' | 'context-overflow' | 'model-switch',
+            ): void
+            clearCompactionError(sessionId: string): void
+          }
+        }
+      ).apsisCoreInfra
+
+      // 1. Live start -> activeSessions populated
+      svc.reportCompactionStart('s_sess-1', 'pressure')
+      expect(svc.getSnapshot().compaction.activeSessions?.['sess-1']).toMatchObject({
+        trigger: 'pressure',
+      })
+
+      // 2. End with error -> activeSessions cleared, lastErrors populated
+      svc.reportCompactionEnd('sess-1', 'context summarization timed out', 'pressure')
+      expect(svc.getSnapshot().compaction.activeSessions?.['sess-1']).toBeUndefined()
+      expect(svc.getSnapshot().compaction.lastErrors?.['sess-1']).toMatchObject({
+        trigger: 'pressure',
+        message: 'context summarization timed out',
+      })
+
+      // 3. Unauthorized HTTP clear-error fails closed (401)
+      const unauthRes = await fetch(`${baseUrl}${CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: 'sess-1' }),
+      })
+      expect(unauthRes.status).toBe(401)
+      expect(svc.getSnapshot().compaction.lastErrors?.['sess-1']).toBeDefined()
+
+      // 4. Authorized HTTP clear-error clears lastErrors entry
+      const okRes = await fetch(`${baseUrl}${CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-apsis-token': 'ok' },
+        body: JSON.stringify({ sessionId: 's_sess-1' }),
+      })
+      expect(okRes.status).toBe(200)
+      expect(svc.getSnapshot().compaction.lastErrors?.['sess-1']).toBeUndefined()
+
+      // 5. DSH session/event compaction/start & compaction/end update live map automatically
+      ctx.emit(
+        'session/event' as never,
+        { id: 'sess-manual' } as never,
+        { type: 'compaction/start', data: { reason: 'manual' } } as never,
+      )
+      expect(svc.getSnapshot().compaction.activeSessions?.['sess-manual']?.trigger).toBe('manual')
+      ctx.emit(
+        'session/event' as never,
+        { id: 'sess-manual' } as never,
+        { type: 'compaction/end', data: {} } as never,
+      )
+      expect(svc.getSnapshot().compaction.activeSessions?.['sess-manual']).toBeUndefined()
+
+      // 6. agent/disposed cleans up stale activeSessions entry cleanly
+      svc.reportCompactionStart('sess-gone', 'context-overflow')
+      svc.reportCompactionEnd('sess-gone', 'boom', 'context-overflow')
+      svc.reportCompactionStart('sess-gone', 'pressure')
+      expect(svc.getSnapshot().compaction.activeSessions?.['sess-gone']).toBeDefined()
+      ctx.emit('agent/disposed' as never, { agent: { session: { id: 'sess-gone' } } } as never)
+      expect(svc.getSnapshot().compaction.activeSessions?.['sess-gone']).toBeUndefined()
+      expect(svc.getSnapshot().compaction.lastErrors?.['sess-gone']?.message).toBe('boom')
+    } finally {
+      await ctx.fiber.dispose()
+      await new Promise<void>(r => httpServer.close(() => r()))
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('reports start/end around actual adaptive compaction and skips reporting when under threshold', async () => {
+    const ctx = new Context()
+    const reportStart = vi.fn()
+    const reportEnd = vi.fn()
+    let measuredTotal = 10_000
+    let shouldFailCompact = false
+
+    ctx.provide('llm', {
+      resolveModelInfo: async () => ({
+        context: { contextWindow: 100_000 },
+        defaultMaxTokens: 8_192,
+      }),
+    } as never)
+    ctx.provide('tokenMeter', {
+      measure: () => ({
+        totalTokens: measuredTotal,
+        nodes: [
+          { seq: SessionSeq(0), tokens: Math.floor(measuredTotal * 0.4), heuristicTokens: Math.floor(measuredTotal * 0.4) },
+          { seq: SessionSeq(1), tokens: Math.floor(measuredTotal * 0.35), heuristicTokens: Math.floor(measuredTotal * 0.35) },
+          { seq: SessionSeq(2), tokens: Math.floor(measuredTotal * 0.25), heuristicTokens: Math.floor(measuredTotal * 0.25) },
+        ],
+      }),
+    } as never)
+    ctx.provide('sessions', {} as never)
+    ctx.provide('apsisCoreInfra', {
+      getAutoCompactionThresholdRatio: () => 0.3,
+      reportCompactionStart: reportStart,
+      reportCompactionEnd: reportEnd,
+    } as never)
+
+    const engine = new ApsisCompactionEngine(ctx, {})
+    const { agent } = createFakeAgentAndMeter({
+      provider: 'mock',
+      model: 'm-100k',
+      nodes: [
+        { seq: SessionSeq(0), type: 'user/message', tokens: 4_000 },
+        { seq: SessionSeq(1), type: 'assistant/message', tokens: 3_500 },
+        { seq: SessionSeq(2), type: 'user/message', tokens: 2_500 },
+      ],
+    })
+    const compactRegionSpy = vi
+      .spyOn(engine as unknown as { compactRegion: (...args: unknown[]) => Promise<CompactionResult> }, 'compactRegion')
+      .mockImplementation(async () => {
+        if (shouldFailCompact) throw new Error('summary upstream error')
+        measuredTotal = 12_000
+        return {
+          compacted: true,
+          summarySeq: SessionSeq(99),
+          compactedCount: 2,
+          retainedCount: 1,
+        } as unknown as CompactionResult
+      })
+
+    // Under threshold -> NO telemetry emitted
+    const underRes = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal)
+    expect(underRes).toBeNull()
+    expect(reportStart).not.toHaveBeenCalled()
+    expect(reportEnd).not.toHaveBeenCalled()
+
+    // Over threshold -> reports start & clean end
+    measuredTotal = 60_000
+    const overRes = await engine.compactIfNeeded(agent, 'pressure', new AbortController().signal)
+    expect(overRes).not.toBeNull()
+    expect(compactRegionSpy).toHaveBeenCalledTimes(1)
+    expect(reportStart).toHaveBeenCalledWith(String(agent.session.id), 'pressure')
+    expect(reportEnd).toHaveBeenCalledWith(String(agent.session.id), undefined, 'pressure')
+
+    // Failure -> reports error message
+    measuredTotal = 60_000
+    shouldFailCompact = true
+    await expect(
+      engine.compactIfNeeded(agent, 'pressure', new AbortController().signal),
+    ).rejects.toThrow('summary upstream error')
+    expect(reportEnd).toHaveBeenLastCalledWith(
+      String(agent.session.id),
+      'summary upstream error',
+      'pressure',
+    )
+
+    await ctx.fiber.dispose()
+  })
+
+  it('P2-04 & P3-02: preserves engine trigger ownership across inner host compaction events, sanitizes/truncates errors, and reports real clear boolean', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-core-infra-telemetry-'))
+    try {
+      const ctx = new Context()
+      const { default: ApsisCoreInfra } = await import('../src/index.js')
+      ctx.plugin(ApsisCoreInfra, {
+        storageDir: join(root, 'infra'),
+        yieldCooldownMs: 0,
+      })
+      await new Promise(r => setTimeout(r, 30))
+
+      const infra = ctx.apsisCoreInfra
+      const sid = 'sess-telemetry-owner'
+      const fakeSession = { id: sid } as never
+
+      // 1. Engine starts a `pressure` compaction
+      infra.reportCompactionStart(sid, 'pressure')
+      expect(infra.getSnapshot().compaction?.activeSessions?.[sid]?.trigger).toBe('pressure')
+
+      // 2. Host emits inner `compaction/start` (no trigger field) & `compaction/end` while engine still owns it
+      ctx.emit('session/event' as never, fakeSession, {
+        type: 'compaction/start',
+        data: { compactionId: 'c1', turn: 2 },
+      } as never)
+      expect(infra.getSnapshot().compaction?.activeSessions?.[sid]?.trigger).toBe('pressure')
+
+      ctx.emit('session/event' as never, fakeSession, {
+        type: 'compaction/end',
+        data: { compactionId: 'c1', turn: 2 },
+      } as never)
+      // Must STILL remain active as `pressure` until engine itself settles!
+      expect(infra.getSnapshot().compaction?.activeSessions?.[sid]?.trigger).toBe('pressure')
+
+      // 3. Engine ends with an overlong DSH-branded error -> sanitized & capped at <=240 chars
+      const longMsg = `Failed inside dsh web / DSH host: ${'x'.repeat(300)}`
+      infra.reportCompactionEnd(sid, longMsg, 'pressure')
+      expect(infra.getSnapshot().compaction?.activeSessions?.[sid]).toBeUndefined()
+      const errEntry = infra.getSnapshot().compaction?.lastErrors?.[sid]
+      expect(errEntry).toBeDefined()
+      expect(errEntry!.trigger).toBe('pressure')
+      expect(errEntry!.message.length).toBeLessThanOrEqual(240)
+      expect(errEntry!.message).not.toMatch(/\bDSH\b|dsh web/i)
+
+      // 4. clearCompactionError returns true when clearing existing error, false when already absent
+      expect(infra.clearCompactionError(sid)).toBe(true)
+      expect(infra.clearCompactionError(sid)).toBe(false)
+
+      await ctx.fiber.dispose()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

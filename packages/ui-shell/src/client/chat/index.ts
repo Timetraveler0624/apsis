@@ -24,6 +24,7 @@ export {
   resetSessionMemorySyncForTest,
   resolveBackgroundActivityView,
   resolveSessionAgentView,
+  resolveSessionCompactionState,
   resolveSessionMemoryView,
   resolveWebStatusView,
   selectBtwBranch,
@@ -204,7 +205,10 @@ export {
   createApsisComposerFxBridge,
   createApsisInputAttachSlot,
   findTrailingSendButton,
+  type ComposerDraftBridgeDeps,
+  type ComposerModelSetupGate,
   type ComposerSlotRuntimeProps,
+  type ComposerStreamingControlsDeps,
   type InputSlotInputSnapshotLike,
   type InputSlotSessionSnapshotLike,
 } from './ComposerFxBridge.js'
@@ -216,11 +220,75 @@ export {
   registerBatch1ChatSlots,
   registerHistoryLookupToolView,
   registerStep5bChatSlots,
+  registerUx3ChatSlots,
   type Batch1ChatSlotContextLike,
   type Batch1SlotRegisterOptions,
   type Batch1SlotRegistryLike,
+  type RegisterUx3ChatSlotsOptions,
   type ResolveShellTranslate,
 } from './register-chat-slots.js'
+
+export {
+  ApsisCompactionRow,
+  createApsisCompactionNodeSlot,
+  humanizeCompactionOutcomeText,
+  type ApsisCompactionNodeSlotProps,
+  type ApsisCompactionRowProps,
+  type CompactionSummaryNodeDataLike,
+  type ManualCompactionNodeDataLike,
+} from './ApsisCompactionNode.js'
+
+export {
+  classifyTurnError,
+  createApsisModelRetryNodeSlot,
+  createApsisTurnErrorNodeSlot,
+  createApsisTurnMaxTokensNodeSlot,
+  sanitizeApsisDiagnosticText,
+  type ApsisModelRetrySlotProps,
+  type ApsisTurnErrorSlotProps,
+  type ApsisTurnMaxTokensSlotProps,
+  type ApsisTurnStatusActionDeps,
+  type ClassifiedTurnError,
+  type ModelRetryNodeDataLike,
+  type TurnErrorCategory,
+  type TurnErrorNodeDataLike,
+  type TurnMaxTokensNodeDataLike,
+  type TurnRecoveryContext,
+  type TurnStatusChatNodeLike,
+  type TurnStatusChatSnapshotLike,
+} from './ApsisTurnStatusNodes.js'
+
+export {
+  APSIS_LOCALIZED_TOOL_NAMES,
+  createApsisLocalizedToolViewSlot,
+  LOCALIZED_TOOL_SPECS,
+  type ApsisLocalizedToolViewProps,
+  type GenericToolBlockLike,
+} from './ApsisToolRows.js'
+
+export {
+  ApsisConnectionBanner,
+  type ApsisConnectionBannerProps,
+  type HostConnectionHandleLike,
+  type HostConnectionStateLike,
+} from './ApsisConnectionBanner.js'
+
+export {
+  ApsisEditPromptView,
+  createApsisEditPromptSlot,
+  extractTextFromUserContent,
+  isEditableUserSource,
+  isTrailingOrdinaryUserMessage,
+  matchEditedPromptForNode,
+  NATIVE_COPY_HIDDEN_DOM_ATTR,
+  normalizeEditedPromptsPayload,
+  PROMPT_HIDDEN_DOM_ATTR,
+  type ApsisEditPromptViewProps,
+  type EditPromptChatNodeLike,
+  type EditPromptChatSnapshotLike,
+  type EditPromptSlotFactoryDeps,
+  type EditPromptSlotRuntimeProps,
+} from './ApsisEditPromptAction.js'
 
 export {
   ApsisHistoryLookupRow,

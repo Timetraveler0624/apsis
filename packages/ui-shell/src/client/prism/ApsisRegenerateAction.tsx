@@ -25,8 +25,25 @@ export const REGENERATE_TOOL_TURN_FORBIDDEN_CODE = 'APSIS_REGENERATE_TOOL_TURN_F
 /** DOM attribute stamped onto superseded assistant flow rows (100% cleaned on unmount/dispose). */
 export const SUPERSEDED_TURN_DOM_ATTR = 'data-apsis-superseded-turn'
 
-const SUPERSEDED_FLOW_KINDS = ['assistant-step', 'turn-process', 'turn-tail'] as const
+const SUPERSEDED_FLOW_KINDS = [
+  'assistant-step',
+  'turn-process',
+  'turn-tail',
+  'turn-error',
+  'turn-max-tokens',
+  'model-retry',
+] as const
 const CHAT_FLOW_CONTAINER_SELECTOR = '[data-slot="conversation.chat.flow"], [data-chat-flow]'
+
+const SAFE_READ_ONLY_TOOL_NAMES = new Set([
+  'memory_search',
+  'memory_read_origin',
+  'session_history_lookup',
+])
+
+function isSafeReadOnlyToolName(name: unknown): boolean {
+  return typeof name === 'string' && SAFE_READ_ONLY_TOOL_NAMES.has(name.trim())
+}
 
 const TOOL_NODE_KINDS = new Set([
   'tool',
@@ -53,6 +70,7 @@ const TOOL_BLOCK_KINDS = new Set([
 export interface RegenerateChatBlockLike {
   readonly kind?: string
   readonly type?: string
+  readonly name?: string
 }
 
 export interface RegenerateChatNodeLike {
@@ -61,6 +79,8 @@ export interface RegenerateChatNodeLike {
   readonly location?: { readonly kind?: string; readonly turn?: number }
   readonly data?: {
     readonly turn?: number
+    readonly name?: string
+    readonly toolName?: string
     readonly messageId?: string
     readonly toolCallCount?: number
     readonly hasTools?: boolean
@@ -116,17 +136,22 @@ function collectVersionSupersededTurns(
   return out
 }
 
+function isDisplayableAssistantVersion(entry: ApsisTurnVersionEntryExtended): boolean {
+  return typeof entry.assistantText === 'string' && entry.assistantText.trim().length > 0
+}
+
 /**
  * Normalizes either a bare `ApsisTurnVersionEntryLike[]` array or a structured
  * `TurnVersionsProjectionLike` / wrapped RPC payload into a uniform shape.
  */
 export function normalizeTurnVersionsPayload(raw: unknown): NormalizedTurnVersionsPayload {
   if (Array.isArray(raw)) {
-    const versions = raw.filter(
+    const rawVersions = raw.filter(
       (item): item is ApsisTurnVersionEntryExtended =>
         Boolean(item) && typeof item === 'object' && typeof (item as { version?: unknown }).version === 'number',
     )
-    const supersededTurns = collectUniqueTurnNumbers(collectVersionSupersededTurns(versions))
+    const supersededTurns = collectUniqueTurnNumbers(collectVersionSupersededTurns(rawVersions))
+    const versions = rawVersions.filter(isDisplayableAssistantVersion)
     return { versions, supersededTurns, lastTurnHasTools: false }
   }
 
@@ -140,14 +165,15 @@ export function normalizeTurnVersionsPayload(raw: unknown): NormalizedTurnVersio
     : Array.isArray(rec.previousVersions)
       ? rec.previousVersions
       : []
-  const versions = listRaw.filter(
+  const rawVersions = listRaw.filter(
     (item): item is ApsisTurnVersionEntryExtended =>
       Boolean(item) && typeof item === 'object' && typeof (item as { version?: unknown }).version === 'number',
   )
   const supersededTurns = collectUniqueTurnNumbers([
     ...(Array.isArray(rec.supersededTurns) ? rec.supersededTurns : []),
-    ...collectVersionSupersededTurns(versions),
+    ...collectVersionSupersededTurns(rawVersions),
   ])
+  const versions = rawVersions.filter(isDisplayableAssistantVersion)
 
   return {
     versions,
@@ -244,8 +270,10 @@ export function isMessageInLastTurn(
 }
 
 /**
- * Inspects the latest turn in a `ChatSnapshot` to detect whether any tool calls
- * or tool steps were executed (H7 frontend gating complementing backend 409 check).
+ * Inspects the latest turn in a `ChatSnapshot` to detect whether any side-effectful tool calls
+ * or tool steps were executed (H7 + UX-3 frontend gating complementing backend 409 check).
+ * Pure read-only internal memory/history lookups (`memory_search`, `memory_read_origin`,
+ * `session_history_lookup`) are allowed when all observed tool calls in the turn are whitelisted.
  */
 export function hasToolStepsInLastTurn(
   snapshot: RegenerateChatSnapshotLike | null | undefined,
@@ -254,28 +282,38 @@ export function hasToolStepsInLastTurn(
   if (lastTurn === undefined) return false
 
   const nodes = getNodesForTurn(snapshot, lastTurn)
+  let sawAnyExplicitToolNodeOrBlock = false
+  let turnProcessReportsTools = false
+
   for (const node of nodes) {
     if (typeof node.kind === 'string' && TOOL_NODE_KINDS.has(node.kind)) {
-      return true
+      sawAnyExplicitToolNodeOrBlock = true
+      const toolName = node.data?.toolName ?? node.data?.name
+      if (!isSafeReadOnlyToolName(toolName)) {
+        return true
+      }
     }
     if (node.kind === 'turn-process') {
       if (
         (typeof node.data?.toolCallCount === 'number' && node.data.toolCallCount > 0) ||
         node.data?.hasTools === true
       ) {
-        return true
+        turnProcessReportsTools = true
       }
     }
     if (Array.isArray(node.data?.blocks)) {
       for (const block of node.data.blocks) {
         const blockKind = (block.kind ?? block.type ?? '').toLowerCase()
         if (TOOL_BLOCK_KINDS.has(blockKind)) {
-          return true
+          sawAnyExplicitToolNodeOrBlock = true
+          if (!isSafeReadOnlyToolName(block.name)) {
+            return true
+          }
         }
       }
     }
   }
-  return false
+  return turnProcessReportsTools && !sawAnyExplicitToolNodeOrBlock
 }
 
 /**
@@ -545,7 +583,11 @@ export function ApsisRegenerateAction({
     }
   }, [])
 
-  const versions = localVersions ?? externalVersions
+  const allVersions = localVersions ?? externalVersions
+  const versions = useMemo(
+    () => allVersions.filter(isDisplayableAssistantVersion),
+    [allVersions],
+  )
   const totalVersions = versions.length + 1
   const latestIndex = totalVersions - 1
 
@@ -554,9 +596,9 @@ export function ApsisRegenerateAction({
       collectUniqueTurnNumbers([
         ...externalSupersededTurns,
         ...localSupersededTurns,
-        ...collectVersionSupersededTurns(versions),
+        ...collectVersionSupersededTurns(allVersions),
       ]),
-    [externalSupersededTurns, localSupersededTurns, versions],
+    [externalSupersededTurns, localSupersededTurns, allVersions],
   )
   const supersededKey = effectiveSupersededTurns.join(',')
 

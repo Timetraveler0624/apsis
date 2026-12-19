@@ -821,13 +821,32 @@ export class ApsisCompactionEngine extends BasicCompactionEngine {
     })
   }
 
+  private getCoreInfra(): ApsisCoreInfraService | undefined {
+    return (
+      this.ctx as unknown as {
+        get(key: 'apsisCoreInfra'): ApsisCoreInfraService | undefined
+      }
+    ).get('apsisCoreInfra')
+  }
+
   override async compactIfNeeded(
     agent: Agent,
     trigger: CompactionTrigger,
     signal: AbortSignal,
   ): Promise<CompactionResult | null> {
     if (trigger === 'context-overflow') {
-      return super.compactIfNeeded(agent, trigger, signal)
+      const coreInfra = this.getCoreInfra()
+      const sid = String(agent.session.id)
+      coreInfra?.reportCompactionStart?.(sid, 'context-overflow')
+      try {
+        const res = await super.compactIfNeeded(agent, trigger, signal)
+        coreInfra?.reportCompactionEnd?.(sid, undefined, 'context-overflow')
+        return res
+      } catch (err: unknown) {
+        const message = !signal.aborted ? (err instanceof Error ? err.message : String(err)) : undefined
+        coreInfra?.reportCompactionEnd?.(sid, message, 'context-overflow')
+        throw err
+      }
     }
     const header = agent.session.requestHeader()
     if (header === undefined || routedTarget(agent.session) === undefined) return null
@@ -869,36 +888,55 @@ export class ApsisCompactionEngine extends BasicCompactionEngine {
     }
     if (measurement.totalTokens < spec.thresholdTokens) return null
 
+    const triggerKind = requireWithinCapacity ? 'model-switch' : 'pressure'
+    const coreInfra = this.getCoreInfra()
+    const sid = String(agent.session.id)
+    let startedTelemetry = false
     let result: CompactionResult | null = null
-    for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
-      const range = selectAdaptiveCompactableRange(agent.session, measurement, spec.retainTokens)
-      if (range === null) {
-        if (!requireWithinCapacity) {
-          if (result === null) return null
-          if (measurement.totalTokens < spec.pressureBudgetTokens) return result
-        } else if (measurement.totalTokens < spec.pressureBudgetTokens) {
-          // Model-switch admission gates on actual usable target capacity (`pressureBudgetTokens`),
-          // not on the proactive 30% auto-compaction threshold.
-          return result
+    try {
+      for (let attempt = 0; attempt <= spec.compactionRetries; attempt += 1) {
+        const range = selectAdaptiveCompactableRange(agent.session, measurement, spec.retainTokens)
+        if (range === null) {
+          if (!requireWithinCapacity) {
+            if (result === null) return null
+            if (measurement.totalTokens < spec.pressureBudgetTokens) return result
+          } else if (measurement.totalTokens < spec.pressureBudgetTokens) {
+            // Model-switch admission gates on actual usable target capacity (`pressureBudgetTokens`),
+            // not on the proactive 30% auto-compaction threshold.
+            return result
+          }
+          throw new Error(
+            `no safe compaction range can reduce context below ${requireWithinCapacity ? 'target model capacity' : 'threshold'} ` +
+              `(${String(measurement.totalTokens)} estimated tokens >= ${String(requireWithinCapacity ? spec.pressureBudgetTokens : spec.thresholdTokens)})`,
+          )
         }
-        throw new Error(
-          `no safe compaction range can reduce context below ${requireWithinCapacity ? 'target model capacity' : 'threshold'} ` +
-            `(${String(measurement.totalTokens)} estimated tokens >= ${String(requireWithinCapacity ? spec.pressureBudgetTokens : spec.thresholdTokens)})`,
-        )
+        if (!startedTelemetry) {
+          startedTelemetry = true
+          coreInfra?.reportCompactionStart?.(sid, triggerKind)
+        }
+        result = await this.compactRegion(range.start, range.end, agent, signal)
+        measurement = meter.measure(agent.session, header)
+        if (measurement.totalTokens < spec.thresholdTokens) return result
       }
-      result = await this.compactRegion(range.start, range.end, agent, signal)
-      measurement = meter.measure(agent.session, header)
-      if (measurement.totalTokens < spec.thresholdTokens) return result
-    }
 
-    if (measurement.totalTokens < spec.pressureBudgetTokens) {
-      return result
-    }
+      if (measurement.totalTokens < spec.pressureBudgetTokens) {
+        return result
+      }
 
-    throw new Error(
-      `compaction still above ${requireWithinCapacity ? 'target model capacity' : 'threshold'} after ${String(spec.compactionRetries + 1)} compaction attempts ` +
-        `(${String(measurement.totalTokens)} estimated tokens >= ${String(requireWithinCapacity ? spec.pressureBudgetTokens : spec.thresholdTokens)})`,
-    )
+      throw new Error(
+        `compaction still above ${requireWithinCapacity ? 'target model capacity' : 'threshold'} after ${String(spec.compactionRetries + 1)} compaction attempts ` +
+          `(${String(measurement.totalTokens)} estimated tokens >= ${String(requireWithinCapacity ? spec.pressureBudgetTokens : spec.thresholdTokens)})`,
+      )
+    } catch (err: unknown) {
+      const message = !signal.aborted ? (err instanceof Error ? err.message : String(err)) : undefined
+      coreInfra?.reportCompactionEnd?.(sid, message, triggerKind)
+      startedTelemetry = false
+      throw err
+    } finally {
+      if (startedTelemetry) {
+        coreInfra?.reportCompactionEnd?.(sid, undefined, triggerKind)
+      }
+    }
   }
 }
 

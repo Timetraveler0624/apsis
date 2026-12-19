@@ -321,6 +321,31 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   background: var(--apsis-table-row-hover);
 }
 
+/* UX-3: Keep wide (>=4-col) Markdown tables strictly inside the 704px reading column with quiet horizontal scroll
+ * (`ui-chat/src/client/chat/AssistantMarkdown.module.css:41-59`). */
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] .md-table-wide {
+  width: 100%;
+  max-width: 100%;
+  margin-left: 0;
+  padding-left: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--apsis-scrollbar) transparent;
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] .md-table-wide::-webkit-scrollbar {
+  height: var(--apsis-scrollbar-size);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] .md-table-wide::-webkit-scrollbar-thumb {
+  background: var(--apsis-scrollbar);
+  border-radius: var(--apsis-radius-full);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] .md-table-wide::-webkit-scrollbar-thumb:hover {
+  background: var(--apsis-scrollbar-hover);
+}
+
 /* 11. Right-seated zero-decoration frameless user & steering messages (right-aligned block,
  *     left-aligned multiline text, no bubble box) plus 1px attachment chips (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`,
  *     `MessageItem.module.css:3-21, 355-375`, `UserContent.tsx:22-58`,
@@ -381,9 +406,16 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   box-shadow: var(--apsis-code-block-ring);
 }
 
-[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content]) {
+[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content]):not([data-apsis-code-fold-bar]) {
   background: transparent;
   top: var(--apsis-scroll-top-fade);
+}
+
+[data-apsis-root-shell] .md-code-block [data-code-block-content][data-apsis-code-content-folded='true'] {
+  display: block;
+  position: relative;
+  max-height: var(--apsis-code-fold-max-h);
+  overflow: hidden;
 }
 
 [data-apsis-root-shell] .md-code-block [data-code-block-banner] {
@@ -408,7 +440,7 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 [data-apsis-root-shell] .md-code-block [data-code-block-banner] button {
   padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
   border-radius: var(--apsis-radius-xs);
-  color: var(--apsis-text-muted);
+  color: var(--apsis-text-dim);
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     color var(--apsis-dur-fast) var(--apsis-ease-out);
@@ -420,6 +452,7 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] .md-code-block [data-code-block-content] pre {
+  background: transparent !important;
   padding: var(--apsis-code-block-pad);
   font-family: var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono);
   font-size: var(--apsis-type-code);
@@ -533,7 +566,10 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   [data-turn-process-member],
   [data-step-process],
   [data-variant='think'],
-  [data-tool]
+  [data-tool],
+  [data-sample='bash'],
+  [data-chat-flow-kind='command'],
+  [data-chat-flow-kind='system-prompt']
 ) {
   --dsh-content-font-size: var(--apsis-type-sm);
   --dsh-content-font-size-secondary: var(--apsis-type-sm);
@@ -611,7 +647,8 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-variant='think'],
-[data-apsis-root-shell] [data-tool] {
+[data-apsis-root-shell] [data-tool],
+[data-apsis-root-shell] [data-sample='bash'] {
   background: transparent;
   border: none;
   box-shadow: none;
@@ -626,7 +663,7 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   height: auto;
 }
 
-[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row] {
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool], [data-sample='bash'], [data-chat-flow-kind='command'], [data-chat-flow-kind='system-prompt']) [data-disclosure-row] {
   box-sizing: border-box;
   min-height: var(--apsis-disclosure-header-h);
   height: auto;
@@ -641,16 +678,16 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
     color var(--apsis-dur-fast) var(--apsis-ease-out);
 }
 
-[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row] span {
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool], [data-sample='bash'], [data-chat-flow-kind='command'], [data-chat-flow-kind='system-prompt']) [data-disclosure-row] span {
   line-height: var(--apsis-leading-ui);
 }
 
-[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row][data-expandable]:hover {
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool], [data-sample='bash'], [data-chat-flow-kind='command'], [data-chat-flow-kind='system-prompt']) [data-disclosure-row][data-expandable]:hover {
   background: var(--apsis-hover);
   color: var(--apsis-text-dim);
 }
 
-[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row]:focus-visible {
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool], [data-sample='bash'], [data-chat-flow-kind='command'], [data-chat-flow-kind='system-prompt']) [data-disclosure-row]:focus-visible {
   outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
   outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
 }
@@ -1135,9 +1172,12 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   display: none;
 }
 
-/* 24. Hide superseded assistant turns replaced by Path-A regeneration so only the latest version renders in-flow
- *     while previous versions stay accessible inside the turn-tail `< 1 / N >` version pager. */
-[data-apsis-root-shell] [data-apsis-superseded-turn='true'] {
+/* 24. Hide superseded assistant turns replaced by Path-A regeneration / prompt editing, hide
+ *     native pre-edit user bubble text while Apsis renders an edited prompt or inline prompt editor,
+ *     and hide native pre-edit copy trigger when Apsis provides the authoritative edited copy action. */
+[data-apsis-root-shell] [data-apsis-superseded-turn='true'],
+[data-apsis-root-shell] [data-apsis-prompt-hidden='true'],
+[data-apsis-root-shell] [data-apsis-native-copy-hidden='true'] {
   display: none;
 }
 
@@ -1984,4 +2024,178 @@ body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane]
   [data-apsis-root-shell] [data-apsis-page-shell-body='true'] [data-natural][data-compact]::before {
     background: var(--apsis-surface-2);
   }
+}
+
+/* 35. UX-3 Single-Chat Defrosting & 1px Hairline Unification:
+ *     Removes opaque `--dsw-alias-bg-layer-1` / `--dsw-specific-input-major` / `--dsw-alias-bg-base`
+ *     slabs and `0.5px` borders across single-chat tool rows (`BashRow`, `SkillRow`, `PresentRow`,
+ *     `AskQuestionCard`, `QuestionToolRow`, `ToolDetails`, `ToolCallTree`, `GenericCommandCard`,
+ *     `SystemPromptRow`), turn deliverables (`ChangedFiles`, `PlanCard`, `ScheduleTurnCard`),
+ *     composer takeovers (`ApprovalCard`, `QuestionComposer`, `QueueDock`, `PlanReviewPanel`),
+ *     composer attachment chips, back-to-bottom / load-older controls, and file `DropOverlay`. */
+[data-apsis-root-shell] [data-sample='bash'] > div:not([data-disclosure-row]),
+[data-apsis-root-shell] [data-tool='skill'] [data-open] > section,
+[data-apsis-root-shell] [data-tool='present'] pre,
+[data-apsis-root-shell] [data-chat-flow-kind='command'] [data-open] > div:not([data-disclosure-header]),
+[data-apsis-root-shell] [data-chat-flow-kind='system-prompt'] [data-open] > div:not([data-disclosure-header]) {
+  background: var(--apsis-tool-veil-bg);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-sm);
+  box-shadow: none;
+}
+
+[data-apsis-root-shell] [data-tool] [data-open] dl,
+[data-apsis-root-shell] [data-tool] [data-open] li + li,
+[data-apsis-root-shell] [data-subcalls] {
+  border-width: var(--apsis-line-width);
+  border-color: var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-tool] [data-question-reply] {
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-sm);
+}
+
+[data-apsis-root-shell] [data-changed-files] {
+  --changes-fill: var(--apsis-fill-1);
+  --changes-hover: var(--apsis-hover);
+  background: var(--apsis-glass-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-lg);
+  box-shadow: var(--apsis-glass-elevation);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-changed-files] {
+    background: var(--apsis-surface-1);
+  }
+}
+
+[data-apsis-root-shell] [data-changed-files] ul {
+  border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-changed-files] > button > span:first-child {
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  background: var(--apsis-fill-2);
+}
+
+[data-apsis-root-shell] [data-plan-card],
+[data-apsis-root-shell] [data-schedule-turn-card] {
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-lg);
+}
+
+[data-apsis-root-shell] [data-approval-key] > div,
+[data-apsis-root-shell] [data-question-key] > div,
+[data-apsis-root-shell] [data-plan-review-key] > div,
+[data-apsis-root-shell] [data-queue-dock] {
+  background: var(--apsis-glass-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-xl);
+  box-shadow: var(--apsis-glass-elevation);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-approval-key] > div,
+  [data-apsis-root-shell] [data-question-key] > div,
+  [data-apsis-root-shell] [data-plan-review-key] > div,
+  [data-apsis-root-shell] [data-queue-dock] {
+    background: var(--apsis-surface-1);
+  }
+}
+
+[data-apsis-root-shell] [data-approval-key] > div {
+  box-shadow: var(--apsis-warn-ring), var(--apsis-glass-elevation);
+}
+
+[data-apsis-root-shell] [data-approval-key] > div > div:first-child {
+  background: var(--apsis-warn-fill);
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  color: var(--apsis-warn);
+}
+
+[data-apsis-root-shell] [data-approval-scroll]:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+[data-apsis-root-shell] [data-apsis-approval-kbd='true'] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-inline-start: var(--apsis-space-1);
+  padding: 0 var(--apsis-space-1);
+  border-radius: var(--apsis-radius-xs);
+  background: var(--apsis-fill-2);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  font-family: var(--apsis-font-mono);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-ui);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-apsis-approval-extra='true'] {
+  margin-top: var(--apsis-space-2);
+  padding: var(--apsis-space-2) var(--apsis-space-3);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  font-family: var(--apsis-font-mono);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-snug);
+  color: var(--apsis-text-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+[data-apsis-root-shell] [data-composer-card] [data-slot='conversation.input.attachments'] > div > div {
+  border-width: var(--apsis-line-width);
+  border-color: var(--apsis-line-2);
+  background: var(--apsis-fill-2);
+  border-radius: var(--apsis-radius-md);
+}
+
+[data-apsis-root-shell] [data-chat-history] button {
+  background: var(--apsis-fill-2);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-dim);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-chat-history] button:hover:not(:disabled) {
+  background: var(--apsis-fill-3);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-conversation-scroll] {
+  --dsw-alias-button-floating-fill: var(--apsis-disclosure-sticky-bg);
+  --dsw-alias-button-floating-hover: var(--apsis-fill-3);
+}
+
+/* Harmonize DSH body-portaled file DropOverlay (`ui-attachment/src/DropOverlay.tsx`) into Apsis crystal glass */
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(1) {
+  fill: var(--apsis-fill-3);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(2) {
+  fill: var(--apsis-surface-2);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(3) {
+  fill: var(--apsis-warm);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] path,
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] circle {
+  stroke: var(--apsis-text-strong);
 }

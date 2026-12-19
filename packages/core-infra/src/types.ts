@@ -183,11 +183,28 @@ export interface UsageRecordsPage {
   readonly records: readonly UsageRecord[]
 }
 
+export type CompactionTriggerKind = 'pressure' | 'context-overflow' | 'model-switch' | 'manual'
+
+export interface CompactionActivityEntry {
+  readonly sessionId: string
+  readonly trigger: CompactionTriggerKind
+  readonly startedAt: number
+}
+
+export interface CompactionErrorEntry {
+  readonly sessionId: string
+  readonly trigger: CompactionTriggerKind
+  readonly at: number
+  readonly message: string
+}
+
 export interface CompactionConfigSnapshot {
   readonly autoThresholdRatio: number
   readonly defaultThresholdRatio: number
   readonly minThresholdRatio: number
   readonly maxThresholdRatio: number
+  readonly activeSessions?: Readonly<Record<string, CompactionActivityEntry>>
+  readonly lastErrors?: Readonly<Record<string, CompactionErrorEntry>>
 }
 
 export interface ApsisCoreInfraSnapshot {

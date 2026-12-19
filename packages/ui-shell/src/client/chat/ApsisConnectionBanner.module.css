@@ -1,0 +1,71 @@
+@layer apsis-base {
+  .banner {
+    position: fixed;
+    top: var(--apsis-space-3);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: var(--apsis-z-toast);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-lounge-overlay-fill);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow: var(--apsis-warn-ring), var(--apsis-shadow-float);
+    color: var(--apsis-text-strong);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    pointer-events: auto;
+    -webkit-app-region: no-drag;
+  }
+
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+    .banner {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  .bannerDanger {
+    box-shadow: var(--apsis-danger-ring), var(--apsis-shadow-float);
+  }
+
+  .dot {
+    width: var(--apsis-step-dot);
+    height: var(--apsis-step-dot);
+    border-radius: var(--apsis-radius-full);
+    flex: none;
+    background: var(--apsis-warn);
+  }
+
+  .dotDanger {
+    background: var(--apsis-danger);
+  }
+
+  .reconnectBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-strong);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    cursor: pointer;
+    transition: background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .reconnectBtn:hover {
+    background: var(--apsis-fill-3);
+  }
+
+  .reconnectBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+}

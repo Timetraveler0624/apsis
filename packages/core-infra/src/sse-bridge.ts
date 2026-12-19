@@ -1,6 +1,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
-import { enforceApsisAuth, enforceApsisMethod, sendApsisJson } from './http-action.js'
+import {
+  ApsisHttpError,
+  enforceApsisAuth,
+  enforceApsisJsonContentType,
+  enforceApsisMethod,
+  readBoundedJsonBody,
+  sendApsisJson,
+} from './http-action.js'
 import type {
   ApsisCoreInfraSnapshot,
   ApsisMultiplexSseFrame,
@@ -12,6 +19,7 @@ export const APSIS_MULTIPLEX_STREAM_PATH = '/api/apsis/stream'
 export const APSIS_MULTIPLEX_SNAPSHOT_PATH = '/api/apsis/snapshot'
 export const CORE_INFRA_SNAPSHOT_PATH = '/api/apsis/core-infra/snapshot'
 export const CORE_INFRA_USAGE_RECORDS_PATH = '/api/apsis/core-infra/usage-records'
+export const CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH = '/api/apsis/core-infra/compaction/clear-error'
 
 export interface ApsisStreamHub {
   /**
@@ -36,6 +44,7 @@ export interface MountCoreInfraWebRoutesOptions {
   readonly webServer: WebServer
   readonly getCoreSnapshot: () => ApsisCoreInfraSnapshot
   readonly getUsageRecordsPage: (offset: number, limit: number) => UsageRecordsPage
+  readonly clearCompactionError?: (sessionId: string) => boolean | void
   readonly rejectUnauthorized: (req: IncomingMessage) => number | undefined
   /** Stream push coalesce window in milliseconds. @default 150 */
   readonly throttleMs?: number
@@ -50,7 +59,8 @@ export interface MountCoreInfraWebRoutesOptions {
 export function mountCoreInfraWebRoutes(
   options: MountCoreInfraWebRoutesOptions,
 ): CoreInfraWebBridgeHandle {
-  const { webServer, getCoreSnapshot, getUsageRecordsPage, rejectUnauthorized } = options
+  const { webServer, getCoreSnapshot, getUsageRecordsPage, clearCompactionError, rejectUnauthorized } =
+    options
   const throttleMs = Math.max(20, options.throttleMs ?? 150)
 
   const topics = new Map<string, RegisteredTopic>()
@@ -266,6 +276,38 @@ export function mountCoreInfraWebRoutes(
     },
   })
 
+  const unregisterClearCompactionError = webServer.register({
+    kind: 'exact',
+    path: CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH,
+    handler(req, res) {
+      void (async () => {
+        if (!enforceAuth(req, res)) return
+        if (!enforceApsisMethod(req, res, 'POST')) return
+        if (!enforceApsisJsonContentType(req, res)) return
+        try {
+          const parsed = (await readBoundedJsonBody(req, 4096)) as { readonly sessionId?: unknown }
+          const sid = typeof parsed?.sessionId === 'string' ? parsed.sessionId.trim() : ''
+          if (!sid) {
+            sendJson(res, 400, { ok: false, code: 'APSIS_BAD_REQUEST', error: 'sessionId is required' })
+            return
+          }
+          if (!clearCompactionError) {
+            sendJson(res, 503, { ok: false, code: 'APSIS_UNAVAILABLE', error: 'Compaction error clearing is unavailable' })
+            return
+          }
+          const cleared = clearCompactionError(sid)
+          sendJson(res, 200, { ok: true, cleared: cleared !== false })
+        } catch (err) {
+          if (err instanceof ApsisHttpError) {
+            sendJson(res, err.statusCode, { ok: false, code: err.code, error: err.message })
+            return
+          }
+          sendJson(res, 500, { ok: false, code: 'APSIS_INTERNAL_ERROR', error: 'Internal server error' })
+        }
+      })()
+    },
+  })
+
   return {
     registerTopic,
     publishTopic,
@@ -291,6 +333,7 @@ export function mountCoreInfraWebRoutes(
       unregisterMultiplexSnapshot()
       unregisterCoreSnapshot()
       unregisterUsageRecords()
+      unregisterClearCompactionError()
     },
   }
 }

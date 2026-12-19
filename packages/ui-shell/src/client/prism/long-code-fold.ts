@@ -172,11 +172,31 @@ interface MountedFoldRecord {
   folded: boolean
 }
 
+/**
+ * Returns true strictly for `.md-code-block` nodes inside a completed single-chat
+ * assistant flow (never Lounge, document previews, or settings/page shells).
+ */
+export function isSingleChatCodeBlock(blockEl: Element): boolean {
+  if (typeof blockEl.closest !== 'function') return false
+  if (
+    blockEl.closest(
+      '[data-apsis-lounge], [data-apsis-page-shell-body], [data-document-markdown], [data-textpreview-body]',
+    ) !== null
+  ) {
+    return false
+  }
+  return (
+    blockEl.closest('[data-chat-flow-kind="assistant-step"], [data-chat-flow]') !== null
+  )
+}
+
 export interface LongCodeFoldManagerOptions {
   /** Minimum lines required to attach manual folding. Default: `48`. */
   readonly minLines?: number
   /** Whether newly discovered qualifying code blocks start collapsed. Default: `false` (manual opt-in fold). */
   readonly defaultFolded?: boolean
+  /** Optional predicate narrowing which qualifying blocks start collapsed when `defaultFolded` is true. */
+  readonly shouldDefaultFold?: (blockEl: Element) => boolean
   /** Optional explicit scroll container for scrollTop compensation. */
   readonly scrollContainer?: HTMLElement | null
   /** Optional bilingual translator (defaults to `createShellTranslator()`). */
@@ -206,6 +226,7 @@ export function attachLongCodeFoldManager(
 ): LongCodeFoldController {
   const minLines = Math.max(1, Math.floor(options.minLines ?? LONG_CODE_FOLD_MIN_LINES))
   const defaultFolded = Boolean(options.defaultFolded)
+  const shouldDefaultFold = options.shouldDefaultFold
   const t = options.t ?? createShellTranslator()
 
   const records = new Map<HTMLElement, MountedFoldRecord>()
@@ -337,6 +358,7 @@ export function attachLongCodeFoldManager(
     fadeEl.setAttribute('data-apsis-code-fold-fade', 'true')
     fadeEl.setAttribute('aria-hidden', 'true')
 
+    const initialFolded = defaultFolded && (shouldDefaultFold ? shouldDefaultFold(blockEl) : true)
     const record: MountedFoldRecord = {
       blockEl,
       contentEl,
@@ -344,7 +366,7 @@ export function attachLongCodeFoldManager(
       btnEl,
       fadeEl,
       lineCount: lines,
-      folded: defaultFolded,
+      folded: initialFolded,
       onClick: () => {
         toggleRecordWithCompensation(record, !record.folded)
       },
@@ -534,7 +556,7 @@ export function attachLongCodeFoldManager(
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ['data-streaming', 'aria-busy'],
+      attributeFilter: ['data-streaming', 'aria-busy', 'data-chat-running'],
     })
   }
 

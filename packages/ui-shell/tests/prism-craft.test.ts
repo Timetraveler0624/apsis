@@ -2614,6 +2614,21 @@ describe('5b. long-code-fold.ts: >=48-line manual sticky folding, scroll compens
       expect(longBlock.content.querySelector('[data-apsis-code-fold-fade="true"]')).toBeNull()
       expect(longBlock.block.hasAttribute('data-apsis-code-fold-enhanced')).toBe(false)
       expect(longBlock.block.hasAttribute('data-apsis-code-folded')).toBe(false)
+
+      // UX-3: defaultFolded=true starts completed >=48-line blocks folded and expands on click
+      const foldedMgr = attachLongCodeFoldManager(scrollPort as unknown as Element, {
+        scrollContainer: scrollPort as unknown as HTMLElement,
+        defaultFolded: true,
+        t: tZh,
+      })
+      expect(longBlock.block.getAttribute('data-apsis-code-folded')).toBe('true')
+      expect(longBlock.content.getAttribute('data-apsis-code-content-folded')).toBe('true')
+      const expandBtn = longBlock.block.querySelector('[data-apsis-code-fold-toggle="true"]')!
+      expect(expandBtn.textContent).toBe(tZh('code.fold.expand', { lines: 56 }))
+      expandBtn.click()
+      expect(longBlock.block.getAttribute('data-apsis-code-folded')).toBe('false')
+      expect(longBlock.content.getAttribute('data-apsis-code-content-folded')).toBeNull()
+      foldedMgr.dispose()
     })
   })
 

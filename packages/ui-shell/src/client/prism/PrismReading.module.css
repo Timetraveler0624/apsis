@@ -14,6 +14,7 @@
 @layer apsis-base {
   /* ≥48-line long code block manual sticky folding (keeps .md-code-block overflow intact for native sticky banner) */
   .codeContentFolded {
+    display: block;
     position: relative;
     max-height: var(--apsis-code-fold-max-h);
     overflow: hidden;
@@ -39,9 +40,17 @@
     align-items: center;
     justify-content: center;
     padding: var(--apsis-space-1) var(--apsis-space-3);
-    background: var(--apsis-surface-2);
+    background: var(--apsis-disclosure-sticky-bg);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
     border-radius: 0 0 var(--apsis-code-block-radius) var(--apsis-code-block-radius);
+  }
+
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+    .codeFoldBar {
+      background: var(--apsis-surface-2);
+    }
   }
 
   .codeFoldBtn {

@@ -33,6 +33,18 @@ import {
   createApsisHistoryLookupToolViewSlot,
   SESSION_HISTORY_LOOKUP_TOOL_NAME,
 } from './HistoryLookupToolRow.js'
+import { createApsisCompactionNodeSlot } from './ApsisCompactionNode.js'
+import {
+  createApsisModelRetryNodeSlot,
+  createApsisTurnErrorNodeSlot,
+  createApsisTurnMaxTokensNodeSlot,
+  type TurnRecoveryContext,
+} from './ApsisTurnStatusNodes.js'
+import {
+  APSIS_LOCALIZED_TOOL_NAMES,
+  createApsisLocalizedToolViewSlot,
+} from './ApsisToolRows.js'
+import { createApsisEditPromptSlot, isEditableUserSource } from './ApsisEditPromptAction.js'
 import {
   registerBtwInputTrigger,
   type BtwInputTriggerContextLike,
@@ -45,6 +57,7 @@ export interface Batch1SlotRegisterOptions {
   readonly order?: number
   readonly priority?: number
   readonly locale?: string
+  readonly select?: (owner: never) => unknown
 }
 
 export interface Batch1SlotRegistryLike {
@@ -277,6 +290,41 @@ export const BATCH1_CHAT_SLOT_NAMES = Object.freeze([
  *
  * @returns A single idempotent `dispose()` function unregistering all entries in reverse order.
  */
+interface HostSessionFaceLike {
+  prompt?(
+    content: readonly unknown[],
+    mode: 'queue' | 'steer',
+  ): Promise<{ readonly ok?: boolean } | unknown>
+  command?(commandLine: string): Promise<unknown>
+  executeCommand?(commandLine: string): Promise<unknown>
+  cancel?(): Promise<unknown>
+}
+
+function getHostSessionFace(
+  ctx: Batch1ChatSlotContextLike,
+  sessionId: string,
+): HostSessionFaceLike | undefined {
+  const sessionsCarrier = ctx as unknown as {
+    get?(
+      key: string,
+    ): { binding?(sid: string): { readonly session?: unknown } | undefined } | undefined
+    sessions?: { binding?(sid: string): { readonly session?: unknown } | undefined }
+  }
+  const svc = sessionsCarrier.sessions ?? sessionsCarrier.get?.('sessions')
+  const binding = svc?.binding?.(sessionId)
+  return binding?.session as HostSessionFaceLike | undefined
+}
+
+function getHostStopSequenceMs(ctx: Batch1ChatSlotContextLike): number {
+  const shortcutsCarrier = ctx as unknown as {
+    get?(key: string): { readonly stopSequenceMs?: unknown } | undefined
+    shortcuts?: { readonly stopSequenceMs?: unknown }
+  }
+  const shortcuts = shortcutsCarrier.shortcuts ?? shortcutsCarrier.get?.('shortcuts')
+  const raw = shortcuts?.stopSequenceMs
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 500
+}
+
 export function registerBatch1ChatSlots(
   ctx: Batch1ChatSlotContextLike,
   resolveT: ResolveShellTranslate,
@@ -302,7 +350,7 @@ export function registerBatch1ChatSlots(
   const ApsisHeroMemoryQuickRowSlot = createApsisWindowSillHeroOptionsSlot(headerDeps)
   const ApsisSidebarBrandMarkSlot = createApsisSidebarBrandMarkSlot()
   const ApsisSidebarBrandNameSlot = createApsisSidebarBrandNameSlot()
-  const ApsisTurnProcessSlot = createApsisTurnProcessSlot(resolveT)
+  const ApsisTurnProcessSlot = createApsisTurnProcessSlot(resolveT, { hooks, getClients })
   const ApsisContextNodeSlot = createApsisContextNodeSlot(resolveT, {
     getMemoryClient: () => getClients().memory,
     hooks,
@@ -314,6 +362,21 @@ export function registerBatch1ChatSlots(
       ? { draftStore: options.draftStore, ctx, hooks }
       : undefined,
     options?.modelSetupGate,
+    {
+      onStopSession: async sessionId => {
+        const session = getHostSessionFace(ctx, sessionId)
+        if (typeof session?.cancel !== 'function') {
+          throw new Error(resolveT()('chat.composer.stopFailed'))
+        }
+        const res = (await session.cancel()) as
+          | { readonly ok?: boolean; readonly error?: { readonly message?: string } }
+          | undefined
+        if (res && res.ok === false) {
+          throw new Error(res.error?.message || resolveT()('chat.composer.stopFailed'))
+        }
+      },
+      getStopSequenceMs: () => getHostStopSequenceMs(ctx),
+    },
   )
 
   const registerLeaf = (
@@ -527,5 +590,244 @@ export function registerHistoryLookupToolView(
     if (disposed) return
     disposed = true
     dispose()
+  }
+}
+
+export interface RegisterUx3ChatSlotsOptions {
+  readonly onOpenModelSettings?: () => void
+  readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+}
+
+/**
+ * Registers all UX-3 single-chat leaf slots cleanly with ZERO declared child slots:
+ *   1. `compaction` & `manual-compaction` (`conversation.chat.node`)
+ *   2. `turn-error`, `turn-max-tokens`, `model-retry` (`conversation.chat.node`)
+ *   3. Inline prompt editing (`conversation.chat.user.before`, chain priority 50 — yields to Liveshare)
+ *   4. 17 localized `tool.call.toolview` renderers (`APSIS_LOCALIZED_TOOL_NAMES`)
+ */
+export function registerUx3ChatSlots(
+  ctx: Batch1ChatSlotContextLike,
+  resolveT: ResolveShellTranslate,
+  options?: RegisterUx3ChatSlotsOptions,
+): () => void {
+  const getClients = () => readApsisClients(ctx)
+
+  const assertPromptOk = (
+    res: unknown,
+    fallbackMsg: string,
+  ): void => {
+    if (!res || typeof res !== 'object') return
+    const rec = res as {
+      readonly ok?: boolean
+      readonly error?: { readonly message?: string }
+    }
+    if (rec.ok === false) {
+      throw new Error(rec.error?.message || fallbackMsg)
+    }
+  }
+
+  const assertCommandOk = (res: unknown, fallbackMsg: string): void => {
+    if (!res || typeof res !== 'object') return
+    const rec = res as {
+      readonly ok?: boolean
+      readonly matched?: boolean
+      readonly error?: { readonly message?: string }
+      readonly result?: { readonly kind?: string; readonly text?: string }
+      readonly value?: {
+        readonly matched?: boolean
+        readonly result?: { readonly kind?: string; readonly text?: string }
+      }
+    }
+    if (rec.ok === false) {
+      throw new Error(rec.error?.message || fallbackMsg)
+    }
+    if (rec.matched === false || rec.value?.matched === false) {
+      throw new Error(fallbackMsg)
+    }
+    const outcome = rec.value?.result ?? rec.result
+    if (outcome?.kind === 'error') {
+      throw new Error(outcome.text || fallbackMsg)
+    }
+  }
+
+  const retrySessionTurn = async (recovery: TurnRecoveryContext): Promise<void> => {
+    const t = resolveT()
+    const { sessionId, canContinueFromProjection, hasAssistantReplyInTurn, userPromptSeq, userPromptText } =
+      recovery
+    const session = getHostSessionFace(ctx, sessionId)
+
+    // 1. Only use DSH empty-queue continuation when `conversationContinuation` projection authorizes it.
+    // Never automatically double-send a second mutation after an uncertain transport failure.
+    if (canContinueFromProjection && typeof session?.prompt === 'function') {
+      const res = await session.prompt([], 'queue')
+      assertPromptOk(res, t('chat.error.generic'))
+      return
+    }
+
+    const agentProfile = getClients().agentProfile
+
+    // 2. When this turn already has a finalized assistant reply, regenerate it in place.
+    if (hasAssistantReplyInTurn && typeof agentProfile?.regenerateLastTurn === 'function') {
+      await agentProfile.regenerateLastTurn(sessionId)
+      return
+    }
+
+    // 3. For failed turns with no assistant reply (e.g. AUTH / INTERRUPTED / CONTEXT_OVERFLOW),
+    // re-submit the failed turn's user prompt in place so the failed turn is cleanly superseded.
+    if (
+      typeof userPromptSeq === 'number' &&
+      typeof userPromptText === 'string' &&
+      userPromptText.trim().length > 0 &&
+      typeof agentProfile?.editUserPrompt === 'function'
+    ) {
+      await agentProfile.editUserPrompt(sessionId, {
+        targetSeq: userPromptSeq,
+        expectedCurrentSeq: userPromptSeq,
+        text: userPromptText,
+      })
+      return
+    }
+
+    throw new Error(t('chat.error.noRetryableTarget'))
+  }
+
+  const continueSessionTurn = async (recovery: TurnRecoveryContext): Promise<void> => {
+    const t = resolveT()
+    const session = getHostSessionFace(ctx, recovery.sessionId)
+    if (typeof session?.prompt !== 'function') {
+      throw new Error(t('chat.error.generic'))
+    }
+    // Max-tokens continuation always submits a single explicit continuation text turn
+    // (never sends an unsupported empty prompt first).
+    const res = await session.prompt(
+      [{ type: 'text', text: t('chat.error.continueBtn') }],
+      'queue',
+    )
+    assertPromptOk(res, t('chat.error.generic'))
+  }
+
+  const compactAndRetryTurn = async (recovery: TurnRecoveryContext): Promise<void> => {
+    const t = resolveT()
+    const compactFailedMsg = t('chat.error.compactFailed')
+    const session = getHostSessionFace(ctx, recovery.sessionId)
+    if (typeof session?.command === 'function') {
+      const res = await session.command('/compact')
+      assertCommandOk(res, compactFailedMsg)
+    } else if (typeof session?.executeCommand === 'function') {
+      const res = await session.executeCommand('/compact')
+      assertCommandOk(res, compactFailedMsg)
+    } else {
+      throw new Error(compactFailedMsg)
+    }
+    await retrySessionTurn(recovery)
+  }
+
+  const ApsisCompactionSlot = createApsisCompactionNodeSlot(resolveT)
+  const turnStatusDeps = {
+    resolveT,
+    onRetryTurn: retrySessionTurn,
+    onContinueTurn: continueSessionTurn,
+    onCompactAndRetry: compactAndRetryTurn,
+    ...(options?.onOpenModelSettings ? { onOpenModelSettings: options.onOpenModelSettings } : {}),
+  }
+  const ApsisTurnErrorSlot = createApsisTurnErrorNodeSlot(turnStatusDeps)
+  const ApsisTurnMaxTokensSlot = createApsisTurnMaxTokensNodeSlot(turnStatusDeps)
+  const ApsisModelRetrySlot = createApsisModelRetryNodeSlot(resolveT)
+  const ApsisEditPromptSlot = createApsisEditPromptSlot({
+    getClients,
+    resolveT,
+    ...(options?.onOpenSession ? { onOpenSession: options.onOpenSession } : {}),
+  })
+
+  const registerLeaf = (
+    slotOptions: Batch1SlotRegisterOptions,
+    component: (props: never) => ReactNode,
+  ): (() => void) => {
+    const doRegister = (): (() => void) => ctx.slots.register(slotOptions, component)
+    return typeof ctx.slots.inject === 'function'
+      ? ctx.slots.inject(slotOptions.name, doRegister)
+      : doRegister()
+  }
+
+  const disposers: Array<() => void> = [
+    registerLeaf(
+      {
+        name: 'conversation.chat.node',
+        key: 'compaction',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisCompactionSlot as (props: never) => ReactNode,
+    ),
+    registerLeaf(
+      {
+        name: 'conversation.chat.node',
+        key: 'manual-compaction',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisCompactionSlot as (props: never) => ReactNode,
+    ),
+    registerLeaf(
+      {
+        name: 'conversation.chat.node',
+        key: 'turn-error',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisTurnErrorSlot as (props: never) => ReactNode,
+    ),
+    registerLeaf(
+      {
+        name: 'conversation.chat.node',
+        key: 'turn-max-tokens',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisTurnMaxTokensSlot as (props: never) => ReactNode,
+    ),
+    registerLeaf(
+      {
+        name: 'conversation.chat.node',
+        key: 'model-retry',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisModelRetrySlot as (props: never) => ReactNode,
+    ),
+    registerLeaf(
+      {
+        name: 'conversation.chat.user.before',
+        priority: 50,
+        locale: APSIS_SHELL_LOCALE_NS,
+        select: ((owner: { readonly kind?: string; readonly source?: unknown }) => {
+          if (owner?.kind !== 'user') return null
+          if (!isEditableUserSource(owner.source)) return null
+          return { apsisEditable: true }
+        }) as (owner: never) => unknown,
+      },
+      ApsisEditPromptSlot as (props: never) => ReactNode,
+    ),
+    ...APSIS_LOCALIZED_TOOL_NAMES.map(toolName =>
+      registerLeaf(
+        {
+          name: 'tool.call.toolview',
+          key: toolName,
+          priority: -10,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        createApsisLocalizedToolViewSlot(toolName, resolveT) as (props: never) => ReactNode,
+      ),
+    ),
+  ]
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      disposers[i]?.()
+    }
+    disposers.length = 0
   }
 }

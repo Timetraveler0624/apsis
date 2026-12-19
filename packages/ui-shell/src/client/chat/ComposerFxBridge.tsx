@@ -180,6 +180,30 @@ export interface ComposerDraftBridgeDeps {
   readonly hooks?: ApsisStoreHooks
 }
 
+export interface ComposerStreamingControlsDeps {
+  readonly onStopSession?: (sessionId: string) => void | Promise<void>
+  readonly getStopSequenceMs?: () => number
+}
+
+const STOP_SQUARE_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="currentColor"
+    className={styles.companionStopIcon}
+    aria-hidden="true"
+  >
+    <rect x="3.5" y="3.5" width="9" height="9" rx="2.2" />
+  </svg>
+)
+
+const DOUBLE_ESC_EXCLUDED_ANCESTORS =
+  '[data-approval-key], [data-question-key], [data-plan-review-key], [data-apsis-edit-prompt-editor], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], iframe, .xterm, [inert]'
+const PENDING_INTERACTION_SELECTOR =
+  '[data-approval-key], [data-question-key], [data-plan-review-key]'
+const DEFAULT_STOP_SEQUENCE_MS = 500
+const DOUBLE_ESC_HINT_GRACE_MS = 120
+const COMPANION_STOP_ERROR_MS = 2400
+
 // ---------------------------------------------------------------------------
 // 1. ApsisInputAttachSlot (`conversation.input.left`, id: 'apsis-attach-menu')
 // ---------------------------------------------------------------------------
@@ -561,7 +585,11 @@ function sameNativeSendBtnState(a: NativeSendBtnState, b: NativeSendBtnState): b
 export function findTrailingSendButton(
   anchor: HTMLElement | null,
   card: HTMLElement,
-): { readonly trailingRoot: HTMLElement | null; readonly sendBtn: HTMLButtonElement | null } {
+): {
+  readonly trailingRoot: HTMLElement | null
+  readonly sendBtn: HTMLButtonElement | null
+  readonly hasNativeCompanionStop: boolean
+} {
   let trailingRoot: HTMLElement | null = null
   let cur: HTMLElement | null = anchor?.parentElement ?? null
 
@@ -577,7 +605,7 @@ export function findTrailingSendButton(
   }
 
   if (!trailingRoot || typeof trailingRoot.querySelectorAll !== 'function') {
-    return { trailingRoot, sendBtn: null }
+    return { trailingRoot, sendBtn: null, hasNativeCompanionStop: false }
   }
 
   const rawCandidates = Array.from(
@@ -587,7 +615,18 @@ export function findTrailingSendButton(
     btn => typeof btn.closest !== 'function' || btn.closest(EXCLUDED_SEND_ANCESTORS) === null,
   )
   const sendBtn = filtered.length > 0 ? (filtered[filtered.length - 1] ?? null) : null
-  return { trailingRoot, sendBtn }
+
+  const nativeStopCandidates = Array.from(
+    trailingRoot.querySelectorAll<HTMLButtonElement>('button:not([aria-busy])'),
+  ).filter(
+    btn =>
+      btn !== sendBtn &&
+      (typeof btn.closest !== 'function' || btn.closest(EXCLUDED_SEND_ANCESTORS) === null) &&
+      btn.querySelector('rect') !== null,
+  )
+  const hasNativeCompanionStop = nativeStopCandidates.length > 0
+
+  return { trailingRoot, sendBtn, hasNativeCompanionStop }
 }
 
 interface DraftSyncHostSessionsSnapshot {
@@ -857,6 +896,7 @@ export function createApsisComposerFxBridge(
   resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
   draftDeps?: ComposerDraftBridgeDeps,
   modelSetupGate?: ComposerModelSetupGate,
+  streamingControls?: ComposerStreamingControlsDeps,
 ): (props: ComposerSlotRuntimeProps) => ReactNode {
   function ApsisComposerFxBridgeInner(props: ComposerSlotRuntimeProps): ReactNode {
     const t = resolveT(props.t)
@@ -874,12 +914,21 @@ export function createApsisComposerFxBridge(
     const [sendProxyHost, setSendProxyHost] = useState<HTMLSpanElement | null>(null)
     const [modelTriggerBtn, setModelTriggerBtn] = useState<HTMLButtonElement | null>(null)
     const [nativeBtnState, setNativeBtnState] = useState<NativeSendBtnState>(DEFAULT_NATIVE_BTN_STATE)
+    const [hasNativeCompanionStop, setHasNativeCompanionStop] = useState(false)
     const [waitingForMemory, setWaitingForMemory] = useState(false)
+    const [stoppingCompanion, setStoppingCompanion] = useState(false)
+    const [companionStopError, setCompanionStopError] = useState<string | null>(null)
+    const [showDoubleEscHint, setShowDoubleEscHint] = useState(false)
+    const stopErrorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
     useEffect(() => {
       mountedRef.current = true
       return () => {
         mountedRef.current = false
+        if (stopErrorTimerRef.current !== null) {
+          clearTimeout(stopErrorTimerRef.current)
+          stopErrorTimerRef.current = null
+        }
       }
     }, [])
 
@@ -887,6 +936,7 @@ export function createApsisComposerFxBridge(
       memoryWaitSeqRef.current += 1
       waitingForMemoryRef.current = false
       setWaitingForMemory(false)
+      setCompanionStopError(null)
     }, [sessionId])
 
     const memorySwitchPending = useSyncExternalStore(
@@ -989,10 +1039,11 @@ export function createApsisComposerFxBridge(
       }
 
       const syncDomTargets = (): void => {
-        const { trailingRoot, sendBtn: nextSendBtn } = findTrailingSendButton(
-          anchorRef.current,
-          card,
-        )
+        const {
+          trailingRoot,
+          sendBtn: nextSendBtn,
+          hasNativeCompanionStop: nextNativeStop,
+        } = findTrailingSendButton(anchorRef.current, card)
         const nextModelBtn =
           trailingRoot?.querySelector<HTMLButtonElement>(MODEL_TRIGGER_SELECTOR) ??
           card.querySelector<HTMLButtonElement>(MODEL_TRIGGER_SELECTOR)
@@ -1015,6 +1066,7 @@ export function createApsisComposerFxBridge(
         }
 
         setModelTriggerBtn(prev => (prev === nextModelBtn ? prev : nextModelBtn))
+        setHasNativeCompanionStop(prev => (prev === nextNativeStop ? prev : nextNativeStop))
 
         const nextBtnState = readNativeSendBtnState(boundSendBtn)
         setNativeBtnState(prev => (sameNativeSendBtnState(prev, nextBtnState) ? prev : nextBtnState))
@@ -1189,9 +1241,193 @@ export function createApsisComposerFxBridge(
       }
     }, [cardEl, dispatchSendWithMemoryGate])
 
+    useEffect(() => {
+      if (!running) {
+        setStoppingCompanion(false)
+        setCompanionStopError(null)
+        setShowDoubleEscHint(false)
+      }
+    }, [running, sessionId])
+
+    // UX-3: Quiet floating "Press Esc again to stop" pill on the 1st eligible Escape press while streaming.
+    // Runs in bubble phase so consumed Escape presses (`defaultPrevented`) never arm the hint,
+    // disarms on blur/focus-leave/pending interactions/session or phase transitions, and tracks
+    // the host's actual `stopSequenceMs` deadline honestly.
+    useEffect(() => {
+      if (!running || !cardEl || typeof document === 'undefined') {
+        setShowDoubleEscHint(false)
+        return
+      }
+
+      let timer: ReturnType<typeof setTimeout> | null = null
+      let armedUntil = 0
+      const clearTimer = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+      }
+      const disarm = (): void => {
+        clearTimer()
+        armedUntil = 0
+        setShowDoubleEscHint(false)
+      }
+
+      const cardScope =
+        cardEl.closest('[data-conversation-session]') ??
+        cardEl.closest('[data-conversation-content]')
+
+      const hasPendingInteraction = (): boolean => {
+        const scopeRoot = cardScope ?? document
+        return scopeRoot.querySelector(PENDING_INTERACTION_SELECTOR) !== null
+      }
+
+      const onKeyDown = (event: KeyboardEvent): void => {
+        if (event.repeat || event.isComposing || event.keyCode === 229) return
+        if (event.key !== 'Escape' && event.code !== 'Escape') {
+          if (armedUntil > 0) disarm()
+          return
+        }
+        if (event.defaultPrevented) {
+          if (armedUntil > 0) disarm()
+          return
+        }
+        if (event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) {
+          if (armedUntil > 0) disarm()
+          return
+        }
+
+        const rawTarget = event.target as { readonly closest?: unknown } | null
+        const target =
+          rawTarget && typeof rawTarget.closest === 'function' ? (rawTarget as Element) : null
+        if (!target) {
+          disarm()
+          return
+        }
+        if (target.closest(DOUBLE_ESC_EXCLUDED_ANCESTORS) !== null) {
+          disarm()
+          return
+        }
+        if (hasPendingInteraction()) {
+          disarm()
+          return
+        }
+        if (hasExpandedPopupControl(target) || hasExpandedPopupControl(document.activeElement)) {
+          disarm()
+          return
+        }
+        if (
+          typeof cardEl.querySelector === 'function' &&
+          cardEl.querySelector(OPEN_COMPOSER_OVERLAY_SELECTOR) !== null
+        ) {
+          disarm()
+          return
+        }
+
+        const targetScope =
+          target.closest('[data-conversation-session]') ??
+          target.closest('[data-conversation-content]')
+        if (cardScope && targetScope !== cardScope && !cardEl.contains(target)) {
+          disarm()
+          return
+        }
+
+        const now = Date.now()
+        if (armedUntil > 0 && now <= armedUntil) {
+          // Second Escape inside sequence window triggers DSH's stop shortcut; dismiss hint immediately.
+          disarm()
+          return
+        }
+
+        const seqMs = Math.max(
+          200,
+          streamingControls?.getStopSequenceMs?.() ?? DEFAULT_STOP_SEQUENCE_MS,
+        )
+        armedUntil = now + seqMs
+        setShowDoubleEscHint(true)
+        clearTimer()
+        timer = setTimeout(() => {
+          timer = null
+          armedUntil = 0
+          if (mountedRef.current) setShowDoubleEscHint(false)
+        }, seqMs + DOUBLE_ESC_HINT_GRACE_MS)
+      }
+
+      const onFocusIn = (event: FocusEvent): void => {
+        if (armedUntil === 0) return
+        const rawTarget = event.target as { readonly closest?: unknown } | null
+        const target =
+          rawTarget && typeof rawTarget.closest === 'function' ? (rawTarget as Element) : null
+        if (!target) {
+          disarm()
+          return
+        }
+        if (target.closest(DOUBLE_ESC_EXCLUDED_ANCESTORS) !== null) {
+          disarm()
+          return
+        }
+        const targetScope =
+          target.closest('[data-conversation-session]') ??
+          target.closest('[data-conversation-content]')
+        if (cardScope && targetScope !== cardScope && !cardEl.contains(target)) {
+          disarm()
+        }
+      }
+
+      const onWindowBlur = (): void => {
+        if (armedUntil > 0) disarm()
+      }
+
+      document.addEventListener('keydown', onKeyDown, false)
+      document.addEventListener('focusin', onFocusIn, true)
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('blur', onWindowBlur)
+      }
+      return () => {
+        document.removeEventListener('keydown', onKeyDown, false)
+        document.removeEventListener('focusin', onFocusIn, true)
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('blur', onWindowBlur)
+        }
+        clearTimer()
+        setShowDoubleEscHint(false)
+      }
+    }, [running, sessionId, livePhase.phase, cardEl, streamingControls])
+
     const handleStopClick = useCallback(() => {
       sendBtnRef.current?.click()
     }, [])
+
+    const handleCompanionStopClick = useCallback(() => {
+      const sid = activeSessionIdRef.current
+      if (!sid || stoppingCompanion || !streamingControls?.onStopSession) return
+      setStoppingCompanion(true)
+      setCompanionStopError(null)
+      void Promise.resolve(streamingControls.onStopSession(sid))
+        .catch(() => {
+          if (!mountedRef.current || activeSessionIdRef.current !== sid) return
+          setCompanionStopError(t('chat.composer.stopFailed'))
+          if (stopErrorTimerRef.current !== null) {
+            clearTimeout(stopErrorTimerRef.current)
+          }
+          stopErrorTimerRef.current = setTimeout(() => {
+            stopErrorTimerRef.current = null
+            if (mountedRef.current) setCompanionStopError(null)
+          }, COMPANION_STOP_ERROR_MS)
+        })
+        .finally(() => {
+          if (mountedRef.current) setStoppingCompanion(false)
+        })
+    }, [stoppingCompanion, streamingControls, t])
+
+    const showCompanionStop =
+      running &&
+      hasSendableText &&
+      !isStopMode &&
+      !isSending &&
+      !hasNativeCompanionStop &&
+      Boolean(sessionId) &&
+      typeof streamingControls?.onStopSession === 'function'
 
     const isMemoryGateBusy = buttonMode !== 'stop' && (memorySwitchPending || waitingForMemory)
     const proxyDisabled =
@@ -1201,7 +1437,9 @@ export function createApsisComposerFxBridge(
       ? !proxyDisabled
       : hasSendableText && !proxyDisabled && !isSending
 
-    const proxyTitle = nativeBtnState.ariaLabel || undefined
+    const proxyTitle =
+      nativeBtnState.ariaLabel ||
+      (running && hasSendableText && !isStopMode ? t('chat.composer.queueHint') : undefined)
 
     return (
       <>
@@ -1223,28 +1461,57 @@ export function createApsisComposerFxBridge(
 
         {cardEl && typeof document !== 'undefined'
           ? createPortal(
-              <ApsisBorderBeam overlayOnly active={fxStage.stage === 'streaming'} />,
+              <>
+                <ApsisBorderBeam overlayOnly active={fxStage.stage === 'streaming'} />
+                {showDoubleEscHint || companionStopError ? (
+                  <div
+                    className={styles.doubleEscPill}
+                    role={companionStopError ? 'alert' : 'status'}
+                    aria-live="polite"
+                    data-apsis-double-esc-hint={showDoubleEscHint ? 'true' : undefined}
+                    data-apsis-stop-error={companionStopError ? 'true' : undefined}
+                  >
+                    {companionStopError ?? t('chat.composer.doubleEscHint')}
+                  </div>
+                ) : null}
+              </>,
               cardEl,
             )
           : null}
 
         {sendProxyHost && sendBtn && typeof document !== 'undefined'
           ? createPortal(
-              <ApsisMetalSend
-                canSend={canSend}
-                running={running}
-                mode={buttonMode}
-                disabled={proxyDisabled}
-                ariaBusy={isSending || isMemoryGateBusy}
-                reflectTargetRef={modelTriggerRef}
-                onMouseDown={handleKeepFocus}
-                onSend={dispatchSendWithMemoryGate}
-                onStop={handleStopClick}
-                sendLabel={t('chat.composer.send')}
-                stopLabel={t('chat.composer.stop')}
-                retryLabel={t('chat.composer.retryFailed')}
-                {...(proxyTitle ? { title: proxyTitle } : {})}
-              />,
+              <>
+                {showCompanionStop ? (
+                  <button
+                    type="button"
+                    className={styles.companionStopBtn}
+                    onMouseDown={handleKeepFocus}
+                    onClick={handleCompanionStopClick}
+                    disabled={stoppingCompanion}
+                    aria-label={t('chat.composer.stopNow')}
+                    title={t('chat.composer.stopNow')}
+                    data-apsis-companion-stop="true"
+                  >
+                    {STOP_SQUARE_ICON}
+                  </button>
+                ) : null}
+                <ApsisMetalSend
+                  canSend={canSend}
+                  running={running}
+                  mode={buttonMode}
+                  disabled={proxyDisabled}
+                  ariaBusy={isSending || isMemoryGateBusy}
+                  reflectTargetRef={modelTriggerRef}
+                  onMouseDown={handleKeepFocus}
+                  onSend={dispatchSendWithMemoryGate}
+                  onStop={handleStopClick}
+                  sendLabel={t('chat.composer.send')}
+                  stopLabel={t('chat.composer.stop')}
+                  retryLabel={t('chat.composer.retryFailed')}
+                  {...(proxyTitle ? { title: proxyTitle } : {})}
+                />
+              </>,
               sendProxyHost,
             )
           : null}

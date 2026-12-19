@@ -834,4 +834,16 @@ describe('UX-3 Prompt Editing UI, Read-Only Tool Gating & Slot Registration', ()
       })
     }
   })
+
+  it('unifies branch terminology across drawer action, message action, and badge labels', () => {
+    expect(tZh('drawer.action.fork')).toBe('创建分支')
+    expect(tZh('drawer.badge.fork')).toBe('分支')
+    expect(tZh('chat.message.fork')).toBe('从此处分支')
+    expect(tZh('chat.message.forkShort')).toBe('分支')
+
+    expect(tEn('drawer.action.fork')).toBe('Create branch')
+    expect(tEn('drawer.badge.fork')).toBe('Branch')
+    expect(tEn('chat.message.fork')).toBe('Branch from here')
+    expect(tEn('chat.message.forkShort')).toBe('Branch')
+  })
 })

@@ -258,8 +258,8 @@ export const APSIS_SHELL_ZH = {
   // Batch 1: Message actions
   'chat.message.copy': '复制',
   'chat.message.copied': '已复制',
-  'chat.message.fork': '从此处分叉',
-  'chat.message.forkShort': '分叉',
+  'chat.message.fork': '从此处分支',
+  'chat.message.forkShort': '分支',
   'chat.message.retryFailed': '失败重试',
 
   // Batch 2: Left Character & Space Rail, Sliding/Pinnable Session Drawer
@@ -307,7 +307,7 @@ export const APSIS_SHELL_ZH = {
   'drawer.action.renameCancel': '取消',
   'drawer.action.pin': '置顶',
   'drawer.action.unpin': '取消置顶',
-  'drawer.action.fork': '分叉',
+  'drawer.action.fork': '创建分支',
   'drawer.action.handoffTask': '转为任务会话',
   'drawer.action.archive': '归档',
   'drawer.action.unarchive': '取消归档',
@@ -2567,8 +2567,8 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   // Batch 1: Message actions
   'chat.message.copy': 'Copy',
   'chat.message.copied': 'Copied',
-  'chat.message.fork': 'Fork from here',
-  'chat.message.forkShort': 'Fork',
+  'chat.message.fork': 'Branch from here',
+  'chat.message.forkShort': 'Branch',
   'chat.message.retryFailed': 'Retry failed turn',
 
   // Batch 2: Left Character & Space Rail, Sliding/Pinnable Session Drawer
@@ -2616,7 +2616,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'drawer.action.renameCancel': 'Cancel',
   'drawer.action.pin': 'Pin',
   'drawer.action.unpin': 'Unpin',
-  'drawer.action.fork': 'Fork',
+  'drawer.action.fork': 'Create branch',
   'drawer.action.handoffTask': 'Hand off to task',
   'drawer.action.archive': 'Archive',
   'drawer.action.unarchive': 'Unarchive',
@@ -2726,7 +2726,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'partner.delete.toastDonePurgedEmpty': 'Deleted partner "{name}" and its long-term memory',
   'partner.delete.toastDoneRetained': 'Removed partner "{name}" and {count} session(s); memory preserved in "Idle Memories"',
   'partner.delete.toastDoneRetainedEmpty': 'Removed partner "{name}"; memory preserved in "Idle Memories"',
-  'drawer.badge.fork': 'Fork',
+  'drawer.badge.fork': 'Branch',
   'drawer.badge.task': 'Task',
   'drawer.badge.running': 'Running',
 

@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
-import { appendPluginRecord, SessionStore, type SessionId } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, SessionLogOffset, SessionStore, type SessionId } from '@deepseek-ai/dsh-session'
 import { upsertSessionLineageEntry } from '../src/governance.js'
 import ApsisMemory, { createMemoryTopology } from '../src/index.js'
 
@@ -102,6 +102,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
 
       expect(snap.sessionModes['cold-fork']).toBe('readonly')
       expect(snap.sessionModeReasons?.['cold-fork']).toBe('fork_readonly')
+      expect(snap.forkSessionIds).toEqual(['cold-fork'])
 
       expect(snap.sessionModes['cold-group-incog']).toBe('incognito')
       expect(snap.sessionModeReasons?.['cold-group-incog']).toBe('user')
@@ -219,6 +220,86 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
       expect(coldSnap.groupSessionIds).not.toContain(soloSid)
     } finally {
       await ctx2.fiber.dispose()
+    }
+  })
+
+  it('broadcasts forkSessionIds and fork_readonly immediately on session/created for drawer/message forks (including incognito sources)', async () => {
+    const root = makeSandbox('live-fork-broadcast')
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    ctx.plugin(ApsisCoreInfra, {
+      storageDir: join(root, 'infra'),
+      yieldCooldownMs: 0,
+    })
+    ctx.plugin(ApsisMemory, {
+      memoryRootDir: join(root, 'memory'),
+      externalIndexRootDir: join(root, 'cache', 'memory-index'),
+      externalModelsCacheDir: join(root, 'cache', 'models'),
+      externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
+      defaultAgentId: 'main',
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    } as any)
+    await new Promise<void>(resolve => setTimeout(resolve, 40))
+
+    try {
+      const receivedRevisions: number[] = []
+      let latestSnap = ctx.apsisMemory.getSnapshot()
+      const unsub = ctx.apsisMemory.subscribe(snap => {
+        receivedRevisions.push(snap.revision)
+        latestSnap = snap
+      })
+
+      try {
+        const normalParent = ctx.sessions.create('normal-parent-1' as SessionId, {
+          meta: { cwd: root },
+        })
+        appendPluginRecord(normalParent, 'plugin:apsis-memory/agent-binding' as any, {
+          agentId: 'main',
+        } as any)
+        const normalSeed = normalParent.snapshotEvents()
+
+        const revBeforeNormal = receivedRevisions.length
+        const normalFork = ctx.sessions.create('fork-from-drawer-1' as SessionId, {
+          seed: normalSeed,
+          inheritedEventCount: SessionLogOffset(normalSeed.length),
+          meta: { cwd: root, isSeeded: true },
+        })
+        expect(normalFork.header?.isSeeded).toBe(true)
+        expect(receivedRevisions.length).toBeGreaterThan(revBeforeNormal)
+        expect(latestSnap.sessionModes['fork-from-drawer-1']).toBe('readonly')
+        expect(latestSnap.sessionModeReasons?.['fork-from-drawer-1']).toBe('fork_readonly')
+        expect(latestSnap.forkSessionIds).toContain('fork-from-drawer-1')
+        expect(latestSnap.forkSessionIds).not.toContain('normal-parent-1')
+
+        // Incognito parent seeded fork: stays incognito AND still appears in forkSessionIds
+        const incogParent = ctx.sessions.create('incog-parent-1' as SessionId, {
+          meta: { cwd: root },
+        })
+        ctx.apsisMemory.setSessionMode(incogParent, 'incognito')
+        const incogSeed = incogParent.snapshotEvents()
+
+        const revBeforeIncog = receivedRevisions.length
+        const incogFork = ctx.sessions.create('fork-from-incog-1' as SessionId, {
+          seed: incogSeed,
+          inheritedEventCount: SessionLogOffset(incogSeed.length),
+          meta: {
+            cwd: root,
+            isSeeded: true,
+            parentSession: 'incog-parent-1' as SessionId,
+          },
+        })
+        expect(incogFork.header?.isSeeded).toBe(true)
+        expect(receivedRevisions.length).toBeGreaterThan(revBeforeIncog)
+        expect(latestSnap.sessionModes['fork-from-incog-1']).toBe('incognito')
+        expect(latestSnap.sessionModeReasons?.['fork-from-incog-1']).toBe('user')
+        expect(latestSnap.forkSessionIds).toContain('fork-from-incog-1')
+        expect(latestSnap.forkSessionIds).not.toContain('incog-parent-1')
+      } finally {
+        unsub()
+      }
+    } finally {
+      await ctx.fiber.dispose()
     }
   })
 })

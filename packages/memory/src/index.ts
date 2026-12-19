@@ -998,6 +998,21 @@ export function apply(ctx: Context, config: Config = {}): void {
   const sessionModeReasons = new Map<string, SessionMemoryModeReason>()
   const groupSessionIds = new Set<string>()
   const nonGroupSessionIds = new Set<string>()
+  const seededForkSessionIds = new Set<string>()
+  const recordSeededForkSessionId = (rawSid: string): void => {
+    const clean = rawSid.trim().replace(/^s_/, '')
+    if (!clean) return
+    if (seededForkSessionIds.has(clean)) {
+      seededForkSessionIds.delete(clean)
+      seededForkSessionIds.add(clean)
+      return
+    }
+    seededForkSessionIds.add(clean)
+    if (seededForkSessionIds.size > 4096) {
+      const oldest = seededForkSessionIds.values().next().value
+      if (oldest !== undefined) seededForkSessionIds.delete(oldest)
+    }
+  }
   const sessionLastKnownSeqs = new Map<string, number>()
   const openDisabledTurnStartSeqs = new Map<string, number>()
   const sessionAgentBindings = new Map<string, string>()
@@ -2590,6 +2605,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       return
     }
 
+    const prevMode = sessionModes.get(sid)
+    const prevReason = sessionModeReasons.get(sid)
+    const prevAgent = sessionAgentBindings.get(sid)
+    const prevForkFlag = seededForkSessionIds.has(cleanSid)
+    const revBefore = globalRevision
+
     const events = readSessionEventsSafe(session)
     const persistedEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
     const logMeta = extractSessionLogGovernanceMeta(
@@ -2641,6 +2662,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     const isBtwFork = logMeta.isBtwSession || Boolean(persistedEntry?.isBtwSession)
     const isPromotedBtw = logMeta.isPromotedBtwSession || Boolean(persistedEntry?.isPromotedBtw)
     const isMonotonicFork = seededFork || isBtwFork
+    if (seededFork && (!isBtwFork || isPromotedBtw)) {
+      recordSeededForkSessionId(cleanSid)
+    }
     const effectiveAgentId = logAgentId ?? persistedEntry?.agentId
     if (effectiveAgentId) {
       setHotSessionMapEntry(sessionAgentBindings, sid, effectiveAgentId)
@@ -2700,6 +2724,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     // While global memory switch is OFF (`R2-P1-02`), NEVER register new sessions into `.session-lineage.json`!
     if (!memoryEnabled) {
       hydratedDisabledSessions.add(session)
+      if (
+        globalRevision === revBefore &&
+        (sessionModes.get(sid) !== prevMode ||
+          sessionModeReasons.get(sid) !== prevReason ||
+          sessionAgentBindings.get(sid) !== prevAgent ||
+          seededForkSessionIds.has(cleanSid) !== prevForkFlag)
+      ) {
+        emitChange()
+      }
       return
     }
 
@@ -2753,6 +2786,44 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     // Autonomous fork detection from session event log (Option ②: locks child branch only)
     recordForkLineageAndLockIfDiverged(sid, session, events)
+
+    // Ensure freshly forked child sessions persist their own local `session-mode` record
+    // and broadcast the updated snapshot even when `hydrateSessionFromLog` already set
+    // `effectiveMode` to `'readonly'`/`'incognito'` before `lockSessionReadonlyOnFork` ran.
+    if (seededFork && effectiveMode) {
+      const inheritedCut = Number(session.inheritedEventCount ?? 0)
+      const persistedReason =
+        effectiveReason ?? (effectiveMode === 'incognito' ? 'user' : 'fork_readonly')
+      const localHasMatchingMode = events.some(ev => {
+        if (Number(ev.seq ?? 0) < inheritedCut) return false
+        const rec = pluginRecordOf(ev) as
+          | { type?: string; data?: { readonly mode?: unknown; readonly reason?: unknown } }
+          | undefined
+        return (
+          rec?.type === 'plugin:apsis-memory/session-mode' &&
+          rec.data?.mode === effectiveMode &&
+          rec.data?.reason === persistedReason
+        )
+      })
+      const logKey = `${effectiveMode}:${persistedReason}`
+      if (!localHasMatchingMode && persistedSessionModeLogKeys.get(sid) !== logKey) {
+        persistedSessionModeLogKeys.set(sid, logKey)
+        tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
+          mode: effectiveMode,
+          reason: persistedReason,
+        })
+      }
+    }
+
+    if (
+      globalRevision === revBefore &&
+      (sessionModes.get(sid) !== prevMode ||
+        sessionModeReasons.get(sid) !== prevReason ||
+        sessionAgentBindings.get(sid) !== prevAgent ||
+        seededForkSessionIds.has(cleanSid) !== prevForkFlag)
+    ) {
+      emitChange()
+    }
   }
 
   const hasSessionStarted = (sessionOrId: Session | string): boolean => {
@@ -3220,6 +3291,9 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     setHotSessionMapEntry(sessionModes, sid, finalMode)
     setHotSessionMapEntry(sessionModeReasons, sid, finalReason)
+    if (isSeededFork && !isBtwSession) {
+      recordSeededForkSessionId(sid)
+    }
     if (effectiveAgentId) {
       setHotSessionMapEntry(sessionAgentBindings, sid, effectiveAgentId)
     }
@@ -3364,6 +3438,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     groupSessionIds.delete(cleanSid)
     nonGroupSessionIds.delete(sid)
     nonGroupSessionIds.delete(cleanSid)
+    if (skipSeqFlush || isMemoryEnabled()) {
+      seededForkSessionIds.delete(sid)
+      seededForkSessionIds.delete(cleanSid)
+    }
     sessionAgentBindings.delete(sid)
     sessionStartedCache.delete(sid)
     sessionRootUserMsgIds.delete(sid)
@@ -11149,6 +11227,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const pendingDeleteSet = new Set<string>()
     const durableGroupIds = new Set<string>()
+    const durableForkIds = new Set<string>()
     const lineageSnap = loadSessionLineageLedger(topology.sessionLineageFile)
     for (const [sid, entry] of Object.entries(lineageSnap.sessions)) {
       if (entry.mode && !Object.prototype.hasOwnProperty.call(modesObj, sid)) {
@@ -11166,6 +11245,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       if (entry.isGroupSession || entry.modeReason === 'group') {
         durableGroupIds.add(sid.replace(/^s_/, ''))
+      }
+      if (entry.isSeededFork && (!entry.isBtwSession || entry.isPromotedBtw)) {
+        const cleanForkSid = sid.replace(/^s_/, '')
+        if (cleanForkSid) durableForkIds.add(cleanForkSid)
       }
       if (entry.isGroupSession && modesObj[sid] !== 'incognito') {
         modesObj[sid] = 'readonly'
@@ -11188,6 +11271,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
+    for (const fSid of seededForkSessionIds) {
+      const cleanForkSid = fSid.replace(/^s_/, '')
+      if (cleanForkSid && !durableGroupIds.has(cleanForkSid)) {
+        durableForkIds.add(cleanForkSid)
+      }
+    }
+
     const liveSessionsSvc = (
       ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }
     ).get('sessions')
@@ -11195,6 +11285,17 @@ export function apply(ctx: Context, config: Config = {}): void {
       for (const liveSession of liveSessionsSvc.list()) {
         if (isSubagentSession(liveSession)) continue
         const cleanLiveSid = String(liveSession.id).replace(/^s_/, '')
+        if (
+          cleanLiveSid &&
+          !durableGroupIds.has(cleanLiveSid) &&
+          liveSession.header?.isSeeded === true
+        ) {
+          const liveLineage =
+            lineageSnap.sessions[cleanLiveSid] ?? lineageSnap.sessions[String(liveSession.id)]
+          if (!(liveLineage?.isBtwSession && !liveLineage?.isPromotedBtw)) {
+            durableForkIds.add(cleanLiveSid)
+          }
+        }
         if (!cleanLiveSid || durableGroupIds.has(cleanLiveSid) || nonGroupSessionIds.has(cleanLiveSid)) {
           continue
         }
@@ -11236,6 +11337,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       sessionModes: modesObj,
       sessionModeReasons: reasonsObj,
       groupSessionIds: [...durableGroupIds].sort(),
+      ...(durableForkIds.size > 0 ? { forkSessionIds: [...durableForkIds].sort() } : {}),
       sessionAgents: bindingsObj,
       ...(pendingDeleteSet.size > 0
         ? { pendingDeleteSessionIds: [...pendingDeleteSet] }

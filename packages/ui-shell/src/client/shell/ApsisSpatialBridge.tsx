@@ -1060,6 +1060,12 @@ export function useSpatialShellBridge({
       if (norm) groupSessionIds.add(norm)
     }
 
+    const forkSessionIds = new Set<string>()
+    for (const fid of memorySnapshot?.forkSessionIds ?? []) {
+      const norm = normalizeApsisSessionId(fid)
+      if (norm) forkSessionIds.add(norm)
+    }
+
     const hiddenBtwIds = new Set<string>()
     for (const bid of btwSnapshot?.hiddenSessionIds ?? []) {
       const norm = normalizeApsisSessionId(bid)
@@ -1139,7 +1145,11 @@ export function useSpatialShellBridge({
         pinned: pinnedSet.has(cleanId),
         archived: archivedSet.has(cleanId),
         blank: Boolean(session.blank),
-        isFork: Boolean(session.meta?.isSeeded || reason === 'fork_readonly'),
+        isFork: Boolean(
+          session.meta?.isSeeded ||
+            reason === 'fork_readonly' ||
+            forkSessionIds.has(cleanId),
+        ),
         isTriggerSession: triggerRuleId !== null,
         triggerRuleId,
         hasUnreadTrigger,

@@ -378,6 +378,7 @@ export interface ApsisMemorySnapshotLike {
   readonly sessionModeReasons?: Readonly<Record<string, ApsisSessionMemoryModeReason>>
   readonly sessionAgents?: Readonly<Record<string, string>>
   readonly groupSessionIds?: readonly string[]
+  readonly forkSessionIds?: readonly string[]
   readonly pendingDeleteSessionIds?: readonly string[]
   readonly agents?: Readonly<Record<string, ApsisAgentMemoryViewLike>>
   readonly diskAgentIds?: readonly string[]

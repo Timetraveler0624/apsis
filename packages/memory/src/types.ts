@@ -585,6 +585,8 @@ export interface ApsisMemorySnapshot {
   readonly sessionModeReasons?: Readonly<Record<string, SessionMemoryModeReason>>
   /** Durable shared group-chat session IDs (independent of whether mode is `'readonly'` or `'incognito'`). */
   readonly groupSessionIds?: readonly string[]
+  /** Seeded fork/branch session IDs (excludes unpromoted `/btw` side branches; covers both `fork_readonly` and `incognito` branches). */
+  readonly forkSessionIds?: readonly string[]
   /** Explicit session -> `agentId` bindings (strictly separate from DSH `agentPreset`). */
   readonly sessionAgents: Readonly<Record<string, string>>
   /** Sessions with interrupted deletion awaiting retry (`R2-P2-04`; treated as read-only). */

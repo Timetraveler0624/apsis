@@ -778,6 +778,149 @@
     flex: none;
   }
 
+  /* ── Opening static memory snapshot disclosure (UX-4) ── */
+  .openingCard {
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    overflow: hidden;
+  }
+
+  .openingToggle {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .openingToggle:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .openingToggle:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+  }
+
+  .openingToggleLead {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .openingLabel {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text);
+  }
+
+  .openingSummary {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .openingBody {
+    padding: var(--apsis-space-2) var(--apsis-space-3) var(--apsis-space-3);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .openingGroup {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+  }
+
+  .openingGroupTitle {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-muted);
+  }
+
+  .openingPre {
+    margin: 0;
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .openingList {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+  }
+
+  .openingListItem {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+    padding-left: var(--apsis-space-2);
+    border-left: var(--apsis-line-width) solid var(--apsis-line-2);
+    word-break: break-word;
+  }
+
+  .openingNotice {
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-muted);
+  }
+
+  .artifactBadge {
+    padding: 0 var(--apsis-space-1);
+    min-height: var(--apsis-wing-badge-h);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-dim);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-transform: uppercase;
+    flex: none;
+  }
+
+  .mediaMutedNote {
+    margin: var(--apsis-space-1) 0 0;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    padding: 0 var(--apsis-space-1);
+  }
+
   /* ── Phase 5 `/btw` extension mount slot ── */
   .sideQuestionSlot {
     margin-top: auto;

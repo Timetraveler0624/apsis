@@ -20,6 +20,7 @@ export {
   normalizeApsisSessionId,
   openBtwCard,
   readApsisClients,
+  registerBtwTabHost,
   resetBtwCardUiForTest,
   resetSessionMemorySyncForTest,
   resolveBackgroundActivityView,
@@ -32,6 +33,7 @@ export {
   shallowEqualRecord,
   subscribeBtwCardUi,
   subscribeSessionMemorySync,
+  toggleBtwTab,
   useApsisStore,
   useApsisStoreSlice,
   waitForSessionMemorySwitch,
@@ -320,6 +322,7 @@ export {
 export {
   createBtwInputTriggerSource,
   readLiveSessionBlank,
+  readLiveSessionSubagent,
   registerBtwInputTrigger,
   type BtwInputTriggerContextLike,
   type InputTriggerCandidateLike,

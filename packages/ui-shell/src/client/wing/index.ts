@@ -1,6 +1,7 @@
 export {
   aggregateActiveSkills,
   aggregateContextMedia,
+  aggregateContextMediaWithMeta,
   aggregateRecalledMemories,
   aggregateSubagentsAndTasks,
   buildChangesSummaryUrl,
@@ -15,6 +16,8 @@ export {
   extractWorkspaceChangesAnnouncements,
   formatByteSize,
   getSessionWingExpandedSections,
+  hasOpeningMemorySignal,
+  isTransientTempFilePath,
   normalizeChangedFiles,
   normalizeSavedMemoryItems,
   parseHostChangesSummary,
@@ -26,6 +29,8 @@ export {
   WING_CHANGES_SUMMARY_ROUTE,
   WING_SECTION_ORDER,
   WING_SECTION_TITLE_KEYS,
+  type ContextMediaAggregationResult,
+  type WingArtifactItem,
   type WingBackgroundTaskItem,
   type WingCardMode,
   type WingChangedFileInput,
@@ -52,9 +57,12 @@ export {
   type WingSessionRecordLike,
   type WingSkillItem,
   type WingSkillsSectionData,
+  type WingSubagentCatalogEntryLike,
   type WingSubagentSectionItem,
   type WingSubagentSessionItem,
   type WingSubagentStatus,
+  type WingTeamTaskItem,
+  type WingTeamTaskLike,
   type WingTimelineSnapshotLike,
   type WingTurnLocationLike,
   type WingVisibleSection,
@@ -68,6 +76,7 @@ export {
 export {
   APSIS_CONTEXT_TAB_ID,
   APSIS_CONTEXT_TAB_KIND,
+  buildSessionFileAddress,
   createRightWingController,
   DEFAULT_WING_AUTO_OPEN_BREAKPOINT,
   DSH_SIDEBAR_GUIDE_KIND,
@@ -108,6 +117,15 @@ export {
   ConnectedWingBtwBranchBadge,
   type ApsisBtwBranchBadgeProps,
 } from './ApsisBtwBranchBadge.js'
+
+export {
+  APSIS_BTW_TAB_ID,
+  APSIS_BTW_TAB_KIND,
+  createBtwTabController,
+  type BtwTabControllerHandle,
+  type BtwTabSlotRuntimeProps,
+  type RegisterBtwTabOptions,
+} from './register-btw-tab.js'
 
 export {
   ApsisRightbarGuide,

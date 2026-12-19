@@ -10,6 +10,7 @@ import {
   type ApsisMemorySnapshotLike,
   type ApsisSessionMemoryItemLike,
   type ApsisSessionModeKind,
+  type ApsisSessionOpeningMemoryLike,
 } from '../chat/apsis-stores.js'
 import { isInternalBackgroundTask } from '../chat/background-task-policy.js'
 import {
@@ -93,8 +94,17 @@ export interface WingSavedMemoryItem {
 }
 
 export interface WingMemorySectionData {
+  readonly opening?: ApsisSessionOpeningMemoryLike | null
   readonly recalled: readonly WingRecalledMemoryItem[]
   readonly saved: readonly WingSavedMemoryItem[]
+}
+
+export interface WingArtifactItem {
+  readonly id: string
+  readonly kind: string
+  readonly title: string
+  readonly lang?: string
+  readonly revisionCount?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -197,7 +207,32 @@ export interface WingSubagentSessionItem {
   readonly parentId: string
   readonly title: string
   readonly status: WingSubagentStatus
+  readonly mode?: string
   readonly updatedAt?: number
+}
+
+export interface WingTeamTaskItem {
+  readonly kind: 'team_task'
+  readonly id: string
+  readonly subject: string
+  readonly status: 'in_progress' | 'pending' | 'completed'
+  readonly ownerName?: string
+}
+
+export interface WingSubagentCatalogEntryLike {
+  readonly id?: string
+  readonly mode?: string
+  readonly name?: string
+  readonly label?: string
+  readonly createdAt?: number
+}
+
+export interface WingTeamTaskLike {
+  readonly id?: string
+  readonly subject?: string
+  readonly status?: string
+  readonly ownerName?: string
+  readonly ownerId?: string
 }
 
 export interface WingBackgroundTaskItem {
@@ -222,6 +257,7 @@ export interface WingDreamingTaskItem {
 
 export type WingSubagentSectionItem =
   | WingSubagentSessionItem
+  | WingTeamTaskItem
   | WingBackgroundTaskItem
   | WingDreamingTaskItem
 
@@ -285,9 +321,11 @@ export interface WingSkillsSectionData {
 
 export interface WingConversationData {
   readonly memory: WingMemorySectionData
+  readonly artifacts?: readonly WingArtifactItem[]
   readonly files: readonly WingChangedFileItem[]
   readonly subagents: readonly WingSubagentSectionItem[]
   readonly media: readonly WingMediaAttachmentItem[]
+  readonly collapsedMediaScreenshotCount?: number
   readonly skills: WingSkillsSectionData
 }
 
@@ -956,6 +994,38 @@ export function extractWorkspaceChangesAnnouncements(input: {
  *
  * Deduplicates by normalized path while always preferring richer `ChangesSummary` records with diff coordinates.
  */
+const TRANSIENT_TEMP_PATH_RE =
+  /(?:^|[\\/])(?:appdata[\\/]local[\\/]temp|windows[\\/]temp|var[\\/]folders|private[\\/]tmp)[\\/]|^\/tmp\//i
+
+/**
+ * Identifies OS temp scratch scripts (e.g. `%TEMP%\script.ps1`, `/tmp/foo`) that pollute
+ * the workspace changed-files list without representing real user workspace edits.
+ */
+export function isTransientTempFilePath(rawPath: string | null | undefined): boolean {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) return false
+  return TRANSIENT_TEMP_PATH_RE.test(rawPath.trim())
+}
+
+export function hasOpeningMemorySignal(
+  opening: ApsisSessionOpeningMemoryLike | null | undefined,
+): boolean {
+  if (!opening) return false
+  if (
+    opening.status === 'incognito' ||
+    opening.status === 'group_ephemeral' ||
+    opening.status === 'disabled'
+  ) {
+    return true
+  }
+  return (
+    (opening.coreLineCount ?? 0) > 0 ||
+    (typeof opening.coreMarkdown === 'string' && opening.coreMarkdown.trim().length > 0) ||
+    (Array.isArray(opening.sharedFacts) && opening.sharedFacts.length > 0) ||
+    (Array.isArray(opening.handoffEntries) && opening.handoffEntries.length > 0) ||
+    Boolean(opening.soloAwaySummary && opening.soloAwaySummary.trim().length > 0)
+  )
+}
+
 export function extractChangedFilesFromDeliverables(input: {
   readonly timeline?: WingTimelineSnapshotLike | null
   readonly events?: readonly WingSessionEventLike[] | null
@@ -967,6 +1037,7 @@ export function extractChangedFilesFromDeliverables(input: {
   const upsert = (entry: WingChangedFileInput, richness: number): void => {
     const rawPath = nonEmptyString(entry.display) ?? nonEmptyString(entry.path)
     if (!rawPath) return
+    if (isTransientTempFilePath(entry.path) || isTransientTempFilePath(entry.display)) return
     const key = rawPath.replace(/\\/g, '/')
     const existing = byPath.get(key)
     if (!existing) {
@@ -1147,6 +1218,8 @@ export function extractChangedFilesFromDeliverables(input: {
 export function aggregateSubagentsAndTasks(input: {
   readonly sessionId: string | null | undefined
   readonly sessions?: readonly WingSessionRecordLike[] | null
+  readonly subagentCatalog?: readonly WingSubagentCatalogEntryLike[] | null
+  readonly teamTasks?: readonly WingTeamTaskLike[] | null
   readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly agentId?: string | null
@@ -1156,9 +1229,74 @@ export function aggregateSubagentsAndTasks(input: {
   const targetSessionId = normalizeApsisSessionId(input.sessionId)
   const untitledFallback = nonEmptyString(input.untitledFallback) ?? 'Untitled session'
 
-  // 1. Direct child subagent sessions (`parentId === sessionId`)
+  const catalogById = new Map<string, WingSubagentCatalogEntryLike>()
+  if (Array.isArray(input.subagentCatalog)) {
+    for (const entry of input.subagentCatalog) {
+      const cid = nonEmptyString(entry?.id)
+      if (!cid) continue
+      const norm = normalizeApsisSessionId(cid)
+      if (norm) catalogById.set(norm, entry)
+    }
+  }
+
+  const seenSubagents = new Set<string>()
+  const sessionsById = new Map<string, WingSessionRecordLike>()
+  if (Array.isArray(input.sessions)) {
+    for (const sess of input.sessions) {
+      const cid = nonEmptyString(sess?.id) ?? nonEmptyString(sess?.sessionId)
+      const norm = normalizeApsisSessionId(cid)
+      if (norm) sessionsById.set(norm, sess)
+    }
+  }
+
+  // 1a. Authoritative `subagentCatalog` entries (carry clean human `name`/`label` & `mode` for rightbar chat)
+  if (targetSessionId && Array.isArray(input.subagentCatalog)) {
+    for (const entry of input.subagentCatalog) {
+      const childId = nonEmptyString(entry?.id)
+      if (!childId) continue
+      const normalizedChild = normalizeApsisSessionId(childId)
+      if (!normalizedChild || normalizedChild === targetSessionId || seenSubagents.has(normalizedChild)) {
+        continue
+      }
+      seenSubagents.add(normalizedChild)
+      const sess = sessionsById.get(normalizedChild)
+      const rawStatus = nonEmptyString(sess?.status)?.toLowerCase()
+      let status: WingSubagentStatus = 'done'
+      if (sess?.running === true || rawStatus === 'running' || rawStatus === 'active') {
+        status = 'running'
+      } else if (
+        sess?.hasError === true ||
+        Boolean(sess?.error) ||
+        rawStatus === 'error' ||
+        rawStatus === 'failed'
+      ) {
+        status = 'error'
+      }
+      const cleanTitle =
+        nonEmptyString(entry.name) ??
+        nonEmptyString(entry.label) ??
+        nonEmptyString(sess?.title) ??
+        untitledFallback
+      const mode = nonEmptyString(entry.mode)
+      results.push({
+        kind: 'subagent',
+        id: `subagent:${normalizedChild}`,
+        sessionId: childId,
+        parentId: input.sessionId ?? targetSessionId,
+        title: cleanTitle,
+        status,
+        ...(mode ? { mode } : {}),
+        ...(typeof sess?.updatedAt === 'number' && Number.isFinite(sess.updatedAt)
+          ? { updatedAt: sess.updatedAt }
+          : typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt)
+            ? { updatedAt: entry.createdAt }
+            : {}),
+      })
+    }
+  }
+
+  // 1b. Fallback direct child subagent sessions (`parentId === sessionId`) not listed in catalog
   if (targetSessionId && Array.isArray(input.sessions)) {
-    const seenSubagents = new Set<string>()
     for (const sess of input.sessions) {
       if (!sess || typeof sess !== 'object') continue
       const rawParentId = nonEmptyString(sess.parentId) ?? nonEmptyString(sess.parentSessionId)
@@ -1173,6 +1311,7 @@ export function aggregateSubagentsAndTasks(input: {
       }
       seenSubagents.add(normalizedChild)
 
+      const cat = catalogById.get(normalizedChild)
       const rawStatus = nonEmptyString(sess.status)?.toLowerCase()
       let status: WingSubagentStatus = 'done'
       if (sess.running === true || rawStatus === 'running' || rawStatus === 'active') {
@@ -1191,13 +1330,49 @@ export function aggregateSubagentsAndTasks(input: {
         id: `subagent:${normalizedChild}`,
         sessionId: childId,
         parentId: rawParentId,
-        title: nonEmptyString(sess.title) ?? untitledFallback,
+        title:
+          nonEmptyString(cat?.name) ??
+          nonEmptyString(cat?.label) ??
+          nonEmptyString(sess.title) ??
+          untitledFallback,
         status,
+        ...(nonEmptyString(cat?.mode) ? { mode: nonEmptyString(cat?.mode) } : {}),
         ...(typeof sess.updatedAt === 'number' && Number.isFinite(sess.updatedAt)
           ? { updatedAt: sess.updatedAt }
           : {}),
       })
     }
+  }
+
+  // 1c. Shared Agent Team tasks (`useProjection('agentTeam')`)
+  if (Array.isArray(input.teamTasks) && input.teamTasks.length > 0) {
+    const rankStatus = (s: 'in_progress' | 'pending' | 'completed'): number =>
+      s === 'in_progress' ? 0 : s === 'pending' ? 1 : 2
+    const activeTasks: WingTeamTaskItem[] = []
+    for (const task of input.teamTasks) {
+      if (!task || typeof task !== 'object') continue
+      const rawStatus = nonEmptyString(task.status)?.toLowerCase()
+      if (rawStatus === 'deleted') continue
+      const subject = nonEmptyString(task.subject)
+      if (!subject) continue
+      const status: 'in_progress' | 'pending' | 'completed' =
+        rawStatus === 'in_progress'
+          ? 'in_progress'
+          : rawStatus === 'completed'
+            ? 'completed'
+            : 'pending'
+      const taskId = nonEmptyString(task.id) ?? subject
+      const ownerName = nonEmptyString(task.ownerName)
+      activeTasks.push({
+        kind: 'team_task',
+        id: `team_task:${taskId}`,
+        subject,
+        status,
+        ...(ownerName ? { ownerName } : {}),
+      })
+    }
+    activeTasks.sort((a, b) => rankStatus(a.status) - rankStatus(b.status))
+    results.push(...activeTasks)
   }
 
   // 2. Memory dreaming progress (running or queued)
@@ -1310,15 +1485,32 @@ export function formatByteSize(bytes: number | undefined | null): string {
   return `${Math.round(gb * 10) / 10} GB`
 }
 
+export interface ContextMediaAggregationResult {
+  readonly items: readonly WingMediaAttachmentItem[]
+  readonly collapsedToolScreenshotCount: number
+}
+
+function isToolResultEvent(rawEvent: WingSessionEventLike | null | undefined): boolean {
+  if (!rawEvent || typeof rawEvent !== 'object') return false
+  if (rawEvent.type === 'tool/result') return true
+  const rawRec = asPlainRecord(rawEvent)
+  if (rawRec?.role === 'tool') return true
+  const dataRec = asPlainRecord(rawEvent.data)
+  const msgRec = asPlainRecord(dataRec?.message)
+  return msgRec?.role === 'tool'
+}
+
 /**
- * Aggregates mounted images, files, and code attachments from session events and explicit inputs.
+ * Aggregates mounted images, files, and code attachments from session events and explicit inputs,
+ * filtering out unnamed tool-result screenshot floods (which lack file names, paths, or previews).
  */
-export function aggregateContextMedia(
+export function aggregateContextMediaWithMeta(
   events: readonly WingSessionEventLike[] | null | undefined,
   extraItems?: readonly WingMediaAttachmentItem[] | null,
-): readonly WingMediaAttachmentItem[] {
+): ContextMediaAggregationResult {
   const byKey = new Map<string, WingMediaAttachmentItem>()
   const order: string[] = []
+  let collapsedToolScreenshotCount = 0
 
   const addItem = (item: WingMediaAttachmentItem): void => {
     const dedupeKey = item.path
@@ -1348,7 +1540,7 @@ export function aggregateContextMedia(
   }
 
   let autoIdx = 0
-  const inspectAttachmentObj = (raw: unknown): void => {
+  const inspectAttachmentObj = (raw: unknown, fromToolResult: boolean): void => {
     const rec = asPlainRecord(raw)
     if (!rec) return
 
@@ -1385,6 +1577,12 @@ export function aggregateContextMedia(
       nonEmptyString(rec.fileName) ??
       (path ? splitFilePath(path).basename : undefined)
 
+    // Collapse anonymous tool-result screenshot dumps (`image-1..46` with no name, path, or preview)
+    if (fromToolResult && isImageBlock && !explicitName && !path && !thumbnailUrl) {
+      collapsedToolScreenshotCount += 1
+      return
+    }
+
     const fallbackName = isImageBlock ? `image-${String(++autoIdx)}` : undefined
     const name = explicitName ?? fallbackName
     if (!name) return
@@ -1413,21 +1611,32 @@ export function aggregateContextMedia(
 
   if (Array.isArray(events)) {
     for (const rawEvent of events) {
+      const fromToolResult = isToolResultEvent(rawEvent)
       const { content, attachments } = unwrapEventPayload(rawEvent)
       if (Array.isArray(attachments)) {
         for (const att of attachments) {
-          inspectAttachmentObj(att)
+          inspectAttachmentObj(att, fromToolResult)
         }
       }
       if (Array.isArray(content)) {
         for (const block of content) {
-          inspectAttachmentObj(block)
+          inspectAttachmentObj(block, fromToolResult)
         }
       }
     }
   }
 
-  return order.map(key => byKey.get(key)!).filter(Boolean)
+  return {
+    items: order.map(key => byKey.get(key)!).filter(Boolean),
+    collapsedToolScreenshotCount,
+  }
+}
+
+export function aggregateContextMedia(
+  events: readonly WingSessionEventLike[] | null | undefined,
+  extraItems?: readonly WingMediaAttachmentItem[] | null,
+): readonly WingMediaAttachmentItem[] {
+  return aggregateContextMediaWithMeta(events, extraItems).items
 }
 
 const HANDOFF_TAG_ATTR_FROM_RE = /from_session="([^"]+)"/
@@ -1610,9 +1819,13 @@ export function buildWingConversationData(input: {
     | Readonly<Record<number, WingHostChangesSummaryLike>>
     | ReadonlyMap<number, WingHostChangesSummaryLike>
     | null
+  readonly openingMemory?: ApsisSessionOpeningMemoryLike | null
   readonly savedMemories?: readonly ApsisSessionMemoryItemLike[] | null
+  readonly artifacts?: readonly WingArtifactItem[] | null
   readonly changedFiles?: readonly WingChangedFileInput[] | null
   readonly sessions?: readonly WingSessionRecordLike[] | null
+  readonly subagentCatalog?: readonly WingSubagentCatalogEntryLike[] | null
+  readonly teamTasks?: readonly WingTeamTaskLike[] | null
   readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
@@ -1652,13 +1865,15 @@ export function buildWingConversationData(input: {
   const subagents = aggregateSubagentsAndTasks({
     sessionId: input.sessionId,
     sessions: input.sessions,
+    subagentCatalog: input.subagentCatalog,
+    teamTasks: input.teamTasks,
     coreInfraSnapshot: input.coreInfraSnapshot,
     memorySnapshot: input.memorySnapshot,
     agentId: resolvedAgentId,
     untitledFallback: input.untitledFallback,
   })
 
-  const media = aggregateContextMedia(input.events, input.extraMedia)
+  const mediaRes = aggregateContextMediaWithMeta(input.events, input.extraMedia)
   const skills = aggregateActiveSkills({
     profile,
     modeKind: input.modeKind ?? liveSession?.modeKind,
@@ -1672,10 +1887,18 @@ export function buildWingConversationData(input: {
   })
 
   return {
-    memory: { recalled, saved },
+    memory: {
+      ...(input.openingMemory !== undefined ? { opening: input.openingMemory } : {}),
+      recalled,
+      saved,
+    },
+    ...(input.artifacts && input.artifacts.length > 0 ? { artifacts: input.artifacts } : {}),
     files,
     subagents,
-    media,
+    media: mediaRes.items,
+    ...(mediaRes.collapsedToolScreenshotCount > 0
+      ? { collapsedMediaScreenshotCount: mediaRes.collapsedToolScreenshotCount }
+      : {}),
     skills: { skills, handoff },
   }
 }
@@ -1689,10 +1912,13 @@ export function buildWingConversationData(input: {
  */
 export function countWingSectionItems(data: WingConversationData, id: WingSectionId): number {
   switch (id) {
-    case 'memory':
-      return data.memory.recalled.length + data.memory.saved.length
+    case 'memory': {
+      const dynamicCount = data.memory.recalled.length + data.memory.saved.length
+      if (dynamicCount > 0) return dynamicCount
+      return hasOpeningMemorySignal(data.memory.opening) ? 1 : 0
+    }
     case 'files':
-      return data.files.length
+      return data.files.length + (data.artifacts?.length ?? 0)
     case 'subagents':
       return data.subagents.length
     case 'media':

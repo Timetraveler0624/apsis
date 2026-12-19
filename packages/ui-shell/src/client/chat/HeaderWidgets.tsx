@@ -26,6 +26,7 @@ import {
   isMemorySessionModeLockedError,
   normalizeApsisSessionId,
   openBtwCard,
+  toggleBtwTab,
   resolveBackgroundActivityView,
   resolveSessionAgentView,
   resolveSessionMemoryView,
@@ -1325,7 +1326,7 @@ export function createApsisHeaderUtilitiesSlot(
     const btwRunning = useMemo(() => btwBranches.some(b => b.running), [btwBranches])
     const handleOpenBtw = useCallback(() => {
       if (!sessionId) return
-      openBtwCard(sessionId, btwBranches[0]?.sessionId)
+      toggleBtwTab(sessionId, btwBranches[0]?.sessionId)
     }, [sessionId, btwBranches])
 
     const web = useMemo(() => resolveWebStatusView(webSnapshot), [webSnapshot])

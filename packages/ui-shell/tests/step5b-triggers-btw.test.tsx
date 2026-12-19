@@ -17,9 +17,11 @@ import {
   openBtwCard,
   readApsisClients,
   readLiveSessionBlank,
+  readLiveSessionSubagent,
   registerBtwInputTrigger,
   registerStep5bChatSlots,
   resetBtwCardUiForTest,
+  toggleBtwTab,
   type ApsisBtwBranchViewLike,
   type ApsisBtwClientLike,
   type ApsisBtwMessageItemLike,
@@ -60,10 +62,13 @@ import {
   type BrowserNotificationInstanceLike,
 } from '../src/client/shell/desktop-notifications.js'
 import {
+  APSIS_BTW_TAB_ID,
+  APSIS_BTW_TAB_KIND,
   ApsisBtwBranchBadge,
   ApsisBtwFloatingOverlay,
   ApsisConversationWing,
   ConnectedWingBtwBranchBadge,
+  createBtwTabController,
   EMPTY_WING_CONVERSATION_DATA,
 } from '../src/client/wing/index.js'
 
@@ -2451,5 +2456,189 @@ describe('Step 5B Hardening Regressions', () => {
 
     dispose()
     expect(docListeners.get('visibilitychange')?.size ?? 0).toBe(0)
+  })
+})
+
+describe('UX-4C Docked /btw Rightbar Tab & Subagent Trigger Guard', () => {
+  it('registers apsis-btw-tab, wires openBtwCard/toggleBtwTab to sidebarRight, and disposes cleanly', () => {
+    const registeredTabs: unknown[] = []
+    const registeredSlots: Array<{ name: string; key?: string }> = []
+    const openTabCalls: string[] = []
+    let expanded = false
+    let activeKind: string | undefined
+    let toggleExpandedCount = 0
+
+    const mounted = createMutableStore<string | undefined>('s_main')
+    const controller = createBtwTabController({
+      sidebarRightTabs: {
+        register(def) {
+          registeredTabs.push(def)
+          return () => {
+            registeredTabs.length = 0
+          }
+        },
+      },
+      sidebarRight: {
+        mounted,
+        openTab(kind) {
+          openTabCalls.push(kind)
+          expanded = true
+          activeKind = kind
+        },
+        isExpanded: () => expanded,
+        active: () => (activeKind ? { id: 't1', kind: activeKind } : undefined),
+        toggleExpanded: () => {
+          toggleExpandedCount += 1
+          expanded = !expanded
+        },
+      },
+      slots: {
+        register(opts) {
+          registeredSlots.push({ name: opts.name, key: opts.key })
+          return () => {}
+        },
+      },
+    })
+
+    try {
+      expect(registeredTabs).toHaveLength(1)
+      expect(registeredSlots).toEqual([
+        { name: 'sidebar.right.pane.tab', key: APSIS_BTW_TAB_ID },
+        { name: 'sidebar.right.pane.tab.title', key: APSIS_BTW_TAB_ID },
+      ])
+
+      // Opening via store helper opens the docked rightbar tab
+      openBtwCard('s_main', 'btw_1')
+      expect(openTabCalls).toEqual([APSIS_BTW_TAB_KIND])
+      expect(getBtwCardUiState('s_main').activeBranchSessionId).toBe('btw_1')
+
+      // Toggling while already active & expanded collapses the rightbar
+      toggleBtwTab('s_main', 'btw_1')
+      expect(toggleExpandedCount).toBe(1)
+      expect(expanded).toBe(false)
+
+      // Toggling again re-opens the tab
+      toggleBtwTab('s_main', 'btw_1')
+      expect(openTabCalls).toEqual([APSIS_BTW_TAB_KIND, APSIS_BTW_TAB_KIND])
+      expect(expanded).toBe(true)
+    } finally {
+      controller.dispose()
+      resetBtwCardUiForTest()
+    }
+    expect(registeredTabs).toHaveLength(0)
+  })
+
+  it('renders docked Markdown, collapsible reasoning, and suppresses /btw inside subagent sessions', async () => {
+    const fakeCtx = {
+      get(name: string) {
+        if (name === 'sessions') {
+          return {
+            list: {
+              getSnapshot: () => ({
+                byId: {
+                  s_parent: { id: 's_parent', blank: false },
+                  s_fork: { id: 's_fork', blank: false, parentId: 's_parent' },
+                  s_sub: { id: 's_sub', blank: false, origin: 'subagent' },
+                },
+              }),
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    expect(readLiveSessionSubagent(fakeCtx, 's_parent')).toBe(false)
+    expect(readLiveSessionSubagent(fakeCtx, 's_fork')).toBe(false)
+    expect(readLiveSessionSubagent(fakeCtx, 's_sub')).toBe(true)
+
+    const source = createBtwInputTriggerSource({
+      getT: () => tZh,
+      getBtwClient: () => ({ store: createMutableStore(null) }) as unknown as ApsisBtwClientLike,
+      isSessionBlank: sid => readLiveSessionBlank(fakeCtx, sid),
+      isSessionSubagent: sid => readLiveSessionSubagent(fakeCtx, sid),
+    })
+    expect(await source.candidates({ sessionId: 's_sub' }, { query: 'btw', position: 'leading' })).toEqual([])
+    expect((await source.candidates({ sessionId: 's_fork' }, { query: 'btw', position: 'leading' })).length).toBe(1)
+
+    // Docked ApsisBtwFloatingOverlay renders Markdown + collapsible reasoning
+    const branch: ApsisBtwBranchViewLike = {
+      sessionId: 'btw_md_1',
+      parentSessionId: 's_parent',
+      title: 'Markdown check',
+      agentId: 'default',
+      memoryMode: 'readonly',
+      promoted: false,
+      forkedAtSeq: 2,
+      inheritedEventCount: 2,
+      running: false,
+      messageCount: 2,
+      streamRevision: 1,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    }
+    const btwStore = createMutableStore<ApsisBtwSnapshotLike | null>({
+      revision: 1,
+      branches: [branch],
+      hiddenSessionIds: ['btw_md_1'],
+    })
+    const btwClient: ApsisBtwClientLike = {
+      store: btwStore,
+      refresh: vi.fn(async () => {}),
+      create: vi.fn(async () => ({ branch })),
+      followup: vi.fn(async () => ({ branch })),
+      promote: vi.fn(async () => ({ branch })),
+      dismiss: vi.fn(async () => {}),
+      getMessages: vi.fn(async () => ({
+        sessionId: 'btw_md_1',
+        parentSessionId: 's_parent',
+        running: false,
+        streamRevision: 1,
+        items: [
+          { id: 'm1', seq: 1, role: 'user', text: 'Explain **glass**' },
+          {
+            id: 'm2',
+            seq: 2,
+            role: 'assistant',
+            reasoning: 'Checking token contrast first.',
+            text: 'Use **`--apsis-fill-2`**.\n\n```css\n.card { opacity: 1; }\n```',
+          },
+        ] as readonly ApsisBtwMessageItemLike[],
+      })),
+    }
+
+    openBtwCard('s_parent', 'btw_md_1')
+    try {
+      await withMountedDom(async ({ container, root }) => {
+        await act(async () => {
+          root.render(
+            createElement(ApsisBtwFloatingOverlay, {
+              variant: 'docked',
+              parentSessionId: 's_parent',
+              btwClient,
+              t: tZh,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        expect(container.querySelector('[data-btw-variant="docked"]')).not.toBeNull()
+        expect(container.querySelector('strong')?.textContent).toContain('--apsis-fill-2')
+        expect(container.querySelector('pre code')?.textContent).toContain('.card { opacity: 1; }')
+        // Collapsible reasoning starts collapsed -> clicking toggle reveals reasoning text
+        const reasoningToggle = container.querySelector(
+          '[data-apsis-btw-reasoning-toggle="true"]',
+        ) as HTMLButtonElement | null
+        expect(reasoningToggle).not.toBeNull()
+        expect(container.querySelector('[data-apsis-btw-reasoning-body="true"]')).toBeNull()
+        act(() => {
+          reasoningToggle?.click()
+        })
+        expect(
+          container.querySelector('[data-apsis-btw-reasoning-body="true"]')?.textContent,
+        ).toContain('Checking token contrast first.')
+      })
+    } finally {
+      resetBtwCardUiForTest()
+    }
   })
 })

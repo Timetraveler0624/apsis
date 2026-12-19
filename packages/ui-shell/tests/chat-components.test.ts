@@ -1312,6 +1312,8 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       // UX-1: `settings.onboarding` silent upstream gate (`apsis-onboarding-gate`, 1 registration)
       // UX-2: `conversation.hero.workspace` crystal-glass workspace picker takeover (1 registration, zero child slots)
       // UX-3: compaction (2) + turn status/retry (3) + inline prompt edit chain (1) + 17 localized tool views (23 registrations)
+      // UX-4B: `sidebar.right.tab.guide` crystal-glass rightbar guide replacement (1 registration)
+      // UX-4C: `apsis-btw-tab` docked rightbar tab body + title slots (2 registrations)
       expect(registeredNames).toContain('main')
       expect(registeredNames).toContain('conversation.chat.markdown.fence')
       expect(registeredNames).toContain('sidebar.right.pane.tab.title')
@@ -1322,7 +1324,7 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('conversation.hero.workspace')
       expect(registeredNames).toContain('conversation.chat.user.before')
       expect(registeredNames).toContain('sidebar.right.tab.guide')
-      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23 + 1)
+      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23 + 1 + 2)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

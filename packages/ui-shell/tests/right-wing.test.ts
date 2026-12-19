@@ -20,12 +20,14 @@ import type {
 import {
   aggregateActiveSkills,
   aggregateContextMedia,
+  aggregateContextMediaWithMeta,
   aggregateRecalledMemories,
   aggregateSubagentsAndTasks,
   APSIS_CONTEXT_TAB_ID,
   APSIS_CONTEXT_TAB_KIND,
   ApsisConversationWing,
   buildChangesSummaryUrl,
+  buildSessionFileAddress,
   buildVisibleWingSections,
   buildWingConversationData,
   computeMemoryRefreshKey,
@@ -39,6 +41,7 @@ import {
   formatByteSize,
   getSessionWingExpandedSections,
   hasPersistedSidebarRightLayout,
+  isTransientTempFilePath,
   normalizeChangedFiles,
   normalizeSavedMemoryItems,
   parseHostChangesSummary,
@@ -2042,15 +2045,19 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
           { params: { index: 0 } },
         )
 
-        // Clicking a `deliverables/presented` file does NOT fabricate a bogus `changes-review` URL
+        // Clicking a `deliverables/presented` file opens it directly in DSH document preview (NOT a bogus `changes-review` URL)
         const presentedRowBtn = container
           .querySelector('[data-wing-file-path="docs/summary.md"]')
           ?.querySelector('button')
         act(() => {
           presentedRowBtn?.click()
         })
-        expect(tabOpenResource).toHaveBeenCalledTimes(1)
-        expect(tabOpenTab).toHaveBeenCalledWith('files')
+        expect(tabOpenResource).toHaveBeenCalledTimes(2)
+        expect(tabOpenResource).toHaveBeenNthCalledWith(
+          2,
+          'dsh-resource://file/session/s_deliv/docs/summary.md',
+        )
+        expect(tabOpenTab).not.toHaveBeenCalled()
       })
     } finally {
       dispose()
@@ -2574,5 +2581,188 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     expect(html).toContain('data-wing-action="manage-memory"')
     expect(html).toContain(`>${tZh('wing.section.memoryManage')}<`)
     expect(html).toContain('title="历史会话 · 事实与偏好 · 2026-12-14"')
+  })
+
+  it('UX-4C: filters transient temp deliverables, collapses anonymous tool screenshots, surfaces subagentCatalog/agentTeam & opening memory', async () => {
+    // 1. Transient temp paths are excluded from auto-extracted deliverables
+    expect(isTransientTempFilePath('C:\\Users\\PC\\AppData\\Local\\Temp\\shot-1.png')).toBe(true)
+    expect(isTransientTempFilePath('/tmp/playwright-debug.html')).toBe(true)
+    expect(isTransientTempFilePath('src/index.html')).toBe(false)
+
+    const delivFiles = extractChangedFilesFromDeliverables({
+      events: [
+        {
+          type: 'deliverables/presented',
+          seq: 10,
+          data: {
+            turn: 1,
+            files: [
+              { path: 'C:\\Users\\PC\\AppData\\Local\\Temp\\verify-42.png' },
+              { path: 'src/index.html' },
+            ],
+          },
+        },
+      ],
+    })
+    expect(delivFiles.map(f => f.path)).toEqual(['src/index.html'])
+
+    // 2. Build session file addresses cleanly for relative & absolute paths
+    expect(buildSessionFileAddress('s_1', 'docs/my report.md')).toBe(
+      'dsh-resource://file/session/s_1/docs/my%20report.md',
+    )
+    expect(buildSessionFileAddress('s_1', 'D:\\workspace\\demo\\index.html')).toBe(
+      'dsh-resource://file/absolute/D:/workspace/demo/index.html',
+    )
+
+    // 3. Anonymous tool-result screenshots collapse while user uploads & named images stay
+    const mediaResult = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          content: [{ type: 'image', filename: 'design-ref.png', url: 'data:image/png;base64,AA' }],
+        },
+      },
+      {
+        type: 'tool/result',
+        seq: 2,
+        data: {
+          content: [
+            { type: 'image', mediaType: 'image/png' },
+            { type: 'image', mediaType: 'image/png' },
+            { type: 'image', mediaType: 'image/png' },
+          ],
+        },
+      },
+    ])
+    expect(mediaResult.items.map(i => i.name)).toEqual(['design-ref.png'])
+    expect(mediaResult.collapsedToolScreenshotCount).toBe(3)
+
+    // 4. subagentCatalog resolves descriptive titles & agentTeam tasks appear alongside
+    const subItems = aggregateSubagentsAndTasks({
+      sessionId: 's_ux4c',
+      subagentCatalog: [
+        {
+          id: 's_child_1',
+          name: 'UX Reviewer',
+          mode: 'background',
+        },
+      ],
+      sessions: [
+        {
+          id: 's_child_1',
+          parentId: 's_ux4c',
+          origin: 'subagent',
+          running: false,
+        },
+      ],
+      teamTasks: [
+        {
+          id: 'task_1',
+          subject: 'Verify rightbar contrast',
+          status: 'in_progress',
+          ownerName: 'Liora',
+        },
+      ],
+    })
+    expect(subItems).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'subagent',
+          sessionId: 's_child_1',
+          title: 'UX Reviewer',
+          mode: 'background',
+          status: 'done',
+        }),
+        expect.objectContaining({
+          kind: 'team_task',
+          id: 'team_task:task_1',
+          subject: 'Verify rightbar contrast',
+          ownerName: 'Liora',
+          status: 'in_progress',
+        }),
+      ]),
+    )
+
+    // 5. Opening static memory disclosure, artifacts list, and clean file rows without `+0`
+    const openArtifactSpy = vi.fn()
+    const openSubagentSpy = vi.fn()
+    await withReactDom(async ({ container, root }) => {
+      act(() => {
+        root.render(
+          createElement(ApsisConversationWing, {
+            sessionId: 's_ux4c',
+            data: {
+              ...EMPTY_WING_CONVERSATION_DATA,
+              memory: {
+                recalled: [],
+                saved: [],
+                opening: {
+                  sessionId: 's_ux4c',
+                  agentId: 'default',
+                  status: 'committed',
+                  mode: 'write',
+                  coreMarkdown: '- 喜欢清爽克制的玻璃质感。',
+                  coreLineCount: 1,
+                  sharedFacts: ['Apsis runs on DSH rc.3'],
+                  handoffEntries: ['[2026-12-19] 正在推进 UX-4C。'],
+                },
+              },
+              artifacts: [{ id: 'art_1', title: 'Preview Card', language: 'html' }],
+              files: [
+                {
+                  path: 'src/index.html',
+                  basename: 'index.html',
+                  directory: 'src',
+                  status: 'modified',
+                  added: 0,
+                  deleted: 0,
+                },
+              ],
+              subagents: subItems,
+              collapsedToolImageCount: 3,
+            },
+            expandedSections: { memory: true, files: true, subagents: true, media: true },
+            onOpenArtifact: openArtifactSpy,
+            onOpenSubagent: openSubagentSpy,
+            t: tZh,
+          }),
+        )
+      })
+
+      // Opening static memory starts collapsed -> click expands body
+      const openingToggle = container.querySelector('[data-wing-opening-toggle="true"]') as HTMLButtonElement | null
+      expect(openingToggle).not.toBeNull()
+      expect(openingToggle?.getAttribute('aria-expanded')).toBe('false')
+      act(() => {
+        openingToggle?.click()
+      })
+      expect(openingToggle?.getAttribute('aria-expanded')).toBe('true')
+      expect(container.textContent).toContain('喜欢清爽克制的玻璃质感。')
+
+      // Artifact row invokes onOpenArtifact
+      const artBtn = container
+        .querySelector('[data-wing-artifact-id="art_1"]')
+        ?.querySelector('button') as HTMLButtonElement | null
+      act(() => {
+        artBtn?.click()
+      })
+      expect(openArtifactSpy).toHaveBeenCalledWith('art_1')
+
+      // Zero-delta file omits `+0`
+      const filesPanel = container.querySelector('[data-wing-panel="files"]')
+      expect(filesPanel?.textContent).toContain('index.html')
+      expect(filesPanel?.textContent).not.toContain('+0')
+
+      // Subagent row forwards (sessionId, mode) and team task renders owner
+      const subBtn = container
+        .querySelector('[data-wing-subagent-id="s_child_1"]')
+        ?.querySelector('button') as HTMLButtonElement | null
+      act(() => {
+        subBtn?.click()
+      })
+      expect(openSubagentSpy).toHaveBeenCalledWith('s_child_1', 'background')
+      expect(container.textContent).toContain('Verify rightbar contrast')
+    })
   })
 })

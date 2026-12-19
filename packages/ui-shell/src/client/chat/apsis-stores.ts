@@ -671,6 +671,27 @@ export interface ApsisImportMemoryBundleResultLike {
   readonly modeUsed: 'merge' | 'replace'
 }
 
+export type ApsisOpeningMemoryStatus =
+  | 'disabled'
+  | 'incognito'
+  | 'group_ephemeral'
+  | 'committed'
+  | 'preview'
+
+export interface ApsisSessionOpeningMemoryLike {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly status: ApsisOpeningMemoryStatus
+  readonly mode: ApsisSessionMemoryMode
+  readonly modeReason?: 'user' | 'fork_readonly' | 'group'
+  readonly sharePublicFacts: boolean
+  readonly coreMarkdown: string
+  readonly coreLineCount: number
+  readonly sharedFacts: readonly string[]
+  readonly handoffEntries: readonly string[]
+  readonly soloAwaySummary: string | null
+}
+
 export interface ApsisMemoryClientLike {
   readonly store: HostObservable<ApsisMemorySnapshotLike | null>
   refresh?(): Promise<void>
@@ -684,6 +705,10 @@ export interface ApsisMemoryClientLike {
     sessionId: string,
     options?: { readonly agentId?: string; readonly includeInvalidated?: boolean },
   ): Promise<readonly ApsisSessionMemoryItemLike[]>
+  getSessionOpeningMemory?(
+    sessionId: string,
+    options?: { readonly agentId?: string },
+  ): Promise<ApsisSessionOpeningMemoryLike>
   forgetItem?(
     itemId: string,
     options?: ApsisForgetItemInputLike,
@@ -3316,6 +3341,23 @@ export function getBtwCardUiState(parentSessionId: string | undefined | null): B
   return btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
 }
 
+export interface BtwTabHostAdapter {
+  readonly openTab: (parentSessionId: string, branchSessionId?: string | null) => void
+  readonly toggleTab?: (parentSessionId: string) => void
+  readonly closeTab?: (parentSessionId: string) => void
+}
+
+let activeBtwTabHost: BtwTabHostAdapter | null = null
+
+export function registerBtwTabHost(adapter: BtwTabHostAdapter): () => void {
+  activeBtwTabHost = adapter
+  return () => {
+    if (activeBtwTabHost === adapter) {
+      activeBtwTabHost = null
+    }
+  }
+}
+
 export function openBtwCard(
   parentSessionId: string | undefined | null,
   branchSessionId?: string | null,
@@ -3327,21 +3369,57 @@ export function openBtwCard(
     typeof branchSessionId === 'string' && branchSessionId.trim().length > 0
       ? branchSessionId.trim()
       : prev.activeBranchSessionId
-  if (prev.open && prev.activeBranchSessionId === nextBranch) return
-  btwCardUiByParent.set(key, Object.freeze({ open: true, activeBranchSessionId: nextBranch }))
-  emitBtwCardUi()
+  const changed = !prev.open || prev.activeBranchSessionId !== nextBranch
+  if (changed) {
+    btwCardUiByParent.set(key, Object.freeze({ open: true, activeBranchSessionId: nextBranch }))
+    emitBtwCardUi()
+  }
+  if (activeBtwTabHost && typeof parentSessionId === 'string' && parentSessionId.trim().length > 0) {
+    activeBtwTabHost.openTab(parentSessionId.trim(), nextBranch)
+  }
+}
+
+export function toggleBtwTab(
+  parentSessionId: string | undefined | null,
+  fallbackBranchSessionId?: string | null,
+): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return
+  const prev = btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+  const rememberedBranch =
+    prev.activeBranchSessionId ??
+    (typeof fallbackBranchSessionId === 'string' && fallbackBranchSessionId.trim().length > 0
+      ? fallbackBranchSessionId.trim()
+      : null)
+  if (activeBtwTabHost?.toggleTab && typeof parentSessionId === 'string' && parentSessionId.trim().length > 0) {
+    if (rememberedBranch && prev.activeBranchSessionId !== rememberedBranch) {
+      btwCardUiByParent.set(key, Object.freeze({ open: true, activeBranchSessionId: rememberedBranch }))
+      emitBtwCardUi()
+    }
+    activeBtwTabHost.toggleTab(parentSessionId.trim())
+    return
+  }
+  if (prev.open) {
+    closeBtwCard(parentSessionId)
+  } else {
+    openBtwCard(parentSessionId, rememberedBranch)
+  }
 }
 
 export function closeBtwCard(parentSessionId: string | undefined | null): void {
   const key = normalizeApsisSessionId(parentSessionId)
   if (!key) return
   const prev = btwCardUiByParent.get(key)
-  if (!prev || !prev.open) return
-  btwCardUiByParent.set(
-    key,
-    Object.freeze({ open: false, activeBranchSessionId: prev.activeBranchSessionId }),
-  )
-  emitBtwCardUi()
+  if (prev && prev.open) {
+    btwCardUiByParent.set(
+      key,
+      Object.freeze({ open: false, activeBranchSessionId: prev.activeBranchSessionId }),
+    )
+    emitBtwCardUi()
+  }
+  if (activeBtwTabHost?.closeTab && typeof parentSessionId === 'string' && parentSessionId.trim().length > 0) {
+    activeBtwTabHost.closeTab(parentSessionId.trim())
+  }
 }
 
 export function selectBtwBranch(

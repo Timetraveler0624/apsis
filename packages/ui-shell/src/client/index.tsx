@@ -89,8 +89,8 @@ import {
 } from './navigation/index.js'
 import { isSharedGroupSessionId } from './navigation/session-model.js'
 import {
-  ApsisBtwFloatingOverlay,
   ConnectedWingBtwBranchBadge,
+  createBtwTabController,
   createRightWingController,
 } from './wing/index.js'
 import {
@@ -1010,36 +1010,8 @@ function ConnectedApsisShellBody({
     }
   }, [ctx])
 
-  const liveBtwClient = useMemo(() => {
-    void serviceRev
-    return readApsisClients(ctx).btw
-  }, [ctx, serviceRev])
-
-  const activeSessionIsBlank =
-    spatialBridge.activeSessionBlank ||
-    readLiveSessionBlank(ctx, spatialBridge.activeSessionId)
-
-  const sideQuestionOverlayContent = useMemo(
-    () =>
-      layoutState.posture === 'focus' &&
-      spatialBridge.activeSessionId &&
-      !activeSessionIsBlank ? (
-        <ApsisBtwFloatingOverlay
-          parentSessionId={spatialBridge.activeSessionId}
-          btwClient={liveBtwClient}
-          onOpenPromotedSession={onOpenSession}
-          t={t}
-        />
-      ) : null,
-    [
-      layoutState.posture,
-      spatialBridge.activeSessionId,
-      activeSessionIsBlank,
-      liveBtwClient,
-      onOpenSession,
-      t,
-    ],
-  )
+  // UX-4: `/btw` side questions live natively in the right-sidebar `apsis-btw` tab (no floating chat overlay).
+  const sideQuestionOverlayContent: ReactNode = null
 
   // Lazy-mount 3D Star Atlas on first visit and keep WebGL2 + baked cubemap warm at 0fps
   // when inactive so Expand & Shrink transitions start on frame 0 without cold-boot stalls.
@@ -2262,6 +2234,15 @@ export function apply(ctx: ClientContextLike): void {
         ? ctx.slots.inject('conversation.hero.workspace', registerWorkspacePicker)
         : registerWorkspacePicker()
 
+    const artifactsController = createArtifactsController(ctx, {
+      resolveT,
+    })
+    artifactsControllerRef = artifactsController
+    const disposeArtifacts = (): void => {
+      artifactsControllerRef = null
+      artifactsController.dispose()
+    }
+
     const renderWingSideQuestionSlot = (sessionId: string, wingT?: ShellTranslate): ReactNode => (
       <ConnectedWingBtwBranchBadge
         parentSessionId={sessionId}
@@ -2271,6 +2252,7 @@ export function apply(ctx: ClientContextLike): void {
     )
 
     let disposeRightWing: () => void
+    let disposeBtwTab: () => void
     if (typeof ctx.inject === 'function') {
       const scope = ctx.inject(['sidebarRightTabs', 'sidebarRight'], child => {
         child.effect(() => {
@@ -2287,10 +2269,18 @@ export function apply(ctx: ClientContextLike): void {
                 tab: 'memories',
               })
             },
+            artifactStore: artifactsController.store,
             renderSideQuestionSlot: renderWingSideQuestionSlot,
           })
           return () => ctrl.dispose()
         }, 'apsis-ui-shell: right wing apsis-context tab')
+        child.effect(() => {
+          const btwCtrl = createBtwTabController(child, {
+            resolveT,
+            onOpenPromotedSession: sessionId => openHomeSession(sessionId),
+          })
+          return () => btwCtrl.dispose()
+        }, 'apsis-ui-shell: right wing apsis-btw tab')
       })
       disposeRightWing = () => {
         if (typeof scope === 'function') {
@@ -2299,6 +2289,7 @@ export function apply(ctx: ClientContextLike): void {
           scope.dispose()
         }
       }
+      disposeBtwTab = () => {}
     } else {
       const rightWingController = createRightWingController(ctx, {
         resolveT,
@@ -2313,9 +2304,15 @@ export function apply(ctx: ClientContextLike): void {
             tab: 'memories',
           })
         },
+        artifactStore: artifactsController.store,
         renderSideQuestionSlot: renderWingSideQuestionSlot,
       })
+      const btwTabController = createBtwTabController(ctx, {
+        resolveT,
+        onOpenPromotedSession: sessionId => openHomeSession(sessionId),
+      })
       disposeRightWing = () => rightWingController.dispose()
+      disposeBtwTab = () => btwTabController.dispose()
     }
 
     // UX-1: Silence upstream DSH preview notice ("DeepSeek Harness 0.2") & blocking DeepSeek-only
@@ -2346,15 +2343,6 @@ export function apply(ctx: ClientContextLike): void {
       getTranslate: () => defaultTranslate,
       getLang: () => (defaultTranslate('drawer.archived.roleUser') === 'You' ? 'en' : 'zh'),
     })
-
-    const artifactsController = createArtifactsController(ctx, {
-      resolveT,
-    })
-    artifactsControllerRef = artifactsController
-    const disposeArtifacts = (): void => {
-      artifactsControllerRef = null
-      artifactsController.dispose()
-    }
 
     // Step 5B: Reactive service readiness listener + Desktop notification click-ack + Browser fallback + Global presence-return
     const serviceReadyListeners = new Set<() => void>()
@@ -2451,6 +2439,7 @@ export function apply(ctx: ClientContextLike): void {
       disposeSessionHeaderMenu()
       disposePrismSlots()
       disposeOnboardingGate()
+      disposeBtwTab()
       disposeRightWing()
       disposeWorkspacePicker()
       disposeHeroFrame()

@@ -159,11 +159,87 @@ function matchesBtwQuery(query: string, label: string): boolean {
  * while the main parent session is `running === true` with ZERO events written to
  * the parent session log.
  */
+export function readLiveSessionSubagent(
+  ctx: ApsisServiceLookupLike | null | undefined,
+  sessionId: string | undefined | null,
+): boolean {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sid || !ctx || typeof ctx.get !== 'function') return false
+  try {
+    const sessionsSvc = ctx.get('sessions') as
+      | {
+          list?: {
+            getSnapshot?():
+              | {
+                  readonly byId?: Readonly<
+                    Record<
+                      string,
+                      | {
+                          readonly id?: string
+                          readonly origin?: string
+                          readonly meta?: { readonly origin?: string }
+                        }
+                      | undefined
+                    >
+                  >
+                }
+              | readonly Record<string, unknown>[]
+          }
+          binding?(id: string): {
+            readonly header?: { readonly origin?: string }
+            readonly session?: { readonly header?: { readonly origin?: string } }
+          } | undefined
+        }
+      | undefined
+    const binding = sessionsSvc?.binding?.(sid)
+    if (binding?.header?.origin === 'subagent' || binding?.session?.header?.origin === 'subagent') {
+      return true
+    }
+    const snap = sessionsSvc?.list?.getSnapshot?.()
+    const norm = normalizeApsisSessionId(sid)
+    if (snap && !Array.isArray(snap) && 'byId' in snap && snap.byId && typeof snap.byId === 'object') {
+      const byId = snap.byId
+      const direct = byId[sid]
+      if (direct && (direct.origin === 'subagent' || direct.meta?.origin === 'subagent')) {
+        return true
+      }
+      if (norm) {
+        for (const entry of Object.values(byId)) {
+          if (!entry) continue
+          if (
+            normalizeApsisSessionId(entry.id) === norm &&
+            (entry.origin === 'subagent' || entry.meta?.origin === 'subagent')
+          ) {
+            return true
+          }
+        }
+      }
+    } else if (Array.isArray(snap)) {
+      const matched = snap.find(
+        item =>
+          item &&
+          (item.id === sid ||
+            item.sessionId === sid ||
+            (norm && normalizeApsisSessionId(String(item.id ?? item.sessionId ?? '')) === norm)),
+      )
+      if (matched) {
+        if (matched.origin === 'subagent') return true
+        const meta = matched.meta as { readonly origin?: string } | undefined
+        if (meta?.origin === 'subagent') return true
+      }
+    }
+  } catch {
+    // Ignore transient lookup failures
+  }
+  return false
+}
+
 export function createBtwInputTriggerSource(
   options: {
     readonly getT: () => ShellTranslate
     readonly getBtwClient: () => ApsisBtwClientLike | undefined
     readonly isSessionBlank?: (sessionId: string) => boolean
+    readonly isSessionSubagent?: (sessionId: string) => boolean
     readonly onBranchCreated?: (parentSessionId: string, branchSessionId: string) => void
   },
 ): InputTriggerSourceLike {
@@ -174,6 +250,13 @@ export function createBtwInputTriggerSource(
     return Boolean(options.isSessionBlank?.(sid))
   }
 
+  const isDisallowedSession = (session: InputTriggerSessionProjectionLike): boolean => {
+    if (isBlankSession(session)) return true
+    const sid = typeof session?.sessionId === 'string' ? session.sessionId.trim() : ''
+    if (!sid) return true
+    return Boolean(options.isSessionSubagent?.(sid))
+  }
+
   const buildClaim = (session: InputTriggerSessionProjectionLike): InputTriggerCommandClaimLike => {
     const t = options.getT()
     return {
@@ -182,7 +265,7 @@ export function createBtwInputTriggerSource(
       hint: t('btw.command.hint'),
       submit: async (args: string): Promise<InputTriggerSubmitOutcomeLike> => {
         const currentT = options.getT()
-        if (isBlankSession(session)) {
+        if (isDisallowedSession(session)) {
           return { kind: 'error', text: currentT('btw.command.blankSession') }
         }
         const question = args.trim()
@@ -217,7 +300,7 @@ export function createBtwInputTriggerSource(
 
     async candidates(session, req) {
       if (req.position !== 'leading') return []
-      if (isBlankSession(session)) return []
+      if (isDisallowedSession(session)) return []
       const btwClient = options.getBtwClient()
       if (!btwClient) return []
       const t = options.getT()
@@ -235,20 +318,20 @@ export function createBtwInputTriggerSource(
 
     onPick(pick) {
       if (pick.candidate.name !== BTW_COMMAND_NAME) return undefined
-      if (isBlankSession(pick.session)) return undefined
+      if (isDisallowedSession(pick.session)) return undefined
       return { claim: buildClaim(pick.session) }
     },
 
     matchSpace(session, token) {
       if (token.trim().toLowerCase() !== '/btw') return undefined
-      if (isBlankSession(session)) return undefined
+      if (isDisallowedSession(session)) return undefined
       if (!options.getBtwClient()) return undefined
       return { claim: buildClaim(session) }
     },
 
     async matchClaim(session, token) {
       if (token.trim().toLowerCase() !== '/btw') return undefined
-      if (isBlankSession(session)) return undefined
+      if (isDisallowedSession(session)) return undefined
       if (!options.getBtwClient()) return undefined
       return buildClaim(session)
     },
@@ -256,6 +339,7 @@ export function createBtwInputTriggerSource(
     async matchEnter(session, line) {
       const match = BTW_ENTER_RE.exec(line.trim())
       if (!match) return undefined
+      if (options.isSessionSubagent?.(session.sessionId)) return undefined
       const t = options.getT()
       if (isBlankSession(session)) {
         throw new Error(t('btw.command.blankSession'))
@@ -287,11 +371,13 @@ export function registerBtwInputTrigger(
   const getBtwClient = options.getBtwClient ?? (() => readApsisClients(ctx).btw)
   const isSessionBlank =
     options.isSessionBlank ?? ((sessionId: string) => readLiveSessionBlank(ctx, sessionId))
+  const isSessionSubagent = (sessionId: string) => readLiveSessionSubagent(ctx, sessionId)
 
   const source = createBtwInputTriggerSource({
     getT,
     getBtwClient,
     isSessionBlank,
+    isSessionSubagent,
     onBranchCreated: options.onBranchCreated,
   })
 

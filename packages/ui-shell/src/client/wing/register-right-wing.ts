@@ -24,7 +24,15 @@ import {
   useApsisStoreSlice,
   type ApsisServiceLookupLike,
   type ApsisSessionMemoryItemLike,
+  type ApsisSessionOpeningMemoryLike,
 } from '../chat/apsis-stores.js'
+import {
+  extractAssistantTextsFromEventSourceSnapshot,
+  normalizeArtifactSessionKey,
+  scanArtifactsFromSources,
+  type ArtifactStore,
+  type ArtifactStoreSnapshot,
+} from '../artifacts/scanner.js'
 import {
   readPersistedRightbarWidth,
   resolveShellGeometry,
@@ -41,6 +49,7 @@ import {
   computeMemoryRefreshKey,
   extractWorkspaceChangesAnnouncements,
   parseHostChangesSummary,
+  type WingArtifactItem,
   type WingCardMode,
   type WingChangedFileInput,
   type WingChangedFileItem,
@@ -48,6 +57,8 @@ import {
   type WingMediaAttachmentItem,
   type WingSessionEventLike,
   type WingSessionRecordLike,
+  type WingSubagentCatalogEntryLike,
+  type WingTeamTaskLike,
   type WingTimelineSnapshotLike,
 } from './wing-model.js'
 
@@ -72,6 +83,31 @@ export const DEFAULT_WING_AUTO_OPEN_BREAKPOINT = 1600
 
 /** DSH `ui-deliverables` changes-review resource prefix for diff opening. */
 const CHANGES_REVIEW_ADDRESS_PREFIX = 'dsh-resource://changes-review/session/'
+/** DSH `ui-sidebar-files` / `ui-sidebar-documentpreview` resource prefix for direct file preview opening. */
+const FILE_RESOURCE_ADDRESS_PREFIX = 'dsh-resource://file/'
+/** DSH `ui-subagent` embedded rightbar chat resource prefix. */
+const SUBAGENT_CHAT_ADDRESS_PREFIX = 'dsh-resource://subagentchat/session/'
+
+function encodeFileSegment(segment: string): string {
+  return encodeURIComponent(segment).replace(/%3A/gi, ':')
+}
+
+export function buildSessionFileAddress(sessionId: string, rawPath: string): string | null {
+  const trimmed = rawPath.trim()
+  if (!trimmed) return null
+  const normalized = trimmed.replace(/\\/g, '/')
+  const isWindowsAbs = /^[A-Za-z]:\//.test(normalized)
+  const isPosixAbs = normalized.startsWith('/')
+  if (isWindowsAbs || isPosixAbs) {
+    const cleanAbs = isPosixAbs ? normalized.replace(/^\/+/, '') : normalized
+    const encoded = cleanAbs.split('/').filter(Boolean).map(encodeFileSegment).join('/')
+    return encoded ? `${FILE_RESOURCE_ADDRESS_PREFIX}absolute/${encoded}` : null
+  }
+  const cleanRel = normalized.replace(/^(?:\.\/)+/, '')
+  const encodedRel = cleanRel.split('/').filter(Boolean).map(encodeFileSegment).join('/')
+  if (!encodedRel || !sessionId.trim()) return null
+  return `${FILE_RESOURCE_ADDRESS_PREFIX}session/${encodeFileSegment(sessionId.trim())}/${encodedRel}`
+}
 
 const MAX_AUTO_OPEN_RETRIES = 3
 
@@ -228,6 +264,9 @@ export interface RegisterRightWingOptions {
   /** Optional override callbacks for diff / subagent / handoff navigation. */
   readonly onOpenFileDiff?: (file: WingChangedFileItem, sessionId: string) => void
   readonly onSelectSession?: (targetSessionId: string) => void
+  /** Optional shared ArtifactStore + canvas opener to surface generated artifacts inside the wing. */
+  readonly artifactStore?: ArtifactStore
+  readonly onOpenArtifact?: (sessionId: string, artifactId: string) => void
   /** Reserved Phase 5 `/btw` side-question extension mount point. */
   readonly sideQuestionSlot?: ReactNode
   readonly renderSideQuestionSlot?: (sessionId: string, t: ShellTranslate) => ReactNode
@@ -381,6 +420,35 @@ const EMPTY_MEDIA: readonly WingMediaAttachmentItem[] = Object.freeze([])
 const EMPTY_SAVED_ITEMS: readonly ApsisSessionMemoryItemLike[] = Object.freeze([])
 const EMPTY_SUMMARIES_BY_SEQ: Readonly<Record<number, WingHostChangesSummaryLike>> =
   Object.freeze({})
+const EMPTY_SUBAGENT_CATALOG: readonly WingSubagentCatalogEntryLike[] = Object.freeze([])
+const EMPTY_TEAM_TASKS: readonly WingTeamTaskLike[] = Object.freeze([])
+const EMPTY_ARTIFACTS: readonly WingArtifactItem[] = Object.freeze([])
+
+const subagentCatalogCache = new WeakMap<object, readonly WingSubagentCatalogEntryLike[]>()
+const teamTasksCache = new WeakMap<object, readonly WingTeamTaskLike[]>()
+
+function extractSubagentCatalogFromProjection(value: unknown): readonly WingSubagentCatalogEntryLike[] {
+  if (!value || typeof value !== 'object') return EMPTY_SUBAGENT_CATALOG
+  const cached = subagentCatalogCache.get(value)
+  if (cached) return cached
+  const list = Array.isArray(value)
+    ? (value as readonly WingSubagentCatalogEntryLike[])
+    : Array.isArray((value as { entries?: unknown }).entries)
+      ? ((value as { entries: readonly WingSubagentCatalogEntryLike[] }).entries)
+      : EMPTY_SUBAGENT_CATALOG
+  subagentCatalogCache.set(value, list)
+  return list
+}
+
+function extractAgentTeamTasksFromProjection(value: unknown): readonly WingTeamTaskLike[] {
+  if (!value || typeof value !== 'object') return EMPTY_TEAM_TASKS
+  const cached = teamTasksCache.get(value)
+  if (cached) return cached
+  const rec = value as { enabled?: unknown; tasks?: unknown }
+  const list = Array.isArray(rec.tasks) ? (rec.tasks as readonly WingTeamTaskLike[]) : EMPTY_TEAM_TASKS
+  teamTasksCache.set(value, list)
+  return list
+}
 
 const chatEventsCache = new WeakMap<object, readonly WingSessionEventLike[]>()
 const bindingEventsCache = new WeakMap<object, readonly WingSessionEventLike[]>()
@@ -541,6 +609,8 @@ function extractChangedFilesFromProjection(value: unknown): readonly WingChanged
   return value as readonly WingChangedFileInput[]
 }
 
+const isMediaPathOpenable = (item: WingMediaAttachmentItem): boolean => Boolean(item.path)
+
 function resolveSidebarRightTabs(ctx: RightWingContextLike): SidebarRightTabsRegistryLike | undefined {
   if (typeof ctx.get === 'function') {
     try {
@@ -612,6 +682,7 @@ export function selectHostSession(ctx: RightWingContextLike, targetSessionId: st
 
 const NOOP_SUBSCRIBE = (): (() => void) => () => {}
 const GET_NULL_LAYOUT_STATE = (): null => null
+const GET_NULL_ARTIFACT_SNAPSHOT = (): ArtifactStoreSnapshot | null => null
 
 interface InternalCardModeStore {
   readonly observable: HostObservable<WingCardMode>
@@ -664,12 +735,28 @@ function createApsisContextTabSlot(deps: {
       typeof props.useProjection === 'function'
         ? props.useProjection('changedFiles', extractChangedFilesFromProjection)
         : undefined
+    const subagentCatalogProjection =
+      typeof props.useProjection === 'function'
+        ? props.useProjection('subagentCatalog', extractSubagentCatalogFromProjection)
+        : undefined
+    const agentTeamTasksProjection =
+      typeof props.useProjection === 'function'
+        ? props.useProjection('agentTeam', extractAgentTeamTasksFromProjection)
+        : undefined
 
     // Subscribe directly to live DSH `sessions.binding(sessionId).eventSource` so real
     // `workspace/changes`, `deliverables/presented`, `apsis:memory-recall` and `apsis:task-handoff`
     // events flow into the right wing even when `useChat` is absent on `sidebar.right.pane.tab`.
     const sessionEventSource = resolveSessionEventSource(deps.ctx, sessionId)
     const bindingEvents = useApsisStoreSlice(sessionEventSource, extractBindingEventsFromSnapshot)
+    const rawEventSourceSnapshot = useApsisStoreSlice(sessionEventSource, snap => snap)
+
+    const artifactStore = deps.options.artifactStore
+    const artifactSnapshot = useSyncExternalStore(
+      artifactStore ? artifactStore.subscribe : NOOP_SUBSCRIBE,
+      artifactStore ? artifactStore.getSnapshot : GET_NULL_ARTIFACT_SNAPSHOT,
+      artifactStore ? artifactStore.getSnapshot : GET_NULL_ARTIFACT_SNAPSHOT,
+    )
 
     const presentationMode = useSyncExternalStore(
       deps.cardModeStore.observable.subscribe,
@@ -730,6 +817,77 @@ function createApsisContextTabSlot(deps: {
     const [memoryError, setMemoryError] = useState<string | null>(null)
     const [retryNonce, setRetryNonce] = useState(0)
     const requestSeqRef = useRef(0)
+
+    const [openingState, setOpeningState] = useState<{
+      readonly sessionId: string | undefined
+      readonly agentId: string | null | undefined
+      readonly snapshot: ApsisSessionOpeningMemoryLike | null
+    }>(() => ({
+      sessionId: undefined,
+      agentId: undefined,
+      snapshot: null,
+    }))
+    const openingRequestSeqRef = useRef(0)
+
+    const openingMemory =
+      openingState.sessionId === sessionId && openingState.agentId === resolvedAgent.agentId
+        ? openingState.snapshot
+        : null
+
+    const openingMemoryRefreshKey = useMemo(() => {
+      const memView = resolveSessionMemoryView({
+        sessionId,
+        sessionBlank: false,
+        memorySnapshot,
+      })
+      return [
+        refreshKey,
+        memView.mode,
+        String(memorySnapshot?.enabled ?? ''),
+        String(memorySnapshot?.sharePublicFacts ?? ''),
+      ].join('|')
+    }, [sessionId, refreshKey, memorySnapshot])
+
+    useEffect(() => {
+      const normalizedSid = normalizeApsisSessionId(sessionId)
+      const targetAgentId = resolvedAgent.agentId
+      const memoryClient = getClients().memory
+      if (
+        !normalizedSid ||
+        !memoryClient ||
+        typeof memoryClient.getSessionOpeningMemory !== 'function'
+      ) {
+        setOpeningState(prev =>
+          prev.sessionId === sessionId && prev.agentId === targetAgentId && prev.snapshot === null
+            ? prev
+            : { sessionId, agentId: targetAgentId, snapshot: null },
+        )
+        return
+      }
+
+      const seq = ++openingRequestSeqRef.current
+      let cancelled = false
+      void memoryClient
+        .getSessionOpeningMemory(sessionId, {
+          ...(targetAgentId ? { agentId: targetAgentId } : {}),
+        })
+        .then(
+          snap => {
+            if (cancelled || openingRequestSeqRef.current !== seq) return
+            setOpeningState({
+              sessionId,
+              agentId: targetAgentId,
+              snapshot: snap ?? null,
+            })
+          },
+          () => {
+            // Best-effort opening snapshot: never break dynamic memory display on transient failure
+          },
+        )
+      return () => {
+        cancelled = true
+      }
+    }, [sessionId, openingMemoryRefreshKey, retryNonce, resolvedAgent.agentId])
 
     const savedItems =
       savedItemsState.sessionId === sessionId &&
@@ -958,6 +1116,25 @@ function createApsisContextTabSlot(deps: {
       return [...fromOption, ...skillsProjection]
     }, [sessionId, skillsProjection])
 
+    const wingArtifacts = useMemo<readonly WingArtifactItem[]>(() => {
+      if (!artifactStore && !rawEventSourceSnapshot) return EMPTY_ARTIFACTS
+      const sessionKey = normalizeArtifactSessionKey(sessionId)
+      const liveBlocks = artifactSnapshot?.liveBySession[sessionKey] ?? []
+      const assistantTexts = rawEventSourceSnapshot
+        ? extractAssistantTextsFromEventSourceSnapshot(rawEventSourceSnapshot)
+        : []
+      if (liveBlocks.length === 0 && assistantTexts.length === 0) return EMPTY_ARTIFACTS
+      const scanned = scanArtifactsFromSources(assistantTexts, liveBlocks)
+      if (scanned.groups.length === 0) return EMPTY_ARTIFACTS
+      return scanned.groups.map(group => ({
+        id: group.latest.id,
+        kind: group.latest.kind,
+        title: group.latest.title,
+        lang: group.latest.lang,
+        revisionCount: group.versions.length,
+      }))
+    }, [artifactStore, artifactSnapshot, rawEventSourceSnapshot, sessionId])
+
     const data = useMemo(
       () =>
         buildWingConversationData({
@@ -965,9 +1142,13 @@ function createApsisContextTabSlot(deps: {
           events,
           timeline: chatTimelineFromHook,
           changesSummariesBySeq,
+          openingMemory,
           savedMemories: savedItems,
+          artifacts: wingArtifacts,
           changedFiles: explicitChangedFiles,
           sessions,
+          subagentCatalog: subagentCatalogProjection,
+          teamTasks: agentTeamTasksProjection,
           coreInfraSnapshot,
           memorySnapshot,
           agentsSnapshot,
@@ -982,9 +1163,13 @@ function createApsisContextTabSlot(deps: {
         events,
         chatTimelineFromHook,
         changesSummariesBySeq,
+        openingMemory,
         savedItems,
+        wingArtifacts,
         explicitChangedFiles,
         sessions,
+        subagentCatalogProjection,
+        agentTeamTasksProjection,
         coreInfraSnapshot,
         memorySnapshot,
         agentsSnapshot,
@@ -1037,11 +1222,54 @@ function createApsisContextTabSlot(deps: {
             return
           }
         }
+        const fileAddress = buildSessionFileAddress(sessionId, file.path)
+        if (fileAddress) {
+          if (typeof tabActions?.openResource === 'function') {
+            tabActions.openResource(fileAddress)
+            return
+          }
+          if (typeof svc?.openResource === 'function') {
+            svc.openResource(fileAddress)
+            return
+          }
+        }
         if (typeof tabActions?.openTab === 'function') {
           tabActions.openTab('files')
         } else {
           svc?.openTab('files')
         }
+      },
+      [sessionId, tabInfo],
+    )
+
+    const handleOpenArtifact = useCallback(
+      (artifactId: string) => {
+        if (deps.options.onOpenArtifact) {
+          deps.options.onOpenArtifact(sessionId, artifactId)
+          return
+        }
+        deps.options.artifactStore?.selectArtifact(sessionId, { artifactId })
+        const tabActions = tabInfo?.tab?.actions
+        if (typeof tabActions?.openTab === 'function') {
+          tabActions.openTab('apsis-artifact')
+        } else {
+          resolveSidebarRightService(deps.ctx)?.openTab('apsis-artifact')
+        }
+      },
+      [sessionId, tabInfo],
+    )
+
+    const handleOpenMedia = useCallback(
+      (item: WingMediaAttachmentItem) => {
+        if (!item.path) return
+        const fileAddress = buildSessionFileAddress(sessionId, item.path)
+        if (!fileAddress) return
+        const tabActions = tabInfo?.tab?.actions
+        if (typeof tabActions?.openResource === 'function') {
+          tabActions.openResource(fileAddress)
+          return
+        }
+        resolveSidebarRightService(deps.ctx)?.openResource?.(fileAddress)
       },
       [sessionId, tabInfo],
     )
@@ -1053,6 +1281,31 @@ function createApsisContextTabSlot(deps: {
       }
       selectHostSession(deps.ctx, targetSessionId)
     }, [])
+
+    const handleOpenSubagent = useCallback(
+      (targetSessionId: string, mode?: string) => {
+        if (deps.options.onSelectSession) {
+          deps.options.onSelectSession(targetSessionId)
+          return
+        }
+        const tabActions = tabInfo?.tab?.actions
+        const svc = resolveSidebarRightService(deps.ctx)
+        if (sessionId && (typeof tabActions?.openResource === 'function' || typeof svc?.openResource === 'function')) {
+          const safeMode = mode?.trim() || 'one-shot'
+          const addr = `${SUBAGENT_CHAT_ADDRESS_PREFIX}${encodeURIComponent(targetSessionId)}?parent=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(safeMode)}`
+          if (typeof tabActions?.openResource === 'function') {
+            tabActions.openResource(addr, { kind: 'subagentchat' })
+            return
+          }
+          if (typeof svc?.openResource === 'function') {
+            svc.openResource(addr, { kind: 'subagentchat' })
+            return
+          }
+        }
+        selectHostSession(deps.ctx, targetSessionId)
+      },
+      [sessionId, tabInfo],
+    )
 
     const sideQuestionSlot = deps.options.renderSideQuestionSlot
       ? deps.options.renderSideQuestionSlot(sessionId, t)
@@ -1106,7 +1359,10 @@ function createApsisContextTabSlot(deps: {
       memoryError,
       onRetryLoadMemory: handleRetryLoadMemory,
       onOpenFileDiff: handleOpenFileDiff,
-      onOpenSubagent: handleSelectSession,
+      onOpenArtifact: wingArtifacts.length > 0 ? handleOpenArtifact : undefined,
+      onOpenSubagent: handleOpenSubagent,
+      onOpenMedia: handleOpenMedia,
+      canOpenMedia: isMediaPathOpenable,
       onJumpToHandoffSource: handleSelectSession,
       sideQuestionSlot,
       t,

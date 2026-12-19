@@ -1,0 +1,242 @@
+import { createElement, useMemo, type ReactNode } from 'react'
+import { APSIS_SHELL_LOCALE_NS, createShellTranslator, type ShellTranslate } from '../i18n.js'
+import {
+  getBtwBranchesForParent,
+  readApsisClients,
+  registerBtwTabHost,
+  useApsisStore,
+  type ApsisServiceLookupLike,
+} from '../chat/apsis-stores.js'
+import { readLiveSessionBlank } from '../chat/register-btw-trigger.js'
+import { ApsisBtwFloatingOverlay } from './ApsisBtwCard.js'
+import { ApsisBtwIcon } from './ApsisRightbarIcons.js'
+import type {
+  RightWingContextLike,
+  SidebarRightServiceLike,
+  SidebarRightTabsRegistryLike,
+} from './register-right-wing.js'
+
+/** Stage 1 tab definition ID & Stage 2 keyed slot key for docked `/btw` side-question panel. */
+export const APSIS_BTW_TAB_ID = 'apsis-btw-tab'
+
+/** Tab kind passed to `ctx.sidebarRight.openTab('apsis-btw')`. */
+export const APSIS_BTW_TAB_KIND = 'apsis-btw'
+
+export interface BtwTabSlotRuntimeProps {
+  readonly sessionId?: string
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export interface RegisterBtwTabOptions {
+  readonly resolveT?: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate
+  readonly onOpenPromotedSession?: (sessionId: string) => void | Promise<void>
+}
+
+export interface BtwTabControllerHandle {
+  readonly dispose: () => void
+  readonly openForSession: (parentSessionId: string) => void
+}
+
+function resolveSidebarRightTabs(ctx: RightWingContextLike): SidebarRightTabsRegistryLike | undefined {
+  if (ctx.sidebarRightTabs && typeof ctx.sidebarRightTabs.register === 'function') {
+    return ctx.sidebarRightTabs
+  }
+  if (typeof ctx.get === 'function') {
+    const svc = ctx.get('sidebarRightTabs') as SidebarRightTabsRegistryLike | undefined
+    if (svc && typeof svc.register === 'function') return svc
+  }
+  return undefined
+}
+
+function resolveSidebarRightService(ctx: RightWingContextLike): SidebarRightServiceLike | undefined {
+  if (ctx.sidebarRight && typeof ctx.sidebarRight.openTab === 'function') {
+    return ctx.sidebarRight
+  }
+  if (typeof ctx.get === 'function') {
+    const svc = ctx.get('sidebarRight') as SidebarRightServiceLike | undefined
+    if (svc && typeof svc.openTab === 'function') return svc
+  }
+  return undefined
+}
+
+function closeAllBtwTabs(sidebarRight: SidebarRightServiceLike | undefined): void {
+  if (!sidebarRight) return
+  const mountedSession = sidebarRight.mounted?.getSnapshot()
+  const closedKeys = new Set<string>()
+  const tryClose = (sid: string | undefined, tabId: string): void => {
+    const key = `${sid ?? ''}:${tabId}`
+    if (closedKeys.has(key)) return
+    closedKeys.add(key)
+    try {
+      if (sid && typeof sidebarRight.closeIn === 'function') {
+        sidebarRight.closeIn(sid, tabId)
+        return
+      }
+      if (typeof sidebarRight.close === 'function' && (!sid || sid === mountedSession)) {
+        sidebarRight.close(tabId)
+      }
+    } catch {
+      // Ignore already-unmounted rightbar sessions
+    }
+  }
+
+  for (const entry of sidebarRight.openTabs?.getSnapshot() ?? []) {
+    if (entry.kind === APSIS_BTW_TAB_KIND) {
+      tryClose(entry.sessionId, entry.tabId)
+    }
+  }
+  if (mountedSession && typeof sidebarRight.tabsIn === 'function') {
+    try {
+      for (const tab of sidebarRight.tabsIn(mountedSession)) {
+        if (tab.kind === APSIS_BTW_TAB_KIND) {
+          tryClose(mountedSession, tab.id)
+        }
+      }
+    } catch {
+      // Ignore un-adopted session
+    }
+  }
+}
+
+/**
+ * Registers `/btw` side-question panel natively as a right-sidebar tab (`apsis-btw-tab` / `apsis-btw`)
+ * and connects `openBtwCard` / `toggleBtwTab` directly to `ctx.sidebarRight`.
+ */
+export function createBtwTabController(
+  ctx: RightWingContextLike & ApsisServiceLookupLike,
+  options: RegisterBtwTabOptions = {},
+): BtwTabControllerHandle {
+  const fallbackT = createShellTranslator()
+  const resolveT =
+    options.resolveT ??
+    ((slotT?: (key: string, params?: Record<string, unknown>) => string) =>
+      slotT ? (key, params) => slotT(key, params as Record<string, unknown> | undefined) : fallbackT)
+
+  const sidebarRightTabs = resolveSidebarRightTabs(ctx)
+  const sidebarRight = resolveSidebarRightService(ctx)
+  const disposers: Array<() => void> = []
+  let disposed = false
+
+  const openForSession = (): void => {
+    if (disposed || !sidebarRight) return
+    try {
+      sidebarRight.openTab(APSIS_BTW_TAB_KIND)
+    } catch {
+      // Ignore transient rightbar mount timing
+    }
+  }
+
+  const toggleForSession = (): void => {
+    if (disposed || !sidebarRight) return
+    try {
+      const expanded = typeof sidebarRight.isExpanded === 'function' ? sidebarRight.isExpanded() : false
+      const activeTab = typeof sidebarRight.active === 'function' ? sidebarRight.active() : undefined
+      if (expanded && activeTab?.kind === APSIS_BTW_TAB_KIND && typeof sidebarRight.toggleExpanded === 'function') {
+        sidebarRight.toggleExpanded()
+        return
+      }
+      sidebarRight.openTab(APSIS_BTW_TAB_KIND)
+    } catch {
+      // Ignore transient rightbar mount timing
+    }
+  }
+
+  disposers.push(
+    registerBtwTabHost({
+      openTab: () => openForSession(),
+      toggleTab: () => toggleForSession(),
+    }),
+  )
+
+  if (sidebarRightTabs) {
+    disposers.push(
+      sidebarRightTabs.register({
+        id: APSIS_BTW_TAB_ID,
+        kind: APSIS_BTW_TAB_KIND,
+        multiple: false,
+        priority: 'extension',
+        title: () => resolveT()('btw.card.title'),
+        guide: [
+          {
+            id: APSIS_BTW_TAB_KIND,
+            order: -5,
+            title: () => resolveT()('btw.card.title'),
+            description: () => resolveT()('btw.tab.guideDesc'),
+            icon: ApsisBtwIcon,
+          },
+        ],
+      }),
+    )
+  }
+
+  const BtwTabBodySlot = (props?: BtwTabSlotRuntimeProps): ReactNode => {
+    const t = resolveT(props?.t)
+    const sessionId = props?.sessionId ?? sidebarRight?.mounted.getSnapshot() ?? undefined
+    const btwClient = readApsisClients(ctx).btw
+    const isBlank = readLiveSessionBlank(ctx, sessionId)
+    return createElement(ApsisBtwFloatingOverlay, {
+      variant: 'docked',
+      parentSessionId: sessionId,
+      parentSessionBlank: isBlank,
+      btwClient,
+      onOpenPromotedSession: options.onOpenPromotedSession,
+      t,
+    })
+  }
+
+  const BtwTabTitleSlot = (props?: BtwTabSlotRuntimeProps): ReactNode => {
+    const t = resolveT(props?.t)
+    const sessionId = props?.sessionId ?? sidebarRight?.mounted.getSnapshot() ?? undefined
+    const btwClient = readApsisClients(ctx).btw
+    const snapshot = useApsisStore(btwClient?.store)
+    const count = useMemo(
+      () => getBtwBranchesForParent(snapshot, sessionId).length,
+      [snapshot, sessionId],
+    )
+    const base = t('btw.card.title')
+    return count > 0 ? `${base} (${String(count)})` : base
+  }
+
+  const registerBody = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.pane.tab',
+        key: APSIS_BTW_TAB_ID,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      BtwTabBodySlot as (props: never) => ReactNode,
+    )
+
+  const registerTitle = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.pane.tab.title',
+        key: APSIS_BTW_TAB_ID,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      BtwTabTitleSlot as (props: never) => ReactNode,
+    )
+
+  if (typeof ctx.slots.inject === 'function') {
+    disposers.push(ctx.slots.inject('sidebar.right.pane.tab', registerBody))
+    disposers.push(ctx.slots.inject('sidebar.right.pane.tab.title', registerTitle))
+  } else {
+    disposers.push(registerBody())
+    disposers.push(registerTitle())
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    closeAllBtwTabs(sidebarRight)
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      disposers[i]?.()
+    }
+    disposers.length = 0
+  }
+
+  return {
+    dispose,
+    openForSession,
+  }
+}

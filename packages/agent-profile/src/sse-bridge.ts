@@ -330,6 +330,13 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       sessionId: z.string().required(),
     }),
   },
+  activate_turn_version: {
+    schema: z.object({
+      action: z.const('activate_turn_version').required(),
+      sessionId: z.string().required(),
+      targetVersion: z.number().required(),
+    }),
+  },
   list_user_personas: {
     schema: z.object({
       action: z.const('list_user_personas').required(),

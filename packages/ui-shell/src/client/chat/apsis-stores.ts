@@ -958,6 +958,18 @@ export interface ApsisEditUserPromptResultLike {
   readonly previousVersions?: readonly ApsisTurnVersionEntryLike[]
 }
 
+export interface ApsisActivateTurnVersionResultLike {
+  readonly sessionId: string
+  readonly activatedVersion: number
+  readonly activatedTurn?: number
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly supersededTurns: readonly number[]
+  readonly lastTurnHasTools: boolean
+  readonly previousVersions: readonly ApsisTurnVersionEntryLike[]
+  readonly editedPrompts?: readonly ApsisEditedPromptEntryLike[]
+}
+
 export interface ApsisRegenerateLastTurnResultLike {
   readonly sessionId: string
   readonly startSeq: number
@@ -1148,6 +1160,10 @@ export interface ApsisAgentProfileClientLike {
       readonly forceFork?: boolean
     },
   ): Promise<ApsisEditUserPromptResultLike>
+  activateTurnVersion?(
+    sessionId: string,
+    input: { readonly targetVersion: number },
+  ): Promise<ApsisActivateTurnVersionResultLike>
   listTurnVersions?(
     sessionId: string,
   ): Promise<readonly ApsisTurnVersionEntryLike[] | ApsisTurnVersionsListResultLike>

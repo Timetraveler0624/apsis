@@ -438,6 +438,18 @@ function parseTurnVersionRecord(raw: unknown): TurnVersionRecord | null {
     typeof data.rootUserMessageId === 'string' && data.rootUserMessageId.trim()
       ? data.rootUserMessageId
       : undefined
+  const activatedTurn =
+    typeof data.activatedTurn === 'number' &&
+    Number.isInteger(data.activatedTurn) &&
+    data.activatedTurn >= 1
+      ? data.activatedTurn
+      : undefined
+  const activatedVersion =
+    typeof data.activatedVersion === 'number' &&
+    Number.isInteger(data.activatedVersion) &&
+    data.activatedVersion >= 1
+      ? data.activatedVersion
+      : undefined
 
   return {
     version: data.version,
@@ -452,6 +464,8 @@ function parseTurnVersionRecord(raw: unknown): TurnVersionRecord | null {
     ...(previousPromptText !== undefined ? { previousPromptText } : {}),
     ...(rootUserSeq !== undefined ? { rootUserSeq } : {}),
     ...(rootUserMessageId !== undefined ? { rootUserMessageId } : {}),
+    ...(activatedTurn !== undefined ? { activatedTurn } : {}),
+    ...(activatedVersion !== undefined ? { activatedVersion } : {}),
   }
 }
 
@@ -482,7 +496,9 @@ function sameVersionArray(
       x.promptText !== y.promptText ||
       x.previousPromptText !== y.previousPromptText ||
       x.rootUserSeq !== y.rootUserSeq ||
-      x.rootUserMessageId !== y.rootUserMessageId
+      x.rootUserMessageId !== y.rootUserMessageId ||
+      x.activatedTurn !== y.activatedTurn ||
+      x.activatedVersion !== y.activatedVersion
     ) {
       return false
     }
@@ -593,8 +609,19 @@ function deriveView(
     }
 
     if (ancestorStartSeqs.size > 0 && allRecords.length > 0) {
-      versions = allRecords
+      const chainRecords = allRecords
         .filter(rec => ancestorStartSeqs.has(rec.startSeq))
+        .sort((a, b) => a.version - b.version || a.startSeq - b.startSeq)
+      // Exclude versions that were reactivated back into the live turn (their content is either
+      // currently live or already archived again under a newer version number if later swapped out).
+      const reactivatedVersions = new Set<number>()
+      for (const rec of chainRecords) {
+        if (rec.activatedVersion !== undefined) {
+          reactivatedVersions.add(rec.activatedVersion)
+        }
+      }
+      versions = chainRecords
+        .filter(rec => !reactivatedVersions.has(rec.version))
         .map(rec => {
           const innerUser = findUserMetaInRange(rec.startSeq, rec.endSeq)
           const resolvedPrevPrompt = rec.previousPromptText ?? innerUser?.meta.promptText
@@ -616,7 +643,6 @@ function deriveView(
             ...(resolvedRootMsgId !== undefined ? { rootUserMessageId: resolvedRootMsgId } : {}),
           }
         })
-        .sort((a, b) => a.version - b.version || a.startSeq - b.startSeq)
     }
 
     lastTurnHasTools = tailNonSurfaceTools
@@ -784,7 +810,10 @@ export function applyTurnVersionsFoldEvent(
     if (parsed.turn !== undefined) addedTurns.push(parsed.turn)
     if (parsed.supersededTurns) addedTurns.push(...parsed.supersededTurns)
     const nextRecords = [...state.allRecords, parsed]
-    const nextSuperseded = mergeSupersededTurns(state.supersededTurns, addedTurns)
+    let nextSuperseded = mergeSupersededTurns(state.supersededTurns, addedTurns)
+    if (parsed.activatedTurn !== undefined && nextSuperseded.includes(parsed.activatedTurn)) {
+      nextSuperseded = nextSuperseded.filter(t => t !== parsed.activatedTurn)
+    }
     let nextDurableEdits = state.durableEditedPrompts
     if (parsed.editedPrompt && parsed.rootUserSeq !== undefined && parsed.promptText !== undefined) {
       const existing = state.durableEditedPrompts[String(parsed.rootUserSeq)]
@@ -927,6 +956,8 @@ export function applyTurnVersionsFoldEvent(
     const payloadTurn = Number((event.data as { turn?: unknown } | undefined)?.turn ?? 0)
     if (Number.isInteger(payloadTurn) && payloadTurn >= 1) {
       nodeTurn = payloadTurn
+    } else if (payloadTurn === 0) {
+      nodeTurn = 0
     }
     hasTools = isExternalSideEffectToolEvent(event, nextSafeCallIds)
   } else if (event.type === 'tool/result') {
@@ -1057,7 +1088,7 @@ function validateTurnVersionsFoldState(value: unknown): TurnVersionsFoldState {
  */
 export const turnVersionsProjectionDefinition = {
   key: TURN_VERSIONS_PROJECTION_KEY,
-  stateVersion: 4,
+  stateVersion: 5,
   stateSchema: { parse: validateTurnVersionsFoldState },
   init: (_header: SessionHeader, _inheritedEventCount: SessionLogOffset): TurnVersionsFoldState =>
     INITIAL_FOLD_STATE,

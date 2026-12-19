@@ -115,6 +115,13 @@ export function subscribeActiveTurnVersionPreview(listener: () => void): () => v
   }
 }
 
+export function clearTurnVersionPreviewForSession(sessionId: string | undefined): void {
+  const key = normalizePreviewSessionKey(sessionId)
+  if (!key || !activeVersionPreviewBySession.has(key)) return
+  activeVersionPreviewBySession.delete(key)
+  notifyActiveVersionPreviewListeners()
+}
+
 export function clearAllTurnVersionPreviews(): void {
   if (activeVersionPreviewBySession.size === 0) return
   activeVersionPreviewBySession.clear()
@@ -288,11 +295,26 @@ function collectUniqueTurnNumbers(candidates: readonly (number | undefined | nul
   return [...seen].sort((a, b) => a - b)
 }
 
-function getLastTurnNumber(snapshot: RegenerateChatSnapshotLike | null | undefined): number | undefined {
+function getLastTurnNumber(
+  snapshot: RegenerateChatSnapshotLike | null | undefined,
+  supersededTurns?: readonly number[],
+): number | undefined {
   const turnOrder = snapshot?.timeline?.turnOrder
   if (!Array.isArray(turnOrder) || turnOrder.length === 0) return undefined
+  const excluded =
+    Array.isArray(supersededTurns) && supersededTurns.length > 0
+      ? new Set(supersededTurns.filter(n => typeof n === 'number' && Number.isFinite(n)).map(Math.trunc))
+      : null
+  if (excluded && excluded.size > 0) {
+    for (let i = turnOrder.length - 1; i >= 0; i -= 1) {
+      const candidate = turnOrder[i]
+      if (typeof candidate === 'number' && Number.isFinite(candidate) && !excluded.has(Math.trunc(candidate))) {
+        return Math.trunc(candidate)
+      }
+    }
+  }
   const lastTurn = turnOrder[turnOrder.length - 1]
-  return typeof lastTurn === 'number' && Number.isFinite(lastTurn) ? lastTurn : undefined
+  return typeof lastTurn === 'number' && Number.isFinite(lastTurn) ? Math.trunc(lastTurn) : undefined
 }
 
 function getNodesForTurn(
@@ -323,8 +345,9 @@ export function isMessageInLastTurn(
   snapshot: RegenerateChatSnapshotLike | null | undefined,
   messageId: string | undefined,
   explicitTurn?: number,
+  supersededTurns?: readonly number[],
 ): boolean {
-  const lastTurn = getLastTurnNumber(snapshot)
+  const lastTurn = getLastTurnNumber(snapshot, supersededTurns)
   if (lastTurn === undefined) return false
 
   if (typeof explicitTurn === 'number') {
@@ -373,8 +396,9 @@ export function isMessageInLastTurn(
  */
 export function hasToolStepsInLastTurn(
   snapshot: RegenerateChatSnapshotLike | null | undefined,
+  supersededTurns?: readonly number[],
 ): boolean {
-  const lastTurn = getLastTurnNumber(snapshot)
+  const lastTurn = getLastTurnNumber(snapshot, supersededTurns)
   if (lastTurn === undefined) return false
 
   const nodes = getNodesForTurn(snapshot, lastTurn)
@@ -809,15 +833,27 @@ export function ApsisRegenerateAction({
   const totalVersions = versions.length + 1
   const latestIndex = totalVersions - 1
 
-  const effectiveSupersededTurns = useMemo(
-    () =>
-      collectUniqueTurnNumbers([
-        ...externalSupersededTurns,
-        ...localSupersededTurns,
-        ...collectVersionSupersededTurns(allVersions),
-      ]),
-    [externalSupersededTurns, localSupersededTurns, allVersions],
-  )
+  // Clear optimistic local state whenever authoritative external props update so a reactivated
+  // turn is never masked by stale local regenerate metadata from an earlier click.
+  const externalSupersededKey = externalSupersededTurns.join(',')
+  useEffect(() => {
+    if (regenerating) return
+    setLocalSupersededTurns(prev => (prev.length > 0 ? [] : prev))
+    setLocalVersions(prev => (prev !== null ? null : prev))
+  }, [externalSupersededKey, externalVersions, regenerating])
+
+  const effectiveSupersededTurns = useMemo(() => {
+    const merged = collectUniqueTurnNumbers([
+      ...externalSupersededTurns,
+      ...localSupersededTurns,
+      ...collectVersionSupersededTurns(allVersions),
+    ])
+    if (isLastTurn && typeof turnNumber === 'number' && Number.isFinite(turnNumber)) {
+      const own = Math.trunc(turnNumber)
+      return merged.filter(n => n !== own)
+    }
+    return merged
+  }, [externalSupersededTurns, localSupersededTurns, allVersions, isLastTurn, turnNumber])
   const supersededKey = effectiveSupersededTurns.join(',')
 
   // H5: Mark superseded assistant/process/tail rows inside the chat flow and clean up 100% on unmount.
@@ -880,6 +916,16 @@ export function ApsisRegenerateAction({
       setPreviewIndex(null)
     }
   }, [running, regenerating, previewIndex])
+
+  // Clear local preview if an external flow (e.g. session reset or post-activation abort) cleared the shared store.
+  useEffect(() => {
+    if (!sessionId || previewIndex === null) return
+    return subscribeActiveTurnVersionPreview(() => {
+      if (getActiveTurnVersionPreview(sessionId) === null) {
+        setPreviewIndex(null)
+      }
+    })
+  }, [sessionId, previewIndex])
 
   // Broadcast active archived preview to the synchronized user-prompt row (100% cleaned on return/unmount).
   useEffect(() => {
@@ -1334,18 +1380,6 @@ export function ApsisRegenerateAction({
           >
             ›
           </button>
-          {hasPreview ? (
-            <button
-              type="button"
-              className={styles.versionArchivedBtn}
-              data-apsis-version-return-latest="true"
-              title={t('chat.message.versionReturnLatestHint')}
-              aria-label={t('chat.message.versionReturnLatestHint')}
-              onClick={() => setPreviewIndex(null)}
-            >
-              {t('chat.message.versionArchivedShort')}
-            </button>
-          ) : null}
         </span>
       ) : null}
 
@@ -1461,15 +1495,6 @@ export function createApsisRegenerateActionSlot(
     const chatSnapshot =
       typeof props.useChat === 'function' ? props.useChat(snapshot => snapshot) : undefined
 
-    const isLastTurn = useMemo(
-      () => isMessageInLastTurn(chatSnapshot, messageId),
-      [chatSnapshot, messageId],
-    )
-    const chatHasTools = useMemo(
-      () => (isLastTurn ? hasToolStepsInLastTurn(chatSnapshot) : false),
-      [chatSnapshot, isLastTurn],
-    )
-
     const projectedRaw =
       typeof props.useProjection === 'function'
         ? props.useProjection<unknown>(TURN_VERSIONS_PROJECTION_KEY, v => v)
@@ -1484,6 +1509,25 @@ export function createApsisRegenerateActionSlot(
       supersededTurns: [],
       lastTurnHasTools: false,
     }))
+
+    const hasProjection = projectedRaw !== undefined
+    const mergedVersions = hasProjection ? projectedMeta.versions : rpcMeta.versions
+    const authoritativeSuperseded = hasProjection
+      ? projectedMeta.supersededTurns
+      : rpcMeta.supersededTurns
+
+    const latestTurn = useMemo(
+      () => getLastTurnNumber(chatSnapshot, authoritativeSuperseded),
+      [chatSnapshot, authoritativeSuperseded],
+    )
+    const isLastTurn = useMemo(
+      () => isMessageInLastTurn(chatSnapshot, messageId, undefined, authoritativeSuperseded),
+      [chatSnapshot, messageId, authoritativeSuperseded],
+    )
+    const chatHasTools = useMemo(
+      () => (isLastTurn ? hasToolStepsInLastTurn(chatSnapshot, authoritativeSuperseded) : false),
+      [chatSnapshot, isLastTurn, authoritativeSuperseded],
+    )
 
     useEffect(() => {
       setRpcMeta({ versions: [], supersededTurns: [], lastTurnHasTools: false })
@@ -1506,24 +1550,15 @@ export function createApsisRegenerateActionSlot(
       }
     }, [isLastTurn, sessionId, messageId, running])
 
-    const mergedVersions =
-      rpcMeta.versions.length >= projectedMeta.versions.length
-        ? rpcMeta.versions
-        : projectedMeta.versions
-
-    const latestTurn = getLastTurnNumber(chatSnapshot)
     const supersededTurns = useMemo(
       () =>
         resolveSupersededTurnNumbers({
-          supersededTurns: [
-            ...projectedMeta.supersededTurns,
-            ...rpcMeta.supersededTurns,
-          ],
+          supersededTurns: authoritativeSuperseded,
           versions: mergedVersions,
           chatSnapshot,
           latestTurn,
         }),
-      [projectedMeta.supersededTurns, rpcMeta.supersededTurns, mergedVersions, chatSnapshot, latestTurn],
+      [authoritativeSuperseded, mergedVersions, chatSnapshot, latestTurn],
     )
 
     const ownTurn = useMemo(

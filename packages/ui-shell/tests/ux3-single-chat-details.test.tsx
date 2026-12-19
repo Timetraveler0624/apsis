@@ -1,4 +1,5 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 
@@ -31,6 +32,7 @@ import {
   sanitizeApsisDiagnosticText,
   type TurnRecoveryContext,
 } from '../src/client/chat/index.js'
+import { createApsisComposerFxBridge } from '../src/client/chat/ComposerFxBridge.js'
 import { APSIS_SHELL_LOCALE_NS, createShellTranslator } from '../src/client/i18n.js'
 import {
   ApsisContextVial,
@@ -38,7 +40,9 @@ import {
   clearAllTurnVersionPreviews,
   getActiveTurnVersionPreview,
   hasToolStepsInLastTurn,
+  isMessageInLastTurn,
   isSingleChatCodeBlock,
+  resolveSupersededTurnNumbers,
   setActiveTurnVersionPreview,
 } from '../src/client/prism/index.js'
 import {
@@ -919,6 +923,594 @@ describe('UX-3 Prompt Editing UI, Read-Only Tool Gating & Slot Registration', ()
       expect(getActiveTurnVersionPreview('s_sync_1')).toBeNull()
     } finally {
       clearAllTurnVersionPreviews()
+    }
+  })
+
+  it('recognizes reactivated historical turn as active last turn and keeps swapped-out turn hidden across follow-up turns', () => {
+    const reactivatedSnapshot = {
+      timeline: { turnOrder: [1, 2] },
+      locations: {
+        getTurn: (t: number) => (t === 1 ? ['t1-asst'] : t === 2 ? ['t2-asst'] : []),
+      },
+      nodes: {
+        get: (k: string) =>
+          k === 't1-asst'
+            ? { kind: 'assistant-step', data: { turn: 1, messageId: 'm-v1' } }
+            : k === 't2-asst'
+              ? { kind: 'assistant-step', data: { turn: 2, messageId: 'm-v2', hasTools: false } }
+              : undefined,
+      },
+    }
+
+    // After activating v1 (Turn 1), Turn 2 is superseded while Turn 1 becomes the active last turn.
+    expect(isMessageInLastTurn(reactivatedSnapshot, 'm-v1', undefined, [2])).toBe(true)
+    expect(isMessageInLastTurn(reactivatedSnapshot, 'm-v2', undefined, [2])).toBe(false)
+    expect(
+      resolveSupersededTurnNumbers({
+        supersededTurns: [2],
+        chatSnapshot: reactivatedSnapshot,
+        latestTurn: 1,
+      }),
+    ).toEqual([2])
+
+    // Once Turn 3 arrives, Turn 3 is the active last turn while Turn 2 stays superseded and Turn 1 remains visible history.
+    const followUpSnapshot = {
+      timeline: { turnOrder: [1, 2, 3] },
+      locations: {
+        getTurn: (t: number) =>
+          t === 1 ? ['t1-asst'] : t === 2 ? ['t2-asst'] : t === 3 ? ['t3-asst'] : [],
+      },
+      nodes: {
+        get: (k: string) =>
+          k === 't1-asst'
+            ? { kind: 'assistant-step', data: { turn: 1, messageId: 'm-v1' } }
+            : k === 't2-asst'
+              ? { kind: 'assistant-step', data: { turn: 2, messageId: 'm-v2' } }
+              : k === 't3-asst'
+                ? { kind: 'assistant-step', data: { turn: 3, messageId: 'm-v3' } }
+                : undefined,
+      },
+    }
+    expect(isMessageInLastTurn(followUpSnapshot, 'm-v3', undefined, [2])).toBe(true)
+    expect(isMessageInLastTurn(followUpSnapshot, 'm-v1', undefined, [2])).toBe(false)
+    expect(isMessageInLastTurn(followUpSnapshot, 'm-v2', undefined, [2])).toBe(false)
+    expect(
+      resolveSupersededTurnNumbers({
+        supersededTurns: [2],
+        chatSnapshot: followUpSnapshot,
+        latestTurn: 3,
+      }),
+    ).toEqual([2])
+  })
+
+  it('commits active historical turn version before dispatching composer send on button click and Enter, and blocks send on failure', async () => {
+    const prevDoc = globalThis.document
+    const prevWin = globalThis.window
+    const prevNode = globalThis.Node
+    const prevHTMLElement = globalThis.HTMLElement
+    const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT
+    ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true
+
+    type FakeEvt = {
+      type: string
+      bubbles: boolean
+      cancelable: boolean
+      defaultPrevented: boolean
+      propagationStopped: boolean
+      target: unknown
+      currentTarget: unknown
+      key?: string
+      keyCode?: number
+      isComposing?: boolean
+      shiftKey?: boolean
+      altKey?: boolean
+      ctrlKey?: boolean
+      metaKey?: boolean
+      preventDefault(): void
+      stopPropagation(): void
+      stopImmediatePropagation(): void
+    }
+
+    const mkEvt = (type: string, init: Partial<FakeEvt> = {}): FakeEvt => ({
+      type,
+      bubbles: init.bubbles ?? true,
+      cancelable: init.cancelable ?? true,
+      defaultPrevented: false,
+      propagationStopped: false,
+      target: null,
+      currentTarget: null,
+      key: init.key,
+      keyCode: init.keyCode ?? 0,
+      isComposing: init.isComposing ?? false,
+      shiftKey: init.shiftKey ?? false,
+      altKey: init.altKey ?? false,
+      ctrlKey: init.ctrlKey ?? false,
+      metaKey: init.metaKey ?? false,
+      preventDefault() {
+        this.defaultPrevented = true
+      },
+      stopPropagation() {
+        this.propagationStopped = true
+      },
+      stopImmediatePropagation() {
+        this.propagationStopped = true
+      },
+    })
+
+    const matchesSimple = (el: FakeEl, sel: string): boolean =>
+      sel
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
+        .some(part => {
+          if (part.includes(':not(')) {
+            const notMatch = /^(.*):not\(([^)]+)\)$/.exec(part)
+            if (notMatch) {
+              const base = notMatch[1]!.trim()
+              const neg = notMatch[2]!.trim()
+              return (!base || matchesSimple(el, base)) && !matchesSimple(el, neg)
+            }
+          }
+          const tagAndAttr = /^([a-z0-9-]+)?((?:\[[^\]]+\])+)$/i.exec(part)
+          if (tagAndAttr) {
+            if (tagAndAttr[1] && el.tagName !== tagAndAttr[1].toUpperCase()) return false
+            const attrs = [...tagAndAttr[2]!.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)]
+            return attrs.every(m =>
+              m[2] !== undefined ? el.getAttribute(m[1]!) === m[2] : el.hasAttribute(m[1]!),
+            )
+          }
+          if (/^[a-z0-9-]+$/i.test(part)) return el.tagName === part.toUpperCase()
+          return false
+        })
+
+    class FakeNd {
+      readonly nodeType: number
+      readonly ownerDocument: FakeDoc
+      parentNode: FakeEl | null = null
+      readonly childNodes: FakeNd[] = []
+      constructor(nodeType: number, ownerDocument: FakeDoc) {
+        this.nodeType = nodeType
+        this.ownerDocument = ownerDocument
+      }
+      get parentElement(): FakeEl | null {
+        return this.parentNode
+      }
+      get isConnected(): boolean {
+        let cur: FakeNd | null = this
+        while (cur) {
+          if (cur === this.ownerDocument.body) return true
+          cur = cur.parentNode
+        }
+        return false
+      }
+      get firstChild(): FakeNd | null {
+        return this.childNodes[0] ?? null
+      }
+      get lastChild(): FakeNd | null {
+        return this.childNodes[this.childNodes.length - 1] ?? null
+      }
+      get nextSibling(): FakeNd | null {
+        if (!this.parentNode) return null
+        const idx = this.parentNode.childNodes.indexOf(this)
+        return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+      }
+      contains(other: unknown): boolean {
+        if (other === this) return true
+        let cur = (other as FakeNd | null)?.parentNode ?? null
+        while (cur) {
+          if (cur === this) return true
+          cur = cur.parentNode
+        }
+        return false
+      }
+    }
+
+    class FakeTxt extends FakeNd {
+      nodeValue: string
+      constructor(val: string, doc: FakeDoc) {
+        super(3, doc)
+        this.nodeValue = val
+      }
+      get textContent(): string {
+        return this.nodeValue
+      }
+      set textContent(v: string) {
+        this.nodeValue = String(v)
+      }
+    }
+
+    class FakeEl extends FakeNd {
+      readonly tagName: string
+      readonly namespaceURI = 'http://www.w3.org/1999/xhtml'
+      readonly attrs = new Map<string, string>()
+      readonly style: Record<string, unknown> = {
+        setProperty(k: string, v: string) {
+          this[k] = v
+        },
+        removeProperty(k: string) {
+          delete this[k]
+        },
+      }
+      readonly listeners = new Map<string, Array<{ fn: (e: FakeEvt) => void; capture: boolean }>>()
+      className = ''
+      disabled = false
+      type = ''
+      tabIndex = 0
+      constructor(tag: string, doc: FakeDoc) {
+        super(1, doc)
+        this.tagName = tag.toUpperCase()
+      }
+      get children(): FakeEl[] {
+        return this.childNodes.filter((n): n is FakeEl => n instanceof FakeEl)
+      }
+      get textContent(): string {
+        return this.childNodes
+          .map(n => (n instanceof FakeTxt ? n.nodeValue : n instanceof FakeEl ? n.textContent : ''))
+          .join('')
+      }
+      set textContent(v: string) {
+        for (const ch of this.childNodes) ch.parentNode = null
+        this.childNodes.length = 0
+        if (v) this.appendChild(new FakeTxt(String(v), this.ownerDocument))
+      }
+      appendChild<T extends FakeNd>(node: T): T {
+        if (node.parentNode) node.parentNode.removeChild(node)
+        node.parentNode = this
+        this.childNodes.push(node)
+        return node
+      }
+      insertBefore<T extends FakeNd>(node: T, before: FakeNd | null): T {
+        if (!before) return this.appendChild(node)
+        if (node.parentNode) node.parentNode.removeChild(node)
+        const idx = this.childNodes.indexOf(before)
+        if (idx === -1) return this.appendChild(node)
+        node.parentNode = this
+        this.childNodes.splice(idx, 0, node)
+        return node
+      }
+      insertAdjacentElement(pos: string, el: FakeEl): FakeEl | null {
+        if (pos === 'afterend' && this.parentNode) {
+          return this.parentNode.insertBefore(el, this.nextSibling)
+        }
+        return null
+      }
+      removeChild<T extends FakeNd>(node: T): T {
+        const idx = this.childNodes.indexOf(node)
+        if (idx >= 0) {
+          this.childNodes.splice(idx, 1)
+          node.parentNode = null
+        }
+        return node
+      }
+      remove(): void {
+        this.parentNode?.removeChild(this)
+      }
+      setAttribute(name: string, val: string): void {
+        const s = String(val)
+        if (name === 'class') this.className = s
+        if (name === 'disabled') this.disabled = true
+        this.attrs.set(name, s)
+      }
+      getAttribute(name: string): string | null {
+        if (name === 'class') return this.className || null
+        return this.attrs.get(name) ?? null
+      }
+      hasAttribute(name: string): boolean {
+        return this.attrs.has(name)
+      }
+      removeAttribute(name: string): void {
+        if (name === 'class') this.className = ''
+        if (name === 'disabled') this.disabled = false
+        this.attrs.delete(name)
+      }
+      addEventListener(
+        type: string,
+        fn: (e: FakeEvt) => void,
+        opts?: boolean | { capture?: boolean },
+      ): void {
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture)
+        const arr = this.listeners.get(type) ?? []
+        arr.push({ fn, capture })
+        this.listeners.set(type, arr)
+      }
+      removeEventListener(
+        type: string,
+        fn: (e: FakeEvt) => void,
+        opts?: boolean | { capture?: boolean },
+      ): void {
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture)
+        const arr = this.listeners.get(type)
+        if (!arr) return
+        const idx = arr.findIndex(x => x.fn === fn && x.capture === capture)
+        if (idx >= 0) arr.splice(idx, 1)
+      }
+      attachEvent(): void {}
+      detachEvent(): void {}
+      getBoundingClientRect() {
+        return { top: 0, left: 0, width: 32, height: 32, right: 32, bottom: 32 }
+      }
+      click(): void {
+        this.dispatchEvent(mkEvt('click', { bubbles: true, cancelable: true }))
+      }
+      dispatchEvent(evt: FakeEvt): boolean {
+        const path: FakeEl[] = []
+        let cur: FakeEl | null = this
+        while (cur) {
+          path.push(cur)
+          cur = cur.parentNode
+        }
+        evt.target = this
+        for (const l of [...(this.ownerDocument.listeners.get(evt.type) ?? [])]) {
+          if (l.capture && !evt.propagationStopped) {
+            evt.currentTarget = this.ownerDocument
+            l.fn(evt)
+          }
+        }
+        for (let i = path.length - 1; i >= 0 && !evt.propagationStopped; i -= 1) {
+          const node = path[i]!
+          for (const l of [...(node.listeners.get(evt.type) ?? [])]) {
+            if (l.capture && !evt.propagationStopped) {
+              evt.currentTarget = node
+              l.fn(evt)
+            }
+          }
+        }
+        for (let i = 0; i < path.length && !evt.propagationStopped; i += 1) {
+          const node = path[i]!
+          for (const l of [...(node.listeners.get(evt.type) ?? [])]) {
+            if (!l.capture && !evt.propagationStopped) {
+              evt.currentTarget = node
+              l.fn(evt)
+            }
+          }
+          if (!evt.bubbles) break
+        }
+        if (evt.bubbles && !evt.propagationStopped) {
+          for (const l of [...(this.ownerDocument.listeners.get(evt.type) ?? [])]) {
+            if (!l.capture && !evt.propagationStopped) {
+              evt.currentTarget = this.ownerDocument
+              l.fn(evt)
+            }
+          }
+        }
+        return !evt.defaultPrevented
+      }
+      closest(sel: string): FakeEl | null {
+        let cur: FakeEl | null = this
+        while (cur) {
+          if (matchesSimple(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = []
+        const walk = (n: FakeEl): void => {
+          for (const ch of n.children) {
+            if (matchesSimple(ch, sel)) out.push(ch)
+            walk(ch)
+          }
+        }
+        walk(this)
+        return out
+      }
+      querySelector(sel: string): FakeEl | null {
+        return this.querySelectorAll(sel)[0] ?? null
+      }
+    }
+
+    class FakeDoc {
+      readonly nodeType = 9
+      readonly defaultView: unknown
+      readonly listeners = new Map<string, Array<{ fn: (e: FakeEvt) => void; capture: boolean }>>()
+      readonly documentElement: FakeEl
+      readonly body: FakeEl
+      activeElement: FakeEl | null = null
+      constructor() {
+        this.documentElement = new FakeEl('html', this)
+        this.body = new FakeEl('body', this)
+        this.documentElement.appendChild(this.body)
+        this.defaultView = {
+          document: this,
+          Node: FakeNd,
+          Element: FakeEl,
+          HTMLElement: FakeEl,
+          HTMLIFrameElement: class FakeIFrame {},
+          devicePixelRatio: 1,
+          innerWidth: 1280,
+          innerHeight: 800,
+          matchMedia: () => ({
+            matches: true,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+          }),
+          requestAnimationFrame: () => 1,
+          cancelAnimationFrame: () => {},
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          getComputedStyle: () => ({
+            getPropertyValue: () => '',
+          }),
+        }
+      }
+      createElement(tag: string): FakeEl {
+        return new FakeEl(tag, this)
+      }
+      createElementNS(_ns: string, tag: string): FakeEl {
+        return new FakeEl(tag, this)
+      }
+      createTextNode(val: string): FakeTxt {
+        return new FakeTxt(val, this)
+      }
+      createComment(val: string): FakeTxt {
+        return new FakeTxt(val, this)
+      }
+      addEventListener(
+        type: string,
+        fn: (e: FakeEvt) => void,
+        opts?: boolean | { capture?: boolean },
+      ): void {
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture)
+        const arr = this.listeners.get(type) ?? []
+        arr.push({ fn, capture })
+        this.listeners.set(type, arr)
+      }
+      removeEventListener(
+        type: string,
+        fn: (e: FakeEvt) => void,
+        opts?: boolean | { capture?: boolean },
+      ): void {
+        const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture)
+        const arr = this.listeners.get(type)
+        if (!arr) return
+        const idx = arr.findIndex(x => x.fn === fn && x.capture === capture)
+        if (idx >= 0) arr.splice(idx, 1)
+      }
+      querySelector(sel: string): FakeEl | null {
+        return this.body.querySelector(sel)
+      }
+      querySelectorAll(sel: string): FakeEl[] {
+        return this.body.querySelectorAll(sel)
+      }
+    }
+
+    const fakeDoc = new FakeDoc()
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDoc })
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeDoc.defaultView })
+    Object.defineProperty(globalThis, 'Node', { configurable: true, value: FakeNd })
+    Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: FakeEl })
+
+    const card = fakeDoc.createElement('div')
+    card.setAttribute('data-composer-card', 'true')
+    const textarea = fakeDoc.createElement('textarea')
+    const trailing = fakeDoc.createElement('div')
+    const slotHost = fakeDoc.createElement('div')
+    const nativeSendBtn = fakeDoc.createElement('button')
+    nativeSendBtn.setAttribute('aria-busy', 'false')
+    nativeSendBtn.setAttribute('aria-label', '发送')
+    trailing.appendChild(slotHost)
+    trailing.appendChild(nativeSendBtn)
+    card.appendChild(textarea)
+    card.appendChild(trailing)
+    fakeDoc.body.appendChild(card)
+
+    const eventsOrder: string[] = []
+    nativeSendBtn.addEventListener('click', () => {
+      eventsOrder.push('native-send')
+    })
+
+    let resolveActivate: (() => void) | null = null
+    let rejectActivate: ((err: Error) => void) | null = null
+    const onActivateTurnVersion = vi.fn(
+      (sid: string, ver: number) =>
+        new Promise<void>((res, rej) => {
+          eventsOrder.push(`activate:${sid}:v${String(ver)}`)
+          resolveActivate = res
+          rejectActivate = rej
+        }),
+    )
+
+    const BridgeSlot = createApsisComposerFxBridge(() => tZh, undefined, undefined, {
+      onActivateTurnVersion,
+    })
+
+    const owner = Symbol('hist-preview-owner')
+    const root = createRoot(slotHost as unknown as Element)
+    try {
+      setActiveTurnVersionPreview(
+        's_hist_send',
+        {
+          sessionId: 's_hist_send',
+          version: 1,
+          currentHuman: 1,
+          totalVersions: 2,
+          assistantText: '历史第1版回复',
+          previousPromptText: '历史第1版问题',
+          rootUserSeq: 2,
+        },
+        owner,
+      )
+
+      await act(async () => {
+        root.render(
+          createElement(BridgeSlot, {
+            sessionId: 's_hist_send',
+            useSession: sel => sel({ running: false, blank: false }),
+            useInput: sel => sel({ draft: '沿着历史第1版继续聊', attachmentIds: [], phase: 'plain' }),
+          }),
+        )
+      })
+
+      // 1. Click proxy send button -> awaits activateTurnVersion BEFORE clicking native Send.
+      const proxyHost = trailing.querySelector('[data-apsis-send-proxy="true"]')
+      const proxyBtn = proxyHost?.querySelector('button')
+      expect(proxyBtn).not.toBeNull()
+
+      await act(async () => {
+        proxyBtn!.click()
+      })
+      expect(onActivateTurnVersion).toHaveBeenCalledTimes(1)
+      expect(onActivateTurnVersion).toHaveBeenCalledWith('s_hist_send', 1)
+      expect(eventsOrder).toEqual(['activate:s_hist_send:v1'])
+
+      await act(async () => {
+        resolveActivate?.()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(eventsOrder).toEqual(['activate:s_hist_send:v1', 'native-send'])
+
+      // 2. Press Enter in composer -> capture-phase gate intercepts, activates v1, then clicks native Send.
+      eventsOrder.length = 0
+      const enterEvt = mkEvt('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      await act(async () => {
+        textarea.dispatchEvent(enterEvt)
+      })
+      expect(enterEvt.defaultPrevented).toBe(true)
+      expect(onActivateTurnVersion).toHaveBeenCalledTimes(2)
+      expect(eventsOrder).toEqual(['activate:s_hist_send:v1'])
+
+      await act(async () => {
+        resolveActivate?.()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(eventsOrder).toEqual(['activate:s_hist_send:v1', 'native-send'])
+
+      // 3. Activation failure -> blocks native Send, renders error alert pill, preserves preview state.
+      eventsOrder.length = 0
+      await act(async () => {
+        proxyBtn!.click()
+      })
+      expect(onActivateTurnVersion).toHaveBeenCalledTimes(3)
+
+      await act(async () => {
+        rejectActivate?.(new Error('Switch conflict'))
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(eventsOrder).toEqual(['activate:s_hist_send:v1'])
+      const errorPill = card.querySelector('[data-apsis-stop-error="true"]')
+      expect(errorPill).not.toBeNull()
+      expect(errorPill?.textContent).toContain('Switch conflict')
+      expect(getActiveTurnVersionPreview('s_hist_send')?.version).toBe(1)
+    } finally {
+      try {
+        await act(async () => {
+          root.unmount()
+        })
+      } catch {
+        // Ignore teardown error if initial render threw
+      }
+      clearAllTurnVersionPreviews()
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc })
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin })
+      Object.defineProperty(globalThis, 'Node', { configurable: true, value: prevNode })
+      Object.defineProperty(globalThis, 'HTMLElement', {
+        configurable: true,
+        value: prevHTMLElement,
+      })
+      ;(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevActEnv
     }
   })
 })

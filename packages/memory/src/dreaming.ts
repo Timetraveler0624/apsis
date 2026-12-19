@@ -933,7 +933,11 @@ export function extractAuthenticIncrementalTurns(input: {
         }
       }
 
-      if (isUserConversationReplacementEvent(ev) && ev.surfaceOp && ev.surfaceOp !== 'append') {
+      if (
+        isUserConversationReplacementEvent(ev) &&
+        ev.surfaceOp &&
+        ev.surfaceOp !== 'append'
+      ) {
         const startSeq = Number(ev.surfaceOp.startSeq)
         const endSeq = Number(ev.surfaceOp.endSeq)
         const cited = (ev as { sourceEventSeqs?: readonly number[] }).sourceEventSeqs ?? []
@@ -970,6 +974,8 @@ export function extractAuthenticIncrementalTurns(input: {
     // if a newer human prompt arrived without any assistant reply in between, drop as abandoned so it
     // never glues onto the previous closed turn.
     const regeneratedPromptTurnBySeq = new Map<number, number>()
+    const restoredAssistantTurnBySeq = new Map<number, number>()
+    const restoredClosedTurns = new Set<number>()
     const pendingUnpairedReplacementSeqs = new Set<number>()
     const abandonedReplacementSeqs = new Set<number>()
     let preOpenTurn: number | null = null
@@ -1013,6 +1019,36 @@ export function extractAuthenticIncrementalTurns(input: {
               break
             }
             continue
+          }
+
+          if (nextEv.type === 'assistant/message') {
+            const explicitTurn = Number((nextEv.data as { turn?: unknown } | undefined)?.turn ?? 0)
+            let activatedTurnHint: number | undefined
+            for (let m = j + 1; m < evs.length && m <= j + 4; m += 1) {
+              const metaEv = evs[m]!
+              if (Number(metaEv.seq) > seqCeiling) break
+              if (metaEv.type === 'turn/start' || metaEv.type === 'user/message') break
+              const pRec = pluginRecordOf(metaEv) as
+                | { readonly type?: string; readonly data?: { readonly activatedTurn?: unknown } }
+                | undefined
+              if (
+                pRec?.type === 'plugin:apsis-agent-profile/turn-versions' &&
+                typeof pRec.data?.activatedTurn === 'number' &&
+                Number.isInteger(pRec.data.activatedTurn) &&
+                pRec.data.activatedTurn >= 1
+              ) {
+                activatedTurnHint = pRec.data.activatedTurn
+                break
+              }
+            }
+            pairedTurnNum =
+              activatedTurnHint ??
+              (explicitTurn >= 1
+                ? explicitTurn
+                : (replacementTurnHintBySeq.get(seq) ?? seqTurnNumber.get(nextSeq) ?? 1))
+            restoredAssistantTurnBySeq.set(nextSeq, pairedTurnNum)
+            restoredClosedTurns.add(pairedTurnNum)
+            break
           }
 
           if (nextEv.type === 'turn/start') {
@@ -1249,10 +1285,12 @@ export function extractAuthenticIncrementalTurns(input: {
         }
       } else if (ev.type === 'assistant/message' && ev.data && typeof ev.data === 'object') {
         const payload = ev.data as { turn?: number; message?: { content?: readonly ContentBlock[] } }
+        const restoredTurn = restoredAssistantTurnBySeq.get(seq)
         const tNum =
-          typeof payload.turn === 'number' && payload.turn >= 1
+          restoredTurn ??
+          (typeof payload.turn === 'number' && payload.turn >= 1
             ? payload.turn
-            : (openTurn ?? seqTurnNumber.get(seq) ?? 1)
+            : (openTurn ?? seqTurnNumber.get(seq) ?? 1))
         const bucket = ensureBucket(tNum, seq)
         if (Array.isArray(payload.message?.content)) {
           const clean = extractCleanPrimaryTextFromBlocks(
@@ -1267,8 +1305,14 @@ export function extractAuthenticIncrementalTurns(input: {
     const eventTurns: DreamSessionTurn[] = [...turnBuckets.entries()]
       .sort((a, b) => a[0] - b[0])
       // When explicit `turn/start` lifecycle events exist, ONLY emit turns that have cleanly closed
-      // with `turn/end` — preventing mid-stream partial turns from being dreamed and double-dreamed!
-      .filter(([turnNumber]) => !sawExplicitTurnStart || closedTurns.has(turnNumber))
+      // with `turn/end` (or restored maintenance Q+A pairs) — preventing mid-stream partial turns
+      // from being dreamed and double-dreamed!
+      .filter(
+        ([turnNumber]) =>
+          !sawExplicitTurnStart ||
+          closedTurns.has(turnNumber) ||
+          restoredClosedTurns.has(turnNumber),
+      )
       .map(([turnNumber, b]) => ({
         turnNumber,
         userText: b.userParts.join('\n').trim(),

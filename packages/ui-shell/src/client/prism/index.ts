@@ -78,6 +78,7 @@ export {
   ApsisRegenerateAction,
   clearAllTurnVersionPreviews,
   clearSupersededTurnDomAttributes,
+  clearTurnVersionPreviewForSession,
   createApsisRegenerateActionSlot,
   getActiveTurnVersionPreview,
   hasToolStepsInLastTurn,

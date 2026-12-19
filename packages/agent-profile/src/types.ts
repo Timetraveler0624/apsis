@@ -256,6 +256,10 @@ export interface TurnVersionRecord {
   readonly rootUserSeq?: number
   /** Original append `user/message` ID of the edited prompt chain. */
   readonly rootUserMessageId?: string
+  /** Turn number reactivated in place when switching back to a historical version. */
+  readonly activatedTurn?: number
+  /** Version number reactivated in place (excluded from archived `versions` while it is the active live version). */
+  readonly activatedVersion?: number
 }
 
 /** Active prompt-edit overlay keyed back to the original append user message rendered by DSH ChatView. */
@@ -298,6 +302,24 @@ export interface EditUserPromptResult {
   readonly supersededTurns?: readonly number[]
   readonly lastTurnHasTools?: boolean
   readonly previousVersions?: readonly TurnVersionRecord[]
+}
+
+/** Input for activating a historical version of the trailing turn so subsequent messages continue from it. */
+export interface ActivateTurnVersionInput {
+  readonly targetVersion: number
+}
+
+/** Result returned by `activateTurnVersion`. */
+export interface ActivateTurnVersionResult {
+  readonly sessionId: string
+  readonly activatedVersion: number
+  readonly activatedTurn?: number
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly supersededTurns: readonly number[]
+  readonly lastTurnHasTools: boolean
+  readonly previousVersions: readonly TurnVersionRecord[]
+  readonly editedPrompts?: readonly EditedPromptEntry[]
 }
 
 /** Result returned by `regenerateLastTurn`. */
@@ -571,6 +593,11 @@ export type AgentProfileClientActionRequest =
   | {
       readonly action: 'list_turn_versions'
       readonly sessionId: string
+    }
+  | {
+      readonly action: 'activate_turn_version'
+      readonly sessionId: string
+      readonly targetVersion: number
     }
   | { readonly action: 'list_user_personas' }
   | {

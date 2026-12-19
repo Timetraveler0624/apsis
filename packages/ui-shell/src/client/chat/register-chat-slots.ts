@@ -376,6 +376,13 @@ export function registerBatch1ChatSlots(
         }
       },
       getStopSequenceMs: () => getHostStopSequenceMs(ctx),
+      onActivateTurnVersion: async (sessionId, targetVersion) => {
+        const agentProfile = getClients().agentProfile
+        if (typeof agentProfile?.activateTurnVersion !== 'function') {
+          throw new Error(resolveT()('chat.message.versionActivateFailed'))
+        }
+        await agentProfile.activateTurnVersion(sessionId, { targetVersion })
+      },
     },
   )
 

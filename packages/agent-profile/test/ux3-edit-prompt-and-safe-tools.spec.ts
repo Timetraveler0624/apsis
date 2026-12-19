@@ -782,6 +782,134 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       expect(recovered.supersededTurns).toContain(1)
       expect(reconcileSpy).toHaveBeenCalledTimes(2)
       await failAgent.whenIdle()
+
+      // Active historical version continuation (`activate_turn_version`):
+      // Turn 1 (v1) -> Path-A edit to Turn 2 (v2) + Turn 2 memory -> activate v1 ->
+      // verify model context restores v1 prompt (+attachment) & v1 reply, Turn 2 memory rolls back,
+      // Turn 1 unhides & Turn 2 hides in `supersededTurns`, and follow-up Turn 3 continues from v1!
+      const { agent: actAgent } = await ctx.agents.create({
+        sessionId: SessionId('activate-version-e2e'),
+        meta: { cwd: root },
+        agentOptions: { provider: 'mock', model: 'm-1' },
+      })
+      const actSid = String(actAgent.session.id)
+      actAgent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [
+            { type: 'text', text: '不知道呢~就是想随便聊聊' },
+            { type: 'file', attachment: { id: 'f-keep', name: 'note.txt', bytes: 32 } } as never,
+          ],
+        }),
+      )
+      await actAgent.whenIdle()
+
+      const actTurn1Seq = Number(
+        actAgent.session.snapshotEvents().find(ev => ev.type === 'user/message')!.seq,
+      )
+      const editToV2Resp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: actSid,
+        targetSeq: actTurn1Seq,
+        text: '想给你看看 apsis 的 UI~',
+      })
+      expect(editToV2Resp.status).toBe(200)
+      await actAgent.whenIdle()
+
+      // Record a Turn 2 memory item (from v2) that MUST be rolled back when switching back to v1!
+      await ctx.apsisMemory.rememberItem({
+        agentId: 'liora',
+        sessionId: actSid,
+        turnNumber: 2,
+        text: '第二版临时记录：正在讨论 Apsis UI。',
+      })
+      expect(await ctx.apsisMemory.listSessionItems(actSid, { agentId: 'liora' })).toHaveLength(1)
+
+      // Activate archived version 1 so follow-up messages continue from v1 instead of v2!
+      const activateResp = await postAction({
+        action: 'activate_turn_version',
+        sessionId: actSid,
+        targetVersion: 1,
+      })
+      expect(activateResp.status).toBe(200)
+      const activated = activateResp.body.result as {
+        readonly activatedVersion: number
+        readonly activatedTurn?: number
+        readonly supersededTurns: readonly number[]
+        readonly previousVersions: readonly { readonly version: number; readonly previousPromptText?: string }[]
+        readonly editedPrompts?: readonly unknown[]
+      }
+      expect(activated.activatedVersion).toBe(1)
+      expect(activated.activatedTurn).toBe(1)
+      // Turn 1 is reactivated (unhidden); Turn 2 (swapped out v2) is now superseded (hidden)
+      expect(activated.supersededTurns).toContain(2)
+      expect(activated.supersededTurns).not.toContain(1)
+      // Restored back to original prompt text -> editedPrompts clears cleanly!
+      expect(activated.editedPrompts ?? []).toHaveLength(0)
+      // Only the swapped-out v2 remains in archived versions (no duplicate v1!)
+      expect(activated.previousVersions).toHaveLength(1)
+      expect(activated.previousVersions[0]?.previousPromptText).toBe('想给你看看 apsis 的 UI~')
+
+      // Turn 2 memory was rolled back synchronously
+      expect(await ctx.apsisMemory.listSessionItems(actSid, { agentId: 'liora' })).toHaveLength(0)
+
+      // Model-visible derived messages now hold v1 prompt (+attachment) and v1 reply, NOT v2!
+      const derivedAfterActivate = actAgent.session.deriveMessages()
+      const derivedJson = JSON.stringify(derivedAfterActivate)
+      expect(derivedJson).toContain('不知道呢~就是想随便聊聊')
+      expect(derivedJson).toContain('note.txt')
+      expect(derivedJson).not.toContain('想给你看看 apsis 的 UI~')
+
+      // Round-trip back to v2, then back to v1 again -> zero duplicate versions and exact turn-hiding symmetry!
+      const v2ArchivedVersion = activated.previousVersions[0]!.version
+      const backToV2Resp = await postAction({
+        action: 'activate_turn_version',
+        sessionId: actSid,
+        targetVersion: v2ArchivedVersion,
+      })
+      expect(backToV2Resp.status).toBe(200)
+      const backToV2 = backToV2Resp.body.result as {
+        readonly activatedTurn?: number
+        readonly supersededTurns: readonly number[]
+        readonly previousVersions: readonly { readonly version: number; readonly previousPromptText?: string }[]
+        readonly editedPrompts?: readonly { readonly text: string }[]
+      }
+      expect(backToV2.activatedTurn).toBe(2)
+      expect(backToV2.supersededTurns).toContain(1)
+      expect(backToV2.supersededTurns).not.toContain(2)
+      expect(backToV2.editedPrompts?.[0]?.text).toBe('想给你看看 apsis 的 UI~')
+      expect(backToV2.previousVersions).toHaveLength(1)
+
+      const backToV1Resp = await postAction({
+        action: 'activate_turn_version',
+        sessionId: actSid,
+        targetVersion: backToV2.previousVersions[0]!.version,
+      })
+      expect(backToV1Resp.status).toBe(200)
+      const backToV1 = backToV1Resp.body.result as {
+        readonly activatedTurn?: number
+        readonly supersededTurns: readonly number[]
+        readonly previousVersions: readonly { readonly version: number }[]
+        readonly editedPrompts?: readonly unknown[]
+      }
+      expect(backToV1.activatedTurn).toBe(1)
+      expect(backToV1.supersededTurns).toContain(2)
+      expect(backToV1.supersededTurns).not.toContain(1)
+      expect(backToV1.editedPrompts ?? []).toHaveLength(0)
+      expect(backToV1.previousVersions).toHaveLength(1)
+
+      // Send a follow-up Turn 3 message; AgentLoop must advance cleanly with zero turn collision!
+      actAgent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: '那我们聊聊扫雷吧' }],
+        }),
+      )
+      await actAgent.whenIdle()
+      const afterFollowupDerived = JSON.stringify(actAgent.session.deriveMessages())
+      expect(afterFollowupDerived).toContain('不知道呢~就是想随便聊聊')
+      expect(afterFollowupDerived).toContain('那我们聊聊扫雷吧')
+      expect(afterFollowupDerived).not.toContain('想给你看看 apsis 的 UI~')
     } finally {
       await ctx.fiber.dispose()
       await new Promise<void>(r => httpServer.close(() => r()))

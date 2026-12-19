@@ -38,6 +38,11 @@ import {
   type ApsisDraftStore,
 } from '../navigation/draft-store.js'
 import type { HostObservable } from '../shell/layout-store.js'
+import {
+  clearTurnVersionPreviewForSession,
+  getActiveTurnVersionPreview,
+} from '../prism/ApsisRegenerateAction.js'
+import { sanitizeApsisDiagnosticText } from './ApsisTurnStatusNodes.js'
 import { deriveLiveTurnPhase, type LiveChatSnapshotLike } from './TurnProcessNode.js'
 import styles from './ComposerFxBridge.module.css'
 
@@ -183,6 +188,7 @@ export interface ComposerDraftBridgeDeps {
 export interface ComposerStreamingControlsDeps {
   readonly onStopSession?: (sessionId: string) => void | Promise<void>
   readonly getStopSequenceMs?: () => number
+  readonly onActivateTurnVersion?: (sessionId: string, targetVersion: number) => Promise<void>
 }
 
 const STOP_SQUARE_ICON = (
@@ -1138,7 +1144,12 @@ export function createApsisComposerFxBridge(
         return
       }
       const targetSessionId = activeSessionIdRef.current
-      if (!hasPendingSessionMemorySwitch(targetSessionId)) {
+      const pendingVersionPreview =
+        typeof streamingControls?.onActivateTurnVersion === 'function'
+          ? getActiveTurnVersionPreview(targetSessionId)
+          : null
+      const needsMemoryWait = hasPendingSessionMemorySwitch(targetSessionId)
+      if (!needsMemoryWait && !pendingVersionPreview) {
         const currentSendBtn = sendBtnRef.current
         if (currentSendBtn && !currentSendBtn.disabled) {
           currentSendBtn.click()
@@ -1156,41 +1167,98 @@ export function createApsisComposerFxBridge(
       waitingForMemoryRef.current = true
       const seq = ++memoryWaitSeqRef.current
       setWaitingForMemory(true)
+      setCompanionStopError(null)
 
-      void waitForSessionMemorySwitch(expectedSessionId)
-        .then(() => {
-          if (!mountedRef.current || activeSessionIdRef.current !== expectedSessionId) return
-          if (memoryWaitSeqRef.current !== seq) return
-          // Do not silently dispatch under the wrong mode when switching (e.g. to incognito) failed.
-          if (getSessionMemoryError(expectedSessionId) !== null) return
-          // Abort if the user edited/replaced the draft or attachments while waiting.
-          if (draftSignatureRef.current !== expectedDraftSignature) return
-          // Abort if the primary button flipped away from 'send' (e.g. to 'stop') or became disabled.
-          if (buttonModeRef.current !== expectedMode || nativeDisabledRef.current) return
-          // Re-check zero-model gate after async memory-switch wait so deleting models mid-wait cannot bypass onboarding.
-          if (modelSetupGate?.needsSetup() && !isSlashCommandDraft(draftTextRef.current)) {
-            modelSetupGate.requestSetup()
-            return
-          }
-          const currentSendBtn = sendBtnRef.current
-          if (!currentSendBtn || currentSendBtn.disabled) return
-          if (
-            typeof currentSendBtn.querySelector === 'function' &&
-            currentSendBtn.querySelector('rect') !== null
-          ) {
-            return
-          }
-          currentSendBtn.click()
-        })
-        .finally(() => {
-          if (memoryWaitSeqRef.current === seq) {
-            waitingForMemoryRef.current = false
-            if (mountedRef.current) {
-              setWaitingForMemory(false)
+      void (async () => {
+        if (needsMemoryWait) {
+          await waitForSessionMemorySwitch(expectedSessionId)
+        }
+        if (!mountedRef.current || activeSessionIdRef.current !== expectedSessionId) return
+        if (memoryWaitSeqRef.current !== seq) return
+        // Do not silently dispatch under the wrong mode when switching (e.g. to incognito) failed.
+        if (getSessionMemoryError(expectedSessionId) !== null) return
+        // Abort if the user edited/replaced the draft or attachments while waiting.
+        if (draftSignatureRef.current !== expectedDraftSignature) return
+        // Abort if the primary button flipped away from 'send' (e.g. to 'stop') or became disabled.
+        if (buttonModeRef.current !== expectedMode || nativeDisabledRef.current) return
+        // Re-check zero-model gate after async memory-switch wait so deleting models mid-wait cannot bypass onboarding.
+        if (modelSetupGate?.needsSetup() && !isSlashCommandDraft(draftTextRef.current)) {
+          modelSetupGate.requestSetup()
+          return
+        }
+
+        const latestPreview = getActiveTurnVersionPreview(expectedSessionId)
+        let activatedVersion = false
+        if (
+          latestPreview &&
+          expectedSessionId &&
+          typeof streamingControls?.onActivateTurnVersion === 'function'
+        ) {
+          try {
+            await streamingControls.onActivateTurnVersion(expectedSessionId, latestPreview.version)
+            activatedVersion = true
+          } catch (err) {
+            if (!mountedRef.current || activeSessionIdRef.current !== expectedSessionId) return
+            const msg =
+              err instanceof Error && err.message.trim().length > 0
+                ? sanitizeApsisDiagnosticText(err.message.trim())
+                : t('chat.message.versionActivateFailed')
+            setCompanionStopError(msg)
+            if (stopErrorTimerRef.current !== null) {
+              clearTimeout(stopErrorTimerRef.current)
             }
+            stopErrorTimerRef.current = setTimeout(() => {
+              stopErrorTimerRef.current = null
+              if (mountedRef.current) setCompanionStopError(null)
+            }, 4000)
+            return
           }
-        })
-    }, [])
+        }
+
+        if (!mountedRef.current || activeSessionIdRef.current !== expectedSessionId) {
+          if (activatedVersion) clearTurnVersionPreviewForSession(expectedSessionId)
+          return
+        }
+        if (memoryWaitSeqRef.current !== seq) {
+          if (activatedVersion) clearTurnVersionPreviewForSession(expectedSessionId)
+          return
+        }
+        if (
+          draftSignatureRef.current !== expectedDraftSignature ||
+          buttonModeRef.current !== expectedMode ||
+          nativeDisabledRef.current
+        ) {
+          if (activatedVersion) clearTurnVersionPreviewForSession(expectedSessionId)
+          return
+        }
+        if (modelSetupGate?.needsSetup() && !isSlashCommandDraft(draftTextRef.current)) {
+          if (activatedVersion) clearTurnVersionPreviewForSession(expectedSessionId)
+          modelSetupGate.requestSetup()
+          return
+        }
+
+        const currentSendBtn = sendBtnRef.current
+        if (!currentSendBtn || currentSendBtn.disabled) {
+          if (activatedVersion) clearTurnVersionPreviewForSession(expectedSessionId)
+          return
+        }
+        if (
+          typeof currentSendBtn.querySelector === 'function' &&
+          currentSendBtn.querySelector('rect') !== null
+        ) {
+          if (activatedVersion) clearTurnVersionPreviewForSession(expectedSessionId)
+          return
+        }
+        currentSendBtn.click()
+      })().finally(() => {
+        if (memoryWaitSeqRef.current === seq) {
+          waitingForMemoryRef.current = false
+          if (mountedRef.current) {
+            setWaitingForMemory(false)
+          }
+        }
+      })
+    }, [t])
 
     // Gate Enter / Ctrl+Enter / Meta+Enter at capture phase while `set_session_mode` is in flight
     // so the first prompt never races ahead of an incognito/readonly switch, while leaving slash
@@ -1230,7 +1298,16 @@ export function createApsisComposerFxBridge(
           return
         }
         const sid = activeSessionIdRef.current
-        if (!hasPendingSessionMemorySwitch(sid) && !waitingForMemoryRef.current) return
+        const hasPendingVersionActivation =
+          typeof streamingControls?.onActivateTurnVersion === 'function' &&
+          getActiveTurnVersionPreview(sid) !== null
+        if (
+          !hasPendingSessionMemorySwitch(sid) &&
+          !hasPendingVersionActivation &&
+          !waitingForMemoryRef.current
+        ) {
+          return
+        }
         event.preventDefault()
         event.stopImmediatePropagation()
         dispatchSendWithMemoryGate()

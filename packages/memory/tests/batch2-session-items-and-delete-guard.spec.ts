@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, type SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-client-store', () => ({
@@ -1238,6 +1238,159 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       } finally {
         checkAfterWorker.close()
       }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('Dreaming extracts only the reactivated v1 Q+A plus follow-up turn after dual-replace version activation (excluding swapped-out v2)', async () => {
+    const root = makeSandbox('dreaming-reactivated-version')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const sid = 'sess-reactivate-v1'
+      const sess = host.ctx.sessions.create(sid as SessionId, { meta: { cwd: root } })
+      mem.bindSessionToAgent(sess, 'liora')
+
+      // Turn 1 (v1)
+      sess.append('turn/start', { turn: 1 })
+      const u1 = sess.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: '我最喜欢的猫咪叫团子，它是纯白英短。' }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      const a1 = sess.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: createAssistantMessage({
+            content: [{ type: 'text', text: '纯白英短团子一定软乎乎的！' }],
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      )
+      sess.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+      // Path-A edit to Turn 2 (v2)
+      const u2 = sess.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: '其实我养的是橘猫叫胖虎。' }], source: { kind: 'user' } }),
+        { surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: a1.seq }, sourceEventSeqs: [u1.seq, a1.seq] },
+      )
+      sess.append('turn/start', { turn: 2 })
+      const a2 = sess.append(
+        'assistant/message',
+        {
+          turn: 2,
+          step: 1,
+          message: createAssistantMessage({
+            content: [{ type: 'text', text: '橘猫胖虎听起来很霸气！' }],
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      )
+      sess.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+
+      // Reactivate v1: replace [u2..a2] with restored v1 user message, then append sentinel turn:0 assistant reply
+      sess.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: '我最喜欢的猫咪叫团子，它是纯白英短。' }], source: { kind: 'user' } }),
+        { surfaceOp: { op: 'replace', startSeq: u2.seq, endSeq: a2.seq }, sourceEventSeqs: [u2.seq, a2.seq] },
+      )
+      sess.append(
+        'assistant/message',
+        {
+          turn: 0,
+          step: 0,
+          message: createAssistantMessage({
+            content: [{ type: 'text', text: '纯白英短团子一定软乎乎的！' }],
+            source: { provider: 'mock', model: 'mock-model' },
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      )
+      appendPluginRecord(sess, 'plugin:apsis-agent-profile/turn-versions', {
+        version: 2,
+        replacedAt: new Date().toISOString(),
+        startSeq: Number(u2.seq),
+        endSeq: Number(a2.seq),
+        turn: 2,
+        supersededTurns: [2],
+        activatedTurn: 1,
+        activatedVersion: 1,
+        assistantText: '橘猫胖虎听起来很霸气！',
+      })
+
+      // Follow-up Turn 3
+      sess.append('turn/start', { turn: 3 })
+      sess.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: '它已经陪伴我十年了。' }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      sess.append(
+        'assistant/message',
+        {
+          turn: 3,
+          step: 1,
+          message: createAssistantMessage({
+            content: [{ type: 'text', text: '十年相伴真的好珍贵。' }],
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      )
+      sess.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+
+      const allEvs = sess.snapshotEvents()
+      const extracted = extractAuthenticIncrementalTurns({
+        events: allEvs,
+        dreamedUpToSeq: 0,
+        currentSeq: Number(sess.seq),
+      })
+      expect(extracted.primaryTurns.map(t => t.turnNumber)).toEqual([1, 3])
+      expect(extracted.primaryTurns[0]?.userText).toContain('我最喜欢的猫咪叫团子，它是纯白英短。')
+      expect(extracted.primaryTurns[0]?.assistantText).toContain('纯白英短团子一定软乎乎的！')
+      expect(extracted.primaryTurns[1]?.userText).toContain('它已经陪伴我十年了。')
+      expect(JSON.stringify(extracted.primaryTurns)).not.toContain('橘猫')
+      expect(JSON.stringify(extracted.primaryTurns)).not.toContain('胖虎')
+
+      let seenPrompt = ''
+      const dreamRes = await mem.runDreaming({
+        agentId: 'liora',
+        sessions: [
+          {
+            sessionId: sid,
+            currentSeq: Number(sess.seq),
+            events: allEvs,
+          },
+        ],
+        async customInvokeLlm(req) {
+          seenPrompt = JSON.stringify(req)
+          return {
+            text: JSON.stringify({
+              operations: [
+                {
+                  op: 'add_item',
+                  target: 'facts_and_prefs',
+                  text: '家里有一只陪伴十年的纯白英短猫，名叫团子。',
+                  turnNumbers: [1, 3],
+                },
+              ],
+            }),
+          }
+        },
+      })
+      expect(dreamRes.addedCount).toBe(1)
+      expect(seenPrompt).toContain('我最喜欢的猫咪叫团子，它是纯白英短。')
+      expect(seenPrompt).toContain('纯白英短团子一定软乎乎的！')
+      expect(seenPrompt).toContain('它已经陪伴我十年了。')
+      expect(seenPrompt).not.toContain('橘猫')
+      expect(seenPrompt).not.toContain('胖虎')
     } finally {
       await host.dispose()
     }

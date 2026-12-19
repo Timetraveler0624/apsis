@@ -13,7 +13,14 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { createSystemMessage, createUserMessage, type GenerateOptions, type Message } from '@deepseek-ai/dsh-llm'
+import {
+  createAssistantMessage,
+  createSystemMessage,
+  createUserMessage,
+  type ContentBlock,
+  type GenerateOptions,
+  type Message,
+} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import {
   Session,
@@ -70,6 +77,8 @@ import {
   turnVersionsProjectionDefinition,
 } from './turn-versions.js'
 import type {
+  ActivateTurnVersionInput,
+  ActivateTurnVersionResult,
   AgentProfileClientActionRequest,
   AgentProfileRecord,
   AgentProfileSummary,
@@ -392,6 +401,11 @@ export interface ApsisAgentProfileService {
     sessionOrId: Session | string,
     input: EditUserPromptInput,
   ): Promise<EditUserPromptResult>
+  /** Reactivate an archived version of the trailing clean turn in place so follow-up turns continue from it. */
+  activateTurnVersion(
+    sessionOrId: Session | string,
+    input: ActivateTurnVersionInput,
+  ): Promise<ActivateTurnVersionResult>
   /** Pure read-only query of superseded assistant reply versions, superseded turns, and tool-turn state. */
   listTurnVersions(sessionOrId: Session | string): Promise<TurnVersionsListResult>
 
@@ -3541,6 +3555,400 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const activateTurnVersion: ApsisAgentProfileService['activateTurnVersion'] = async (
+    sessionOrId,
+    input,
+  ): Promise<ActivateTurnVersionResult> => {
+    const cleanSid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
+      .trim()
+      .replace(/^s_/, '')
+    if (!cleanSid) {
+      throw new AgentProfileError(
+        'Session ID is required to activate a historical turn version.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+    const targetVersion =
+      typeof input?.targetVersion === 'number' &&
+      Number.isInteger(input.targetVersion) &&
+      input.targetVersion >= 1
+        ? input.targetVersion
+        : null
+    if (targetVersion === null) {
+      throw new AgentProfileError(
+        'targetVersion must be a positive integer.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const liveAgent = await resolveOrResumeLiveAgent(sessionOrId, cleanSid)
+    if (!isForegroundAgent(liveAgent) || isSharedGroupSession(liveAgent.session)) {
+      throw new AgentProfileError(
+        `Session "${cleanSid}" does not support single-chat version switching.`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+    const isAgentBusy =
+      liveAgent.status === 'running' ||
+      (liveAgent as unknown as { running?: unknown }).running === true
+    if (isAgentBusy) {
+      throw new AgentProfileError(
+        `Session "${cleanSid}" is currently running; wait for completion before switching versions.`,
+        'APSIS_AGENT_SESSION_BUSY',
+        409,
+      )
+    }
+
+    return liveAgent.runMaintenance(async (signal?: AbortSignal) => {
+      const assertNotAborted = (): void => {
+        if (signal?.aborted) {
+          throw new AgentProfileError(
+            `Session "${cleanSid}" maintenance was cancelled while activating version ${String(targetVersion)}.`,
+            'APSIS_AGENT_CONFLICT',
+            409,
+          )
+        }
+      }
+      assertNotAborted()
+
+      const liveInbox = (
+        liveAgent as unknown as {
+          inbox?: {
+            readonly nextTurn?: readonly unknown[]
+            readonly nextStep?: readonly { readonly source?: { readonly kind?: string } }[]
+          }
+        }
+      ).inbox
+      if (
+        liveInbox &&
+        ((Array.isArray(liveInbox.nextTurn) && liveInbox.nextTurn.length > 0) ||
+          (Array.isArray(liveInbox.nextStep) &&
+            liveInbox.nextStep.some(m => m?.source?.kind === 'user')))
+      ) {
+        throw new AgentProfileError(
+          `Session "${cleanSid}" already has queued input waiting to run.`,
+          'APSIS_AGENT_SESSION_BUSY',
+          409,
+        )
+      }
+
+      const events = readSessionEventsSafe(liveAgent.session)
+      const surfaceNodes = resolveActiveSurfaceNodes(liveAgent.session, events)
+      const eventBySeq = new Map<number, SessionEvent>()
+      for (const ev of events) {
+        eventBySeq.set(Number(ev.seq), ev)
+      }
+
+      let lastUserIdx = -1
+      for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+        const seq = Number(surfaceNodes[i])
+        if (isOrdinaryUserSurfaceEvent(eventBySeq.get(seq))) {
+          lastUserIdx = i
+          break
+        }
+      }
+      if (lastUserIdx === -1) {
+        throw new AgentProfileError(
+          `Session "${cleanSid}" has no trailing turn available for version switching.`,
+          'APSIS_AGENT_NO_REGENERABLE_TURN',
+          400,
+        )
+      }
+
+      const tailUserSeq = surfaceNodes[lastUserIdx]!
+      const tailChain = resolveUserReplacementChain(eventBySeq, Number(tailUserSeq))
+      const origUserEvent = eventBySeq.get(Number(tailUserSeq)) as SessionEvent<'user/message'>
+      const trailingSurfaceSeqs = surfaceNodes.slice(lastUserIdx + 1)
+      const trailingEvents = trailingSurfaceSeqs
+        .map(seq => eventBySeq.get(Number(seq)))
+        .filter((ev): ev is SessionEvent => ev !== undefined)
+
+      if (
+        trailingSurfaceSeqs.length === 0 ||
+        !trailingEvents.some(ev => ev.type === 'assistant/message')
+      ) {
+        throw new AgentProfileError(
+          `Session "${cleanSid}" has no completed assistant reply on the trailing turn.`,
+          'APSIS_AGENT_NO_REGENERABLE_TURN',
+          400,
+        )
+      }
+
+      const safeCallIds = collectSafeReadOnlyToolCallIds(events)
+      const owningTurnStartSeq = findOwningTurnStartSeq(events, Number(tailUserSeq))
+      const hasExternalTools =
+        trailingEvents.some(ev => isExternalSideEffectToolEvent(ev, safeCallIds)) ||
+        events.some(
+          ev =>
+            Number(ev.seq) >= owningTurnStartSeq &&
+            isExternalSideEffectToolEvent(ev, safeCallIds),
+        )
+      if (hasExternalTools) {
+        throw new AgentProfileError(
+          `Session "${cleanSid}" cannot switch versions because the trailing turn includes tool executions.`,
+          'APSIS_REGENERATE_TOOL_TURN_FORBIDDEN',
+          409,
+        )
+      }
+
+      const priorSummary = computeTurnVersionsSummaryFromEvents(events)
+      const targetRec = priorSummary.versions.find(v => v.version === targetVersion)
+      if (!targetRec) {
+        throw new AgentProfileError(
+          `Archived version ${String(targetVersion)} is not available for the trailing turn.`,
+          'APSIS_AGENT_NOT_FOUND',
+          404,
+        )
+      }
+
+      // Extract the target historical version's exact user content (preserving attachments) and assistant content.
+      const targetSliceEvents = events.filter(ev => {
+        const s = Number(ev.seq)
+        return s >= targetRec.startSeq && s <= targetRec.endSeq
+      })
+      const targetUserEvent = targetSliceEvents.find(isOrdinaryUserSurfaceEvent)
+      const restoredUserContent: readonly ContentBlock[] = targetUserEvent
+        ? [...structuredClone(targetUserEvent.data.content)]
+        : targetRec.previousPromptText && targetRec.previousPromptText.trim().length > 0
+          ? [{ type: 'text', text: targetRec.previousPromptText }]
+          : [...structuredClone(origUserEvent.data.content)]
+
+      const restoredAssistantBlocks: ContentBlock[] = []
+      let inferredTargetTurn: number | undefined = targetRec.turn
+      let restoredProvider: string | undefined
+      let restoredModel: string | undefined
+      for (const ev of targetSliceEvents) {
+        if (ev.type !== 'assistant/message') continue
+        const payload = ev.data as {
+          readonly turn?: unknown
+          readonly message?: {
+            readonly content?: readonly ContentBlock[]
+            readonly source?: { readonly provider?: unknown; readonly model?: unknown }
+          }
+        }
+        if (
+          inferredTargetTurn === undefined &&
+          typeof payload?.turn === 'number' &&
+          Number.isInteger(payload.turn) &&
+          payload.turn >= 1
+        ) {
+          inferredTargetTurn = payload.turn
+        }
+        if (
+          typeof payload?.message?.source?.provider === 'string' &&
+          payload.message.source.provider.trim().length > 0
+        ) {
+          restoredProvider = payload.message.source.provider.trim()
+        }
+        if (
+          typeof payload?.message?.source?.model === 'string' &&
+          payload.message.source.model.trim().length > 0
+        ) {
+          restoredModel = payload.message.source.model.trim()
+        }
+        const content = payload?.message?.content
+        if (!Array.isArray(content)) continue
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue
+          const bType = (block as { readonly type?: unknown }).type
+          // Strip tool-call blocks from read-only lookup steps so restored assistant prose never creates orphan tool calls.
+          if (
+            bType === 'tool-call' ||
+            bType === 'tool_call' ||
+            bType === 'tool-use' ||
+            bType === 'tool_use'
+          ) {
+            continue
+          }
+          restoredAssistantBlocks.push(structuredClone(block))
+        }
+      }
+      const hasNonEmptyRestoredText = restoredAssistantBlocks.some(
+        b =>
+          b.type === 'text' &&
+          typeof (b as { text?: unknown }).text === 'string' &&
+          (b as { text: string }).text.trim().length > 0,
+      )
+      const finalRestoredAssistantContent: ContentBlock[] = hasNonEmptyRestoredText
+        ? restoredAssistantBlocks
+        : [{ type: 'text', text: targetRec.assistantText }]
+
+      const defaultModelSvc = (
+        ctx as unknown as {
+          get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined
+        }
+      ).get('agentDefaultModel')
+      const fallbackModelSel = defaultModelSvc?.currentSelection()
+      const restoredAssistantSource = {
+        provider: restoredProvider ?? fallbackModelSel?.provider ?? 'apsis',
+        model: restoredModel ?? fallbackModelSel?.model ?? 'restored',
+      }
+
+      const targetTurn = inferredTargetTurn ?? 1
+
+      // Retire any immediately preceding turn-local `apsis:memory-recall` along with current trailing user node.
+      const recallStartIdx = findAdjacentTurnRecallStartIdx(
+        surfaceNodes,
+        eventBySeq,
+        lastUserIdx,
+        owningTurnStartSeq,
+      )
+      const userShadowedSeqs = surfaceNodes.slice(recallStartIdx, lastUserIdx + 1)
+      const userReplaceStartSeq = userShadowedSeqs[0]!
+      const asstReplaceEndSeq = trailingSurfaceSeqs[trailingSurfaceSeqs.length - 1]!
+      const allShadowedSeqs = [...userShadowedSeqs, ...trailingSurfaceSeqs]
+
+      const currentAssistantText = extractAssistantTextFromEvents(trailingEvents)
+      const currentPromptText = extractUserPromptText(origUserEvent.data.content)
+      const restoredPromptText = extractUserPromptText(restoredUserContent)
+      const rootOriginalEvent = eventBySeq.get(tailChain.rootSeq) as
+        | SessionEvent<'user/message'>
+        | undefined
+      const rootOriginalPromptText = rootOriginalEvent
+        ? extractUserPromptText(rootOriginalEvent.data.content)
+        : currentPromptText
+
+      const trailingAssistantEvents = trailingEvents.filter(ev => ev.type === 'assistant/message')
+      const trailingIsRestoredSentinel =
+        trailingAssistantEvents.length > 0 &&
+        trailingAssistantEvents.every(
+          ev => Number((ev.data as { readonly turn?: unknown } | undefined)?.turn ?? 0) === 0,
+        )
+
+      let currentReplacedTurns = trailingIsRestoredSentinel
+        ? []
+        : extractTurnNumbersFromEventSlice(
+            events,
+            trailingEvents,
+            Number(tailUserSeq),
+            Number(asstReplaceEndSeq),
+          )
+      if (currentReplacedTurns.length === 0) {
+        // When swapping away from a previously reactivated version whose restored assistant used
+        // maintenance sentinel `turn: 0`, recover its active turn number from the latest activation record.
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          const rec = pluginRecordOf(events[i]!)
+          if (!rec || rec.type !== 'plugin:apsis-agent-profile/turn-versions') continue
+          const activated = (rec.data as { readonly activatedTurn?: unknown } | undefined)
+            ?.activatedTurn
+          if (typeof activated === 'number' && Number.isInteger(activated) && activated >= 1) {
+            currentReplacedTurns = [activated]
+            break
+          }
+        }
+      }
+      const currentPrimaryTurn =
+        currentReplacedTurns.length > 0
+          ? currentReplacedTurns[currentReplacedTurns.length - 1]
+          : undefined
+
+      let maxRecordedVersion = 0
+      for (const ev of events) {
+        const rec = pluginRecordOf(ev)
+        if (!rec || rec.type !== 'plugin:apsis-agent-profile/turn-versions') continue
+        const ver = (rec.data as { readonly version?: unknown } | undefined)?.version
+        if (typeof ver === 'number' && Number.isInteger(ver) && ver > maxRecordedVersion) {
+          maxRecordedVersion = ver
+        }
+      }
+      const nextVersion = Math.max(
+        maxRecordedVersion,
+        priorSummary.versions.length > 0
+          ? priorSummary.versions[priorSummary.versions.length - 1]!.version
+          : 0,
+      ) + 1
+      const replacedAt = new Date().toISOString()
+
+      // 1. Replace current trailing turn (adjacent recall + user prompt + assistant reply) on the model surface
+      //    with the restored historical user prompt (`surfaceOp: replace` keeps `ui-chat` free of duplicate bubbles).
+      liveAgent.session.append(
+        'user/message',
+        createUserMessage({
+          content: restoredUserContent,
+          source: { kind: 'user' },
+        }),
+        {
+          surfaceOp: { op: 'replace', startSeq: userReplaceStartSeq, endSeq: asstReplaceEndSeq },
+          sourceEventSeqs: allShadowedSeqs,
+        },
+      )
+
+      // 2. Append the restored historical assistant reply to the model surface using sentinel `turn: 0, step: 0`
+      //    outside an open turn: DSH `surface.ts` accepts `surfaceOp: 'append'` cleanly (assistant/message cannot carry
+      //    `sourceEventSeqs`), while `ui-chat` ignores `0:0` without creating duplicate rows or mutating `targetTurn`.
+      liveAgent.session.append(
+        'assistant/message',
+        {
+          turn: 0,
+          step: 0,
+          message: createAssistantMessage({
+            content: finalRestoredAssistantContent,
+            source: restoredAssistantSource,
+          }),
+          stream: [],
+        },
+        {
+          surfaceOp: 'append',
+        },
+      )
+
+      // 3. Archive the swapped-out live reply & record `activatedTurn` so UI unhides `targetTurn` and hides the swapped turn.
+      const promptDiffersFromRoot = restoredPromptText !== rootOriginalPromptText
+      const archiveRecord: TurnVersionRecord = {
+        version: nextVersion,
+        replacedAt,
+        startSeq: Number(userReplaceStartSeq),
+        endSeq: Number(asstReplaceEndSeq),
+        assistantText: currentAssistantText,
+        ...(currentPrimaryTurn !== undefined ? { turn: currentPrimaryTurn } : {}),
+        ...(currentReplacedTurns.length > 0 ? { supersededTurns: currentReplacedTurns } : {}),
+        activatedTurn: targetTurn,
+        activatedVersion: targetVersion,
+        ...(promptDiffersFromRoot ? { editedPrompt: true, promptText: restoredPromptText } : {}),
+        ...(currentPromptText.length > 0 ? { previousPromptText: currentPromptText } : {}),
+        rootUserSeq: tailChain.rootSeq,
+        ...(tailChain.rootMessageId !== undefined
+          ? { rootUserMessageId: tailChain.rootMessageId }
+          : {}),
+      }
+      appendPluginRecord(
+        liveAgent.session,
+        'plugin:apsis-agent-profile/turn-versions',
+        archiveRecord,
+      )
+
+      // 4. Synchronously roll back memories & rewind Dreaming watermark for the swapped-out turn before returning.
+      const memSvc = getMemorySvc()
+      if (memSvc && typeof memSvc.reconcileSessionTurnReplacement === 'function') {
+        await memSvc.reconcileSessionTurnReplacement({
+          sessionId: cleanSid,
+          agentId: resolveAgentIdForSession(liveAgent.session),
+          replacedTurnNumbers: currentReplacedTurns,
+          rewindDreamSeqTo: Math.max(0, Number(userReplaceStartSeq) - 1),
+        })
+      }
+      assertNotAborted()
+
+      const finalSummary = computeTurnVersionsSummaryFromEvents(
+        readSessionEventsSafe(liveAgent.session),
+      )
+      return {
+        sessionId: cleanSid,
+        activatedVersion: targetVersion,
+        activatedTurn: targetTurn,
+        startSeq: Number(userReplaceStartSeq),
+        endSeq: Number(asstReplaceEndSeq),
+        supersededTurns: finalSummary.supersededTurns,
+        lastTurnHasTools: finalSummary.lastTurnHasTools,
+        previousVersions: finalSummary.versions,
+        ...(finalSummary.editedPrompts ? { editedPrompts: finalSummary.editedPrompts } : {}),
+      }
+    })
+  }
+
   const buildSessionView = (agent: Agent): SessionAgentModeView => {
     const sid = String(agent.session.id).replace(/^s_/, '')
     hydrateSessionRecords(agent.session)
@@ -4230,6 +4638,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     getTaskHandoffForSession,
     regenerateLastTurn,
     editUserPrompt,
+    activateTurnVersion,
     listTurnVersions,
     createCustomBundleBackup(bundleId, note) {
       const snap = store.createCustomBundleBackup(bundleId, note)
@@ -5514,6 +5923,10 @@ export function apply(ctx: Context, config: Config = {}): void {
           })
         case 'list_turn_versions':
           return listTurnVersions(payload.sessionId)
+        case 'activate_turn_version':
+          return activateTurnVersion(payload.sessionId, {
+            targetVersion: payload.targetVersion,
+          })
         case 'list_user_personas':
           return {
             activeUserPersonaId: store.getActiveUserPersonaId(),

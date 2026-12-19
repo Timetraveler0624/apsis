@@ -515,8 +515,7 @@ export const APSIS_SHELL_ZH = {
   'chat.message.versionNext': '下一版本',
   'chat.message.versionLabel': '第 {current} / {total} 版',
   'chat.message.versionArchivedBadge': '历史版本（只读预览）',
-  'chat.message.versionArchivedShort': '历史版本',
-  'chat.message.versionReturnLatestHint': '只读查看历史版本，点击回到最新生效回复',
+  'chat.message.versionActivateFailed': '切换历史版本失败，请重试',
 
   // Batch 2: Reading Prism Craft (Long Code Fold, Edge Outline & Sonar, Ambient Aura)
   'code.fold.collapse': '收起代码（{lines} 行）',
@@ -2826,8 +2825,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'chat.message.versionNext': 'Next version',
   'chat.message.versionLabel': 'Version {current} / {total}',
   'chat.message.versionArchivedBadge': 'Previous version (read-only)',
-  'chat.message.versionArchivedShort': 'History',
-  'chat.message.versionReturnLatestHint': 'Read-only previous version — click to return to the active reply',
+  'chat.message.versionActivateFailed': 'Failed to switch to the selected version, please retry',
 
   // Batch 2: Reading Prism Craft (Long Code Fold, Edge Outline & Sonar, Ambient Aura)
   'code.fold.collapse': 'Collapse code ({lines} lines)',

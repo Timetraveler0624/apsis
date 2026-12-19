@@ -6,6 +6,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {
+  ActivateTurnVersionInput,
+  ActivateTurnVersionResult,
   AgentProfileClientActionRequest,
   AgentProfileRecord,
   ApsisAgentProfileSnapshot,
@@ -147,6 +149,10 @@ export interface ApsisAgentProfileClientService {
   }): Promise<TaskHandoffResult>
   regenerateLastTurn(sessionId: string): Promise<RegenerateLastTurnResult>
   editUserPrompt(sessionId: string, input: EditUserPromptInput): Promise<EditUserPromptResult>
+  activateTurnVersion(
+    sessionId: string,
+    input: ActivateTurnVersionInput,
+  ): Promise<ActivateTurnVersionResult>
   listTurnVersions(sessionId: string): Promise<TurnVersionsListResult>
   listCustomBundleBackups(): Promise<readonly CustomBundleBackupSummary[]>
   backupCustomBundle(bundleId: string, note?: string): Promise<CustomBundleBackupSummary>
@@ -557,6 +563,12 @@ export function apply(ctx: Context): () => void {
           ? {}
           : { expectedCurrentSeq: input.expectedCurrentSeq }),
         ...(input.forceFork === undefined ? {} : { forceFork: input.forceFork }),
+      }),
+    activateTurnVersion: (sessionId, input) =>
+      invokeAction<ActivateTurnVersionResult>({
+        action: 'activate_turn_version',
+        sessionId,
+        targetVersion: input.targetVersion,
       }),
     listTurnVersions: sessionId =>
       invokeAction<TurnVersionsListResult>(

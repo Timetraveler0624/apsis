@@ -852,15 +852,21 @@ export function createApsisEditPromptSlot(
       })
     }, [displayedText])
 
+    // Clear optimistic superseded turns once authoritative projection updates arrive
+    // (prevents a reactivated turn from staying hidden behind stale local state).
+    useEffect(() => {
+      if (projectedRaw !== undefined && localSupersededTurns.length > 0) {
+        setLocalSupersededTurns([])
+      }
+    }, [projectedRaw, localSupersededTurns.length])
+
     // Sync superseded turns on trailing user row too (covers failed turns with no `turn-tail`).
     const effectiveSupersededTurns = useMemo(() => {
       if (!isTrailingUser) return [] as readonly number[]
-      const merged = new Set<number>([
-        ...projectedMeta.supersededTurns,
-        ...localSupersededTurns,
-      ])
-      return [...merged].sort((a, b) => a - b)
-    }, [isTrailingUser, projectedMeta.supersededTurns, localSupersededTurns])
+      const base =
+        projectedRaw !== undefined ? projectedMeta.supersededTurns : localSupersededTurns
+      return [...new Set(base)].sort((a, b) => a - b)
+    }, [isTrailingUser, projectedRaw, projectedMeta.supersededTurns, localSupersededTurns])
 
     const supersededKey = effectiveSupersededTurns.join(',')
     useIsomorphicLayoutEffect(() => {

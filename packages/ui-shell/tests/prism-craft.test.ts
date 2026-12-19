@@ -1845,12 +1845,12 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
       expect(pager).not.toBeNull()
       expect(pager.textContent).toContain('2/2')
 
-      // Click '<' -> previews archived version 1/2 in place (no popup card header, compact return control in pager)
+      // Click '<' -> previews archived version 1/2 in place (no popup card header, no extra text button)
       act(() => {
         pager.querySelector('[data-apsis-version-prev="true"]')!.click()
       })
       expect(pager.textContent).toContain('1/2')
-      expect(pager.querySelector('[data-apsis-version-return-latest="true"]')).not.toBeNull()
+      expect(pager.querySelector('[data-apsis-version-return-latest="true"]')).toBeNull()
       const preview = container.querySelector('[data-apsis-version-preview="true"]')!
       expect(preview).not.toBeNull()
       expect(preview.getAttribute('aria-label')).toBe(tZh('chat.message.versionArchivedBadge'))
@@ -2359,9 +2359,9 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
       expect(inlinePreview.getAttribute('data-apsis-version-inline-reply')).toBe('true')
       expect(inlinePreview.textContent).toContain('第一版历史回复')
 
-      // Returning to latest via the compact pager badge removes host cleanly (zero DOM residue)
+      // Returning to latest via '>' removes host cleanly (zero DOM residue)
       act(() => {
-        actionsRow.querySelector('[data-apsis-version-return-latest="true"]')!.click()
+        actionsRow.querySelector('[data-apsis-version-next="true"]')!.click()
       })
       expect(turnTail.querySelector('[data-apsis-version-preview-host="true"]')).toBeNull()
 

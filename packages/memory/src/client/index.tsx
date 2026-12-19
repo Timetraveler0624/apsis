@@ -39,6 +39,8 @@ import type {
   SearchMemoryItemsOptions,
   SessionMemoryItemSummary,
   SessionMemoryMode,
+  SessionOpeningMemoryOptions,
+  SessionOpeningMemorySnapshot,
   UpdateMemoryItemOptions,
   UpdateMemoryItemResult,
 } from '../types.js'
@@ -88,6 +90,10 @@ export interface ApsisMemoryClientService {
     sessionId: string,
     options?: ListSessionItemsOptions,
   ): Promise<readonly SessionMemoryItemSummary[]>
+  getSessionOpeningMemory(
+    sessionId: string,
+    options?: SessionOpeningMemoryOptions,
+  ): Promise<SessionOpeningMemorySnapshot>
   previewDeleteSession(sessionId: string, agentId?: string): Promise<DeleteSessionCascadePreview>
   deleteSession(
     sessionId: string,
@@ -208,6 +214,7 @@ export function apply(ctx: Context): () => void {
 
   const READ_ONLY_ACTIONS = new Set<MemoryClientActionRequest['action']>([
     'list_session_items',
+    'get_session_opening_memory',
     'preview_delete_session',
     'inspect_agent_memory',
     'preview_historical_sessions',
@@ -288,6 +295,15 @@ export function apply(ctx: Context): () => void {
           ...(opts?.includeInvalidated === undefined
             ? {}
             : { includeInvalidated: opts.includeInvalidated }),
+        },
+        { skipRefresh: true },
+      ),
+    getSessionOpeningMemory: (sessionId, opts) =>
+      invokeAction<SessionOpeningMemorySnapshot>(
+        {
+          action: 'get_session_opening_memory',
+          sessionId,
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
         },
         { skipRefresh: true },
       ),

@@ -600,6 +600,31 @@ export interface ApsisMemorySnapshot {
   readonly lastError: ApsisLastError | null
 }
 
+export type SessionOpeningMemoryStatus =
+  | 'disabled'
+  | 'incognito'
+  | 'group_ephemeral'
+  | 'committed'
+  | 'preview'
+
+export interface SessionOpeningMemoryOptions {
+  readonly agentId?: string
+}
+
+export interface SessionOpeningMemorySnapshot {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly status: SessionOpeningMemoryStatus
+  readonly mode: SessionMemoryMode
+  readonly modeReason?: SessionMemoryModeReason
+  readonly sharePublicFacts: boolean
+  readonly coreMarkdown: string
+  readonly coreLineCount: number
+  readonly sharedFacts: readonly string[]
+  readonly handoffEntries: readonly string[]
+  readonly soloAwaySummary: string | null
+}
+
 /** Browser-to-Host authenticated write/governance action contract (`POST /api/apsis/memory/actions`). */
 export type MemoryClientActionRequest =
   | {
@@ -626,6 +651,11 @@ export type MemoryClientActionRequest =
       readonly sessionId: string
       readonly agentId?: string
       readonly includeInvalidated?: boolean
+    }
+  | {
+      readonly action: 'get_session_opening_memory'
+      readonly sessionId: string
+      readonly agentId?: string
     }
   | {
       readonly action: 'preview_delete_session'

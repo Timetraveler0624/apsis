@@ -41,6 +41,8 @@ import {
   buildDeterministicSessionHandoff,
   buildFrozenMemoryPromptSection,
   buildHandoffFromCompactionSummary,
+  hasSharedFactsSection,
+  parseFrozenMemoryPromptSection,
   parseHandoffDocument,
   serializeHandoffDocument,
   upsertHandoffEntry,
@@ -207,6 +209,9 @@ import type {
   SessionMemoryItemSummary,
   SessionMemoryMode,
   SessionMemoryModeReason,
+  SessionOpeningMemoryOptions,
+  SessionOpeningMemorySnapshot,
+  SessionOpeningMemoryStatus,
   UpdateMemoryItemOptions,
   UpdateMemoryItemResult,
 } from './types.js'
@@ -500,6 +505,11 @@ export interface ApsisMemoryService {
     sessionId: string,
     options?: ListSessionItemsOptions,
   ): Promise<readonly SessionMemoryItemSummary[]>
+  /** Pure read-only inspection of the static opening memory backdrop (`CORE`, `HANDOFF`, `shared/facts`, away summary) for a session. */
+  getSessionOpeningMemory(
+    sessionId: string,
+    options?: SessionOpeningMemoryOptions,
+  ): Promise<SessionOpeningMemorySnapshot>
   syncSessionHandoff(agent: Agent): void
 
   // --- Step 2B-2 Governance, Deletion, Tombstones & Growth Cards ---
@@ -2395,12 +2405,18 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const lookupLiveSession = (sessionOrId: Session | string): Session | undefined => {
     if (typeof sessionOrId !== 'string') return sessionOrId
-    const clean = sessionOrId.replace(/^s_/, '')
+    const raw = sessionOrId.trim()
+    const clean = raw.replace(/^s_/, '')
     const sessionsSvc = (ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }).get('sessions')
-    const fromSessions = sessionsSvc?.get(clean as SessionId)
+    const fromSessions =
+      (raw ? sessionsSvc?.get(raw as SessionId) : undefined) ??
+      (clean && clean !== raw ? sessionsSvc?.get(clean as SessionId) : undefined)
     if (fromSessions) return fromSessions
     const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
-    return agentsSvc?.get(clean as SessionId)?.session
+    return (
+      (raw ? agentsSvc?.get(raw as SessionId)?.session : undefined) ??
+      (clean && clean !== raw ? agentsSvc?.get(clean as SessionId)?.session : undefined)
+    )
   }
 
   const readSessionEventsSafe = (session: Session): readonly SessionEvent[] => {
@@ -3140,6 +3156,51 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const MEMORY_SNAPSHOT_BLOCK_RE = /<apsis-memory-snapshot>[\s\S]*?<\/apsis-memory-snapshot>/u
 
+  const extractLatestCommittedMemorySnapshotFromEvents = (
+    events: readonly SessionEvent[],
+    surfaceNodes?: readonly number[],
+  ): string | undefined => {
+    if (events.length === 0) return undefined
+    let latestSysEvent: SessionEvent | undefined
+    if (surfaceNodes && surfaceNodes.length > 0) {
+      for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+        const seq = surfaceNodes[i]!
+        const idx = Number(seq)
+        const candidate =
+          events[idx]?.seq === seq ? events[idx] : events.find(ev => ev.seq === seq)
+        if (candidate?.type === 'system/message') {
+          latestSysEvent = candidate
+          break
+        }
+      }
+    }
+    if (!latestSysEvent) {
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]
+        if (ev?.type === 'system/message') {
+          latestSysEvent = ev
+          break
+        }
+      }
+    }
+    if (!latestSysEvent || latestSysEvent.type !== 'system/message') return undefined
+    const blocks = (
+      latestSysEvent.data as
+        | { readonly message?: { readonly content?: readonly ContentBlock[] } }
+        | undefined
+    )?.message?.content
+    if (!Array.isArray(blocks)) return ''
+    const sysText = blocks
+      .filter(
+        (b): b is Extract<ContentBlock, { type: 'text' }> =>
+          b.type === 'text' && typeof b.text === 'string',
+      )
+      .map(b => b.text)
+      .join('\n')
+    const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(sysText)
+    return match ? match[0] : ''
+  }
+
   /**
    * Extract the exact committed `<apsis-memory-snapshot>...</apsis-memory-snapshot>` block from
    * a session's head `system/message` (returning `''` if a committed `system/message` exists
@@ -3305,7 +3366,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (committedSnap !== undefined) {
         frozenPromptCache.set(sid, {
           prompt: committedSnap,
-          includeShared: committedSnap.includes('## Shared Facts') || isSharePublicFactsEnabled(),
+          includeShared: hasSharedFactsSection(committedSnap) || isSharePublicFactsEnabled(),
         })
       } else if (cleanParentSid) {
         const parentEntry = frozenPromptCache.get(cleanParentSid)
@@ -3582,7 +3643,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (
               cached !== undefined &&
               (cached.includeShared === shareAllowedNow ||
-                (!shareAllowedNow && !cached.prompt.includes('## Shared Facts')))
+                (!shareAllowedNow && !hasSharedFactsSection(cached.prompt)))
             ) {
               return cached.prompt
             }
@@ -3600,7 +3661,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               const committedInherited = extractCommittedMemorySnapshotFromSession(agent.session)
               if (
                 committedInherited !== undefined &&
-                (shareAllowedNow || !committedInherited.includes('## Shared Facts'))
+                (shareAllowedNow || !hasSharedFactsSection(committedInherited))
               ) {
                 frozenPromptCache.set(sid, {
                   prompt: committedInherited,
@@ -3616,7 +3677,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                 if (
                   parentCached !== undefined &&
                   (parentCached.includeShared === shareAllowedNow ||
-                    (shareAllowedNow === false && !parentCached.prompt.includes('## Shared Facts')))
+                    (shareAllowedNow === false && !hasSharedFactsSection(parentCached.prompt)))
                 ) {
                   frozenPromptCache.set(sid, {
                     prompt: parentCached.prompt,
@@ -6653,6 +6714,214 @@ export function apply(ctx: Context, config: Config = {}): void {
       return 'dreaming'
     }
     return 'remember'
+  }
+
+  const getSessionOpeningMemory: ApsisMemoryService['getSessionOpeningMemory'] = async (
+    rawSessionId,
+    options,
+  ) => {
+    const trimmedSid = rawSessionId.trim()
+    const cleanSid = trimmedSid.replace(/^s_/, '')
+    if (!cleanSid) {
+      throw badRequestError('[apsis-memory] Session ID cannot be empty.')
+    }
+
+    const liveSession = lookupLiveSession(trimmedSid) ?? lookupLiveSession(cleanSid)
+    const explicitAgentId = options?.agentId?.trim()
+    let agentId = assertSafeAgentSlug(
+      explicitAgentId ? explicitAgentId : resolveAgentIdForSession(liveSession ?? cleanSid),
+    )
+    let mode = getSessionMode(liveSession ?? cleanSid)
+    let modeReason = getSessionModeReason(liveSession ?? cleanSid)
+    const sharePublicFacts = isSharePublicFactsEnabled()
+
+    const buildEmpty = (
+      status: SessionOpeningMemoryStatus,
+      overrideMode: SessionMemoryMode = mode,
+      overrideReason: SessionMemoryModeReason | undefined = modeReason,
+    ): SessionOpeningMemorySnapshot => ({
+      sessionId: trimmedSid,
+      agentId,
+      status,
+      mode: overrideMode,
+      ...(overrideReason ? { modeReason: overrideReason } : {}),
+      sharePublicFacts,
+      coreMarkdown: '',
+      coreLineCount: 0,
+      sharedFacts: [],
+      handoffEntries: [],
+      soloAwaySummary: null,
+    })
+
+    if (!isMemoryEnabled()) {
+      return buildEmpty('disabled')
+    }
+    if (mode === 'incognito') {
+      return buildEmpty('incognito')
+    }
+    if (liveSession && isSubagentSession(liveSession)) {
+      return buildEmpty('committed')
+    }
+
+    const lineageEntry =
+      loadSessionLineageLedger(topology.sessionLineageFile).sessions[cleanSid] ??
+      loadSessionLineageLedger(topology.sessionLineageFile).sessions[trimmedSid]
+    const isKnownGroup =
+      (liveSession ? isSharedGroupSession(liveSession) : false) ||
+      groupSessionIds.has(cleanSid) ||
+      groupSessionIds.has(trimmedSid) ||
+      lineageEntry?.isGroupSession === true ||
+      lineageEntry?.modeReason === 'group'
+    if (isKnownGroup) {
+      return buildEmpty('group_ephemeral', mode, modeReason ?? 'group')
+    }
+
+    let committedSnapshot: string | undefined
+    if (liveSession) {
+      const liveEvents = readSessionEventsSafe(liveSession)
+      committedSnapshot = extractLatestCommittedMemorySnapshotFromEvents(
+        liveEvents,
+        liveSession.surface?.nodes,
+      )
+      if (committedSnapshot === undefined) {
+        const cached = frozenPromptCache.get(String(liveSession.id)) ?? frozenPromptCache.get(cleanSid)
+        if (cached !== undefined) {
+          committedSnapshot = cached.prompt
+        }
+      }
+    } else {
+      const sessionQuerySvc = (
+        ctx as unknown as {
+          get(k: 'sessionQuery'): {
+            observeSession?(
+              id: SessionId,
+            ): Promise<{
+              header: Session['header']
+              events: readonly SessionEvent[]
+              [Symbol.dispose]?: () => void
+            }>
+          } | undefined
+        }
+      ).get('sessionQuery')
+      if (sessionQuerySvc?.observeSession) {
+        const candidateIds = trimmedSid === cleanSid ? [trimmedSid] : [trimmedSid, cleanSid]
+        for (const candidateId of candidateIds) {
+          let obs:
+            | {
+                header: Session['header']
+                events: readonly SessionEvent[]
+                [Symbol.dispose]?: () => void
+              }
+            | undefined
+          try {
+            obs = await sessionQuerySvc.observeSession(candidateId as SessionId)
+          } catch {
+            obs = undefined
+          }
+          if (!obs) continue
+          try {
+            if (obs.header?.origin === 'subagent') {
+              return buildEmpty('committed')
+            }
+            if (isGroupHeaderOrEvents(obs.header, obs.events)) {
+              return buildEmpty('group_ephemeral', mode, modeReason ?? 'group')
+            }
+            const logMeta = extractSessionLogGovernanceMeta(obs.events, 0)
+            if (logMeta?.mode === 'incognito') {
+              return buildEmpty('incognito', 'incognito', logMeta.modeReason ?? modeReason)
+            }
+            if (logMeta?.mode) {
+              mode = logMeta.mode
+              modeReason = logMeta.modeReason ?? modeReason
+            }
+            if (!explicitAgentId && logMeta?.agentId) {
+              try {
+                agentId = assertSafeAgentSlug(logMeta.agentId)
+              } catch {
+                // Ignore malformed historical agent slug
+              }
+            }
+            committedSnapshot = extractLatestCommittedMemorySnapshotFromEvents(obs.events)
+            break
+          } finally {
+            obs[Symbol.dispose]?.()
+          }
+        }
+      }
+      if (committedSnapshot === undefined) {
+        const cached = frozenPromptCache.get(trimmedSid) ?? frozenPromptCache.get(cleanSid)
+        if (cached !== undefined) {
+          committedSnapshot = cached.prompt
+        }
+      }
+    }
+
+    if (committedSnapshot !== undefined) {
+      const parsed = parseFrozenMemoryPromptSection(committedSnapshot)
+      return {
+        sessionId: trimmedSid,
+        agentId,
+        status: 'committed',
+        mode,
+        ...(modeReason ? { modeReason } : {}),
+        sharePublicFacts,
+        coreMarkdown: parsed.coreMarkdown,
+        coreLineCount: parsed.coreLineCount,
+        sharedFacts: parsed.sharedFacts,
+        handoffEntries: parsed.handoffEntries,
+        soloAwaySummary: parsed.soloAwaySummary,
+      }
+    }
+
+    // Blank / unstarted foreground session: assemble a pure read-only preview via the exact same
+    // filtering and caps used by `apsis:memory-core`, without touching disk or scaffolding folders.
+    const paths = topology.forAgent(agentId)
+    const sharedMarkdown =
+      sharePublicFacts && existsSync(topology.sharedFactsFile)
+        ? readFileWithShaReadOnly(topology.sharedFactsFile).content
+        : ''
+    const coreMarkdown = existsSync(paths.coreFile)
+      ? readFileWithShaReadOnly(paths.coreFile).content
+      : ''
+    const handoffMarkdown = existsSync(paths.handoffFile)
+      ? readFileWithShaReadOnly(paths.handoffFile).content
+      : ''
+    const handoffDoc = parseHandoffDocument(handoffMarkdown)
+    const awayEnabled = readVolatile(
+      liveCfg().enableAwaySoloSummary ?? config.enableAwaySoloSummary,
+      true,
+    )
+    const soloAwaySummary =
+      awayEnabled && existsSync(paths.itemFiles.experiences)
+        ? buildSoloAwayMicroSummary(readFileWithShaReadOnly(paths.itemFiles.experiences).content)
+        : null
+
+    const previewPrompt = buildFrozenMemoryPromptSection({
+      sharedFactsMarkdown: sharedMarkdown,
+      coreMarkdown,
+      handoffDoc,
+      currentSessionId: liveSession ? String(liveSession.id) : trimmedSid,
+      soloAwaySummary,
+      maxCoreLines: 200,
+      maxSharedItems: 12,
+      includeUsageGuide: false,
+      sessionMode: mode === 'readonly' ? 'readonly' : 'write',
+    })
+    const parsedPreview = parseFrozenMemoryPromptSection(previewPrompt)
+
+    return {
+      sessionId: trimmedSid,
+      agentId,
+      status: 'preview',
+      mode,
+      ...(modeReason ? { modeReason } : {}),
+      sharePublicFacts,
+      coreMarkdown: parsedPreview.coreMarkdown,
+      coreLineCount: parsedPreview.coreLineCount,
+      sharedFacts: parsedPreview.sharedFacts,
+      handoffEntries: parsedPreview.handoffEntries,
+      soloAwaySummary: parsedPreview.soloAwaySummary,
+    }
   }
 
   const listSessionItems: ApsisMemoryService['listSessionItems'] = async (
@@ -10956,6 +11225,11 @@ export function apply(ctx: Context, config: Config = {}): void {
             : { includeInvalidated: req.includeInvalidated }),
         })
       }
+      case 'get_session_opening_memory': {
+        return getSessionOpeningMemory(req.sessionId, {
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+        })
+      }
       case 'preview_delete_session': {
         return previewDeleteSessionCascade(
           req.sessionId,
@@ -11525,6 +11799,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     readMemoryFile,
     listTombstones,
     listSessionItems,
+    getSessionOpeningMemory,
     syncSessionHandoff,
     reconcileSessionTurnReplacement,
     reconcileReplacementEvent,

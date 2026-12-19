@@ -42,6 +42,11 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     agentId: z.string(),
     includeInvalidated: z.boolean(),
   }),
+  get_session_opening_memory: z.object({
+    action: z.const('get_session_opening_memory').required(),
+    sessionId: z.string().required(),
+    agentId: z.string(),
+  }),
   preview_delete_session: z.object({
     action: z.const('preview_delete_session').required(),
     sessionId: z.string().required(),

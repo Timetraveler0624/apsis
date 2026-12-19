@@ -325,6 +325,116 @@ export function buildHandoffFromCompactionSummary(options: {
   }
 }
 
+export const SHARED_FACTS_SECTION_HEADING = '### Shared Environment & Project Facts'
+const SHARED_FACTS_SECTION_RE = /^###?\s+(?:Shared Environment & Project Facts|Shared Facts)\s*$/mu
+
+/**
+ * Returns true if a serialized `<apsis-memory-snapshot>` contains a shared-facts section
+ * (matching both the current `### Shared Environment & Project Facts` heading and legacy `## Shared Facts`).
+ */
+export function hasSharedFactsSection(snapshot: string): boolean {
+  return SHARED_FACTS_SECTION_RE.test(snapshot)
+}
+
+export interface ParsedFrozenMemoryPrompt {
+  readonly sharedFacts: readonly string[]
+  readonly coreMarkdown: string
+  readonly coreLineCount: number
+  readonly handoffEntries: readonly string[]
+  readonly soloAwaySummary: string | null
+}
+
+type SnapshotSectionKey = 'shared' | 'core' | 'handoff' | 'solo' | 'guide'
+
+const KNOWN_SNAPSHOT_SECTION_HEADINGS: ReadonlyArray<{
+  readonly key: SnapshotSectionKey
+  readonly pattern: RegExp
+}> = [
+  { key: 'shared', pattern: SHARED_FACTS_SECTION_RE },
+  { key: 'core', pattern: /^###\s+Core Memory\s*$/u },
+  { key: 'handoff', pattern: /^###\s+Recent Cross-Session Handoff\s*$/u },
+  { key: 'solo', pattern: /^###\s+Notes While Away\s*$/u },
+  { key: 'guide', pattern: /^###\s+Memory Recall & Tool Discipline\s*$/u },
+]
+
+function extractBulletItems(lines: readonly string[]): string[] {
+  const items: string[] = []
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    if (trimmed.startsWith('- ')) {
+      const body = trimmed.slice(2).trim()
+      if (body) items.push(body)
+    } else if (items.length > 0) {
+      items[items.length - 1] = `${items[items.length - 1]}\n${trimmed}`
+    } else {
+      items.push(trimmed)
+    }
+  }
+  return items
+}
+
+/**
+ * Parse a committed or preview `<apsis-memory-snapshot>` back into structured user-facing sections,
+ * preserving nested headings inside `CORE.md` while stripping internal tool-discipline instructions.
+ */
+export function parseFrozenMemoryPromptSection(snapshot: string): ParsedFrozenMemoryPrompt {
+  const normalized = snapshot
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/^<apsis-memory-snapshot>\s*\n?/u, '')
+    .replace(/\n?<\/apsis-memory-snapshot>\s*$/u, '')
+    .trim()
+
+  if (!normalized) {
+    return {
+      sharedFacts: [],
+      coreMarkdown: '',
+      coreLineCount: 0,
+      handoffEntries: [],
+      soloAwaySummary: null,
+    }
+  }
+
+  const buckets: Record<SnapshotSectionKey, string[]> = {
+    shared: [],
+    core: [],
+    handoff: [],
+    solo: [],
+    guide: [],
+  }
+
+  let activeSection: SnapshotSectionKey | null = null
+  for (const line of normalized.split('\n')) {
+    const trimmed = line.trim()
+    const matched = KNOWN_SNAPSHOT_SECTION_HEADINGS.find(entry => entry.pattern.test(trimmed))
+    if (matched) {
+      activeSection = matched.key
+      continue
+    }
+    if (activeSection) {
+      buckets[activeSection].push(line)
+    }
+  }
+
+  const sharedFacts = extractBulletItems(buckets.shared)
+  const coreMarkdown = buckets.core.join('\n').trim()
+  const coreLineCount = coreMarkdown
+    ? coreMarkdown.split('\n').filter(line => line.trim().length > 0).length
+    : 0
+  const handoffEntries = extractBulletItems(buckets.handoff)
+  const soloItems = extractBulletItems(buckets.solo)
+  const soloAwaySummary = soloItems.length > 0 ? soloItems.join('\n') : null
+
+  return {
+    sharedFacts,
+    coreMarkdown,
+    coreLineCount,
+    handoffEntries,
+    soloAwaySummary,
+  }
+}
+
 export interface FrozenMemoryPromptInput {
   readonly sharedFactsMarkdown?: string
   readonly coreMarkdown: string
@@ -376,7 +486,7 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
       .slice(0, maxSharedItems)
     if (activeShared.length > 0) {
       sections.push(
-        `### Shared Environment & Project Facts\n${activeShared.map(i => `- ${i.text}`).join('\n')}`,
+        `${SHARED_FACTS_SECTION_HEADING}\n${activeShared.map(i => `- ${i.text}`).join('\n')}`,
       )
     }
   }
@@ -394,8 +504,9 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
     sections.push(`### Core Memory\n${coreLines.join('\n')}`)
   }
 
+  const normalizedCurrentSid = input.currentSessionId.trim().replace(/^s_/, '')
   const recentOtherSessions = input.handoffDoc.entries
-    .filter(e => e.sessionId !== input.currentSessionId)
+    .filter(e => e.sessionId.trim().replace(/^s_/, '') !== normalizedCurrentSid)
     .slice(0, 2)
 
   if (recentOtherSessions.length > 0) {

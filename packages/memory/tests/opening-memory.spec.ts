@@ -6,8 +6,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
-import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord } from '@deepseek-ai/dsh-session'
+import { createSystemMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { appendPluginRecord, foldSurface, SessionSeq } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisMemory, {
   buildFrozenMemoryPromptSection,
@@ -608,6 +608,258 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       expect(overrideSnap.status).toBe('committed')
       expect(overrideSnap.coreMarkdown).toBe('')
       expect(overrideSnap.coreLineCount).toBe(0)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R2-P1-03: cold setSessionMode(incognito) overrides stale write log during in-flight inspectSession', async () => {
+    const root = makeSandbox('r2-p1-03')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- 严禁冷无痕泄漏\n', 'utf8')
+
+      let releaseRead!: () => void
+      const readGate = new Promise<void>(resolveGate => {
+        releaseRead = resolveGate
+      })
+      let inspectEnteredResolve!: () => void
+      const inspectEntered = new Promise<void>(resolveEntered => {
+        inspectEnteredResolve = resolveEntered
+      })
+
+      ;(host.ctx.sessionQuery as unknown as { inspectSession: (...args: unknown[]) => unknown }).inspectSession =
+        async (id: string, read: (session: unknown) => unknown) => {
+          inspectEnteredResolve()
+          await readGate
+          const staleWriteEvents = [
+            {
+              seq: 0,
+              ignorable: true,
+              type: 'plugin:apsis-memory/session-mode',
+              data: { mode: 'write', reason: 'user' },
+            },
+          ]
+          return read({
+            id,
+            header: { origin: 'foreground' },
+            snapshotEvents: () => staleWriteEvents,
+            surface: { nodes: [] },
+            inheritedEventCount: 0,
+          })
+        }
+
+      const pendingSnap = mem.getSessionOpeningMemory('s_cold_race_incog')
+      await inspectEntered
+      mem.setSessionMode('s_cold_race_incog', 'incognito')
+      releaseRead()
+
+      const snap = await pendingSnap
+      expect(snap.status).toBe('incognito')
+      expect(snap.mode).toBe('incognito')
+      expect(snap.coreMarkdown).toBe('')
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R2-P1-01: throws instead of downgrading to preview when snapshotEvents() throws inside inspectSession', async () => {
+    const root = makeSandbox('r2-p1-01')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const otherPaths = mem.topology.ensureAgentScaffold('other')
+      writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- other private\n', 'utf8')
+
+      ;(host.ctx.sessionQuery as unknown as { inspectSession: (...args: unknown[]) => unknown }).inspectSession =
+        async (id: string, read: (session: unknown) => unknown) =>
+          read({
+            id,
+            header: { origin: 'foreground' },
+            snapshotEvents: () => {
+              throw new Error('corrupt event buffer')
+            },
+            surface: { nodes: [] },
+            inheritedEventCount: 0,
+          })
+
+      await expect(
+        mem.getSessionOpeningMemory('s_snapshot_throws', { agentId: 'other' }),
+      ).rejects.toThrow('corrupt event buffer')
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R2-P1-02: blocks preview when lineage has rootUserMessageId and honors plugin:apsis-agent-profile/binding logs', async () => {
+    const root = makeSandbox('r2-p1-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- 洛洛的私密核心\n', 'utf8')
+      writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- 澄澄的私密核心\n', 'utf8')
+
+      // Case A: lineage records `rootUserMessageId` (started session), JSONL missing -> MUST NOT leak preview
+      writeFileSync(
+        mem.topology.sessionLineageFile,
+        JSON.stringify({
+          sessions: {
+            lost_log_started: {
+              sessionId: 'lost_log_started',
+              origin: 'foreground',
+              rootUserMessageId: 'u_msg_1',
+              updatedAt: Date.now(),
+            },
+          },
+        }),
+        'utf8',
+      )
+      ;(host.ctx.sessionQuery as unknown as { inspectSession: (...args: unknown[]) => unknown }).inspectSession =
+        async (id: string, read: (session: unknown) => unknown) => {
+          if (String(id).includes('lost_log_started')) {
+            const err = new Error('not found') as Error & { code: string }
+            err.code = 'SESSION_QUERY_SESSION_NOT_FOUND'
+            throw err
+          }
+          if (String(id).includes('profile_unstarted')) {
+            return read({
+              id,
+              header: { origin: 'foreground' },
+              snapshotEvents: () => [
+                {
+                  seq: 0,
+                  ignorable: true,
+                  type: 'plugin:apsis-agent-profile/binding',
+                  data: { agentId: 'clair' },
+                },
+              ],
+              surface: { nodes: [] },
+              inheritedEventCount: 0,
+            })
+          }
+          return read({
+            id,
+            header: { origin: 'foreground' },
+            snapshotEvents: () => [
+              {
+                seq: 0,
+                ignorable: true,
+                type: 'plugin:apsis-agent-profile/binding',
+                data: { agentId: 'clair' },
+              },
+              {
+                seq: 1,
+                type: 'system/message',
+                data: {
+                  message: {
+                    role: 'system',
+                    content: [
+                      {
+                        type: 'text',
+                        text: '<apsis-memory-snapshot>\n### Core Memory\n- 澄澄已冻结核心\n</apsis-memory-snapshot>',
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+            surface: { nodes: [1] },
+            inheritedEventCount: 0,
+          })
+        }
+
+      const lostSnap = await mem.getSessionOpeningMemory('s_lost_log_started', { agentId: 'clair' })
+      expect(lostSnap.status).toBe('committed')
+      expect(lostSnap.agentId).toBe('liora')
+      expect(lostSnap.coreMarkdown).toBe('')
+
+      // Case B1: log has ONLY `plugin:apsis-agent-profile/binding` for `clair`, caller asks for `liora`
+      const profileBlankSnap = await mem.getSessionOpeningMemory('s_profile_unstarted', {
+        agentId: 'liora',
+      })
+      expect(profileBlankSnap.status).toBe('preview')
+      expect(profileBlankSnap.agentId).toBe('clair')
+      expect(profileBlankSnap.coreMarkdown).toContain('澄澄的私密核心')
+      expect(profileBlankSnap.coreMarkdown).not.toContain('洛洛的私密核心')
+
+      // Case B2: log has ONLY `plugin:apsis-agent-profile/binding` for `clair` + committed snapshot -> tagged `clair`
+      const profileCommittedSnap = await mem.getSessionOpeningMemory('s_profile_committed')
+      expect(profileCommittedSnap.status).toBe('committed')
+      expect(profileCommittedSnap.agentId).toBe('clair')
+      expect(profileCommittedSnap.coreMarkdown).toContain('澄澄已冻结核心')
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R2-P2-01: corrupt lineage ledger causes zero rename/meta writes and fails closed without preview', async () => {
+    const root = makeSandbox('r2-p2-01')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- 损坏时不泄露\n', 'utf8')
+
+      const govMetaPath = join(dirname(mem.topology.sessionLineageFile), '.governance-meta.json')
+      const govMetaBefore = existsSync(govMetaPath) ? readFileSync(govMetaPath, 'utf8') : null
+      writeFileSync(mem.topology.sessionLineageFile, '{corrupt json', 'utf8')
+
+      const snap = await mem.getSessionOpeningMemory('s_corrupt_ledger_test', { agentId: 'liora' })
+      expect(snap.status).toBe('committed')
+      expect(snap.coreMarkdown).toBe('')
+      // Corrupt lineage file was NOT renamed/quarantined and `.governance-meta.json` was NOT mutated
+      expect(readFileSync(mem.topology.sessionLineageFile, 'utf8')).toBe('{corrupt json')
+      const govMetaAfter = existsSync(govMetaPath) ? readFileSync(govMetaPath, 'utf8') : null
+      expect(govMetaAfter).toBe(govMetaBefore)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R2-P2-02: observeSession fallback folds surface ops and never resurrects replaced CORE', async () => {
+    const root = makeSandbox('r2-p2-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const oldSysMsg = createSystemMessage(
+        '<apsis-memory-snapshot>\n### Core Memory\n- 旧核心已被清空\n</apsis-memory-snapshot>',
+      )
+      const emptyReplacementMsg = createSystemMessage('')
+      const foldedEvents = [
+        {
+          seq: SessionSeq(0),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append',
+          data: { message: oldSysMsg },
+        },
+        {
+          seq: SessionSeq(1),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: { op: 'replace' as const, startSeq: SessionSeq(0), endSeq: SessionSeq(0) },
+          sourceEventSeqs: [SessionSeq(0)],
+          data: { message: emptyReplacementMsg },
+        },
+      ]
+      expect(foldSurface(foldedEvents as never).nodes).toEqual([SessionSeq(1)])
+
+      const origQuery = host.ctx.sessionQuery as unknown as Record<string, unknown>
+      origQuery.inspectSession = undefined
+      origQuery.observeSession = async () => ({
+        header: { origin: 'foreground' },
+        events: foldedEvents,
+        [Symbol.dispose]: () => {},
+      })
+
+      const snap = await mem.getSessionOpeningMemory('s_observe_folded')
+      expect(snap.status).toBe('committed')
+      expect(snap.coreMarkdown).toBe('')
+      expect(snap.coreLineCount).toBe(0)
     } finally {
       await host.dispose()
     }

@@ -16,6 +16,7 @@ import {
 } from '../chat/ApsisConnectionBanner.js'
 import {
   classifyApsisPresetModeKind,
+  clearBtwStateForParent,
   createApsisStoreHooks,
   normalizeApsisSessionId,
   readApsisClients,
@@ -2217,6 +2218,10 @@ export function useSpatialShellBridge({
           draftStore.clearSessionDraft(cid, { removeStorage: true })
         }
       }
+      clearBtwStateForParent(sessionId)
+      for (const cid of result?.cascadedSessionIds ?? []) {
+        clearBtwStateForParent(cid)
+      }
       if (!options?.skipNavigateHome) {
         try {
           await sessionsService?.refresh?.()
@@ -2785,6 +2790,9 @@ export function useSpatialShellBridge({
         for (const blankId of blankIdsToClear) {
           draftStore.clearSessionDraft(blankId, { removeStorage: true })
         }
+      }
+      for (const blankId of blankIdsToClear) {
+        clearBtwStateForParent(blankId)
       }
 
       try {
@@ -3426,6 +3434,9 @@ export function useSpatialShellBridge({
           for (const blankId of blankIdsToClear) {
             draftStore.clearSessionDraft(blankId, { removeStorage: true })
           }
+        }
+        for (const blankId of blankIdsToClear) {
+          clearBtwStateForParent(blankId)
         }
         // P1-06: Rebind any surviving blank sessions that were bound to the deleted partner back to
         // the fallback active/default partner so sending a message later never resurrects the deleted partition.

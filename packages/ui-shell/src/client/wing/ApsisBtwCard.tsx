@@ -13,13 +13,16 @@ import {
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { resolveKnownToolDisplayLabel } from '../chat/process-model.js'
 import {
+  captureBtwSelectionToken,
   clearBtwDraft,
+  clearBtwDraftIfVersion,
   closeBtwCard,
   commitBtwSelectionIfCurrent,
   getBtwBranchesForParent,
   getBtwCardUiState,
-  getBtwDraft,
+  getBtwDraftVersion,
   getBtwDraftsMap,
+  isBtwSelectionTokenCurrent,
   selectBtwBranch,
   setBtwComposingNew,
   setBtwDraft,
@@ -286,6 +289,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     [composingNew, onComposingNewChange],
   )
 
+  const isControlledDrafts = controlledDraftsByKey !== undefined && onDraftChange !== undefined
   const draftsByKey = controlledDraftsByKey ?? localDraftsByKey
   const draftsRef = useRef(draftsByKey)
   draftsRef.current = draftsByKey
@@ -399,8 +403,9 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
       try {
         const result = await onCreateBranch(trimmed)
         if (result === false) return
-        // Clear draft ONLY after creation succeeds AND only if user hasn't typed new content meanwhile (`UX4-P2-07`).
-        if ((draftsRef.current[targetKey] ?? '') === submittedRaw) {
+        // In controlled mode the store owner performs a single version-checked clear;
+        // inner fallback clearing applies strictly to uncontrolled standalone mounts (`UX4-P2-07`).
+        if (!isControlledDrafts && (draftsRef.current[targetKey] ?? '') === submittedRaw) {
           setDraftForKey(targetKey, '')
         }
         if (controlledComposingNew === undefined && mountedRef.current) {
@@ -417,7 +422,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     try {
       const result = await onFollowup(targetBranchId, trimmed)
       if (result === false) return
-      if ((draftsRef.current[targetBranchId] ?? '') === submittedRaw) {
+      if (!isControlledDrafts && (draftsRef.current[targetBranchId] ?? '') === submittedRaw) {
         setDraftForKey(targetBranchId, '')
       }
     } catch {
@@ -429,6 +434,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     isNewMode,
     onCreateBranch,
     isParentIneligible,
+    isControlledDrafts,
     setDraftForKey,
     controlledComposingNew,
     activeBranch,
@@ -974,23 +980,22 @@ export function ApsisBtwFloatingOverlay({
   const handleCreateBranch = useCallback(
     async (question: string): Promise<boolean> => {
       if (!btwClient || !parentSessionId) return false
-      const startVersion = getBtwCardUiState(parentSessionId).selectionVersion
-      const submittedDraft = getBtwDraft(parentSessionId, NEW_BRANCH_DRAFT_KEY)
+      const commitToken = captureBtwSelectionToken(parentSessionId)
+      const submittedDraftVersion = getBtwDraftVersion(parentSessionId, NEW_BRANCH_DRAFT_KEY)
       setBusyAction('create')
       setErrorMessage(null)
       try {
         const res = await btwClient.create(parentSessionId, question)
         const branchId = res?.branch?.sessionId
-        if (getBtwDraft(parentSessionId, NEW_BRANCH_DRAFT_KEY) === submittedDraft) {
-          clearBtwDraft(parentSessionId, NEW_BRANCH_DRAFT_KEY)
-        }
+        clearBtwDraftIfVersion(parentSessionId, NEW_BRANCH_DRAFT_KEY, submittedDraftVersion)
         if (branchId) {
-          // Only jump focus to the new branch if the user didn't pick another branch while creating (`UX4-P2-06`).
-          commitBtwSelectionIfCurrent(parentSessionId, startVersion, {
+          // Commit branch selection only if user didn't pick another branch or reset/dispose meanwhile,
+          // and NEVER hijack host rightbar tab focus if user switched to Files/Terminal in this session (`UX4-P2-06`).
+          commitBtwSelectionIfCurrent(parentSessionId, commitToken, {
             open: true,
             activeBranchSessionId: branchId,
             composingNew: false,
-            openHostTab: true,
+            openHostTab: false,
           })
         }
         return true
@@ -1011,14 +1016,12 @@ export function ApsisBtwFloatingOverlay({
   const handleFollowup = useCallback(
     async (branchSessionId: string, text: string): Promise<boolean> => {
       if (!btwClient) return false
-      const submittedDraft = getBtwDraft(parentSessionId, branchSessionId)
+      const submittedDraftVersion = getBtwDraftVersion(parentSessionId, branchSessionId)
       setBusyAction('followup')
       setErrorMessage(null)
       try {
         await btwClient.followup(branchSessionId, text)
-        if (getBtwDraft(parentSessionId, branchSessionId) === submittedDraft) {
-          clearBtwDraft(parentSessionId, branchSessionId)
-        }
+        clearBtwDraftIfVersion(parentSessionId, branchSessionId, submittedDraftVersion)
         if (mountedRef.current && activeBranchIdRef.current === branchSessionId) {
           syncBranchMessages(branchSessionId)
         }
@@ -1085,26 +1088,30 @@ export function ApsisBtwFloatingOverlay({
   const handleDelete = useCallback(
     async (branchSessionId: string) => {
       if (!btwClient) return
-      const startVersion = getBtwCardUiState(parentSessionId).selectionVersion
+      const deleteToken = captureBtwSelectionToken(parentSessionId)
       setBusyAction('delete')
       setErrorMessage(null)
       try {
         await btwClient.deleteBranch(branchSessionId)
         clearBtwDraft(parentSessionId, branchSessionId)
         const remaining = branchesRef.current.filter(b => b.sessionId !== branchSessionId)
-        const latestUi = getBtwCardUiState(parentSessionId)
-        const userSwitchedAway =
-          latestUi.selectionVersion !== startVersion &&
-          latestUi.activeBranchSessionId !== branchSessionId
-        if (!userSwitchedAway) {
+        // Only update branch selection if the user has NOT changed branch, entered `+ 新追问`,
+        // deleted the parent session, or disposed the controller while deletion was in-flight (`UX4-P2-06`).
+        if (isBtwSelectionTokenCurrent(parentSessionId, deleteToken)) {
           if (remaining.length === 0) {
             if (variant === 'floating') {
               closeBtwCard(parentSessionId)
             } else {
-              selectBtwBranch(parentSessionId, null)
+              commitBtwSelectionIfCurrent(parentSessionId, deleteToken, {
+                activeBranchSessionId: null,
+                composingNew: false,
+              })
             }
           } else {
-            selectBtwBranch(parentSessionId, remaining[0]!.sessionId)
+            commitBtwSelectionIfCurrent(parentSessionId, deleteToken, {
+              activeBranchSessionId: remaining[0]!.sessionId,
+              composingNew: false,
+            })
           }
         }
       } catch (err) {

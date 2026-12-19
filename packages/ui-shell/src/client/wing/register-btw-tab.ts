@@ -1,11 +1,11 @@
 import { createElement, useCallback, useMemo, useSyncExternalStore, type ReactNode } from 'react'
 import { APSIS_SHELL_LOCALE_NS, createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
-  clearAllBtwDrafts,
   getBtwBranchesForParent,
   normalizeApsisSessionId,
   readApsisClients,
   registerBtwTabHost,
+  resetAllBtwUiState,
   useApsisStore,
   type ApsisServiceLookupLike,
 } from '../chat/apsis-stores.js'
@@ -172,10 +172,32 @@ export function createBtwTabController(
     return targetNorm === mountedNorm
   }
 
-  const openForSession = (parentSessionId?: string): void => {
+  const captureFocusToken = (parentSessionId?: string): string | null => {
+    if (disposed || !sidebarRight) return null
+    if (!matchesMountedSession(parentSessionId)) return null
+    try {
+      const mountedNorm = normalizeApsisSessionId(sidebarRight.mounted?.getSnapshot?.()) ?? ''
+      const activeTab = typeof sidebarRight.active === 'function' ? sidebarRight.active() : undefined
+      return `${mountedNorm}|${activeTab?.id ?? ''}|${activeTab?.kind ?? ''}`
+    } catch {
+      return null
+    }
+  }
+
+  const openForSession = (
+    parentSessionId?: string,
+    opts?: { readonly expectedFocusToken?: string | null },
+  ): void => {
     if (disposed || !sidebarRight) return
     // Guard against late async `/btw` completion opening the rightbar on a DIFFERENT session (`UX4-P2-05`).
     if (!matchesMountedSession(parentSessionId)) return
+    // Also respect deliberate same-session rightbar tab switches made while an async create was in-flight (`UX4-P2-06`).
+    if (opts?.expectedFocusToken !== undefined && opts.expectedFocusToken !== null) {
+      const currentToken = captureFocusToken(parentSessionId)
+      if (currentToken !== null && currentToken !== opts.expectedFocusToken) {
+        return
+      }
+    }
     try {
       sidebarRight.openTab(APSIS_BTW_TAB_KIND)
     } catch {
@@ -201,8 +223,9 @@ export function createBtwTabController(
 
   disposers.push(
     registerBtwTabHost({
-      openTab: parentSessionId => openForSession(parentSessionId),
+      openTab: (parentSessionId, _branchSessionId, opts) => openForSession(parentSessionId, opts),
       toggleTab: parentSessionId => toggleForSession(parentSessionId),
+      captureFocusToken: parentSessionId => captureFocusToken(parentSessionId),
     }),
   )
 
@@ -315,12 +338,27 @@ export function createBtwTabController(
   const dispose = (): void => {
     if (disposed) return
     disposed = true
-    closeAllBtwTabs(sidebarRight)
-    clearAllBtwDrafts()
-    for (let i = disposers.length - 1; i >= 0; i -= 1) {
-      disposers[i]?.()
+    try {
+      try {
+        closeAllBtwTabs(sidebarRight)
+      } catch {
+        // Isolate cold-storage / tab-close errors so teardown always completes (`UX4-P2-09`).
+      }
+      try {
+        resetAllBtwUiState()
+      } catch {
+        // Ignore store listener errors on teardown.
+      }
+    } finally {
+      for (let i = disposers.length - 1; i >= 0; i -= 1) {
+        try {
+          disposers[i]?.()
+        } catch {
+          // Never abort remaining slot/tab unregistrations.
+        }
+      }
+      disposers.length = 0
     }
-    disposers.length = 0
   }
 
   return {

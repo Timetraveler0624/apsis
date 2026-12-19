@@ -12,6 +12,7 @@ import {
   type ReactNode,
 } from 'react'
 import {
+  clearBtwStateForParent,
   normalizeApsisSessionId,
   type ApsisAgentProfileSnapshotLike,
   type ApsisBtwSnapshotLike,
@@ -501,6 +502,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       } else {
         draftStore.clearSessionDraft(sessionId, { removeStorage: true })
       }
+      clearBtwStateForParent(sessionId)
     },
     [clearSessionAttachments, draftStore],
   )

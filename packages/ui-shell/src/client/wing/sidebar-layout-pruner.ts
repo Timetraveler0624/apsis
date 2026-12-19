@@ -81,6 +81,9 @@ function pruneLayoutObject(
   if (!isPlainRecord(layout.tabs) || !isPlainRecord(layout.nodes)) {
     return { changed: false, removeKey: false }
   }
+  if (typeof layout.rootId !== 'string' || typeof layout.activePaneId !== 'string') {
+    return { changed: false, removeKey: false }
+  }
 
   const removedTabIds = new Set<string>()
   const nextTabs: Record<string, PersistedTabRecord> = {}
@@ -110,6 +113,9 @@ function pruneLayoutObject(
       continue
     }
     if (rawNode.kind === 'split') {
+      if (!Array.isArray(rawNode.children) || !Array.isArray(rawNode.sizes)) {
+        return { changed: false, removeKey: false }
+      }
       nextNodes[nodeId] = {
         ...rawNode,
         children: [...rawNode.children],
@@ -273,7 +279,13 @@ export function pruneTabKindsFromPersistedSidebarLayouts(
     const savedSurface = parsed.bySession[sessionId] as PersistedSurfaceSnapshot | undefined
     if (!isPlainRecord(savedSurface) || !isPlainRecord(savedSurface.layout)) continue
 
-    const result = pruneLayoutObject(savedSurface.layout, kindsSet)
+    let result: ReturnType<typeof pruneLayoutObject>
+    try {
+      result = pruneLayoutObject(savedSurface.layout, kindsSet)
+    } catch {
+      // Isolate malformed/corrupted layout entries so remaining valid keys still prune cleanly (`UX4-P2-09`).
+      continue
+    }
     if (!result.changed) continue
 
     try {

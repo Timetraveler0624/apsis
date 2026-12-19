@@ -755,16 +755,27 @@ export function createArtifactsController(
   const dispose = (): void => {
     if (disposed) return
     disposed = true
-    for (const closeTabs of [...activeScopeTabClosers]) {
-      closeTabs()
+    try {
+      for (const closeTabs of [...activeScopeTabClosers]) {
+        try {
+          closeTabs()
+        } catch {
+          // Isolate tab-close / cold-storage pruning errors (`UX4-P2-09`).
+        }
+      }
+      activeScopeTabClosers.clear()
+    } finally {
+      for (let i = disposers.length - 1; i >= 0; i -= 1) {
+        try {
+          disposers[i]?.()
+        } catch {
+          // Never abort remaining slot/tab unregistrations.
+        }
+      }
+      disposers.length = 0
+      liveSidebarRight = undefined
+      store.clear()
     }
-    activeScopeTabClosers.clear()
-    for (let i = disposers.length - 1; i >= 0; i -= 1) {
-      disposers[i]?.()
-    }
-    disposers.length = 0
-    liveSidebarRight = undefined
-    store.clear()
   }
 
   return {

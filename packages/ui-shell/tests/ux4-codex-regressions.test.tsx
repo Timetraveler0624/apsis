@@ -6,8 +6,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createShellTranslator } from '../src/client/i18n.js'
 import {
   clearAllBtwDrafts,
+  clearBtwStateForParent,
+  getBtwCardUiState,
+  getBtwDraft,
   openBtwCard,
   resetBtwCardUiForTest,
+  selectBtwBranch,
+  setBtwComposingNew,
   type ApsisBtwBranchViewLike,
   type ApsisBtwClientLike,
   type ApsisBtwMessageItemLike,
@@ -971,13 +976,14 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
       expect(onOpenWithShell).toHaveBeenCalledWith('cmd.exe')
     })
 
-    // Third-party guide.entry provider check -> `select()` yields cleanly (`false`)
-    let capturedSelect: (() => boolean) | undefined
+    // Third-party guide.entry provider check -> `select()` MUST return `null` (DSH chain-slot
+    // election checks `matched !== null`; `false` would still elect ApsisGuide!) (`UX4-P2-11`).
+    let capturedSelect: (() => unknown) | undefined
     const ctxThirdParty: RightWingContextLike = {
       slots: {
         register(opts) {
           if (opts.name === 'sidebar.right.tab.guide') {
-            capturedSelect = opts.select as (() => boolean) | undefined
+            capturedSelect = opts.select as (() => unknown) | undefined
           }
           return () => {}
         },
@@ -991,7 +997,22 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     }
     const ctrl = createRightWingController(ctxThirdParty, { storage: null })
     try {
-      expect(capturedSelect?.()).toBe(false)
+      const selectOutcome = capturedSelect?.()
+      expect(selectOutcome).toBeNull()
+      // Simulate DSH chain-slot election loop (`if (matched !== null) elect`)
+      const candidates = [
+        { id: 'apsis-guide', select: capturedSelect },
+        { id: 'dsh-native-guide', select: () => true },
+      ]
+      let elected: string | null = null
+      for (const candidate of candidates) {
+        const matched = candidate.select ? candidate.select() : true
+        if (matched !== null) {
+          elected = candidate.id
+          break
+        }
+      }
+      expect(elected).toBe('dsh-native-guide')
     } finally {
       ctrl.dispose()
     }
@@ -1598,5 +1619,459 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
       })
       expect(copyBtn.textContent).toBe(tZh('btw.card.copied'))
     })
+  })
+
+  it('UX4-R2-P2-03: refreshes opening memory on binding system/message even when useChat legacy.nodes is non-empty', async () => {
+    const memoryStore = createMutableStore<ApsisMemorySnapshotLike | null>({
+      enabled: true,
+      revision: 1,
+      defaultAgentId: 'liora',
+      sharePublicFacts: true,
+      sessionModes: { s_dual: 'readonly' },
+      sessionAgents: { s_dual: 'liora' },
+    })
+    const eventSource = createMutableStore<{ readonly events: readonly Record<string, unknown>[] }>({
+      events: [],
+    })
+    const chatStore = createMutableStore({
+      legacy: {
+        nodes: [{ kind: 'user', seq: 1, content: [{ type: 'text', text: 'hello' }] }],
+      },
+    })
+
+    let fetchCount = 0
+    const memoryClient: ApsisMemoryClientLike = {
+      store: memoryStore,
+      refresh: vi.fn(async () => {}),
+      setSessionMode: vi.fn(async () => {}),
+      listSessionItems: vi.fn(async () => ({ items: [] })),
+      getSessionOpeningMemory: vi.fn(async () => {
+        fetchCount += 1
+        return {
+          sessionId: 's_dual',
+          agentId: 'liora',
+          status: fetchCount === 1 ? ('preview' as const) : ('committed' as const),
+          mode: 'readonly' as const,
+          coreMarkdown: fetchCount === 1 ? '- 预览态' : `- 已冻结第${String(fetchCount)}版`,
+          coreLineCount: 1,
+          sharedFacts: [],
+          handoffEntries: [],
+          soloAwaySummary: null,
+        }
+      }),
+    }
+
+    let slotComp: ((props: Record<string, unknown>) => unknown) | null = null
+    const ctx: RightWingContextLike & ApsisServiceLookupLike = {
+      slots: {
+        register(opts, comp) {
+          if (opts.name === 'sidebar.right.pane.tab' && opts.key === APSIS_CONTEXT_TAB_ID) {
+            slotComp = comp as unknown as (props: Record<string, unknown>) => unknown
+          }
+          return () => {}
+        },
+      },
+      get(key: string) {
+        if (key === 'apsisMemoryClient') return memoryClient
+        if (key === 'sessions') return { binding: () => ({ eventSource }) }
+        return undefined
+      },
+    }
+
+    const ctrl = createRightWingController(ctx, { storage: null })
+    try {
+      await withDom(async ({ container, root }) => {
+        const useChat = <R,>(selector: (snap: unknown) => R): R => selector(chatStore.getSnapshot())
+        await act(async () => {
+          root.render(createElement(slotComp! as never, { sessionId: 's_dual', useChat, t: tZh }))
+          await flushMicrotasks()
+        })
+        expect(fetchCount).toBe(1)
+
+        // Commit system/message in raw bindingEvents while useChat legacy.nodes is non-empty
+        await act(async () => {
+          eventSource.set({
+            events: [
+              {
+                seq: 0,
+                type: 'system/message',
+                data: { message: { content: [{ type: 'text', text: '<apsis-memory-snapshot>v2</apsis-memory-snapshot>' }] } },
+              },
+            ],
+          })
+          await flushMicrotasks()
+        })
+        expect(fetchCount).toBe(2)
+
+        // Replace system/message with a newer seq -> refreshes again
+        await act(async () => {
+          eventSource.set({
+            events: [
+              {
+                seq: 0,
+                type: 'system/message',
+                data: { message: { content: [{ type: 'text', text: '<apsis-memory-snapshot>v2</apsis-memory-snapshot>' }] } },
+              },
+              {
+                seq: 5,
+                type: 'system/message',
+                data: { message: { content: [{ type: 'text', text: '<apsis-memory-snapshot>v3-updated</apsis-memory-snapshot>' }] } },
+              },
+            ],
+          })
+          await flushMicrotasks()
+        })
+        expect(fetchCount).toBe(3)
+        expect(container.textContent).toContain('开场带入')
+      })
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('UX4-R2-P2-07, UX4-R2-P2-06 & /btw lifecycle cleanup: preserves remounted draft across late followup, protects same-session tab switch and pending delete, and clears all UI state on parent delete & dispose', async () => {
+    const branchA = { ...makeBranch('btw_a', 'Branch A'), parentSessionId: 's_r2_btw' }
+    const branchB = { ...makeBranch('btw_b', 'Branch B'), parentSessionId: 's_r2_btw' }
+    const branchC = { ...makeBranch('btw_c', 'Branch C'), parentSessionId: 's_r2_btw' }
+    const btwStore = createMutableStore<ApsisBtwSnapshotLike | null>({
+      revision: 1,
+      branches: [branchA, branchB],
+      hiddenSessionIds: ['btw_a', 'btw_b'],
+    })
+
+    let resolveFollowup!: () => void
+    let resolveCreate!: (val: { branch: ApsisBtwBranchViewLike }) => void
+    let resolveDelete!: () => void
+    const btwClient: ApsisBtwClientLike = {
+      store: btwStore,
+      refresh: vi.fn(async () => {}),
+      create: vi.fn(() => new Promise<{ branch: ApsisBtwBranchViewLike }>(r => { resolveCreate = r })),
+      followup: vi.fn(() => new Promise<void>(r => { resolveFollowup = r })),
+      deleteBranch: vi.fn(() => new Promise<void>(r => { resolveDelete = r })),
+      promote: vi.fn(async () => ({ branch: branchA })),
+      getMessages: vi.fn(async sid => ({
+        sessionId: sid,
+        parentSessionId: 's_r2_btw',
+        running: false,
+        streamRevision: 1,
+        items: [],
+      })),
+    }
+
+    let activeTab: { id: string; kind: string } = { id: 't_btw', kind: 'apsis-btw' }
+    const openTabSpy = vi.fn((kind: string) => {
+      activeTab = { id: `t_${kind}`, kind }
+    })
+    const sidebarRight: SidebarRightServiceLike = {
+      mounted: createMutableStore<string | null>('s_r2_btw'),
+      openTab: openTabSpy,
+      active: () => activeTab,
+      tabsIn: () => [activeTab],
+      isExpanded: () => true,
+    }
+    const tabCtrl = createBtwTabController({
+      slots: { register: () => () => {} },
+      get: key => (key === 'sidebarRight' ? sidebarRight : undefined),
+    })
+
+    try {
+      openBtwCard('s_r2_btw', 'btw_a')
+      openTabSpy.mockClear()
+
+      await withDom(async ({ container, root, changeInputValue }) => {
+        const renderDocked = () =>
+          root.render(
+            createElement(ApsisBtwFloatingOverlay, {
+              variant: 'docked',
+              parentSessionId: 's_r2_btw',
+              btwClient,
+              t: tZh,
+            }),
+          )
+
+        await act(async () => {
+          renderDocked()
+          await flushMicrotasks()
+        })
+
+        // 1. UX4-R2-P2-07: submit old draft on A -> unmount -> remount -> type "new text" -> late followup resolves -> "new text" MUST survive!
+        const input1 = container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement
+        act(() => {
+          changeInputValue(input1, 'old text')
+        })
+        act(() => {
+          ;(container.querySelector('[data-apsis-btw-action="send"]') as HTMLButtonElement).click()
+        })
+        await act(async () => {
+          root.render(createElement('div'))
+          await flushMicrotasks()
+        })
+        await act(async () => {
+          renderDocked()
+          await flushMicrotasks()
+        })
+        const input2 = container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement
+        act(() => {
+          changeInputValue(input2, 'new text')
+        })
+        await act(async () => {
+          resolveFollowup()
+          await flushMicrotasks()
+        })
+        expect(getBtwDraft('s_r2_btw', 'btw_a')).toBe('new text')
+        expect((container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement).value).toBe('new text')
+
+        // 2. UX4-R2-P2-06 (same-session tab switch): initiate create inside `/btw` -> switch to Terminal -> create resolves -> updates branch WITHOUT calling `openTab('apsis-btw')`
+        act(() => {
+          ;(container.querySelector('[data-apsis-btw-action="new-branch"]') as HTMLButtonElement).click()
+        })
+        act(() => {
+          changeInputValue(
+            container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement,
+            'ask c',
+          )
+        })
+        act(() => {
+          ;(container.querySelector('[data-apsis-btw-action="send"]') as HTMLButtonElement).click()
+        })
+        activeTab = { id: 't_term', kind: 'terminal' }
+        await act(async () => {
+          resolveCreate({ branch: branchC })
+          await flushMicrotasks()
+        })
+        expect(openTabSpy).not.toHaveBeenCalled()
+        expect(getBtwCardUiState('s_r2_btw').activeBranchSessionId).toBe('btw_c')
+
+        // 3. UX4-R2-P2-06 (external trigger race): `/btw` trigger creates branch -> user switches to B -> late create does NOT override B or call `openTab`
+        act(() => {
+          selectBtwBranch('s_r2_btw', 'btw_a')
+        })
+        const triggerSource = createBtwInputTriggerSource({
+          getT: () => tZh,
+          getBtwClient: () => btwClient,
+        })
+        const matched = triggerSource.matchSpace!({ sessionId: 's_r2_btw' }, '/btw')
+        const triggerPromise = matched!.claim!.submit('external q')
+        act(() => {
+          selectBtwBranch('s_r2_btw', 'btw_b')
+        })
+        await act(async () => {
+          resolveCreate({ branch: branchC })
+          await triggerPromise
+          await flushMicrotasks()
+        })
+        expect(getBtwCardUiState('s_r2_btw').activeBranchSessionId).toBe('btw_b')
+        expect(openTabSpy).not.toHaveBeenCalled()
+
+        // 4. UX4-R2-P2-06 (late delete vs composingNew): delete A pending -> remount + enter composingNew -> delete resolves -> stays composingNew!
+        act(() => {
+          selectBtwBranch('s_r2_btw', 'btw_a')
+        })
+        await act(async () => {
+          renderDocked()
+          await flushMicrotasks()
+        })
+        act(() => {
+          ;(container.querySelector('[data-apsis-btw-action="delete"]') as HTMLButtonElement).click()
+        })
+        act(() => {
+          ;(container.querySelector('[data-apsis-btw-action="confirm-delete"]') as HTMLButtonElement).click()
+        })
+        act(() => {
+          setBtwComposingNew('s_r2_btw', true)
+        })
+        await act(async () => {
+          resolveDelete()
+          await flushMicrotasks()
+        })
+        expect(getBtwCardUiState('s_r2_btw').composingNew).toBe(true)
+
+        // 5. Parent delete clears BOTH drafts and UI state
+        act(() => {
+          clearBtwStateForParent('s_r2_btw')
+        })
+        expect(getBtwDraft('s_r2_btw', 'btw_a')).toBe('')
+        expect(getBtwCardUiState('s_r2_btw').open).toBe(false)
+        expect(getBtwCardUiState('s_r2_btw').activeBranchSessionId).toBeNull()
+        expect(getBtwCardUiState('s_r2_btw').composingNew).toBe(false)
+      })
+
+      // 6. Controller dispose clears ALL UI state (open / activeBranch / composingNew) + drafts
+      openBtwCard('s_dispose_check', 'btw_a')
+      setBtwComposingNew('s_dispose_check', true)
+      tabCtrl.dispose()
+      expect(getBtwCardUiState('s_dispose_check').open).toBe(false)
+      expect(getBtwCardUiState('s_dispose_check').activeBranchSessionId).toBeNull()
+      expect(getBtwCardUiState('s_dispose_check').composingNew).toBe(false)
+    } finally {
+      tabCtrl.dispose()
+    }
+  })
+
+  it('UX4-R2-P2-09, UX4-R2-P2-10, UX4-R2-P2-15 & UX4-R2-P3-05: isolates corrupt split layouts during dispose, retires unpersisted guide auto-open across remount, dedupes raw+legacy tool screenshots, and preserves whitespace in tool mutation fallback', () => {
+    // 1. UX4-R2-P2-09: corrupt split (missing `sizes`) must NOT abort subsequent valid keys OR unregistering slots
+    const backing: Record<string, string> = {
+      'dsh.sidebar-right.v1.s_corrupt': JSON.stringify({
+        bySession: {
+          s_corrupt: {
+            layout: {
+              nodes: {
+                split_bad: { kind: 'split', id: 'split_bad', axis: 'row', children: ['p1', 'p2'] },
+                p1: { kind: 'pane', id: 'p1', host: 'dock', tabs: ['t1'], activeTabId: 't1' },
+                p2: { kind: 'pane', id: 'p2', host: 'dock', tabs: ['t2'], activeTabId: 't2' },
+              },
+              tabs: {
+                t1: { id: 't1', kind: 'apsis-context', contentId: 'apsis-context', title: 'Ctx' },
+                t2: { id: 't2', kind: 'terminal', contentId: 'terminal', title: 'Term' },
+              },
+              rootId: 'split_bad',
+              floats: [],
+              activePaneId: 'p1',
+              expanded: true,
+              mode: 'push',
+            },
+            minted: 2,
+          },
+        },
+      }),
+      'dsh.sidebar-right.v1.s_valid': JSON.stringify({
+        bySession: {
+          s_valid: {
+            layout: {
+              nodes: {
+                p1: { kind: 'pane', id: 'p1', host: 'dock', tabs: ['t1'], activeTabId: 't1' },
+              },
+              tabs: {
+                t1: { id: 't1', kind: 'apsis-context', contentId: 'apsis-context', title: 'Ctx' },
+              },
+              rootId: 'p1',
+              floats: [],
+              activePaneId: 'p1',
+              expanded: true,
+              mode: 'push',
+            },
+            minted: 1,
+          },
+        },
+      }),
+    }
+    const storage: SidebarLayoutStorageLike = {
+      get length() {
+        return Object.keys(backing).length
+      },
+      key: idx => Object.keys(backing)[idx] ?? null,
+      getItem: k => (k in backing ? backing[k]! : null),
+      setItem: (k, v) => {
+        backing[k] = v
+      },
+      removeItem: k => {
+        delete backing[k]
+      },
+    }
+
+    const unregisterSpy = vi.fn()
+    const ctrl = createRightWingController(
+      {
+        slots: { register: () => unregisterSpy },
+        sidebarRightTabs: { register: () => unregisterSpy },
+      },
+      { storage },
+    )
+    expect(() => ctrl.dispose()).not.toThrow()
+    expect(backing['dsh.sidebar-right.v1.s_valid']).toBeUndefined()
+    expect(unregisterSpy).toHaveBeenCalled()
+
+    // 2. UX4-R2-P2-10: unpersisted session retires initial auto-open permanently after seeing Terminal -> Guide -> remount at 1700px
+    let viewportWidth = 1360
+    const mountedStore = createMutableStore<string | null>('s_remount')
+    const openTabsStore = createMutableStore<
+      readonly { readonly sessionId: string; readonly tabId: string; readonly kind: string }[]
+    >([])
+    const openTabSpy = vi.fn()
+    const sr: SidebarRightServiceLike = {
+      mounted: mountedStore,
+      openTabs: openTabsStore,
+      tabsIn: sid =>
+        openTabsStore
+          .getSnapshot()
+          .filter(e => e.sessionId === sid)
+          .map(e => ({ id: e.tabId, kind: e.kind })),
+      openTab: openTabSpy,
+      isExpanded: () => true,
+    }
+    const ctrl2 = createRightWingController(
+      { slots: { register: () => () => {} }, sidebarRight: sr },
+      { storage: null, getViewportWidth: () => viewportWidth },
+    )
+    try {
+      // User opens terminal, then opens Guide, then closes terminal
+      openTabsStore.set([{ sessionId: 's_remount', tabId: 't1', kind: 'terminal' }])
+      openTabsStore.set([
+        { sessionId: 's_remount', tabId: 't1', kind: 'terminal' },
+        { sessionId: 's_remount', tabId: 'g1', kind: 'guide' },
+      ])
+      openTabsStore.set([{ sessionId: 's_remount', tabId: 'g1', kind: 'guide' }])
+      // Switch away, widen viewport to 1700, remount `s_remount` -> Guide MUST NOT be replaced!
+      mountedStore.set('s_other')
+      viewportWidth = 1700
+      openTabSpy.mockClear()
+      mountedStore.set('s_remount')
+      expect(openTabSpy).not.toHaveBeenCalled()
+    } finally {
+      ctrl2.dispose()
+    }
+
+    // 3. UX4-R2-P2-15: same browser screenshot in raw `tool/result` (`data.message.source.callId`) + `ToolResultNode` (`callId`) counts as 1
+    const dedupedMedia = aggregateContextMediaWithMeta([
+      {
+        kind: 'tool-result',
+        seq: 145,
+        callId: 'call_shared_shot',
+        name: 'browser',
+        content: [
+          { type: 'text', text: '{"ok":true}' },
+          { type: 'image', attachment: { attachmentId: 'sha256:dup1', mediaType: 'image/jpeg', bytes: 9000 } },
+        ],
+      } as unknown as Record<string, unknown>,
+      {
+        type: 'tool/result',
+        seq: 145,
+        data: {
+          message: {
+            role: 'tool',
+            source: { kind: 'tool', callId: 'call_shared_shot' },
+            content: [
+              { type: 'image', attachment: { attachmentId: 'sha256:dup1', mediaType: 'image/jpeg', bytes: 9000 } },
+            ],
+          },
+        },
+      },
+    ])
+    expect(dedupedMedia.items).toHaveLength(0)
+    expect(dedupedMedia.collapsedToolScreenshotCount).toBe(1)
+
+    // 4. UX4-R2-P3-05: tool mutation fallback (without `meta.path`) preserves leading/trailing whitespace
+    const spacedChanges = extractChangedFilesFromDeliverables({
+      events: [
+        {
+          type: 'tool/call',
+          seq: 1,
+          data: {
+            turn: 1,
+            callId: 'call_ws_1',
+            name: 'write',
+            arguments: JSON.stringify({ file_path: ' intro.md ', content: 'hi' }),
+          },
+        },
+        {
+          type: 'tool/result',
+          seq: 2,
+          data: {
+            message: { role: 'tool', isError: false, source: { kind: 'tool', callId: 'call_ws_1' } },
+          },
+        },
+      ],
+    })
+    expect(spacedChanges.map(c => c.path)).toEqual([' intro.md '])
   })
 })

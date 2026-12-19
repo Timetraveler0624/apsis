@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  captureBtwHostFocusToken,
+  captureBtwSelectionToken,
+  commitBtwSelectionIfCurrent,
   lookupBySessionId,
   normalizeApsisSessionId,
-  openBtwCard,
   readApsisClients,
   type ApsisGroupAttachmentInputLike,
   type ApsisGroupChatClientLike,
@@ -1980,9 +1982,18 @@ export function useAtlasLiveSession({
             setError('Side-question service unavailable')
             return false
           }
+          const commitToken = captureBtwSelectionToken(sessionId)
+          const focusToken = captureBtwHostFocusToken(sessionId)
           try {
             const created = await btwClient.create(sessionId, question)
-            openBtwCard(sessionId, created?.branch?.sessionId)
+            const branchSessionId = created?.branch?.sessionId
+            commitBtwSelectionIfCurrent(sessionId, commitToken, {
+              open: true,
+              ...(branchSessionId ? { activeBranchSessionId: branchSessionId } : {}),
+              composingNew: false,
+              openHostTab: true,
+              expectedFocusToken: focusToken,
+            })
             return true
           } catch (err) {
             setError(err instanceof Error ? err.message : String(err))

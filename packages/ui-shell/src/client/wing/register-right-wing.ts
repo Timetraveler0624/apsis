@@ -852,28 +852,35 @@ function createApsisContextTabSlot(deps: {
       [sessionId, memorySnapshot],
     )
 
-    // Track committed `system/message` events so Turn 1 commit immediately flips `preview` -> `committed`
-    // even in readonly sessions where HANDOFF isn't rewritten (`UX4-P2-03`).
+    // Track committed `system/message` events directly from raw `bindingEvents` (plus optional
+    // `getSessionEvents` / `chatEventsFromHook` fallback) so non-empty `useChat` `legacy.nodes`
+    // (which never carry `type: 'system/message'`) can NEVER shadow Turn 1 `system/message` commits (`UX4-P2-03`).
     const committedSystemSignal = useMemo(() => {
-      const sourceEvents =
-        chatEventsFromHook && chatEventsFromHook.length > 0
-          ? chatEventsFromHook
-          : bindingEvents.length > 0
-            ? bindingEvents
-            : (deps.options.getSessionEvents?.(sessionId) ?? EMPTY_EVENTS)
+      const seenSeqs = new Set<number>()
+      const sources: readonly (readonly WingSessionEventLike[])[] = [
+        bindingEvents,
+        deps.options.getSessionEvents?.(sessionId) ?? EMPTY_EVENTS,
+        chatEventsFromHook ?? EMPTY_EVENTS,
+      ]
       let count = 0
       let lastSeq = -1
       let totalChars = 0
-      for (const ev of sourceEvents) {
-        if (ev?.type !== 'system/message') continue
-        count += 1
-        if (typeof ev.seq === 'number' && ev.seq > lastSeq) lastSeq = ev.seq
-        const content = (ev.data as { readonly message?: { readonly content?: readonly unknown[] } } | undefined)
-          ?.message?.content
-        if (Array.isArray(content)) {
-          for (const blk of content) {
-            const text = (blk as { readonly text?: unknown } | null)?.text
-            if (typeof text === 'string') totalChars += text.length
+      for (const sourceEvents of sources) {
+        for (const ev of sourceEvents) {
+          if (ev?.type !== 'system/message') continue
+          if (typeof ev.seq === 'number') {
+            if (seenSeqs.has(ev.seq)) continue
+            seenSeqs.add(ev.seq)
+            if (ev.seq > lastSeq) lastSeq = ev.seq
+          }
+          count += 1
+          const content = (ev.data as { readonly message?: { readonly content?: readonly unknown[] } } | undefined)
+            ?.message?.content
+          if (Array.isArray(content)) {
+            for (const blk of content) {
+              const text = (blk as { readonly text?: unknown } | null)?.text
+              if (typeof text === 'string') totalChars += text.length
+            }
           }
         }
       }
@@ -1901,7 +1908,10 @@ export function createRightWingController(
       {
         name: 'sidebar.right.tab.guide',
         priority: -10,
-        select: shouldUseApsisGuide,
+        // DSH chain-slot election checks `matched !== null` (`scoped-slots.tsx:1451-1479`),
+        // so returning `null` (not `false`) cleanly yields to DSH `GuideBody` when unknown
+        // third-party `guide.entry` / `guide.actions` providers exist (`UX4-P2-11`).
+        select: () => (shouldUseApsisGuide() ? true : null),
         locale: APSIS_SHELL_LOCALE_NS,
       },
       ApsisGuideSlot as (props: never) => ReactNode,
@@ -1933,7 +1943,8 @@ export function createRightWingController(
         breakpoint,
         storage: treatAsUnpersisted ? null : storage,
         openTabsForSession,
-        alreadyAutoOpened: autoOpenedSessions.has(sessionId),
+        alreadyAutoOpened:
+          autoOpenedSessions.has(sessionId) || replacedInitialGuideSessions.has(sessionId),
       })
       if (!shouldOpen) return
 
@@ -2169,19 +2180,30 @@ export function createRightWingController(
   const dispose = (): void => {
     if (disposed) return
     disposed = true
-    clearRetryTimer()
-    // Close any open `apsis-context` tab instances BEFORE unregistering the tab type & slot
-    // so hot-switching back to native UI never leaves an unavailable orphan tab.
-    closeOpenApsisContextTabs()
-    for (let i = disposers.length - 1; i >= 0; i -= 1) {
-      disposers[i]?.()
+    try {
+      clearRetryTimer()
+      // Close any open `apsis-context` tab instances BEFORE unregistering the tab type & slot
+      // so hot-switching back to native UI never leaves an unavailable orphan tab.
+      try {
+        closeOpenApsisContextTabs()
+      } catch {
+        // Never allow malformed storage or host teardown errors to block slot/tab unregistration (`UX4-P2-09`).
+      }
+    } finally {
+      for (let i = disposers.length - 1; i >= 0; i -= 1) {
+        try {
+          disposers[i]?.()
+        } catch {
+          // Isolate individual disposer failures so all remaining registrations clean up.
+        }
+      }
+      disposers.length = 0
+      modeListeners.clear()
+      autoOpenedSessions.clear()
+      replacedInitialGuideSessions.clear()
+      unpersistedMountedSessions.clear()
+      manualModeOverride = null
     }
-    disposers.length = 0
-    modeListeners.clear()
-    autoOpenedSessions.clear()
-    replacedInitialGuideSessions.clear()
-    unpersistedMountedSessions.clear()
-    manualModeOverride = null
   }
 
   return {

@@ -20,6 +20,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
   appendPluginRecord,
+  foldSurface,
   pluginRecordOf,
   type Session,
   type SessionEvent,
@@ -132,10 +133,12 @@ import {
   mergeDisabledRangeLists,
   mergeDisabledSeqRanges,
   purgeHostSessionArtifactsAsync,
+  readSessionLineageLedgerReadOnly,
   recordMemoryEnabledStateInGovernanceMeta,
   redactPurgedRecallNodesOnSession,
   regenerateAgentDerivedPagesSync,
   removeSessionsFromLineageLedger,
+  resolveLocalForkStartSeq,
   saveSessionLineageLedger,
   saveSuppressedDerivedKeysSync,
   teardownLiveHostSessionsAsync,
@@ -2429,6 +2432,22 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     return []
+  }
+
+  /**
+   * Strict read-only event reader for security-sensitive opening-memory inspection (`UX4-P1-01`).
+   * Never swallows `snapshotEvents()` exceptions or missing readers into `[]` (which could look blank).
+   */
+  const readSessionEventsStrict = (session: Session): readonly SessionEvent[] => {
+    const maybe = session as unknown as { snapshotEvents?: () => readonly SessionEvent[] }
+    if (typeof maybe.snapshotEvents !== 'function') {
+      throw new Error('[apsis-memory] Session does not expose snapshotEvents() for read-only inspection.')
+    }
+    const events = maybe.snapshotEvents()
+    if (!Array.isArray(events)) {
+      throw new Error('[apsis-memory] Session snapshotEvents() returned a non-array value.')
+    }
+    return events
   }
 
   const markSessionAsGroup = (sid: string, session?: Session): void => {
@@ -6753,6 +6772,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       readonly header?: Session['header']
       readonly events: readonly SessionEvent[]
       readonly surfaceNodes?: readonly number[]
+      readonly surfaceFoldFailed?: boolean
       readonly inheritedEventCount: number
     }
 
@@ -6760,14 +6780,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       liveSession: Session | undefined,
       coldObserved: ReadOnlyObservedSession | undefined,
     ) => {
-      const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
+      const ledgerSnap = readSessionLineageLedgerReadOnly(topology.sessionLineageFile)
+      const ledger = ledgerSnap.ledger
+      const ledgerCorrupt = ledgerSnap.status === 'corrupt'
       const lookupLedger = (id: string): PersistedSessionLineageEntry | undefined => {
         const c = id.trim().replace(/^s_/, '')
         return ledger.sessions[c] ?? ledger.sessions[id]
       }
       const entry = lookupLedger(trimmedSid) ?? lookupLedger(cleanSid)
       const header = liveSession?.header ?? coldObserved?.header
-      const events = liveSession ? readSessionEventsSafe(liveSession) : (coldObserved?.events ?? [])
+      const events = liveSession ? readSessionEventsStrict(liveSession) : (coldObserved?.events ?? [])
       const inheritedCut = liveSession
         ? Number(liveSession.inheritedEventCount ?? 0)
         : (coldObserved?.inheritedEventCount ?? 0)
@@ -6787,7 +6809,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         isGroupHeaderOrEvents(header as { origin?: string } | undefined, events)
 
       // Pure read-only authoritative agent binding resolution along parentSession chain (no hydrate/write!)
+      // Recognizes both `@apsis-ai/memory` bindings and `@apsis-ai/agent-profile` bindings (`UX4-P1-02`).
       let authoritativeAgentId: string | undefined
+      let ownershipAmbiguous = false
       {
         const visited = new Set<string>()
         let curSid: string | undefined = cleanSid
@@ -6806,7 +6830,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             hop === 0
               ? events
               : hopLive
-                ? readSessionEventsSafe(hopLive)
+                ? readSessionEventsStrict(hopLive)
                 : []
           const hopInherited =
             hop === 0
@@ -6821,11 +6845,17 @@ export function apply(ctx: Context, config: Config = {}): void {
                 ? extractSessionLogGovernanceMeta(hopEvents, hopInherited)
                 : undefined
 
-          const bound =
+          const memoryBound =
             normalizeSlugSafe(sessionAgentBindings.get(curSid)) ??
             (curRawSid ? normalizeSlugSafe(sessionAgentBindings.get(curRawSid)) : undefined) ??
             normalizeSlugSafe(hopLogMeta?.agentId) ??
             normalizeSlugSafe(hopEntry?.agentId)
+          const profileBound = normalizeSlugSafe(hopLogMeta?.profileAgentId)
+          if (memoryBound && profileBound && memoryBound !== profileBound) {
+            ownershipAmbiguous = true
+            break
+          }
+          const bound = memoryBound ?? profileBound
           if (bound) {
             authoritativeAgentId = bound
             break
@@ -6842,8 +6872,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      // Pure read-only mode & modeReason resolution (zero side effects)
-      const pendingDel = hasPendingDeleteFlag(cleanSid) || hasPendingDeleteFlag(trimmedSid)
+      // Pure read-only mode & modeReason resolution (zero side effects; reuses single ledgerSnap)
+      const pendingDel =
+        ledgerSnap.pendingDeleteSet.has(cleanSid) || ledgerSnap.pendingDeleteSet.has(trimmedSid)
       const isSeededFork =
         (liveSession ? isSeededForkSession(liveSession, events) : false) ||
         (!liveSession &&
@@ -6871,7 +6902,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           const pMode = sessionModes.get(pClean) ?? sessionModes.get(parentRaw) ?? pEntry?.mode
           if (pMode === 'incognito') return true
           if (pLive) {
-            const pEvents = readSessionEventsSafe(pLive)
+            const pEvents = readSessionEventsStrict(pLive)
             if (pEvents.length > 0) {
               const pMeta = extractSessionLogGovernanceMeta(pEvents, 0)
               if (pMeta.mode === 'incognito') return true
@@ -6887,6 +6918,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       const fullLogIncognito =
         events.length > 0 && extractSessionLogGovernanceMeta(events, 0).mode === 'incognito'
 
+      const liveExplicitMode =
+        sessionModes.get(cleanSid) ?? sessionModes.get(trimmedSid)
+      const liveExplicitReason =
+        sessionModeReasons.get(cleanSid) ?? sessionModeReasons.get(trimmedSid)
+      const explicitIncognito =
+        liveExplicitMode === 'incognito' ||
+        entry?.mode === 'incognito' ||
+        logMeta?.mode === 'incognito' ||
+        fullLogIncognito
+
       let mode: SessionMemoryMode
       let modeReason: SessionMemoryModeReason | undefined
 
@@ -6897,61 +6938,54 @@ export function apply(ctx: Context, config: Config = {}): void {
             | undefined
           return rec?.type === 'plugin:apsis-group-chat/session' && rec.data?.memoryMode === 'incognito'
         })
-        const groupIncognito =
-          sessionModes.get(cleanSid) === 'incognito' ||
-          sessionModes.get(trimmedSid) === 'incognito' ||
-          logMeta?.mode === 'incognito' ||
-          entry?.mode === 'incognito' ||
-          envIncognito
+        const groupIncognito = explicitIncognito || envIncognito
         mode = groupIncognito ? 'incognito' : 'readonly'
         modeReason = groupIncognito
-          ? (logMeta?.modeReason ?? entry?.modeReason ?? sessionModeReasons.get(cleanSid) ?? 'user')
+          ? (liveExplicitReason ?? entry?.modeReason ?? logMeta?.modeReason ?? 'user')
           : 'group'
       } else if (isSubagent) {
-        const inheritedIncognito =
-          sessionModes.get(cleanSid) === 'incognito' ||
-          entry?.mode === 'incognito' ||
-          logMeta?.mode === 'incognito' ||
-          parentChainHasIncognito()
+        const inheritedIncognito = explicitIncognito || parentChainHasIncognito()
         mode = inheritedIncognito ? 'incognito' : 'readonly'
         modeReason = inheritedIncognito ? 'user' : undefined
       } else if (isMonotonicFork) {
-        const forkIncognito =
-          sessionModes.get(cleanSid) === 'incognito' ||
-          sessionModes.get(trimmedSid) === 'incognito' ||
-          logMeta?.mode === 'incognito' ||
-          entry?.mode === 'incognito' ||
-          fullLogIncognito ||
-          parentChainHasIncognito()
+        const forkIncognito = explicitIncognito || parentChainHasIncognito()
         mode = forkIncognito ? 'incognito' : 'readonly'
         modeReason = forkIncognito
-          ? (logMeta?.modeReason ?? entry?.modeReason ?? sessionModeReasons.get(cleanSid) ?? 'user')
-          : (logMeta?.modeReason ?? entry?.modeReason ?? sessionModeReasons.get(cleanSid) ?? 'fork_readonly')
+          ? (liveExplicitReason ?? entry?.modeReason ?? logMeta?.modeReason ?? 'user')
+          : (liveExplicitReason ?? entry?.modeReason ?? logMeta?.modeReason ?? 'fork_readonly')
+      } else if (explicitIncognito) {
+        // Explicit incognito (including cold `setSessionMode` updates persisted only in
+        // `sessionModes` / lineage) MUST override any stale historical `write` log record (`UX4-P1-03`).
+        mode = 'incognito'
+        modeReason = liveExplicitReason ?? entry?.modeReason ?? logMeta?.modeReason ?? 'user'
       } else {
         const wasLegacyReasonlessMisLock =
           entry?.mode === 'readonly' &&
           entry?.modeReason === undefined &&
           logMeta?.modeReason !== 'user' &&
-          !logMeta?.sawBlankUserReadonly
+          !logMeta?.sawBlankUserReadonly &&
+          !(liveExplicitMode === 'readonly' && liveExplicitReason === 'user')
         const wasMisLockedMainline =
           (logMeta?.mode === 'readonly' && logMeta.modeReason === 'fork_readonly') ||
           (entry?.mode === 'readonly' && entry.modeReason === 'fork_readonly') ||
           wasLegacyReasonlessMisLock
-        if (wasMisLockedMainline) {
+        if (wasMisLockedMainline && liveExplicitMode !== 'readonly') {
           mode = pendingDel ? 'readonly' : 'write'
           modeReason = 'user'
         } else {
+          // Cold `setSessionMode` writes to `sessionModes` + `lineage` without touching closed JSONL logs,
+          // so live/user-explicit modes take precedence over stale log mode on non-live sessions (`UX4-P1-03`).
           const resolved =
+            liveExplicitMode ??
+            (!liveSession && entry?.modeReason === 'user' ? entry.mode : undefined) ??
             logMeta?.mode ??
-            sessionModes.get(cleanSid) ??
-            sessionModes.get(trimmedSid) ??
             entry?.mode ??
             getDefaultSessionMemoryMode()
           mode = pendingDel && resolved === 'write' ? 'readonly' : resolved
           modeReason =
+            liveExplicitReason ??
+            (!liveSession && entry?.modeReason === 'user' ? entry.modeReason : undefined) ??
             logMeta?.modeReason ??
-            sessionModeReasons.get(cleanSid) ??
-            sessionModeReasons.get(trimmedSid) ??
             entry?.modeReason ??
             (mode !== 'write' && logMeta?.sawBlankUserReadonly ? 'user' : undefined)
         }
@@ -6960,6 +6994,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const hasStartedTurns =
         sessionStartedCache.has(cleanSid) ||
         sessionStartedCache.has(trimmedSid) ||
+        Boolean(entry?.rootUserMessageId) ||
         Boolean(logMeta?.sawTurnStart) ||
         events.some(ev => ev.type === 'turn/start' || ev.type === 'user/message')
 
@@ -6968,6 +7003,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         events,
         isSubagent,
         isGroup,
+        ledgerCorrupt,
+        ownershipAmbiguous,
         authoritativeAgentId,
         mode,
         modeReason,
@@ -7021,6 +7058,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (preGov.isGroup) {
       return buildEmpty('group_ephemeral', preAgentId, preGov.mode, preGov.modeReason ?? 'group')
     }
+    if (preGov.ledgerCorrupt) {
+      // Corrupt lineage ledger is indeterminate — fail closed without writing disk or assembling preview (`UX4-P2-01`).
+      return buildEmpty('committed', preAgentId, preGov.mode, preGov.modeReason)
+    }
 
     let coldObserved: ReadOnlyObservedSession | undefined
     let coldConfirmedNotFound = false
@@ -7060,7 +7101,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               candidateId as SessionId,
               coldSession => ({
                 header: coldSession.header,
-                events: readSessionEventsSafe(coldSession),
+                events: readSessionEventsStrict(coldSession),
                 surfaceNodes: Array.isArray(coldSession.surface?.nodes)
                   ? [...coldSession.surface.nodes]
                   : undefined,
@@ -7071,11 +7112,32 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           const obs = await sessionQuerySvc!.observeSession!(candidateId as SessionId)
           try {
+            const obsEvents = [...obs.events]
+            const obsInherited =
+              typeof (obs as { readonly inheritedEventCount?: unknown }).inheritedEventCount ===
+              'number'
+                ? Number((obs as { readonly inheritedEventCount?: unknown }).inheritedEventCount)
+                : resolveLocalForkStartSeq(obsEvents, 0)
+            let obsSurfaceNodes: readonly number[] | undefined
+            let obsSurfaceFoldFailed = false
+            if (obsEvents.length > 0) {
+              const hasSurfaceMarkers = obsEvents.some(
+                ev => ev && typeof ev === 'object' && 'surfaceOp' in ev && ev.surfaceOp !== undefined,
+              )
+              if (hasSurfaceMarkers) {
+                try {
+                  obsSurfaceNodes = foldSurface(obsEvents).nodes.map(n => Number(n))
+                } catch {
+                  obsSurfaceFoldFailed = true
+                }
+              }
+            }
             coldObserved = {
               header: obs.header,
-              events: [...obs.events],
-              surfaceNodes: undefined,
-              inheritedEventCount: 0,
+              events: obsEvents,
+              surfaceNodes: obsSurfaceNodes,
+              surfaceFoldFailed: obsSurfaceFoldFailed,
+              inheritedEventCount: obsInherited,
             }
           } finally {
             obs[Symbol.dispose]?.()
@@ -7117,10 +7179,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           Array.isArray(liveAfterAwait.surface?.nodes) ? liveAfterAwait.surface.nodes : undefined,
         )
       : coldObserved
-        ? extractLatestCommittedMemorySnapshotFromEvents(
-            coldObserved.events,
-            coldObserved.surfaceNodes,
-          )
+        ? coldObserved.surfaceFoldFailed
+          ? ''
+          : extractLatestCommittedMemorySnapshotFromEvents(
+              coldObserved.events,
+              coldObserved.surfaceNodes,
+            )
         : undefined
 
     let committedSnapshot = committedFromEvents
@@ -7155,6 +7219,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (gov.isGroup) {
       return buildEmpty('group_ephemeral', agentId, gov.mode, gov.modeReason ?? 'group')
     }
+    if (gov.ledgerCorrupt) {
+      return buildEmpty('committed', agentId, gov.mode, gov.modeReason)
+    }
 
     if (committedSnapshot !== undefined) {
       const parsed = parseFrozenMemoryPromptSection(committedSnapshot)
@@ -7173,9 +7240,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    // Only genuinely unstarted foreground sessions (live blank session, cold blank session with 0 turns,
-    // or confirmed `SESSION_QUERY_SESSION_NOT_FOUND`) may assemble a read-only preview.
-    if (!liveAfterAwait && !coldObserved && !coldConfirmedNotFound) {
+    // Only genuinely unstarted foreground sessions with unambiguous ownership may assemble a preview.
+    if (gov.ownershipAmbiguous || (!liveAfterAwait && !coldObserved && !coldConfirmedNotFound)) {
       return buildEmpty('committed', agentId, gov.mode, gov.modeReason)
     }
 

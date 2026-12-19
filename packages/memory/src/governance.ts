@@ -975,6 +975,7 @@ export interface PersistedMemoryGovernanceMeta {
 
 export interface ExtractedSessionLogGovernanceMeta {
   readonly agentId?: string
+  readonly profileAgentId?: string
   readonly mode?: 'write' | 'readonly' | 'incognito'
   readonly modeReason?: 'user' | 'fork_readonly' | 'group'
   readonly isGroupSession: boolean
@@ -985,6 +986,12 @@ export interface ExtractedSessionLogGovernanceMeta {
   readonly sawMemoryPluginRecord: boolean
   readonly sawDisabledWindowRecord: boolean
   readonly disabledSeqRanges: readonly (readonly [number, number])[]
+}
+
+export interface ReadOnlySessionLineageSnapshot {
+  readonly status: 'ok' | 'missing' | 'corrupt'
+  readonly ledger: PersistedSessionLineageLedger
+  readonly pendingDeleteSet: ReadonlySet<string>
 }
 
 interface LineageCacheSlot {
@@ -1219,6 +1226,8 @@ export function extractSessionLogGovernanceMeta(
 ): ExtractedSessionLogGovernanceMeta {
   const localStartSeq = resolveLocalForkStartSeq(events, inheritedEventCount)
   let agentId: string | undefined
+  let explicitProfileAgentId: string | undefined
+  let frozenPersonaAgentId: string | undefined
   let mode: 'write' | 'readonly' | 'incognito' | undefined
   let modeReason: 'user' | 'fork_readonly' | 'group' | undefined
   let isGroupSession = false
@@ -1280,6 +1289,24 @@ export function extractSessionLogGovernanceMeta(
           // Ignore malformed slug in historical record
         }
       }
+    } else if (rec.type === 'plugin:apsis-agent-profile/binding') {
+      const rawAgent = (rec.data as { agentId?: unknown }).agentId
+      if (typeof rawAgent === 'string') {
+        try {
+          explicitProfileAgentId = assertSafeAgentSlug(rawAgent)
+        } catch {
+          // Ignore malformed slug in historical record
+        }
+      }
+    } else if (rec.type === 'plugin:apsis-agent-profile/frozen-persona') {
+      const rawAgent = (rec.data as { agentId?: unknown }).agentId
+      if (typeof rawAgent === 'string') {
+        try {
+          frozenPersonaAgentId = assertSafeAgentSlug(rawAgent)
+        } catch {
+          // Ignore malformed slug in historical record
+        }
+      }
     } else if (rec.type === 'plugin:apsis-memory/disabled-window') {
       sawMemoryPluginRecord = true
       sawDisabledWindowRecord = true
@@ -1291,8 +1318,11 @@ export function extractSessionLogGovernanceMeta(
     }
   }
 
+  const profileAgentId = explicitProfileAgentId ?? frozenPersonaAgentId
+
   return {
     ...(agentId ? { agentId } : {}),
+    ...(profileAgentId ? { profileAgentId } : {}),
     ...(mode ? { mode } : {}),
     ...(modeReason ? { modeReason } : {}),
     isGroupSession,
@@ -1309,6 +1339,48 @@ export function extractSessionLogGovernanceMeta(
 export function getPendingDeleteSessionSet(lineageFilePath: string): ReadonlySet<string> {
   loadSessionLineageLedger(lineageFilePath)
   return lineageCacheByPath.get(resolve(lineageFilePath))?.pendingDeleteSet ?? new Set<string>()
+}
+
+/**
+ * Pure side-effect-free lineage ledger reader (`UX4-P2-01`).
+ * Never renames corrupted files, never writes `.governance-meta.json`, and never mutates caches.
+ * Callers MUST fail closed when `status === 'corrupt'`.
+ */
+export function readSessionLineageLedgerReadOnly(
+  lineageFilePath: string,
+): ReadOnlySessionLineageSnapshot {
+  const key = resolve(lineageFilePath)
+  let st: ReturnType<typeof statSync>
+  try {
+    st = statSync(key)
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code
+    if (code === 'ENOENT') {
+      return { status: 'missing', ledger: { sessions: {} }, pendingDeleteSet: new Set() }
+    }
+    return { status: 'corrupt', ledger: { sessions: {} }, pendingDeleteSet: new Set() }
+  }
+
+  const cached = lineageCacheByPath.get(key)
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return { status: 'ok', ledger: cached.ledger, pendingDeleteSet: cached.pendingDeleteSet }
+  }
+
+  try {
+    const rawText = readFileSync(key, 'utf8')
+    const raw = JSON.parse(rawText) as Partial<PersistedSessionLineageLedger>
+    if (raw && raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions)) {
+      const ledger: PersistedSessionLineageLedger = { sessions: { ...raw.sessions } }
+      return {
+        status: 'ok',
+        ledger,
+        pendingDeleteSet: buildPendingDeleteSet(ledger),
+      }
+    }
+  } catch {
+    // Strictly read-only: leave quarantine/repair to explicit maintenance paths.
+  }
+  return { status: 'corrupt', ledger: { sessions: {} }, pendingDeleteSet: new Set() }
 }
 
 export function loadSessionLineageLedger(lineageFilePath: string): PersistedSessionLineageLedger {

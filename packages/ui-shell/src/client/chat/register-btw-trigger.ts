@@ -1,7 +1,9 @@
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
+  captureBtwHostFocusToken,
+  captureBtwSelectionToken,
+  commitBtwSelectionIfCurrent,
   normalizeApsisSessionId,
-  openBtwCard,
   readApsisClients,
   type ApsisBtwClientLike,
   type ApsisGroupChatSnapshotLike,
@@ -362,10 +364,18 @@ export function createBtwInputTriggerSource(
         if (!btwClient || typeof btwClient.create !== 'function') {
           return { kind: 'error', text: currentT('btw.command.desc') }
         }
+        const commitToken = captureBtwSelectionToken(session.sessionId)
+        const focusToken = captureBtwHostFocusToken(session.sessionId)
         try {
           const result = await btwClient.create(session.sessionId, question)
           const branchSessionId = result?.branch?.sessionId
-          openBtwCard(session.sessionId, branchSessionId)
+          commitBtwSelectionIfCurrent(session.sessionId, commitToken, {
+            open: true,
+            ...(branchSessionId ? { activeBranchSessionId: branchSessionId } : {}),
+            composingNew: false,
+            openHostTab: true,
+            expectedFocusToken: focusToken,
+          })
           if (branchSessionId) {
             options.onBranchCreated?.(session.sessionId, branchSessionId)
           }

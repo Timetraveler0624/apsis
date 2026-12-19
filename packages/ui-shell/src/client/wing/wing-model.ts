@@ -918,7 +918,7 @@ function extractToolMutationPath(toolName: string, rawArgs: unknown): string | n
   if (!args) return null
 
   if (toolName === 'write') {
-    return typeof args.content === 'string' ? (nonEmptyString(args.file_path) ?? null) : null
+    return typeof args.content === 'string' ? (nonEmptyPath(args.file_path) ?? null) : null
   }
   if (toolName === 'edit') {
     if (
@@ -927,12 +927,12 @@ function extractToolMutationPath(toolName: string, rawArgs: unknown): string | n
       typeof args.new_string === 'string' &&
       args.old_string !== args.new_string
     ) {
-      return nonEmptyString(args.file_path) ?? null
+      return nonEmptyPath(args.file_path) ?? null
     }
     return null
   }
   if (toolName === 'str_replace_editor') {
-    const targetPath = nonEmptyString(args.path)
+    const targetPath = nonEmptyPath(args.path)
     if (!targetPath) return null
     if (args.command === 'create' && typeof args.file_text === 'string') return targetPath
     if (
@@ -1645,7 +1645,8 @@ export function aggregateContextMediaWithMeta(
   const inspectAttachmentObj = (
     raw: unknown,
     fromToolResult: boolean,
-    collapsedDedupeKey?: string,
+    eventDedupeSeed?: string,
+    slotSuffix?: string,
   ): void => {
     const rec = asPlainRecord(raw)
     if (!rec) return
@@ -1694,13 +1695,27 @@ export function aggregateContextMediaWithMeta(
       nonEmptyString(attachmentRec?.fileName) ??
       (path ? splitFilePath(path).basename : undefined)
 
+    const attachmentId =
+      nonEmptyString(attachmentRec?.attachmentId) ??
+      nonEmptyString(attachmentRec?.id) ??
+      nonEmptyString(rec.attachmentId) ??
+      nonEmptyString(rec.id)
+
     // Collapse ONLY anonymous tool-result screenshot floods (e.g. headless browser/Playwright
     // tool outputs without a filename or path). Real user-uploaded `ImageBlock` attachments
     // (which carry DSH `block.attachment` refs without a top-level URL) are ALWAYS preserved (`UX4-P2-15`).
     if (fromToolResult && isImageBlock && !explicitName && !path) {
-      if (collapsedDedupeKey) {
-        if (seenCollapsedToolKeys.has(collapsedDedupeKey)) return
-        seenCollapsedToolKeys.add(collapsedDedupeKey)
+      const effectiveCollapsedKey =
+        eventDedupeSeed && attachmentId
+          ? `${eventDedupeSeed}:id:${attachmentId}`
+          : eventDedupeSeed && slotSuffix
+            ? `${eventDedupeSeed}:${slotSuffix}`
+            : attachmentId
+              ? `id:${attachmentId}`
+              : undefined
+      if (effectiveCollapsedKey) {
+        if (seenCollapsedToolKeys.has(effectiveCollapsedKey)) return
+        seenCollapsedToolKeys.add(effectiveCollapsedKey)
       }
       collapsedToolScreenshotCount += 1
       return
@@ -1731,11 +1746,6 @@ export function aggregateContextMediaWithMeta(
                 : undefined
     const sizeBytes = rawSize !== undefined ? Math.floor(rawSize) : undefined
     const language = nonEmptyString(rec.language)
-    const attachmentId =
-      nonEmptyString(attachmentRec?.attachmentId) ??
-      nonEmptyString(attachmentRec?.id) ??
-      nonEmptyString(rec.attachmentId) ??
-      nonEmptyString(rec.id)
     const id = attachmentId ?? `${mediaKind}:${path ?? name}:${String(order.length)}`
 
     addItem(
@@ -1759,29 +1769,26 @@ export function aggregateContextMediaWithMeta(
       const rawRec = asPlainRecord(rawEvent)
       const dataRec = asPlainRecord(rawEvent?.data)
       const msgRec = asPlainRecord(dataRec?.message)
+      const msgSourceRec = asPlainRecord(msgRec?.source)
+      const rawSourceRec = asPlainRecord(rawRec?.source)
       const eventDedupeSeed =
         nonEmptyString(rawRec?.callId) ??
+        nonEmptyString(rawRec?.toolCallId) ??
         nonEmptyString(dataRec?.callId) ??
         nonEmptyString(dataRec?.toolCallId) ??
         nonEmptyString(msgRec?.toolCallId) ??
+        nonEmptyString(msgSourceRec?.callId) ??
+        nonEmptyString(rawSourceRec?.callId) ??
         (typeof rawEvent?.seq === 'number' ? `seq:${String(rawEvent.seq)}` : undefined)
       const { content, attachments } = unwrapEventPayload(rawEvent)
       if (Array.isArray(attachments)) {
         for (let i = 0; i < attachments.length; i += 1) {
-          inspectAttachmentObj(
-            attachments[i],
-            fromToolResult,
-            eventDedupeSeed ? `${eventDedupeSeed}:att:${String(i)}` : undefined,
-          )
+          inspectAttachmentObj(attachments[i], fromToolResult, eventDedupeSeed, `att:${String(i)}`)
         }
       }
       if (Array.isArray(content)) {
         for (let i = 0; i < content.length; i += 1) {
-          inspectAttachmentObj(
-            content[i],
-            fromToolResult,
-            eventDedupeSeed ? `${eventDedupeSeed}:blk:${String(i)}` : undefined,
-          )
+          inspectAttachmentObj(content[i], fromToolResult, eventDedupeSeed, `blk:${String(i)}`)
         }
       }
     }

@@ -3323,6 +3323,12 @@ export interface BtwCardUiState {
   readonly selectionVersion: number
 }
 
+export interface BtwAsyncCommitToken {
+  readonly generation: number
+  readonly selectionVersion: number
+  readonly parentDeleteCount: number
+}
+
 const DEFAULT_BTW_CARD_UI_STATE: BtwCardUiState = Object.freeze({
   open: false,
   activeBranchSessionId: null,
@@ -3334,7 +3340,11 @@ const EMPTY_BTW_DRAFTS: Readonly<Record<string, string>> = Object.freeze({})
 
 const btwCardUiByParent = new Map<string, BtwCardUiState>()
 const btwDraftsByParent = new Map<string, Readonly<Record<string, string>>>()
+const btwDraftVersionsByParent = new Map<string, Map<string, number>>()
+const btwParentDeleteCount = new Map<string, number>()
 const btwCardUiListeners = new Set<() => void>()
+let btwStoreGeneration = 1
+let btwNextDraftVersion = 1
 
 function emitBtwCardUi(): void {
   for (const listener of [...btwCardUiListeners]) {
@@ -3346,6 +3356,29 @@ export function getBtwCardUiState(parentSessionId: string | undefined | null): B
   const key = normalizeApsisSessionId(parentSessionId)
   if (!key) return DEFAULT_BTW_CARD_UI_STATE
   return btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+}
+
+export function captureBtwSelectionToken(
+  parentSessionId: string | undefined | null,
+): BtwAsyncCommitToken {
+  const key = normalizeApsisSessionId(parentSessionId)
+  return {
+    generation: btwStoreGeneration,
+    selectionVersion: key ? (btwCardUiByParent.get(key)?.selectionVersion ?? 0) : 0,
+    parentDeleteCount: key ? (btwParentDeleteCount.get(key) ?? 0) : 0,
+  }
+}
+
+export function isBtwSelectionTokenCurrent(
+  parentSessionId: string | undefined | null,
+  token: BtwAsyncCommitToken,
+): boolean {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return false
+  if (token.generation !== btwStoreGeneration) return false
+  if (token.parentDeleteCount !== (btwParentDeleteCount.get(key) ?? 0)) return false
+  const prev = btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+  return prev.selectionVersion === token.selectionVersion
 }
 
 export function getBtwDraftsMap(
@@ -3363,6 +3396,15 @@ export function getBtwDraft(
   return getBtwDraftsMap(parentSessionId)[draftKey] ?? ''
 }
 
+export function getBtwDraftVersion(
+  parentSessionId: string | undefined | null,
+  draftKey: string,
+): number {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key || !draftKey) return 0
+  return btwDraftVersionsByParent.get(key)?.get(draftKey) ?? 0
+}
+
 export function setBtwDraft(
   parentSessionId: string | undefined | null,
   draftKey: string,
@@ -3372,6 +3414,12 @@ export function setBtwDraft(
   if (!key || !draftKey) return
   const prev = btwDraftsByParent.get(key) ?? EMPTY_BTW_DRAFTS
   if ((prev[draftKey] ?? '') === value) return
+  let versions = btwDraftVersionsByParent.get(key)
+  if (!versions) {
+    versions = new Map<string, number>()
+    btwDraftVersionsByParent.set(key, versions)
+  }
+  versions.set(draftKey, btwNextDraftVersion++)
   if (value.length === 0) {
     if (!(draftKey in prev)) return
     const next: Record<string, string> = { ...prev }
@@ -3394,23 +3442,82 @@ export function clearBtwDraft(
   setBtwDraft(parentSessionId, draftKey, '')
 }
 
+/**
+ * Clears a `/btw` draft ONLY when no newer edit/clear has occurred since `expectedVersion` (`UX4-P2-07`).
+ */
+export function clearBtwDraftIfVersion(
+  parentSessionId: string | undefined | null,
+  draftKey: string,
+  expectedVersion: number,
+): boolean {
+  if (getBtwDraftVersion(parentSessionId, draftKey) !== expectedVersion) {
+    return false
+  }
+  clearBtwDraft(parentSessionId, draftKey)
+  return true
+}
+
 export function clearBtwDraftsForParent(parentSessionId: string | undefined | null): void {
   const key = normalizeApsisSessionId(parentSessionId)
-  if (!key || !btwDraftsByParent.has(key)) return
-  btwDraftsByParent.delete(key)
-  emitBtwCardUi()
+  if (!key) return
+  const hadDrafts = btwDraftsByParent.delete(key)
+  btwDraftVersionsByParent.delete(key)
+  if (hadDrafts) {
+    emitBtwCardUi()
+  }
+}
+
+/**
+ * Clears all `/btw` UI state (open/branch/composing) and drafts for a deleted parent session,
+ * and bumps its per-parent delete generation so in-flight async requests lose commit eligibility.
+ */
+export function clearBtwStateForParent(parentSessionId: string | undefined | null): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return
+  const hadUi = btwCardUiByParent.delete(key)
+  const hadDrafts = btwDraftsByParent.delete(key)
+  btwDraftVersionsByParent.delete(key)
+  btwParentDeleteCount.set(key, (btwParentDeleteCount.get(key) ?? 0) + 1)
+  if (hadUi || hadDrafts) {
+    emitBtwCardUi()
+  }
 }
 
 export function clearAllBtwDrafts(): void {
-  if (btwDraftsByParent.size === 0) return
+  const hadAny = btwDraftsByParent.size > 0 || btwDraftVersionsByParent.size > 0
   btwDraftsByParent.clear()
-  emitBtwCardUi()
+  btwDraftVersionsByParent.clear()
+  if (hadAny) {
+    emitBtwCardUi()
+  }
+}
+
+/**
+ * Releases all `/btw` UI state and drafts on plugin disposal and increments the global store
+ * generation so any stale in-flight async creates/deletes cannot commit after teardown.
+ */
+export function resetAllBtwUiState(): void {
+  const hadAny = btwCardUiByParent.size > 0 || btwDraftsByParent.size > 0
+  btwCardUiByParent.clear()
+  btwDraftsByParent.clear()
+  btwDraftVersionsByParent.clear()
+  btwParentDeleteCount.clear()
+  btwStoreGeneration += 1
+  btwNextDraftVersion += 1
+  if (hadAny) {
+    emitBtwCardUi()
+  }
 }
 
 export interface BtwTabHostAdapter {
-  readonly openTab: (parentSessionId: string, branchSessionId?: string | null) => void
+  readonly openTab: (
+    parentSessionId: string,
+    branchSessionId?: string | null,
+    opts?: { readonly expectedFocusToken?: string | null },
+  ) => void
   readonly toggleTab?: (parentSessionId: string) => void
   readonly closeTab?: (parentSessionId: string) => void
+  readonly captureFocusToken?: (parentSessionId: string) => string | null
 }
 
 let activeBtwTabHost: BtwTabHostAdapter | null = null
@@ -3421,6 +3528,21 @@ export function registerBtwTabHost(adapter: BtwTabHostAdapter): () => void {
     if (activeBtwTabHost === adapter) {
       activeBtwTabHost = null
     }
+  }
+}
+
+export function captureBtwHostFocusToken(
+  parentSessionId: string | undefined | null,
+): string | null {
+  if (!activeBtwTabHost?.captureFocusToken || typeof parentSessionId !== 'string') {
+    return null
+  }
+  const trimmed = parentSessionId.trim()
+  if (!trimmed) return null
+  try {
+    return activeBtwTabHost.captureFocusToken(trimmed)
+  } catch {
+    return null
   }
 }
 
@@ -3476,23 +3598,28 @@ export function setBtwComposingNew(
 
 /**
  * Commits a branch selection from a completed async action (e.g. `create` or `delete`) ONLY
- * if the user has not made a newer branch/mode choice since `expectedVersion` (`UX4-P2-06`).
+ * if the user has not made a newer branch/mode choice, deleted the parent session, or disposed
+ * the controller since `expected` (`UX4-P2-06`).
  */
 export function commitBtwSelectionIfCurrent(
   parentSessionId: string | undefined | null,
-  expectedVersion: number,
+  expected: number | BtwAsyncCommitToken,
   patch: {
     readonly open?: boolean
     readonly activeBranchSessionId?: string | null
     readonly composingNew?: boolean
     readonly openHostTab?: boolean
+    readonly expectedFocusToken?: string | null
   },
 ): boolean {
   const key = normalizeApsisSessionId(parentSessionId)
   if (!key) return false
   const prev = btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
-  if (prev.selectionVersion !== expectedVersion) {
-    return false
+  if (typeof expected === 'number') {
+    if (prev.selectionVersion !== expected) return false
+    if (expected === 0 && (btwParentDeleteCount.get(key) ?? 0) > 0) return false
+  } else {
+    if (!isBtwSelectionTokenCurrent(parentSessionId, expected)) return false
   }
   const nextOpen = patch.open ?? prev.open
   const nextBranch =
@@ -3518,7 +3645,13 @@ export function commitBtwSelectionIfCurrent(
     typeof parentSessionId === 'string' &&
     parentSessionId.trim().length > 0
   ) {
-    activeBtwTabHost.openTab(parentSessionId.trim(), nextBranch)
+    activeBtwTabHost.openTab(
+      parentSessionId.trim(),
+      nextBranch,
+      patch.expectedFocusToken !== undefined
+        ? { expectedFocusToken: patch.expectedFocusToken }
+        : undefined,
+    )
   }
   return true
 }
@@ -3611,11 +3744,7 @@ export function subscribeBtwCardUi(listener: () => void): () => void {
 }
 
 export function resetBtwCardUiForTest(): void {
-  const hadAny = btwCardUiByParent.size > 0 || btwDraftsByParent.size > 0
-  if (!hadAny) return
-  btwCardUiByParent.clear()
-  btwDraftsByParent.clear()
-  emitBtwCardUi()
+  resetAllBtwUiState()
 }
 
 /**

@@ -881,7 +881,7 @@ describe('Module 2 — Spatial Shell Store & ApsisShellView v0.3 upgrades', () =
 
     expect(store.getState().posture).toBe('home')
     expect(store.getState().drawerPinned).toBe(false)
-    expect(store.getState().rightbarCardMode).toBe('floating-card')
+    expect(store.getState().rightbarCardMode).toBe('docked-wing')
 
     // Unpinned spatial rail leaves column 1 track at 0 (continuous window scenery)
     const gUnpinned = resolveShellGeometry(store.getState(), DEFAULT_SHELL_METRICS)
@@ -911,11 +911,13 @@ describe('Module 2 — Spatial Shell Store & ApsisShellView v0.3 upgrades', () =
     store.setPosture('atlas')
     expect(store.getState().posture).toBe('atlas')
 
-    // Rightbar card mode: wide-screen defaults to floating-card; widening via drag promotes to docked-wing
+    // Rightbar card mode: wide-screen defaults to full-height docked-wing (UX-4); explicit floating-card still supported
     store.openRightbar(true, false)
     expect(resolveShellGeometry(store.getState()).rightbarMode).toBe('docked')
-    expect(resolveShellGeometry(store.getState()).rightbarCardMode).toBe('floating-card')
+    expect(resolveShellGeometry(store.getState()).rightbarCardMode).toBe('docked-wing')
 
+    store.setRightbarCardMode('floating-card')
+    expect(store.getState().rightbarCardMode).toBe('floating-card')
     store.setRightbarWidth(460)
     expect(store.getState().rightbarCardMode).toBe('docked-wing')
     expect(resolveShellGeometry(store.getState()).rightbarCardMode).toBe('docked-wing')
@@ -938,6 +940,7 @@ describe('Module 2 — Spatial Shell Store & ApsisShellView v0.3 upgrades', () =
       initialWidth: 1800,
       initialPosture: 'focus',
       spatialRailEnabled: true,
+      initialRightbarCardMode: 'floating-card',
       storage: createMemoryStorage(),
     })
     store.openRightbar(true, false)

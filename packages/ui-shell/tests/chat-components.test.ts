@@ -1321,7 +1321,8 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('settings.onboarding')
       expect(registeredNames).toContain('conversation.hero.workspace')
       expect(registeredNames).toContain('conversation.chat.user.before')
-      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23)
+      expect(registeredNames).toContain('sidebar.right.tab.guide')
+      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23 + 1)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

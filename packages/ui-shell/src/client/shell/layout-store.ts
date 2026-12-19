@@ -41,7 +41,7 @@ export interface ShellMetrics {
 
 export const DEFAULT_SHELL_METRICS: ShellMetrics = Object.freeze({
   sideW: 272,
-  panelW: 324,
+  panelW: 372,
   frameGap: 12,
   panelBreakpoint: 1600,
   readW: 704,
@@ -54,6 +54,10 @@ export const DEFAULT_SHELL_METRICS: ShellMetrics = Object.freeze({
 export const DRAWER_BREAKPOINT = 768
 /** Native rightbar minimum visible width in px (§2.3). */
 export const RIGHTBAR_MIN_WIDTH = 300
+/** Wide-screen threshold above which the default rightbar expands comfortably to 420px (UX-4). */
+export const RIGHTBAR_WIDE_BREAKPOINT = 1680
+/** Comfortable default visible rightbar width on wide/2K displays when not manually resized. */
+export const RIGHTBAR_WIDE_DEFAULT_WIDTH = 420
 /** Maximum docked rightbar width as a fraction of app width (§2.3). */
 export const RIGHTBAR_MAX_RATIO = 0.7
 /** Gap in px between the 52px floating rail and the sliding/pinned session drawer (`--apsis-space-2`). */
@@ -277,9 +281,13 @@ export function resolveShellGeometry(
   const rightbarCardMode: RightbarCardMode =
     rightbarMode === 'fullscreen'
       ? 'docked-wing'
-      : state.rightbarCardMode ?? 'floating-card'
+      : state.rightbarCardMode ?? 'docked-wing'
 
-  const defaultVisibleRightbarW = Math.max(RIGHTBAR_MIN_WIDTH, metrics.panelW - metrics.frameGap)
+  const baseVisibleRightbarW = Math.max(RIGHTBAR_MIN_WIDTH, metrics.panelW - metrics.frameGap)
+  const defaultVisibleRightbarW =
+    appWidth >= RIGHTBAR_WIDE_BREAKPOINT
+      ? Math.max(baseVisibleRightbarW, RIGHTBAR_WIDE_DEFAULT_WIDTH)
+      : baseVisibleRightbarW
   const preferredVisibleW = state.rightbarWidth ?? defaultVisibleRightbarW
 
   // Docked upper bound: 70% of appWidth (also never overflowing total frame minus sidebar & gap).
@@ -398,7 +406,7 @@ export function createApsisLayoutStore(options?: {
     drawerSearchFocusSeq: 0,
     rightbarShown: false,
     rightbarFullscreen: false,
-    rightbarCardMode: options?.initialRightbarCardMode ?? 'floating-card',
+    rightbarCardMode: options?.initialRightbarCardMode ?? 'docked-wing',
     rightbarWidth: readPersistedRightbarWidth(storage),
     pendingCollapseRightbar: false,
   }

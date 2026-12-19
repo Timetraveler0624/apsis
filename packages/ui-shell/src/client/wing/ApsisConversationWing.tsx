@@ -269,6 +269,8 @@ export interface ApsisConversationWingProps {
   readonly onTogglePresentationMode?: () => void
   readonly onOpenTools?: () => void
   readonly onClose?: () => void
+  /** Render the wing's standalone header bar (disabled inside ui-dockkit panes where TabStrip owns title/controls). */
+  readonly showStandaloneHeader?: boolean
   readonly onForgetMemory?: (itemId: string, meta?: WingForgetMemoryMeta) => Promise<unknown> | void
   readonly forgettingIds?: ReadonlySet<string>
   readonly forgetErrors?: Readonly<Record<string, string>>
@@ -325,10 +327,11 @@ function ExpandableMemoryText({ text, expanded, onToggle }: MemoryTextProps): Re
 export const ApsisConversationWing = memo(function ApsisConversationWing({
   data,
   sessionId,
-  presentationMode = 'floating-card',
+  presentationMode = 'docked-wing',
   onTogglePresentationMode,
   onOpenTools,
   onClose,
+  showStandaloneHeader = false,
   onForgetMemory,
   forgettingIds,
   forgetErrors,
@@ -1181,48 +1184,50 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
       data-presentation-mode={presentationMode}
       data-visible-section-count={visibleSections.length}
     >
-      <header className={styles.header}>
-        <h3 className={styles.title}>{t('wing.title')}</h3>
-        <div className={styles.headerActions}>
-          {onOpenTools && (
-            <button
-              type="button"
-              className={styles.headerBtn}
-              title={t('wing.openTools')}
-              aria-label={t('wing.openTools')}
-              data-wing-action="open-tools"
-              onClick={onOpenTools}
-            >
-              {PLUS_ICON}
-            </button>
-          )}
-          {onTogglePresentationMode && (
-            <button
-              type="button"
-              className={styles.headerBtn}
-              title={modeButtonLabel}
-              aria-label={modeButtonLabel}
-              aria-pressed={presentationMode === 'docked-wing'}
-              data-wing-action="toggle-mode"
-              onClick={onTogglePresentationMode}
-            >
-              {presentationMode === 'docked-wing' ? COLLAPSE_FLOAT_ICON : EXPAND_DOCK_ICON}
-            </button>
-          )}
-          {onClose && (
-            <button
-              type="button"
-              className={styles.headerBtn}
-              title={t('wing.close')}
-              aria-label={t('wing.close')}
-              data-wing-action="close"
-              onClick={onClose}
-            >
-              {CLOSE_ICON}
-            </button>
-          )}
-        </div>
-      </header>
+      {showStandaloneHeader ? (
+        <header className={styles.header}>
+          <h3 className={styles.title}>{t('wing.title')}</h3>
+          <div className={styles.headerActions}>
+            {onOpenTools && (
+              <button
+                type="button"
+                className={styles.headerBtn}
+                title={t('wing.openTools')}
+                aria-label={t('wing.openTools')}
+                data-wing-action="open-tools"
+                onClick={onOpenTools}
+              >
+                {PLUS_ICON}
+              </button>
+            )}
+            {onTogglePresentationMode && (
+              <button
+                type="button"
+                className={styles.headerBtn}
+                title={modeButtonLabel}
+                aria-label={modeButtonLabel}
+                aria-pressed={presentationMode === 'docked-wing'}
+                data-wing-action="toggle-mode"
+                onClick={onTogglePresentationMode}
+              >
+                {presentationMode === 'docked-wing' ? COLLAPSE_FLOAT_ICON : EXPAND_DOCK_ICON}
+              </button>
+            )}
+            {onClose && (
+              <button
+                type="button"
+                className={styles.headerBtn}
+                title={t('wing.close')}
+                aria-label={t('wing.close')}
+                data-wing-action="close"
+                onClick={onClose}
+              >
+                {CLOSE_ICON}
+              </button>
+            )}
+          </div>
+        </header>
+      ) : null}
 
       <div className={styles.body}>
         {visibleSections.length === 0 ? (

@@ -445,6 +445,10 @@ export const APSIS_SHELL_ZH = {
 
   // Batch 2: Right Wing "This Conversation" Accordion & Engineering Dock
   'wing.title': '这段对话',
+  'wing.guideDesc': '查看本会话带入的记忆、产物改动与协作任务',
+  'wing.guide.heading': '工具与面板',
+  'wing.guide.subtitle': '点开一项作为新标签，可拖拽分栏同时查看',
+  'wing.guide.empty': '暂无可用右侧栏工具',
   'wing.expandDock': '展开为停靠工程栏',
   'wing.collapseFloat': '收起为悬浮信息卡',
   'wing.close': '收起右侧栏',
@@ -2755,6 +2759,10 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
 
   // Batch 2: Right Wing "This Conversation" Accordion & Engineering Dock
   'wing.title': 'This conversation',
+  'wing.guideDesc': 'Inspect active memory, artifacts, changed files, and collaborators',
+  'wing.guide.heading': 'Tools & panels',
+  'wing.guide.subtitle': 'Open any tool in a tab or drag to split side by side',
+  'wing.guide.empty': 'No right-panel tools available',
   'wing.expandDock': 'Expand to docked engineering wing',
   'wing.collapseFloat': 'Return to floating info card',
   'wing.close': 'Collapse right panel',

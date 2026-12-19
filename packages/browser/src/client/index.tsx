@@ -1,4 +1,4 @@
-import { createElement, useSyncExternalStore, type ReactNode } from 'react'
+import { createElement, useSyncExternalStore, type ComponentType, type CSSProperties, type ReactElement, type ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -66,11 +66,55 @@ export const APSIS_BROWSER_TAB_KIND = 'apsis-browser'
 // Defensive DSH right-sidebar interfaces (zero hard coupling to ui-shell)
 // ---------------------------------------------------------------------------
 
+interface SidebarRightGuideIconProps {
+  readonly size?: number | string
+  readonly className?: string
+  readonly style?: CSSProperties
+}
+
+function ApsisBrowserGuideIcon({ size, className, style }: SidebarRightGuideIconProps): ReactElement {
+  const dim = size ?? 16
+  return createElement(
+    'svg',
+    {
+      width: dim,
+      height: dim,
+      viewBox: '0 0 20 20',
+      fill: 'none',
+      className,
+      style,
+      'aria-hidden': true,
+    },
+    createElement('circle', {
+      cx: 10,
+      cy: 10,
+      r: 7.25,
+      stroke: 'currentColor',
+      strokeWidth: 1.45,
+    }),
+    createElement('ellipse', {
+      cx: 10,
+      cy: 10,
+      rx: 3.5,
+      ry: 7.25,
+      stroke: 'currentColor',
+      strokeWidth: 1.35,
+    }),
+    createElement('path', {
+      d: 'M3.1 7.75H16.9M3.1 12.25H16.9',
+      stroke: 'currentColor',
+      strokeWidth: 1.35,
+      strokeLinecap: 'round',
+    }),
+  )
+}
+
 interface SidebarRightGuideEntryLike {
   readonly id: string
   readonly order: number
   readonly title: () => string
   readonly description?: () => string
+  readonly icon?: ComponentType<SidebarRightGuideIconProps>
 }
 
 interface SidebarRightTabDefinitionLike {
@@ -240,6 +284,7 @@ export function registerBrowserPreviewTab(
           order: 35,
           title: () => resolveT()('tab.title'),
           description: () => resolveT()('tab.guideDescription'),
+          icon: ApsisBrowserGuideIcon,
         },
       ],
     }),

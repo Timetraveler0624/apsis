@@ -1,0 +1,131 @@
+.root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--apsis-space-5) var(--apsis-space-4);
+  gap: var(--apsis-space-4);
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+  scrollbar-width: thin;
+  scrollbar-color: var(--apsis-scrollbar) transparent;
+}
+
+.root::-webkit-scrollbar {
+  width: var(--apsis-scrollbar-size);
+}
+
+.root::-webkit-scrollbar-thumb {
+  background: var(--apsis-scrollbar);
+  border-radius: var(--apsis-radius-full);
+}
+
+.header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--apsis-space-1);
+  padding: 0 var(--apsis-space-1);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--apsis-type-sm);
+  font-weight: var(--apsis-weight-strong);
+  line-height: var(--apsis-leading-ui);
+  color: var(--apsis-text-strong);
+}
+
+.subtitle {
+  margin: 0;
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-snug);
+  color: var(--apsis-text-muted);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--apsis-space-2);
+}
+
+.card {
+  display: flex;
+  align-items: center;
+  gap: var(--apsis-space-3);
+  width: 100%;
+  padding: var(--apsis-space-3);
+  border-radius: var(--apsis-radius-md);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  background: var(--apsis-fill-1);
+  color: var(--apsis-text);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    border-color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.card:hover {
+  background: var(--apsis-hover);
+  border-color: var(--apsis-line-2);
+}
+
+.card:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+.iconBox {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--apsis-space-8);
+  height: var(--apsis-space-8);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-fill-2);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  color: var(--apsis-text-dim);
+}
+
+.card:hover .iconBox {
+  color: var(--apsis-text-strong);
+  border-color: var(--apsis-line-2);
+}
+
+.textGroup {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--apsis-space-1) / 2);
+}
+
+.cardTitle {
+  font-size: var(--apsis-type-sm);
+  font-weight: var(--apsis-weight-strong);
+  line-height: var(--apsis-leading-ui);
+  color: var(--apsis-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cardDesc {
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-snug);
+  color: var(--apsis-text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.empty {
+  margin: var(--apsis-space-4) var(--apsis-space-1);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-snug);
+  color: var(--apsis-text-muted);
+}

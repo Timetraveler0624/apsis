@@ -18,6 +18,7 @@ import type {
   SidebarRightTabInfoLike,
   SidebarRightTabsRegistryLike,
 } from '../wing/register-right-wing.js'
+import { ApsisArtifactIcon } from '../wing/ApsisRightbarIcons.js'
 import { ArtifactCanvasTab } from './ArtifactCanvasTab.js'
 import { ArtifactCardBlock } from './ArtifactCardBlock.js'
 import { DocumentMarkdownMermaid, type DocumentMarkdownContentLike } from './DocumentMarkdownMermaid.js'
@@ -579,6 +580,7 @@ export function createArtifactsController(
               order: 25,
               title: () => resolveT()('artifact.tab.guideTitle'),
               description: () => resolveT()('artifact.tab.guideDesc'),
+              icon: ApsisArtifactIcon,
             },
           ],
         }),

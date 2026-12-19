@@ -96,16 +96,16 @@ describe('layout-store breakpoints, 1599/1600 crossing, drawer & width clamping'
     const geo1599 = resolveShellGeometry(store1599.getState(), DEFAULT_SHELL_METRICS)
     expect(geo1599.rightbarMode).toBe('float')
     expect(geo1599.dockedTrackW).toBe(0)
-    expect(geo1599.rightbarVisibleW).toBe(312)
+    expect(geo1599.rightbarVisibleW).toBe(360)
     expect(geo1599.mainW).toBe(1599 - 272)
 
     const store1600 = createApsisLayoutStore({ initialWidth: 1600, storage: createMemoryStorage() })
     store1600.openRightbar(true, false)
     const geo1600 = resolveShellGeometry(store1600.getState(), DEFAULT_SHELL_METRICS)
     expect(geo1600.rightbarMode).toBe('docked')
-    expect(geo1600.dockedTrackW).toBe(324)
-    expect(geo1600.rightbarVisibleW).toBe(312)
-    expect(geo1600.mainW).toBe(1600 - 272 - 324)
+    expect(geo1600.dockedTrackW).toBe(372)
+    expect(geo1600.rightbarVisibleW).toBe(360)
+    expect(geo1600.mainW).toBe(1600 - 272 - 372)
   })
 
   it('matches 00_shell.html exact geometry at 2560, 1360, and 960 (no <1024 auto-collapse)', () => {
@@ -114,10 +114,11 @@ describe('layout-store breakpoints, 1599/1600 crossing, drawer & width clamping'
     const g2560 = resolveShellGeometry(store2560.getState())
     expect(g2560.sideTrack).toBe(272)
     expect(g2560.sidebarContentWidth).toBe(260)
-    expect(g2560.dockedTrackW).toBe(324)
-    expect(g2560.mainW).toBe(1964)
+    expect(g2560.dockedTrackW).toBe(432)
+    expect(g2560.rightbarVisibleW).toBe(420)
+    expect(g2560.mainW).toBe(2560 - 272 - 432)
     expect(g2560.readColW).toBe(704)
-    expect(g2560.readColCenterX).toBe(272 + 1964 / 2)
+    expect(g2560.readColCenterX).toBe(272 + (2560 - 272 - 432) / 2)
 
     // Desktop min window 960: sidebar stays open (no <1024 auto-collapse), main=688, readCol=624 (§2.2)
     const store960 = createApsisLayoutStore({ initialWidth: 960, storage: createMemoryStorage() })
@@ -721,7 +722,7 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
       expect(appEl.getAttribute('data-apsis-rightbar-mode')).toBe('float')
       expect(backdropEl.getAttribute('data-apsis-rightbar-entering')).toBe('true')
       expect(rightbarEl.getAttribute('data-apsis-rightbar-entering')).toBe('true')
-      expect(backdropEl.style.width).toBe('312px')
+      expect(backdropEl.style.width).toBe('360px')
       expect(backdropEl.style.left).toBeUndefined()
 
       // float -> fullscreen
@@ -731,7 +732,7 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
       expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-enter')
       expect(rightbarEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-enter')
       expect(backdropEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('from')
-      expect(backdropEl.style.width).toBe('312px')
+      expect(backdropEl.style.width).toBe('360px')
       expect(backdropEl.style.left).toBeUndefined()
       expect(container.findByAttr('data-apsis-resize-handle')).toBeNull()
 
@@ -776,7 +777,7 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
         flushRaf()
         flushRaf()
       })
-      expect(backdropEl.style.width).toBe('312px')
+      expect(backdropEl.style.width).toBe('360px')
 
       const exitPropsKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
       const exitProps = exitPropsKey
@@ -805,21 +806,21 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
       expect(rightbarEl.getAttribute('data-apsis-rightbar-exiting')).toBe('fullscreen')
       expect(backdropEl.style.width).toBe('1064px')
 
-      // 2) Docked scenario (1800px): docked <-> fullscreen holds/snaps Grid col 3 with suppressRoomTransition
+      // 2) Docked scenario (1800px >= 1680 wide breakpoint): docked <-> fullscreen holds/snaps Grid col 3 (432px) with suppressRoomTransition
       const dockedStore = createApsisLayoutStore({ initialWidth: 1800, storage: createMemoryStorage() })
       dockedStore.openRightbar(true, false)
       renderStore(dockedStore)
       const roomEl = container.findByAttr('data-apsis-room')!
-      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 432px')
 
-      // docked -> fullscreen: holds col 3 at 324px & stamps suppress-room-transition + phase on root .app
+      // docked -> fullscreen: holds col 3 at 432px & stamps suppress-room-transition + phase on root .app
       dockedStore.openRightbar(false, true)
       renderStore(dockedStore)
       expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-enter')
       expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('from')
       expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
-      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
-      expect(backdropEl.style.width).toBe('312px')
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 432px')
+      expect(backdropEl.style.width).toBe('420px')
 
       act(() => {
         flushRaf()
@@ -845,13 +846,13 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
       expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBeNull()
       expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 0px')
 
-      // fullscreen -> docked: snaps col 3 immediately to 324px behind full-width panel on Frame 0
+      // fullscreen -> docked: snaps col 3 immediately to 432px behind full-width panel on Frame 0
       dockedStore.openRightbar(true, false)
       renderStore(dockedStore)
       expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-exit')
       expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('from')
       expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
-      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 432px')
       expect(backdropEl.style.width).toBe('1504px')
       expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
 
@@ -859,7 +860,7 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
         flushRaf()
         flushRaf()
       })
-      expect(backdropEl.style.width).toBe('312px')
+      expect(backdropEl.style.width).toBe('420px')
       expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('to')
 
       // Finish fullscreen-exit -> docked MUST NOT stamp docked-entering (zero 0 -> 12px margin jump!)
@@ -917,8 +918,8 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
       expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
       expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 0px')
       expect(rightbarEl.getAttribute('data-apsis-rightbar-exiting')).toBe('docked')
-      expect(backdropEl.style.width).toBe('312px')
-      expect(rightbarEl.style.width).toBe('312px')
+      expect(backdropEl.style.width).toBe('420px')
+      expect(rightbarEl.style.width).toBe('420px')
 
       const dockedCollapseKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
       const dockedCollapseProps = dockedCollapseKey

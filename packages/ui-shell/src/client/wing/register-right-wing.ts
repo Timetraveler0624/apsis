@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentType,
   type ReactNode,
 } from 'react'
 import {
@@ -32,6 +33,8 @@ import {
   type StorageLike,
 } from '../shell/layout-store.js'
 import { ApsisConversationWing, type WingForgetMemoryMeta } from './ApsisConversationWing.js'
+import { ApsisRightbarGuide, type RightbarGuideEntryItem, type RightbarGuideRegistryView } from './ApsisRightbarGuide.js'
+import { ApsisContextIcon } from './ApsisRightbarIcons.js'
 import {
   buildChangesSummaryUrl,
   buildWingConversationData,
@@ -81,6 +84,7 @@ export interface SidebarRightGuideEntryLike {
   readonly order: number
   readonly title: () => string
   readonly description?: () => string
+  readonly icon?: ComponentType<{ readonly size?: number | string; readonly className?: string }>
 }
 
 export interface SidebarRightTabDefinitionLike {
@@ -95,8 +99,10 @@ export interface SidebarRightTabDefinitionLike {
   readonly guide?: readonly SidebarRightGuideEntryLike[]
 }
 
-export interface SidebarRightTabsRegistryLike {
+export interface SidebarRightTabsRegistryLike extends RightbarGuideRegistryView {
   register(definition: SidebarRightTabDefinitionLike): () => void
+  guide?(): readonly RightbarGuideEntryItem[]
+  subscribe?(listener: () => void): () => void
 }
 
 export interface SidebarRightTabRecordLike {
@@ -300,7 +306,13 @@ export function shouldAutoOpenApsisContext(input: ShouldAutoOpenApsisContextInpu
     return false
   }
   if (Array.isArray(input.openTabsForSession) && input.openTabsForSession.length > 0) {
-    return false
+    // Allow replacing a lone DSH auto-seeded `'guide'` placeholder tab so sessions open directly on "这段对话".
+    const onlyLonelyGuide =
+      input.openTabsForSession.length === 1 &&
+      input.openTabsForSession[0]?.kind === DSH_SIDEBAR_GUIDE_KIND
+    if (!onlyLonelyGuide) {
+      return false
+    }
   }
   return !hasPersistedSidebarRightLayout(input.sessionId, input.storage)
 }
@@ -334,10 +346,10 @@ export function resolveWingCardMode(input: ResolveWingCardModeInput): WingCardMo
   }
 
   if (activeKind === APSIS_CONTEXT_TAB_KIND) {
-    if (input.manualModeOverride === 'floating-card' || input.manualModeOverride === 'docked-wing') {
-      return input.manualModeOverride
+    if (input.manualModeOverride === 'floating-card') {
+      return 'floating-card'
     }
-    return input.hasManualWidth ? 'docked-wing' : 'floating-card'
+    return 'docked-wing'
   }
 
   // Fallback when `active()` is unavailable: inspect open tabs for non-context engineering tabs.
@@ -350,10 +362,10 @@ export function resolveWingCardMode(input: ResolveWingCardModeInput): WingCardMo
     }
   }
 
-  if (input.manualModeOverride === 'floating-card' || input.manualModeOverride === 'docked-wing') {
-    return input.manualModeOverride
+  if (input.manualModeOverride === 'floating-card') {
+    return 'floating-card'
   }
-  return input.hasManualWidth ? 'docked-wing' : 'floating-card'
+  return 'docked-wing'
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,11 +1185,12 @@ export function createRightWingController(
   }
 
   let manualModeOverride: WingCardMode | null = null
-  let currentCardMode: WingCardMode = 'floating-card'
+  let currentCardMode: WingCardMode = 'docked-wing'
   let hasReportedMode = false
   let disposed = false
   const modeListeners = new Set<() => void>()
   const autoOpenedSessions = new Set<string>()
+  const replacedInitialGuideSessions = new Set<string>()
   let pendingRetryTimer: ReturnType<typeof setTimeout> | null = null
 
   const clearRetryTimer = (): void => {
@@ -1287,7 +1300,8 @@ export function createRightWingController(
             id: APSIS_CONTEXT_TAB_KIND,
             order: -10,
             title: () => resolveT()('wing.title'),
-            description: () => resolveT()('wing.emptyAll'),
+            description: () => resolveT()('wing.guideDesc'),
+            icon: ApsisContextIcon,
           },
         ],
       }),
@@ -1318,6 +1332,49 @@ export function createRightWingController(
     disposers.push(registerKeyedSlot())
   }
 
+  // Stage 2b: Replace native DSH Guide body with Apsis crystal-glass launcher (all entries show icon + desc, no DSH plugin prompt)
+  const ApsisGuideSlot = (props?: {
+    readonly useTabInfo?: () => SidebarRightTabInfoLike | undefined
+    readonly t?: (key: string, params?: Record<string, unknown>) => string
+  }): ReactNode => {
+    const tabInfo = typeof props?.useTabInfo === 'function' ? props.useTabInfo() : undefined
+    const t = resolveT(props?.t)
+    const handleOpenKind = useCallback(
+      (kind: string) => {
+        const actions = tabInfo?.tab?.actions
+        if (actions?.openTab) {
+          actions.openTab(kind, { replaceTab: true })
+          actions.close?.()
+          return
+        }
+        sidebarRight?.openTab(kind)
+      },
+      [tabInfo],
+    )
+    return createElement(ApsisRightbarGuide, {
+      registry: sidebarRightTabs,
+      onOpenKind: handleOpenKind,
+      t,
+    })
+  }
+
+  const registerGuideSlot = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.tab.guide',
+        id: 'apsis-rightbar-guide',
+        priority: 100,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisGuideSlot as (props: never) => ReactNode,
+    )
+
+  if (typeof ctx.slots.inject === 'function') {
+    disposers.push(ctx.slots.inject('sidebar.right.tab.guide', registerGuideSlot))
+  } else {
+    disposers.push(registerGuideSlot())
+  }
+
   // Auto-open `apsis-context` on >=1600px viewports when switching to an unpersisted session
   if (sidebarRight) {
     const attemptAutoOpen = (sessionId: string, attempt: number): void => {
@@ -1342,8 +1399,28 @@ export function createRightWingController(
       if (!shouldOpen) return
 
       try {
+        const lonelyGuideId =
+          openTabsForSession?.length === 1 && openTabsForSession[0]?.kind === DSH_SIDEBAR_GUIDE_KIND
+            ? ('id' in openTabsForSession[0]
+                ? openTabsForSession[0].id
+                : 'tabId' in openTabsForSession[0]
+                  ? openTabsForSession[0].tabId
+                  : undefined)
+            : undefined
         sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND)
+        if (lonelyGuideId) {
+          try {
+            if (typeof sidebarRight.closeIn === 'function') {
+              sidebarRight.closeIn(sessionId, lonelyGuideId)
+            } else {
+              sidebarRight.close?.(lonelyGuideId)
+            }
+          } catch {
+            // Ignore if native guide already closed
+          }
+        }
         autoOpenedSessions.add(sessionId)
+        replacedInitialGuideSessions.add(sessionId)
         syncCardMode()
       } catch {
         // React seat may not have minted the session's right-sidebar store yet on this tick.
@@ -1367,16 +1444,62 @@ export function createRightWingController(
       syncCardMode()
     }
 
+    const maybeReplaceInitialEmptyGuide = (): void => {
+      if (disposed) return
+      const sessionId = sidebarRight.mounted.getSnapshot()
+      if (!sessionId || replacedInitialGuideSessions.has(sessionId)) return
+      const expanded =
+        typeof sidebarRight.isExpanded === 'function'
+          ? sidebarRight.isExpanded()
+          : Boolean(options.layoutStore?.getState().rightbarShown)
+      if (!expanded) return
+      const openTabsForSession =
+        typeof sidebarRight.tabsIn === 'function'
+          ? sidebarRight.tabsIn(sessionId)
+          : sidebarRight.openTabs
+              ?.getSnapshot()
+              .filter(entry => entry.sessionId === sessionId)
+      if (!openTabsForSession || openTabsForSession.length !== 1) return
+      const soleTab = openTabsForSession[0]
+      if (!soleTab || soleTab.kind !== DSH_SIDEBAR_GUIDE_KIND) return
+      // Only auto-replace an unpersisted initial guide seed when expanding a fresh session rightbar.
+      if (hasPersistedSidebarRightLayout(sessionId, storage)) {
+        replacedInitialGuideSessions.add(sessionId)
+        return
+      }
+      replacedInitialGuideSessions.add(sessionId)
+      const lonelyGuideId = 'id' in soleTab ? soleTab.id : soleTab.tabId
+      try {
+        sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND)
+        if (lonelyGuideId) {
+          if (typeof sidebarRight.closeIn === 'function') {
+            sidebarRight.closeIn(sessionId, lonelyGuideId)
+          } else {
+            sidebarRight.close?.(lonelyGuideId)
+          }
+        }
+      } catch {
+        // Ignore transient mount timing
+      }
+    }
+
+    const handleTabsChange = (): void => {
+      maybeReplaceInitialEmptyGuide()
+      syncCardMode()
+    }
+
     disposers.push(sidebarRight.mounted.subscribe(handleMountedChange))
     if (sidebarRight.openTabs) {
-      disposers.push(sidebarRight.openTabs.subscribe(syncCardMode))
+      disposers.push(sidebarRight.openTabs.subscribe(handleTabsChange))
+    }
+    if (options.layoutStore) {
+      disposers.push(options.layoutStore.state.subscribe(handleTabsChange))
     }
 
     // Evaluate immediately for the currently mounted session (if any).
     handleMountedChange()
-  }
-
-  if (options.layoutStore) {
+    maybeReplaceInitialEmptyGuide()
+  } else if (options.layoutStore) {
     disposers.push(options.layoutStore.state.subscribe(syncCardMode))
   }
 
@@ -1463,6 +1586,7 @@ export function createRightWingController(
     disposers.length = 0
     modeListeners.clear()
     autoOpenedSessions.clear()
+    replacedInitialGuideSessions.clear()
     manualModeOverride = null
   }
 

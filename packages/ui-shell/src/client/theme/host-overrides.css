@@ -1266,14 +1266,26 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 
 [data-apsis-root-shell] [data-textpreview-changed],
 [data-apsis-root-shell] [data-textpreview-meta-failed] {
-  background: var(--apsis-surface-2);
+  background: var(--apsis-fill-2);
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
   color: var(--apsis-text-dim);
 }
 
-[data-apsis-root-shell] [data-textpreview-body] {
+[data-apsis-root-shell] [data-textpreview-body],
+[data-apsis-root-shell] [data-textpreview-body]:has([data-pdf-preview]),
+[data-apsis-root-shell] [data-pdf-preview],
+[data-apsis-root-shell] [data-html-preview] {
   background: transparent;
   color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-excel-unsupported-notice],
+[data-apsis-root-shell] [data-excel-formula-warning],
+[data-apsis-root-shell] [data-office-font-warning] {
+  background: var(--apsis-warn-fill);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-warn);
 }
 
 [data-apsis-root-shell] [data-textpreview-reload-now],
@@ -1411,6 +1423,11 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-divider] {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-divider]::before {
+  width: var(--apsis-line-width);
   background: var(--apsis-line-1);
 }
 
@@ -1428,7 +1445,8 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   }
 }
 
-[data-apsis-root-shell] [data-sidebar-right-guide-entry] {
+[data-apsis-root-shell] [data-sidebar-right-guide-entry],
+[data-apsis-root-shell] [data-sidebar-right-guide] button[aria-haspopup='menu'] {
   background: var(--apsis-fill-1);
   border: var(--apsis-line-width) solid var(--apsis-line-1);
   border-radius: var(--apsis-radius-md);
@@ -1437,7 +1455,8 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
     border-color var(--apsis-dur-fast) var(--apsis-ease-out);
 }
 
-[data-apsis-root-shell] [data-sidebar-right-guide-entry]:hover {
+[data-apsis-root-shell] [data-sidebar-right-guide-entry]:hover,
+[data-apsis-root-shell] [data-sidebar-right-guide] button[aria-haspopup='menu']:hover {
   background: var(--apsis-hover);
   border-color: var(--apsis-line-2);
 }
@@ -1567,6 +1586,14 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   [data-apsis-root-shell] [data-files-navigator][data-files-navigator-mode] {
     background: var(--apsis-surface-2);
   }
+}
+
+[data-apsis-root-shell] [data-files-navigator][data-files-navigator-mode='push'] {
+  background: var(--apsis-fill-1);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: 0;
+  box-shadow: inset calc(var(--apsis-line-width) * -1) 0 0 var(--apsis-line-1);
 }
 
 [data-apsis-root-shell] [data-files-navigator] div:has(> [data-files-search]) {
@@ -2198,4 +2225,141 @@ body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 
 body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] path,
 body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] circle {
   stroke: var(--apsis-text-strong);
+}
+
+/* 36. UX-4 Body-portaled Menu, MenuSurface (incl. macOS backing), Dockkit TabMenu & Tooltip Glass Polish:
+ *     eliminates opaque macOS `[data-menu-backing]`, upgrades translucent menus/tooltips/tab-menus
+ *     to legible Apsis frosted glass with `-webkit-backdrop-filter` and `1px` borders/separators
+ *     (`ui-primitives/MenuSurface.module.css:21-49`, `Menu.module.css:164, 348`, `Tooltip.module.css`,
+ *     `ui-dockkit/TabMenu.tsx:100-124`, `dockkit.module.css:583`). */
+body[data-apsis-root-active='true'] > :not(#root) [data-menu-material='translucent'],
+body[data-apsis-root-active='true'] > :not(#root)[data-menu-material='translucent'],
+body[data-apsis-root-active='true'] > :not(#root) [data-dockkit-tab-menu],
+body[data-apsis-root-active='true'] > :not(#root)[data-dockkit-tab-menu] {
+  --dsw-menu-surface-fill: var(--apsis-lounge-overlay-fill);
+  --dsw-specific-menu: var(--apsis-lounge-overlay-fill);
+  --dsw-menu-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  background: var(--apsis-lounge-overlay-fill);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  box-shadow: var(--apsis-shadow-float);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-menu-backing],
+[data-apsis-root-shell] [data-menu-backing] {
+  background: transparent;
+  opacity: 0;
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [role='menu'] [role='separator'],
+[data-apsis-root-shell] [role='menu'] [role='separator'] {
+  border-color: var(--apsis-line-1);
+  border-width: var(--apsis-line-width);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [role='tooltip'],
+body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'] {
+  background: var(--apsis-lounge-overlay-fill);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  color: var(--apsis-text);
+  box-shadow: var(--apsis-shadow-float);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  body[data-apsis-root-active='true'] > :not(#root) [data-menu-material='translucent'],
+  body[data-apsis-root-active='true'] > :not(#root)[data-menu-material='translucent'],
+  body[data-apsis-root-active='true'] > :not(#root) [data-dockkit-tab-menu],
+  body[data-apsis-root-active='true'] > :not(#root)[data-dockkit-tab-menu],
+  body[data-apsis-root-active='true'] > :not(#root) [role='tooltip'],
+  body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'] {
+    background: var(--apsis-surface-2);
+  }
+}
+
+/* 37. UX-4 Right-Sidebar Engineering Suite Defrosting (`ui-schedule`, `ui-plan`, `ui-deliverables`, `ui-subagent`):
+ *     removes opaque `--dsw-alias-bg-base` slabs and `0.5px` borders across rightbar schedule detail,
+ *     plan preview, changes-review diff, and embedded rightbar subagent chat while preserving opaque
+ *     xterm contrast inside `ui-sidebar-terminal` (`TaskManagerPage.module.css`, `PlanPreview.module.css`,
+ *     `FileDiff.module.css`, `SubagentReadOnlyComposer.module.css`, `ui-subagent/sidebar-chat/index.tsx`). */
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] {
+  --dsw-alias-bg-base: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] :where(
+  input:not([type='checkbox']):not([type='radio']):not([type='range']),
+  textarea
+) {
+  background: var(--apsis-fill-2);
+  border-width: var(--apsis-line-width);
+  border-color: var(--apsis-line-2);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] .xterm textarea {
+  background: transparent;
+  border: 0;
+}
+
+[data-apsis-root-shell] [data-changes-review] {
+  background: transparent;
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-changes-review] :is(
+  [data-review-tool],
+  [data-review-file],
+  [data-diff-side],
+  [data-diff-hunk-header]
+) {
+  border-width: var(--apsis-line-width);
+  border-color: var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-changes-review] [data-diff-line='added'] {
+  background: var(--apsis-diff-added);
+}
+
+[data-apsis-root-shell] [data-changes-review] [data-diff-line='deleted'] {
+  background: var(--apsis-diff-deleted);
+}
+
+[data-apsis-root-shell] [data-plan-preview] {
+  background: transparent;
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-plan-preview] :where(header, section, button) {
+  border-width: var(--apsis-line-width);
+}
+
+[data-apsis-root-shell] [data-plan-card] button {
+  background: var(--apsis-fill-2);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+}
+
+[data-apsis-root-shell] [data-sidebar-chat] {
+  background: transparent;
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-sidebar-chat] [data-conversation-scroll] {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-sidebar-chat] [data-composer-seat] {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-sidebar-chat] [data-composer-seat] > div {
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-md);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-schedule-reminder-entry] {
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-md);
 }

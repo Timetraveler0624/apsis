@@ -1025,6 +1025,7 @@ describe('ApsisConversationWing: rendering, interactions, forget flow & /btw mou
           createElement(ApsisConversationWing, {
             data: fullData,
             sessionId: 's_interactive',
+            showStandaloneHeader: true,
             onForgetMemory: forgetSpy,
             onOpenFileDiff: openDiffSpy,
             onOpenSubagent: openSubagentSpy,
@@ -1170,10 +1171,10 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
       shouldAutoOpenApsisContext({ sessionId: 's_persisted', viewportWidth: 2560, storage }),
     ).toBe(false)
 
-    // Card mode resolution
+    // Card mode resolution: UX-4 unifies rightbar to full-height docked-wing by default (manual floating-card opt-in still honored)
     expect(
       resolveWingCardMode({ activeTabKind: APSIS_CONTEXT_TAB_KIND, hasManualWidth: false }),
-    ).toBe('floating-card')
+    ).toBe('docked-wing')
     expect(
       resolveWingCardMode({ activeTabKind: APSIS_CONTEXT_TAB_KIND, hasManualWidth: true }),
     ).toBe('docked-wing')
@@ -1291,17 +1292,18 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     expect(registeredDefs[0]?.title('sidebar://apsis-context')).toBe('这段对话')
     expect(registeredDefs[0]?.guide?.[0]?.title()).toBe('这段对话')
 
-    // Stage 2 verification: key STRICTLY equals definition.id (`'apsis-context-tab'`), NOT kind
-    expect(registeredSlots).toHaveLength(1)
+    // Stage 2 verification: keyed tab slot (`definition.id`) + custom crystal-glass guide chain slot
+    expect(registeredSlots).toHaveLength(2)
     expect(registeredSlots[0]?.name).toBe('sidebar.right.pane.tab')
     expect(registeredSlots[0]?.key).toBe('apsis-context-tab')
     expect(registeredSlots[0]?.key).not.toBe('apsis-context')
+    expect(registeredSlots[1]?.name).toBe('sidebar.right.tab.guide')
 
-    // Unpersisted session at >=1600 -> auto-opens `apsis-context` and stays `'floating-card'`
+    // Unpersisted session at >=1600 -> auto-opens `apsis-context` in unified full-height `'docked-wing'`
     mountedStore.set('s_new_wide')
     expect(openedKinds).toEqual(['apsis-context'])
-    expect(controller.getCardMode()).toBe('floating-card')
-    expect(modeHistory.at(-1)).toBe('floating-card')
+    expect(controller.getCardMode()).toBe('docked-wing')
+    expect(modeHistory.at(-1)).toBe('docked-wing')
 
     // Already persisted session -> does NOT auto-open
     mountedStore.set('s_saved')
@@ -1318,11 +1320,11 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     expect(controller.getCardMode()).toBe('docked-wing')
     expect(modeHistory.at(-1)).toBe('docked-wing')
 
-    // Switching back to `apsis-context` (unresized) -> `'floating-card'`
+    // Switching back to `apsis-context` stays unified `'docked-wing'` (no height bungee-jumping)
     activeTab = { id: 'tab_1', kind: 'apsis-context' }
     activeTabStore.set(activeTab)
-    expect(controller.getCardMode()).toBe('floating-card')
-    expect(modeHistory.at(-1)).toBe('floating-card')
+    expect(controller.getCardMode()).toBe('docked-wing')
+    expect(modeHistory.at(-1)).toBe('docked-wing')
 
     // Manual drag-widening in layoutStore -> `'docked-wing'`
     layoutStore.setRightbarWidth(460)
@@ -1335,7 +1337,10 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     controller.dispose()
 
     expect(unregisteredDefs).toEqual(['apsis-context-tab'])
-    expect(unregisteredSlots).toEqual(['sidebar.right.pane.tab:apsis-context-tab'])
+    expect(unregisteredSlots).toEqual([
+      'sidebar.right.tab.guide:',
+      'sidebar.right.pane.tab:apsis-context-tab',
+    ])
     expect(mountedStore.listenerCount()).toBe(0)
     expect(openTabsStore.listenerCount()).toBe(0)
     expect(activeTabStore.listenerCount()).toBe(0)
@@ -1446,10 +1451,12 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         toggleExpanded: () => {},
       },
       slots: {
-        register(_opts, component) {
-          registeredSlotComponent = component as unknown as (
-            props: ApsisContextTabSlotRuntimeProps,
-          ) => unknown
+        register(opts, component) {
+          if (opts.name === 'sidebar.right.pane.tab') {
+            registeredSlotComponent = component as unknown as (
+              props: ApsisContextTabSlotRuntimeProps,
+            ) => unknown
+          }
           return () => {}
         },
       },
@@ -1578,13 +1585,8 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         })
         expect(container.querySelector('[data-wing-saved-id="m_initial"]')).toBeNull()
 
-        // Click `+` -> opens native `'guide'` tab (compatible with terminal/browser/files/documentpreview)
-        act(() => {
-          container.querySelector('[data-wing-action="open-tools"]')?.click()
-        })
-        expect(tabOpenTabSpy).toHaveBeenCalledWith(DSH_SIDEBAR_GUIDE_KIND, {
-          revealIfOpened: false,
-        })
+        // UX-4: inner duplicate wing header & `+` button are omitted inside DSH TabStrip
+        expect(container.querySelector('[data-wing-action="open-tools"]')).toBeNull()
 
         // Expand files section & click row -> opens DSH `changes-review` resource diff
         act(() => {
@@ -1793,10 +1795,12 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         openTab: () => {},
       },
       slots: {
-        register(_opts, component) {
-          registeredSlotComponent = component as unknown as (
-            props: ApsisContextTabSlotRuntimeProps,
-          ) => unknown
+        register(opts, component) {
+          if (opts.name === 'sidebar.right.pane.tab') {
+            registeredSlotComponent = component as unknown as (
+              props: ApsisContextTabSlotRuntimeProps,
+            ) => unknown
+          }
           return () => {}
         },
       },
@@ -1955,10 +1959,12 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         openTab: () => {},
       },
       slots: {
-        register(_opts, component) {
-          registeredSlotComponent = component as unknown as (
-            props: ApsisContextTabSlotRuntimeProps,
-          ) => unknown
+        register(opts, component) {
+          if (opts.name === 'sidebar.right.pane.tab') {
+            registeredSlotComponent = component as unknown as (
+              props: ApsisContextTabSlotRuntimeProps,
+            ) => unknown
+          }
           return () => {}
         },
       },
@@ -2205,10 +2211,12 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         toggleExpanded: () => {},
       },
       slots: {
-        register(_opts, component) {
-          registeredSlotComponent = component as unknown as (
-            props: ApsisContextTabSlotRuntimeProps,
-          ) => unknown
+        register(opts, component) {
+          if (opts.name === 'sidebar.right.pane.tab') {
+            registeredSlotComponent = component as unknown as (
+              props: ApsisContextTabSlotRuntimeProps,
+            ) => unknown
+          }
           return () => {}
         },
       },
@@ -2247,30 +2255,24 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
           })
         }
 
-        // 1. Wide docked (>= 1600): W-13a omits duplicate close button, W-12 shows toggle-mode button
+        // 1. Wide docked (>= 1600): UX-4 omits duplicate inner header/close/toggle inside DSH TabStrip & stays unified docked-wing
         renderSlot(false)
         expect(container.querySelector('[data-wing-action="close"]')).toBeNull()
-        const toggleBtn = container.querySelector('[data-wing-action="toggle-mode"]')
-        expect(toggleBtn).not.toBeNull()
-        expect(
-          container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
-        ).toBe('floating-card')
-
-        // Clicking toggle switches floating-card <-> docked-wing
-        act(() => {
-          toggleBtn?.click()
-        })
-        expect(controller.getCardMode()).toBe('docked-wing')
+        expect(container.querySelector('[data-wing-action="toggle-mode"]')).toBeNull()
         expect(
           container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
         ).toBe('docked-wing')
 
+        // Controller still supports explicit programmatic floating-card override if requested
         act(() => {
-          container.querySelector('[data-wing-action="toggle-mode"]')?.click()
+          controller.setManualModeOverride('floating-card')
         })
         expect(controller.getCardMode()).toBe('floating-card')
+        expect(
+          container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
+        ).toBe('floating-card')
 
-        // 2. Fullscreen via layoutStore: toggle-mode hides reactively & card mode forces docked-wing
+        // 2. Fullscreen via layoutStore: card mode forces docked-wing
         act(() => {
           layoutStore.openRightbar(false, true)
         })
@@ -2291,12 +2293,12 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
           container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
         ).toBe('docked-wing')
 
-        // 4. Widening back to >= 1600 docked: toggle-mode reappears reactively
+        // 4. Widening back to >= 1600 docked: preserves explicit programmatic override without duplicating header buttons
         act(() => {
           layoutStore.setAppWidth(1800)
         })
         expect(controller.getCardMode()).toBe('floating-card')
-        expect(container.querySelector('[data-wing-action="toggle-mode"]')).not.toBeNull()
+        expect(container.querySelector('[data-wing-action="toggle-mode"]')).toBeNull()
         expect(container.querySelector('[data-wing-action="close"]')).toBeNull()
       })
     } finally {

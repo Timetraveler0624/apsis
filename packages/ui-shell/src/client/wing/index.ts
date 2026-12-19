@@ -108,3 +108,18 @@ export {
   ConnectedWingBtwBranchBadge,
   type ApsisBtwBranchBadgeProps,
 } from './ApsisBtwBranchBadge.js'
+
+export {
+  ApsisRightbarGuide,
+  type ApsisRightbarGuideProps,
+  type RightbarGuideEntryItem,
+  type RightbarGuideRegistryView,
+} from './ApsisRightbarGuide.js'
+
+export {
+  ApsisArtifactIcon,
+  ApsisBtwIcon,
+  ApsisContextIcon,
+  ApsisToolFallbackIcon,
+  type ApsisGuideIconProps,
+} from './ApsisRightbarIcons.js'

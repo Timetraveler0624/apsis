@@ -502,7 +502,7 @@
    * 桌面端默认窗口 1360×860（右栏收起），最小 960×620。 */
   --apsis-frame-gap:         12px;
   --apsis-side-w:            272px;    /* 含左侧 12 的外边距 */
-  --apsis-panel-w:           324px;    /* 含右侧 12 的外边距，可见宽 312 */
+  --apsis-panel-w:           372px;    /* 含右侧 12 的外边距，中屏默认可见宽 360（≥1680 宽屏自动舒展至 420） */
   --apsis-panel-breakpoint:  1600;
   --apsis-read-w:            704px;    /* 一行约 41 个汉字 */
   --apsis-gutter-min:        32px;     /* 阅读栏两侧至少留这么多 */

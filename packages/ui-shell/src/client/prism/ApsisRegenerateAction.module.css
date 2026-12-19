@@ -1,4 +1,6 @@
-:global([data-apsis-root-shell] [data-apsis-superseded-turn='true']) {
+:global([data-apsis-root-shell] [data-apsis-superseded-turn='true']),
+:global([data-apsis-root-shell] [data-apsis-version-live-hidden='true']),
+:global([data-apsis-root-shell] [data-apsis-version-copy-hidden='true']) {
   display: none;
 }
 
@@ -50,7 +52,7 @@
 
   .regenBtn:focus-visible,
   .pagerBtn:focus-visible,
-  .previewCloseBtn:focus-visible {
+  .versionArchivedBtn:focus-visible {
     outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
     outline-offset: var(--apsis-focus-ring-offset);
   }
@@ -58,6 +60,13 @@
   .regenIcon {
     width: var(--apsis-send-icon);
     height: var(--apsis-send-icon);
+    flex: none;
+    display: block;
+  }
+
+  .copyIcon {
+    width: calc(var(--apsis-space-4) + var(--dsh-content-font-delta, 0px));
+    height: calc(var(--apsis-space-4) + var(--dsh-content-font-delta, 0px));
     flex: none;
     display: block;
   }
@@ -159,6 +168,37 @@
     user-select: none;
   }
 
+  .pagerLabelActive {
+    color: var(--apsis-text);
+  }
+
+  .versionArchivedBtn {
+    appearance: none;
+    border: 0;
+    margin: 0 0 0 2px;
+    padding: 2px var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: 1;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .versionArchivedBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .copyBtnHost {
+    display: inline-flex;
+    align-items: center;
+  }
+
   .errorBadge {
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
@@ -168,47 +208,140 @@
     background: var(--apsis-danger-fill);
   }
 
-  /* Portal host appended inside `[data-turn-tail]` so preview card flows below `.actions` (W-03) */
+  /* In-place host inserted at the top of `[data-turn-tail]` (right where live assistant prose sat). */
   .previewHost {
     width: 100%;
     box-sizing: border-box;
+    min-width: 0;
   }
 
-  /* Read-only archived version preview card (non-destructive, never mutates session history) */
-  .previewCard {
+  /* Frameless in-place historical reply prose matching native single-chat assistant typography. */
+  .inlinePreview {
     width: 100%;
     box-sizing: border-box;
-    margin-top: 0;
-    padding: var(--apsis-summary-card-pad);
-    border-radius: var(--apsis-summary-card-radius);
-    background: var(--apsis-summary-card-fill);
-    box-shadow: var(--apsis-summary-card-ring);
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-2);
+    min-width: 0;
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--dsh-content-font-size, var(--apsis-type-body));
+    line-height: var(--apsis-leading-body);
+    word-break: break-word;
   }
 
-  .previewHeader {
+  .mdRoot {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    min-width: 0;
+  }
+
+  .mdParagraph {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .mdHeading {
+    margin: var(--apsis-space-2) 0 0;
+    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-semibold);
+    line-height: var(--apsis-leading-snug);
+  }
+
+  .mdHeading:first-child {
+    margin-top: 0;
+  }
+
+  .mdBlockquote {
+    margin: 0;
+    padding: var(--apsis-space-1) 0 var(--apsis-space-1) var(--apsis-space-3);
+    border-left: var(--apsis-line-width) solid var(--apsis-line-2);
+    color: var(--apsis-text-dim);
+  }
+
+  .mdList {
+    margin: 0;
+    padding-left: var(--apsis-space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+  }
+
+  .mdListItem {
+    margin: 0;
+    word-break: break-word;
+  }
+
+  .mdHr {
+    margin: var(--apsis-space-2) 0;
+    border: 0;
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .mdTableWrap {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .mdTable {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+  }
+
+  .mdTh,
+  .mdTd {
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .mdTh {
+    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .mdInlineCode {
+    padding: 1px var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-sm);
+    color: var(--apsis-text-strong);
+  }
+
+  .mdLink {
+    color: var(--apsis-accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .mdCodeBlock {
+    margin: 0;
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-code-block-fill);
+    border: var(--apsis-line-width) solid var(--apsis-line-1);
+    overflow: hidden;
+  }
+
+  .mdCodeHeader {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--apsis-space-2);
+    padding: var(--apsis-space-1) var(--apsis-space-3);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
-  .previewBadge {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-1);
+  .mdCodeLang {
+    font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-tight);
-    color: var(--apsis-text-muted);
-    padding: 2px var(--apsis-space-2);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-faint);
   }
 
-  .previewCloseBtn {
+  .mdCodeCopyBtn {
     appearance: none;
     border: 0;
     margin: 0;
@@ -221,19 +354,18 @@
     cursor: pointer;
   }
 
-  .previewCloseBtn:hover {
+  .mdCodeCopyBtn:hover {
     background: var(--apsis-hover);
     color: var(--apsis-text);
   }
 
-  .previewBody {
+  .mdCodeContent {
     margin: 0;
-    max-height: var(--apsis-code-fold-max-h);
-    overflow-y: auto;
-    font-size: var(--apsis-type-md);
+    padding: var(--apsis-space-3);
+    overflow-x: auto;
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-snug);
     color: var(--apsis-text-dim);
-    white-space: pre-wrap;
-    word-break: break-word;
   }
 }

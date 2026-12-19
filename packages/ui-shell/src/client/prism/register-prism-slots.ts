@@ -22,7 +22,10 @@ import {
   type PermissionCatalogSnapshotLike,
   type PermissionPresetOptionLike,
 } from './ApsisPermissionShield.js'
-import { createApsisRegenerateActionSlot } from './ApsisRegenerateAction.js'
+import {
+  clearAllTurnVersionPreviews,
+  createApsisRegenerateActionSlot,
+} from './ApsisRegenerateAction.js'
 import type { MinimalModelEffortStorage } from './hysteresis-slider.js'
 import {
   createTeamDisableModalTagger,
@@ -477,6 +480,7 @@ export function registerBatch2PrismSlots(
       disposers[i]?.()
     }
     disposers.length = 0
+    clearAllTurnVersionPreviews()
     teamDisableModalTagger.dispose()
     hostPermissionCatalog?.dispose()
   }

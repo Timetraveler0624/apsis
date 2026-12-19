@@ -14,6 +14,7 @@ import type {
   ApsisTurnVersionEntryLike,
 } from '../chat/apsis-stores.js'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
+import { LoungeMarkdown, type LoungeMarkdownClassNames } from '../lounge/markdown.js'
 import styles from './ApsisRegenerateAction.module.css'
 
 /** Projection key published by `@apsis-ai/agent-profile` for superseded turn & tool-gating metadata. */
@@ -24,6 +25,101 @@ export const REGENERATE_TOOL_TURN_FORBIDDEN_CODE = 'APSIS_REGENERATE_TOOL_TURN_F
 
 /** DOM attribute stamped onto superseded assistant flow rows (100% cleaned on unmount/dispose). */
 export const SUPERSEDED_TURN_DOM_ATTR = 'data-apsis-superseded-turn'
+
+/** DOM attribute stamped onto active turn assistant/process rows while viewing an archived reply version in place. */
+export const VERSION_LIVE_HIDDEN_DOM_ATTR = 'data-apsis-version-live-hidden'
+
+/** DOM attribute stamped onto the native copy button while viewing an archived reply version in place. */
+export const VERSION_COPY_HIDDEN_DOM_ATTR = 'data-apsis-version-copy-hidden'
+
+// ---------------------------------------------------------------------------
+// Shared in-memory store for synchronized in-place version preview (assistant + user prompt)
+// ---------------------------------------------------------------------------
+
+export interface ActiveTurnVersionPreview {
+  readonly sessionId: string
+  readonly version: number
+  readonly currentHuman: number
+  readonly totalVersions: number
+  readonly assistantText: string
+  readonly previousPromptText?: string
+  readonly rootUserSeq?: number
+  readonly rootUserMessageId?: string
+}
+
+interface StoredVersionPreviewEntry {
+  readonly owner: symbol
+  readonly preview: ActiveTurnVersionPreview
+}
+
+const activeVersionPreviewBySession = new Map<string, StoredVersionPreviewEntry>()
+const activeVersionPreviewListeners = new Set<() => void>()
+
+function normalizePreviewSessionKey(sessionId: string | undefined): string {
+  return typeof sessionId === 'string' ? sessionId.trim().replace(/^s_/, '') : ''
+}
+
+function notifyActiveVersionPreviewListeners(): void {
+  for (const listener of [...activeVersionPreviewListeners]) {
+    try {
+      listener()
+    } catch {
+      // Isolate subscriber errors
+    }
+  }
+}
+
+export function setActiveTurnVersionPreview(
+  sessionId: string | undefined,
+  preview: ActiveTurnVersionPreview | null,
+  ownerToken: symbol,
+): void {
+  const key = normalizePreviewSessionKey(sessionId)
+  if (!key) return
+  const existing = activeVersionPreviewBySession.get(key)
+  if (preview === null) {
+    if (!existing || existing.owner !== ownerToken) return
+    activeVersionPreviewBySession.delete(key)
+    notifyActiveVersionPreviewListeners()
+    return
+  }
+  if (
+    existing &&
+    existing.owner === ownerToken &&
+    existing.preview.version === preview.version &&
+    existing.preview.currentHuman === preview.currentHuman &&
+    existing.preview.totalVersions === preview.totalVersions &&
+    existing.preview.assistantText === preview.assistantText &&
+    existing.preview.previousPromptText === preview.previousPromptText &&
+    existing.preview.rootUserSeq === preview.rootUserSeq &&
+    existing.preview.rootUserMessageId === preview.rootUserMessageId
+  ) {
+    return
+  }
+  activeVersionPreviewBySession.set(key, { owner: ownerToken, preview })
+  notifyActiveVersionPreviewListeners()
+}
+
+export function getActiveTurnVersionPreview(
+  sessionId: string | undefined,
+): ActiveTurnVersionPreview | null {
+  const key = normalizePreviewSessionKey(sessionId)
+  if (!key) return null
+  return activeVersionPreviewBySession.get(key)?.preview ?? null
+}
+
+export function subscribeActiveTurnVersionPreview(listener: () => void): () => void {
+  activeVersionPreviewListeners.add(listener)
+  return () => {
+    activeVersionPreviewListeners.delete(listener)
+  }
+}
+
+export function clearAllTurnVersionPreviews(): void {
+  if (activeVersionPreviewBySession.size === 0) return
+  activeVersionPreviewBySession.clear()
+  notifyActiveVersionPreviewListeners()
+}
 
 const SUPERSEDED_FLOW_KINDS = [
   'assistant-step',
@@ -500,6 +596,114 @@ const REGENERATE_ICON_PATH = (
   </>
 )
 
+const INLINE_MARKDOWN_CLASSES: LoungeMarkdownClassNames = {
+  root: styles.mdRoot,
+  paragraph: styles.mdParagraph,
+  heading: styles.mdHeading,
+  blockquote: styles.mdBlockquote,
+  list: styles.mdList,
+  listItem: styles.mdListItem,
+  hr: styles.mdHr,
+  tableWrap: styles.mdTableWrap,
+  table: styles.mdTable,
+  th: styles.mdTh,
+  td: styles.mdTd,
+  inlineCode: styles.mdInlineCode,
+  link: styles.mdLink,
+  codeBlock: styles.mdCodeBlock,
+  codeHeader: styles.mdCodeHeader,
+  codeLang: styles.mdCodeLang,
+  codeCopyBtn: styles.mdCodeCopyBtn,
+  codeContent: styles.mdCodeContent,
+}
+
+const COPY_DOC_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.35"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.copyIcon}
+    aria-hidden="true"
+  >
+    <rect x="5" y="5" width="8.5" height="8.5" rx="1.75" />
+    <path d="M10.5 5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5.5A1.25 1.25 0 0 0 2.5 3.75v5.5A1.25 1.25 0 0 0 3.75 10.5H5" />
+  </svg>
+)
+
+const COPY_CHECK_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.copyIcon}
+    aria-hidden="true"
+  >
+    <path d="m3.25 8.5 3 3 6.5-6.75" />
+  </svg>
+)
+
+async function writePreviewTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fallback below
+    }
+  }
+  if (typeof document === 'undefined' || !document.body) return false
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', 'true')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+    ta.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
+function findLeadingNativeCopyButton(
+  clockRow: Element,
+  actionRoot: Element | null,
+): HTMLButtonElement | null {
+  const children = Array.from(
+    (clockRow as { readonly children?: ArrayLike<Element>; readonly childNodes?: ArrayLike<Node> })
+      .children ??
+      clockRow.childNodes ??
+      [],
+  )
+  for (const child of children) {
+    if (!child || typeof child !== 'object') continue
+    const el = child as Element
+    if (actionRoot && (el === actionRoot || (typeof el.contains === 'function' && el.contains(actionRoot)))) {
+      break
+    }
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : ''
+    if (tag === 'BUTTON' && el.getAttribute('data-apsis-version-copy-btn') !== 'true') {
+      return el as HTMLButtonElement
+    }
+    if (typeof el.querySelector === 'function') {
+      const nested = el.querySelector(
+        'button:not([data-apsis-version-copy-btn]):not([data-apsis-regenerate-btn]):not([data-apsis-version-prev]):not([data-apsis-version-next]):not([data-apsis-version-return-latest])',
+      )
+      if (nested) return nested as HTMLButtonElement
+    }
+  }
+  return null
+}
+
 // ---------------------------------------------------------------------------
 // Pure component: ApsisRegenerateAction
 // ---------------------------------------------------------------------------
@@ -507,6 +711,10 @@ const REGENERATE_ICON_PATH = (
 export interface ApsisRegenerateActionProps {
   /** Only renders when this assistant reply is the last turn in the conversation. */
   readonly isLastTurn: boolean
+  /** Session ID used to synchronize archived version previews with the corresponding user prompt bubble. */
+  readonly sessionId?: string
+  /** Current DSH turn number of this reply (used to hide active turn prose during in-place version switching). */
+  readonly turnNumber?: number
   /** True when this slot instance itself sits on a superseded turn (keeps H5 DOM hiding active while the replacement turn streams). */
   readonly isSupersededTurn?: boolean
   /** Hides trigger while streaming (unless an active regenerate request is settling). */
@@ -540,6 +748,8 @@ export interface ApsisRegenerateActionProps {
  */
 export function ApsisRegenerateAction({
   isLastTurn,
+  sessionId,
+  turnNumber,
   isSupersededTurn = false,
   running = false,
   hasTools = false,
@@ -557,6 +767,8 @@ export function ApsisRegenerateAction({
   const btnRef = useRef<HTMLButtonElement | null>(null)
   const touchPointerRef = useRef(false)
   const mountedRef = useRef(true)
+  const previewOwnerTokenRef = useRef<symbol>(Symbol('apsis-version-preview-owner'))
+  const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const [regenerating, setRegenerating] = useState(false)
   const [errorState, setErrorState] = useState<{
@@ -570,6 +782,8 @@ export function ApsisRegenerateAction({
   // `previewIndex`: null = latest live reply (`totalVersions - 1`), otherwise 0-based index into `versions`
   const [previewIndex, setPreviewIndex] = useState<number | null>(null)
   const [previewHostEl, setPreviewHostEl] = useState<HTMLDivElement | null>(null)
+  const [copyBtnHostEl, setCopyBtnHostEl] = useState<HTMLSpanElement | null>(null)
+  const [copiedPreview, setCopiedPreview] = useState(false)
   const [tooltipPos, setTooltipPos] = useState<{
     readonly left: number
     readonly top: number
@@ -580,6 +794,10 @@ export function ApsisRegenerateAction({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      if (copyFeedbackTimerRef.current !== null) {
+        clearTimeout(copyFeedbackTimerRef.current)
+        copyFeedbackTimerRef.current = null
+      }
     }
   }, [])
 
@@ -656,28 +874,203 @@ export function ApsisRegenerateAction({
     onPreviewVersionChange?.(previewedVersion)
   }, [previewedVersion, onPreviewVersionChange])
 
-  // W-03: Portal preview card out of fixed-height `.actions` row into ancestor `[data-turn-tail]`
-  // flex column before paint (`useLayoutEffect`) so there is zero 1-frame inline flash or prose collision.
+  // Clear preview state automatically whenever a new run begins so the user immediately watches the live reply.
+  useEffect(() => {
+    if (running && !regenerating && previewIndex !== null) {
+      setPreviewIndex(null)
+    }
+  }, [running, regenerating, previewIndex])
+
+  // Broadcast active archived preview to the synchronized user-prompt row (100% cleaned on return/unmount).
+  useEffect(() => {
+    const owner = previewOwnerTokenRef.current
+    if (!sessionId) return
+    if (!hasPreview || !previewedVersion || !isLastTurn || (running && !regenerating)) {
+      setActiveTurnVersionPreview(sessionId, null, owner)
+      return
+    }
+    setActiveTurnVersionPreview(
+      sessionId,
+      {
+        sessionId,
+        version: previewedVersion.version,
+        currentHuman: effectiveIndex + 1,
+        totalVersions,
+        assistantText: previewedVersion.assistantText,
+        ...(typeof previewedVersion.previousPromptText === 'string'
+          ? { previousPromptText: previewedVersion.previousPromptText }
+          : {}),
+        ...(typeof previewedVersion.rootUserSeq === 'number'
+          ? { rootUserSeq: previewedVersion.rootUserSeq }
+          : {}),
+        ...(typeof previewedVersion.rootUserMessageId === 'string'
+          ? { rootUserMessageId: previewedVersion.rootUserMessageId }
+          : {}),
+      },
+      owner,
+    )
+    return () => {
+      setActiveTurnVersionPreview(sessionId, null, owner)
+    }
+  }, [
+    sessionId,
+    hasPreview,
+    previewedVersion,
+    isLastTurn,
+    running,
+    regenerating,
+    effectiveIndex,
+    totalVersions,
+  ])
+
+  // Replace the active turn's assistant/process prose in place by hiding live rows for the same turn,
+  // inserting a frameless host at the top of `[data-turn-tail]` right above the actions row, and
+  // swapping in an authoritative copy button for the previewed version (100% zero-residue teardown).
   useIsomorphicLayoutEffect(() => {
     if (!hasPreview || !isLastTurn || (running && !regenerating) || typeof document === 'undefined') {
       setPreviewHostEl(null)
+      setCopyBtnHostEl(null)
+      setCopiedPreview(false)
       return
     }
-    const turnTail = rootRef.current?.closest('[data-turn-tail]')
+    const rootEl = rootRef.current
+    const turnTail = rootEl?.closest('[data-turn-tail]')
     if (!turnTail) {
       setPreviewHostEl(null)
+      setCopyBtnHostEl(null)
       return
     }
+
     const hostEl = document.createElement('div')
     hostEl.setAttribute('data-apsis-version-preview-host', 'true')
+    hostEl.setAttribute('data-apsis-version-inline', 'true')
     hostEl.className = styles.previewHost ?? ''
-    turnTail.appendChild(hostEl)
+    if (turnTail.firstChild) {
+      turnTail.insertBefore(hostEl, turnTail.firstChild)
+    } else {
+      turnTail.appendChild(hostEl)
+    }
     setPreviewHostEl(hostEl)
+
+    // Hide live assistant/process rows belonging to the active turn so the archived version replaces them in place.
+    const turnTailFlowRow = rootEl?.closest('[data-chat-flow-kind="turn-tail"]') ?? null
+    const rawTurnAttr =
+      turnTailFlowRow?.getAttribute('data-chat-turn') ??
+      turnTail.getAttribute('data-turn-tail') ??
+      (typeof turnNumber === 'number' && Number.isFinite(turnNumber)
+        ? String(Math.trunc(turnNumber))
+        : null)
+    const activeTurnFlowRoot: ParentNode | null =
+      flowContainer ??
+      rootEl?.closest(CHAT_FLOW_CONTAINER_SELECTOR) ??
+      turnTailFlowRow?.parentElement ??
+      null
+
+    const hiddenLiveRows = new Set<Element>()
+    const syncHiddenLiveRows = (): void => {
+      const nextTargets = new Set<Element>()
+      if (
+        activeTurnFlowRoot &&
+        rawTurnAttr &&
+        /^\d+$/.test(rawTurnAttr) &&
+        typeof activeTurnFlowRoot.querySelectorAll === 'function'
+      ) {
+        const selector = [
+          `[data-chat-flow-kind="assistant-step"][data-chat-turn="${rawTurnAttr}"]`,
+          `[data-chat-flow-kind="turn-process"][data-chat-turn="${rawTurnAttr}"]`,
+        ].join(', ')
+        for (const el of Array.from(activeTurnFlowRoot.querySelectorAll(selector))) {
+          nextTargets.add(el)
+        }
+      }
+      for (const prev of [...hiddenLiveRows]) {
+        if (!nextTargets.has(prev)) {
+          prev.removeAttribute(VERSION_LIVE_HIDDEN_DOM_ATTR)
+          hiddenLiveRows.delete(prev)
+        }
+      }
+      for (const target of nextTargets) {
+        if (target.getAttribute(VERSION_LIVE_HIDDEN_DOM_ATTR) !== 'true') {
+          target.setAttribute(VERSION_LIVE_HIDDEN_DOM_ATTR, 'true')
+        }
+        hiddenLiveRows.add(target)
+      }
+    }
+    syncHiddenLiveRows()
+
+    let flowObserver: MutationObserver | null = null
+    if (
+      typeof MutationObserver !== 'undefined' &&
+      activeTurnFlowRoot &&
+      (activeTurnFlowRoot as { readonly nodeType?: number }).nodeType === 1
+    ) {
+      flowObserver = new MutationObserver(() => {
+        syncHiddenLiveRows()
+      })
+      flowObserver.observe(activeTurnFlowRoot as unknown as Node, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ['data-chat-turn', 'data-chat-flow-kind'],
+      })
+    }
+
+    // Swap in an authoritative Copy button so copying while viewing an archived version copies the archived prose.
+    const clockRow = rootEl?.closest('[data-clock="end"]') ?? null
+    let hiddenCopyBtn: HTMLButtonElement | null = null
+    let copyHost: HTMLSpanElement | null = null
+    if (clockRow) {
+      const nativeCopy = findLeadingNativeCopyButton(clockRow, rootEl)
+      if (nativeCopy) {
+        hiddenCopyBtn = nativeCopy
+        hiddenCopyBtn.setAttribute(VERSION_COPY_HIDDEN_DOM_ATTR, 'true')
+        copyHost = document.createElement('span')
+        copyHost.className = styles.copyBtnHost ?? ''
+        copyHost.setAttribute('data-apsis-version-copy-host', 'true')
+        const copyParent = nativeCopy.parentElement
+        if (copyParent && typeof copyParent.insertBefore === 'function') {
+          copyParent.insertBefore(copyHost, nativeCopy)
+        } else {
+          clockRow.appendChild(copyHost)
+        }
+        setCopyBtnHostEl(copyHost)
+      }
+    }
+
     return () => {
+      flowObserver?.disconnect()
+      for (const el of hiddenLiveRows) {
+        el.removeAttribute(VERSION_LIVE_HIDDEN_DOM_ATTR)
+      }
+      hiddenLiveRows.clear()
+      if (hiddenCopyBtn) {
+        hiddenCopyBtn.removeAttribute(VERSION_COPY_HIDDEN_DOM_ATTR)
+        hiddenCopyBtn = null
+      }
+      if (copyHost) {
+        copyHost.remove()
+        copyHost = null
+      }
+      setCopyBtnHostEl(null)
       setPreviewHostEl(null)
       hostEl.remove()
     }
-  }, [hasPreview, isLastTurn, running, regenerating])
+  }, [hasPreview, isLastTurn, running, regenerating, flowContainer, turnNumber])
+
+  const handleCopyPreview = useCallback(() => {
+    if (!previewedVersion) return
+    void writePreviewTextToClipboard(previewedVersion.assistantText).then(ok => {
+      if (!ok || !mountedRef.current) return
+      setCopiedPreview(true)
+      if (copyFeedbackTimerRef.current !== null) {
+        clearTimeout(copyFeedbackTimerRef.current)
+      }
+      copyFeedbackTimerRef.current = setTimeout(() => {
+        copyFeedbackTimerRef.current = null
+        if (mountedRef.current) setCopiedPreview(false)
+      }, 1500)
+    })
+  }, [previewedVersion])
 
   useEffect(() => {
     if (!canShowTooltip) {
@@ -821,30 +1214,20 @@ export function ApsisRegenerateAction({
 
   const hasTurnTailAncestor = Boolean(rootRef.current?.closest?.('[data-turn-tail]'))
 
-  const previewCardNode = previewedVersion ? (
+  const inlinePreviewNode = previewedVersion ? (
     <div
-      className={styles.previewCard}
+      className={styles.inlinePreview}
       role="region"
       aria-label={t('chat.message.versionArchivedBadge')}
       data-apsis-version-preview="true"
+      data-apsis-version-inline-reply="true"
       data-preview-version={previewedVersion.version}
     >
-      <div className={styles.previewHeader}>
-        <span className={styles.previewBadge}>
-          <span>{t('chat.message.versionArchivedBadge')}</span>
-          <span>·</span>
-          <span>{versionLabel}</span>
-        </span>
-        <button
-          type="button"
-          className={styles.previewCloseBtn}
-          data-apsis-version-return-latest="true"
-          onClick={() => setPreviewIndex(null)}
-        >
-          {t('chat.error.dismiss')}
-        </button>
-      </div>
-      <p className={styles.previewBody}>{previewedVersion.assistantText}</p>
+      <LoungeMarkdown
+        text={previewedVersion.assistantText}
+        classNames={INLINE_MARKDOWN_CLASSES}
+        t={t}
+      />
     </div>
   ) : null
 
@@ -933,7 +1316,12 @@ export function ApsisRegenerateAction({
           >
             ‹
           </button>
-          <span className={styles.pagerLabel} aria-label={versionLabel}>
+          <span
+            className={
+              hasPreview ? `${styles.pagerLabel} ${styles.pagerLabelActive}` : styles.pagerLabel
+            }
+            aria-label={versionLabel}
+          >
             {`${currentHuman}/${totalVersions}`}
           </span>
           <button
@@ -946,6 +1334,18 @@ export function ApsisRegenerateAction({
           >
             ›
           </button>
+          {hasPreview ? (
+            <button
+              type="button"
+              className={styles.versionArchivedBtn}
+              data-apsis-version-return-latest="true"
+              title={t('chat.message.versionReturnLatestHint')}
+              aria-label={t('chat.message.versionReturnLatestHint')}
+              onClick={() => setPreviewIndex(null)}
+            >
+              {t('chat.message.versionArchivedShort')}
+            </button>
+          ) : null}
         </span>
       ) : null}
 
@@ -965,12 +1365,28 @@ export function ApsisRegenerateAction({
           ? createPortal(tooltipNode, document.body)
           : tooltipNode)}
 
-      {previewCardNode &&
+      {inlinePreviewNode &&
         (previewHostEl
-          ? createPortal(previewCardNode, previewHostEl)
+          ? createPortal(inlinePreviewNode, previewHostEl)
           : !hasTurnTailAncestor
-            ? previewCardNode
+            ? inlinePreviewNode
             : null)}
+
+      {hasPreview && copyBtnHostEl && typeof document !== 'undefined'
+        ? createPortal(
+            <button
+              type="button"
+              className={styles.regenBtn}
+              data-apsis-version-copy-btn="true"
+              aria-label={copiedPreview ? t('chat.message.copied') : t('chat.message.copy')}
+              title={copiedPreview ? t('chat.message.copied') : t('chat.message.copy')}
+              onClick={handleCopyPreview}
+            >
+              {copiedPreview ? COPY_CHECK_ICON : COPY_DOC_ICON}
+            </button>,
+            copyBtnHostEl,
+          )
+        : null}
     </span>
   )
 }
@@ -1147,6 +1563,8 @@ export function createApsisRegenerateActionSlot(
       <ApsisRegenerateAction
         key={`${sessionId ?? ''}:${messageId ?? ''}`}
         isLastTurn={isLastTurn}
+        sessionId={sessionId}
+        turnNumber={ownTurn ?? latestTurn}
         isSupersededTurn={isSupersededTurn}
         running={running}
         hasTools={lastTurnHasTools}

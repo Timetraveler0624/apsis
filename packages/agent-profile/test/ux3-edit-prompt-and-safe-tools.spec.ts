@@ -269,6 +269,55 @@ describe('UX-3 Read-Only Tool Whitelist & Turn Versions Projection', () => {
       text: 'Sanitized edited prompt',
     })
 
+    // Legacy logs whose turn-versions record predates `previousPromptText` still recover it from shadowed user nodes
+    const legacyPromptVersionEvents = [
+      { seq: SessionSeq(1), type: 'turn/start', data: { turn: 1 } },
+      {
+        seq: SessionSeq(2),
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: { id: 'u_legacy_1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '不知道聊什么，想随便聊聊' }] },
+      },
+      {
+        seq: SessionSeq(3),
+        type: 'assistant/message',
+        surfaceOp: 'append',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: '那我们就随便扯扯~' }] } },
+      },
+      { seq: SessionSeq(4), type: 'turn/end', data: { turn: 1, reason: 'stop' } },
+      {
+        seq: SessionSeq(5),
+        type: 'user/message',
+        surfaceOp: { op: 'replace', startSeq: SessionSeq(2), endSeq: SessionSeq(3) },
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '想给你看看 apsis 的 UI~' }] },
+      },
+      {
+        seq: SessionSeq(6),
+        type: 'plugin:apsis-agent-profile/turn-versions',
+        ignorable: true,
+        data: {
+          version: 1,
+          replacedAt: '2026-12-19T10:00:00Z',
+          startSeq: 2,
+          endSeq: 3,
+          assistantText: '那我们就随便扯扯~',
+          turn: 1,
+          editedPrompt: true,
+          promptText: '想给你看看 apsis 的 UI~',
+          rootUserSeq: 2,
+        },
+      },
+    ] as unknown as SessionEvent[]
+    const legacySummary = computeTurnVersionsSummaryFromEvents(legacyPromptVersionEvents)
+    expect(legacySummary.versions).toHaveLength(1)
+    expect(legacySummary.versions[0]).toMatchObject({
+      version: 1,
+      assistantText: '那我们就随便扯扯~',
+      previousPromptText: '不知道聊什么，想随便聊聊',
+      rootUserSeq: 2,
+      rootUserMessageId: 'u_legacy_1',
+    })
+
     // P2-09: Share-viewer user messages must not be treated as ordinary editable prompts
     const shareViewerEvents = [
       {
@@ -544,6 +593,14 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       expect(edit2.editedPrompt!.rootSeq).toBe(turn1Seq)
       expect(edit2.editedPrompt!.text).toBe('第一轮二次改写')
       await agent.whenIdle()
+
+      // Every archived version preserves the exact prompt text that produced it for synchronized browsing
+      const afterEdit2Summary = computeTurnVersionsSummaryFromEvents(agent.session.snapshotEvents())
+      expect(afterEdit2Summary.versions).toHaveLength(2)
+      expect(afterEdit2Summary.versions[0]?.previousPromptText).toBe('第一轮原始提问')
+      expect(afterEdit2Summary.versions[1]?.previousPromptText).toBe('第一轮改写后的提问')
+      expect(afterEdit2Summary.versions[0]?.rootUserSeq).toBe(turn1Seq)
+      expect(afterEdit2Summary.versions[1]?.rootUserSeq).toBe(turn1Seq)
 
       // P2-02: Stale edit supplying superseded expectedCurrentSeq MUST be rejected with 409!
       const staleEditResp = await postAction({

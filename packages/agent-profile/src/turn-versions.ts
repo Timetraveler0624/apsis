@@ -428,6 +428,8 @@ function parseTurnVersionRecord(raw: unknown): TurnVersionRecord | null {
     : undefined
   const editedPrompt = data.editedPrompt === true ? true : undefined
   const promptText = typeof data.promptText === 'string' ? data.promptText : undefined
+  const previousPromptText =
+    typeof data.previousPromptText === 'string' ? data.previousPromptText : undefined
   const rootUserSeq =
     typeof data.rootUserSeq === 'number' && Number.isFinite(data.rootUserSeq)
       ? Math.trunc(data.rootUserSeq)
@@ -447,6 +449,7 @@ function parseTurnVersionRecord(raw: unknown): TurnVersionRecord | null {
     ...(supersededTurns && supersededTurns.length > 0 ? { supersededTurns } : {}),
     ...(editedPrompt ? { editedPrompt } : {}),
     ...(promptText !== undefined ? { promptText } : {}),
+    ...(previousPromptText !== undefined ? { previousPromptText } : {}),
     ...(rootUserSeq !== undefined ? { rootUserSeq } : {}),
     ...(rootUserMessageId !== undefined ? { rootUserMessageId } : {}),
   }
@@ -477,6 +480,7 @@ function sameVersionArray(
       x.turn !== y.turn ||
       x.editedPrompt !== y.editedPrompt ||
       x.promptText !== y.promptText ||
+      x.previousPromptText !== y.previousPromptText ||
       x.rootUserSeq !== y.rootUserSeq ||
       x.rootUserMessageId !== y.rootUserMessageId
     ) {
@@ -556,17 +560,62 @@ function deriveView(
     }
     // M2: Collect ONLY strict ancestor `startSeq`s actually shadowed by `tailUserSeq`'s replacement chain
     // (excluding `tailUserSeq` itself so an unreplaced/failed write can never appear as superseded history).
+    const findUserMetaInRange = (
+      startSeq: number,
+      endSeq: number,
+    ): { readonly seq: number; readonly meta: FoldNodeMeta } | undefined => {
+      const direct = nodeMeta[String(startSeq)]
+      if (direct?.kind === 'user') return { seq: startSeq, meta: direct }
+      const lo = Math.min(startSeq, endSeq)
+      const hi = Math.max(startSeq, endSeq)
+      for (let s = lo; s <= hi; s += 1) {
+        const m = nodeMeta[String(s)]
+        if (m?.kind === 'user') return { seq: s, meta: m }
+      }
+      return undefined
+    }
+
     const ancestorStartSeqs = new Set<number>()
     let curSeq: number | undefined = tailMeta?.replacedStartSeq
     for (let depth = 0; curSeq !== undefined && depth < 128; depth += 1) {
       if (ancestorStartSeqs.has(curSeq)) break
       ancestorStartSeqs.add(curSeq)
-      curSeq = nodeMeta[String(curSeq)]?.replacedStartSeq
+      const curMeta = nodeMeta[String(curSeq)]
+      let nextSeq: number | undefined = curMeta?.replacedStartSeq
+      if (nextSeq === undefined && curMeta?.kind !== 'user') {
+        const matchingRec = allRecords.find(r => r.startSeq === curSeq)
+        if (matchingRec) {
+          const innerUser = findUserMetaInRange(matchingRec.startSeq, matchingRec.endSeq)
+          nextSeq = innerUser?.meta.replacedStartSeq
+        }
+      }
+      curSeq = nextSeq
     }
 
     if (ancestorStartSeqs.size > 0 && allRecords.length > 0) {
       versions = allRecords
         .filter(rec => ancestorStartSeqs.has(rec.startSeq))
+        .map(rec => {
+          const innerUser = findUserMetaInRange(rec.startSeq, rec.endSeq)
+          const resolvedPrevPrompt = rec.previousPromptText ?? innerUser?.meta.promptText
+          const resolvedRootSeq =
+            rec.rootUserSeq ?? innerUser?.meta.rootUserSeq ?? innerUser?.seq
+          const resolvedRootMsgId =
+            rec.rootUserMessageId ?? innerUser?.meta.rootUserMessageId
+          if (
+            resolvedPrevPrompt === rec.previousPromptText &&
+            resolvedRootSeq === rec.rootUserSeq &&
+            resolvedRootMsgId === rec.rootUserMessageId
+          ) {
+            return rec
+          }
+          return {
+            ...rec,
+            ...(resolvedPrevPrompt !== undefined ? { previousPromptText: resolvedPrevPrompt } : {}),
+            ...(resolvedRootSeq !== undefined ? { rootUserSeq: resolvedRootSeq } : {}),
+            ...(resolvedRootMsgId !== undefined ? { rootUserMessageId: resolvedRootMsgId } : {}),
+          }
+        })
         .sort((a, b) => a.version - b.version || a.startSeq - b.startSeq)
     }
 
@@ -827,8 +876,17 @@ export function applyTurnVersionsFoldEvent(
         readonly content?: readonly ContentBlock[]
       }
       promptText = extractUserPromptText(msgData.content)
-      const prevMeta =
+      let prevMeta =
         replacedStartSeq !== undefined ? state.nodeMeta[String(replacedStartSeq)] : undefined
+      if (prevMeta?.kind !== 'user' && shadowedSeqs.length > 0) {
+        for (const sSeq of shadowedSeqs) {
+          const candidate = state.nodeMeta[String(sSeq)]
+          if (candidate?.kind === 'user') {
+            prevMeta = candidate
+            break
+          }
+        }
+      }
       if (prevMeta?.kind === 'user') {
         rootUserSeq = prevMeta.rootUserSeq ?? replacedStartSeq
         rootUserMessageId = prevMeta.rootUserMessageId
@@ -999,7 +1057,7 @@ function validateTurnVersionsFoldState(value: unknown): TurnVersionsFoldState {
  */
 export const turnVersionsProjectionDefinition = {
   key: TURN_VERSIONS_PROJECTION_KEY,
-  stateVersion: 3,
+  stateVersion: 4,
   stateSchema: { parse: validateTurnVersionsFoldState },
   init: (_header: SessionHeader, _inheritedEventCount: SessionLogOffset): TurnVersionsFoldState =>
     INITIAL_FOLD_STATE,

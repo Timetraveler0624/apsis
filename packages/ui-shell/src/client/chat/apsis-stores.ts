@@ -924,6 +924,11 @@ export interface ApsisTurnVersionEntryLike {
   readonly startSeq: number
   readonly endSeq: number
   readonly assistantText: string
+  readonly editedPrompt?: boolean
+  readonly promptText?: string
+  readonly previousPromptText?: string
+  readonly rootUserSeq?: number
+  readonly rootUserMessageId?: string
 }
 
 export interface ApsisTurnVersionsListResultLike {

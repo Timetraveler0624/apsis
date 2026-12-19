@@ -2470,6 +2470,11 @@ export function apply(ctx: Context, config: Config = {}): void {
           const existingSummary = computeTurnVersionsSummaryFromEvents(events)
           if (!existingSummary.versions.some(v => v.startSeq === effectiveStartSeq)) {
             const assistantText = extractAssistantTextFromEvents(priorShadowedEvents)
+            const priorUserEv = priorShadowedEvents.find(isOrdinaryUserSurfaceEvent)
+            const previousPromptText = priorUserEv
+              ? extractUserPromptText(priorUserEv.data.content)
+              : extractUserPromptText(origUserEvent.data.content)
+            const regenChain = resolveUserReplacementChain(eventBySeq, Number(tailUserSeq))
             const nextVersion =
               existingSummary.versions.length > 0
                 ? existingSummary.versions[existingSummary.versions.length - 1]!.version + 1
@@ -2487,6 +2492,11 @@ export function apply(ctx: Context, config: Config = {}): void {
               ...(primaryTurn !== undefined ? { turn: primaryTurn } : {}),
               ...(replacedTurnNumbersForFallback.length > 0
                 ? { supersededTurns: replacedTurnNumbersForFallback }
+                : {}),
+              ...(previousPromptText.length > 0 ? { previousPromptText } : {}),
+              rootUserSeq: regenChain.rootSeq,
+              ...(regenChain.rootMessageId !== undefined
+                ? { rootUserMessageId: regenChain.rootMessageId }
                 : {}),
             }
             appendPluginRecord(
@@ -2536,6 +2546,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             sourceEventSeqs: [...shadowedSeqs],
           })
 
+          const regenChain = resolveUserReplacementChain(eventBySeq, Number(tailUserSeq))
+          const previousPromptText = extractUserPromptText(origUserEvent.data.content)
           const versionRecord: TurnVersionRecord = {
             version: nextVersion,
             replacedAt: new Date().toISOString(),
@@ -2545,6 +2557,11 @@ export function apply(ctx: Context, config: Config = {}): void {
             ...(primaryTurn !== undefined ? { turn: primaryTurn } : {}),
             ...(replacedTurnNumbersForFallback.length > 0
               ? { supersededTurns: replacedTurnNumbersForFallback }
+              : {}),
+            ...(previousPromptText.length > 0 ? { previousPromptText } : {}),
+            rootUserSeq: regenChain.rootSeq,
+            ...(regenChain.rootMessageId !== undefined
+              ? { rootUserMessageId: regenChain.rootMessageId }
               : {}),
           }
           appendPluginRecord(
@@ -3094,6 +3111,10 @@ export function apply(ctx: Context, config: Config = {}): void {
             const existingSummary = computeTurnVersionsSummaryFromEvents(events)
             if (!existingSummary.versions.some(v => v.startSeq === effectiveStartSeq)) {
               const assistantText = extractAssistantTextFromEvents(priorShadowedEvents)
+              const priorUserEv = priorShadowedEvents.find(isOrdinaryUserSurfaceEvent)
+              const previousPromptText = priorUserEv
+                ? extractUserPromptText(priorUserEv.data.content)
+                : undefined
               const nextVersion =
                 existingSummary.versions.length > 0
                   ? existingSummary.versions[existingSummary.versions.length - 1]!.version + 1
@@ -3114,6 +3135,9 @@ export function apply(ctx: Context, config: Config = {}): void {
                   : {}),
                 editedPrompt: true,
                 promptText: editedText,
+                ...(previousPromptText && previousPromptText.length > 0
+                  ? { previousPromptText }
+                  : {}),
                 rootUserSeq: tailChain.rootSeq,
                 ...(tailChain.rootMessageId !== undefined
                   ? { rootUserMessageId: tailChain.rootMessageId }
@@ -3175,6 +3199,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               sourceEventSeqs: [...shadowedSeqs],
             })
 
+            const previousPromptText = extractUserPromptText(origUserEvent.data.content)
             const versionRecord: TurnVersionRecord = {
               version: nextVersion,
               replacedAt: editedAt,
@@ -3185,6 +3210,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               ...(replacedTurnNumbers.length > 0 ? { supersededTurns: replacedTurnNumbers } : {}),
               editedPrompt: true,
               promptText: editedText,
+              ...(previousPromptText.length > 0 ? { previousPromptText } : {}),
               rootUserSeq: tailChain.rootSeq,
               ...(tailChain.rootMessageId !== undefined
                 ? { rootUserMessageId: tailChain.rootMessageId }

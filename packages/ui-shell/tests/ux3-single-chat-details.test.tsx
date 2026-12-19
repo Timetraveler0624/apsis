@@ -35,8 +35,11 @@ import { APSIS_SHELL_LOCALE_NS, createShellTranslator } from '../src/client/i18n
 import {
   ApsisContextVial,
   attachLongCodeFoldManager,
+  clearAllTurnVersionPreviews,
+  getActiveTurnVersionPreview,
   hasToolStepsInLastTurn,
   isSingleChatCodeBlock,
+  setActiveTurnVersionPreview,
 } from '../src/client/prism/index.js'
 import {
   attachApprovalKeyboardBridge,
@@ -845,5 +848,77 @@ describe('UX-3 Prompt Editing UI, Read-Only Tool Gating & Slot Registration', ()
     expect(tEn('drawer.badge.fork')).toBe('Branch')
     expect(tEn('chat.message.fork')).toBe('Branch from here')
     expect(tEn('chat.message.forkShort')).toBe('Branch')
+  })
+
+  it('synchronizes in-place user prompt preview with archived turn version store and hides edited badge for original prompt', () => {
+    const owner = Symbol('test-owner')
+    try {
+      expect(getActiveTurnVersionPreview('s_sync_1')).toBeNull()
+      setActiveTurnVersionPreview(
+        's_sync_1',
+        {
+          sessionId: 's_sync_1',
+          version: 1,
+          currentHuman: 1,
+          totalVersions: 2,
+          assistantText: '那我们就随便扯扯~',
+          previousPromptText: '不知道聊什么，想随便聊聊',
+          rootUserSeq: 2,
+        },
+        owner,
+      )
+      const active = getActiveTurnVersionPreview('sync_1')
+      expect(active?.previousPromptText).toBe('不知道聊什么，想随便聊聊')
+      expect(active?.assistantText).toBe('那我们就随便扯扯~')
+
+      // When viewing v1 (identical to original prompt), edited badge stays hidden; edited v2 shows it
+      const v1Html = renderToStaticMarkup(
+        createElement(ApsisEditPromptView, {
+          editing: false,
+          draftText: '',
+          displayedText: '不知道聊什么，想随便聊聊',
+          isEdited: true,
+          showEditedTag: false,
+          previewVersion: 1,
+          isForkMode: false,
+          submitting: false,
+          errorText: null,
+          onDraftChange: () => {},
+          onSubmit: () => {},
+          onCancel: () => {},
+          t: tZh,
+        }),
+      )
+      expect(v1Html).toContain('不知道聊什么，想随便聊聊')
+      expect(v1Html).toContain('data-apsis-prompt-version-preview="1"')
+      expect(v1Html).not.toContain(tZh('chat.editPrompt.editedTag'))
+
+      const v2Html = renderToStaticMarkup(
+        createElement(ApsisEditPromptView, {
+          editing: false,
+          draftText: '',
+          displayedText: '想给你看看 apsis 的 UI~',
+          isEdited: true,
+          showEditedTag: true,
+          isForkMode: false,
+          submitting: false,
+          errorText: null,
+          onDraftChange: () => {},
+          onSubmit: () => {},
+          onCancel: () => {},
+          t: tZh,
+        }),
+      )
+      expect(v2Html).toContain('想给你看看 apsis 的 UI~')
+      expect(v2Html).toContain(tZh('chat.editPrompt.editedTag'))
+
+      // Unowned clear does not stomp; owned clear removes cleanly
+      setActiveTurnVersionPreview('s_sync_1', null, Symbol('other-owner'))
+      expect(getActiveTurnVersionPreview('s_sync_1')).not.toBeNull()
+      setActiveTurnVersionPreview('s_sync_1', null, owner)
+      expect(getActiveTurnVersionPreview('s_sync_1')).toBeNull()
+    } finally {
+      clearAllTurnVersionPreviews()
+    }
   })
 })

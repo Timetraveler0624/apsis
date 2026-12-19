@@ -250,6 +250,8 @@ export interface TurnVersionRecord {
   readonly editedPrompt?: boolean
   /** Updated user prompt text persisted with an in-place prompt edit. */
   readonly promptText?: string
+  /** User prompt text that actually produced this archived reply version (for synchronized version browsing). */
+  readonly previousPromptText?: string
   /** Original append `user/message` seq of the edited prompt chain. */
   readonly rootUserSeq?: number
   /** Original append `user/message` ID of the edited prompt chain. */

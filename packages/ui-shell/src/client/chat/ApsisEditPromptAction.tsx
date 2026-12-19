@@ -7,13 +7,16 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
   clearSupersededTurnDomAttributes,
+  getActiveTurnVersionPreview,
   hasToolStepsInLastTurn,
   normalizeTurnVersionsPayload,
+  subscribeActiveTurnVersionPreview,
   syncSupersededTurnDomAttributes,
   TURN_VERSIONS_PROJECTION_KEY,
   type RegenerateChatNodeLike,
@@ -371,6 +374,8 @@ export interface ApsisEditPromptViewProps {
   readonly draftText: string
   readonly displayedText: string
   readonly isEdited: boolean
+  readonly showEditedTag?: boolean
+  readonly previewVersion?: number
   readonly isForkMode: boolean
   /** True when branching from a non-first turn with inherited history (locked read-only per Option ②). */
   readonly isSeededFork?: boolean
@@ -388,6 +393,8 @@ export function ApsisEditPromptView({
   draftText,
   displayedText,
   isEdited,
+  showEditedTag = isEdited,
+  previewVersion,
   isForkMode,
   isSeededFork = false,
   submitting,
@@ -488,11 +495,19 @@ export function ApsisEditPromptView({
     )
   }
 
-  if (isEdited) {
+  if (isEdited || previewVersion !== undefined) {
     return (
-      <div className={styles.editedStack} data-apsis-edited-prompt="true">
+      <div
+        className={styles.editedStack}
+        data-apsis-edited-prompt={isEdited ? 'true' : undefined}
+        data-apsis-prompt-version-preview={
+          previewVersion !== undefined ? String(previewVersion) : undefined
+        }
+      >
         <div className={styles.editedProse}>{displayedText}</div>
-        <span className={styles.editedTag}>{t('chat.editPrompt.editedTag')}</span>
+        {showEditedTag ? (
+          <span className={styles.editedTag}>{t('chat.editPrompt.editedTag')}</span>
+        ) : null}
       </div>
     )
   }
@@ -720,7 +735,13 @@ export function createApsisEditPromptSlot(
         : projectedEdit
 
     const isEdited = activeEdit !== null
-    const displayedText = activeEdit ? activeEdit.text : originalText
+    const baseDisplayedText = activeEdit ? activeEdit.text : originalText
+
+    const versionPreview = useSyncExternalStore(
+      subscribeActiveTurnVersionPreview,
+      () => getActiveTurnVersionPreview(sessionId),
+      () => null,
+    )
 
     const isTrailingUser = useMemo(() => {
       if (typeof nodeSeq !== 'number' || typeof latestEditableUserSeq !== 'number') return false
@@ -730,6 +751,30 @@ export function createApsisEditPromptSlot(
           : nodeSeq
       return compareSeq >= latestEditableUserSeq
     }, [nodeSeq, activeEdit?.currentSeq, latestEditableUserSeq])
+
+    const previewPromptText =
+      versionPreview &&
+      typeof versionPreview.previousPromptText === 'string' &&
+      versionPreview.previousPromptText.length > 0 &&
+      (isTrailingUser ||
+        (typeof versionPreview.rootUserSeq === 'number' &&
+          typeof nodeSeq === 'number' &&
+          versionPreview.rootUserSeq === nodeSeq) ||
+        (Boolean(versionPreview.rootUserMessageId) &&
+          versionPreview.rootUserMessageId === nodeMessageId))
+        ? versionPreview.previousPromptText
+        : null
+    const isPreviewingVersion = previewPromptText !== null
+    const displayedText = previewPromptText ?? baseDisplayedText
+    const showEditedTag = isPreviewingVersion ? displayedText !== originalText : isEdited
+    const needsAuthoritativeCopy = isEdited || isPreviewingVersion
+
+    useEffect(() => {
+      if (isPreviewingVersion && editing) {
+        setEditing(false)
+        setErrorText(null)
+      }
+    }, [isPreviewingVersion, editing])
 
     const lastTurnHasExternalTools =
       isTrailingUser && (projectedMeta.lastTurnHasTools || chatLastTurnHasToolsRaw)
@@ -744,8 +789,9 @@ export function createApsisEditPromptSlot(
       typeof firstEditableUserSeq === 'number' &&
       nodeSeq > firstEditableUserSeq
 
-    // Hide native [data-message-bubble] while editing OR whenever Path-A replacement text is active.
-    const shouldHideNativeBubble = editing || isEdited
+    // Hide native [data-message-bubble] while editing, when Path-A replacement text is active,
+    // or while synchronized historical version preview swaps the user prompt in place.
+    const shouldHideNativeBubble = editing || isEdited || isPreviewingVersion
     useIsomorphicLayoutEffect(() => {
       if (!bubbleEl || !shouldHideNativeBubble) return
       bubbleEl.setAttribute(PROMPT_HIDDEN_DOM_ATTR, 'true')
@@ -755,9 +801,9 @@ export function createApsisEditPromptSlot(
     }, [bubbleEl, shouldHideNativeBubble])
 
     // P2-05: Replace the native pre-edit Copy trigger with a single authoritative Copy button
-    // on edited rows (zero clipboard race, zero stale original text written, 100% cleaned on unmount).
+    // on edited or version-previewed rows (zero clipboard race, 100% cleaned on unmount).
     useIsomorphicLayoutEffect(() => {
-      if (!actionsEl || !isEdited) return
+      if (!actionsEl || !needsAuthoritativeCopy) return
       const findNativeCopyBtn = (): HTMLButtonElement | null =>
         actionsEl.querySelector<HTMLButtonElement>(
           'button:not([data-apsis-edit-prompt-btn]):not([data-apsis-edited-copy-btn])',
@@ -789,7 +835,7 @@ export function createApsisEditPromptSlot(
           hiddenBtn = null
         }
       }
-    }, [actionsEl, isEdited])
+    }, [actionsEl, needsAuthoritativeCopy])
 
     const handleCopyEdited = useCallback(() => {
       const textToCopy = displayedText
@@ -865,6 +911,7 @@ export function createApsisEditPromptSlot(
       Boolean(sessionId) &&
       typeof nodeSeq === 'number' &&
       !running &&
+      !isPreviewingVersion &&
       Boolean(deps.getClients().agentProfile?.editUserPrompt)
 
     const handleStartEdit = useCallback(() => {
@@ -941,12 +988,14 @@ export function createApsisEditPromptSlot(
     }, [sessionId, nodeSeq, nodeMessageId, activeEdit?.currentSeq, submitting, draftText, isForkMode, t])
 
     const contentView =
-      editing || isEdited ? (
+      editing || isEdited || isPreviewingVersion ? (
         <ApsisEditPromptView
           editing={editing}
           draftText={draftText}
           displayedText={displayedText}
           isEdited={isEdited}
+          showEditedTag={showEditedTag}
+          previewVersion={isPreviewingVersion ? versionPreview?.version : undefined}
           isForkMode={isForkMode}
           isSeededFork={isSeededFork}
           submitting={submitting}
@@ -967,10 +1016,10 @@ export function createApsisEditPromptSlot(
         {contentView && portalBlockHost && typeof document !== 'undefined'
           ? createPortal(contentView, portalBlockHost)
           : contentView}
-        {(isEdited || (canEdit && !editing)) && editBtnHost && typeof document !== 'undefined'
+        {(needsAuthoritativeCopy || (canEdit && !editing)) && editBtnHost && typeof document !== 'undefined'
           ? createPortal(
               <>
-                {isEdited ? (
+                {needsAuthoritativeCopy ? (
                   <button
                     type="button"
                     className={styles.editBtn}

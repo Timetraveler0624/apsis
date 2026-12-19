@@ -1845,14 +1845,15 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
       expect(pager).not.toBeNull()
       expect(pager.textContent).toContain('2/2')
 
-      // Click '<' -> previews archived version 1/2 with read-only badge
+      // Click '<' -> previews archived version 1/2 in place (no popup card header, compact return control in pager)
       act(() => {
         pager.querySelector('[data-apsis-version-prev="true"]')!.click()
       })
       expect(pager.textContent).toContain('1/2')
+      expect(pager.querySelector('[data-apsis-version-return-latest="true"]')).not.toBeNull()
       const preview = container.querySelector('[data-apsis-version-preview="true"]')!
       expect(preview).not.toBeNull()
-      expect(preview.textContent).toContain(tZh('chat.message.versionArchivedBadge'))
+      expect(preview.getAttribute('aria-label')).toBe(tZh('chat.message.versionArchivedBadge'))
       expect(preview.textContent).toContain('这是第 1 版被取代的历史回复正文。')
 
       // Click '>' -> returns cleanly to latest live reply (preview hidden)
@@ -2342,7 +2343,8 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
       })
       expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
 
-      // W-03: Clicking '<' portals previewCard into a direct child host under [data-turn-tail], NOT inside [data-clock="end"]
+      // In-place replacement: clicking '<' inserts frameless preview host at top of [data-turn-tail]
+      // (above [data-clock="end"]), NOT inside [data-clock="end"] and NOT as a bottom popup card.
       const prevBtn = actionsRow.querySelector('[data-apsis-version-prev="true"]')!
       act(() => {
         prevBtn.click()
@@ -2350,14 +2352,16 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
       const previewHost = turnTail.querySelector('[data-apsis-version-preview-host="true"]')!
       expect(previewHost).not.toBeNull()
       expect(previewHost.parentNode).toBe(turnTail)
+      expect(turnTail.firstChild).toBe(previewHost)
       expect(clockRow.querySelector('[data-apsis-version-preview="true"]')).toBeNull()
-      const previewCard = previewHost.querySelector('[data-apsis-version-preview="true"]')!
-      expect(previewCard).not.toBeNull()
-      expect(previewCard.textContent).toContain('第一版历史回复')
+      const inlinePreview = previewHost.querySelector('[data-apsis-version-preview="true"]')!
+      expect(inlinePreview).not.toBeNull()
+      expect(inlinePreview.getAttribute('data-apsis-version-inline-reply')).toBe('true')
+      expect(inlinePreview.textContent).toContain('第一版历史回复')
 
-      // Returning to latest removes host cleanly (zero DOM residue)
+      // Returning to latest via the compact pager badge removes host cleanly (zero DOM residue)
       act(() => {
-        previewCard.querySelector('[data-apsis-version-return-latest="true"]')!.click()
+        actionsRow.querySelector('[data-apsis-version-return-latest="true"]')!.click()
       })
       expect(turnTail.querySelector('[data-apsis-version-preview-host="true"]')).toBeNull()
 

@@ -659,10 +659,14 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         inspectEnteredResolve = resolveEntered
       })
 
+      let firstInspectIntercepted = false
       ;(host.ctx.sessionQuery as unknown as { inspectSession: (...args: unknown[]) => unknown }).inspectSession =
         async (id: string, read: (session: unknown) => unknown) => {
-          inspectEnteredResolve()
-          await readGate
+          if (!firstInspectIntercepted) {
+            firstInspectIntercepted = true
+            inspectEnteredResolve()
+            await readGate
+          }
           const staleWriteEvents = [
             {
               seq: 0,
@@ -682,7 +686,9 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
 
       const pendingSnap = mem.getSessionOpeningMemory('s_cold_race_incog')
       await inspectEntered
-      mem.setSessionMode('s_cold_race_incog', 'incognito')
+      expect(
+        (await host.postAction({ action: 'set_session_mode', sessionId: 's_cold_race_incog', mode: 'incognito' })).status,
+      ).toBe(200)
       releaseRead()
 
       const snap = await pendingSnap
@@ -938,7 +944,9 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
           origInspect
 
         // 3. Switch cold session to incognito, verify cold query returns incognito + empty CORE
-        mem.setSessionMode(sessionId, 'incognito')
+        expect(
+          (await host.postAction({ action: 'set_session_mode', sessionId, mode: 'incognito' })).status,
+        ).toBe(200)
         const coldCheck = await mem.getSessionOpeningMemory(sessionId)
         expect(coldCheck.status).toBe('incognito')
         expect(coldCheck.mode).toBe('incognito')
@@ -1377,7 +1385,9 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await created.dispose()
         await sleep(30)
 
-        mem.bindSessionToAgent(sid, 'clair')
+        expect(
+          (await host.postAction({ action: 'bind_session_agent', sessionId: sid, agentId: 'clair' })).status,
+        ).toBe(200)
         const coldReboundPreview = await mem.getSessionOpeningMemory(sid)
         expect(coldReboundPreview.status).toBe('preview')
         expect(coldReboundPreview.agentId).toBe('clair')
@@ -1500,8 +1510,12 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await sleep(30)
 
         // Cold switch `write -> readonly` AND `other -> clair`
-        mem.setSessionMode(sid, 'readonly')
-        mem.bindSessionToAgent(sid, 'clair')
+        expect(
+          (await host.postAction({ action: 'set_session_mode', sessionId: sid, mode: 'readonly' })).status,
+        ).toBe(200)
+        expect(
+          (await host.postAction({ action: 'bind_session_agent', sessionId: sid, agentId: 'clair' })).status,
+        ).toBe(200)
 
         const disposeBoom = host.ctx.on('session/created', session => {
           if (String(session.id) === sid) {
@@ -1595,7 +1609,9 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await created.dispose()
         await sleep(30)
 
-        mem.setSessionMode(sid, 'write')
+        expect(
+          (await host.postAction({ action: 'set_session_mode', sessionId: sid, mode: 'write' })).status,
+        ).toBe(200)
         const coldPreview = await mem.getSessionOpeningMemory(sid)
         expect(coldPreview.status).toBe('preview')
         expect(coldPreview.mode).toBe('write')
@@ -2353,8 +2369,12 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await firstEnteredP
 
         // While old read holds stale `write / other`, cold rebind to `readonly / clair`, resume (committing to log), and close again!
-        mem.setSessionMode(sid, 'readonly')
-        mem.bindSessionToAgent(sid, 'clair')
+        expect(
+          (await host.postAction({ action: 'set_session_mode', sessionId: sid, mode: 'readonly' })).status,
+        ).toBe(200)
+        expect(
+          (await host.postAction({ action: 'bind_session_agent', sessionId: sid, agentId: 'clair' })).status,
+        ).toBe(200)
         const resumed = await host.ctx.agents.resume({
           resumeSessionId: sid as never,
           agentOptions: { provider: 'mock', model: 'm' },
@@ -2372,6 +2392,523 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         expect(oldReadRes.agentId).toBe('clair')
         expect(oldReadRes.coreMarkdown).toContain('R5_P2_CLAIR_CORE')
         expect(oldReadRes.coreMarkdown).not.toContain('R5_P2_OTHER_CORE')
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R6-P1-01 & P1-02: enforces single-generation cold resolution across ABA mutations, final live listSessionItems conflict checks, and legacy s_-key ledger upgrade', async () => {
+    const root = makeSandbox('r6-p1-01-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const otherPaths = mem.topology.ensureAgentScaffold('other')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R6_LIORA_CORE\n', 'utf8')
+      writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- R6_CLAIR_CORE\n', 'utf8')
+      writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- R6_OTHER_CORE\n', 'utf8')
+
+      const fillers = [
+        '- 日常偏好一：晨跑五公里 <!-- id:m_f7000001 since:2026-12-20 src:manual -->',
+        '- 日常偏好二：夜间暖色屏 <!-- id:m_f7000002 since:2026-12-20 src:manual -->',
+        '- 日常偏好三：雨天白噪音 <!-- id:m_f7000003 since:2026-12-20 src:manual -->',
+        '- 日常偏好四：线性轴键盘 <!-- id:m_f7000004 since:2026-12-20 src:manual -->',
+      ]
+      writeFileSync(
+        otherPaths.itemFiles.facts_and_prefs,
+        [
+          '# Facts & Preferences',
+          ...fillers,
+          '- 量子灯塔归属 OTHER_ABA_SECRET <!-- id:m_6a000001 since:2026-12-20 src:s_r6_aba_sess#t1 -->',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      writeFileSync(
+        clairPaths.itemFiles.facts_and_prefs,
+        [
+          '# Facts & Preferences',
+          ...fillers,
+          '- 量子灯塔归属 CLAIR_ABA_SECRET <!-- id:m_6c000001 since:2026-12-20 src:s_r6_aba_sess#t1 -->',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      await mem.reconcileAgentIndex('other')
+      await mem.reconcileAgentIndex('clair')
+
+      // R6-P1-01: ABA cold mutation during `resolveSessionContextAsync` retries to `clair` instead of acting on stale `other`
+      {
+        const sid = 's_r6_aba_sess'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        mem.bindSessionToAgent(created.agent.session, 'other')
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        let enteredOnce!: () => void
+        const enteredP = new Promise<void>(r => {
+          enteredOnce = r
+        })
+        let releaseGate!: () => void
+        const gateP = new Promise<void>(r => {
+          releaseGate = r
+        })
+        let pausedCount = 0
+        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+          async (id, read) => {
+            if (String(id).includes('r6_aba_sess') && pausedCount < 1) {
+              pausedCount += 1
+              const snap = await origInspect(id, read)
+              enteredOnce()
+              await gateP
+              return snap
+            }
+            return origInspect(id, read)
+          }
+
+        const inFlightSearchP = mem.searchMemory({
+          sessionId: sid,
+          query: '量子灯塔',
+          bypassGreetingShortCircuit: true,
+        })
+        await enteredP
+
+        // Rebind `other -> clair`, resume (committing to JSONL), and close BEFORE releasing old `inspectSession`
+        expect(
+          (await host.postAction({ action: 'bind_session_agent', sessionId: sid, agentId: 'clair' })).status,
+        ).toBe(200)
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await sleep(30)
+        await resumed.dispose()
+        await sleep(30)
+        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+          origInspect
+        releaseGate()
+
+        const searchOut = await inFlightSearchP
+        expect(searchOut.hits.some(h => h.textPreview.includes('CLAIR_ABA_SECRET'))).toBe(true)
+        expect(searchOut.hits.some(h => h.textPreview.includes('OTHER_ABA_SECRET'))).toBe(false)
+
+        // Verify `forget_item` and `add_quick_note` under ABA also act on `clair`, NEVER deleting `other`'s item!
+        pausedCount = 0
+        let entered2!: () => void
+        const enteredP2 = new Promise<void>(r => {
+          entered2 = r
+        })
+        let release2!: () => void
+        const gateP2 = new Promise<void>(r => {
+          release2 = r
+        })
+        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+          async (id, read) => {
+            if (String(id).includes('r6_aba_sess') && pausedCount < 1) {
+              pausedCount += 1
+              const snap = await origInspect(id, read)
+              entered2()
+              await gateP2
+              return snap
+            }
+            return origInspect(id, read)
+          }
+        const inFlightForgetP = host.postAction({
+          action: 'forget_item',
+          sessionId: sid,
+          itemId: 'm_6a000001',
+        })
+        await enteredP2
+        // Rebind `clair -> other`? No, switch `clair -> liora` + resume + close, so `m_6a000001` in `other` is NOT touched!
+        expect(
+          (await host.postAction({ action: 'bind_session_agent', sessionId: sid, agentId: 'liora' })).status,
+        ).toBe(200)
+        const resumed2 = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await sleep(30)
+        await resumed2.dispose()
+        await sleep(30)
+        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+          origInspect
+        release2()
+        await inFlightForgetP
+        expect(readFileSync(otherPaths.itemFiles.facts_and_prefs, 'utf8')).toContain('OTHER_ABA_SECRET')
+      }
+
+      // R6-P1-02: Legacy `sessions.s_oldline` upgraded & deduplicated so `s_oldline` and `oldline` agree 100%
+      {
+        const rawSid = 's_r6_oldline'
+        const bareSid = 'r6_oldline'
+        const created = await host.ctx.agents.create({
+          sessionId: rawSid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        mem.bindSessionToAgent(created.agent.session, 'other')
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        // Inject legacy `sessions.s_r6_oldline` duplicate like `ebdafc3` rebuild produced
+        writeFileSync(
+          mem.topology.sessionLineageFile,
+          JSON.stringify({
+            sessions: {
+              [rawSid]: { agentId: 'other', mode: 'write', updatedAt: Date.now() - 10_000 },
+            },
+          }),
+          'utf8',
+        )
+
+        expect(
+          (await host.postAction({ action: 'bind_session_agent', sessionId: rawSid, agentId: 'clair' })).status,
+        ).toBe(200)
+
+        const ledgerAfter = JSON.parse(readFileSync(mem.topology.sessionLineageFile, 'utf8')) as {
+          sessions?: Record<string, { agentId?: string }>
+        }
+        expect(ledgerAfter.sessions?.[bareSid]?.agentId).toBe('clair')
+        expect(ledgerAfter.sessions?.[rawSid]).toBeUndefined()
+
+        expect(
+          (await host.postAction({ action: 'add_quick_note', sessionId: rawSid, text: 'R6_OLDLINE_NOTE_RAW' })).status,
+        ).toBe(200)
+        expect(readFileSync(clairPaths.quickNotesFile, 'utf8')).toContain('R6_OLDLINE_NOTE_RAW')
+        expect(existsSync(otherPaths.quickNotesFile) ? readFileSync(otherPaths.quickNotesFile, 'utf8') : '').not.toContain(
+          'R6_OLDLINE_NOTE_RAW',
+        )
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R6-P1-03 & P1-04: blocks managed Dreaming on corrupt governance, shields cold historical rememberItem, and deduplicates live/cold s_ Dreaming', async () => {
+    // Part A (R6-P1-03): Corrupt `.governance-meta.json` blocks managed Dreaming with 0 LLM calls
+    {
+      const root = makeSandbox('r6-p1-03')
+      const host1 = await bootMemoryHost(root)
+      const now = Date.now()
+      try {
+        const created = await host1.ctx.agents.create({
+          sessionId: 's_r6_corrupt_dream' as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await runCompletedTurn(
+          created.agent,
+          '停用区间里的已纳管对话绝不可进入整理模型',
+          host1.capturedRequests,
+        )
+        await created.dispose()
+      } finally {
+        await host1.dispose()
+      }
+
+      const govPath = join(root, 'memory', '.governance-meta.json')
+      const malformedGov = JSON.stringify({
+        firstEnabledAt: now - 60_000,
+        disabledTimeIntervals: [[now - 5_000, now + 60_000]],
+        lineageQuarantinedNeedsRebuild: 'true',
+      })
+      writeFileSync(govPath, malformedGov, 'utf8')
+
+      const host2 = await bootMemoryHost(root)
+      try {
+        expect(readFileSync(govPath, 'utf8')).toBe(malformedGov)
+        const dreamRes = await host2.ctx.apsisMemory.runDreaming({ agentId: 'liora' })
+        expect(dreamRes.processedSessions).toBe(0)
+        expect(host2.capturedRequests).toHaveLength(0)
+      } finally {
+        await host2.dispose()
+      }
+    }
+
+    // Part B (R6-P1-04): Live `s_`-prefixed session is NOT double-dreamed, and cold historical rememberItem shields pre-memory turns
+    {
+      const root = makeSandbox('r6-p1-04')
+      // Step 1: Create an unmanaged pre-memory `s_`-prefixed historical session
+      const preHost = await bootMemoryHost(root, { withoutMemory: true })
+      try {
+        const hist = await preHost.ctx.agents.create({
+          sessionId: 's_r6_unmanaged_hist' as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await runCompletedTurn(hist.agent, 'UNMANAGED_PRE_MEMORY_SECRET_R6 不可被普通整理吸收', preHost.capturedRequests)
+        await hist.dispose()
+      } finally {
+        await preHost.dispose()
+      }
+      await sleep(40)
+
+      // Step 2: Boot memory-enabled host; run cold `rememberItem` on that unmanaged historical session,
+      // then run normal `runDreaming` -> MUST NOT send UNMANAGED_PRE_MEMORY_SECRET_R6 to organizer!
+      const host = await bootMemoryHost(root)
+      try {
+        const mem = host.ctx.apsisMemory
+        const rem = await mem.rememberItem({
+          sessionId: 's_r6_unmanaged_hist',
+          text: '用户主动记住的一条独立事实',
+        })
+        expect(rem.saved).toBe(true)
+
+        const reqBeforeHistDream = host.capturedRequests.length
+        await mem.runDreaming({ agentId: 'liora' })
+        const dreamPayload = JSON.stringify(host.capturedRequests.slice(reqBeforeHistDream))
+        expect(dreamPayload).not.toContain('UNMANAGED_PRE_MEMORY_SECRET_R6')
+
+        // Step 3: Live `s_`-prefixed session -> single `runDreaming` sends it ONCE (no duplicate live+cold)
+        const livePrefixed = await host.ctx.agents.create({
+          sessionId: 's_r6_live_dedupe' as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await runCompletedTurn(livePrefixed.agent, 'LIVE_PREFIXED_SINGLE_DREAM_99 偏好深灰玻璃', host.capturedRequests)
+        const reqBeforeLiveDream = host.capturedRequests.length
+        await mem.runDreaming({ agentId: 'liora' })
+        const organizerCalls = host.capturedRequests.slice(reqBeforeLiveDream)
+        const matchingCalls = organizerCalls.filter(r =>
+          JSON.stringify(r).includes('LIVE_PREFIXED_SINGLE_DREAM_99'),
+        )
+        expect(matchingCalls).toHaveLength(1)
+        await livePrefixed.dispose()
+      } finally {
+        await host.dispose()
+      }
+    }
+  })
+
+  it('UX4-R6-P1-05 & P1-06: supports per-member group recall + cold group envelope incognito, and blocks sync cold lock bypass & degraded sessionQuery', async () => {
+    const root = makeSandbox('r6-p1-05-06')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const fillers = [
+        '- 习惯一：晨间咖啡 <!-- id:m_f8000001 since:2026-12-20 src:manual -->',
+        '- 习惯二：暖色护眼 <!-- id:m_f8000002 since:2026-12-20 src:manual -->',
+        '- 习惯三：雨声白噪 <!-- id:m_f8000003 since:2026-12-20 src:manual -->',
+        '- 习惯四：线性轴体 <!-- id:m_f8000004 since:2026-12-20 src:manual -->',
+      ]
+      writeFileSync(
+        clairPaths.itemFiles.facts_and_prefs,
+        [
+          '# Facts & Preferences',
+          ...fillers,
+          '- 银月星图归属 CLAIR_GROUP_RECALL_R6 <!-- id:m_6e000001 since:2026-12-20 src:manual -->',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      await mem.reconcileAgentIndex('clair')
+
+      // R6-P1-05A: Normal group session allows non-default member `clair` to recall private facts, rejects non-member `other`
+      const groupNormal = await host.ctx.sessions.create('s_r6_group_normal' as never)
+      appendPluginRecord(groupNormal, 'plugin:apsis-group-chat/session', {
+        members: ['liora', 'clair'],
+      })
+      const clairRecall = await mem.searchMemory({
+        sessionId: 's_r6_group_normal',
+        agentId: 'clair',
+        query: '银月星图',
+        bypassGreetingShortCircuit: true,
+      })
+      expect(clairRecall.hits.some(h => h.textPreview.includes('CLAIR_GROUP_RECALL_R6'))).toBe(true)
+      await expect(
+        mem.searchMemory({
+          sessionId: 's_r6_group_normal',
+          agentId: 'other',
+          query: '银月星图',
+          bypassGreetingShortCircuit: true,
+        }),
+      ).rejects.toThrow(/not a member/u)
+
+      // R6-P1-05B: Cold group session with ONLY envelope `memoryMode: 'incognito'` blocks `searchMemory`
+      const groupIncog = await host.ctx.agents.create({
+        sessionId: 's_r6_group_env_incog' as never,
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      appendPluginRecord(groupIncog.agent.session, 'plugin:apsis-group-chat/session', {
+        members: ['liora', 'clair'],
+        memoryMode: 'incognito',
+      } as never)
+      await sleep(30)
+      await groupIncog.dispose()
+      await sleep(30)
+
+      await expect(
+        mem.searchMemory({
+          sessionId: 's_r6_group_env_incog',
+          agentId: 'clair',
+          query: '银月星图',
+          bypassGreetingShortCircuit: true,
+        }),
+      ).rejects.toThrow(/incognito/u)
+
+      // R6-P1-06A: Sync `bindSessionToAgent` / `setSessionMode` reject unverified cold string IDs on persisted host
+      const coldBlank = await host.ctx.agents.create({
+        sessionId: 's_r6_sync_cold_guard' as never,
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      await sleep(30)
+      await coldBlank.dispose()
+      await sleep(30)
+      expect(() => mem.bindSessionToAgent('s_r6_sync_cold_guard', 'clair')).toThrow(
+        SessionModeLockedError,
+      )
+      expect(() => mem.setSessionMode('s_r6_sync_cold_guard', 'incognito')).toThrow(
+        SessionModeLockedError,
+      )
+
+      // R6-P1-06B: Degraded `sessionQuery` (both inspectSession & observeSession unavailable) fails closed on HTTP cold mutations & rememberItem
+      const origQuery = host.ctx.sessionQuery as unknown as Record<string, unknown>
+      const savedInspect = origQuery.inspectSession
+      const savedObserve = origQuery.observeSession
+      origQuery.inspectSession = undefined
+      origQuery.observeSession = undefined
+      try {
+        expect(
+          (await host.postAction({ action: 'set_session_mode', sessionId: 's_r6_sync_cold_guard', mode: 'incognito' })).status,
+        ).toBe(409)
+        expect(
+          (await host.postAction({ action: 'bind_session_agent', sessionId: 's_r6_sync_cold_guard', agentId: 'clair' })).status,
+        ).toBe(409)
+        const degRem = await mem.rememberItem({
+          sessionId: 's_r6_sync_cold_guard',
+          text: '降级查询不可盲写',
+        })
+        expect(degRem.saved).toBe(false)
+        expect(degRem.blockedByMode).toBe('agent_mismatch')
+      } finally {
+        origQuery.inspectSession = savedInspect
+        origQuery.observeSession = savedObserve
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R6-P2: prevents pending blanks from starving Dreaming, keeps pre-assembled preview aligned with Turn 1 after rememberItem, and fails closed on ABA retry exhaustion', async () => {
+    const root = makeSandbox('r6-p2')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const otherPaths = mem.topology.ensureAgentScaffold('other')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R6_P2_INITIAL_CORE\n', 'utf8')
+      writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- R6_P2_CLAIR_CORE\n', 'utf8')
+      writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- R6_P2_OTHER_CORE\n', 'utf8')
+
+      // R6-P2-02: Blank session pre-assembles `systemPrompt` -> `rememberItem()` updates CORE -> Turn 1 & committed snapshot match preview!
+      {
+        const sid = 's_r6_p2_preassemble_remember'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await host.ctx.systemPrompt.assemble({
+          session: created.agent.session,
+          agent: created.agent,
+        } as never)
+
+        const rem = await mem.rememberItem({
+          agentId: 'liora',
+          text: 'R6_P2_FRESH_REMEMBERED_FACT 偏好柔和低对比玻璃',
+        })
+        expect(rem.saved).toBe(true)
+
+        const preview = await mem.getSessionOpeningMemory(sid)
+        expect(preview.coreMarkdown).toContain('R6_P2_FRESH_REMEMBERED_FACT')
+
+        const reqBefore = host.capturedRequests.length
+        await runCompletedTurn(created.agent, '检查首轮是否拿到最新核心记忆', host.capturedRequests)
+        const sentPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
+        expect(sentPayload).toContain('R6_P2_FRESH_REMEMBERED_FACT')
+
+        const postSnap = await mem.getSessionOpeningMemory(sid)
+        expect(postSnap.status).toBe('committed')
+        expect(postSnap.coreMarkdown).toContain('R6_P2_FRESH_REMEMBERED_FACT')
+        await created.dispose()
+      }
+
+      // R6-P2-03: 3 consecutive ABA mutations exhaust retries -> fail closed (empty committed, never stale `other-CORE`)
+      {
+        const sid = 's_r6_p2_aba_exhaust'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        mem.bindSessionToAgent(created.agent.session, 'other')
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        let callNum = 0
+        let inMutation = false
+        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+          async (id, read) => {
+            const snap = await origInspect(id, read)
+            if (!inMutation && String(id).includes('r6_p2_aba_exhaust') && callNum < 3) {
+              callNum += 1
+              inMutation = true
+              try {
+                const nextAgent = callNum % 2 === 1 ? 'clair' : 'liora'
+                await host.postAction({
+                  action: 'bind_session_agent',
+                  sessionId: sid,
+                  agentId: nextAgent,
+                })
+              } finally {
+                inMutation = false
+              }
+            }
+            return snap
+          }
+        try {
+          const exhaustedSnap = await mem.getSessionOpeningMemory(sid)
+          expect(exhaustedSnap.status).toBe('committed')
+          expect(exhaustedSnap.coreMarkdown).toBe('')
+        } finally {
+          ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+            origInspect
+        }
+      }
+
+      // R6-P2-01: 40 pending blank cold sessions MUST NOT starve 1 older ready cold session during Dreaming
+      {
+        const readySess = await host.ctx.agents.create({
+          sessionId: 's_r6_p2_older_ready' as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await runCompletedTurn(readySess.agent, 'R6_OLDER_READY_SESSION_TEXT 必须被首轮扫描到', host.capturedRequests)
+        await readySess.dispose()
+        await sleep(20)
+
+        // Add 40 newer pending-sync blank cold entries into lineage
+        const ledger = JSON.parse(readFileSync(mem.topology.sessionLineageFile, 'utf8')) as {
+          sessions: Record<string, Record<string, unknown>>
+        }
+        const baseTs = Date.now() + 10_000
+        for (let i = 0; i < 40; i += 1) {
+          ledger.sessions[`r6_pending_blank_${String(i)}`] = {
+            origin: 'foreground',
+            agentId: 'liora',
+            mode: 'write',
+            pendingModeSyncToLog: true,
+            updatedAt: baseTs + i,
+          }
+        }
+        writeFileSync(mem.topology.sessionLineageFile, JSON.stringify(ledger, null, 2), 'utf8')
+
+        const reqBefore = host.capturedRequests.length
+        await mem.runDreaming({ agentId: 'liora' })
+        const dreamPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
+        expect(dreamPayload).toContain('R6_OLDER_READY_SESSION_TEXT')
       }
     } finally {
       await host.dispose()

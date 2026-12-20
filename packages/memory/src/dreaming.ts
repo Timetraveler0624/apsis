@@ -425,12 +425,24 @@ export function previewDreamingActionability(options: {
   let llmRequiredSessions = 0
   let zeroLlmWatermarkSessions = 0
 
+  const readSessionWatermark = (
+    state: PersistedDreamingState,
+    rawId: string,
+  ): number => {
+    const clean = rawId.trim().replace(/^s_/, '')
+    return Math.max(
+      state.sessions[rawId]?.dreamedUpToSeq ?? 0,
+      clean ? (state.sessions[clean]?.dreamedUpToSeq ?? 0) : 0,
+      clean ? (state.sessions[`s_${clean}`]?.dreamedUpToSeq ?? 0) : 0,
+    )
+  }
+
   for (let i = options.sessions.length - 1; i >= 0; i -= 1) {
     if (selectedCount >= maxSessions) break
     const s = options.sessions[i]!
     const effectiveCeiling =
       s.maxEventSeq !== undefined ? Math.min(s.currentSeq, s.maxEventSeq) : s.currentSeq
-    const prevWatermark = options.persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0
+    const prevWatermark = readSessionWatermark(options.persistedState, s.sessionId)
     if (effectiveCeiling <= prevWatermark) continue
 
     const extracted = extractAuthenticIncrementalTurns({
@@ -447,7 +459,11 @@ export function previewDreamingActionability(options: {
       continue
     }
     if (options.respectFailureBackoff) {
-      const failRec = options.persistedState.failedAttempts?.[s.sessionId]
+      const cleanId = s.sessionId.trim().replace(/^s_/, '')
+      const failRec =
+        options.persistedState.failedAttempts?.[s.sessionId] ??
+        (cleanId ? options.persistedState.failedAttempts?.[cleanId] : undefined) ??
+        (cleanId ? options.persistedState.failedAttempts?.[`s_${cleanId}`] : undefined)
       const actionableCeiling = computeActionableClosedTurnSeq(extracted, effectiveCeiling)
       if (
         failRec &&
@@ -1930,11 +1946,19 @@ export async function runIncrementalDreaming(
   ]
 
   const nowAtStart = Date.now()
+  const readPersistedWatermark = (rawId: string): number => {
+    const clean = rawId.trim().replace(/^s_/, '')
+    return Math.max(
+      persistedState.sessions[rawId]?.dreamedUpToSeq ?? 0,
+      clean ? (persistedState.sessions[clean]?.dreamedUpToSeq ?? 0) : 0,
+      clean ? (persistedState.sessions[`s_${clean}`]?.dreamedUpToSeq ?? 0) : 0,
+    )
+  }
   // Filter sessions that have new events past `dreamedUpToSeq` (honoring `maxEventSeq` readonly boundary)
   const eligibleDirtySessions = options.sessions.filter(s => {
     const effectiveCeiling =
       s.maxEventSeq !== undefined ? Math.min(s.currentSeq, s.maxEventSeq) : s.currentSeq
-    const prevWatermark = persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0
+    const prevWatermark = readPersistedWatermark(s.sessionId)
     return effectiveCeiling > prevWatermark
   })
 
@@ -1952,7 +1976,7 @@ export async function runIncrementalDreaming(
     const s = eligibleDirtySessions[i]!
     const effectiveSessionCeiling =
       s.maxEventSeq !== undefined ? Math.min(s.currentSeq, s.maxEventSeq) : s.currentSeq
-    const prevWatermark = persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0
+    const prevWatermark = readPersistedWatermark(s.sessionId)
     const extracted = extractAuthenticIncrementalTurns({
       events: s.events,
       messages: s.messages,
@@ -1968,7 +1992,11 @@ export async function runIncrementalDreaming(
       continue
     }
     if (options.respectFailureBackoff) {
-      const failRec = persistedState.failedAttempts?.[s.sessionId]
+      const cleanId = s.sessionId.trim().replace(/^s_/, '')
+      const failRec =
+        persistedState.failedAttempts?.[s.sessionId] ??
+        (cleanId ? persistedState.failedAttempts?.[cleanId] : undefined) ??
+        (cleanId ? persistedState.failedAttempts?.[`s_${cleanId}`] : undefined)
       const actionableCeiling = computeActionableClosedTurnSeq(extracted, effectiveSessionCeiling)
       if (failRec && failRec.lastFailedSeq >= actionableCeiling) {
         // 3 consecutive malformed JSON failures at the same actionable closed-turn seq -> dead-letter until new closed turns arrive (`CR-P2-04`, `P2-01`)

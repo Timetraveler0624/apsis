@@ -1622,7 +1622,13 @@ export function upsertSessionLineageEntry(
   const sid = rawSessionId.trim().replace(/^s_/, '')
   if (!sid) return loadSessionLineageLedger(lineageFilePath)
   const current = loadSessionLineageLedger(lineageFilePath)
-  const prev = current.sessions[sid]
+  const legacyPrefixedKey = `s_${sid}`
+  const hasLegacyDuplicate = Object.prototype.hasOwnProperty.call(
+    current.sessions,
+    legacyPrefixedKey,
+  )
+  const prev =
+    current.sessions[sid] ?? (hasLegacyDuplicate ? current.sessions[legacyPrefixedKey] : undefined)
   const definedPatch = Object.fromEntries(
     Object.entries(patch).filter(([, v]) => v !== undefined),
   ) as Partial<Omit<PersistedSessionLineageEntry, 'updatedAt'>>
@@ -1658,13 +1664,17 @@ export function upsertSessionLineageEntry(
       JSON.stringify(nextEntry.disabledSeqRanges ?? null) &&
     JSON.stringify(prev.pendingDelete ?? null) === JSON.stringify(nextEntry.pendingDelete ?? null)
 
-  if (unchanged) return current
+  if (unchanged && !hasLegacyDuplicate) return current
 
+  const nextSessions: Record<string, PersistedSessionLineageEntry> = {
+    ...current.sessions,
+  }
+  if (hasLegacyDuplicate) {
+    delete nextSessions[legacyPrefixedKey]
+  }
+  nextSessions[sid] = nextEntry
   const nextLedger: PersistedSessionLineageLedger = {
-    sessions: {
-      ...current.sessions,
-      [sid]: nextEntry,
-    },
+    sessions: nextSessions,
   }
   saveSessionLineageLedger(lineageFilePath, nextLedger)
   return nextLedger

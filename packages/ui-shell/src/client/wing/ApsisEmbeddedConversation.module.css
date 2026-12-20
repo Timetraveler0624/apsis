@@ -18,6 +18,20 @@
     background: transparent;
   }
 
+  /* Match main-chat composer seat veil (`host-overrides.css` Rule 2a): smoothly fade out and
+     obscure scrolled transcript prose behind the translucent floating InputBar & footer telemetry. */
+  .root :global([data-content-phase='active'] [data-composer-seat])::before {
+    content: '';
+    position: absolute;
+    top: calc(var(--apsis-composer-seat-fade-h) * -1);
+    bottom: 0;
+    left: 0;
+    right: 0;
+    background: var(--apsis-composer-seat-veil);
+    z-index: -2;
+    pointer-events: none;
+  }
+
   /* In embedded views (rightbar /btw & Atlas floating windows), omit the outer edge turn rail so prose gets full width. */
   .root :global([data-chat-turn-rail]) {
     display: none;

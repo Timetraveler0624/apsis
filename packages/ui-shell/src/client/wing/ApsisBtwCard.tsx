@@ -835,7 +835,10 @@ export interface ApsisBtwFloatingOverlayProps {
   readonly parentSessionBlank?: boolean
   readonly parentIneligibleReason?: 'blank' | 'subagent' | 'group' | null
   readonly btwClient: ApsisBtwClientLike | undefined
-  readonly renderEmbeddedBranchConversation?: (branchSessionId: string) => ReactNode
+  readonly renderEmbeddedBranchConversation?: (
+    branchSessionId: string,
+    branch?: ApsisBtwBranchViewLike,
+  ) => ReactNode
   readonly onOpenPromotedSession?: (sessionId: string) => void | Promise<void>
   readonly t?: ShellTranslate
 }
@@ -1238,7 +1241,7 @@ export function ApsisBtwFloatingOverlay({
 
   const embeddedConversationNode =
     useEmbeddedForActive && activeBranchId && renderEmbeddedBranchConversation
-      ? renderEmbeddedBranchConversation(activeBranchId)
+      ? renderEmbeddedBranchConversation(activeBranchId, activeBranch ?? undefined)
       : undefined
 
   return (

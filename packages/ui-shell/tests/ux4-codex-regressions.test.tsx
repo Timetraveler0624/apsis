@@ -42,7 +42,11 @@ import {
   useAtlasEmbeddedSessionObserver,
   useAtlasLiveSession,
 } from '../src/client/atlas/atlasSessionBridge.js'
-import { ApsisEmbeddedConversation, markInheritedBtwFlowNodes } from '../src/client/wing/ApsisEmbeddedConversation.js'
+import {
+  ApsisEmbeddedConversation,
+  ApsisEmbeddedConversationSlotPanel,
+  markInheritedBtwFlowNodes,
+} from '../src/client/wing/ApsisEmbeddedConversation.js'
 import { ApsisBtwCard, ApsisBtwFloatingOverlay } from '../src/client/wing/ApsisBtwCard.js'
 import { ApsisConversationWing } from '../src/client/wing/ApsisConversationWing.js'
 import { ApsisRightbarGuide } from '../src/client/wing/ApsisRightbarGuide.js'
@@ -167,6 +171,9 @@ function createInteractiveDom() {
 
     get parentElement(): FakeElement | null {
       return this.parentNode instanceof FakeElement ? this.parentNode : null
+    }
+    get children(): FakeElement[] {
+      return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement)
     }
     get firstChild(): FakeNode | null {
       return this.childNodes[0] ?? null
@@ -3448,5 +3455,184 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
         artCtrl.dispose()
       }
     })
+  })
+
+  it('UX4-R2 Real-Device #1 & #2: isolates /btw inherited turns by anchorSeq on DSH 0.2.2-rc.3 (no divider) and applies embedded composer scroll veil', async () => {
+    // 1. DSH 0.2.2-rc.3 has NO `[data-chat-flow-kind="inherited-history"]` divider node;
+    //    `ApsisEmbeddedConversationSlotPanel` must isolate inherited `ChatNodeSeat` & `ChatGroupSeat`
+    //    rows using `useChat` `anchorSeq < cutoffSeq` (and `session/end-seed` fallback), setting both
+    //    `data-apsis-btw-inherited="true"` and `hidden` while preserving DSH's own `hidden` rows.
+    const nodesMap = new Map<string, { readonly key: string; readonly anchorSeq: number }>([
+      ['n_parent_u1', { key: 'n_parent_u1', anchorSeq: 1200 }],
+      ['n_parent_a1', { key: 'n_parent_a1', anchorSeq: 1210 }],
+      ['n_parent_step1', { key: 'n_parent_step1', anchorSeq: 1235 }],
+      ['n_parent_abort', { key: 'n_parent_abort', anchorSeq: 1237 }],
+      ['n_btw_u1', { key: 'n_btw_u1', anchorSeq: 1247 }],
+      ['n_btw_step1', { key: 'n_btw_step1', anchorSeq: 1248 }],
+      ['n_btw_a1', { key: 'n_btw_a1', anchorSeq: 1250 }],
+      ['n_btw_hidden_proc', { key: 'n_btw_hidden_proc', anchorSeq: 1251 }],
+    ])
+    const order = Array.from(nodesMap.keys())
+    const groupsMap = new Map<string, { readonly members: readonly { readonly key: string }[] }>([
+      ['g_parent_proc', { members: [{ key: 'n_parent_step1' }] }],
+      ['g_btw_proc', { members: [{ key: 'n_btw_step1' }] }],
+    ])
+    const groupedChat = {
+      entries: [
+        { kind: 'node' as const, key: 'n_parent_u1' },
+        { kind: 'node' as const, key: 'n_parent_a1' },
+        { kind: 'group' as const, key: 'g_parent_proc' },
+        { kind: 'node' as const, key: 'n_parent_abort' },
+        { kind: 'node' as const, key: 'n_btw_u1' },
+        { kind: 'group' as const, key: 'g_btw_proc' },
+        { kind: 'node' as const, key: 'n_btw_a1' },
+        { kind: 'node' as const, key: 'n_btw_hidden_proc' },
+      ],
+      groups: groupsMap,
+    }
+
+    const renderFakeFlow = () =>
+      createElement(
+        'div',
+        { 'data-content-phase': 'active' },
+        createElement(
+          'div',
+          { 'data-chat-flow': '' },
+          createElement(
+            'div',
+            { 'data-slot': 'conversation.chat.flow' },
+            createElement('div', { 'data-chat-node-key': 'n_parent_u1', 'data-chat-flow-key': 'n_parent_u1' }, 'Parent Q'),
+            createElement('div', { 'data-chat-node-key': 'n_parent_a1', 'data-chat-flow-key': 'n_parent_a1' }, 'Parent A'),
+            createElement(
+              'div',
+              { 'data-chat-group-key': 'g_parent_proc', 'data-chat-flow-key': 'g_parent_proc' },
+              createElement('div', { 'data-chat-node-key': 'n_parent_step1' }, 'Parent Step'),
+            ),
+            createElement('div', { 'data-chat-node-key': 'n_parent_abort', 'data-chat-flow-key': 'n_parent_abort' }, 'Aborted'),
+            createElement('div', { 'data-chat-node-key': 'n_btw_u1', 'data-chat-flow-key': 'n_btw_u1' }, 'BTW Q'),
+            createElement(
+              'div',
+              { 'data-chat-group-key': 'g_btw_proc', 'data-chat-flow-key': 'g_btw_proc' },
+              createElement('div', { 'data-chat-node-key': 'n_btw_step1' }, 'BTW Step'),
+            ),
+            createElement('div', { 'data-chat-node-key': 'n_btw_a1', 'data-chat-flow-key': 'n_btw_a1' }, 'BTW A'),
+            createElement(
+              'div',
+              { 'data-chat-node-key': 'n_btw_hidden_proc', 'data-chat-flow-key': 'n_btw_hidden_proc', hidden: true },
+              'DSH collapsed',
+            ),
+          ),
+        ),
+      )
+
+    const renderSlotPanel = () =>
+      createElement(ApsisEmbeddedConversationSlotPanel, {
+        sessionId: 's_btw_rc3',
+        useSession: sel => sel({ blank: false, awaitingFirstTurn: false, running: false, openState: 'open' }),
+        useConversation: sel =>
+          sel({
+            activeTargets: { size: 1 },
+            views: { grouped: view => (view === 'chat' ? groupedChat : undefined) },
+          }),
+        useChat: sel => sel({ order, nodes: nodesMap }),
+        renderFactorySlot: () => renderFakeFlow(),
+      })
+
+    const sessionsList = createMutableStore({
+      byId: { s_btw_rc3: { id: 's_btw_rc3', blank: false } },
+      ids: ['s_btw_rc3'],
+      phase: 'ready',
+    })
+    const eventSource = createMutableStore<{
+      readonly entries: readonly { readonly event: Record<string, unknown> }[]
+    }>({
+      entries: [
+        { event: { type: 'turn/end', seq: 1237, data: {} } },
+        { event: { type: 'session/end-seed', seq: 1238, data: { inherited: true } } },
+        { event: { type: 'user/message', seq: 1247, data: {} } },
+      ],
+    })
+    const release = vi.fn()
+    const sessionsService = {
+      list: sessionsList,
+      retain: () => ({ sessionId: 's_btw_rc3', release }),
+      binding: (id: string) => (id === 's_btw_rc3' ? { eventSource } : undefined),
+    }
+    const ctx: ApsisServiceLookupLike = {
+      get: key => (key === 'sessions' ? sessionsService : undefined),
+    }
+    const PassthroughSessionProvider = ({ children }: { readonly children?: unknown }) =>
+      createElement('div', { 'data-test-session-provider': 'true' }, children as never)
+
+    await withDom(async ({ container, root }) => {
+      // Case A: explicit `inheritedCutoffSeq={1238}` (`branch.inheritedEventCount`)
+      await act(async () => {
+        root.render(
+          createElement(ApsisEmbeddedConversation, {
+            ctx,
+            sessionId: 's_btw_rc3',
+            source: 'apsisBtw',
+            SessionProvider: PassthroughSessionProvider as never,
+            renderConversationSlot: renderSlotPanel,
+            hideInheritedHistory: true,
+            inheritedCutoffSeq: 1238,
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const rootEl = container.querySelector('[data-apsis-btw-embedded="true"]')
+      expect(rootEl?.getAttribute('data-apsis-btw-reached-fork')).toBe('true')
+
+      for (const inheritedKey of ['n_parent_u1', 'n_parent_a1', 'g_parent_proc', 'n_parent_abort']) {
+        const el = container.querySelector(`[data-chat-flow-key="${inheritedKey}"]`)
+        expect(el?.getAttribute('data-apsis-btw-inherited'), `expected ${inheritedKey} hidden`).toBe('true')
+        expect(el?.hasAttribute('hidden'), `expected ${inheritedKey} [hidden]`).toBe(true)
+      }
+      for (const localKey of ['n_btw_u1', 'g_btw_proc', 'n_btw_a1']) {
+        const el = container.querySelector(`[data-chat-flow-key="${localKey}"]`)
+        expect(el?.hasAttribute('data-apsis-btw-inherited'), `expected ${localKey} visible`).toBe(false)
+        expect(el?.hasAttribute('hidden'), `expected ${localKey} not hidden`).toBe(false)
+      }
+      // Pre-existing DSH `hidden` on a local node MUST NEVER be stripped.
+      const dshHiddenLocal = container.querySelector('[data-chat-flow-key="n_btw_hidden_proc"]')
+      expect(dshHiddenLocal?.hasAttribute('data-apsis-btw-inherited')).toBe(false)
+      expect(dshHiddenLocal?.hasAttribute('hidden')).toBe(true)
+
+      // Case B: omitted `inheritedCutoffSeq` falls back cleanly to `session/end-seed { inherited: true }`
+      await act(async () => {
+        root.render(
+          createElement(ApsisEmbeddedConversation, {
+            ctx,
+            sessionId: 's_btw_rc3',
+            source: 'apsisBtw',
+            SessionProvider: PassthroughSessionProvider as never,
+            renderConversationSlot: renderSlotPanel,
+            hideInheritedHistory: true,
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-chat-flow-key="n_parent_abort"]')?.getAttribute('data-apsis-btw-inherited')).toBe('true')
+      expect(container.querySelector('[data-chat-flow-key="n_btw_u1"]')?.hasAttribute('data-apsis-btw-inherited')).toBe(false)
+    })
+
+    // 2. Verify embedded & rightbar subagent composer seat veil CSS matches main chat (prevents scroll text bleed)
+    const embeddedCss = readFileSync(
+      resolve(__dirname, '../src/client/wing/ApsisEmbeddedConversation.module.css'),
+      'utf8',
+    )
+    expect(embeddedCss).toContain("[data-content-phase='active'] [data-composer-seat])::before")
+    expect(embeddedCss).toContain('var(--apsis-composer-seat-veil)')
+
+    const hostOverridesCss = readFileSync(
+      resolve(__dirname, '../src/client/theme/host-overrides.css'),
+      'utf8',
+    )
+    expect(hostOverridesCss).toContain(
+      "[data-apsis-root-shell] [data-sidebar-chat] [data-content-phase='active'] [data-composer-seat]::before",
+    )
   })
 })

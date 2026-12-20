@@ -317,7 +317,7 @@ export function createBtwTabController(
       if (!SessionProvider || typeof renderSlot !== 'function' || !hasRetain) {
         return undefined
       }
-      return (branchSessionId: string): ReactNode =>
+      return (branchSessionId: string, branch?: { readonly inheritedEventCount?: number }): ReactNode =>
         createElement(ApsisEmbeddedConversation, {
           key: branchSessionId,
           ctx,
@@ -326,6 +326,9 @@ export function createBtwTabController(
           SessionProvider,
           renderConversationSlot: () => renderSlot(APSIS_BTW_CONVERSATION_SLOT_NAME, {}),
           hideInheritedHistory: true,
+          ...(typeof branch?.inheritedEventCount === 'number'
+            ? { inheritedCutoffSeq: branch.inheritedEventCount }
+            : {}),
           t,
         })
     }, [SessionProvider, renderSlot, hasRetain, t])

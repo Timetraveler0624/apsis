@@ -62,6 +62,23 @@ export interface EmbeddedSessionsServiceLike {
   refresh?(): Promise<void>
 }
 
+export interface EmbeddedChatSnapshotLike {
+  readonly order?: readonly string[]
+  readonly nodes?: {
+    get?(key: string): { readonly key?: string; readonly anchorSeq?: number } | undefined
+  }
+}
+
+export interface EmbeddedConversationGroupedViewLike {
+  readonly entries?: readonly { readonly kind: 'node' | 'group'; readonly key: string }[]
+  readonly groups?: {
+    get?(key: string): { readonly members?: readonly { readonly key: string }[] } | undefined
+  }
+  groupSource?(key: string): {
+    getSnapshot?(): { readonly members?: readonly { readonly key: string }[] } | undefined
+  } | undefined
+}
+
 export interface EmbeddedConversationSlotRuntimeProps {
   readonly sessionId?: string
   readonly useSession?: <R>(
@@ -74,14 +91,35 @@ export interface EmbeddedConversationSlotRuntimeProps {
     }) => R,
   ) => R
   readonly useConversation?: <R>(
-    selector: (snapshot: { readonly activeTargets?: { readonly size?: number } }) => R,
+    selector: (snapshot: {
+      readonly activeTargets?: { readonly size?: number }
+      readonly views?: {
+        grouped?(view: string): EmbeddedConversationGroupedViewLike | undefined
+      }
+    }) => R,
   ) => R
+  readonly useChat?: <R>(selector: (snapshot: EmbeddedChatSnapshotLike) => R) => R
   readonly renderFactorySlot?: (
     name: string,
     ownerProps: Readonly<Record<string, unknown>>,
     overrides?: { readonly slots?: Readonly<Record<string, unknown>> },
   ) => ReactNode
 }
+
+interface BtwIsolationBridgeValue {
+  readonly sessionId: string
+  readonly hideInheritedHistory: boolean
+  readonly cutoffSeq: number
+  readonly resolveFallbackCutoffSeq: () => number
+  readonly onInheritedKeysChange: (
+    sessionId: string,
+    keys: ReadonlySet<string>,
+    reachedFork: boolean,
+  ) => void
+}
+
+const ApsisBtwIsolationContext = createContext<BtwIsolationBridgeValue | null>(null)
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>()
 
 interface EmbeddedConversationViewsProps {
   readonly renderSlot: (name: string, ownerProps: Readonly<Record<string, unknown>>) => ReactNode
@@ -103,11 +141,78 @@ export const ApsisEmbeddedConversationSlotPanel = memo(function ApsisEmbeddedCon
   props: EmbeddedConversationSlotRuntimeProps,
 ): ReactNode {
   const session = props.useSession ? props.useSession(value => value) : undefined
-  const conversation = props.useConversation ? props.useConversation(value => value) : undefined
+  const activeTargetsSize = props.useConversation
+    ? props.useConversation(value => value?.activeTargets?.size ?? 0)
+    : 0
+  const chatOrder = props.useChat ? props.useChat(value => value?.order) : undefined
+  const chatNodes = props.useChat ? props.useChat(value => value?.nodes) : undefined
+  const groupedChat = props.useConversation
+    ? props.useConversation(value => value?.views?.grouped?.('chat'))
+    : undefined
+  const isolation = useContext(ApsisBtwIsolationContext)
+
+  // Derive exact inherited ChatNode & ChatGroup keys from `anchorSeq < cutoffSeq` so `/btw`
+  // isolation works identically on DSH 0.2.2-rc.3 (which does not emit an `inherited-history`
+  // divider node) as well as future DSH versions.
+  const isolationReport = useMemo(() => {
+    if (!isolation?.hideInheritedHistory) {
+      return { keys: EMPTY_STRING_SET, reachedFork: false }
+    }
+    const cutoff = Math.max(isolation.cutoffSeq, isolation.resolveFallbackCutoffSeq())
+    if (cutoff <= 0) {
+      return { keys: EMPTY_STRING_SET, reachedFork: false }
+    }
+    const inheritedKeys = new Set<string>()
+    let reachedFork = false
+    if (Array.isArray(chatOrder) && chatNodes && typeof chatNodes.get === 'function') {
+      for (const key of chatOrder) {
+        const node = chatNodes.get(key)
+        if (node && typeof node.anchorSeq === 'number' && node.anchorSeq < cutoff) {
+          inheritedKeys.add(key)
+          reachedFork = true
+        }
+      }
+    }
+    if (groupedChat && Array.isArray(groupedChat.entries)) {
+      for (const entry of groupedChat.entries) {
+        if (entry.kind !== 'group') continue
+        const group =
+          groupedChat.groups?.get?.(entry.key) ??
+          groupedChat.groupSource?.(entry.key)?.getSnapshot?.()
+        const members = group?.members
+        if (!Array.isArray(members) || members.length === 0) continue
+        let allInherited = true
+        for (const member of members) {
+          if (!inheritedKeys.has(member.key)) {
+            const node = chatNodes?.get?.(member.key)
+            if (!node || typeof node.anchorSeq !== 'number' || node.anchorSeq >= cutoff) {
+              allInherited = false
+              break
+            }
+          }
+        }
+        if (allInherited) {
+          inheritedKeys.add(entry.key)
+          reachedFork = true
+        }
+      }
+    }
+    return { keys: inheritedKeys, reachedFork }
+  }, [isolation, chatOrder, chatNodes, groupedChat])
+
+  useIsomorphicLayoutEffect(() => {
+    if (!isolation?.hideInheritedHistory) return
+    isolation.onInheritedKeysChange(
+      isolation.sessionId,
+      isolationReport.keys,
+      isolationReport.reachedFork,
+    )
+  }, [isolation, isolationReport])
+
   if (typeof props.renderFactorySlot !== 'function') return null
 
   const active =
-    (conversation?.activeTargets?.size ?? 0) > 0 ||
+    activeTargetsSize > 0 ||
     (!session?.blank && !session?.awaitingFirstTurn) ||
     Boolean(session?.running)
   const settling = !active && !session?.promptAttempted && session?.openState === 'loading'
@@ -154,16 +259,64 @@ function findCatalogSessionId(
   return null
 }
 
+function resolveSessionEndSeedCutoff(
+  ctx: ApsisServiceLookupLike | null | undefined,
+  sessionId: string,
+): number {
+  if (!ctx || typeof ctx.get !== 'function' || !sessionId) return 0
+  try {
+    const sessionsSvc = ctx.get('sessions') as
+      | {
+          binding?(id: string): {
+            readonly eventSource?: {
+              getSnapshot?(): {
+                readonly entries?: readonly { readonly event?: Record<string, unknown> }[]
+                readonly events?: readonly Record<string, unknown>[]
+              }
+            }
+          } | undefined
+        }
+      | undefined
+    const snap = sessionsSvc?.binding?.(sessionId)?.eventSource?.getSnapshot?.()
+    if (!snap || typeof snap !== 'object') return 0
+    const rawEvents: readonly Record<string, unknown>[] = Array.isArray(snap.entries)
+      ? snap.entries
+          .map(item => (item && typeof item === 'object' ? (item.event ?? item) : null))
+          .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === 'object'))
+      : Array.isArray(snap.events)
+        ? snap.events
+        : []
+    let cutoff = 0
+    for (let i = rawEvents.length - 1; i >= 0; i -= 1) {
+      const ev = rawEvents[i]
+      if (!ev || ev.type !== 'session/end-seed') continue
+      const data = ev.data as { readonly inherited?: unknown } | undefined
+      if (data?.inherited === true && typeof ev.seq === 'number' && Number.isFinite(ev.seq)) {
+        cutoff = Math.max(cutoff, Math.floor(ev.seq) + 1)
+        break
+      }
+    }
+    return cutoff
+  } catch {
+    return 0
+  }
+}
+
 /**
  * Pure DOM helper used by `/btw` embedded conversations (`hideInheritedHistory: true`):
  * locates the actual chat row container (supporting both DSH's nested
  * `[data-chat-flow] > [data-slot="conversation.chat.flow"]` wrapper and flat test DOM),
- * marks `[data-chat-flow-kind='inherited-history']` and every preceding sibling with
- * `data-apsis-btw-inherited="true"`, and sets `data-apsis-btw-reached-fork="true"` on `rootEl`
- * ONLY once the fork boundary is confirmed in DOM (so `[data-chat-history]` stays usable for
- * loading/retrying earlier turns of long `/btw` branches until the fork point is reached).
+ * marks inherited rows (matched EITHER by `inheritedKeys` from `useChat` `anchorSeq < cutoffSeq`
+ * for DSH 0.2.2-rc.3+ OR by `[data-chat-flow-kind='inherited-history']` divider for DSH 0.2.3+)
+ * with `data-apsis-btw-inherited="true"` and `hidden` (so DSH's `useChatScroll` also skips them),
+ * and sets `data-apsis-btw-reached-fork="true"` on `rootEl` ONLY once the fork boundary is
+ * confirmed (so `[data-chat-history]` stays usable for long `/btw` branches until fork cutoff).
  */
-export function markInheritedBtwFlowNodes(rootEl: Element | null | undefined): boolean {
+export function markInheritedBtwFlowNodes(
+  rootEl: Element | null | undefined,
+  inheritedKeys?: ReadonlySet<string>,
+  reachedForkFromModel = false,
+): boolean {
   if (!rootEl || typeof rootEl.querySelector !== 'function') return false
   const setReachedFork = (reached: boolean): void => {
     if (
@@ -184,8 +337,8 @@ export function markInheritedBtwFlowNodes(rootEl: Element | null | undefined): b
   }
   const flowEl = rootEl.querySelector('[data-chat-flow]')
   if (!flowEl) {
-    setReachedFork(false)
-    return false
+    setReachedFork(reachedForkFromModel)
+    return reachedForkFromModel
   }
   const flowDirectChildren = Array.from(flowEl.children)
   const slotContainer =
@@ -196,6 +349,10 @@ export function markInheritedBtwFlowNodes(rootEl: Element | null | undefined): b
     for (const directChild of flowDirectChildren) {
       if (directChild !== slotContainer && directChild.hasAttribute('data-apsis-btw-inherited')) {
         directChild.removeAttribute('data-apsis-btw-inherited')
+        if (directChild.hasAttribute('data-apsis-btw-set-hidden')) {
+          directChild.removeAttribute('hidden')
+          directChild.removeAttribute('data-apsis-btw-set-hidden')
+        }
       }
     }
   }
@@ -206,23 +363,55 @@ export function markInheritedBtwFlowNodes(rootEl: Element | null | undefined): b
       dividerIdx = i
     }
   }
+  const hasKeySet = Boolean(inheritedKeys && inheritedKeys.size > 0)
+  let matchedBySeq = false
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i]
     if (!child) continue
-    if (dividerIdx >= 0 && i <= dividerIdx) {
+    let isInherited = dividerIdx >= 0 && i <= dividerIdx
+    if (!isInherited && hasKeySet && inheritedKeys) {
+      const nodeKey = child.getAttribute('data-chat-node-key')
+      const groupKey = child.getAttribute('data-chat-group-key')
+      const flowKey = child.getAttribute('data-chat-flow-key')
+      if (
+        (nodeKey && inheritedKeys.has(nodeKey)) ||
+        (groupKey && inheritedKeys.has(groupKey)) ||
+        (flowKey && inheritedKeys.has(flowKey))
+      ) {
+        isInherited = true
+      } else if (groupKey && typeof child.querySelectorAll === 'function') {
+        const memberEls = Array.from(child.querySelectorAll('[data-chat-node-key]'))
+        if (
+          memberEls.length > 0 &&
+          memberEls.every(el => {
+            const k = el.getAttribute('data-chat-node-key')
+            return Boolean(k && inheritedKeys.has(k))
+          })
+        ) {
+          isInherited = true
+        }
+      }
+      if (isInherited) matchedBySeq = true
+    }
+    if (isInherited) {
       if (child.getAttribute('data-apsis-btw-inherited') !== 'true') {
         child.setAttribute('data-apsis-btw-inherited', 'true')
       }
+      if (!child.hasAttribute('hidden')) {
+        child.setAttribute('hidden', '')
+        child.setAttribute('data-apsis-btw-set-hidden', 'true')
+      }
     } else if (child.hasAttribute('data-apsis-btw-inherited')) {
       child.removeAttribute('data-apsis-btw-inherited')
+      if (child.hasAttribute('data-apsis-btw-set-hidden')) {
+        child.removeAttribute('hidden')
+        child.removeAttribute('data-apsis-btw-set-hidden')
+      }
     }
   }
-  if (dividerIdx >= 0) {
-    setReachedFork(true)
-    return true
-  }
-  setReachedFork(false)
-  return false
+  const reached = dividerIdx >= 0 || reachedForkFromModel || matchedBySeq
+  setReachedFork(reached)
+  return reached
 }
 
 export interface ApsisEmbeddedConversationProps {
@@ -232,8 +421,10 @@ export interface ApsisEmbeddedConversationProps {
   readonly source: string
   readonly SessionProvider: EmbeddedSessionProviderComponent
   readonly renderConversationSlot: () => ReactNode
-  /** When true (for `/btw` rightbar branches), hides inherited parent turns above the fork divider. */
+  /** When true (for `/btw` rightbar branches), hides inherited parent turns above the fork cutoff. */
   readonly hideInheritedHistory?: boolean
+  /** Number of leading events inherited from parent (`branch.inheritedEventCount`); all nodes at seq <= this count are hidden when `hideInheritedHistory` is true. */
+  readonly inheritedCutoffSeq?: number
   readonly className?: string
   readonly t?: ShellTranslate
 }
@@ -256,6 +447,7 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
   SessionProvider,
   renderConversationSlot,
   hideInheritedHistory = false,
+  inheritedCutoffSeq,
   className,
   t: providedT,
 }: ApsisEmbeddedConversationProps): ReactNode {
@@ -380,10 +572,79 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
     }
   }, [sessionId, catalogPresenceKey, resolvedCatalogId, retainFn, source, retrySeq])
 
-  // Local MutationObserver for `/btw` branches: hides inherited parent turns above the fork divider with zero global `:has()`.
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
+  const inheritedStateRef = useRef<{
+    readonly sessionId: string
+    readonly keys: ReadonlySet<string>
+    readonly reachedFork: boolean
+  }>({ sessionId, keys: EMPTY_STRING_SET, reachedFork: false })
+
+  // Local MutationObserver + model-driven sync for `/btw` branches: hides inherited parent turns
+  // strictly before the fork cutoff with zero global `:has()`.
+  const syncInheritedDom = useCallback((): void => {
+    const container = rootRef.current
+    if (!container || !hideInheritedHistory) return
+    const state = inheritedStateRef.current
+    const isCurrent = state.sessionId === sessionIdRef.current
+    markInheritedBtwFlowNodes(
+      container,
+      isCurrent ? state.keys : EMPTY_STRING_SET,
+      isCurrent ? state.reachedFork : false,
+    )
+  }, [hideInheritedHistory])
+
+  const handleInheritedKeysChange = useCallback(
+    (reportSessionId: string, keys: ReadonlySet<string>, reachedFork: boolean): void => {
+      if (reportSessionId !== sessionIdRef.current) return
+      inheritedStateRef.current = { sessionId: reportSessionId, keys, reachedFork }
+      syncInheritedDom()
+    },
+    [syncInheritedDom],
+  )
+
+  const resolveFallbackCutoffSeq = useCallback((): number => {
+    if (!hideInheritedHistory) return 0
+    return resolveSessionEndSeedCutoff(ctx, resolvedCatalogId || sessionId)
+  }, [hideInheritedHistory, ctx, resolvedCatalogId, sessionId])
+
+  // Compute authoritative inclusive start seq for local `/btw` events, matching
+  // `@apsis-ai/btw` `resolveLocalBranchStartSeq`: `inheritedEventCount` is the count of copied
+  // parent events (`seq 0..count-1`), and `session/end-seed { inherited: true }` advances the
+  // start to `endSeed.seq + 1`, so every inherited node satisfies `anchorSeq < cutoff`.
+  const effectiveCutoffSeq = useMemo(() => {
+    if (!hideInheritedHistory) return 0
+    const propCutoff =
+      typeof inheritedCutoffSeq === 'number' && Number.isFinite(inheritedCutoffSeq) && inheritedCutoffSeq > 0
+        ? Math.floor(inheritedCutoffSeq)
+        : 0
+    return Math.max(propCutoff, resolveFallbackCutoffSeq())
+  }, [hideInheritedHistory, inheritedCutoffSeq, resolveFallbackCutoffSeq, retained])
+
+  const isolationContextValue = useMemo<BtwIsolationBridgeValue | null>(
+    () =>
+      hideInheritedHistory
+        ? {
+            sessionId,
+            hideInheritedHistory: true,
+            cutoffSeq: effectiveCutoffSeq,
+            resolveFallbackCutoffSeq,
+            onInheritedKeysChange: handleInheritedKeysChange,
+          }
+        : null,
+    [
+      sessionId,
+      hideInheritedHistory,
+      effectiveCutoffSeq,
+      resolveFallbackCutoffSeq,
+      handleInheritedKeysChange,
+    ],
+  )
+
   useIsomorphicLayoutEffect(() => {
     const container = rootRef.current
     if (!hideInheritedHistory) {
+      inheritedStateRef.current = { sessionId, keys: EMPTY_STRING_SET, reachedFork: false }
       if (container?.hasAttribute('data-apsis-btw-reached-fork')) {
         container.removeAttribute('data-apsis-btw-reached-fork')
       }
@@ -391,23 +652,20 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
     }
     if (!container) return
 
-    const sync = (): void => {
-      markInheritedBtwFlowNodes(container)
-    }
-    sync()
+    syncInheritedDom()
 
     if (typeof MutationObserver !== 'function') return
-    const observer = new MutationObserver(sync)
+    const observer = new MutationObserver(syncInheritedDom)
     observer.observe(container, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['data-chat-flow-kind'],
+      attributeFilter: ['data-chat-flow-kind', 'data-chat-node-key', 'data-chat-group-key'],
     })
     return () => {
       observer.disconnect()
     }
-  }, [hideInheritedHistory, sessionId, retained])
+  }, [hideInheritedHistory, sessionId, retained, effectiveCutoffSeq, syncInheritedDom])
 
   const activeReference = retained && retained.sessionId === sessionId ? retained.ref : null
   const onSessionRef = useContext(ApsisEmbeddedSessionRefContext)
@@ -428,7 +686,9 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
       data-apsis-btw-embedded={hideInheritedHistory ? 'true' : undefined}
     >
       {activeReference ? (
-        <SessionProvider session={activeReference}>{renderConversationSlot()}</SessionProvider>
+        <ApsisBtwIsolationContext.Provider value={isolationContextValue}>
+          <SessionProvider session={activeReference}>{renderConversationSlot()}</SessionProvider>
+        </ApsisBtwIsolationContext.Provider>
       ) : retainError ? (
         <div className={styles.statusWrap} role="alert" data-apsis-embedded-error="true">
           <span>{retainError}</span>

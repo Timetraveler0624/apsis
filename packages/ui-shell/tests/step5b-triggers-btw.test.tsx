@@ -2667,19 +2667,19 @@ describe('UX-4C Docked /btw Rightbar Tab & Subagent Trigger Guard', () => {
 
     // 2. ApsisEmbeddedConversationSlotPanel always forces hero: false even on blank sessions.
     let capturedFactoryProps: Readonly<Record<string, unknown>> | null = null
-    const slotOutput = (ApsisEmbeddedConversationSlotPanel as unknown as {
-      type: (props: Record<string, unknown>) => unknown
-    }).type({
-      sessionId: 'btw_1',
-      useSession: (sel: (s: Record<string, unknown>) => unknown) =>
-        sel({ blank: true, awaitingFirstTurn: true, running: false, openState: 'open' }),
-      useConversation: (sel: (c: Record<string, unknown>) => unknown) =>
-        sel({ activeTargets: { size: 0 } }),
-      renderFactorySlot: (_name: string, ownerProps: Readonly<Record<string, unknown>>) => {
-        capturedFactoryProps = ownerProps
-        return 'rendered-embedded-chat'
-      },
-    })
+    const slotOutput = renderToStaticMarkup(
+      createElement(ApsisEmbeddedConversationSlotPanel, {
+        sessionId: 'btw_1',
+        useSession: (sel: (s: Record<string, unknown>) => unknown) =>
+          sel({ blank: true, awaitingFirstTurn: true, running: false, openState: 'open' }),
+        useConversation: (sel: (c: Record<string, unknown>) => unknown) =>
+          sel({ activeTargets: { size: 0 } }),
+        renderFactorySlot: (_name: string, ownerProps: Readonly<Record<string, unknown>>) => {
+          capturedFactoryProps = ownerProps
+          return 'rendered-embedded-chat'
+        },
+      }),
+    )
     expect(slotOutput).toBe('rendered-embedded-chat')
     expect(capturedFactoryProps).toEqual({ variant: 'embedded', phase: 'active', hero: false })
 

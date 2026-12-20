@@ -2405,6 +2405,18 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
   background: transparent;
 }
 
+[data-apsis-root-shell] [data-sidebar-chat] [data-content-phase='active'] [data-composer-seat]::before {
+  content: '';
+  position: absolute;
+  top: calc(var(--apsis-composer-seat-fade-h) * -1);
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: var(--apsis-composer-seat-veil);
+  z-index: -2;
+  pointer-events: none;
+}
+
 @container (max-width: 28.75rem) {
   [data-apsis-root-shell] [data-sidebar-chat] > * {
     --dsh-chat-content-width: 100%;

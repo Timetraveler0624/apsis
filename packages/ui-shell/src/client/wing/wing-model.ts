@@ -1804,26 +1804,9 @@ export function aggregateContextMediaWithMeta(
         : explicitAttachmentId
           ? `${item.mediaKind}:att:${explicitAttachmentId}`
           : `${eventSeed ?? 'extra'}::${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
-    const existingExact = byKey.get(dedupeKey)
-    if (existingExact) {
-      const existingMeta = metaByKey.get(dedupeKey)
-      if (
-        !hasConflictingStrongIdentity(
-          existingExact,
-          existingMeta?.attachmentId,
-          item,
-          explicitAttachmentId,
-        )
-      ) {
-        byKey.set(dedupeKey, mergeMediaItems(existingExact, item))
-        if (!existingMeta?.attachmentId && explicitAttachmentId) {
-          metaByKey.set(dedupeKey, { ...existingMeta, attachmentId: explicitAttachmentId })
-        }
-        return
-      }
-    }
-    // Weak fallback merge ONLY pairs complementary `attachments[]` + `content[]` projections
-    // belonging to the SAME message (`eventSeed`) and NEVER merges conflicting strong identities.
+    // Prefer pairing complementary `attachments[]` + `content[]` projections within the SAME message
+    // (`eventSeed`) BEFORE consulting cross-event `existingExact`, so a second message's content block
+    // sharing the same path without an `attachmentId` attaches to its own message's attachment (`R2-03`).
     const signature = buildEventScopedSignature(item, eventSeed)
     if (signature) {
       const candidateKeys = nameFallbackKeysByEventSignature.get(signature) ?? []
@@ -1844,6 +1827,24 @@ export function aggregateContextMediaWithMeta(
         byKey.set(candidateKey, mergeMediaItems(existingBySig, item))
         if (!existingMeta?.attachmentId && explicitAttachmentId) {
           metaByKey.set(candidateKey, { ...existingMeta, attachmentId: explicitAttachmentId })
+        }
+        return
+      }
+    }
+    const existingExact = byKey.get(dedupeKey)
+    if (existingExact) {
+      const existingMeta = metaByKey.get(dedupeKey)
+      if (
+        !hasConflictingStrongIdentity(
+          existingExact,
+          existingMeta?.attachmentId,
+          item,
+          explicitAttachmentId,
+        )
+      ) {
+        byKey.set(dedupeKey, mergeMediaItems(existingExact, item))
+        if (!existingMeta?.attachmentId && explicitAttachmentId) {
+          metaByKey.set(dedupeKey, { ...existingMeta, attachmentId: explicitAttachmentId })
         }
         return
       }

@@ -3056,4 +3056,173 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
       expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).toBe(iframeDesktop)
     })
   })
+
+  it('R3 Codex regressions (R2-03/04/05): CommonMark fence closure/indentation/linear-time, same-event path thumbnail matching, and retainInfo auto-rebinding', async () => {
+    // R2-04a: 2-space indented HTML fence containing inner 4-space ``` MUST NOT truncate HTML or swallow following SVG!
+    const nestedBackticksMd = [
+      '  ```html',
+      '  <pre>',
+      '    ```',
+      '  </pre>',
+      '  ```',
+      '',
+      '```svg',
+      '<svg/>',
+      '```',
+    ].join('\n')
+    const nestedRes = scanArtifactsFromSources([nestedBackticksMd])
+    expect(nestedRes.entries).toHaveLength(2)
+    expect(nestedRes.entries[0]?.kind).toBe('html')
+    expect(nestedRes.entries[0]?.code).toBe('<pre>\n  ```\n</pre>')
+    expect(nestedRes.entries[1]?.kind).toBe('svg')
+    expect(nestedRes.entries[1]?.code).toBe('<svg/>')
+
+    // R2-04b: Top-level 4-space indented code blocks MUST NOT be misclassified as fenced artifacts!
+    const indentedCodeBlock = [
+      '    ```html',
+      '    <div>Not a fenced artifact</div>',
+      '    ```',
+    ].join('\n')
+    expect(scanArtifactsFromSources([indentedCodeBlock]).entries).toHaveLength(0)
+
+    // R2-04c: 24-nested blockquote prefix runs in linear time (zero regex backtracking)!
+    const qPrefix = '> '.repeat(24)
+    const deepQuote = [
+      qPrefix + '```html',
+      qPrefix + '<div>Deep</div>',
+      qPrefix + '```',
+    ].join('\n')
+    const t0 = performance.now()
+    const deepRes = scanArtifactsFromSources([deepQuote])
+    const elapsedMs = performance.now() - t0
+    expect(deepRes.entries).toHaveLength(1)
+    expect(deepRes.entries[0]?.code).toBe('<div>Deep</div>')
+    expect(elapsedMs).toBeLessThan(30)
+
+    // Also probe 汐汐's exact non-matching 24-nested blockquote line (zero backtracking!)
+    const nonMatchingQuote = '> '.repeat(24) + 'plain text without fence but with ``` later'
+    const t1 = performance.now()
+    expect(scanArtifactsFromSources([nonMatchingQuote]).entries).toHaveLength(0)
+    expect(performance.now() - t1).toBeLessThan(20)
+
+    // R2-03: Message 2's content block sharing `path: 'a/chart.png'` WITHOUT `attachmentId`
+    // MUST attach its thumbnail to message 2's `file2`, NOT message 1's `file1`!
+    const r3Media = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          message: {
+            attachments: [{ attachmentId: 'file1', name: 'chart.png', path: 'a/chart.png', mimeType: 'image/png' }],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          message: {
+            attachments: [{ attachmentId: 'file2', name: 'chart.png', path: 'a/chart.png', mimeType: 'image/png' }],
+            content: [
+              {
+                type: 'image',
+                name: 'chart.png',
+                path: 'a/chart.png',
+                mimeType: 'image/png',
+                thumbnailUrl: 'data:image/png;base64,FILE2_SAME_PATH',
+              },
+            ],
+          },
+        },
+      },
+    ])
+    const f1 = r3Media.items.find(i => i.id === 'file1')
+    const f2 = r3Media.items.find(i => i.id === 'file2')
+    expect(f1?.thumbnailUrl).toBeUndefined()
+    expect(f2?.thumbnailUrl).toBe('data:image/png;base64,FILE2_SAME_PATH')
+
+    // R2-05: Pure release + re-retain via `sessions.retainInfo` switches ArtifactCanvasSlot from dead
+    // binding1 to fresh binding2 WITHOUT any navigation revision or store revision bump!
+    await withDom(async ({ container, root }) => {
+      const binding1Events = createMutableStore({
+        entries: [
+          {
+            event: {
+              type: 'assistant/message',
+              seq: 1,
+              data: { message: { role: 'assistant', content: [{ type: 'text', text: '```html\n<div>Old Dead Binding</div>\n```' }] } },
+            },
+          },
+        ],
+      })
+      const binding2Events = createMutableStore({
+        entries: [
+          {
+            event: {
+              type: 'assistant/message',
+              seq: 1,
+              data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Regenerated into plain text only.' }] } },
+            },
+          },
+        ],
+      })
+      const retainInfoStore = createMutableStore<{ total: number; retainedBy: Record<string, number> }>({
+        total: 1,
+        retainedBy: { apsisBtw: 1 },
+      })
+      let currentBinding: { eventSource: typeof binding1Events } | undefined = { eventSource: binding1Events }
+      let canvasSlotComp: ((props: Record<string, unknown>) => unknown) | null = null
+      const artStore = createArtifactStore()
+      const artCtrl = createArtifactsController(
+        {
+          slots: {
+            register(opts, comp) {
+              if (opts.name === 'sidebar.right.pane.tab') {
+                canvasSlotComp = comp as unknown as (props: Record<string, unknown>) => unknown
+              }
+              return () => {}
+            },
+          },
+          sidebarRight: { mounted: createMutableStore<string | undefined>('s_main'), openTab: () => {} },
+          get: key =>
+            key === 'sessions'
+              ? {
+                  binding: (id: string) => (id === 's_btw' ? currentBinding : undefined),
+                  retainInfo: (id: string) => (id === 's_btw' ? retainInfoStore : undefined),
+                }
+              : undefined,
+        },
+        { store: artStore, resolveT: () => tZh },
+      )
+      try {
+        const CanvasSlot = canvasSlotComp as (props: Record<string, unknown>) => ReturnType<typeof createElement>
+        const fpOld = buildArtifactFingerprint('html', 'html', '<div>Old Dead Binding</div>')
+        const stableUseTabInfo = () => ({
+          tab: { navigation: { revision: 1, params: { sourceSessionId: 's_btw', fingerprint: fpOld } } },
+        })
+        await act(async () => {
+          root.render(
+            createElement(CanvasSlot, {
+              sessionId: 's_main',
+              useTabInfo: stableUseTabInfo,
+            }),
+          )
+        })
+        expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).not.toBeNull()
+
+        // Release `/btw` -> re-retain with brand-new binding2 (plain text only) WITHOUT changing navRevision or store!
+        await act(async () => {
+          currentBinding = undefined
+          retainInfoStore.set({ total: 0, retainedBy: {} })
+          currentBinding = { eventSource: binding2Events }
+          retainInfoStore.set({ total: 1, retainedBy: { apsisBtw: 1 } })
+          await Promise.resolve()
+        })
+        expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).toBeNull()
+        expect(container.querySelector('[data-apsis-artifact-canvas="empty"]')).not.toBeNull()
+      } finally {
+        artCtrl.dispose()
+      }
+    })
+  })
 })

@@ -247,36 +247,45 @@ export function deriveArtifactFilename(
 const FENCED_BLOCKS_CACHE_LIMIT = 256
 const fencedBlocksCache = new Map<string, readonly ParsedFenceBlock[]>()
 
-const FENCE_OPEN_CONTAINER_RE =
-  /^((?:[ ]{0,3}>[ ]?)*)([ ]*)((?:(?:[-+*]|\d{1,9}[.)])[ ]+)?)([ ]*)(`{3,}|~{3,})([^\n]*)$/
+const FENCE_MARKER_RE = /^(`{3,}|~{3,})([^\n]*)$/
+const LIST_MARKER_RE = /^(?:[-+*]|\d{1,9}[.)])([ \t]+|$)/
 
-function countBlockquoteMarkers(prefix: string): number {
-  let count = 0
-  for (let i = 0; i < prefix.length; i += 1) {
-    if (prefix[i] === '>') count += 1
-  }
-  return count
+function countLeadingSpaces(text: string): number {
+  let n = 0
+  while (n < text.length && text[n] === ' ') n += 1
+  return n
 }
 
-function stripContainerPrefix(
+/**
+ * Linear O(n) iterative blockquote prefix consumer (zero regex backtracking even on 24+ nested `>`).
+ * Consumes up to `maxDepth` markers (or all markers when `maxDepth` is omitted).
+ */
+function consumeBlockquotes(
   line: string,
-  blockquoteDepth: number,
-  indentLen: number,
-): { readonly matchedQuote: boolean; readonly text: string } {
-  let rest = line
-  for (let q = 0; q < blockquoteDepth; q += 1) {
-    const m = /^[ ]{0,3}>[ ]?/.exec(rest)
-    if (!m) return { matchedQuote: false, text: rest }
-    rest = rest.slice(m[0].length)
-  }
-  if (indentLen > 0) {
-    let strip = 0
-    while (strip < indentLen && strip < rest.length && rest[strip] === ' ') {
-      strip += 1
+  maxDepth = Number.POSITIVE_INFINITY,
+): { readonly depth: number; readonly rest: string } {
+  let pos = 0
+  let depth = 0
+  while (depth < maxDepth && pos < line.length) {
+    let spaces = 0
+    while (spaces < 3 && pos + spaces < line.length && line[pos + spaces] === ' ') {
+      spaces += 1
     }
-    rest = rest.slice(strip)
+    if (line[pos + spaces] !== '>') break
+    pos += spaces + 1
+    if (line[pos] === ' ') pos += 1
+    depth += 1
   }
-  return { matchedQuote: true, text: rest }
+  return { depth, rest: line.slice(pos) }
+}
+
+function stripUpToSpaces(text: string, count: number): string {
+  if (count <= 0) return text
+  let strip = 0
+  while (strip < count && strip < text.length && text[strip] === ' ') {
+    strip += 1
+  }
+  return text.slice(strip)
 }
 
 function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[] {
@@ -297,21 +306,64 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
   const blocks: ParsedFenceBlock[] = []
   let i = 0
+  let activeListDepth = 0
+  let activeListIndent = 0
 
   while (i < lines.length) {
     const line = lines[i] ?? ''
-    const open = FENCE_OPEN_CONTAINER_RE.exec(line)
-    if (!open) {
+    const bq = consumeBlockquotes(line)
+    if (bq.depth !== activeListDepth) {
+      activeListIndent = 0
+      activeListDepth = bq.depth
+    }
+
+    let rest = bq.rest
+    let containerIndent = 0
+
+    // Check whether this line continues an active list item container or starts a new list item
+    const leadingSpaces = countLeadingSpaces(rest)
+    const afterLeading = rest.slice(leadingSpaces)
+    const listMatch =
+      leadingSpaces <= activeListIndent + 3 ? LIST_MARKER_RE.exec(afterLeading) : null
+
+    if (listMatch) {
+      const markerTotal = listMatch[0].length
+      const trailingSpaceLen = listMatch[1]?.length ?? 0
+      // CommonMark §5.2: if a list marker is followed by 5+ spaces (indented code), content indent is marker + 1
+      const effectiveMarkerSpaces = trailingSpaceLen >= 5 ? 1 : Math.max(1, trailingSpaceLen)
+      const markerWidth = markerTotal - trailingSpaceLen + effectiveMarkerSpaces
+      containerIndent = leadingSpaces + markerWidth
+      activeListIndent = containerIndent
+      activeListDepth = bq.depth
+      rest = rest.slice(Math.min(rest.length, containerIndent))
+    } else if (afterLeading.length === 0) {
+      // Blank line keeps activeListIndent alive for loose list items
+      i += 1
+      continue
+    } else if (activeListIndent > 0 && leadingSpaces >= activeListIndent) {
+      containerIndent = activeListIndent
+      rest = rest.slice(containerIndent)
+    } else {
+      activeListIndent = 0
+    }
+
+    // Per CommonMark §4.5, opening fence indentation relative to container MUST be 0..3 spaces
+    // (top-level 4-space indented code blocks are NOT fenced artifacts!).
+    const fenceIndent = countLeadingSpaces(rest)
+    if (fenceIndent > 3) {
       i += 1
       continue
     }
-    const quotePrefix = open[1] ?? ''
-    const blockquoteDepth = countBlockquoteMarkers(quotePrefix)
-    const indentLen = (open[2] ?? '').length + (open[3] ?? '').length + (open[4] ?? '').length
-    const marker = open[5]!
+    const openMatch = FENCE_MARKER_RE.exec(rest.slice(fenceIndent))
+    if (!openMatch) {
+      i += 1
+      continue
+    }
+
+    const marker = openMatch[1]!
     const markerChar = marker[0]!
     const markerLen = marker.length
-    const infoRaw = (open[6] ?? '').trim()
+    const infoRaw = (openMatch[2] ?? '').trim()
     // Backtick info strings cannot contain backticks per CommonMark §4.5
     if (markerChar === '`' && infoRaw.includes('`')) {
       i += 1
@@ -323,22 +375,27 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
     const closeRe = new RegExp(
       `^[ ]{0,3}${markerChar === '`' ? '`' : '~'}{${String(markerLen)},}[ \\t]*$`,
     )
+
     const bodyLines: string[] = []
     i += 1
     let closed = false
     while (i < lines.length) {
       const cur = lines[i] ?? ''
-      const stripped = stripContainerPrefix(cur, blockquoteDepth, indentLen)
-      if (!stripped.matchedQuote) {
+      const curBq = consumeBlockquotes(cur, bq.depth)
+      if (curBq.depth < bq.depth) {
         // Exited blockquote container before closing fence
         break
       }
-      if (closeRe.test(stripped.text)) {
+      // Strip container (list) indentation first, then evaluate CommonMark §4.5 closing fence (0..3 spaces)
+      // BEFORE stripping `fenceIndent`, so inner indented markers like `    ``` ` inside a 2-space fence
+      // are NEVER mistaken for the closing fence!
+      const afterContainer = stripUpToSpaces(curBq.rest, containerIndent)
+      if (closeRe.test(afterContainer)) {
         closed = true
         i += 1
         break
       }
-      bodyLines.push(stripped.text)
+      bodyLines.push(stripUpToSpaces(afterContainer, fenceIndent))
       i += 1
     }
     if (closed && lang.length > 0) {

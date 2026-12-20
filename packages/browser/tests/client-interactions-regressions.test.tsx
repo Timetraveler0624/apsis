@@ -404,7 +404,11 @@ afterEach(() => {
 
 async function mountPreview(options: {
   initialSnapshot: BrowserPublicSnapshot
-  onAction: (req: BrowserUiActionRequest) => { ok: boolean; snapshot?: BrowserPublicSnapshot; error?: string; summary?: string }
+  onAction: (
+    req: BrowserUiActionRequest,
+  ) =>
+    | { ok: boolean; snapshot?: BrowserPublicSnapshot; error?: string; summary?: string }
+    | Promise<{ ok: boolean; snapshot?: BrowserPublicSnapshot; error?: string; summary?: string }>
 }) {
   const dom = createInteractiveDom()
   const g = globalThis as Record<string, unknown>
@@ -442,7 +446,7 @@ async function mountPreview(options: {
     }
     const req = JSON.parse(String(init?.body ?? '{}')) as BrowserUiActionRequest
     postedActions.push(req)
-    const result = options.onAction(req)
+    const result = await options.onAction(req)
     return new Response(JSON.stringify(result), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -739,5 +743,92 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
       'about:blank',
       'about:blank',
     ])
+  })
+
+  it('R3 wheel-during-tab-switch: pauses old-frame wheel forwarding while selectTab request is in flight', async () => {
+    vi.useFakeTimers()
+    const tab1Snap = makeSnapshot({
+      status: 'running',
+      activeTabId: 'tab-1',
+      tabs: [
+        { id: 'tab-1', title: 'Tab One', url: 'https://example.com/1', active: true },
+        { id: 'tab-2', title: 'Tab Two', url: 'https://example.org/2', active: false },
+      ],
+    })
+    const tab2Snap = makeSnapshot({
+      status: 'running',
+      activeTabId: 'tab-2',
+      url: 'https://example.org/2',
+      title: 'Tab Two',
+      tabs: [
+        { id: 'tab-1', title: 'Tab One', url: 'https://example.com/1', active: false },
+        { id: 'tab-2', title: 'Tab Two', url: 'https://example.org/2', active: true },
+      ],
+    })
+
+    let resolveTabSwitch:
+      | ((val: { ok: boolean; snapshot: BrowserPublicSnapshot }) => void)
+      | null = null
+
+    const { container, postedActions } = await mountPreview({
+      initialSnapshot: tab1Snap,
+      onAction: req => {
+        if (req.action === 'selectTab') {
+          return new Promise(resolve => {
+            resolveTabSwitch = resolve
+          })
+        }
+        return { ok: true, snapshot: tab1Snap }
+      },
+    })
+
+    await act(async () => {
+      FakeEventSource.latest?.emit('frame', {
+        seq: 2,
+        mime: 'image/jpeg',
+        data: 'ZmFrZQ==',
+        width: 1280,
+        height: 800,
+        ts: Date.now(),
+      })
+      await Promise.resolve()
+    })
+
+    const img = container.querySelector('img')!
+    const tabButtons = container.querySelectorAll('button')
+    const tab2Btn = tabButtons.find(b => b.textContent.includes('Tab Two'))!
+    expect(tab2Btn).not.toBeNull()
+
+    // 1. Click to switch to tab-2 (request stays in flight)
+    postedActions.length = 0
+    await act(async () => {
+      tab2Btn.click()
+      await vi.advanceTimersByTimeAsync(10)
+    })
+    expect(postedActions).toEqual([{ action: 'selectTab', tabId: 'tab-2' }])
+
+    // 2. 10ms later, wheel fires on the still-visible old frame; 80ms elapses BEFORE snapshot arrives
+    const wheelEvt = createFakeEvent('wheel', {
+      clientX: 200,
+      clientY: 200,
+      deltaX: 0,
+      deltaY: 120,
+      altKey: false,
+      cancelable: true,
+    })
+    await act(async () => {
+      img.dispatchEvent(wheelEvt)
+      await vi.advanceTimersByTimeAsync(80)
+    })
+    expect(wheelEvt.defaultPrevented).toBe(true)
+    expect(postedActions.some(a => a.action === 'scroll')).toBe(false)
+
+    // 3. Complete selectTab -> still ZERO stale scroll sent to tab-2!
+    await act(async () => {
+      resolveTabSwitch?.({ ok: true, snapshot: tab2Snap })
+      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(80)
+    })
+    expect(postedActions.some(a => a.action === 'scroll')).toBe(false)
   })
 })

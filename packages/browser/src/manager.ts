@@ -841,13 +841,19 @@ export class ApsisBrowserManager implements BrowserServiceApi {
                     : 'Already at the end of navigation history.',
               }
             }
-            const committed = await this.runAndWaitForNavigation(client, sid, async () => {
-              await client.send(
-                'Page.navigateToHistoryEntry',
-                { entryId: targetEntry.id },
-                { sessionId: sid },
-              )
-            })
+            const committed = await this.runAndWaitForNavigation(
+              client,
+              sid,
+              async () => {
+                await client.send(
+                  'Page.navigateToHistoryEntry',
+                  { entryId: targetEntry.id },
+                  { sessionId: sid },
+                )
+              },
+              undefined,
+              { expectedEntryId: targetEntry.id, expectedIndex: nextIdx },
+            )
             await this.refreshTabsList().catch(() => undefined)
             await this.refreshActivePageMeta().catch(() => undefined)
             if (!committed) {
@@ -859,15 +865,18 @@ export class ApsisBrowserManager implements BrowserServiceApi {
                     readonly entries?: ReadonlyArray<{ readonly id: number; readonly url?: string }>
                   }
                 | null
-              const postIdx = typeof postHist?.currentIndex === 'number' ? postHist.currentIndex : -1
+              const hasValidPostHist =
+                postHist !== null &&
+                typeof postHist.currentIndex === 'number' &&
+                Array.isArray(postHist.entries)
+              const postIdx = hasValidPostHist ? postHist.currentIndex! : -1
               const postEntry =
-                Array.isArray(postHist?.entries) && postIdx >= 0
-                  ? postHist.entries[postIdx]
-                  : undefined
-              const actuallyMoved =
-                postIdx === nextIdx ||
-                postEntry?.id === targetEntry.id ||
-                (Boolean(targetEntry.url) && this.currentUrl === targetEntry.url)
+                hasValidPostHist && postIdx >= 0 ? postHist.entries![postIdx] : undefined
+              // Trust authoritative history index/entry ID strictly when available (never let an
+              // equal URL on an adjacent history entry override an unchanged history index!).
+              const actuallyMoved = hasValidPostHist
+                ? postIdx === nextIdx || postEntry?.id === targetEntry.id
+                : Boolean(targetEntry.url) && this.currentUrl === targetEntry.url
               if (!actuallyMoved) {
                 this.emitSnapshot()
                 return {
@@ -1876,6 +1885,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     sid: string,
     trigger: () => Promise<void>,
     signal?: AbortSignal,
+    historyExpectation?: { readonly expectedEntryId: number; readonly expectedIndex: number },
   ): Promise<boolean> {
     let mainFrameId: string | undefined
     try {
@@ -1890,36 +1900,78 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     }
 
     let committed = false
+    let disposed = false
     let resolveNav: (() => void) | undefined
     const navDone = new Promise<void>(r => {
       resolveNav = r
     })
-    const unsub = client.onEvent(ev => {
-      if (ev.sessionId !== sid) return
-      if (ev.method === 'Page.loadEventFired' || ev.method === 'Page.domContentEventFired') {
+
+    const confirmHistoryReached = async (): Promise<boolean> => {
+      if (!historyExpectation) return true
+      try {
+        const curHist = (await client.send(
+          'Page.getNavigationHistory',
+          {},
+          { sessionId: sid, timeoutMs: 800 },
+        )) as
+          | {
+              readonly currentIndex?: number
+              readonly entries?: ReadonlyArray<{ readonly id: number }>
+            }
+          | undefined
+        if (curHist && typeof curHist.currentIndex === 'number' && Array.isArray(curHist.entries)) {
+          const active = curHist.entries[curHist.currentIndex]
+          return (
+            curHist.currentIndex === historyExpectation.expectedIndex ||
+            active?.id === historyExpectation.expectedEntryId
+          )
+        }
+      } catch {
+        // Fall through if history query is unavailable.
+      }
+      return true
+    }
+
+    const markCommittedIfVerified = (): void => {
+      if (committed || disposed) return
+      if (!historyExpectation) {
         committed = true
         resolveNav?.()
+        return
+      }
+      void confirmHistoryReached().then(reached => {
+        if (reached && !committed && !disposed) {
+          committed = true
+          resolveNav?.()
+        }
+      })
+    }
+
+    const unsub = client.onEvent(ev => {
+      if (ev.sessionId !== sid || committed || disposed) return
+      if (ev.method === 'Page.loadEventFired' || ev.method === 'Page.domContentEventFired') {
+        // Unattributed load events may belong to a late previous-page load; verify history commit first!
+        markCommittedIfVerified()
         return
       }
       if (ev.method === 'Page.frameNavigated') {
         const frame = (ev.params as { readonly frame?: { readonly id?: string; readonly parentId?: string } } | undefined)?.frame
         if (frame?.parentId) return
         if (mainFrameId && frame?.id && frame.id !== mainFrameId) return
-        committed = true
-        resolveNav?.()
+        markCommittedIfVerified()
         return
       }
       if (ev.method === 'Page.navigatedWithinDocument') {
         const frameId = (ev.params as { readonly frameId?: string } | undefined)?.frameId
         if (mainFrameId && frameId && frameId !== mainFrameId) return
-        committed = true
-        resolveNav?.()
+        markCommittedIfVerified()
       }
     })
     try {
       await trigger()
       await Promise.race([navDone, sleepAbortable(2500, signal).catch(() => undefined)])
     } finally {
+      disposed = true
       unsub()
     }
     return committed

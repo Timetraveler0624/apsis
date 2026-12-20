@@ -177,6 +177,53 @@ function resolveCordisServiceSafe<T>(
   }
 }
 
+function resolveSessionRetainInfo(
+  ctx: ArtifactsContextLike,
+  sessionId: string | undefined,
+): HostObservable<unknown> {
+  if (!sessionId || typeof ctx.get !== 'function') return NOOP_OBSERVABLE
+  try {
+    const sessionsSvc = ctx.get('sessions') as
+      | {
+          retainInfo?(id: string): HostObservable<unknown> | undefined
+          readonly list?: {
+            getSnapshot?(): {
+              readonly byId?: Readonly<Record<string, { readonly id?: string } | undefined>>
+            }
+          }
+        }
+      | undefined
+    if (typeof sessionsSvc?.retainInfo !== 'function') return NOOP_OBSERVABLE
+    let infoObs = sessionsSvc.retainInfo(sessionId)
+    if (!infoObs) {
+      const targetNorm = normalizeArtifactSessionKey(sessionId)
+      const byId = sessionsSvc.list?.getSnapshot?.()?.byId
+      if (byId) {
+        for (const [key, entry] of Object.entries(byId)) {
+          const candidate = entry?.id ?? key
+          if (normalizeArtifactSessionKey(candidate) === targetNorm) {
+            infoObs = sessionsSvc.retainInfo(candidate)
+            if (infoObs) break
+          }
+        }
+      }
+      if (!infoObs && !sessionId.startsWith('s_')) {
+        infoObs = sessionsSvc.retainInfo(`s_${sessionId}`)
+      }
+    }
+    if (
+      infoObs &&
+      typeof infoObs.getSnapshot === 'function' &&
+      typeof infoObs.subscribe === 'function'
+    ) {
+      return infoObs
+    }
+  } catch {
+    // Session retainInfo may be unavailable in minimal hosts.
+  }
+  return NOOP_OBSERVABLE
+}
+
 function resolveSessionEventSource(
   ctx: ArtifactsContextLike,
   sessionId: string | undefined,
@@ -578,11 +625,37 @@ export function createArtifactsController(
     const chatSnapshot = isForeignSession ? undefined : rawChatSnapshot
     const storeSnap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
     const navRevision = tabInfo?.tab?.navigation?.revision
-    // Resolve live binding on navigation revision or store revision updates so re-retaining a
-    // previously released `/btw` branch immediately switches from the old dead binding to the new one (`R2-05`).
+    // Subscribe to DSH `sessions.retainInfo(effectiveSessionId)` with a monotonic version counter
+    // so releasing & re-retaining a `/btw` branch automatically switches from a dead binding to
+    // the fresh binding even without a canvas navigation click or snapshot object identity change (`R2-05`).
+    const retainInfoObs = useMemo(() => {
+      const base = resolveSessionRetainInfo(ctx, effectiveSessionId)
+      let version = 0
+      return {
+        getSnapshot: () => version,
+        subscribe: (listener: () => void) =>
+          base.subscribe(() => {
+            version += 1
+            listener()
+          }),
+      }
+    }, [effectiveSessionId])
+    const subscribeRetainInfo = useCallback(
+      (listener: () => void) => retainInfoObs.subscribe(listener),
+      [retainInfoObs],
+    )
+    const getRetainInfoSnapshot = useCallback(
+      () => retainInfoObs.getSnapshot(),
+      [retainInfoObs],
+    )
+    const retainVersion = useSyncExternalStore(
+      subscribeRetainInfo,
+      getRetainInfoSnapshot,
+      getRetainInfoSnapshot,
+    )
     const eventSource = useMemo(
       () => resolveSessionEventSource(ctx, effectiveSessionId),
-      [effectiveSessionId, navRevision, storeSnap.revision],
+      [effectiveSessionId, navRevision, storeSnap.revision, retainVersion],
     )
     // Preserve `this` binding on DSH `eventSource` methods (class instances reading `this.snapshot`/`this.listeners`).
     const subscribeEventSource = useCallback(

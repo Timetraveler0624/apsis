@@ -113,6 +113,35 @@ export function scaleCanvasPointerCoords(input: {
 }
 
 const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
+const BARE_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]+):(.*)$/
+const PORT_AFTER_COLON_RE = /^\d{1,5}(?:$|[/?#])/
+const KNOWN_BARE_SCHEMES: ReadonlySet<string> = new Set([
+  'about',
+  'blob',
+  'chrome',
+  'chrome-extension',
+  'chrome-untrusted',
+  'data',
+  'devtools',
+  'edge',
+  'file',
+  'filesystem',
+  'ftp',
+  'ftps',
+  'intent',
+  'javascript',
+  'magnet',
+  'mailto',
+  'sftp',
+  'sms',
+  'ssh',
+  'tel',
+  'urn',
+  'vbscript',
+  'view-source',
+  'ws',
+  'wss',
+])
 const IPV6_AUTHORITY_RE = /^\[[0-9a-fA-F:.]+\](?::(\d{1,5}))?$/
 const IPV4_AUTHORITY_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?$/
 const HOST_WITH_PORT_RE = /^([^:/?#\s]+):(\d{1,5})$/
@@ -168,6 +197,21 @@ export function normalizeInputUrl(raw: string): string {
     // Explicit schemes (`file:///...`, invalid ports like `https://intranet:65536/docs`) MUST
     // NEVER leak into an external search engine: pass through for strict backend rejection.
     return normalized ?? trimmed
+  }
+
+  // Explicit schemes without `//` (`file:/C:/...`, `data:text/plain,...`, `mailto:...`, `chrome:...`)
+  // MUST also stay untouched for explicit backend rejection instead of leaking to search or `https://`,
+  // while preserving `host:port` (e.g. `intranet:8080/project`, `localhost:5173`), search operators
+  // (`site:github.com apsis`), and natural prose (`Note: foo`).
+  const bareSchemeMatch = BARE_SCHEME_RE.exec(trimmed)
+  if (bareSchemeMatch) {
+    const scheme = (bareSchemeMatch[1] ?? '').toLowerCase()
+    const afterColon = bareSchemeMatch[2] ?? ''
+    if (afterColon.length > 0 && !/^\s/.test(afterColon) && !PORT_AFTER_COLON_RE.test(afterColon)) {
+      if (KNOWN_BARE_SCHEMES.has(scheme) || !/\s/.test(afterColon)) {
+        return trimmed
+      }
+    }
   }
 
   // Split leading authority (host[:port]) from optional path/query/hash so paths with spaces
@@ -675,6 +719,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   const prevActiveTabIdRef = useRef<string | null>(activeTabId)
   const activeTabIdRef = useRef<string | null>(activeTabId)
   activeTabIdRef.current = activeTabId
+  const navInFlightCountRef = useRef(0)
 
   const clearPendingWheel = () => {
     wheelBufferRef.current = null
@@ -765,7 +810,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     request: BrowserUiActionRequest,
     options?: { readonly silentBusy?: boolean },
   ): Promise<BrowserUiActionResponse> => {
-    if (
+    const isNavOrTabTransition =
       request.action === 'selectTab' ||
       request.action === 'newTab' ||
       request.action === 'closeTab' ||
@@ -774,7 +819,8 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       request.action === 'goForward' ||
       request.action === 'reload' ||
       request.action === 'close'
-    ) {
+    if (isNavOrTabTransition) {
+      navInFlightCountRef.current += 1
       clearPendingWheel()
     }
     if (request.action === 'navigate') {
@@ -791,6 +837,9 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       setState(prev => reduceBrowserPreviewState(prev, { type: 'actionResponse', response }))
       return response
     } finally {
+      if (isNavOrTabTransition) {
+        navInFlightCountRef.current = Math.max(0, navInFlightCountRef.current - 1)
+      }
       if (!options?.silentBusy) {
         setBusyAction(current => (current === request.action ? null : current))
       }
@@ -975,6 +1024,12 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       if (ctx.zoomMode === 'actual' && ev.altKey) {
         return
       }
+      // Pause wheel forwarding while a tab switch or navigation request is in flight so old-frame
+      // wheel events cannot land on the newly switched target session (`R2-wheel-race`).
+      if (navInFlightCountRef.current > 0) {
+        ev.preventDefault()
+        return
+      }
       const vp = ctx.resolveViewportSize()
       const pt = scaleCanvasPointerCoords({
         clientX: ev.clientX,
@@ -998,7 +1053,9 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
           wheelTimerRef.current = null
           const pending = wheelBufferRef.current
           wheelBufferRef.current = null
-          if (!pending || activeTabIdRef.current !== queuedTabId) return
+          if (!pending || navInFlightCountRef.current > 0 || activeTabIdRef.current !== queuedTabId) {
+            return
+          }
           wheelContextRef.current?.sendScroll({
             x: pending.x,
             y: pending.y,

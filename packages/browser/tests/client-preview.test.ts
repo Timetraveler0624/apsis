@@ -634,8 +634,22 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
     expect(normalizeInputUrl('intranet:8080/project')).toBe('http://intranet:8080/project')
     expect(normalizeInputUrl('localhost:1234/a b')).toBe('http://localhost:1234/a%20b')
     expect(normalizeInputUrl('v1.2')).toBe('https://www.bing.com/search?q=v1.2')
-    // R2-02: Explicit schemes NEVER leak to Bing; IPv4-mapped IPv6, ideographic dots & Indic combining-mark TLDs parse directly
+    // R2-02: Explicit schemes (both `://` and bare `scheme:`) NEVER leak to Bing or `https://`;
+    // IPv4-mapped IPv6, ideographic dots & Indic combining-mark TLDs parse directly;
+    // host:port, prose (`Note: ...`), and search operators (`site:github.com apsis`) stay accurate.
     expect(normalizeInputUrl('file:///C:/workspace/test.html')).toBe('file:///C:/workspace/test.html')
+    expect(normalizeInputUrl('file:/C:/workspace/test.html')).toBe('file:/C:/workspace/test.html')
+    expect(normalizeInputUrl('data:text/plain,meeting-notes')).toBe('data:text/plain,meeting-notes')
+    expect(normalizeInputUrl('data:text/plain,secret notes')).toBe('data:text/plain,secret notes')
+    expect(normalizeInputUrl('mailto:person@example.org')).toBe('mailto:person@example.org')
+    expect(normalizeInputUrl('javascript:alert(1)')).toBe('javascript:alert(1)')
+    expect(normalizeInputUrl('chrome:settings')).toBe('chrome:settings')
+    expect(normalizeInputUrl('Note: hello world')).toBe(
+      'https://www.bing.com/search?q=Note%3A%20hello%20world',
+    )
+    expect(normalizeInputUrl('site:github.com apsis')).toBe(
+      'https://www.bing.com/search?q=site%3Agithub.com%20apsis',
+    )
     expect(normalizeInputUrl('https://intranet:65536/docs')).toBe('https://intranet:65536/docs')
     expect(normalizeInputUrl('[::ffff:192.0.2.1]:8080/a')).toBe('http://[::ffff:c000:201]:8080/a')
     expect(normalizeInputUrl('例子。中国/abc')).toMatch(/^https:\/\/xn--.*\/abc$/i)

@@ -74,6 +74,7 @@ function createMockCdpRig(options?: {
     entries: Array<{ id: number; url: string; title: string }>
     delayMs: number
     emitSubframeFirst?: boolean
+    emitStaleLoadAtMs?: number
     suppressCommit?: boolean
   } | null = null
 
@@ -216,6 +217,12 @@ function createMockCdpRig(options?: {
                   msg.sessionId,
                 )
               })
+            }
+            if (typeof navHistory.emitStaleLoadAtMs === 'number') {
+              setTimeout(() => {
+                if (this.readyState !== 1) return
+                this.emitCdpEvent('Page.loadEventFired', { timestamp: Date.now() }, msg.sessionId)
+              }, navHistory.emitStaleLoadAtMs)
             }
             if (navHistory.suppressCommit) {
               break
@@ -458,6 +465,7 @@ function createMockCdpRig(options?: {
         entries: Array<{ id: number; url: string; title: string }>
         delayMs?: number
         emitSubframeFirst?: boolean
+        emitStaleLoadAtMs?: number
         suppressCommit?: boolean
       } | null,
     ) => {
@@ -467,6 +475,9 @@ function createMockCdpRig(options?: {
             entries: history.entries.map(e => ({ ...e })),
             delayMs: history.delayMs ?? 0,
             ...(history.emitSubframeFirst ? { emitSubframeFirst: true } : {}),
+            ...(typeof history.emitStaleLoadAtMs === 'number'
+              ? { emitStaleLoadAtMs: history.emitStaleLoadAtMs }
+              : {}),
             ...(history.suppressCommit ? { suppressCommit: true } : {}),
           }
         : null
@@ -1353,6 +1364,49 @@ describe('@apsis-ai/browser manager & zero-dep CDP engine', () => {
         expect(stuckRes.ok).toBe(false)
         expect((stuckRes.detail as { moved?: boolean; timedOut?: boolean } | undefined)?.moved).toBe(false)
         expect(stuckRes.snapshot?.url).toBe('https://example.com/stuck-2')
+
+        // R2-07c: Adjacent entries with DIFFERENT IDs but IDENTICAL URLs and `suppressCommit: true`
+        // MUST strictly trust history index/ID and return `ok: false, moved: false` for BOTH goBack and goForward!
+        rig.setNavigationHistory({
+          currentIndex: 1,
+          entries: [
+            { id: 10, url: 'https://example.com/same', title: 'Same A' },
+            { id: 20, url: 'https://example.com/same', title: 'Same B' },
+            { id: 30, url: 'https://example.com/same', title: 'Same C' },
+          ],
+          suppressCommit: true,
+        })
+        rig.setActiveTabState('https://example.com/same', 'Same B')
+        const sameBackPromise = manager.executeUiAction({ action: 'goBack' })
+        await vi.advanceTimersByTimeAsync(2600)
+        const sameBackRes = await sameBackPromise
+        expect(sameBackRes.ok).toBe(false)
+        expect((sameBackRes.detail as { moved?: boolean } | undefined)?.moved).toBe(false)
+
+        const sameFwdPromise = manager.executeUiAction({ action: 'goForward' })
+        await vi.advanceTimersByTimeAsync(2600)
+        const sameFwdRes = await sameFwdPromise
+        expect(sameFwdRes.ok).toBe(false)
+        expect((sameFwdRes.detail as { moved?: boolean } | undefined)?.moved).toBe(false)
+
+        // R2-07d: Late previous-page `Page.loadEventFired` at 15ms MUST NOT prematurely resolve
+        // before the real 150ms history commit updates currentIndex & page metadata!
+        rig.setNavigationHistory({
+          currentIndex: 1,
+          entries: [
+            { id: 10, url: 'https://example.com/late-1', title: 'Late One' },
+            { id: 20, url: 'https://example.com/late-2', title: 'Late Two' },
+          ],
+          delayMs: 150,
+          emitStaleLoadAtMs: 15,
+        })
+        rig.setActiveTabState('https://example.com/late-2', 'Late Two')
+        const staleLoadPromise = manager.executeUiAction({ action: 'goBack' })
+        await vi.advanceTimersByTimeAsync(200)
+        const staleLoadRes = await staleLoadPromise
+        expect(staleLoadRes.ok).toBe(true)
+        expect(staleLoadRes.snapshot?.url).toBe('https://example.com/late-1')
+        expect(staleLoadRes.snapshot?.title).toBe('Late One')
       } finally {
         vi.useRealTimers()
       }

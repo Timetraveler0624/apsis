@@ -702,6 +702,15 @@ function ConnectedApsisShellBody({
   const handleRightbarResizeEnd = useCallback(() => {
     setDragging(false)
   }, [])
+  const handleRightbarResizeReset = useCallback(() => {
+    layoutStore.resetRightbarWidth(metricsRef.current)
+  }, [layoutStore])
+  const handleRightbarResizeStep = useCallback(
+    (deltaPx: number) => {
+      layoutStore.setRightbarWidth(geometryRef.current.rightbarVisibleW + deltaPx, metricsRef.current)
+    },
+    [layoutStore],
+  )
 
   // §7 C #4 Rightbar Esc handler (float -> close, fullscreen -> exit fullscreen, docked -> ignore)
   useEffect(() => {
@@ -1117,6 +1126,8 @@ function ConnectedApsisShellBody({
         onRightbarResizeStart={handleRightbarResizeStart}
         onRightbarResizeDelta={handleRightbarResizeDelta}
         onRightbarResizeEnd={handleRightbarResizeEnd}
+        onRightbarResizeReset={handleRightbarResizeReset}
+        onRightbarResizeStep={handleRightbarResizeStep}
         sidebarContent={sidebarContent}
         railContent={layoutState.spatialRailEnabled ? spatialBridge.railContent : undefined}
         sessionDrawerContent={
@@ -1184,7 +1195,8 @@ export function apply(ctx: ClientContextLike): void {
       if (refreshingOverrides) return
       refreshingOverrides = true
       try {
-        disposeOverrides()
+        // Atomic replacement keeps the override layer continuously mounted (no intermediate native flash)
+        // while bumping `ThemeRuntime.revision` so xterm `TerminalScreen` repaints its palette immediately.
         disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
       } finally {
         refreshingOverrides = false

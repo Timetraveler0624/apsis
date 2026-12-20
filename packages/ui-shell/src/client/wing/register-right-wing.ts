@@ -1796,6 +1796,35 @@ export function createRightWingController(
     cardModeStore,
   })
 
+  const ApsisContextTabTitleSlot = (props?: {
+    readonly t?: (key: string, params?: Record<string, unknown>) => string
+  }): ReactNode => {
+    const t = resolveT(props?.t)
+    return createElement(
+      'span',
+      {
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 'var(--apsis-space-1)',
+          minWidth: 0,
+        },
+      },
+      createElement(ApsisContextIcon, { size: 14 }),
+      createElement(
+        'span',
+        {
+          style: {
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          },
+        },
+        t('wing.title'),
+      ),
+    )
+  }
+
   const registerKeyedSlot = (): (() => void) =>
     ctx.slots.register(
       {
@@ -1806,15 +1835,28 @@ export function createRightWingController(
       ApsisContextTabSlot as (props: never) => ReactNode,
     )
 
+  const registerKeyedTitleSlot = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.pane.tab.title',
+        key: APSIS_CONTEXT_TAB_ID,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisContextTabTitleSlot as (props: never) => ReactNode,
+    )
+
   if (typeof ctx.slots.inject === 'function') {
     disposers.push(ctx.slots.inject('sidebar.right.pane.tab', registerKeyedSlot))
+    disposers.push(ctx.slots.inject('sidebar.right.pane.tab.title', registerKeyedTitleSlot))
   } else {
     disposers.push(registerKeyedSlot())
+    disposers.push(registerKeyedTitleSlot())
   }
 
   // Stage 2b: Replace native DSH Guide body with Apsis crystal-glass launcher (with native Terminal
   // multi-shell picker via `ctx.webTerminals`, yielding cleanly to DSH `GuideBody` if any unknown
-  // third-party provider registers `sidebar.right.tab.guide.entry` / `guide.actions`, `UX4-P2-11`).
+  // third-party provider registers `sidebar.right.tab.guide.entry`, while intentionally omitting
+  // duplicate plugin-market `guide.actions` because the left rail already hosts Workshop).
   const BUILTIN_TERMINAL_GUIDE_PROVIDER_ID = '@deepseek-ai/dsh-client-ui-sidebar-terminal'
   const shouldUseApsisGuide = (): boolean => {
     try {
@@ -1824,10 +1866,6 @@ export function createRightWingController(
         if (providerKey && providerKey !== BUILTIN_TERMINAL_GUIDE_PROVIDER_ID) {
           return false
         }
-      }
-      const extraActions = ctx.slots.entriesOfSlot?.('sidebar.right.tab.guide.actions') ?? []
-      if (extraActions.length > 0) {
-        return false
       }
     } catch {
       // Fall through to Apsis Guide if inspection is unavailable.
@@ -1862,6 +1900,62 @@ export function createRightWingController(
     const tabInfo = typeof props?.useTabInfo === 'function' ? props.useTabInfo() : undefined
     const t = resolveT(props?.t)
     const activeSessionId = props?.sessionId ?? sidebarRight?.mounted.getSnapshot() ?? ''
+    const openKinds = useMemo<ReadonlySet<string>>(() => {
+      if (!activeSessionId) return new Set()
+      if (typeof sidebarRight?.tabsIn === 'function') {
+        try {
+          return new Set(sidebarRight.tabsIn(activeSessionId).map(tab => tab.kind))
+        } catch {
+          return new Set()
+        }
+      }
+      if (sidebarRight?.openTabs) {
+        return new Set(
+          sidebarRight.openTabs
+            .getSnapshot()
+            .filter(entry => entry.sessionId === activeSessionId)
+            .map(entry => entry.kind),
+        )
+      }
+      return new Set()
+    }, [activeSessionId, tabInfo])
+
+    const hasWorkspace = useMemo<boolean>(() => {
+      if (!activeSessionId || typeof ctx.get !== 'function') return true
+      try {
+        const sessionsSvc = ctx.get('sessions') as
+          | {
+              readonly list?: {
+                getSnapshot?(): {
+                  readonly byId?: Readonly<
+                    Record<
+                      string,
+                      | {
+                          readonly cwd?: string
+                          readonly workspaceId?: string
+                        }
+                      | undefined
+                    >
+                  >
+                }
+              }
+            }
+          | undefined
+        const summary = sessionsSvc?.list?.getSnapshot?.()?.byId?.[activeSessionId]
+        if (!summary) return true
+        const cwd = typeof summary.cwd === 'string' ? summary.cwd.trim() : ''
+        const wsId = typeof summary.workspaceId === 'string' ? summary.workspaceId.trim() : ''
+        if (!cwd && !wsId) return false
+        // Daily Chat spaces live inside `.apsis-daily-chat` / `__daily__` without a user project folder.
+        if (wsId === '__daily__' || /(?:^|[\\/])\.apsis-daily-chat(?:[\\/]|$)/i.test(cwd)) {
+          return false
+        }
+        return true
+      } catch {
+        return true
+      }
+    }, [activeSessionId])
+
     const handleOpenKind = useCallback(
       (kind: string) => {
         const actions = tabInfo?.tab?.actions
@@ -1888,6 +1982,7 @@ export function createRightWingController(
           const actions = tabInfo?.tab?.actions
           if (actions?.openTab) {
             actions.openTab('terminal', { replaceTab: true, params: { shellPath: path } })
+            actions.close?.()
             return
           }
           sidebarRight?.openTab('terminal', { params: { shellPath: path } })
@@ -1898,6 +1993,8 @@ export function createRightWingController(
     return createElement(ApsisRightbarGuide, {
       registry: sidebarRightTabs,
       onOpenKind: handleOpenKind,
+      hasWorkspace,
+      openKinds,
       ...(terminalShells ? { terminalShells } : {}),
       t,
     })

@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type Ref,
@@ -28,6 +29,7 @@ import {
   LEADING_CLEARANCE_DESKTOP_PX,
   LEADING_CLEARANCE_SINGLE_PX,
   RAIL_DRAWER_GAP,
+  RIGHTBAR_MIN_WIDTH,
   type PanelInfo,
   type ResolvedShellGeometry,
   type RightbarCardMode,
@@ -216,26 +218,36 @@ export function DocumentTitle({
 
 interface RightbarDragHandleProps {
   readonly rightOffsetPx: number
+  readonly currentWidthPx: number
+  readonly maxWidthPx: number
   readonly label: string
+  readonly title?: string
   readonly onStart: () => void
   readonly onDrag: (dx: number) => void
   readonly onEnd: () => void
+  readonly onReset?: () => void
+  readonly onStep?: (deltaPx: number) => void
 }
 
 function RightbarDragHandle({
   rightOffsetPx,
+  currentWidthPx,
+  maxWidthPx,
   label,
+  title,
   onStart,
   onDrag,
   onEnd,
+  onReset,
+  onStep,
 }: RightbarDragHandleProps): ReactNode {
   const [dragging, setDragging] = useState(false)
   const originX = useRef(0)
   const latestX = useRef(0)
   const frameId = useRef<number | null>(null)
   const captureRef = useRef<{ readonly el: HTMLDivElement; readonly pointerId: number } | null>(null)
-  const callbacksRef = useRef({ onStart, onDrag, onEnd })
-  callbacksRef.current = { onStart, onDrag, onEnd }
+  const callbacksRef = useRef({ onStart, onDrag, onEnd, onReset, onStep })
+  callbacksRef.current = { onStart, onDrag, onEnd, onReset, onStep }
 
   const finishDrag = useCallback(() => {
     const active = captureRef.current
@@ -292,11 +304,34 @@ function RightbarDragHandle({
     [finishDrag],
   )
 
+  const handleDoubleClick = useCallback(() => {
+    callbacksRef.current.onReset?.()
+  }, [])
+
+  const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.shiftKey ? 64 : 24
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      callbacksRef.current.onStep?.(step)
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      callbacksRef.current.onStep?.(-step)
+    } else if (event.key === 'Home' || event.key === '0') {
+      event.preventDefault()
+      callbacksRef.current.onReset?.()
+    }
+  }, [])
+
   return (
     <div
       role="separator"
+      tabIndex={0}
       aria-orientation="vertical"
       aria-label={label}
+      aria-valuemin={RIGHTBAR_MIN_WIDTH}
+      aria-valuemax={Math.max(RIGHTBAR_MIN_WIDTH, maxWidthPx)}
+      aria-valuenow={Math.round(currentWidthPx)}
+      title={title ?? label}
       className={css.dragHandle}
       style={{ right: `${rightOffsetPx}px` }}
       data-apsis-resize-handle="rightbar"
@@ -306,6 +341,8 @@ function RightbarDragHandle({
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
       onLostPointerCapture={handlePointerCancel}
+      onDoubleClick={handleDoubleClick}
+      onKeyDown={handleKeyDown}
     />
   )
 }
@@ -326,6 +363,8 @@ export interface ApsisShellViewProps {
   readonly onRightbarResizeStart?: () => void
   readonly onRightbarResizeDelta?: (dx: number) => void
   readonly onRightbarResizeEnd?: () => void
+  readonly onRightbarResizeReset?: () => void
+  readonly onRightbarResizeStep?: (deltaPx: number) => void
   /** Legacy Batch 0/1 sidebar slot content (rendered when `railContent`/`sessionDrawerContent` are omitted). */
   readonly sidebarContent?: ReactNode
   /** v0.3 left 52px floating character & space rail. Passing this enables the spatial rail + drawer layout. */
@@ -428,6 +467,8 @@ export function ApsisShellView({
   onRightbarResizeStart,
   onRightbarResizeDelta,
   onRightbarResizeEnd,
+  onRightbarResizeReset,
+  onRightbarResizeStep,
   sidebarContent,
   railContent,
   sessionDrawerContent,
@@ -1899,10 +1940,15 @@ export function ApsisShellView({
             onRightbarResizeEnd && (
               <RightbarDragHandle
                 rightOffsetPx={geometry.rightbarVisibleW + metrics.frameGap}
+                currentWidthPx={geometry.rightbarVisibleW}
+                maxWidthPx={geometry.rightbarMaxW}
                 label={t('resize.rightbar')}
+                title={t('resize.rightbarHint')}
                 onStart={onRightbarResizeStart}
                 onDrag={onRightbarResizeDelta}
                 onEnd={onRightbarResizeEnd}
+                onReset={onRightbarResizeReset}
+                onStep={onRightbarResizeStep}
               />
             )}
         </div>

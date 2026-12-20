@@ -456,6 +456,16 @@
   gap: var(--apsis-space-1);
   min-width: 0;
   overflow: hidden;
+  white-space: nowrap;
+}
+
+.tabTitleChip > svg {
+  flex: none;
+}
+
+.tabTitleChip > span {
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }

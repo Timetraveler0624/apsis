@@ -329,8 +329,13 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   margin-left: 0;
   padding-left: 0;
   overflow-x: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--apsis-scrollbar) transparent;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] .md-table-wide {
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
 }
 
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] .md-table-wide::-webkit-scrollbar {
@@ -1273,14 +1278,12 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 
 [data-apsis-root-shell] [data-textpreview-body],
 [data-apsis-root-shell] [data-textpreview-body]:has([data-pdf-preview]),
-[data-apsis-root-shell] [data-pdf-preview],
-[data-apsis-root-shell] [data-html-preview] {
+[data-apsis-root-shell] [data-pdf-preview] {
   background: transparent;
   color: var(--apsis-text);
 }
 
 [data-apsis-root-shell] [data-excel-unsupported-notice],
-[data-apsis-root-shell] [data-excel-formula-warning],
 [data-apsis-root-shell] [data-office-font-warning] {
   background: var(--apsis-warn-fill);
   border: var(--apsis-line-width) solid var(--apsis-line-2);
@@ -1390,6 +1393,13 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-float-grip] {
   background: transparent;
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  height: auto;
+  min-height: calc(var(--apsis-space-6) + var(--apsis-space-4));
+  padding-top: var(--apsis-space-2);
+  padding-bottom: var(--apsis-space-2);
+  padding-right: var(--apsis-space-2);
+  padding-left: var(--dsh-dockkit-strip-inline-start, var(--apsis-space-2));
+  box-sizing: border-box;
 }
 
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab] {
@@ -1398,6 +1408,16 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] :is([data-dockkit-tab], [data-dockkit-float-title]) svg {
+  flex: none;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-dock-scrim] {
+  background: color-mix(in srgb, var(--apsis-canvas) 72%, transparent);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
 }
 
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab]:not([data-dockkit-tab-quiet]):hover {
@@ -1489,8 +1509,13 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 
 [data-apsis-root-shell] [data-sidebar-terminal] .xterm-viewport {
   background: var(--apsis-terminal-bg);
-  scrollbar-width: thin;
-  scrollbar-color: var(--apsis-scrollbar) transparent;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  [data-apsis-root-shell] [data-sidebar-terminal] .xterm-viewport {
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
 }
 
 [data-apsis-root-shell] [data-sidebar-terminal] .xterm-viewport::-webkit-scrollbar {
@@ -1687,9 +1712,11 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   border-top: var(--apsis-line-width) solid var(--apsis-line-1);
 }
 
-[data-apsis-root-shell] [data-files-body] {
-  scrollbar-width: thin;
-  scrollbar-color: var(--apsis-scrollbar) transparent;
+@supports not selector(::-webkit-scrollbar) {
+  [data-apsis-root-shell] [data-files-body] {
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
 }
 
 [data-apsis-root-shell] [data-files-body]::-webkit-scrollbar {
@@ -1808,11 +1835,13 @@ body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel],
   }
 }
 
-body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] > div,
-body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] > div,
-[data-apsis-root-shell] [data-subagent-panel] > div {
-  scrollbar-width: thin;
-  scrollbar-color: var(--apsis-scrollbar) transparent;
+@supports not selector(::-webkit-scrollbar) {
+  body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] > div,
+  body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] > div,
+  [data-apsis-root-shell] [data-subagent-panel] > div {
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
 }
 
 body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] > div::-webkit-scrollbar,
@@ -2228,20 +2257,29 @@ body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 
 }
 
 /* 36. UX-4 Body-portaled Menu, MenuSurface (incl. macOS backing), Dockkit TabMenu & Tooltip Glass Polish:
- *     eliminates opaque macOS `[data-menu-backing]`, upgrades translucent menus/tooltips/tab-menus
- *     to legible Apsis frosted glass with `-webkit-backdrop-filter` and `1px` borders/separators
+ *     eliminates opaque macOS `[data-menu-backing]`, feeds translucent `--apsis-popover-fill` + `--apsis-glass-filter`
+ *     into `MenuSurface`'s inner `.material` layer (keeping the outer wrapper transparent so it never double-paints opaque),
+ *     and styles Dockkit tab menus & both portaled and in-shell tooltips in matching frosted glass
  *     (`ui-primitives/MenuSurface.module.css:21-49`, `Menu.module.css:164, 348`, `Tooltip.module.css`,
  *     `ui-dockkit/TabMenu.tsx:100-124`, `dockkit.module.css:583`). */
 body[data-apsis-root-active='true'] > :not(#root) [data-menu-material='translucent'],
-body[data-apsis-root-active='true'] > :not(#root)[data-menu-material='translucent'],
+body[data-apsis-root-active='true'] > :not(#root)[data-menu-material='translucent'] {
+  --dsw-menu-surface-fill: var(--apsis-popover-fill);
+  --dsw-specific-menu: var(--apsis-popover-fill);
+  --dsw-menu-backdrop-filter: var(--apsis-glass-filter);
+  background: transparent;
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  box-shadow: var(--apsis-shadow-float);
+}
+
 body[data-apsis-root-active='true'] > :not(#root) [data-dockkit-tab-menu],
 body[data-apsis-root-active='true'] > :not(#root)[data-dockkit-tab-menu] {
-  --dsw-menu-surface-fill: var(--apsis-lounge-overlay-fill);
-  --dsw-specific-menu: var(--apsis-lounge-overlay-fill);
-  --dsw-menu-backdrop-filter: var(--apsis-lounge-overlay-filter);
-  background: var(--apsis-lounge-overlay-fill);
-  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
-  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  --dsw-menu-surface-fill: var(--apsis-popover-fill);
+  --dsw-specific-menu: var(--apsis-popover-fill);
+  --dsw-menu-backdrop-filter: var(--apsis-glass-filter);
+  background: var(--apsis-popover-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
   border: var(--apsis-line-width) solid var(--apsis-line-2);
   box-shadow: var(--apsis-shadow-float);
 }
@@ -2260,10 +2298,11 @@ body[data-apsis-root-active='true'] > :not(#root) [role='menu'] [role='separator
 }
 
 body[data-apsis-root-active='true'] > :not(#root) [role='tooltip'],
-body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'] {
-  background: var(--apsis-lounge-overlay-fill);
-  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
-  backdrop-filter: var(--apsis-lounge-overlay-filter);
+body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
+[data-apsis-root-shell] [role='tooltip'] {
+  background: var(--apsis-popover-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
   border: var(--apsis-line-width) solid var(--apsis-line-2);
   color: var(--apsis-text);
   box-shadow: var(--apsis-shadow-float);
@@ -2271,25 +2310,30 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'] {
 
 @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
   body[data-apsis-root-active='true'] > :not(#root) [data-menu-material='translucent'],
-  body[data-apsis-root-active='true'] > :not(#root)[data-menu-material='translucent'],
+  body[data-apsis-root-active='true'] > :not(#root)[data-menu-material='translucent'] {
+    --dsw-menu-surface-fill: var(--apsis-surface-2);
+    --dsw-specific-menu: var(--apsis-surface-2);
+  }
+
   body[data-apsis-root-active='true'] > :not(#root) [data-dockkit-tab-menu],
   body[data-apsis-root-active='true'] > :not(#root)[data-dockkit-tab-menu],
   body[data-apsis-root-active='true'] > :not(#root) [role='tooltip'],
-  body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'] {
+  body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
+  [data-apsis-root-shell] [role='tooltip'] {
     background: var(--apsis-surface-2);
   }
 }
 
-/* 37. UX-4 Right-Sidebar Engineering Suite Defrosting (`ui-schedule`, `ui-plan`, `ui-deliverables`, `ui-subagent`):
- *     removes opaque `--dsw-alias-bg-base` slabs and `0.5px` borders across rightbar schedule detail,
- *     plan preview, changes-review diff, and embedded rightbar subagent chat while preserving opaque
- *     xterm contrast inside `ui-sidebar-terminal` (`TaskManagerPage.module.css`, `PlanPreview.module.css`,
+/* 37. UX-4 Right-Sidebar Engineering Suite Defrosting (`ui-plan`, `ui-deliverables`, `ui-subagent`):
+ *     removes opaque `--dsw-alias-bg-base` slabs and `0.5px` borders across rightbar plan preview,
+ *     changes-review diff, and embedded rightbar subagent chat while preserving opaque xterm contrast,
+ *     light Excel workbooks, and Apsis's own rightbar components (`PlanPreview.module.css`,
  *     `FileDiff.module.css`, `SubagentReadOnlyComposer.module.css`, `ui-subagent/sidebar-chat/index.tsx`). */
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] {
   --dsw-alias-bg-base: transparent;
 }
 
-[data-apsis-root-shell] [data-apsis-slot='rightbar'] :where(
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] :where([data-changes-review], [data-plan-preview]) :where(
   input:not([type='checkbox']):not([type='radio']):not([type='range']),
   textarea
 ) {
@@ -2318,11 +2362,11 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'] {
   border-color: var(--apsis-line-1);
 }
 
-[data-apsis-root-shell] [data-changes-review] [data-diff-line='added'] {
+[data-apsis-root-shell] [data-changes-review] :is([data-diff-line='add'], [data-diff-line='added']) {
   background: var(--apsis-diff-added);
 }
 
-[data-apsis-root-shell] [data-changes-review] [data-diff-line='deleted'] {
+[data-apsis-root-shell] [data-changes-review] :is([data-diff-line='del'], [data-diff-line='deleted']) {
   background: var(--apsis-diff-deleted);
 }
 
@@ -2353,13 +2397,8 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'] {
   background: transparent;
 }
 
-[data-apsis-root-shell] [data-sidebar-chat] [data-composer-seat] > div {
-  background: var(--apsis-fill-1);
-  border: var(--apsis-line-width) solid var(--apsis-line-1);
-  border-radius: var(--apsis-radius-md);
-}
-
-[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-schedule-reminder-entry] {
+/* Style only the read-only notice card inside subagent sidebar chat; leave full interactive `[data-composer-card]` cleanly single-framed. */
+[data-apsis-root-shell] [data-sidebar-chat] [data-composer-seat] [role='status'] {
   background: var(--apsis-fill-1);
   border: var(--apsis-line-width) solid var(--apsis-line-1);
   border-radius: var(--apsis-radius-md);

@@ -562,7 +562,8 @@ export function createArtifactsController(
     return createElement(
       'span',
       { className: canvasCss.tabTitleChip },
-      t('artifact.tab.title'),
+      createElement(ApsisArtifactIcon, { size: 14 }),
+      createElement('span', null, t('artifact.tab.title')),
     )
   })
 

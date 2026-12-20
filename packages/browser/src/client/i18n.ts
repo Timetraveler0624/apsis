@@ -20,7 +20,7 @@ export const zh = {
   'fields.customCdpUrl.hint': '可选：填写已有浏览器的远程调试地址（如 http://127.0.0.1:9223）以直接附着，留空则由插件隔离拉起。',
 
   // Sidebar tab & guide copy
-  'tab.title': '浏览器预览',
+  'tab.title': '浏览器',
   'tab.guideDescription': '实时查看浏览器画面，随时接管登录或人机验证',
   'tab.untitled': '未命名标签页',
 
@@ -97,7 +97,7 @@ export const en: Record<keyof typeof zh, string> = {
   'fields.customCdpUrl.hint': 'Optional: attach directly to an existing browser CDP endpoint (e.g. http://127.0.0.1:9223) instead of launching an isolated instance.',
 
   // Sidebar tab & guide copy
-  'tab.title': 'Browser Preview',
+  'tab.title': 'Browser',
   'tab.guideDescription': 'Watch live browser activity and take over anytime for sign-in or verification',
   'tab.untitled': 'Untitled Tab',
 

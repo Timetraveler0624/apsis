@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactElement } from 'react'
+import type { ComponentType, CSSProperties, ReactElement } from 'react'
 
 export interface ApsisGuideIconProps {
   readonly size?: number | string
@@ -43,7 +43,7 @@ export function ApsisContextIcon({ size, className, style }: ApsisGuideIconProps
   )
 }
 
-/** Crisp linear preview-canvas emblem for the "产物预览画布" rightbar tab & guide entry. */
+/** Crisp linear preview-canvas emblem for the "产物画布" rightbar tab & guide entry. */
 export function ApsisArtifactIcon({ size, className, style }: ApsisGuideIconProps): ReactElement {
   const dim = resolveIconSize(size)
   return (
@@ -103,6 +103,82 @@ export function ApsisBtwIcon({ size, className, style }: ApsisGuideIconProps): R
   )
 }
 
+/** Crisp monochrome linear folder emblem for workspace files in Apsis rightbar guide & tabs. */
+export function ApsisFilesIcon({ size, className, style }: ApsisGuideIconProps): ReactElement {
+  const dim = resolveIconSize(size)
+  return (
+    <svg
+      width={dim}
+      height={dim}
+      viewBox="0 0 20 20"
+      fill="none"
+      className={className}
+      style={style}
+      aria-hidden="true"
+    >
+      <path
+        d="M2.75 5.75A2 2 0 0 1 4.75 3.75h3.15a1.5 1.5 0 0 1 1.15.54l1.1 1.21a1.5 1.5 0 0 0 1.15.5h3.95a2 2 0 0 1 2 2v6.25a2 2 0 0 1-2 2H4.75a2 2 0 0 1-2-2V5.75Z"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/** Crisp monochrome linear terminal emblem for rightbar guide & tabs. */
+export function ApsisTerminalIcon({ size, className, style }: ApsisGuideIconProps): ReactElement {
+  const dim = resolveIconSize(size)
+  return (
+    <svg
+      width={dim}
+      height={dim}
+      viewBox="0 0 20 20"
+      fill="none"
+      className={className}
+      style={style}
+      aria-hidden="true"
+    >
+      <rect
+        x="2.75"
+        y="3.5"
+        width="14.5"
+        height="13"
+        rx="2.75"
+        stroke="currentColor"
+        strokeWidth="1.45"
+      />
+      <path
+        d="M6.25 8L8.75 10.25L6.25 12.5M10.5 12.5H13.75"
+        stroke="currentColor"
+        strokeWidth="1.45"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+/** Crisp monochrome linear globe emblem for the live browser preview tab & guide entry. */
+export function ApsisBrowserIcon({ size, className, style }: ApsisGuideIconProps): ReactElement {
+  const dim = resolveIconSize(size)
+  return (
+    <svg
+      width={dim}
+      height={dim}
+      viewBox="0 0 20 20"
+      fill="none"
+      className={className}
+      style={style}
+      aria-hidden="true"
+    >
+      <circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="1.45" />
+      <ellipse cx="10" cy="10" rx="3.1" ry="7" stroke="currentColor" strokeWidth="1.35" />
+      <path d="M3.25 10H16.75" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 /** Subtle fallback linear icon when a third-party rightbar plugin omits `guide[].icon`. */
 export function ApsisToolFallbackIcon({ size, className, style }: ApsisGuideIconProps): ReactElement {
   const dim = resolveIconSize(size)
@@ -122,4 +198,21 @@ export function ApsisToolFallbackIcon({ size, className, style }: ApsisGuideIcon
       <rect x="11" y="11" width="5.5" height="5.5" rx="1.5" stroke="currentColor" strokeWidth="1.4" />
     </svg>
   )
+}
+
+const BUILTIN_RIGHTBAR_ICONS: Readonly<Record<string, ComponentType<ApsisGuideIconProps>>> = {
+  'apsis-context': ApsisContextIcon,
+  'apsis-btw': ApsisBtwIcon,
+  files: ApsisFilesIcon,
+  terminal: ApsisTerminalIcon,
+  'apsis-artifact': ApsisArtifactIcon,
+  'apsis-browser': ApsisBrowserIcon,
+}
+
+/** Resolve a unified monochrome Linear icon for any built-in rightbar tool kind. */
+export function resolveApsisRightbarIcon(
+  kind: string,
+  fallback?: ComponentType<ApsisGuideIconProps>,
+): ComponentType<ApsisGuideIconProps> {
+  return BUILTIN_RIGHTBAR_ICONS[kind] ?? fallback ?? ApsisToolFallbackIcon
 }

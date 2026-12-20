@@ -197,7 +197,7 @@ describe('layout-store breakpoints, 1599/1600 crossing, drawer & width clamping'
     expect(resolveShellGeometry(store.getState()).isDrawer).toBe(false)
     expect(resolveShellGeometry(store.getState()).sidebarInFlow).toBe(true)
 
-    // Clamping & persistence in docked mode (min 300, max 70% of 2000 = 1400)
+    // Clamping & persistence in docked mode (min 300, max respects both 70% AND 440px main floor: 2000 - 272 - 12 - 440 = 1276)
     store.setAppWidth(2000)
     store.openRightbar(true, false)
     store.setRightbarWidth(150)
@@ -205,25 +205,36 @@ describe('layout-store breakpoints, 1599/1600 crossing, drawer & width clamping'
     expect(storage.getItem(RIGHTBAR_WIDTH_STORAGE_KEY)).toBe('300')
 
     store.setRightbarWidth(1800)
-    expect(store.getState().rightbarWidth).toBe(1400)
-    expect(storage.getItem(RIGHTBAR_WIDTH_STORAGE_KEY)).toBe('1400')
+    expect(store.getState().rightbarWidth).toBe(1276)
+    expect(storage.getItem(RIGHTBAR_WIDTH_STORAGE_KEY)).toBe('1276')
+    expect(resolveShellGeometry(store.getState()).mainW).toBeGreaterThanOrEqual(440)
 
-    // Float mode enforces BOTH the 70% appWidth cap AND mainW - 2*frameGap cap WITHOUT destroying persisted 1400 preference
+    // Float mode uses its own persisted width (no wide->narrow whiplash from docked 1276) and enforces both 70% & mainW-2*gap caps
     store.setAppWidth(1200)
     store.closeRightbar()
     store.openRightbar(true, false)
+    const gFloat1200Default = resolveShellGeometry(store.getState())
+    expect(gFloat1200Default.rightbarMode).toBe('float')
+    expect(gFloat1200Default.rightbarVisibleW).toBe(360)
+    expect(store.getState().rightbarWidth).toBe(1276)
+
+    // Dragging float width to 1000 clamps at 70% of 1200 (840) without overwriting docked 1276
+    store.setRightbarWidth(1000)
     const gFloat1200 = resolveShellGeometry(store.getState())
-    expect(gFloat1200.rightbarMode).toBe('float')
-    // At 1200px: 70% = 840 < mainW - 2*frameGap (904) -> 840 wins
     expect(gFloat1200.rightbarVisibleW).toBe(840)
-    expect(store.getState().rightbarWidth).toBe(1400)
+    expect(store.getState().rightbarWidth).toBe(1276)
 
     store.setAppWidth(960)
     const gFloat960 = resolveShellGeometry(store.getState())
     expect(gFloat960.rightbarMode).toBe('float')
-    // At 960px: mainW - 2*frameGap (664) < 70% (672) -> 664 wins
+    // At 960px: mainW - 2*frameGap (664) < 70% (672) -> 664 wins, preserving float preference (840) & docked preference (1276)
     expect(gFloat960.rightbarVisibleW).toBe(960 - 272 - 24)
-    expect(store.getState().rightbarWidth).toBe(1400)
+    expect(store.getState().rightbarWidth).toBe(1276)
+
+    // Double-click / keyboard reset restores default for active mode only
+    store.resetRightbarWidth()
+    expect(store.getState().rightbarFloatWidth).toBeNull()
+    expect(store.getState().rightbarWidth).toBe(1276)
   })
 })
 

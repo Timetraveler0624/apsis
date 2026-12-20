@@ -10,7 +10,7 @@ import {
   type ReactElement,
 } from 'react'
 import type { ShellTranslate } from '../i18n.js'
-import { ApsisToolFallbackIcon } from './ApsisRightbarIcons.js'
+import { resolveApsisRightbarIcon } from './ApsisRightbarIcons.js'
 import styles from './ApsisRightbarGuide.module.css'
 
 export interface RightbarGuideEntryItem {
@@ -48,10 +48,27 @@ export interface ApsisRightbarGuideProps {
   readonly registry?: RightbarGuideRegistryView
   readonly onOpenKind: (kind: string) => void
   readonly terminalShells?: GuideTerminalShellsAdapter
+  /** Whether the active session is bound to a local workspace folder (`false` in Daily Chat). */
+  readonly hasWorkspace?: boolean
+  /** Tab kinds already open in the active session rightbar (surfaced as a quiet status badge). */
+  readonly openKinds?: ReadonlySet<string>
   readonly t: ShellTranslate
 }
 
 const EMPTY_GUIDE_ITEMS: readonly RightbarGuideEntryItem[] = Object.freeze([])
+
+const BUILTIN_SHORTCUT_HINTS: Readonly<Record<string, string>> = Object.freeze({
+  files: 'Ctrl + Alt + P',
+  terminal: 'Ctrl + `',
+})
+
+const SINGLETON_GUIDE_KINDS = new Set<string>([
+  'apsis-context',
+  'apsis-btw',
+  'files',
+  'apsis-artifact',
+  'apsis-browser',
+])
 
 function readGuideSnapshot(registry?: RightbarGuideRegistryView): readonly RightbarGuideEntryItem[] {
   if (!registry || typeof registry.guide !== 'function') return EMPTY_GUIDE_ITEMS
@@ -86,12 +103,18 @@ function TerminalShellPicker({
   readonly t: ShellTranslate
 }): ReactElement {
   const [open, setOpen] = useState(false)
+  const [openUpward, setOpenUpward] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const [state, setState] = useState<ShellMenuState>({ phase: 'idle' })
   const wrapRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!open) return
+    if (typeof window !== 'undefined' && typeof wrapRef.current?.getBoundingClientRect === 'function') {
+      const rect = wrapRef.current.getBoundingClientRect()
+      const spaceBelow = window.innerHeight - rect.bottom
+      setOpenUpward(spaceBelow < 180 && rect.top > spaceBelow)
+    }
     const controller = new AbortController()
     setState({ phase: 'loading' })
     void adapter.loadShells(controller.signal).then(
@@ -181,7 +204,7 @@ function TerminalShellPicker({
 
       {open ? (
         <div
-          className={styles.shellMenu}
+          className={openUpward ? `${styles.shellMenu} ${styles.shellMenuUp}` : styles.shellMenu}
           role="menu"
           aria-label={t('wing.guide.shellMenu')}
           data-apsis-guide-shell-menu="terminal"
@@ -233,6 +256,8 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
   registry,
   onOpenKind,
   terminalShells,
+  hasWorkspace = true,
+  openKinds,
   t,
 }: ApsisRightbarGuideProps): ReactElement {
   const subscribe = useCallback(
@@ -277,9 +302,30 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
           {entries.map(entry => {
             const title = safeCallText(entry.title) || entry.kind
             const desc = safeCallText(entry.description)
-            const IconComp = entry.icon ?? ApsisToolFallbackIcon
+            const IconComp = resolveApsisRightbarIcon(entry.kind, entry.icon)
             const key = `${entry.providerId ?? entry.kind}:${entry.id}`
             const showShellPicker = entry.kind === 'terminal' && Boolean(terminalShells)
+            const shortcutHint = BUILTIN_SHORTCUT_HINTS[entry.kind]
+            const needsWorkspace = entry.kind === 'files' && !hasWorkspace
+            const isAlreadyOpen =
+              SINGLETON_GUIDE_KINDS.has(entry.kind) && Boolean(openKinds?.has(entry.kind))
+
+            const trailingMeta = (
+              <span className={styles.cardTrailing}>
+                {needsWorkspace ? (
+                  <span className={styles.metaBadge} data-apsis-guide-badge="needs-workspace">
+                    {t('wing.guide.needsWorkspace')}
+                  </span>
+                ) : isAlreadyOpen ? (
+                  <span className={styles.metaBadge} data-apsis-guide-badge="open">
+                    {t('wing.guide.openBadge')}
+                  </span>
+                ) : null}
+                {shortcutHint ? (
+                  <kbd className={styles.shortcutHint}>{shortcutHint}</kbd>
+                ) : null}
+              </span>
+            )
 
             if (showShellPicker && terminalShells) {
               return (
@@ -302,6 +348,7 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
                       <span className={styles.cardTitle}>{title}</span>
                       {desc ? <span className={styles.cardDesc}>{desc}</span> : null}
                     </span>
+                    {trailingMeta}
                   </button>
                   <TerminalShellPicker adapter={terminalShells} t={t} />
                 </div>
@@ -313,7 +360,7 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
                 key={key}
                 type="button"
                 role="listitem"
-                className={styles.card}
+                className={needsWorkspace ? `${styles.card} ${styles.cardMuted}` : styles.card}
                 data-apsis-guide-entry={entry.kind}
                 data-sidebar-right-guide-entry={entry.kind}
                 onClick={() => onOpenKind(entry.kind)}
@@ -325,6 +372,7 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
                   <span className={styles.cardTitle}>{title}</span>
                   {desc ? <span className={styles.cardDesc}>{desc}</span> : null}
                 </span>
+                {trailingMeta}
               </button>
             )
           })}

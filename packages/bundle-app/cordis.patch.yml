@@ -116,6 +116,11 @@
 - id: product-analytics
   disabled: true
 
+# UX-4 Round 2: Explicitly disable upstream `ui-sidebar-browser` so desktop-profile launches
+# never render a duplicate Browser card alongside `@apsis-ai/browser`.
+- id: ui-sidebar-browser
+  disabled: true
+
 # Mount Apsis shared background infrastructure, long-term memory, multi-agent profiles, web providers, and vetted MIT community plugins.
 - insert:
     - id: apsis-core-infra

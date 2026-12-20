@@ -312,7 +312,30 @@ export function createBtwTabController(
       [snapshot, sessionId],
     )
     const base = t('btw.card.title')
-    return count > 0 ? `${base} (${String(count)})` : base
+    const label = count > 0 ? `${base} (${String(count)})` : base
+    return createElement(
+      'span',
+      {
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 'var(--apsis-space-1)',
+          minWidth: 0,
+        },
+      },
+      createElement(ApsisBtwIcon, { size: 14 }),
+      createElement(
+        'span',
+        {
+          style: {
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          },
+        },
+        label,
+      ),
+    )
   }
 
   const registerBody = (): (() => void) =>

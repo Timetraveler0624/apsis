@@ -10,6 +10,7 @@ export interface HostObservable<T> {
 export interface StorageLike {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
+  removeItem?(key: string): void
 }
 
 export type RightbarMode = 'collapsed' | 'docked' | 'float' | 'fullscreen'
@@ -60,10 +61,14 @@ export const RIGHTBAR_WIDE_BREAKPOINT = 1680
 export const RIGHTBAR_WIDE_DEFAULT_WIDTH = 420
 /** Maximum docked rightbar width as a fraction of app width (§2.3). */
 export const RIGHTBAR_MAX_RATIO = 0.7
+/** Minimum main conversation column width preserved when resizing a docked rightbar (UX-4 R2). */
+export const RIGHTBAR_MIN_MAIN_WIDTH = 440
 /** Gap in px between the 52px floating rail and the sliding/pinned session drawer (`--apsis-space-2`). */
 export const RAIL_DRAWER_GAP = 8
-/** localStorage key persisting the user's dragged rightbar visible width. */
+/** localStorage key persisting the user's dragged docked rightbar visible width. */
 export const RIGHTBAR_WIDTH_STORAGE_KEY = 'apsis.ui-shell.rightbarWidth.v1'
+/** localStorage key persisting the user's dragged floating-overlay rightbar visible width (separate from docked to avoid wide<->narrow whiplash). */
+export const RIGHTBAR_FLOAT_WIDTH_STORAGE_KEY = 'apsis.ui-shell.rightbarFloatWidth.v1'
 /** localStorage key persisting whether the v0.3 session drawer is pinned full-height in flow. */
 export const DRAWER_PINNED_STORAGE_KEY = 'apsis.ui-shell.drawerPinned.v1'
 /** Leading clearance published for native `ConversationRoot` title row when `shell.leading` is visible. */
@@ -96,8 +101,10 @@ export interface ApsisLayoutState {
   readonly rightbarFullscreen: boolean
   /** Wide-screen rightbar presentation (`floating-card` default vs full-height `docked-wing`). */
   readonly rightbarCardMode: RightbarCardMode
-  /** Persisted visible glass width of the rightbar in px, or null for default (`panelW - frameGap`). */
+  /** Persisted visible glass width of the docked rightbar in px, or null for default (`panelW - frameGap`). */
   readonly rightbarWidth: number | null
+  /** Persisted visible glass width of the floating-overlay rightbar in px, or null for default. */
+  readonly rightbarFloatWidth?: number | null
   /**
    * Transient one-shot flag raised when `appWidth` crosses downward across `panelBreakpoint`
    * while docked, pulsing `canShow: false` so native `ui-sidebar-right` collapses cleanly
@@ -180,12 +187,15 @@ export function readShellMetrics(element: Element | null | undefined): ShellMetr
   }
 }
 
-export function readPersistedRightbarWidth(storage?: StorageLike | null): number | null {
+export function readPersistedRightbarWidth(
+  storage?: StorageLike | null,
+  storageKey: string = RIGHTBAR_WIDTH_STORAGE_KEY,
+): number | null {
   const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
   if (!target) return null
   try {
-    const raw = target.getItem(RIGHTBAR_WIDTH_STORAGE_KEY)
-    if (raw === null) return null
+    const raw = target.getItem(storageKey)
+    if (raw === null || raw.trim() === '') return null
     const parsed = Number.parseFloat(raw)
     if (!Number.isFinite(parsed) || parsed < RIGHTBAR_MIN_WIDTH) return null
     return Math.round(parsed)
@@ -194,13 +204,34 @@ export function readPersistedRightbarWidth(storage?: StorageLike | null): number
   }
 }
 
-export function writePersistedRightbarWidth(width: number, storage?: StorageLike | null): void {
+export function writePersistedRightbarWidth(
+  width: number,
+  storage?: StorageLike | null,
+  storageKey: string = RIGHTBAR_WIDTH_STORAGE_KEY,
+): void {
   const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
   if (!target) return
   try {
-    target.setItem(RIGHTBAR_WIDTH_STORAGE_KEY, String(Math.round(width)))
+    target.setItem(storageKey, String(Math.round(width)))
   } catch {
     // Storage quota / private mode failures keep working in-memory.
+  }
+}
+
+export function clearPersistedRightbarWidth(
+  storage?: StorageLike | null,
+  storageKey: string = RIGHTBAR_WIDTH_STORAGE_KEY,
+): void {
+  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
+  if (!target) return
+  try {
+    if (typeof target.removeItem === 'function') {
+      target.removeItem(storageKey)
+    } else {
+      target.setItem(storageKey, '')
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
   }
 }
 
@@ -288,15 +319,20 @@ export function resolveShellGeometry(
     appWidth >= RIGHTBAR_WIDE_BREAKPOINT
       ? Math.max(baseVisibleRightbarW, RIGHTBAR_WIDE_DEFAULT_WIDTH)
       : baseVisibleRightbarW
-  const preferredVisibleW = state.rightbarWidth ?? defaultVisibleRightbarW
+  const preferredDockedW = state.rightbarWidth ?? defaultVisibleRightbarW
+  const preferredFloatW = state.rightbarFloatWidth ?? baseVisibleRightbarW
 
-  // Docked upper bound: 70% of appWidth (also never overflowing total frame minus sidebar & gap).
+  // Docked upper bound: 70% of appWidth AND never crushing the main reading column below RIGHTBAR_MIN_MAIN_WIDTH.
   const ratioMaxW = Math.max(RIGHTBAR_MIN_WIDTH, Math.floor(appWidth * RIGHTBAR_MAX_RATIO))
+  const mainFloorMaxW = Math.max(
+    RIGHTBAR_MIN_WIDTH,
+    appWidth - sideTrack - metrics.frameGap - RIGHTBAR_MIN_MAIN_WIDTH,
+  )
   const dockedMaxW = Math.max(
     RIGHTBAR_MIN_WIDTH,
-    Math.min(ratioMaxW, Math.max(RIGHTBAR_MIN_WIDTH, appWidth - sideTrack - metrics.frameGap)),
+    Math.min(ratioMaxW, mainFloorMaxW),
   )
-  const dockedVisibleW = clampNumber(preferredVisibleW, RIGHTBAR_MIN_WIDTH, dockedMaxW)
+  const dockedVisibleW = clampNumber(preferredDockedW, RIGHTBAR_MIN_WIDTH, dockedMaxW)
   const dockedTrackW = rightbarMode === 'docked' ? dockedVisibleW + metrics.frameGap : 0
 
   const mainX = sideTrack
@@ -305,7 +341,7 @@ export function resolveShellGeometry(
   // Float upper bound: mainW - 2 * frameGap (and never above 70% of appWidth).
   const floatRoomMaxW = Math.max(RIGHTBAR_MIN_WIDTH, mainW - 2 * metrics.frameGap)
   const floatMaxW = Math.max(RIGHTBAR_MIN_WIDTH, Math.min(ratioMaxW, floatRoomMaxW))
-  const floatVisibleW = clampNumber(preferredVisibleW, RIGHTBAR_MIN_WIDTH, floatMaxW)
+  const floatVisibleW = clampNumber(preferredFloatW, RIGHTBAR_MIN_WIDTH, floatMaxW)
 
   const fullscreenLeftPx = spatialRailEnabled
     ? drawerPinnedInFlow
@@ -379,6 +415,7 @@ export interface ApsisLayoutStore {
   openRightbar(track: boolean, fullscreen: boolean): void
   closeRightbar(): void
   setRightbarWidth(visiblePx: number, metrics?: ShellMetrics): void
+  resetRightbarWidth(metrics?: ShellMetrics): void
   clearPendingCollapseRightbar(): void
 }
 
@@ -407,7 +444,8 @@ export function createApsisLayoutStore(options?: {
     rightbarShown: false,
     rightbarFullscreen: false,
     rightbarCardMode: options?.initialRightbarCardMode ?? 'docked-wing',
-    rightbarWidth: readPersistedRightbarWidth(storage),
+    rightbarWidth: readPersistedRightbarWidth(storage, RIGHTBAR_WIDTH_STORAGE_KEY),
+    rightbarFloatWidth: readPersistedRightbarWidth(storage, RIGHTBAR_FLOAT_WIDTH_STORAGE_KEY),
     pendingCollapseRightbar: false,
   }
 
@@ -431,6 +469,7 @@ export function createApsisLayoutStore(options?: {
       current.rightbarFullscreen === next.rightbarFullscreen &&
       current.rightbarCardMode === next.rightbarCardMode &&
       current.rightbarWidth === next.rightbarWidth &&
+      current.rightbarFloatWidth === next.rightbarFloatWidth &&
       current.pendingCollapseRightbar === next.pendingCollapseRightbar
     ) {
       return
@@ -654,7 +693,15 @@ export function createApsisLayoutStore(options?: {
       if (!Number.isFinite(visiblePx)) return
       const geometry = resolveShellGeometry(current, metrics)
       const clamped = clampNumber(visiblePx, RIGHTBAR_MIN_WIDTH, geometry.rightbarMaxW)
-      writePersistedRightbarWidth(clamped, storage)
+      if (geometry.rightbarMode === 'float') {
+        writePersistedRightbarWidth(clamped, storage, RIGHTBAR_FLOAT_WIDTH_STORAGE_KEY)
+        commit({
+          ...current,
+          rightbarFloatWidth: clamped,
+        })
+        return
+      }
+      writePersistedRightbarWidth(clamped, storage, RIGHTBAR_WIDTH_STORAGE_KEY)
       const defaultVisibleW = Math.max(RIGHTBAR_MIN_WIDTH, metrics.panelW - metrics.frameGap)
       const promotedCardMode: RightbarCardMode =
         clamped > defaultVisibleW ? 'docked-wing' : current.rightbarCardMode
@@ -662,6 +709,23 @@ export function createApsisLayoutStore(options?: {
         ...current,
         rightbarWidth: clamped,
         rightbarCardMode: promotedCardMode,
+      })
+    },
+
+    resetRightbarWidth(metrics: ShellMetrics = DEFAULT_SHELL_METRICS) {
+      const geometry = resolveShellGeometry(current, metrics)
+      if (geometry.rightbarMode === 'float') {
+        clearPersistedRightbarWidth(storage, RIGHTBAR_FLOAT_WIDTH_STORAGE_KEY)
+        commit({
+          ...current,
+          rightbarFloatWidth: null,
+        })
+        return
+      }
+      clearPersistedRightbarWidth(storage, RIGHTBAR_WIDTH_STORAGE_KEY)
+      commit({
+        ...current,
+        rightbarWidth: null,
       })
     },
 

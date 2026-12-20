@@ -315,7 +315,29 @@ export function registerBrowserPreviewTab(
     const effectiveT: BrowserTranslator = slotT
       ? createBrowserTranslator(key => slotT(key), fallbackLang)
       : resolveT()
-    return effectiveT('tab.title')
+    return createElement(
+      'span',
+      {
+        style: {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 'var(--apsis-space-1, 4px)',
+          minWidth: 0,
+        },
+      },
+      createElement(ApsisBrowserGuideIcon, { size: 14 }),
+      createElement(
+        'span',
+        {
+          style: {
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          },
+        },
+        effectiveT('tab.title'),
+      ),
+    )
   }
 
   const registerBodySlot = (): (() => void) =>

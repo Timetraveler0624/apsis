@@ -627,7 +627,7 @@
       box-shadow var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
-  /* ── Rightbar left-edge 8px drag handle (shows 2px --apsis-line-3 on hover/drag) ── */
+  /* ── Rightbar left-edge 8px drag handle (subtle resting pill cue, 2px line on hover/focus/drag) ── */
   .dragHandle {
     position: absolute;
     top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
@@ -637,6 +637,24 @@
     cursor: col-resize;
     touch-action: none;
     z-index: calc(var(--apsis-z-panel-float) + 2);
+    outline: none;
+  }
+
+  .dragHandle::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: calc(var(--apsis-line-width) * 3);
+    height: var(--apsis-space-6);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-line-2);
+    opacity: 0.45;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      height var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
   .dragHandle::after {
@@ -653,9 +671,22 @@
     transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
+  .dragHandle:hover::before,
+  .dragHandle:focus-visible::before,
+  .dragHandle[data-dragging='true']::before {
+    opacity: 1;
+    height: var(--apsis-space-8);
+    background: var(--apsis-warm);
+  }
+
   .dragHandle:hover::after,
+  .dragHandle:focus-visible::after,
   .dragHandle[data-dragging='true']::after {
     opacity: 1;
+  }
+
+  .dragHandle:focus-visible::after {
+    background: var(--apsis-focus-ring);
   }
 
   .app[data-apsis-animating]:not([data-apsis-dragging]) .dragHandle {

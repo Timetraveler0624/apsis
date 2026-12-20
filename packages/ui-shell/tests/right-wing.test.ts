@@ -1299,15 +1299,17 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     expect(registeredDefs[0]?.title('sidebar://apsis-context')).toBe('这段对话')
     expect(registeredDefs[0]?.guide?.[0]?.title()).toBe('这段对话')
 
-    // Stage 2 verification: keyed tab slot (`definition.id`) + custom crystal-glass guide chain slot
-    expect(registeredSlots).toHaveLength(2)
+    // Stage 2 verification: keyed tab body + title slots (`definition.id`) + custom crystal-glass guide chain slot
+    expect(registeredSlots).toHaveLength(3)
     expect(registeredSlots[0]?.name).toBe('sidebar.right.pane.tab')
     expect(registeredSlots[0]?.key).toBe('apsis-context-tab')
     expect(registeredSlots[0]?.key).not.toBe('apsis-context')
-    expect(registeredSlots[1]?.name).toBe('sidebar.right.tab.guide')
-    expect(typeof registeredSlots[1]?.select).toBe('function')
-    expect(registeredSlots[1]?.select?.({})).toBe(true)
-    expect((registeredSlots[1]?.priority ?? 0) < 0).toBe(true)
+    expect(registeredSlots[1]?.name).toBe('sidebar.right.pane.tab.title')
+    expect(registeredSlots[1]?.key).toBe('apsis-context-tab')
+    expect(registeredSlots[2]?.name).toBe('sidebar.right.tab.guide')
+    expect(typeof registeredSlots[2]?.select).toBe('function')
+    expect(registeredSlots[2]?.select?.({})).toBe(true)
+    expect((registeredSlots[2]?.priority ?? 0) < 0).toBe(true)
 
     // Unpersisted session at >=1600 -> auto-opens `apsis-context` in unified full-height `'docked-wing'`
     mountedStore.set('s_new_wide')
@@ -1349,6 +1351,7 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     expect(unregisteredDefs).toEqual(['apsis-context-tab'])
     expect(unregisteredSlots).toEqual([
       'sidebar.right.tab.guide:',
+      'sidebar.right.pane.tab.title:apsis-context-tab',
       'sidebar.right.pane.tab:apsis-context-tab',
     ])
     expect(mountedStore.listenerCount()).toBe(0)

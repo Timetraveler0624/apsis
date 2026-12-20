@@ -939,6 +939,8 @@ export interface PersistedSessionLineageEntry {
   readonly modeReason?: 'user' | 'fork_readonly' | 'group'
   /** True when a cold `setSessionMode()` changed mode in lineage before a live session existed to append it to JSONL (`UX4-P1-03`). */
   readonly pendingModeSyncToLog?: boolean
+  /** True when a cold `bindSessionToAgent()` changed binding in lineage before a live session existed to append it to JSONL (`UX4-P1-02`). */
+  readonly pendingAgentSyncToLog?: boolean
   readonly origin?: 'subagent' | 'foreground'
   readonly parentSessionId?: string
   readonly rootUserMessageId?: string
@@ -1052,16 +1054,34 @@ export function readGovernanceMetaReadOnly(memoryRootDir: string): ReadOnlyGover
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { corrupt: true, meta: {} }
     }
+    // Reject malformed security-critical governance flags (e.g. `"true"` or `1` for boolean rebuild flag)
+    // instead of silently dropping them (`UX4-P2-01`).
+    if (
+      parsed.lineageQuarantinedNeedsRebuild !== undefined &&
+      typeof parsed.lineageQuarantinedNeedsRebuild !== 'boolean'
+    ) {
+      return { corrupt: true, meta: {} }
+    }
+    if (
+      parsed.firstEnabledAt !== undefined &&
+      (typeof parsed.firstEnabledAt !== 'number' || !Number.isFinite(parsed.firstEnabledAt))
+    ) {
+      return { corrupt: true, meta: {} }
+    }
+    if (
+      parsed.disabledTimeIntervals !== undefined &&
+      !Array.isArray(parsed.disabledTimeIntervals)
+    ) {
+      return { corrupt: true, meta: {} }
+    }
     return {
       corrupt: false,
       meta: {
-        ...(typeof parsed.firstEnabledAt === 'number' && Number.isFinite(parsed.firstEnabledAt)
-          ? { firstEnabledAt: parsed.firstEnabledAt }
-          : {}),
-        ...(Array.isArray(parsed.disabledTimeIntervals)
+        ...(parsed.firstEnabledAt !== undefined ? { firstEnabledAt: parsed.firstEnabledAt } : {}),
+        ...(parsed.disabledTimeIntervals !== undefined
           ? { disabledTimeIntervals: parsed.disabledTimeIntervals }
           : {}),
-        ...(typeof parsed.lineageQuarantinedNeedsRebuild === 'boolean'
+        ...(parsed.lineageQuarantinedNeedsRebuild !== undefined
           ? { lineageQuarantinedNeedsRebuild: parsed.lineageQuarantinedNeedsRebuild }
           : {}),
       },
@@ -1373,7 +1393,14 @@ export function getPendingDeleteSessionSet(lineageFilePath: string): ReadonlySet
 function isValidPersistedLineageEntry(value: unknown): value is PersistedSessionLineageEntry {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const rec = value as Record<string, unknown>
-  if (rec.agentId !== undefined && typeof rec.agentId !== 'string') return false
+  if (rec.agentId !== undefined) {
+    if (typeof rec.agentId !== 'string') return false
+    try {
+      assertSafeAgentSlug(rec.agentId)
+    } catch {
+      return false
+    }
+  }
   if (
     rec.mode !== undefined &&
     rec.mode !== 'write' &&
@@ -1391,6 +1418,9 @@ function isValidPersistedLineageEntry(value: unknown): value is PersistedSession
     return false
   }
   if (rec.pendingModeSyncToLog !== undefined && typeof rec.pendingModeSyncToLog !== 'boolean') {
+    return false
+  }
+  if (rec.pendingAgentSyncToLog !== undefined && typeof rec.pendingAgentSyncToLog !== 'boolean') {
     return false
   }
   if (rec.origin !== undefined && rec.origin !== 'subagent' && rec.origin !== 'foreground') {
@@ -1592,6 +1622,8 @@ export function upsertSessionLineageEntry(
     prev.agentId === nextEntry.agentId &&
     prev.mode === nextEntry.mode &&
     prev.modeReason === nextEntry.modeReason &&
+    prev.pendingModeSyncToLog === nextEntry.pendingModeSyncToLog &&
+    prev.pendingAgentSyncToLog === nextEntry.pendingAgentSyncToLog &&
     prev.origin === nextEntry.origin &&
     prev.parentSessionId === nextEntry.parentSessionId &&
     prev.rootUserMessageId === nextEntry.rootUserMessageId &&

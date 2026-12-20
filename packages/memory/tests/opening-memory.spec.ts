@@ -15,6 +15,7 @@ import ApsisMemory, {
   MEMORY_ACTIONS_PATH,
   parseFrozenMemoryPromptSection,
   parseHandoffDocument,
+  SessionModeLockedError,
   type SessionOpeningMemorySnapshot,
 } from '../src/index.js'
 
@@ -64,7 +65,41 @@ afterEach(() => {
   }
 })
 
+function makeUserMsg(text: string) {
+  return createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text }],
+  })
+}
+
+async function runCompletedTurn(
+  agent: {
+    followup(m: ReturnType<typeof createUserMessage>): void
+    whenIdle(): Promise<void>
+    readonly session: { snapshotEvents(): readonly { type: string; data?: unknown }[] }
+  },
+  text: string,
+  capturedRequests?: readonly unknown[],
+) {
+  const reqCountBefore = capturedRequests?.length ?? 0
+  const turnEndsBefore = agent.session.snapshotEvents().filter(ev => ev.type === 'turn/end').length
+  agent.followup(makeUserMsg(text))
+  await agent.whenIdle()
+  await sleep(40)
+  const events = agent.session.snapshotEvents()
+  const turnEnds = events.filter(ev => ev.type === 'turn/end')
+  expect(turnEnds.length).toBeGreaterThan(turnEndsBefore)
+  const lastTurnEnd = turnEnds.at(-1)?.data as { reason?: { kind?: string } } | undefined
+  expect(lastTurnEnd?.reason?.kind).toBe('completed')
+  expect(events.some(ev => ev.type === 'user/message')).toBe(true)
+  expect(events.some(ev => ev.type === 'request/header')).toBe(true)
+  if (capturedRequests) {
+    expect(capturedRequests.length).toBeGreaterThan(reqCountBefore)
+  }
+}
+
 async function bootMemoryHost(root: string, opts?: { enabled?: boolean; sharePublicFacts?: boolean }) {
+  const capturedRequests: unknown[] = []
   const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
   const httpServer = createServer((httpReq, httpRes) => {
     const urlObj = new URL(httpReq.url ?? '/', 'http://127.0.0.1')
@@ -95,7 +130,8 @@ async function bootMemoryHost(root: string, opts?: { enabled?: boolean; sharePub
     resolveModel(provider: string, model: string) {
       return Promise.resolve({ provider, id: model, name: model })
     }
-    async *stream() {
+    async *stream(request: unknown) {
+      capturedRequests.push(request)
       const text = 'ok'
       yield { type: 'block-start' as const, index: 0, blockType: 'text' as const }
       yield { type: 'text-delta' as const, index: 0, text }
@@ -157,6 +193,7 @@ async function bootMemoryHost(root: string, opts?: { enabled?: boolean; sharePub
   return {
     ctx,
     postAction,
+    capturedRequests,
     setMemoryEnabled(next: boolean) {
       memoryEnabled = next
     },
@@ -322,12 +359,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         sessionId: 's_started_1' as never,
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      await startedAgent.followup(createUserMessage('你好呀'))
-      // Wait for mock turn completion
-      for (let i = 0; i < 40 && startedAgent.status === 'running'; i += 1) {
-        await sleep(25)
-      }
-      await sleep(50)
+      await runCompletedTurn(startedAgent, '你好呀', host.capturedRequests)
       // Mutate disk after commit to prove committed snapshot stays faithful
       writeFileSync(paths.coreFile, '# Core Memory Snapshot\n- 后续修改的新核心记忆\n', 'utf8')
       const committedSnap = await mem.getSessionOpeningMemory(String(startedAgent.session.id))
@@ -434,11 +466,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         sessionId: 's_started_owner' as never,
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      await agent.followup(createUserMessage('测试归属锁'))
-      for (let i = 0; i < 40 && agent.status === 'running'; i += 1) {
-        await sleep(25)
-      }
-      await sleep(50)
+      await runCompletedTurn(agent, '测试归属锁', host.capturedRequests)
       const startedSnap = await mem.getSessionOpeningMemory(String(agent.session.id), {
         agentId: 'ghost',
       })
@@ -520,11 +548,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         sessionId: 's_readonly_query' as never,
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      await agent.followup(createUserMessage('在记忆关闭期间聊一轮'))
-      for (let i = 0; i < 40 && agent.status === 'running'; i += 1) {
-        await sleep(25)
-      }
-      await sleep(50)
+      await runCompletedTurn(agent, '在记忆关闭期间聊一轮', host.capturedRequests)
 
       const seqBefore = agent.session.seq
       const lineageBefore = existsSync(mem.topology.sessionLineageFile)
@@ -873,13 +897,6 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       const lioraPaths = mem.topology.ensureAgentScaffold('liora')
       writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R3_INCOGNITO_SECRET_CORE\n', 'utf8')
 
-      const waitIdle = async (agent: { readonly status: string }) => {
-        for (let i = 0; i < 60 && agent.status === 'running'; i += 1) {
-          await sleep(25)
-        }
-        await sleep(50)
-      }
-
       for (const sessionId of ['r3_bare_incog', 's_r3_prefixed_incog']) {
         // 1. Create blank session, set write, then close (dispose agent/session)
         const created = await host.ctx.agents.create({
@@ -936,17 +953,20 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         expect(resumedRead.mode).toBe('incognito')
         expect(resumedRead.coreMarkdown).toBe('')
 
-        // 6. Send Turn 1 user message -> real `system/message` MUST NOT contain CORE
-        await resumed.agent.followup(createUserMessage('无痕首轮验证'))
-        await waitIdle(resumed.agent)
+        // 6. Send Turn 1 user message -> real `system/message` & LLM request MUST NOT contain CORE
+        const reqBefore = host.capturedRequests.length
+        await runCompletedTurn(resumed.agent, '无痕首轮验证', host.capturedRequests)
 
         const sysText = resumed.agent.session
           .snapshotEvents()
           .filter(ev => ev.type === 'system/message')
           .map(ev => JSON.stringify(ev.data))
           .join('\n')
+        const sentPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
         expect(sysText).not.toContain('R3_INCOGNITO_SECRET_CORE')
         expect(sysText).not.toContain('<apsis-memory-snapshot>')
+        expect(sentPayload).not.toContain('R3_INCOGNITO_SECRET_CORE')
+        expect(sentPayload).not.toContain('<apsis-memory-snapshot>')
 
         // 7. Post-turn read -> still incognito with empty CORE
         const afterTurn = await mem.getSessionOpeningMemory(sessionId)
@@ -972,13 +992,6 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R3_LIORA_CORE\n', 'utf8')
       writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- R3_CLAIR_CORE\n', 'utf8')
       writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- R3_OTHER_CORE\n', 'utf8')
-
-      const waitIdle = async (agent: { readonly status: string }) => {
-        for (let i = 0; i < 60 && agent.status === 'running'; i += 1) {
-          await sleep(25)
-        }
-        await sleep(50)
-      }
 
       // Scenario A: only `plugin:apsis-agent-profile/binding` = `clair`
       {
@@ -1006,16 +1019,19 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
           resumeSessionId: sid as never,
           agentOptions: { provider: 'mock', model: 'm' },
         } as never)
-        await resumed.agent.followup(createUserMessage('profile 绑定首轮验证'))
-        await waitIdle(resumed.agent)
+        const reqBeforeA = host.capturedRequests.length
+        await runCompletedTurn(resumed.agent, 'profile 绑定首轮验证', host.capturedRequests)
 
         const sysText = resumed.agent.session
           .snapshotEvents()
           .filter(ev => ev.type === 'system/message')
           .map(ev => JSON.stringify(ev.data))
           .join('\n')
+        const sentPayloadA = JSON.stringify(host.capturedRequests.slice(reqBeforeA))
         expect(sysText).toContain('R3_CLAIR_CORE')
         expect(sysText).not.toContain('R3_LIORA_CORE')
+        expect(sentPayloadA).toContain('R3_CLAIR_CORE')
+        expect(sentPayloadA).not.toContain('R3_LIORA_CORE')
 
         // Stage 4: Post-turn read -> committed, agentId=clair, R3_CLAIR_CORE
         const postTurn = await mem.getSessionOpeningMemory(sid)
@@ -1055,17 +1071,21 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
           resumeSessionId: sid as never,
           agentOptions: { provider: 'mock', model: 'm' },
         } as never)
-        await resumed.agent.followup(createUserMessage('冲突绑定首轮验证'))
-        await waitIdle(resumed.agent)
+        const reqBeforeB = host.capturedRequests.length
+        await runCompletedTurn(resumed.agent, '冲突绑定首轮验证', host.capturedRequests)
 
         const sysText = resumed.agent.session
           .snapshotEvents()
           .filter(ev => ev.type === 'system/message')
           .map(ev => JSON.stringify(ev.data))
           .join('\n')
+        const sentPayloadB = JSON.stringify(host.capturedRequests.slice(reqBeforeB))
         expect(sysText).not.toContain('R3_OTHER_CORE')
         expect(sysText).not.toContain('R3_CLAIR_CORE')
         expect(sysText).not.toContain('R3_LIORA_CORE')
+        expect(sentPayloadB).not.toContain('R3_OTHER_CORE')
+        expect(sentPayloadB).not.toContain('R3_CLAIR_CORE')
+        expect(sentPayloadB).not.toContain('R3_LIORA_CORE')
 
         // Stage 4: Post-turn read -> still fail closed (empty committed, agentId='')
         const postTurn = await mem.getSessionOpeningMemory(sid)
@@ -1129,7 +1149,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         const sysMsg = createSystemMessage(
           '<apsis-memory-snapshot>\n### Core Memory\n- R3_PROJECTED_CORE\n</apsis-memory-snapshot>',
         )
-        const userMsg = createUserMessage('with image')
+        const userMsg = makeUserMsg('with image')
         const eventsWithProjection = [
           {
             seq: SessionSeq(0),
@@ -1173,6 +1193,472 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       } finally {
         await disposeProjection()
       }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R4-P1-02: isolates private recall, handoff catch-up, and tools under ownership conflict, honors cold rebind, and prevents cache shadowing', async () => {
+    const root = makeSandbox('r4-p1-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const otherPaths = mem.topology.ensureAgentScaffold('other')
+
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R4_LIORA_CORE\n', 'utf8')
+      writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- R4_CLAIR_CORE\n', 'utf8')
+      writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- R4_OTHER_CORE\n', 'utf8')
+
+      const fillerLines = [
+        '- 日常饮食偏好：早上喜欢喝温热的美式咖啡 <!-- id:m_f1000001 since:2026-12-20 src:manual -->',
+        '- 桌面快捷键设置：截图呼出绑定在 Alt+Shift+S <!-- id:m_f1000002 since:2026-12-20 src:manual -->',
+        '- 周末休息习惯：下雨天喜欢听白噪音看书 <!-- id:m_f1000003 since:2026-12-20 src:manual -->',
+        '- 键盘轴体偏好：平时打字偏爱轻压力线性轴 <!-- id:m_f1000004 since:2026-12-20 src:manual -->',
+      ]
+      writeFileSync(
+        lioraPaths.itemFiles.facts_and_prefs,
+        [
+          '# Facts & Preferences',
+          ...fillerLines,
+          '- 折光棱镜方案对应 LIORA_RECALL_SECRET <!-- id:m_a1100001 since:2026-12-20 src:manual -->',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      writeFileSync(
+        clairPaths.itemFiles.facts_and_prefs,
+        [
+          '# Facts & Preferences',
+          ...fillerLines,
+          '- 折光棱镜方案对应 CLAIR_RECALL_SECRET <!-- id:m_c1a10001 since:2026-12-20 src:manual -->',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      writeFileSync(
+        otherPaths.itemFiles.facts_and_prefs,
+        [
+          '# Facts & Preferences',
+          ...fillerLines,
+          '- 折光棱镜方案对应 OTHER_RECALL_SECRET <!-- id:m_07be0001 since:2026-12-20 src:manual -->',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+
+      await mem.reconcileAgentIndex('liora')
+      await mem.reconcileAgentIndex('clair')
+      await mem.reconcileAgentIndex('other')
+
+      const searchTool = host.ctx.tools.get('memory_search')!
+      const originTool = host.ctx.tools.get('memory_read_origin')!
+      const rememberTool = host.ctx.tools.get('memory_remember')!
+
+      // Part 1: Profile-only `clair` receives BOTH `clair` CORE AND `clair` private recall (zero `liora` leak)
+      {
+        const sid = 's_r4_profile_recall_clair'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        appendPluginRecord(created.agent.session, 'plugin:apsis-agent-profile/binding' as never, {
+          agentId: 'clair',
+        } as never)
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        const reqBefore = host.capturedRequests.length
+        await runCompletedTurn(resumed.agent, '帮我查一下折光棱镜方案的设定', host.capturedRequests)
+
+        const sentPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
+        expect(sentPayload).toContain('R4_CLAIR_CORE')
+        expect(sentPayload).toContain('CLAIR_RECALL_SECRET')
+        expect(sentPayload).not.toContain('R4_LIORA_CORE')
+        expect(sentPayload).not.toContain('LIORA_RECALL_SECRET')
+        await resumed.dispose()
+      }
+
+      // Part 2: Conflicted `memory=other` vs `profile=clair` blocks CORE, auto-recall, memory tools, and handoff catch-up
+      {
+        const sid = 's_r4_conflict_full_isolation'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        appendPluginRecord(created.agent.session, 'plugin:apsis-memory/agent-binding', {
+          agentId: 'other',
+        })
+        appendPluginRecord(created.agent.session, 'plugin:apsis-agent-profile/binding' as never, {
+          agentId: 'clair',
+        } as never)
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        const reqBefore = host.capturedRequests.length
+        await runCompletedTurn(
+          resumed.agent,
+          '帮我查一下折光棱镜方案以及 CONFLICTED_SESSION_PRIVATE_PHRASE_99',
+          host.capturedRequests,
+        )
+
+        const sentPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
+        expect(sentPayload).not.toContain('R4_LIORA_CORE')
+        expect(sentPayload).not.toContain('R4_CLAIR_CORE')
+        expect(sentPayload).not.toContain('R4_OTHER_CORE')
+        expect(sentPayload).not.toContain('LIORA_RECALL_SECRET')
+        expect(sentPayload).not.toContain('CLAIR_RECALL_SECRET')
+        expect(sentPayload).not.toContain('OTHER_RECALL_SECRET')
+
+        const searchRes = (await searchTool.execute(
+          { query: '折光棱镜方案' },
+          { agent: resumed.agent } as never,
+        )) as { blockedByMode?: string; hits?: unknown[] }
+        expect(searchRes.blockedByMode).toBe('ownership_conflict')
+        expect(searchRes.hits).toEqual([])
+
+        const originRes = (await originTool.execute(
+          { itemId: 'm_a1100001' },
+          { agent: resumed.agent } as never,
+        )) as { found?: boolean; blockedByMode?: string }
+        expect(originRes.found).toBe(false)
+        expect(originRes.blockedByMode).toBe('ownership_conflict')
+
+        const rememberRes = (await rememberTool.execute(
+          { text: '不应写入默认伙伴记忆', category: 'facts_and_prefs' },
+          { agent: resumed.agent } as never,
+        )) as { saved?: boolean; blockedByMode?: string }
+        expect(rememberRes.saved).toBe(false)
+        expect(rememberRes.blockedByMode).toBe('agent_mismatch')
+
+        // Keep conflicted session open while another `liora` session triggers stale handoff catch-up
+        const normalLiora = await host.ctx.agents.create({
+          sessionId: 's_r4_trigger_catchup' as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await runCompletedTurn(normalLiora.agent, '触发一次洛洛会话衔接扫描', host.capturedRequests)
+        await sleep(60)
+
+        await resumed.dispose()
+        await normalLiora.dispose()
+        await sleep(60)
+
+        for (const p of [lioraPaths.handoffFile, clairPaths.handoffFile, otherPaths.handoffFile]) {
+          const content = existsSync(p) ? readFileSync(p, 'utf8') : ''
+          expect(content).not.toContain('CONFLICTED_SESSION_PRIVATE_PHRASE_99')
+        }
+      }
+
+      // Part 3: Cold rebinding (`other -> clair`) for both bare & `s_`-prefixed blank sessions
+      for (const sid of ['r4_cold_rebind_bare', 's_r4_cold_rebind_prefixed']) {
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        mem.bindSessionToAgent(created.agent.session, 'other')
+        // Warm opening preview/prompt state before close so `cleanupDisposedSession` normalization is also exercised
+        const preCloseSnap = await mem.getSessionOpeningMemory(sid)
+        expect(preCloseSnap.agentId).toBe('other')
+        expect(preCloseSnap.coreMarkdown).toContain('R4_OTHER_CORE')
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        mem.bindSessionToAgent(sid, 'clair')
+        const coldReboundPreview = await mem.getSessionOpeningMemory(sid)
+        expect(coldReboundPreview.status).toBe('preview')
+        expect(coldReboundPreview.agentId).toBe('clair')
+        expect(coldReboundPreview.coreMarkdown).toContain('R4_CLAIR_CORE')
+        expect(coldReboundPreview.coreMarkdown).not.toContain('R4_OTHER_CORE')
+
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await sleep(30)
+        const reqBefore = host.capturedRequests.length
+        await runCompletedTurn(resumed.agent, '核对折光棱镜方案的冷重绑结果', host.capturedRequests)
+
+        const sentPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
+        expect(sentPayload).toContain('R4_CLAIR_CORE')
+        expect(sentPayload).toContain('CLAIR_RECALL_SECRET')
+        expect(sentPayload).not.toContain('R4_OTHER_CORE')
+        expect(sentPayload).not.toContain('OTHER_RECALL_SECRET')
+
+        const postSnap = await mem.getSessionOpeningMemory(sid)
+        expect(postSnap.status).toBe('committed')
+        expect(postSnap.agentId).toBe('clair')
+        expect(postSnap.coreMarkdown).toContain('R4_CLAIR_CORE')
+
+        const lineage = JSON.parse(readFileSync(mem.topology.sessionLineageFile, 'utf8')) as {
+          sessions?: Record<string, { agentId?: string; pendingAgentSyncToLog?: boolean }>
+        }
+        const cleanKey = sid.replace(/^s_/, '')
+        expect(lineage.sessions?.[cleanKey]?.agentId).toBe('clair')
+        expect(lineage.sessions?.[cleanKey]?.pendingAgentSyncToLog).toBe(false)
+
+        await resumed.dispose()
+      }
+
+      // Part 4: Hot cache must NOT shadow a later conflicting `plugin:apsis-memory/agent-binding`
+      {
+        const sid = 's_r4_no_cache_shadow'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        appendPluginRecord(created.agent.session, 'plugin:apsis-agent-profile/binding' as never, {
+          agentId: 'clair',
+        } as never)
+        // Warm resolveAgentIdForSession on profile-only session (must NOT cache into memory-binding map)
+        expect(mem.resolveAgentIdForSession(created.agent.session)).toBe('clair')
+
+        // Now append conflicting memory binding -> conflict MUST be caught immediately
+        appendPluginRecord(created.agent.session, 'plugin:apsis-memory/agent-binding', {
+          agentId: 'other',
+        })
+        const snap = await mem.getSessionOpeningMemory(sid)
+        expect(snap.status).toBe('committed')
+        expect(snap.agentId).toBe('')
+        expect(snap.coreMarkdown).toBe('')
+
+        const searchRes = (await searchTool.execute(
+          { query: '折光棱镜方案' },
+          { agent: created.agent } as never,
+        )) as { blockedByMode?: string; hits?: unknown[] }
+        expect(searchRes.blockedByMode).toBe('ownership_conflict')
+        expect(searchRes.hits).toEqual([])
+        await created.dispose()
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R4-P1-03: enforces permanent cold lock on started sessions, preserves pending sync across rolled-back resume, and honors blank cold incognito->write', async () => {
+    const root = makeSandbox('r4-p1-03')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const otherPaths = mem.topology.ensureAgentScaffold('other')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R4_LOCK_LIORA_CORE\n', 'utf8')
+      writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- R4_LOCK_CLAIR_CORE\n', 'utf8')
+      writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- R4_LOCK_OTHER_CORE\n', 'utf8')
+
+      // Part 1: Started bare & `s_`-prefixed sessions reject cold `setSessionMode` and `bindSessionToAgent` permanently
+      for (const sid of ['r4_started_readonly_bare', 's_r4_started_write_prefixed']) {
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        if (sid === 'r4_started_readonly_bare') {
+          mem.setSessionMode(created.agent.session, 'readonly')
+        }
+        await runCompletedTurn(created.agent, '已开聊永久锁验证', host.capturedRequests)
+
+        const cleanKey = sid.replace(/^s_/, '')
+        const lineage = JSON.parse(readFileSync(mem.topology.sessionLineageFile, 'utf8')) as {
+          sessions?: Record<string, { rootUserMessageId?: string }>
+        }
+        expect(typeof lineage.sessions?.[cleanKey]?.rootUserMessageId).toBe('string')
+
+        await created.dispose()
+        await sleep(30)
+
+        expect(() => mem.setSessionMode(sid, 'incognito')).toThrow(SessionModeLockedError)
+        expect(() => mem.setSessionMode(sid, 'write')).toThrow(SessionModeLockedError)
+        expect(() => mem.bindSessionToAgent(sid, 'clair')).toThrow(SessionModeLockedError)
+      }
+
+      // Part 2: Rolled-back `session/created` MUST NOT clear `pendingModeSyncToLog` / `pendingAgentSyncToLog`
+      {
+        const sid = 's_r4_rollback_retry'
+        const cleanKey = sid.replace(/^s_/, '')
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        mem.setSessionMode(created.agent.session, 'write')
+        mem.bindSessionToAgent(created.agent.session, 'other')
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        // Cold switch `write -> readonly` AND `other -> clair`
+        mem.setSessionMode(sid, 'readonly')
+        mem.bindSessionToAgent(sid, 'clair')
+
+        const disposeBoom = host.ctx.on('session/created', session => {
+          if (String(session.id) === sid) {
+            throw new Error('simulated session/created listener rollback')
+          }
+        })
+        let failedFirstResume = false
+        try {
+          await host.ctx.agents.resume({
+            resumeSessionId: sid as never,
+            agentOptions: { provider: 'mock', model: 'm' },
+          } as never)
+        } catch {
+          failedFirstResume = true
+        } finally {
+          disposeBoom()
+        }
+        await sleep(40)
+        expect(failedFirstResume).toBe(true)
+
+        // Both pending flags MUST survive the rolled-back resume!
+        const lineageAfterRollback = JSON.parse(
+          readFileSync(mem.topology.sessionLineageFile, 'utf8'),
+        ) as {
+          sessions?: Record<
+            string,
+            {
+              mode?: string
+              agentId?: string
+              pendingModeSyncToLog?: boolean
+              pendingAgentSyncToLog?: boolean
+            }
+          >
+        }
+        expect(lineageAfterRollback.sessions?.[cleanKey]?.mode).toBe('readonly')
+        expect(lineageAfterRollback.sessions?.[cleanKey]?.agentId).toBe('clair')
+        expect(lineageAfterRollback.sessions?.[cleanKey]?.pendingModeSyncToLog).toBe(true)
+        expect(lineageAfterRollback.sessions?.[cleanKey]?.pendingAgentSyncToLog).toBe(true)
+
+        // Second resume succeeds, commits both records to the real log, clears pending flags, and runs Turn 1 in readonly + clair!
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await sleep(40)
+
+        const lineageAfterRetry = JSON.parse(
+          readFileSync(mem.topology.sessionLineageFile, 'utf8'),
+        ) as {
+          sessions?: Record<
+            string,
+            {
+              mode?: string
+              agentId?: string
+              pendingModeSyncToLog?: boolean
+              pendingAgentSyncToLog?: boolean
+            }
+          >
+        }
+        expect(lineageAfterRetry.sessions?.[cleanKey]?.pendingModeSyncToLog).toBe(false)
+        expect(lineageAfterRetry.sessions?.[cleanKey]?.pendingAgentSyncToLog).toBe(false)
+
+        const reqBefore = host.capturedRequests.length
+        await runCompletedTurn(resumed.agent, 'READONLY_RETRY_NO_HANDOFF_99', host.capturedRequests)
+        const sentPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
+        expect(sentPayload).toContain('R4_LOCK_CLAIR_CORE')
+        expect(sentPayload).not.toContain('R4_LOCK_OTHER_CORE')
+
+        const postSnap = await mem.getSessionOpeningMemory(sid)
+        expect(postSnap.status).toBe('committed')
+        expect(postSnap.mode).toBe('readonly')
+        expect(postSnap.agentId).toBe('clair')
+
+        await resumed.dispose()
+        await sleep(40)
+        const clairHandoff = existsSync(clairPaths.handoffFile)
+          ? readFileSync(clairPaths.handoffFile, 'utf8')
+          : ''
+        expect(clairHandoff).not.toContain('READONLY_RETRY_NO_HANDOFF_99')
+      }
+
+      // Part 3: Blank cold `incognito -> write` stays consistent across preview, resume, Turn 1, and post-turn read
+      {
+        const sid = 's_r4_blank_incog_to_write'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        mem.setSessionMode(created.agent.session, 'incognito')
+        await sleep(30)
+        await created.dispose()
+        await sleep(30)
+
+        mem.setSessionMode(sid, 'write')
+        const coldPreview = await mem.getSessionOpeningMemory(sid)
+        expect(coldPreview.status).toBe('preview')
+        expect(coldPreview.mode).toBe('write')
+        expect(coldPreview.coreMarkdown).toContain('R4_LOCK_LIORA_CORE')
+
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await sleep(30)
+
+        const reqBefore = host.capturedRequests.length
+        await runCompletedTurn(resumed.agent, '空白无痕切回写入首轮验证', host.capturedRequests)
+        const sentPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
+        expect(sentPayload).toContain('R4_LOCK_LIORA_CORE')
+
+        const postSnap = await mem.getSessionOpeningMemory(sid)
+        expect(postSnap.status).toBe('committed')
+        expect(postSnap.mode).toBe('write')
+        expect(postSnap.coreMarkdown).toContain('R4_LOCK_LIORA_CORE')
+
+        await resumed.dispose()
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R4-P2-01: rejects malformed governance meta types and invalid lineage agentId slugs without mutating disk', async () => {
+    const root = makeSandbox('r4-p2-01')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R4_SEMANTIC_GUARD_SECRET\n', 'utf8')
+
+      const govMetaPath = join(dirname(mem.topology.sessionLineageFile), '.governance-meta.json')
+
+      // 1. Malformed `.governance-meta.json` semantic field types must fail closed with zero disk writes
+      for (const rawBadGov of [
+        JSON.stringify({ lineageQuarantinedNeedsRebuild: 'true' }),
+        JSON.stringify({ lineageQuarantinedNeedsRebuild: 1 }),
+        JSON.stringify({ firstEnabledAt: 'not-a-timestamp' }),
+        JSON.stringify({ disabledTimeIntervals: 'not-an-array' }),
+      ]) {
+        writeFileSync(govMetaPath, rawBadGov, 'utf8')
+        const snap = await mem.getSessionOpeningMemory('s_bad_gov_meta', { agentId: 'liora' })
+        expect(snap.status).toBe('committed')
+        expect(snap.coreMarkdown).toBe('')
+        expect(readFileSync(govMetaPath, 'utf8')).toBe(rawBadGov)
+      }
+
+      // 2. Restore valid `.governance-meta.json`, then write invalid `agentId` slug in `.session-lineage.json`
+      writeFileSync(govMetaPath, JSON.stringify({ firstEnabledAt: Date.now() }), 'utf8')
+      const badSlugLineage = JSON.stringify({
+        sessions: {
+          bad_slug_sess: {
+            agentId: 'Bad Agent',
+            updatedAt: Date.now(),
+          },
+        },
+      })
+      writeFileSync(mem.topology.sessionLineageFile, badSlugLineage, 'utf8')
+
+      const badSlugSnap = await mem.getSessionOpeningMemory('s_bad_slug_sess', { agentId: 'liora' })
+      expect(badSlugSnap.status).toBe('committed')
+      expect(badSlugSnap.coreMarkdown).toBe('')
+      expect(readFileSync(mem.topology.sessionLineageFile, 'utf8')).toBe(badSlugLineage)
     } finally {
       await host.dispose()
     }

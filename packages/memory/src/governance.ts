@@ -1068,11 +1068,21 @@ export function readGovernanceMetaReadOnly(memoryRootDir: string): ReadOnlyGover
     ) {
       return { corrupt: true, meta: {} }
     }
-    if (
-      parsed.disabledTimeIntervals !== undefined &&
-      !Array.isArray(parsed.disabledTimeIntervals)
-    ) {
-      return { corrupt: true, meta: {} }
+    if (parsed.disabledTimeIntervals !== undefined) {
+      if (!Array.isArray(parsed.disabledTimeIntervals)) {
+        return { corrupt: true, meta: {} }
+      }
+      for (const pair of parsed.disabledTimeIntervals) {
+        if (
+          !Array.isArray(pair) ||
+          pair.length !== 2 ||
+          typeof pair[0] !== 'number' ||
+          !Number.isFinite(pair[0]) ||
+          (pair[1] !== null && (typeof pair[1] !== 'number' || !Number.isFinite(pair[1])))
+        ) {
+          return { corrupt: true, meta: {} }
+        }
+      }
     }
     return {
       corrupt: false,
@@ -1103,7 +1113,13 @@ export function recordMemoryEnabledStateInGovernanceMeta(
   enabled: boolean,
   nowMs = Date.now(),
 ): PersistedMemoryGovernanceMeta {
-  const cur = loadGovernanceMeta(memoryRootDir)
+  const readRes = readGovernanceMetaReadOnly(memoryRootDir)
+  if (readRes.corrupt) {
+    // Never clobber a malformed `.governance-meta.json` on boot/toggle — preserve the raw file
+    // so valid `disabledTimeIntervals` / quarantine flags are never silently wiped (`UX4-P2-01`).
+    return { lineageQuarantinedNeedsRebuild: true }
+  }
+  const cur = readRes.meta
   const intervals: [number, number | null][] = (cur.disabledTimeIntervals ?? []).map(pair => [
     Number(pair[0]),
     pair[1] === null ? null : Number(pair[1]),
@@ -1146,7 +1162,11 @@ export function markLineageQuarantinedInGovernanceMeta(
   memoryRootDir: string,
   needsRebuild: boolean,
 ): void {
-  const cur = loadGovernanceMeta(memoryRootDir)
+  const readRes = readGovernanceMetaReadOnly(memoryRootDir)
+  if (readRes.corrupt) {
+    return
+  }
+  const cur = readRes.meta
   if (Boolean(cur.lineageQuarantinedNeedsRebuild) === needsRebuild) return
   saveGovernanceMeta(memoryRootDir, {
     ...cur,

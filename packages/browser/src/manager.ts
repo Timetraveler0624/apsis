@@ -828,6 +828,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
             }
             const entries = Array.isArray(hist?.entries) ? hist.entries : []
             const curIdx = typeof hist?.currentIndex === 'number' ? hist.currentIndex : -1
+            const currentEntry = curIdx >= 0 && curIdx < entries.length ? entries[curIdx] : undefined
             const nextIdx = req.action === 'goBack' ? curIdx - 1 : curIdx + 1
             const targetEntry = nextIdx >= 0 && nextIdx < entries.length ? entries[nextIdx] : undefined
             if (!targetEntry) {
@@ -872,11 +873,15 @@ export class ApsisBrowserManager implements BrowserServiceApi {
               const postIdx = hasValidPostHist ? postHist.currentIndex! : -1
               const postEntry =
                 hasValidPostHist && postIdx >= 0 ? postHist.entries![postIdx] : undefined
-              // Trust authoritative history index/entry ID strictly when available (never let an
-              // equal URL on an adjacent history entry override an unchanged history index!).
+              const hasDifferentTargetUrl =
+                Boolean(targetEntry.url) && targetEntry.url !== currentEntry?.url
+              // Strictly verify authoritative entry ID when available (reject conflicting IDs at `nextIdx`),
+              // and never let an equal URL on adjacent history entries fake movement if `postHist` fails.
               const actuallyMoved = hasValidPostHist
-                ? postIdx === nextIdx || postEntry?.id === targetEntry.id
-                : Boolean(targetEntry.url) && this.currentUrl === targetEntry.url
+                ? postEntry && typeof postEntry.id === 'number'
+                  ? postEntry.id === targetEntry.id
+                  : postIdx === nextIdx
+                : hasDifferentTargetUrl && this.currentUrl === targetEntry.url
               if (!actuallyMoved) {
                 this.emitSnapshot()
                 return {
@@ -1921,15 +1926,15 @@ export class ApsisBrowserManager implements BrowserServiceApi {
           | undefined
         if (curHist && typeof curHist.currentIndex === 'number' && Array.isArray(curHist.entries)) {
           const active = curHist.entries[curHist.currentIndex]
-          return (
-            curHist.currentIndex === historyExpectation.expectedIndex ||
-            active?.id === historyExpectation.expectedEntryId
-          )
+          if (active && typeof active.id === 'number') {
+            return active.id === historyExpectation.expectedEntryId
+          }
+          return curHist.currentIndex === historyExpectation.expectedIndex
         }
       } catch {
-        // Fall through if history query is unavailable.
+        // Verification failed or timed out — keep waiting rather than assuming stale load committed.
       }
-      return true
+      return false
     }
 
     const markCommittedIfVerified = (): void => {

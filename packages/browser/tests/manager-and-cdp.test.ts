@@ -76,6 +76,8 @@ function createMockCdpRig(options?: {
     emitSubframeFirst?: boolean
     emitStaleLoadAtMs?: number
     suppressCommit?: boolean
+    failHistoryQueriesAfterInitial?: boolean
+    historyQueryCount?: number
   } | null = null
 
   const findTabBySession = (sid?: string): MockTabState =>
@@ -190,6 +192,19 @@ function createMockCdpRig(options?: {
         }
         case 'Page.getNavigationHistory': {
           if (navHistory) {
+            navHistory.historyQueryCount = (navHistory.historyQueryCount ?? 0) + 1
+            if (navHistory.failHistoryQueriesAfterInitial && navHistory.historyQueryCount > 1) {
+              queueMicrotask(() => {
+                if (this.readyState !== 1) return
+                this.emitEvent('message', {
+                  data: JSON.stringify({
+                    id: msg.id,
+                    error: { code: -32000, message: 'Injected getNavigationHistory failure' },
+                  }),
+                })
+              })
+              return
+            }
             result = {
               currentIndex: navHistory.currentIndex,
               entries: navHistory.entries.map(e => ({ id: e.id, url: e.url, title: e.title })),
@@ -467,6 +482,7 @@ function createMockCdpRig(options?: {
         emitSubframeFirst?: boolean
         emitStaleLoadAtMs?: number
         suppressCommit?: boolean
+        failHistoryQueriesAfterInitial?: boolean
       } | null,
     ) => {
       navHistory = history
@@ -479,6 +495,9 @@ function createMockCdpRig(options?: {
               ? { emitStaleLoadAtMs: history.emitStaleLoadAtMs }
               : {}),
             ...(history.suppressCommit ? { suppressCommit: true } : {}),
+            ...(history.failHistoryQueriesAfterInitial
+              ? { failHistoryQueriesAfterInitial: true, historyQueryCount: 0 }
+              : {}),
           }
         : null
     },
@@ -1407,6 +1426,25 @@ describe('@apsis-ai/browser manager & zero-dep CDP engine', () => {
         expect(staleLoadRes.ok).toBe(true)
         expect(staleLoadRes.snapshot?.url).toBe('https://example.com/late-1')
         expect(staleLoadRes.snapshot?.title).toBe('Late One')
+
+        // R2-07e: When history verification query fails during a stale `loadEventFired` AND final
+        // `postHist` also fails on same-URL adjacent entries -> MUST NOT falsely report `moved: true`!
+        rig.setNavigationHistory({
+          currentIndex: 1,
+          entries: [
+            { id: 10, url: 'https://example.com/same', title: 'Same A' },
+            { id: 20, url: 'https://example.com/same', title: 'Same B' },
+          ],
+          suppressCommit: true,
+          emitStaleLoadAtMs: 15,
+          failHistoryQueriesAfterInitial: true,
+        })
+        rig.setActiveTabState('https://example.com/same', 'Same B')
+        const failedVerifyPromise = manager.executeUiAction({ action: 'goBack' })
+        await vi.advanceTimersByTimeAsync(2600)
+        const failedVerifyRes = await failedVerifyPromise
+        expect(failedVerifyRes.ok).toBe(false)
+        expect((failedVerifyRes.detail as { moved?: boolean } | undefined)?.moved).toBe(false)
       } finally {
         vi.useRealTimers()
       }

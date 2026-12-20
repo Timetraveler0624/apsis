@@ -177,51 +177,81 @@ function resolveCordisServiceSafe<T>(
   }
 }
 
-function resolveSessionRetainInfo(
-  ctx: ArtifactsContextLike,
+interface SessionsServiceForArtifactsLike {
+  binding?(id: string): { readonly eventSource?: HostObservable<unknown> } | undefined
+  retainInfo?(id: string): HostObservable<unknown> | undefined
+  readonly list?: {
+    subscribe?(listener: () => void): () => void
+    getSnapshot?(): {
+      readonly byId?: Readonly<Record<string, { readonly id?: string } | undefined>>
+    }
+  }
+}
+
+function resolveCanonicalArtifactSessionId(
+  sessionsSvc: SessionsServiceForArtifactsLike | undefined,
   sessionId: string | undefined,
-): HostObservable<unknown> {
-  if (!sessionId || typeof ctx.get !== 'function') return NOOP_OBSERVABLE
-  try {
-    const sessionsSvc = ctx.get('sessions') as
-      | {
-          retainInfo?(id: string): HostObservable<unknown> | undefined
-          readonly list?: {
-            getSnapshot?(): {
-              readonly byId?: Readonly<Record<string, { readonly id?: string } | undefined>>
-            }
-          }
-        }
-      | undefined
-    if (typeof sessionsSvc?.retainInfo !== 'function') return NOOP_OBSERVABLE
-    let infoObs = sessionsSvc.retainInfo(sessionId)
-    if (!infoObs) {
-      const targetNorm = normalizeArtifactSessionKey(sessionId)
-      const byId = sessionsSvc.list?.getSnapshot?.()?.byId
-      if (byId) {
-        for (const [key, entry] of Object.entries(byId)) {
-          const candidate = entry?.id ?? key
-          if (normalizeArtifactSessionKey(candidate) === targetNorm) {
-            infoObs = sessionsSvc.retainInfo(candidate)
-            if (infoObs) break
-          }
-        }
-      }
-      if (!infoObs && !sessionId.startsWith('s_')) {
-        infoObs = sessionsSvc.retainInfo(`s_${sessionId}`)
+): string | undefined {
+  if (!sessionId) return undefined
+  if (sessionsSvc?.binding?.(sessionId)?.eventSource) return sessionId
+  const targetNorm = normalizeArtifactSessionKey(sessionId)
+  const byId = sessionsSvc?.list?.getSnapshot?.()?.byId
+  if (byId) {
+    for (const [key, entry] of Object.entries(byId)) {
+      const candidate = entry?.id ?? key
+      if (normalizeArtifactSessionKey(candidate) === targetNorm) {
+        return candidate
       }
     }
-    if (
-      infoObs &&
-      typeof infoObs.getSnapshot === 'function' &&
-      typeof infoObs.subscribe === 'function'
-    ) {
-      return infoObs
+  }
+  if (!sessionId.startsWith('s_') && sessionsSvc?.binding?.(`s_${sessionId}`)?.eventSource) {
+    return `s_${sessionId}`
+  }
+  return sessionId
+}
+
+function subscribeSessionBindingChanges(
+  ctx: ArtifactsContextLike,
+  sessionId: string | undefined,
+  listener: () => void,
+): () => void {
+  if (!sessionId || typeof ctx.get !== 'function') return () => {}
+  const unsubs: Array<() => void> = []
+  try {
+    const sessionsSvc = ctx.get('sessions') as SessionsServiceForArtifactsLike | undefined
+    if (!sessionsSvc) return () => {}
+    // Subscribe to canonical, raw, and `s_`-prefixed retainInfo observables (plus sessions.list)
+    // so short-ID fallback (`btw` -> `s_btw`) never stays stranded on an unretained raw ID (`R2-05`).
+    const candidateIds = new Set<string>()
+    const canonical = resolveCanonicalArtifactSessionId(sessionsSvc, sessionId)
+    if (canonical) candidateIds.add(canonical)
+    candidateIds.add(sessionId)
+    if (!sessionId.startsWith('s_')) {
+      candidateIds.add(`s_${sessionId}`)
+    }
+    if (typeof sessionsSvc.retainInfo === 'function') {
+      for (const id of candidateIds) {
+        const infoObs = sessionsSvc.retainInfo(id)
+        if (infoObs && typeof infoObs.subscribe === 'function') {
+          unsubs.push(infoObs.subscribe(listener))
+        }
+      }
+    }
+    if (typeof sessionsSvc.list?.subscribe === 'function') {
+      unsubs.push(sessionsSvc.list.subscribe(listener))
     }
   } catch {
     // Session retainInfo may be unavailable in minimal hosts.
   }
-  return NOOP_OBSERVABLE
+  return () => {
+    for (const unsub of unsubs) {
+      try {
+        unsub()
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+  }
 }
 
 function resolveSessionEventSource(
@@ -230,35 +260,15 @@ function resolveSessionEventSource(
 ): HostObservable<unknown> {
   if (!sessionId || typeof ctx.get !== 'function') return NOOP_OBSERVABLE
   try {
-    const sessionsSvc = ctx.get('sessions') as
-      | {
-          binding?(id: string): {
-            readonly eventSource?: HostObservable<unknown>
-          } | undefined
-          readonly list?: {
-            getSnapshot?(): {
-              readonly byId?: Readonly<Record<string, { readonly id?: string } | undefined>>
-            }
-          }
-        }
-      | undefined
-    const directBinding = sessionsSvc?.binding?.(sessionId)
-    let eventSource = directBinding?.eventSource
-    if (!eventSource && sessionsSvc?.binding) {
-      const targetNorm = normalizeArtifactSessionKey(sessionId)
-      const byId = sessionsSvc.list?.getSnapshot?.()?.byId
-      if (byId) {
-        for (const [key, entry] of Object.entries(byId)) {
-          const candidate = entry?.id ?? key
-          if (normalizeArtifactSessionKey(candidate) === targetNorm) {
-            eventSource = sessionsSvc.binding(candidate)?.eventSource
-            if (eventSource) break
-          }
-        }
-      }
-      if (!eventSource && !sessionId.startsWith('s_')) {
-        eventSource = sessionsSvc.binding(`s_${sessionId}`)?.eventSource
-      }
+    const sessionsSvc = ctx.get('sessions') as SessionsServiceForArtifactsLike | undefined
+    if (!sessionsSvc?.binding) return NOOP_OBSERVABLE
+    const canonical = resolveCanonicalArtifactSessionId(sessionsSvc, sessionId)
+    let eventSource = canonical ? sessionsSvc.binding(canonical)?.eventSource : undefined
+    if (!eventSource && canonical !== sessionId) {
+      eventSource = sessionsSvc.binding(sessionId)?.eventSource
+    }
+    if (!eventSource && !sessionId.startsWith('s_')) {
+      eventSource = sessionsSvc.binding(`s_${sessionId}`)?.eventSource
     }
     if (
       eventSource &&
@@ -625,37 +635,21 @@ export function createArtifactsController(
     const chatSnapshot = isForeignSession ? undefined : rawChatSnapshot
     const storeSnap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
     const navRevision = tabInfo?.tab?.navigation?.revision
-    // Subscribe to DSH `sessions.retainInfo(effectiveSessionId)` with a monotonic version counter
-    // so releasing & re-retaining a `/btw` branch automatically switches from a dead binding to
-    // the fresh binding even without a canvas navigation click or snapshot object identity change (`R2-05`).
-    const retainInfoObs = useMemo(() => {
-      const base = resolveSessionRetainInfo(ctx, effectiveSessionId)
-      let version = 0
-      return {
-        getSnapshot: () => version,
-        subscribe: (listener: () => void) =>
-          base.subscribe(() => {
-            version += 1
-            listener()
-          }),
-      }
-    }, [effectiveSessionId])
-    const subscribeRetainInfo = useCallback(
-      (listener: () => void) => retainInfoObs.subscribe(listener),
-      [retainInfoObs],
+    // Resolve the live `eventSource` directly as a `useSyncExternalStore` snapshot subscribed to
+    // canonical/raw/prefixed `sessions.retainInfo` + `sessions.list`, closing both the render-to-
+    // subscribe gap and short-ID fallback blind spot (`R2-05`).
+    const subscribeBinding = useCallback(
+      (listener: () => void) => subscribeSessionBindingChanges(ctx, effectiveSessionId, listener),
+      [effectiveSessionId],
     )
-    const getRetainInfoSnapshot = useCallback(
-      () => retainInfoObs.getSnapshot(),
-      [retainInfoObs],
-    )
-    const retainVersion = useSyncExternalStore(
-      subscribeRetainInfo,
-      getRetainInfoSnapshot,
-      getRetainInfoSnapshot,
-    )
-    const eventSource = useMemo(
+    const getLiveEventSource = useCallback(
       () => resolveSessionEventSource(ctx, effectiveSessionId),
-      [effectiveSessionId, navRevision, storeSnap.revision, retainVersion],
+      [effectiveSessionId, navRevision, storeSnap.revision],
+    )
+    const eventSource = useSyncExternalStore(
+      subscribeBinding,
+      getLiveEventSource,
+      getLiveEventSource,
     )
     // Preserve `this` binding on DSH `eventSource` methods (class instances reading `this.snapshot`/`this.listeners`).
     const subscribeEventSource = useCallback(

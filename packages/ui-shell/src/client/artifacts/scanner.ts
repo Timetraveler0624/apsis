@@ -307,24 +307,38 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
   const blocks: ParsedFenceBlock[] = []
   let i = 0
   let activeListDepth = 0
-  let activeListIndent = 0
+  const listIndentStack: number[] = []
 
   while (i < lines.length) {
     const line = lines[i] ?? ''
     const bq = consumeBlockquotes(line)
     if (bq.depth !== activeListDepth) {
-      activeListIndent = 0
+      listIndentStack.length = 0
       activeListDepth = bq.depth
     }
 
     let rest = bq.rest
     let containerIndent = 0
 
-    // Check whether this line continues an active list item container or starts a new list item
+    // Maintain a CommonMark §5.2 list container indentation stack so dedenting out of a nested
+    // child list restores the enclosing parent list item's valid content column.
     const leadingSpaces = countLeadingSpaces(rest)
     const afterLeading = rest.slice(leadingSpaces)
+    if (afterLeading.length === 0) {
+      // Blank line keeps active list container stack alive for loose list items
+      i += 1
+      continue
+    }
+    while (
+      listIndentStack.length > 0 &&
+      listIndentStack[listIndentStack.length - 1]! > leadingSpaces
+    ) {
+      listIndentStack.pop()
+    }
+    const parentIndent =
+      listIndentStack.length > 0 ? listIndentStack[listIndentStack.length - 1]! : 0
     const listMatch =
-      leadingSpaces <= activeListIndent + 3 ? LIST_MARKER_RE.exec(afterLeading) : null
+      leadingSpaces <= parentIndent + 3 ? LIST_MARKER_RE.exec(afterLeading) : null
 
     if (listMatch) {
       const markerTotal = listMatch[0].length
@@ -333,18 +347,12 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
       const effectiveMarkerSpaces = trailingSpaceLen >= 5 ? 1 : Math.max(1, trailingSpaceLen)
       const markerWidth = markerTotal - trailingSpaceLen + effectiveMarkerSpaces
       containerIndent = leadingSpaces + markerWidth
-      activeListIndent = containerIndent
+      listIndentStack.push(containerIndent)
       activeListDepth = bq.depth
       rest = rest.slice(Math.min(rest.length, containerIndent))
-    } else if (afterLeading.length === 0) {
-      // Blank line keeps activeListIndent alive for loose list items
-      i += 1
-      continue
-    } else if (activeListIndent > 0 && leadingSpaces >= activeListIndent) {
-      containerIndent = activeListIndent
+    } else if (parentIndent > 0) {
+      containerIndent = parentIndent
       rest = rest.slice(containerIndent)
-    } else {
-      activeListIndent = 0
     }
 
     // Per CommonMark §4.5, opening fence indentation relative to container MUST be 0..3 spaces
@@ -384,6 +392,14 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
       const curBq = consumeBlockquotes(cur, bq.depth)
       if (curBq.depth < bq.depth) {
         // Exited blockquote container before closing fence
+        break
+      }
+      if (
+        containerIndent > 0 &&
+        curBq.rest.trim().length > 0 &&
+        countLeadingSpaces(curBq.rest) < containerIndent
+      ) {
+        // Exited enclosing list container before closing fence
         break
       }
       // Strip container (list) indentation first, then evaluate CommonMark §4.5 closing fence (0..3 spaces)

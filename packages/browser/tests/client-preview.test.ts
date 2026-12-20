@@ -641,14 +641,24 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
     expect(normalizeInputUrl('file:/C:/workspace/test.html')).toBe('file:/C:/workspace/test.html')
     expect(normalizeInputUrl('data:text/plain,meeting-notes')).toBe('data:text/plain,meeting-notes')
     expect(normalizeInputUrl('data:text/plain,secret notes')).toBe('data:text/plain,secret notes')
+    expect(normalizeInputUrl('data: text/plain,meeting notes')).toBe('data: text/plain,meeting notes')
     expect(normalizeInputUrl('mailto:person@example.org')).toBe('mailto:person@example.org')
     expect(normalizeInputUrl('javascript:alert(1)')).toBe('javascript:alert(1)')
+    expect(normalizeInputUrl('javascript: 1 + 2')).toBe('javascript: 1 + 2')
+    expect(normalizeInputUrl('sms:90000?body=hello')).toBe('sms:90000?body=hello')
+    expect(normalizeInputUrl('sms:12345?body=hello')).toBe('sms:12345?body=hello')
     expect(normalizeInputUrl('chrome:settings')).toBe('chrome:settings')
     expect(normalizeInputUrl('Note: hello world')).toBe(
       'https://www.bing.com/search?q=Note%3A%20hello%20world',
     )
     expect(normalizeInputUrl('site:github.com apsis')).toBe(
       'https://www.bing.com/search?q=site%3Agithub.com%20apsis',
+    )
+    expect(normalizeInputUrl('site:github.com')).toBe(
+      'https://www.bing.com/search?q=site%3Agithub.com',
+    )
+    expect(normalizeInputUrl('filetype:pdf')).toBe(
+      'https://www.bing.com/search?q=filetype%3Apdf',
     )
     expect(normalizeInputUrl('https://intranet:65536/docs')).toBe('https://intranet:65536/docs')
     expect(normalizeInputUrl('[::ffff:192.0.2.1]:8080/a')).toBe('http://[::ffff:c000:201]:8080/a')

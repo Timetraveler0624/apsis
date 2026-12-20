@@ -114,7 +114,6 @@ export function scaleCanvasPointerCoords(input: {
 
 const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
 const BARE_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]+):(.*)$/
-const PORT_AFTER_COLON_RE = /^\d{1,5}(?:$|[/?#])/
 const KNOWN_BARE_SCHEMES: ReadonlySet<string> = new Set([
   'about',
   'blob',
@@ -199,18 +198,16 @@ export function normalizeInputUrl(raw: string): string {
     return normalized ?? trimmed
   }
 
-  // Explicit schemes without `//` (`file:/C:/...`, `data:text/plain,...`, `mailto:...`, `chrome:...`)
-  // MUST also stay untouched for explicit backend rejection instead of leaking to search or `https://`,
-  // while preserving `host:port` (e.g. `intranet:8080/project`, `localhost:5173`), search operators
-  // (`site:github.com apsis`), and natural prose (`Note: foo`).
+  // Known explicit non-http(s) schemes without `//` (`file:/C:/...`, `data: text/plain,...`,
+  // `javascript: 1 + 2`, `mailto:...`, `sms:12345?...`, `chrome:...`) MUST stay untouched for
+  // strict backend rejection BEFORE port/whitespace/search heuristics run, while preserving
+  // `intranet:8080/project`, search operators (`site:github.com`, `filetype:pdf`), and prose (`Note: foo`).
   const bareSchemeMatch = BARE_SCHEME_RE.exec(trimmed)
   if (bareSchemeMatch) {
     const scheme = (bareSchemeMatch[1] ?? '').toLowerCase()
     const afterColon = bareSchemeMatch[2] ?? ''
-    if (afterColon.length > 0 && !/^\s/.test(afterColon) && !PORT_AFTER_COLON_RE.test(afterColon)) {
-      if (KNOWN_BARE_SCHEMES.has(scheme) || !/\s/.test(afterColon)) {
-        return trimmed
-      }
+    if (afterColon.length > 0 && KNOWN_BARE_SCHEMES.has(scheme)) {
+      return trimmed
     }
   }
 
@@ -720,6 +717,21 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   const activeTabIdRef = useRef<string | null>(activeTabId)
   activeTabIdRef.current = activeTabId
   const navInFlightCountRef = useRef(0)
+  const latestFrameSeqRef = useRef(0)
+  const currentFrameSeq = state.frame?.seq ?? 0
+  if (currentFrameSeq > latestFrameSeqRef.current) {
+    latestFrameSeqRef.current = currentFrameSeq
+  }
+  const awaitingFrameAfterSeqRef = useRef<number | null>(null)
+  const awaitingFrameTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearAwaitingFrame = () => {
+    awaitingFrameAfterSeqRef.current = null
+    if (awaitingFrameTimerRef.current !== null) {
+      clearTimeout(awaitingFrameTimerRef.current)
+      awaitingFrameTimerRef.current = null
+    }
+  }
 
   const clearPendingWheel = () => {
     wheelBufferRef.current = null
@@ -739,6 +751,9 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       pointerDownRef.current = null
       lastClickRef.current = null
       clearPendingWheel()
+    }
+    if (isTerminalStatus) {
+      clearAwaitingFrame()
     }
   }, [activeTabId, snapshotStatus])
 
@@ -781,6 +796,15 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
           if (parsed.type === 'snapshot') {
             setState(prev => reduceBrowserPreviewState(prev, { type: 'snapshot', snapshot: parsed.data }))
           } else {
+            if (parsed.data.seq > latestFrameSeqRef.current) {
+              latestFrameSeqRef.current = parsed.data.seq
+            }
+            if (
+              awaitingFrameAfterSeqRef.current !== null &&
+              parsed.data.seq > awaitingFrameAfterSeqRef.current
+            ) {
+              clearAwaitingFrame()
+            }
             setState(prev => reduceBrowserPreviewState(prev, { type: 'frame', frame: parsed.data }))
           }
         }
@@ -799,6 +823,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
         clearTimeout(wheelTimerRef.current)
         wheelTimerRef.current = null
       }
+      clearAwaitingFrame()
       if (es) {
         es.close()
         es = null
@@ -822,6 +847,12 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     if (isNavOrTabTransition) {
       navInFlightCountRef.current += 1
       clearPendingWheel()
+      if (request.action === 'close') {
+        clearAwaitingFrame()
+      } else {
+        clearAwaitingFrame()
+        awaitingFrameAfterSeqRef.current = latestFrameSeqRef.current
+      }
     }
     if (request.action === 'navigate') {
       setLastSubmittedUrl(request.url)
@@ -834,8 +865,35 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     }
     try {
       const response = await postBrowserAction(request, { fetchFn })
+      if (isNavOrTabTransition) {
+        const detail = response.detail as { readonly moved?: boolean } | undefined
+        const nextStatus = response.snapshot?.status
+        const noNewFrameExpected =
+          !response.ok ||
+          request.action === 'close' ||
+          detail?.moved === false ||
+          (nextStatus !== undefined && nextStatus !== 'running' && nextStatus !== 'paused_for_human')
+        if (noNewFrameExpected) {
+          clearAwaitingFrame()
+        } else if (awaitingFrameAfterSeqRef.current !== null) {
+          // Safety valve: if the backend screencast cannot emit a new frame (e.g. static/errored tab),
+          // release the post-navigation wheel guard after 1.5s so scrolling never wedges permanently.
+          const expectedSeq = awaitingFrameAfterSeqRef.current
+          awaitingFrameTimerRef.current = setTimeout(() => {
+            awaitingFrameTimerRef.current = null
+            if (awaitingFrameAfterSeqRef.current === expectedSeq) {
+              awaitingFrameAfterSeqRef.current = null
+            }
+          }, 1500)
+        }
+      }
       setState(prev => reduceBrowserPreviewState(prev, { type: 'actionResponse', response }))
       return response
+    } catch (err) {
+      if (isNavOrTabTransition) {
+        clearAwaitingFrame()
+      }
+      throw err
     } finally {
       if (isNavOrTabTransition) {
         navInFlightCountRef.current = Math.max(0, navInFlightCountRef.current - 1)
@@ -1024,9 +1082,9 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       if (ctx.zoomMode === 'actual' && ev.altKey) {
         return
       }
-      // Pause wheel forwarding while a tab switch or navigation request is in flight so old-frame
-      // wheel events cannot land on the newly switched target session (`R2-wheel-race`).
-      if (navInFlightCountRef.current > 0) {
+      // Pause wheel forwarding while a tab switch or navigation is in flight AND until the
+      // first fresh SSE frame arrives so old-frame wheel events cannot land on the new tab.
+      if (navInFlightCountRef.current > 0 || awaitingFrameAfterSeqRef.current !== null) {
         ev.preventDefault()
         return
       }
@@ -1053,7 +1111,12 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
           wheelTimerRef.current = null
           const pending = wheelBufferRef.current
           wheelBufferRef.current = null
-          if (!pending || navInFlightCountRef.current > 0 || activeTabIdRef.current !== queuedTabId) {
+          if (
+            !pending ||
+            navInFlightCountRef.current > 0 ||
+            awaitingFrameAfterSeqRef.current !== null ||
+            activeTabIdRef.current !== queuedTabId
+          ) {
             return
           }
           wheelContextRef.current?.sendScroll({

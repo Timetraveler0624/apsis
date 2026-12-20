@@ -823,12 +823,52 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
     expect(wheelEvt.defaultPrevented).toBe(true)
     expect(postedActions.some(a => a.action === 'scroll')).toBe(false)
 
-    // 3. Complete selectTab -> still ZERO stale scroll sent to tab-2!
+    // 3. Complete selectTab with tab-2 snapshot BEFORE any new SSE frame arrives:
+    // old tab-1 <img> is still on screen, so wheeling MUST STILL send ZERO scroll to tab-2!
     await act(async () => {
       resolveTabSwitch?.({ ok: true, snapshot: tab2Snap })
       await Promise.resolve()
+    })
+    await act(async () => {
+      img.dispatchEvent(
+        createFakeEvent('wheel', {
+          clientX: 200,
+          clientY: 200,
+          deltaX: 0,
+          deltaY: 140,
+          altKey: false,
+          cancelable: true,
+        }),
+      )
       await vi.advanceTimersByTimeAsync(80)
     })
     expect(postedActions.some(a => a.action === 'scroll')).toBe(false)
+
+    // 4. Once fresh SSE frame (`seq: 3`) for tab-2 arrives, wheel forwarding resumes cleanly!
+    await act(async () => {
+      FakeEventSource.latest?.emit('frame', {
+        seq: 3,
+        mime: 'image/jpeg',
+        data: 'ZmFrZS10YWIy',
+        width: 1280,
+        height: 800,
+        ts: Date.now(),
+      })
+      await Promise.resolve()
+    })
+    await act(async () => {
+      img.dispatchEvent(
+        createFakeEvent('wheel', {
+          clientX: 200,
+          clientY: 200,
+          deltaX: 0,
+          deltaY: 100,
+          altKey: false,
+          cancelable: true,
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(80)
+    })
+    expect(postedActions.some(a => a.action === 'scroll')).toBe(true)
   })
 })

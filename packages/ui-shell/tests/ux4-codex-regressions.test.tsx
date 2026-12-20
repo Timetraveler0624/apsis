@@ -3224,5 +3224,168 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
         artCtrl.dispose()
       }
     })
+
+    // R4-02 (R2-03): Exact path in same message beats pathless weak name match, AND missing sizeBytes
+    // on content[] never bypasses same-message exact path to leak into message 1!
+    const sameMsgPathRes = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          message: {
+            attachments: [
+              { attachmentId: 'file1', name: 'chart.png', mimeType: 'image/png' },
+              { attachmentId: 'file2', name: 'chart.png', path: 'a/chart.png', mimeType: 'image/png' },
+            ],
+            content: [
+              {
+                type: 'image',
+                name: 'chart.png',
+                path: 'a/chart.png',
+                mimeType: 'image/png',
+                thumbnailUrl: 'data:image/png;base64,EXACT_PATH_ONLY',
+              },
+            ],
+          },
+        },
+      },
+    ])
+    const sm1 = sameMsgPathRes.items.find(i => i.id === 'file1')
+    const sm2 = sameMsgPathRes.items.find(i => i.id === 'file2')
+    expect(sm1?.path).toBeUndefined()
+    expect(sm1?.thumbnailUrl).toBeUndefined()
+    expect(sm2?.thumbnailUrl).toBe('data:image/png;base64,EXACT_PATH_ONLY')
+
+    const sizeMismatchRes = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          message: {
+            attachments: [{ attachmentId: 'file1', name: 'chart.png', path: 'a/chart.png', mimeType: 'image/png' }],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          message: {
+            attachments: [
+              { attachmentId: 'file2', name: 'chart.png', path: 'a/chart.png', sizeBytes: 2048, mimeType: 'image/png' },
+            ],
+            content: [
+              {
+                type: 'image',
+                name: 'chart.png',
+                path: 'a/chart.png',
+                mimeType: 'image/png',
+                thumbnailUrl: 'data:image/png;base64,FILE2_NO_SIZE',
+              },
+            ],
+          },
+        },
+      },
+    ])
+    expect(sizeMismatchRes.items.find(i => i.id === 'file1')?.thumbnailUrl).toBeUndefined()
+    expect(sizeMismatchRes.items.find(i => i.id === 'file2')?.thumbnailUrl).toBe(
+      'data:image/png;base64,FILE2_NO_SIZE',
+    )
+
+    // R4-03 (R2-04): Nested list dedenting back to parent item preserves parent containerIndent
+    // and closes cleanly without swallowing a following SVG fence!
+    const nestedListDedentMd = [
+      '1. A',
+      '   - B',
+      '',
+      '    ~~~html',
+      '    <p>A</p>',
+      '   ~~~',
+      '',
+      '```svg',
+      '<svg/>',
+      '```',
+    ].join('\n')
+    const nestedListRes = scanArtifactsFromSources([nestedListDedentMd])
+    expect(nestedListRes.entries).toHaveLength(2)
+    expect(nestedListRes.entries[0]?.kind).toBe('html')
+    expect(nestedListRes.entries[0]?.code).toBe('<p>A</p>')
+    expect(nestedListRes.entries[1]?.kind).toBe('svg')
+    expect(nestedListRes.entries[1]?.code).toBe('<svg/>')
+
+    // R4-07 (R2-05): Short-ID fallback (`btw` -> `s_btw`) + render-to-subscribe sibling effect rebind
+    // both switch live binding immediately without needing a navigation revision bump!
+    await withDom(async ({ container, root }) => {
+      const b1 = createMutableStore({
+        entries: [
+          {
+            event: {
+              type: 'assistant/message',
+              seq: 1,
+              data: { message: { role: 'assistant', content: [{ type: 'text', text: '```html\n<div>Old Short ID</div>\n```' }] } },
+            },
+          },
+        ],
+      })
+      const b2 = createMutableStore({
+        entries: [
+          {
+            event: {
+              type: 'assistant/message',
+              seq: 1,
+              data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Plain text after short-ID rebind.' }] } },
+            },
+          },
+        ],
+      })
+      const idleRawRetain = createMutableStore({ total: 0, retainedBy: {} })
+      const canonicalRetain = createMutableStore({ total: 1, retainedBy: { apsisBtw: 1 } })
+      let currentBinding: { eventSource: typeof b1 } | undefined = { eventSource: b1 }
+      let canvasSlotComp: ((props: Record<string, unknown>) => unknown) | null = null
+      const artStore = createArtifactStore()
+      const artCtrl = createArtifactsController(
+        {
+          slots: {
+            register(opts, comp) {
+              if (opts.name === 'sidebar.right.pane.tab') {
+                canvasSlotComp = comp as unknown as (props: Record<string, unknown>) => unknown
+              }
+              return () => {}
+            },
+          },
+          sidebarRight: { mounted: createMutableStore<string | undefined>('s_main'), openTab: () => {} },
+          get: key =>
+            key === 'sessions'
+              ? {
+                  binding: (id: string) => (id === 's_btw' ? currentBinding : undefined),
+                  retainInfo: (id: string) => (id === 's_btw' ? canonicalRetain : idleRawRetain),
+                }
+              : undefined,
+        },
+        { store: artStore, resolveT: () => tZh },
+      )
+      try {
+        const CanvasSlot = canvasSlotComp as (props: Record<string, unknown>) => ReturnType<typeof createElement>
+        const fpOld = buildArtifactFingerprint('html', 'html', '<div>Old Short ID</div>')
+        const stableTabInfo = () => ({
+          tab: { navigation: { revision: 1, params: { sourceSessionId: 'btw', fingerprint: fpOld } } },
+        })
+        await act(async () => {
+          root.render(createElement(CanvasSlot, { sessionId: 's_main', useTabInfo: stableTabInfo }))
+        })
+        expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).not.toBeNull()
+
+        // Re-retain strictly on canonical `s_btw` while raw `btw` retainInfo never fires!
+        await act(async () => {
+          currentBinding = { eventSource: b2 }
+          canonicalRetain.set({ total: 2, retainedBy: { apsisBtw: 1 } })
+          await Promise.resolve()
+        })
+        expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).toBeNull()
+        expect(container.querySelector('[data-apsis-artifact-canvas="empty"]')).not.toBeNull()
+      } finally {
+        artCtrl.dispose()
+      }
+    })
   })
 })

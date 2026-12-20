@@ -1732,21 +1732,19 @@ export function aggregateContextMediaWithMeta(
     string,
     { readonly attachmentId?: string; readonly eventSeed?: string }
   >()
-  const nameFallbackKeysByEventSignature = new Map<string, string[]>()
+  const eventScopedAttachmentKeys = new Map<string, string[]>()
+  const eventScopedPathKeys = new Map<string, string[]>()
+  const eventScopedNameKeys = new Map<string, string[]>()
   const order: string[] = []
   let collapsedToolScreenshotCount = 0
 
   const normalizeMediaPathKey = (rawPath: string | undefined): string | undefined =>
     rawPath ? rawPath.replace(/\\/g, '/') : undefined
 
-  const buildEventScopedSignature = (
-    item: WingMediaAttachmentItem,
-    eventSeed?: string,
-  ): string | null => {
-    if (!eventSeed) return null
-    const normalizedName = item.name.trim().toLowerCase()
+  const normalizeMediaNameKey = (rawName: string): string | null => {
+    const normalizedName = rawName.trim().toLowerCase()
     if (!normalizedName || /^image-\d+$/.test(normalizedName)) return null
-    return `${eventSeed}::${item.mediaKind}:${normalizedName}:${String(item.sizeBytes ?? '')}`
+    return normalizedName
   }
 
   const hasConflictingStrongIdentity = (
@@ -1759,6 +1757,13 @@ export function aggregateContextMediaWithMeta(
     const incomingPath = normalizeMediaPathKey(incoming.path)
     if (existingPath && incomingPath && existingPath !== incomingPath) return true
     if (existingAttachmentId && incomingAttachmentId && existingAttachmentId !== incomingAttachmentId) {
+      return true
+    }
+    if (
+      existing.sizeBytes !== undefined &&
+      incoming.sizeBytes !== undefined &&
+      existing.sizeBytes !== incoming.sizeBytes
+    ) {
       return true
     }
     if (
@@ -1791,12 +1796,59 @@ export function aggregateContextMediaWithMeta(
     ...(existing.language ? {} : incoming.language ? { language: incoming.language } : {}),
   })
 
+  const tryMergeIntoCandidate = (
+    candidateKey: string,
+    item: WingMediaAttachmentItem,
+    explicitAttachmentId?: string,
+  ): boolean => {
+    const existing = byKey.get(candidateKey)
+    if (!existing) return false
+    const existingMeta = metaByKey.get(candidateKey)
+    if (
+      hasConflictingStrongIdentity(
+        existing,
+        existingMeta?.attachmentId,
+        item,
+        explicitAttachmentId,
+      )
+    ) {
+      return false
+    }
+    const hadPath = Boolean(normalizeMediaPathKey(existing.path))
+    const merged = mergeMediaItems(existing, item)
+    byKey.set(candidateKey, merged)
+    if (!existingMeta?.attachmentId && explicitAttachmentId) {
+      metaByKey.set(candidateKey, { ...existingMeta, attachmentId: explicitAttachmentId })
+      if (existingMeta?.eventSeed) {
+        const attIdxKey = `${existingMeta.eventSeed}::${merged.mediaKind}::att:${explicitAttachmentId}`
+        const list = eventScopedAttachmentKeys.get(attIdxKey) ?? []
+        if (!list.includes(candidateKey)) {
+          list.push(candidateKey)
+          eventScopedAttachmentKeys.set(attIdxKey, list)
+        }
+      }
+    }
+    if (!hadPath && existingMeta?.eventSeed) {
+      const mergedPath = normalizeMediaPathKey(merged.path)
+      if (mergedPath) {
+        const pathIdxKey = `${existingMeta.eventSeed}::${merged.mediaKind}::path:${mergedPath}`
+        const list = eventScopedPathKeys.get(pathIdxKey) ?? []
+        if (!list.includes(candidateKey)) {
+          list.push(candidateKey)
+          eventScopedPathKeys.set(pathIdxKey, list)
+        }
+      }
+    }
+    return true
+  }
+
   const addItem = (
     item: WingMediaAttachmentItem,
     explicitAttachmentId?: string,
     eventSeed?: string,
   ): void => {
     const normalizedPath = normalizeMediaPathKey(item.path)
+    const normalizedName = normalizeMediaNameKey(item.name)
     const dedupeKey = normalizedPath
       ? `${item.mediaKind}:${normalizedPath}`
       : item.thumbnailUrl
@@ -1804,51 +1856,44 @@ export function aggregateContextMediaWithMeta(
         : explicitAttachmentId
           ? `${item.mediaKind}:att:${explicitAttachmentId}`
           : `${eventSeed ?? 'extra'}::${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
-    // Prefer pairing complementary `attachments[]` + `content[]` projections within the SAME message
-    // (`eventSeed`) BEFORE consulting cross-event `existingExact`, so a second message's content block
-    // sharing the same path without an `attachmentId` attaches to its own message's attachment (`R2-03`).
-    const signature = buildEventScopedSignature(item, eventSeed)
-    if (signature) {
-      const candidateKeys = nameFallbackKeysByEventSignature.get(signature) ?? []
-      for (const candidateKey of candidateKeys) {
-        const existingBySig = byKey.get(candidateKey)
-        const existingMeta = metaByKey.get(candidateKey)
-        if (!existingBySig) continue
-        if (
-          hasConflictingStrongIdentity(
-            existingBySig,
-            existingMeta?.attachmentId,
-            item,
-            explicitAttachmentId,
-          )
-        ) {
-          continue
+
+    // Within the SAME message (`eventSeed`), match strongest identities first so complementary
+    // `attachments[]` + `content[]` projections pair accurately without cross-message or weak-name leaks:
+    // 1) exact `attachmentId` -> 2) exact `path` -> 3) weak `name` (+ compatible `sizeBytes`).
+    if (eventSeed) {
+      if (explicitAttachmentId) {
+        const attCandidates =
+          eventScopedAttachmentKeys.get(`${eventSeed}::${item.mediaKind}::att:${explicitAttachmentId}`) ?? []
+        for (const candidateKey of attCandidates) {
+          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) return
         }
-        byKey.set(candidateKey, mergeMediaItems(existingBySig, item))
-        if (!existingMeta?.attachmentId && explicitAttachmentId) {
-          metaByKey.set(candidateKey, { ...existingMeta, attachmentId: explicitAttachmentId })
+      }
+      if (normalizedPath) {
+        const pathCandidates =
+          eventScopedPathKeys.get(`${eventSeed}::${item.mediaKind}::path:${normalizedPath}`) ?? []
+        for (const candidateKey of pathCandidates) {
+          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) return
         }
-        return
+      }
+      if (normalizedName) {
+        const nameCandidates =
+          eventScopedNameKeys.get(`${eventSeed}::${item.mediaKind}::name:${normalizedName}`) ?? []
+        if (item.sizeBytes !== undefined) {
+          for (const candidateKey of nameCandidates) {
+            const existing = byKey.get(candidateKey)
+            if (existing?.sizeBytes === item.sizeBytes && tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) {
+              return
+            }
+          }
+        }
+        for (const candidateKey of nameCandidates) {
+          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) return
+        }
       }
     }
-    const existingExact = byKey.get(dedupeKey)
-    if (existingExact) {
-      const existingMeta = metaByKey.get(dedupeKey)
-      if (
-        !hasConflictingStrongIdentity(
-          existingExact,
-          existingMeta?.attachmentId,
-          item,
-          explicitAttachmentId,
-        )
-      ) {
-        byKey.set(dedupeKey, mergeMediaItems(existingExact, item))
-        if (!existingMeta?.attachmentId && explicitAttachmentId) {
-          metaByKey.set(dedupeKey, { ...existingMeta, attachmentId: explicitAttachmentId })
-        }
-        return
-      }
-    }
+
+    if (tryMergeIntoCandidate(dedupeKey, item, explicitAttachmentId)) return
+
     const finalKey = byKey.has(dedupeKey) ? `${dedupeKey}#${String(order.length)}` : dedupeKey
     order.push(finalKey)
     byKey.set(finalKey, item)
@@ -1856,10 +1901,25 @@ export function aggregateContextMediaWithMeta(
       ...(explicitAttachmentId ? { attachmentId: explicitAttachmentId } : {}),
       ...(eventSeed ? { eventSeed } : {}),
     })
-    if (signature) {
-      const candidateKeys = nameFallbackKeysByEventSignature.get(signature) ?? []
-      candidateKeys.push(finalKey)
-      nameFallbackKeysByEventSignature.set(signature, candidateKeys)
+    if (eventSeed) {
+      if (explicitAttachmentId) {
+        const attIdxKey = `${eventSeed}::${item.mediaKind}::att:${explicitAttachmentId}`
+        const list = eventScopedAttachmentKeys.get(attIdxKey) ?? []
+        list.push(finalKey)
+        eventScopedAttachmentKeys.set(attIdxKey, list)
+      }
+      if (normalizedPath) {
+        const pathIdxKey = `${eventSeed}::${item.mediaKind}::path:${normalizedPath}`
+        const list = eventScopedPathKeys.get(pathIdxKey) ?? []
+        list.push(finalKey)
+        eventScopedPathKeys.set(pathIdxKey, list)
+      }
+      if (normalizedName) {
+        const nameIdxKey = `${eventSeed}::${item.mediaKind}::name:${normalizedName}`
+        const list = eventScopedNameKeys.get(nameIdxKey) ?? []
+        list.push(finalKey)
+        eventScopedNameKeys.set(nameIdxKey, list)
+      }
     }
   }
 

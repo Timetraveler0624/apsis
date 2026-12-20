@@ -879,18 +879,22 @@ export function executeLinearTurnReplacementSync(options: {
         sessions?: Record<string, { dreamedUpToSeq: number; lastDreamedAt: number }>
         lastRunAt?: number
       }
-      const prevEntry = state.sessions?.[cleanSessionId]
-      if (prevEntry !== undefined) {
+      const legacyPrefixedId = `s_${cleanSessionId}`
+      const prevCanon = state.sessions?.[cleanSessionId]
+      const prevLegacy = state.sessions?.[legacyPrefixedId]
+      const prevMaxSeq = Math.max(prevCanon?.dreamedUpToSeq ?? -1, prevLegacy?.dreamedUpToSeq ?? -1)
+      if (prevMaxSeq >= 0) {
         const targetCap =
           options.rewindDreamSeqTo !== undefined ? Math.max(0, options.rewindDreamSeqTo) : 0
-        if (prevEntry.dreamedUpToSeq > targetCap) {
-          rewoundDreamWatermarkTo = targetCap
-          const nextSessions = {
-            ...state.sessions,
-            [cleanSessionId]: {
-              dreamedUpToSeq: targetCap,
-              lastDreamedAt: Date.now(),
-            },
+        if (prevMaxSeq > targetCap || prevLegacy !== undefined) {
+          rewoundDreamWatermarkTo = Math.min(prevMaxSeq, targetCap)
+          const nextSessions: Record<string, { dreamedUpToSeq: number; lastDreamedAt: number }> = {
+            ...(state.sessions ?? {}),
+          }
+          delete nextSessions[legacyPrefixedId]
+          nextSessions[cleanSessionId] = {
+            dreamedUpToSeq: rewoundDreamWatermarkTo,
+            lastDreamedAt: Date.now(),
           }
           writeJsonAtomicSync(paths.dreamingStateFile, {
             ...state,
@@ -1617,7 +1621,13 @@ export function saveSessionLineageLedger(
 export function upsertSessionLineageEntry(
   lineageFilePath: string,
   rawSessionId: string,
-  patch: Partial<Omit<PersistedSessionLineageEntry, 'updatedAt'>>,
+  patch: Partial<
+    Omit<PersistedSessionLineageEntry, 'updatedAt' | 'agentId' | 'mode' | 'modeReason'>
+  > & {
+    readonly agentId?: string | null
+    readonly mode?: PersistedSessionLineageEntry['mode'] | null
+    readonly modeReason?: PersistedSessionLineageEntry['modeReason'] | null
+  },
 ): PersistedSessionLineageLedger {
   const sid = rawSessionId.trim().replace(/^s_/, '')
   if (!sid) return loadSessionLineageLedger(lineageFilePath)
@@ -1627,20 +1637,42 @@ export function upsertSessionLineageEntry(
     current.sessions,
     legacyPrefixedKey,
   )
-  const prev =
-    current.sessions[sid] ?? (hasLegacyDuplicate ? current.sessions[legacyPrefixedKey] : undefined)
+  const canonPrev = current.sessions[sid]
+  const legacyPrev = hasLegacyDuplicate ? current.sessions[legacyPrefixedKey] : undefined
+  // Always prefer canonical `canonPrev` while preserving monotonic safety fields from any legacy duplicate (`R7-P1-05`).
+  const prev: PersistedSessionLineageEntry | undefined =
+    canonPrev && legacyPrev
+      ? (() => {
+          const mergedDisabled = mergeDisabledRangeLists(
+            canonPrev.disabledSeqRanges,
+            legacyPrev.disabledSeqRanges,
+          )
+          return {
+            ...legacyPrev,
+            ...canonPrev,
+            ...(canonPrev.rootUserMessageId ?? legacyPrev.rootUserMessageId
+              ? { rootUserMessageId: canonPrev.rootUserMessageId ?? legacyPrev.rootUserMessageId }
+              : {}),
+            ...(canonPrev.pendingDelete ?? legacyPrev.pendingDelete
+              ? { pendingDelete: canonPrev.pendingDelete ?? legacyPrev.pendingDelete }
+              : {}),
+            ...(mergedDisabled.length > 0 ? { disabledSeqRanges: mergedDisabled } : {}),
+          }
+        })()
+      : (canonPrev ?? legacyPrev)
   const definedPatch = Object.fromEntries(
     Object.entries(patch).filter(([, v]) => v !== undefined),
-  ) as Partial<Omit<PersistedSessionLineageEntry, 'updatedAt'>>
+  ) as Record<string, unknown>
 
   const mergedBase: Record<string, unknown> = {
     ...(prev ?? {}),
     ...definedPatch,
     updatedAt: Date.now(),
   }
-  if (patch.pendingDelete === null) {
-    delete mergedBase.pendingDelete
-  }
+  if (patch.pendingDelete === null) delete mergedBase.pendingDelete
+  if (patch.agentId === null) delete mergedBase.agentId
+  if (patch.mode === null) delete mergedBase.mode
+  if (patch.modeReason === null) delete mergedBase.modeReason
   const nextEntry = mergedBase as unknown as PersistedSessionLineageEntry
 
   const unchanged =

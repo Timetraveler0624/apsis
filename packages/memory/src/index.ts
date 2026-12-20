@@ -1102,7 +1102,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       return { lineageQuarantinedNeedsRebuild: true }
     }
     if (lastObservedEnabledState === enabledNow && cachedGovernanceMeta !== undefined) {
-      return cachedGovernanceMeta
+      // Always reflect fresh on-disk `disabledTimeIntervals` / flags rather than serving a stale cache (`R7-P1-03`).
+      cachedGovernanceMeta = currentRead.meta
+      return currentRead.meta
     }
     lastObservedEnabledState = enabledNow
     cachedGovernanceMeta = recordMemoryEnabledStateInGovernanceMeta(
@@ -2121,6 +2123,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     const migratedSessions: Record<string, PersistedSessionLineageEntry> = {}
     const legacyReasonlessReadonlyIds: string[] = []
 
+    const canonicalPresentOnBoot = new Set(
+      Object.keys(bootLineage.sessions).filter(k => k === normalizeLineageSessionKey(k)),
+    )
     for (const [rawKey, rawEntry] of Object.entries(bootLineage.sessions)) {
       if (rawEntry.origin === 'subagent') {
         lineageMigrated = true
@@ -2137,12 +2142,17 @@ export function apply(ctx: Context, config: Config = {}): void {
       let entry: PersistedSessionLineageEntry = rawEntry
       const existingCanon = migratedSessions[sid]
       if (existingCanon) {
-        // Merge duplicate legacy `s_`-prefixed + canonical entries, preferring the canonical/newer
-        // entry while preserving monotonic safety fields (`rootUserMessageId`, `disabledSeqRanges`, `pendingDelete`).
-        const primary =
-          rawKey === sid || (entry.updatedAt ?? 0) > (existingCanon.updatedAt ?? 0)
-            ? entry
-            : existingCanon
+        // Order-independent merge (`R7-P1-05`): canonical key (`rawKey === sid`) ALWAYS wins over legacy
+        // `s_`-prefixed duplicate regardless of JSON key iteration order, while preserving monotonic safety fields.
+        const incomingIsCanon = rawKey === sid
+        const existingIsCanon = !incomingIsCanon && canonicalPresentOnBoot.has(sid)
+        const primary = incomingIsCanon
+          ? entry
+          : existingIsCanon
+            ? existingCanon
+            : (entry.updatedAt ?? 0) > (existingCanon.updatedAt ?? 0)
+              ? entry
+              : existingCanon
         const secondary = primary === entry ? existingCanon : entry
         const mergedDisabled = mergeDisabledRangeLists(
           primary.disabledSeqRanges,
@@ -2726,7 +2736,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     return false
   }
 
-  const hydrateSessionFromLog = (session: Session): void => {
+  const hydrateSessionFromLog = (session: Session, syncPersistedDisabledRanges = false): void => {
     const memoryEnabled = isMemoryEnabled()
     const govMeta = syncEnabledGovernanceMeta()
     if (memoryEnabled && hydratedSessions.has(session)) return
@@ -3025,6 +3035,25 @@ export function apply(ctx: Context, config: Config = {}): void {
       nextDisabledRanges = mergeDisabledSeqRanges(nextDisabledRanges, [1, completedTurnSeq])
     }
 
+    // Mirror persisted lineage-only historical protection intervals (e.g. cold `rememberItem` shield)
+    // into durable `plugin:apsis-memory/disabled-window` records ONLY on `session/created` resume
+    // (never during passive read-only hydration of a running parent session such as `/btw` fork!).
+    if (
+      syncPersistedDisabledRanges &&
+      persistedEntry?.disabledSeqRanges &&
+      persistedEntry.disabledSeqRanges.length > 0
+    ) {
+      for (const [lo, hi] of persistedEntry.disabledSeqRanges) {
+        const coveredInLog = logMeta.disabledSeqRanges.some(([lLo, lHi]) => lLo <= lo && lHi >= hi)
+        if (!coveredInLog && hi > 0) {
+          tryAppendPluginRecord(session, 'plugin:apsis-memory/disabled-window', {
+            startSeq: Math.max(1, lo),
+            endSeq: hi,
+          })
+        }
+      }
+    }
+
     const canClearPendingMode =
       persistedEntry?.pendingModeSyncToLog === true &&
       (sessionAlreadyStarted || modeSyncedNow || (effectiveMode !== undefined && logMode === effectiveMode))
@@ -3036,9 +3065,17 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
       origin: 'foreground',
-      ...(!hasAgentOwnershipConflict && memoryAgentCandidate ? { agentId: memoryAgentCandidate } : {}),
-      ...(effectiveMode ? { mode: effectiveMode } : {}),
-      ...(effectiveReason ? { modeReason: effectiveReason } : {}),
+      ...(staleRejectedColdAgent
+        ? { agentId: logAgentId ?? null }
+        : !hasAgentOwnershipConflict && memoryAgentCandidate
+          ? { agentId: memoryAgentCandidate }
+          : {}),
+      ...(staleRejectedColdMode
+        ? { mode: logMode ?? null, modeReason: logReason ?? null }
+        : {
+            ...(effectiveMode ? { mode: effectiveMode } : {}),
+            ...(effectiveReason ? { modeReason: effectiveReason } : {}),
+          }),
       ...(canClearPendingMode ? { pendingModeSyncToLog: false } : {}),
       ...(canClearPendingAgent ? { pendingAgentSyncToLog: false } : {}),
       ...(seededFork ? { isSeededFork: true } : {}),
@@ -3431,13 +3468,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     let members: string[] | undefined
     for (const ev of events) {
       const rec = pluginRecordOf(ev) as
-        | { type?: string; data?: { readonly members?: unknown } }
+        | {
+            type?: string
+            data?: { readonly memberAgentIds?: unknown; readonly members?: unknown }
+          }
         | undefined
-      if (rec?.type === 'plugin:apsis-group-chat/session' && Array.isArray(rec.data?.members)) {
-        const list = rec.data.members
-          .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
-          .map(m => m.trim())
-        if (list.length > 0) members = list
+      // Real `@apsis-ai/group-chat` protocol uses `memberAgentIds` on both initial `session` envelope
+      // and subsequent `roster-updated` events (`R7-P1-01`); keep `members` fallback for legacy fixtures.
+      if (
+        rec?.type === 'plugin:apsis-group-chat/session' ||
+        rec?.type === 'plugin:apsis-group-chat/roster-updated'
+      ) {
+        const rawList = Array.isArray(rec.data?.memberAgentIds)
+          ? rec.data.memberAgentIds
+          : Array.isArray(rec.data?.members)
+            ? rec.data.members
+            : undefined
+        if (rawList) {
+          members = rawList
+            .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+            .map(m => m.trim())
+        }
       }
     }
     return members
@@ -4444,7 +4495,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Hydrate newly created/resumed sessions & release per-session caches + disposer handles on disposal (`CR-P1-4`)
   ctx.on('session/created', session => {
     try {
-      hydrateSessionFromLog(session)
+      hydrateSessionFromLog(session, true)
     } catch (err) {
       reportError('memory:session-created', err)
     }
@@ -6313,6 +6364,20 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
+    const govSnapshotAtEnqueue = readGovernanceMetaReadOnly(topology.memoryRootDir)
+    const govIntervalsSigAtEnqueue = JSON.stringify(
+      govSnapshotAtEnqueue.meta.disabledTimeIntervals ?? [],
+    )
+    const assertGovernanceIntactForDreaming = (): void => {
+      const curGov = readGovernanceMetaReadOnly(topology.memoryRootDir)
+      if (curGov.corrupt) {
+        throw new TaskCancelledError('Governance metadata became malformed during Dreaming')
+      }
+      if (JSON.stringify(curGov.meta.disabledTimeIntervals ?? []) !== govIntervalsSigAtEnqueue) {
+        throw new TaskCancelledError('Governance disabledTimeIntervals changed while Dreaming was queued')
+      }
+    }
+
     const rawInvokeFn = opts?.customInvokeLlm ?? defaultInvokeLlm
     const invokeFn = async (call: DreamingLlmCallInput): Promise<DreamingLlmCallOutput> => {
       if (disposed) {
@@ -6321,6 +6386,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (mustEnforceEnabled && !isMemoryEnabled()) {
         throw new TaskCancelledError('Memory disabled during Dreaming')
       }
+      assertGovernanceIntactForDreaming()
       return rawInvokeFn(call)
     }
     const selfModelCfg = readVolatile<SelfModelSelectionRef>(config.selfCognitionModel, {
@@ -6334,10 +6400,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       signal?: AbortSignal,
       commitSync?: <R>(fn: () => R extends PromiseLike<unknown> ? never : R) => R,
     ): Promise<RunDreamingResult> => {
+      const govAtStart = readGovernanceMetaReadOnly(topology.memoryRootDir)
+      const govChangedWhileQueued =
+        govAtStart.corrupt ||
+        JSON.stringify(govAtStart.meta.disabledTimeIntervals ?? []) !== govIntervalsSigAtEnqueue
       if (
         disposed ||
         (mustEnforceEnabled && !isMemoryEnabled()) ||
-        (isBackgroundAuto && !isAutoDreamOnIdleEnabled())
+        (isBackgroundAuto && !isAutoDreamOnIdleEnabled()) ||
+        govChangedWhileQueued
       ) {
         if (!disposed) {
           const resetSt = ensureAgentState(agentId)
@@ -8777,7 +8848,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     ranked.sort((a, b) => b.updatedAt - a.updatedAt || b.sortTie - a.sortTie)
-    // Re-check live/cold ownership & conflict before returning private session items (`R6-P1-01`).
+    // Re-check live/cold ownership, explicit-agent match & query availability before returning private items (`R6-P1-01`, `R7-P1-02`, `R7-P1-07`).
     const liveAtReturn = lookupLiveSession(trimmedRaw)
     if (liveAtReturn) {
       const ownerAtReturn = resolveAgentOwnershipForSession(liveAtReturn)
@@ -8786,13 +8857,21 @@ export function apply(ctx: Context, config: Config = {}): void {
           `[apsis-memory] Session "${trimmedRaw}" ownership became conflicting during item listing.`,
         )
       }
-      if (!options?.agentId && ownerAtReturn.agentId && ownerAtReturn.agentId !== agentId) {
+      if (ownerAtReturn.agentId && ownerAtReturn.agentId !== agentId) {
+        if (options?.agentId) {
+          return []
+        }
         throw createOwnershipPermissionError(
           `[apsis-memory] Session "${trimmedRaw}" ownership changed during item listing.`,
         )
       }
     } else if ((sessionMutationGen.get(cleanSid) ?? 0) !== sessionCtx.mutationGen) {
       const recheck = await resolveSessionContextAsync(trimmedRaw)
+      if (!recheck.liveSession && recheck.hasColdStore && !recheck.queryAvailable) {
+        throw conflictError(
+          'Session query service became unavailable during item listing; refusing unverified cold result.',
+        )
+      }
       if (recheck.conflict) {
         throw createOwnershipPermissionError(
           `[apsis-memory] Session "${trimmedRaw}" ownership became conflicting during item listing.`,
@@ -13567,8 +13646,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           // rather than being forced onto a single solo owner (`R6-P1-05`).
           if (
             opts.agentId &&
-            searchSessionCtx.groupMembers &&
-            searchSessionCtx.groupMembers.length > 0 &&
+            searchSessionCtx.groupMembers !== undefined &&
             !searchSessionCtx.groupMembers.includes(opts.agentId)
           ) {
             throw createOwnershipPermissionError(
@@ -13617,7 +13695,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
             }
             const liveMembers = extractGroupMembersFromEvents(readSessionEventsSafe(liveAfterHydrate))
-            if (targetAgent && liveMembers && liveMembers.length > 0 && !liveMembers.includes(targetAgent)) {
+            if (targetAgent && liveMembers !== undefined && !liveMembers.includes(targetAgent)) {
               throw createOwnershipPermissionError(
                 `[apsis-memory] Agent "${targetAgent}" is not a member of group session "${opts.sessionId}".`,
               )
@@ -13632,14 +13710,18 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         } else if ((sessionMutationGen.get(searchSessionCtx.cleanSid) ?? 0) !== searchSessionCtx.mutationGen) {
           const recheck = await resolveSessionContextAsync(opts.sessionId)
+          if (!recheck.liveSession && recheck.hasColdStore && !recheck.queryAvailable) {
+            throw conflictError(
+              'Session query service became unavailable during memory search; refusing unverified cold result.',
+            )
+          }
           if (recheck.mode === 'incognito') {
             throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
           }
           if (recheck.isGroup) {
             if (
               targetAgent &&
-              recheck.groupMembers &&
-              recheck.groupMembers.length > 0 &&
+              recheck.groupMembers !== undefined &&
               !recheck.groupMembers.includes(targetAgent)
             ) {
               throw createOwnershipPermissionError(
@@ -13710,7 +13792,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
             }
             const liveMembers = extractGroupMembersFromEvents(readSessionEventsSafe(livePostSearch))
-            if (targetAgent && liveMembers && liveMembers.length > 0 && !liveMembers.includes(targetAgent)) {
+            if (targetAgent && liveMembers !== undefined && !liveMembers.includes(targetAgent)) {
               throw createOwnershipPermissionError(
                 `[apsis-memory] Agent "${targetAgent}" is not a member of group session "${opts.sessionId}".`,
               )
@@ -13725,14 +13807,18 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         } else if ((sessionMutationGen.get(searchSessionCtx.cleanSid) ?? 0) !== searchSessionCtx.mutationGen) {
           const recheck = await resolveSessionContextAsync(opts.sessionId)
+          if (!recheck.liveSession && recheck.hasColdStore && !recheck.queryAvailable) {
+            throw conflictError(
+              'Session query service became unavailable during memory search; refusing unverified cold result.',
+            )
+          }
           if (recheck.mode === 'incognito') {
             throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
           }
           if (recheck.isGroup) {
             if (
               targetAgent &&
-              recheck.groupMembers &&
-              recheck.groupMembers.length > 0 &&
+              recheck.groupMembers !== undefined &&
               !recheck.groupMembers.includes(targetAgent)
             ) {
               throw createOwnershipPermissionError(

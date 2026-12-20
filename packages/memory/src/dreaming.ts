@@ -3591,13 +3591,18 @@ export async function runIncrementalDreaming(
       ...(latestPersisted.failedAttempts ?? {}),
     }
 
+    const normalizeKey = (rawId: string): string => rawId.trim().replace(/^s_/, '') || rawId
+
     for (const f of failedParseSessions) {
-      const prevFail = nextFailed[f.sessionId]
+      const key = normalizeKey(f.sessionId)
+      const legacyKey = `s_${key}`
+      const prevFail = nextFailed[key] ?? nextFailed[f.sessionId] ?? nextFailed[legacyKey]
       const nextCount =
         prevFail && prevFail.lastFailedSeq === f.failedSeq ? prevFail.count + 1 : 1
       const backoffMs =
         nextCount === 1 ? 30_000 : nextCount === 2 ? 120_000 : 600_000
-      nextFailed[f.sessionId] = {
+      delete nextFailed[legacyKey]
+      nextFailed[key] = {
         count: nextCount,
         lastFailedSeq: f.failedSeq,
         nextRetryAfter: now + backoffMs,
@@ -3605,16 +3610,32 @@ export async function runIncrementalDreaming(
     }
 
     for (const s of secondaryOnlyWatermarkAdvances) {
-      delete nextFailed[s.sessionId]
-      nextSessions[s.sessionId] = {
-        dreamedUpToSeq: Math.max(nextSessions[s.sessionId]?.dreamedUpToSeq ?? 0, s.seq),
+      const key = normalizeKey(s.sessionId)
+      const legacyKey = `s_${key}`
+      delete nextFailed[key]
+      delete nextFailed[legacyKey]
+      const prevSeq = Math.max(
+        nextSessions[key]?.dreamedUpToSeq ?? 0,
+        nextSessions[legacyKey]?.dreamedUpToSeq ?? 0,
+      )
+      delete nextSessions[legacyKey]
+      nextSessions[key] = {
+        dreamedUpToSeq: Math.max(prevSeq, s.seq),
         lastDreamedAt: now,
       }
     }
     for (const s of trivialGreetingWatermarkAdvances) {
-      delete nextFailed[s.sessionId]
-      nextSessions[s.sessionId] = {
-        dreamedUpToSeq: Math.max(nextSessions[s.sessionId]?.dreamedUpToSeq ?? 0, s.seq),
+      const key = normalizeKey(s.sessionId)
+      const legacyKey = `s_${key}`
+      delete nextFailed[key]
+      delete nextFailed[legacyKey]
+      const prevSeq = Math.max(
+        nextSessions[key]?.dreamedUpToSeq ?? 0,
+        nextSessions[legacyKey]?.dreamedUpToSeq ?? 0,
+      )
+      delete nextSessions[legacyKey]
+      nextSessions[key] = {
+        dreamedUpToSeq: Math.max(prevSeq, s.seq),
         lastDreamedAt: now,
       }
     }
@@ -3624,12 +3645,17 @@ export async function runIncrementalDreaming(
         continue
       }
       committedSessions += 1
-      delete nextFailed[batch.session.sessionId]
-      nextSessions[batch.session.sessionId] = {
-        dreamedUpToSeq: Math.max(
-          nextSessions[batch.session.sessionId]?.dreamedUpToSeq ?? 0,
-          batch.watermarkTargetSeq,
-        ),
+      const key = normalizeKey(batch.session.sessionId)
+      const legacyKey = `s_${key}`
+      delete nextFailed[key]
+      delete nextFailed[legacyKey]
+      const prevSeq = Math.max(
+        nextSessions[key]?.dreamedUpToSeq ?? 0,
+        nextSessions[legacyKey]?.dreamedUpToSeq ?? 0,
+      )
+      delete nextSessions[legacyKey]
+      nextSessions[key] = {
+        dreamedUpToSeq: Math.max(prevSeq, batch.watermarkTargetSeq),
         lastDreamedAt: now,
       }
     }

@@ -2705,11 +2705,15 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       )
       await mem.reconcileAgentIndex('clair')
 
-      // R6-P1-05A: Normal group session allows non-default member `clair` to recall private facts, rejects non-member `other`
+      // R6-P1-05A & R7-P1-01: Normal group session uses real `memberAgentIds` + `roster-updated` protocol:
+      // allows current member `clair`, rejects non-member `other`, and immediately rejects `clair` after roster removal!
       const groupNormal = await host.ctx.sessions.create('s_r6_group_normal' as never)
       appendPluginRecord(groupNormal, 'plugin:apsis-group-chat/session', {
-        members: ['liora', 'clair'],
-      })
+        groupId: 'grp_r6_normal',
+        memberAgentIds: ['liora', 'clair'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
+      } as never)
       const clairRecall = await mem.searchMemory({
         sessionId: 's_r6_group_normal',
         agentId: 'clair',
@@ -2726,13 +2730,33 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         }),
       ).rejects.toThrow(/not a member/u)
 
+      // Remove `clair` via real `roster-updated` event -> immediately rejected!
+      appendPluginRecord(groupNormal, 'plugin:apsis-group-chat/roster-updated' as never, {
+        groupId: 'grp_r6_normal',
+        memberAgentIds: ['liora'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
+        updatedAt: new Date().toISOString(),
+      } as never)
+      await expect(
+        mem.searchMemory({
+          sessionId: 's_r6_group_normal',
+          agentId: 'clair',
+          query: '银月星图',
+          bypassGreetingShortCircuit: true,
+        }),
+      ).rejects.toThrow(/not a member/u)
+
       // R6-P1-05B: Cold group session with ONLY envelope `memoryMode: 'incognito'` blocks `searchMemory`
       const groupIncog = await host.ctx.agents.create({
         sessionId: 's_r6_group_env_incog' as never,
         agentOptions: { provider: 'mock', model: 'm' },
       })
       appendPluginRecord(groupIncog.agent.session, 'plugin:apsis-group-chat/session', {
-        members: ['liora', 'clair'],
+        groupId: 'grp_r6_incog',
+        memberAgentIds: ['liora', 'clair'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
         memoryMode: 'incognito',
       } as never)
       await sleep(30)
@@ -2910,6 +2934,75 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         const dreamPayload = JSON.stringify(host.capturedRequests.slice(reqBefore))
         expect(dreamPayload).toContain('R6_OLDER_READY_SESSION_TEXT')
       }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R7-polish: deterministic canonical-first boot migration preserves safety fields and rewind converges legacy s_ dreaming watermarks', async () => {
+    const root = makeSandbox('r7-polish')
+    const memDir = join(root, 'memory')
+    mkdirSync(join(memDir, 'agents', 'liora'), { recursive: true })
+    // Canonical key `case07` BEFORE legacy `s_case07` (even with older updatedAt on canonical!) -> canonical `clair` MUST win while keeping `s_case07`'s `disabledSeqRanges` & `rootUserMessageId`
+    writeFileSync(
+      join(memDir, '.session-lineage.json'),
+      JSON.stringify({
+        sessions: {
+          case07: {
+            agentId: 'clair',
+            mode: 'write',
+            pendingAgentSyncToLog: true,
+            updatedAt: 1_000,
+          },
+          s_case07: {
+            agentId: 'other',
+            mode: 'write',
+            rootUserMessageId: 'msg_root_07',
+            disabledSeqRanges: [[1, 9]],
+            updatedAt: 9_000,
+          },
+        },
+      }),
+      'utf8',
+    )
+
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const migrated = JSON.parse(readFileSync(mem.topology.sessionLineageFile, 'utf8')) as {
+        sessions: Record<
+          string,
+          { agentId?: string; rootUserMessageId?: string; disabledSeqRanges?: [number, number][] }
+        >
+      }
+      expect(migrated.sessions.case07?.agentId).toBe('clair')
+      expect(migrated.sessions.case07?.rootUserMessageId).toBe('msg_root_07')
+      expect(migrated.sessions.case07?.disabledSeqRanges).toEqual([[1, 9]])
+      expect(migrated.sessions.s_case07).toBeUndefined()
+
+      // Verify legacy `s_` watermark in `dreaming_state.json` is cleanly removed on rewind
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(
+        lioraPaths.dreamingStateFile,
+        JSON.stringify({
+          sessions: {
+            prev: { dreamedUpToSeq: 22, lastDreamedAt: 1000 },
+            s_prev: { dreamedUpToSeq: 12, lastDreamedAt: 900 },
+          },
+        }),
+        'utf8',
+      )
+      await mem.reconcileSessionTurnReplacement({
+        sessionId: 's_prev',
+        agentId: 'liora',
+        replacedTurnNumbers: [1],
+        rewindDreamSeqTo: 0,
+      })
+      const afterRewind = JSON.parse(readFileSync(lioraPaths.dreamingStateFile, 'utf8')) as {
+        sessions: Record<string, { dreamedUpToSeq: number }>
+      }
+      expect(afterRewind.sessions.prev?.dreamedUpToSeq).toBe(0)
+      expect(afterRewind.sessions.s_prev).toBeUndefined()
     } finally {
       await host.dispose()
     }

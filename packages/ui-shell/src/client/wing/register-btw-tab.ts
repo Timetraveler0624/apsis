@@ -177,8 +177,10 @@ export function createBtwTabController(
     if (!matchesMountedSession(parentSessionId)) return null
     try {
       const mountedNorm = normalizeApsisSessionId(sidebarRight.mounted?.getSnapshot?.()) ?? ''
+      const expanded =
+        typeof sidebarRight.isExpanded === 'function' ? Boolean(sidebarRight.isExpanded()) : true
       const activeTab = typeof sidebarRight.active === 'function' ? sidebarRight.active() : undefined
-      return `${mountedNorm}|${activeTab?.id ?? ''}|${activeTab?.kind ?? ''}`
+      return `${mountedNorm}|${expanded ? '1' : '0'}|${activeTab?.id ?? ''}|${activeTab?.kind ?? ''}`
     } catch {
       return null
     }
@@ -191,10 +193,16 @@ export function createBtwTabController(
     if (disposed || !sidebarRight) return
     // Guard against late async `/btw` completion opening the rightbar on a DIFFERENT session (`UX4-P2-05`).
     if (!matchesMountedSession(parentSessionId)) return
-    // Also respect deliberate same-session rightbar tab switches made while an async create was in-flight (`UX4-P2-06`).
-    if (opts?.expectedFocusToken !== undefined && opts.expectedFocusToken !== null) {
+    // Distinguish omitted focus guard (`undefined`, e.g. explicit user click) from an async guard
+    // (`string` or `null`). If capture returned `null` (e.g. Atlas initiated for session A while B
+    // was mounted) or focus/expansion changed (e.g. user manually collapsed the rightbar or switched
+    // to Terminal), keep the updated branch state without stealing focus or re-expanding (`UX4-P2-06`).
+    if (opts && 'expectedFocusToken' in opts && opts.expectedFocusToken !== undefined) {
+      if (opts.expectedFocusToken === null) {
+        return
+      }
       const currentToken = captureFocusToken(parentSessionId)
-      if (currentToken !== null && currentToken !== opts.expectedFocusToken) {
+      if (currentToken === null || currentToken !== opts.expectedFocusToken) {
         return
       }
     }

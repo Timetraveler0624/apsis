@@ -864,4 +864,317 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       await host.dispose()
     }
   })
+
+  it('UX4-R3-P1-03: preserves cold incognito across resume, in-flight opening read, Turn 1 system/message, and post-turn read (bare & s_-prefixed IDs)', async () => {
+    const root = makeSandbox('r3-p1-03')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R3_INCOGNITO_SECRET_CORE\n', 'utf8')
+
+      const waitIdle = async (agent: { readonly status: string }) => {
+        for (let i = 0; i < 60 && agent.status === 'running'; i += 1) {
+          await sleep(25)
+        }
+        await sleep(50)
+      }
+
+      for (const sessionId of ['r3_bare_incog', 's_r3_prefixed_incog']) {
+        // 1. Create blank session, set write, then close (dispose agent/session)
+        const created = await host.ctx.agents.create({
+          sessionId: sessionId as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        mem.setSessionMode(created.agent.session, 'write')
+        await sleep(40)
+        await created.dispose()
+        await sleep(40)
+
+        // 2. Pause cold `inspectSession`
+        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        let releaseRead!: () => void
+        const readGate = new Promise<void>(r => {
+          releaseRead = r
+        })
+        let enteredRead!: () => void
+        const enteredPromise = new Promise<void>(r => {
+          enteredRead = r
+        })
+        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+          async (id, read) => {
+            enteredRead()
+            await readGate
+            return origInspect(id, read)
+          }
+
+        const pendingOpening = mem.getSessionOpeningMemory(sessionId)
+        await enteredPromise
+
+        // Restore original inspectSession before resuming/querying again
+        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+          origInspect
+
+        // 3. Switch cold session to incognito, verify cold query returns incognito + empty CORE
+        mem.setSessionMode(sessionId, 'incognito')
+        const coldCheck = await mem.getSessionOpeningMemory(sessionId)
+        expect(coldCheck.status).toBe('incognito')
+        expect(coldCheck.mode).toBe('incognito')
+        expect(coldCheck.coreMarkdown).toBe('')
+
+        // 4. Resume session BEFORE releasing the paused cold read
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sessionId as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await sleep(40)
+
+        // 5. Release paused cold read -> MUST still return incognito with empty CORE
+        releaseRead()
+        const resumedRead = await pendingOpening
+        expect(resumedRead.status).toBe('incognito')
+        expect(resumedRead.mode).toBe('incognito')
+        expect(resumedRead.coreMarkdown).toBe('')
+
+        // 6. Send Turn 1 user message -> real `system/message` MUST NOT contain CORE
+        await resumed.agent.followup(createUserMessage('无痕首轮验证'))
+        await waitIdle(resumed.agent)
+
+        const sysText = resumed.agent.session
+          .snapshotEvents()
+          .filter(ev => ev.type === 'system/message')
+          .map(ev => JSON.stringify(ev.data))
+          .join('\n')
+        expect(sysText).not.toContain('R3_INCOGNITO_SECRET_CORE')
+        expect(sysText).not.toContain('<apsis-memory-snapshot>')
+
+        // 7. Post-turn read -> still incognito with empty CORE
+        const afterTurn = await mem.getSessionOpeningMemory(sessionId)
+        expect(afterTurn.status).toBe('incognito')
+        expect(afterTurn.mode).toBe('incognito')
+        expect(afterTurn.coreMarkdown).toBe('')
+
+        await resumed.dispose()
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R3-P1-02: aligns preview, resume, Turn 1 prompt injection, and post-turn read for profile-only binding and conflicting bindings', async () => {
+    const root = makeSandbox('r3-p1-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const otherPaths = mem.topology.ensureAgentScaffold('other')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R3_LIORA_CORE\n', 'utf8')
+      writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- R3_CLAIR_CORE\n', 'utf8')
+      writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- R3_OTHER_CORE\n', 'utf8')
+
+      const waitIdle = async (agent: { readonly status: string }) => {
+        for (let i = 0; i < 60 && agent.status === 'running'; i += 1) {
+          await sleep(25)
+        }
+        await sleep(50)
+      }
+
+      // Scenario A: only `plugin:apsis-agent-profile/binding` = `clair`
+      {
+        const sid = 's_r3_profile_only_clair'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        appendPluginRecord(created.agent.session, 'plugin:apsis-agent-profile/binding' as never, {
+          agentId: 'clair',
+        } as never)
+        await sleep(40)
+        await created.dispose()
+        await sleep(40)
+
+        // Stage 1: Cold opening preview -> clair + R3_CLAIR_CORE
+        const preview = await mem.getSessionOpeningMemory(sid)
+        expect(preview.status).toBe('preview')
+        expect(preview.agentId).toBe('clair')
+        expect(preview.coreMarkdown).toContain('R3_CLAIR_CORE')
+        expect(preview.coreMarkdown).not.toContain('R3_LIORA_CORE')
+
+        // Stage 2 & 3: Resume & Turn 1 real injection -> injects R3_CLAIR_CORE (NOT R3_LIORA_CORE)
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await resumed.agent.followup(createUserMessage('profile 绑定首轮验证'))
+        await waitIdle(resumed.agent)
+
+        const sysText = resumed.agent.session
+          .snapshotEvents()
+          .filter(ev => ev.type === 'system/message')
+          .map(ev => JSON.stringify(ev.data))
+          .join('\n')
+        expect(sysText).toContain('R3_CLAIR_CORE')
+        expect(sysText).not.toContain('R3_LIORA_CORE')
+
+        // Stage 4: Post-turn read -> committed, agentId=clair, R3_CLAIR_CORE
+        const postTurn = await mem.getSessionOpeningMemory(sid)
+        expect(postTurn.status).toBe('committed')
+        expect(postTurn.agentId).toBe('clair')
+        expect(postTurn.coreMarkdown).toContain('R3_CLAIR_CORE')
+        expect(postTurn.coreMarkdown).not.toContain('R3_LIORA_CORE')
+
+        await resumed.dispose()
+      }
+
+      // Scenario B: conflicting `plugin:apsis-memory/agent-binding` = `other` vs `plugin:apsis-agent-profile/binding` = `clair`
+      {
+        const sid = 's_r3_conflict_other_clair'
+        const created = await host.ctx.agents.create({
+          sessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        appendPluginRecord(created.agent.session, 'plugin:apsis-memory/agent-binding', {
+          agentId: 'other',
+        })
+        appendPluginRecord(created.agent.session, 'plugin:apsis-agent-profile/binding' as never, {
+          agentId: 'clair',
+        } as never)
+        await sleep(40)
+        await created.dispose()
+        await sleep(40)
+
+        // Stage 1: Cold opening preview -> fail closed (empty committed, no mismatched agentId)
+        const preview = await mem.getSessionOpeningMemory(sid)
+        expect(preview.status).toBe('committed')
+        expect(preview.agentId).toBe('')
+        expect(preview.coreMarkdown).toBe('')
+
+        // Stage 2 & 3: Resume & Turn 1 real injection -> injects NO private CORE
+        const resumed = await host.ctx.agents.resume({
+          resumeSessionId: sid as never,
+          agentOptions: { provider: 'mock', model: 'm' },
+        } as never)
+        await resumed.agent.followup(createUserMessage('冲突绑定首轮验证'))
+        await waitIdle(resumed.agent)
+
+        const sysText = resumed.agent.session
+          .snapshotEvents()
+          .filter(ev => ev.type === 'system/message')
+          .map(ev => JSON.stringify(ev.data))
+          .join('\n')
+        expect(sysText).not.toContain('R3_OTHER_CORE')
+        expect(sysText).not.toContain('R3_CLAIR_CORE')
+        expect(sysText).not.toContain('R3_LIORA_CORE')
+
+        // Stage 4: Post-turn read -> still fail closed (empty committed, agentId='')
+        const postTurn = await mem.getSessionOpeningMemory(sid)
+        expect(postTurn.status).toBe('committed')
+        expect(postTurn.agentId).toBe('')
+        expect(postTurn.coreMarkdown).toBe('')
+
+        await resumed.dispose()
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R3-P2-01: stays fail-closed after getSnapshot quarantines corrupt lineage and rejects malformed entry shapes', async () => {
+    const root = makeSandbox('r3-p2-01')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- R3_QUARANTINE_GUARD\n', 'utf8')
+
+      // Part 1: Valid JSON with invalid entry shape (`"session-test": "oops"`) -> zero writes, no preview
+      writeFileSync(
+        mem.topology.sessionLineageFile,
+        JSON.stringify({ sessions: { 'session-test': 'oops' } }),
+        'utf8',
+      )
+      const badShapeSnap = await mem.getSessionOpeningMemory('session-test', { agentId: 'liora' })
+      expect(badShapeSnap.status).toBe('committed')
+      expect(badShapeSnap.coreMarkdown).toBe('')
+      expect(readFileSync(mem.topology.sessionLineageFile, 'utf8')).toContain('"oops"')
+
+      // Part 2: Corrupt JSON -> normal `mem.getSnapshot()` quarantines file and sets `lineageQuarantinedNeedsRebuild: true` -> still NO preview!
+      writeFileSync(mem.topology.sessionLineageFile, '{broken', 'utf8')
+      const beforeQuarantine = await mem.getSessionOpeningMemory('s_missing_incog', { agentId: 'liora' })
+      expect(beforeQuarantine.status).toBe('committed')
+      expect(beforeQuarantine.coreMarkdown).toBe('')
+
+      mem.getSnapshot()
+      expect(existsSync(mem.topology.sessionLineageFile)).toBe(false)
+
+      const afterQuarantine = await mem.getSessionOpeningMemory('s_missing_incog', { agentId: 'liora' })
+      expect(afterQuarantine.status).toBe('committed')
+      expect(afterQuarantine.coreMarkdown).toBe('')
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-R3-P2-02: observeSession fallback passes ctx.sessions.messageProjections to foldSurface so projected events preserve CORE', async () => {
+    const root = makeSandbox('r3-p2-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const disposeProjection = host.ctx.sessions.registerMessageProjection({
+        type: 'image/offload' as never,
+        project: () => new Map(),
+      })
+      try {
+        const sysMsg = createSystemMessage(
+          '<apsis-memory-snapshot>\n### Core Memory\n- R3_PROJECTED_CORE\n</apsis-memory-snapshot>',
+        )
+        const userMsg = createUserMessage('with image')
+        const eventsWithProjection = [
+          {
+            seq: SessionSeq(0),
+            time: Date.now(),
+            type: 'system/message',
+            surfaceOp: 'append',
+            data: { message: sysMsg },
+          },
+          {
+            seq: SessionSeq(1),
+            time: Date.now(),
+            type: 'user/message',
+            surfaceOp: 'append',
+            data: { message: userMsg },
+          },
+          {
+            seq: SessionSeq(2),
+            time: Date.now(),
+            type: 'image/offload',
+            data: { targetSeq: SessionSeq(1) },
+          },
+        ]
+
+        // Bare foldSurface without projections throws; with `ctx.sessions.messageProjections` it succeeds!
+        expect(() => foldSurface(eventsWithProjection as never)).toThrow()
+        expect(
+          foldSurface(eventsWithProjection as never, host.ctx.sessions.messageProjections).nodes,
+        ).toEqual([SessionSeq(0), SessionSeq(1)])
+
+        const origQuery = host.ctx.sessionQuery as unknown as Record<string, unknown>
+        origQuery.inspectSession = undefined
+        origQuery.observeSession = async () => ({
+          header: { origin: 'foreground' },
+          events: eventsWithProjection,
+          [Symbol.dispose]: () => {},
+        })
+
+        const snap = await mem.getSessionOpeningMemory('s_observe_projection')
+        expect(snap.status).toBe('committed')
+        expect(snap.coreMarkdown).toContain('R3_PROJECTED_CORE')
+      } finally {
+        await disposeProjection()
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
 })

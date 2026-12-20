@@ -937,6 +937,8 @@ export interface PersistedSessionLineageEntry {
   readonly agentId?: string
   readonly mode?: 'write' | 'readonly' | 'incognito'
   readonly modeReason?: 'user' | 'fork_readonly' | 'group'
+  /** True when a cold `setSessionMode()` changed mode in lineage before a live session existed to append it to JSONL (`UX4-P1-03`). */
+  readonly pendingModeSyncToLog?: boolean
   readonly origin?: 'subagent' | 'foreground'
   readonly parentSessionId?: string
   readonly rootUserMessageId?: string
@@ -990,8 +992,14 @@ export interface ExtractedSessionLogGovernanceMeta {
 
 export interface ReadOnlySessionLineageSnapshot {
   readonly status: 'ok' | 'missing' | 'corrupt'
+  readonly needsRebuild: boolean
   readonly ledger: PersistedSessionLineageLedger
   readonly pendingDeleteSet: ReadonlySet<string>
+}
+
+export interface ReadOnlyGovernanceMetaResult {
+  readonly corrupt: boolean
+  readonly meta: PersistedMemoryGovernanceMeta
 }
 
 interface LineageCacheSlot {
@@ -1021,24 +1029,45 @@ export function resolveGovernanceMetaFilePath(memoryRootDir: string): string {
 }
 
 export function loadGovernanceMeta(memoryRootDir: string): PersistedMemoryGovernanceMeta {
+  return readGovernanceMetaReadOnly(memoryRootDir).meta
+}
+
+/**
+ * Pure side-effect-free governance metadata reader (`UX4-P2-01`).
+ * Distinguishes missing metadata (`corrupt: false`) from unreadable/malformed JSON (`corrupt: true`).
+ */
+export function readGovernanceMetaReadOnly(memoryRootDir: string): ReadOnlyGovernanceMetaResult {
   const filePath = resolveGovernanceMetaFilePath(memoryRootDir)
   try {
-    if (!existsSync(filePath)) return {}
+    statSync(filePath)
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code
+    if (code === 'ENOENT') {
+      return { corrupt: false, meta: {} }
+    }
+    return { corrupt: true, meta: {} }
+  }
+  try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PersistedMemoryGovernanceMeta>
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { corrupt: true, meta: {} }
+    }
     return {
-      ...(typeof parsed.firstEnabledAt === 'number' && Number.isFinite(parsed.firstEnabledAt)
-        ? { firstEnabledAt: parsed.firstEnabledAt }
-        : {}),
-      ...(Array.isArray(parsed.disabledTimeIntervals)
-        ? { disabledTimeIntervals: parsed.disabledTimeIntervals }
-        : {}),
-      ...(typeof parsed.lineageQuarantinedNeedsRebuild === 'boolean'
-        ? { lineageQuarantinedNeedsRebuild: parsed.lineageQuarantinedNeedsRebuild }
-        : {}),
+      corrupt: false,
+      meta: {
+        ...(typeof parsed.firstEnabledAt === 'number' && Number.isFinite(parsed.firstEnabledAt)
+          ? { firstEnabledAt: parsed.firstEnabledAt }
+          : {}),
+        ...(Array.isArray(parsed.disabledTimeIntervals)
+          ? { disabledTimeIntervals: parsed.disabledTimeIntervals }
+          : {}),
+        ...(typeof parsed.lineageQuarantinedNeedsRebuild === 'boolean'
+          ? { lineageQuarantinedNeedsRebuild: parsed.lineageQuarantinedNeedsRebuild }
+          : {}),
+      },
     }
   } catch {
-    return {}
+    return { corrupt: true, meta: {} }
   }
 }
 
@@ -1341,46 +1370,129 @@ export function getPendingDeleteSessionSet(lineageFilePath: string): ReadonlySet
   return lineageCacheByPath.get(resolve(lineageFilePath))?.pendingDeleteSet ?? new Set<string>()
 }
 
+function isValidPersistedLineageEntry(value: unknown): value is PersistedSessionLineageEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  if (rec.agentId !== undefined && typeof rec.agentId !== 'string') return false
+  if (
+    rec.mode !== undefined &&
+    rec.mode !== 'write' &&
+    rec.mode !== 'readonly' &&
+    rec.mode !== 'incognito'
+  ) {
+    return false
+  }
+  if (
+    rec.modeReason !== undefined &&
+    rec.modeReason !== 'user' &&
+    rec.modeReason !== 'fork_readonly' &&
+    rec.modeReason !== 'group'
+  ) {
+    return false
+  }
+  if (rec.pendingModeSyncToLog !== undefined && typeof rec.pendingModeSyncToLog !== 'boolean') {
+    return false
+  }
+  if (rec.origin !== undefined && rec.origin !== 'subagent' && rec.origin !== 'foreground') {
+    return false
+  }
+  if (rec.parentSessionId !== undefined && typeof rec.parentSessionId !== 'string') return false
+  if (rec.rootUserMessageId !== undefined && typeof rec.rootUserMessageId !== 'string') return false
+  if (rec.isSeededFork !== undefined && typeof rec.isSeededFork !== 'boolean') return false
+  if (rec.isGroupSession !== undefined && typeof rec.isGroupSession !== 'boolean') return false
+  if (rec.isBtwSession !== undefined && typeof rec.isBtwSession !== 'boolean') return false
+  if (rec.isPromotedBtw !== undefined && typeof rec.isPromotedBtw !== 'boolean') return false
+  if (rec.pendingDelete !== undefined && rec.pendingDelete !== null) {
+    if (typeof rec.pendingDelete !== 'object' || Array.isArray(rec.pendingDelete)) return false
+    const pd = rec.pendingDelete as Record<string, unknown>
+    if (
+      !Array.isArray(pd.cascadedSessionIds) ||
+      !pd.cascadedSessionIds.every(item => typeof item === 'string')
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 /**
  * Pure side-effect-free lineage ledger reader (`UX4-P2-01`).
  * Never renames corrupted files, never writes `.governance-meta.json`, and never mutates caches.
- * Callers MUST fail closed when `status === 'corrupt'`.
+ * Also reads `.governance-meta.json` read-only so quarantined ledgers awaiting rebuild stay conservative,
+ * and validates entry shapes so malformed values (e.g. `{"sessions":{"x":"oops"}}`) fail closed.
  */
 export function readSessionLineageLedgerReadOnly(
   lineageFilePath: string,
 ): ReadOnlySessionLineageSnapshot {
   const key = resolve(lineageFilePath)
+  const govMetaRes = readGovernanceMetaReadOnly(dirname(key))
+  const needsRebuild =
+    govMetaRes.corrupt || govMetaRes.meta.lineageQuarantinedNeedsRebuild === true
+
   let st: ReturnType<typeof statSync>
   try {
     st = statSync(key)
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code
     if (code === 'ENOENT') {
-      return { status: 'missing', ledger: { sessions: {} }, pendingDeleteSet: new Set() }
+      return {
+        status: 'missing',
+        needsRebuild,
+        ledger: { sessions: {} },
+        pendingDeleteSet: new Set(),
+      }
     }
-    return { status: 'corrupt', ledger: { sessions: {} }, pendingDeleteSet: new Set() }
+    return {
+      status: 'corrupt',
+      needsRebuild: true,
+      ledger: { sessions: {} },
+      pendingDeleteSet: new Set(),
+    }
   }
 
   const cached = lineageCacheByPath.get(key)
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return { status: 'ok', ledger: cached.ledger, pendingDeleteSet: cached.pendingDeleteSet }
+    const allValid = Object.values(cached.ledger.sessions).every(isValidPersistedLineageEntry)
+    if (allValid) {
+      return {
+        status: 'ok',
+        needsRebuild,
+        ledger: cached.ledger,
+        pendingDeleteSet: cached.pendingDeleteSet,
+      }
+    }
+    return {
+      status: 'corrupt',
+      needsRebuild: true,
+      ledger: { sessions: {} },
+      pendingDeleteSet: new Set(),
+    }
   }
 
   try {
     const rawText = readFileSync(key, 'utf8')
     const raw = JSON.parse(rawText) as Partial<PersistedSessionLineageLedger>
     if (raw && raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions)) {
-      const ledger: PersistedSessionLineageLedger = { sessions: { ...raw.sessions } }
-      return {
-        status: 'ok',
-        ledger,
-        pendingDeleteSet: buildPendingDeleteSet(ledger),
+      const entries = Object.values(raw.sessions)
+      if (entries.every(isValidPersistedLineageEntry)) {
+        const ledger: PersistedSessionLineageLedger = { sessions: { ...raw.sessions } }
+        return {
+          status: 'ok',
+          needsRebuild,
+          ledger,
+          pendingDeleteSet: buildPendingDeleteSet(ledger),
+        }
       }
     }
   } catch {
     // Strictly read-only: leave quarantine/repair to explicit maintenance paths.
   }
-  return { status: 'corrupt', ledger: { sessions: {} }, pendingDeleteSet: new Set() }
+  return {
+    status: 'corrupt',
+    needsRebuild: true,
+    ledger: { sessions: {} },
+    pendingDeleteSet: new Set(),
+  }
 }
 
 export function loadSessionLineageLedger(lineageFilePath: string): PersistedSessionLineageLedger {

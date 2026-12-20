@@ -25,6 +25,7 @@ import {
   type Session,
   type SessionEvent,
   type SessionId,
+  type SessionMessageProjection,
 } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -2640,20 +2641,21 @@ export function apply(ctx: Context, config: Config = {}): void {
       return
     }
 
-    const prevMode = sessionModes.get(sid)
-    const prevReason = sessionModeReasons.get(sid)
-    const prevAgent = sessionAgentBindings.get(sid)
+    const prevMode = sessionModes.get(cleanSid) ?? sessionModes.get(sid)
+    const prevReason = sessionModeReasons.get(cleanSid) ?? sessionModeReasons.get(sid)
+    const prevAgent = sessionAgentBindings.get(cleanSid) ?? sessionAgentBindings.get(sid)
     const prevForkFlag = seededForkSessionIds.has(cleanSid)
     const revBefore = globalRevision
 
     const events = readSessionEventsSafe(session)
-    const persistedEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
+    const ledgerSessions = loadSessionLineageLedger(topology.sessionLineageFile).sessions
+    const persistedEntry = ledgerSessions[cleanSid] ?? ledgerSessions[sid]
     const logMeta = extractSessionLogGovernanceMeta(
       events,
       Number(session.inheritedEventCount ?? 0),
     )
     if (logMeta.sawTurnStart) {
-      sessionStartedCache.add(sid)
+      sessionStartedCache.add(cleanSid)
     }
 
     // Shared group-chat guard (`P3-P0-01`, Approved §5-① Option A):
@@ -2672,14 +2674,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         return rec?.type === 'plugin:apsis-group-chat/session' && rec.data?.memoryMode === 'incognito'
       })
       const groupMode: SessionMemoryMode =
-        logMeta.mode === 'incognito' || persistedEntry?.mode === 'incognito' || envIncognito
+        prevMode === 'incognito' ||
+        logMeta.mode === 'incognito' ||
+        persistedEntry?.mode === 'incognito' ||
+        envIncognito
           ? 'incognito'
           : 'readonly'
       const groupReason: SessionMemoryModeReason =
-        groupMode === 'incognito' ? (logMeta.modeReason ?? persistedEntry?.modeReason ?? 'user') : 'group'
-      setHotSessionMapEntry(sessionModes, sid, groupMode)
-      setHotSessionMapEntry(sessionModeReasons, sid, groupReason)
-      markSessionAsGroup(sid, session)
+        groupMode === 'incognito'
+          ? (prevReason ?? persistedEntry?.modeReason ?? logMeta.modeReason ?? 'user')
+          : 'group'
+      setHotSessionMapEntry(sessionModes, cleanSid, groupMode)
+      setHotSessionMapEntry(sessionModeReasons, cleanSid, groupReason)
+      markSessionAsGroup(cleanSid, session)
       return
     }
 
@@ -2690,6 +2697,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const logMode = logMeta.mode
     const logReason = logMeta.modeReason
     const logAgentId = logMeta.agentId
+    const logProfileAgentId = logMeta.profileAgentId
     const sawBlankUserReadonly = logMeta.sawBlankUserReadonly
     const sawMemoryPluginRecord = logMeta.sawMemoryPluginRecord
 
@@ -2700,28 +2708,56 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (seededFork && (!isBtwFork || isPromotedBtw)) {
       recordSeededForkSessionId(cleanSid)
     }
-    const effectiveAgentId = logAgentId ?? persistedEntry?.agentId
-    if (effectiveAgentId) {
-      setHotSessionMapEntry(sessionAgentBindings, sid, effectiveAgentId)
+    // Share identical agent ownership rules with opening preview & Turn 1 prompt injection (`UX4-P1-02`):
+    // recognize `plugin:apsis-agent-profile/binding` when unambiguous; refuse to cache on conflict!
+    const memoryAgentCandidate = logAgentId ?? persistedEntry?.agentId ?? prevAgent
+    const hasAgentOwnershipConflict = Boolean(
+      memoryAgentCandidate && logProfileAgentId && memoryAgentCandidate !== logProfileAgentId,
+    )
+    const effectiveAgentId = hasAgentOwnershipConflict
+      ? undefined
+      : (memoryAgentCandidate ?? logProfileAgentId)
+    if (hasAgentOwnershipConflict) {
+      sessionAgentBindings.delete(cleanSid)
+      sessionAgentBindings.delete(sid)
+      frozenPromptCache.delete(cleanSid)
+      frozenPromptCache.delete(sid)
+    } else if (effectiveAgentId) {
+      setHotSessionMapEntry(sessionAgentBindings, cleanSid, effectiveAgentId)
     }
 
     // Auto-heal migration (`CR-P0-1`, `R2-P2-08` + Option ②): heal non-forked main-line sessions mis-locked
     // with `fork_readonly` OR legacy reasonless mid-session `readonly`!
+    const hasPendingColdMode = persistedEntry?.pendingModeSyncToLog === true
+    const explicitIncognito =
+      prevMode === 'incognito' ||
+      persistedEntry?.mode === 'incognito' ||
+      logMode === 'incognito'
     const wasLegacyReasonlessMisLock =
       !isMonotonicFork &&
+      !explicitIncognito &&
+      !hasPendingColdMode &&
       persistedEntry?.mode === 'readonly' &&
       persistedEntry?.modeReason === undefined &&
       logReason !== 'user' &&
       !sawBlankUserReadonly
     const wasMisLockedMainline =
       !isMonotonicFork &&
+      !explicitIncognito &&
+      !hasPendingColdMode &&
       ((logMode === 'readonly' && logReason === 'fork_readonly') ||
         (persistedEntry?.mode === 'readonly' && persistedEntry?.modeReason === 'fork_readonly') ||
         wasLegacyReasonlessMisLock)
 
     let effectiveMode: SessionMemoryMode | undefined
     let effectiveReason: SessionMemoryModeReason | undefined
-    if (wasMisLockedMainline) {
+    let shouldSyncModeToLog = false
+    if (explicitIncognito) {
+      // Cold explicit `incognito` (in hot map or lineage) MUST override stale `write` in closed log (`UX4-P1-03`).
+      effectiveMode = 'incognito'
+      effectiveReason = prevReason ?? persistedEntry?.modeReason ?? logReason ?? 'user'
+      shouldSyncModeToLog = logMode !== 'incognito'
+    } else if (wasMisLockedMainline) {
       effectiveMode = 'write'
       effectiveReason = 'user'
       if (memoryEnabled) {
@@ -2731,29 +2767,35 @@ export function apply(ctx: Context, config: Config = {}): void {
         })
       }
     } else if (isMonotonicFork) {
-      const isIncognito =
-        logMode === 'incognito' ||
-        persistedEntry?.mode === 'incognito' ||
-        isSeededForkFromIncognitoSource(session, events, persistedEntry)
+      const isIncognito = isSeededForkFromIncognitoSource(session, events, persistedEntry)
       effectiveMode = isIncognito ? 'incognito' : 'readonly'
       effectiveReason = isIncognito
-        ? (logReason ?? persistedEntry?.modeReason ?? 'user')
+        ? (prevReason ?? persistedEntry?.modeReason ?? logReason ?? 'user')
         : logMode === 'readonly' && logReason
           ? logReason
           : (persistedEntry?.modeReason ?? 'fork_readonly')
+    } else if (hasPendingColdMode && (prevMode ?? persistedEntry?.mode)) {
+      effectiveMode = prevMode ?? persistedEntry?.mode
+      effectiveReason = prevReason ?? persistedEntry?.modeReason ?? 'user'
+      shouldSyncModeToLog = logMode !== effectiveMode
     } else {
-      effectiveMode = logMode ?? persistedEntry?.mode
+      effectiveMode = logMode ?? prevMode ?? persistedEntry?.mode
       effectiveReason =
         logReason ??
+        prevReason ??
         persistedEntry?.modeReason ??
         (effectiveMode !== undefined && sawBlankUserReadonly ? 'user' : undefined)
     }
 
     if (effectiveMode) {
-      setHotSessionMapEntry(sessionModes, sid, effectiveMode)
+      setHotSessionMapEntry(sessionModes, cleanSid, effectiveMode)
+      if (effectiveMode === 'incognito') {
+        frozenPromptCache.delete(cleanSid)
+        frozenPromptCache.delete(sid)
+      }
     }
     if (effectiveReason) {
-      setHotSessionMapEntry(sessionModeReasons, sid, effectiveReason)
+      setHotSessionMapEntry(sessionModeReasons, cleanSid, effectiveReason)
     }
 
     // While global memory switch is OFF (`R2-P1-02`), NEVER register new sessions into `.session-lineage.json`!
@@ -2761,9 +2803,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       hydratedDisabledSessions.add(session)
       if (
         globalRevision === revBefore &&
-        (sessionModes.get(sid) !== prevMode ||
-          sessionModeReasons.get(sid) !== prevReason ||
-          sessionAgentBindings.get(sid) !== prevAgent ||
+        (sessionModes.get(cleanSid) !== prevMode ||
+          sessionModeReasons.get(cleanSid) !== prevReason ||
+          sessionAgentBindings.get(cleanSid) !== prevAgent ||
           seededForkSessionIds.has(cleanSid) !== prevForkFlag)
       ) {
         emitChange()
@@ -2773,6 +2815,15 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     hydratedSessions.add(session)
     const currentSeq = Number(session.seq ?? events.at(-1)?.seq ?? 0)
+
+    if (shouldSyncModeToLog && effectiveMode) {
+      const syncedReason = effectiveReason ?? 'user'
+      persistedSessionModeLogKeys.set(cleanSid, `${effectiveMode}:${syncedReason}`)
+      tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
+        mode: effectiveMode,
+        reason: syncedReason,
+      })
+    }
 
     // `R3-P2-03`: Do NOT register passive 0-event blank sessions on `session/created` / `getSessionMode`;
     // wait until first `turn/end` or explicit `setSessionMode` / `bindSessionToAgent` so empty tabs never bloat `.session-lineage.json`!
@@ -2807,11 +2858,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       nextDisabledRanges = mergeDisabledSeqRanges(nextDisabledRanges, [1, completedTurnSeq])
     }
 
-    upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+    upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
       origin: 'foreground',
       ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
       ...(effectiveMode ? { mode: effectiveMode } : {}),
       ...(effectiveReason ? { modeReason: effectiveReason } : {}),
+      ...(hasPendingColdMode ? { pendingModeSyncToLog: false } : {}),
       ...(seededFork ? { isSeededFork: true } : {}),
       ...(isBtwFork ? { isBtwSession: true } : {}),
       ...(isPromotedBtw ? { isPromotedBtw: true } : {}),
@@ -2820,7 +2872,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
 
     // Autonomous fork detection from session event log (Option ②: locks child branch only)
-    recordForkLineageAndLockIfDiverged(sid, session, events)
+    recordForkLineageAndLockIfDiverged(cleanSid, session, events)
 
     // Ensure freshly forked child sessions persist their own local `session-mode` record
     // and broadcast the updated snapshot even when `hydrateSessionFromLog` already set
@@ -2841,8 +2893,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         )
       })
       const logKey = `${effectiveMode}:${persistedReason}`
-      if (!localHasMatchingMode && persistedSessionModeLogKeys.get(sid) !== logKey) {
-        persistedSessionModeLogKeys.set(sid, logKey)
+      if (!localHasMatchingMode && persistedSessionModeLogKeys.get(cleanSid) !== logKey) {
+        persistedSessionModeLogKeys.set(cleanSid, logKey)
         tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
           mode: effectiveMode,
           reason: persistedReason,
@@ -2852,9 +2904,9 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     if (
       globalRevision === revBefore &&
-      (sessionModes.get(sid) !== prevMode ||
-        sessionModeReasons.get(sid) !== prevReason ||
-        sessionAgentBindings.get(sid) !== prevAgent ||
+      (sessionModes.get(cleanSid) !== prevMode ||
+        sessionModeReasons.get(cleanSid) !== prevReason ||
+        sessionAgentBindings.get(cleanSid) !== prevAgent ||
         seededForkSessionIds.has(cleanSid) !== prevForkFlag)
     ) {
       emitChange()
@@ -2917,7 +2969,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
-  const resolveAgentIdForSession = (sessionOrId: Session | string): string => {
+  const resolveAgentOwnershipForSession = (
+    sessionOrId: Session | string,
+  ): { readonly agentId: string; readonly conflict: boolean } => {
     const visited = new Set<string>()
     let curTarget: Session | string | undefined = sessionOrId
     const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
@@ -2925,22 +2979,34 @@ export function apply(ctx: Context, config: Config = {}): void {
     while (curTarget !== undefined && visited.size < 16) {
       const live: Session | undefined = lookupLiveSession(curTarget)
       if (live) hydrateSessionFromLog(live)
-      const sid: string = (
-        typeof curTarget === 'string' ? curTarget : String(curTarget.id)
-      ).replace(/^s_/, '')
+      const rawSid: string = typeof curTarget === 'string' ? curTarget : String(curTarget.id)
+      const sid: string = rawSid.replace(/^s_/, '')
       if (!sid || visited.has(sid)) break
       visited.add(sid)
 
-      const cached = sessionAgentBindings.get(sid)
-      if (cached) {
-        setHotSessionMapEntry(sessionAgentBindings, sid, cached)
-        return cached
+      const entry: PersistedSessionLineageEntry | undefined =
+        ledger.sessions[sid] ?? ledger.sessions[rawSid]
+      const hopEvents = live ? readSessionEventsSafe(live) : []
+      const hopLogMeta =
+        hopEvents.length > 0
+          ? extractSessionLogGovernanceMeta(hopEvents, Number(live?.inheritedEventCount ?? 0))
+          : undefined
+
+      const memoryBound =
+        sessionAgentBindings.get(sid) ??
+        sessionAgentBindings.get(rawSid) ??
+        hopLogMeta?.agentId ??
+        entry?.agentId
+      const profileBound = hopLogMeta?.profileAgentId
+
+      if (memoryBound && profileBound && memoryBound !== profileBound) {
+        return { agentId: '', conflict: true }
       }
 
-      const entry: PersistedSessionLineageEntry | undefined = ledger.sessions[sid]
-      if (entry?.agentId) {
-        setHotSessionMapEntry(sessionAgentBindings, sid, entry.agentId)
-        return entry.agentId
+      const bound = memoryBound ?? profileBound
+      if (bound) {
+        setHotSessionMapEntry(sessionAgentBindings, sid, bound)
+        return { agentId: bound, conflict: false }
       }
 
       // Inherit `agentId` upward along `parentSession` chain so subagents & child forks read the parent Agent's partition (`CR-P0-1`)!
@@ -2950,7 +3016,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       curTarget = nextParent
     }
 
-    return getDefaultAgentId()
+    return { agentId: getDefaultAgentId(), conflict: false }
+  }
+
+  const resolveAgentIdForSession = (sessionOrId: Session | string): string => {
+    const ownership = resolveAgentOwnershipForSession(sessionOrId)
+    return ownership.agentId || getDefaultAgentId()
   }
 
   const bindSessionToAgent = (sessionOrId: Session | string, rawAgentId: string): void => {
@@ -3112,13 +3183,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     setHotSessionMapEntry(sessionModes, sid, mode)
     setHotSessionMapEntry(sessionModeReasons, sid, effectiveReason)
     frozenPromptCache.delete(sid)
-    upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
-      mode,
-      modeReason: effectiveReason,
-      ...(isGroup ? { isGroupSession: true } : {}),
-    })
-    persistedSessionModeLogKeys.set(sid, `${mode}:${effectiveReason}`)
-    tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', { mode, reason: effectiveReason })
+    frozenPromptCache.delete(`s_${sid}`)
+    if (session) {
+      upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+        mode,
+        modeReason: effectiveReason,
+        pendingModeSyncToLog: false,
+        ...(isGroup ? { isGroupSession: true } : {}),
+      })
+      persistedSessionModeLogKeys.set(sid, `${mode}:${effectiveReason}`)
+      tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', { mode, reason: effectiveReason })
+    } else {
+      // Cold session toggle cannot append to closed JSONL yet: mark `pendingModeSyncToLog: true`
+      // so resume/hydrate and Turn 1 persistence honor this mode over any stale log mode (`UX4-P1-03`).
+      upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+        mode,
+        modeReason: effectiveReason,
+        pendingModeSyncToLog: true,
+        ...(isGroup ? { isGroupSession: true } : {}),
+      })
+      persistedSessionModeLogKeys.delete(sid)
+    }
     emitChange()
   }
 
@@ -3129,38 +3214,62 @@ export function apply(ctx: Context, config: Config = {}): void {
       return undefined
     }
     hydrateSessionFromLog(session)
-    const sid = String(session.id).replace(/^s_/, '')
-    const ledgerEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
+    const rawSid = String(session.id)
+    const sid = rawSid.replace(/^s_/, '')
+    const ledgerSessions = loadSessionLineageLedger(topology.sessionLineageFile).sessions
+    const ledgerEntry = ledgerSessions[sid] ?? ledgerSessions[rawSid]
     const events = readSessionEventsSafe(session)
     const logMeta = extractSessionLogGovernanceMeta(
       events,
       Number(session.inheritedEventCount ?? 0),
     )
-    const resolvedMode: SessionMemoryMode =
-      logMeta.mode ?? ledgerEntry?.mode ?? sessionModes.get(sid) ?? getDefaultSessionMemoryMode()
-    const resolvedReason: SessionMemoryModeReason | undefined =
-      logMeta.modeReason ??
-      ledgerEntry?.modeReason ??
-      sessionModeReasons.get(sid) ??
-      (resolvedMode === 'write' ? undefined : 'user')
+    const liveMapMode = sessionModes.get(sid) ?? sessionModes.get(rawSid)
+    const liveMapReason = sessionModeReasons.get(sid) ?? sessionModeReasons.get(rawSid)
+    const hasPendingColdMode = ledgerEntry?.pendingModeSyncToLog === true
+    const explicitIncognito =
+      liveMapMode === 'incognito' ||
+      ledgerEntry?.mode === 'incognito' ||
+      logMeta.mode === 'incognito'
+    const resolvedMode: SessionMemoryMode = explicitIncognito
+      ? 'incognito'
+      : hasPendingColdMode && (liveMapMode ?? ledgerEntry?.mode)
+        ? (liveMapMode ?? ledgerEntry!.mode!)
+        : (logMeta.mode ?? liveMapMode ?? ledgerEntry?.mode ?? getDefaultSessionMemoryMode())
+    const resolvedReason: SessionMemoryModeReason | undefined = explicitIncognito
+      ? (liveMapReason ?? ledgerEntry?.modeReason ?? logMeta.modeReason ?? 'user')
+      : hasPendingColdMode
+        ? (liveMapReason ?? ledgerEntry?.modeReason ?? 'user')
+        : (logMeta.modeReason ??
+          liveMapReason ??
+          ledgerEntry?.modeReason ??
+          (resolvedMode === 'write' ? undefined : 'user'))
 
     setHotSessionMapEntry(sessionModes, sid, resolvedMode)
     if (resolvedReason) {
       setHotSessionMapEntry(sessionModeReasons, sid, resolvedReason)
     }
+    if (resolvedMode === 'incognito') {
+      frozenPromptCache.delete(sid)
+      frozenPromptCache.delete(rawSid)
+    }
 
     if (
       ledgerEntry?.mode !== resolvedMode ||
-      (resolvedReason !== undefined && ledgerEntry?.modeReason !== resolvedReason)
+      (resolvedReason !== undefined && ledgerEntry?.modeReason !== resolvedReason) ||
+      hasPendingColdMode
     ) {
       upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
         mode: resolvedMode,
         ...(resolvedReason ? { modeReason: resolvedReason } : {}),
+        ...(hasPendingColdMode ? { pendingModeSyncToLog: false } : {}),
       })
     }
 
     const logKey = `${resolvedMode}:${resolvedReason ?? ''}`
-    if (logMeta.mode !== resolvedMode && persistedSessionModeLogKeys.get(sid) !== logKey) {
+    if (
+      logMeta.mode !== resolvedMode &&
+      (persistedSessionModeLogKeys.get(sid) !== logKey || hasPendingColdMode || explicitIncognito)
+    ) {
       persistedSessionModeLogKeys.set(sid, logKey)
       tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
         mode: resolvedMode,
@@ -3658,8 +3767,11 @@ export function apply(ctx: Context, config: Config = {}): void {
               return ''
             }
             const sid = String(agent.session.id)
+            const cleanSid = sid.replace(/^s_/, '')
             const mode = getSessionMode(agent.session)
             if (mode === 'incognito') {
+              frozenPromptCache.delete(cleanSid)
+              frozenPromptCache.delete(sid)
               return ''
             }
             // Spec §4.1.1: Private CORE.md & HANDOFF.md must NEVER enter a shared multi-agent group prompt!
@@ -3667,8 +3779,17 @@ export function apply(ctx: Context, config: Config = {}): void {
               return ''
             }
 
+            // Share identical ownership & conflict check with opening preview (`UX4-P1-02`):
+            // if authoritative memory binding and agent-profile binding disagree, fail closed!
+            const ownership = resolveAgentOwnershipForSession(agent.session)
+            if (ownership.conflict) {
+              frozenPromptCache.delete(cleanSid)
+              frozenPromptCache.delete(sid)
+              return ''
+            }
+
             const shareAllowedNow = isSharePublicFactsEnabled()
-            const cached = frozenPromptCache.get(sid)
+            const cached = frozenPromptCache.get(cleanSid) ?? frozenPromptCache.get(sid)
             if (
               cached !== undefined &&
               (cached.includeShared === shareAllowedNow ||
@@ -3681,7 +3802,6 @@ export function apply(ctx: Context, config: Config = {}): void {
             // reuse the exact `<apsis-memory-snapshot>` committed in surface node 0 whenever
             // live sharing permissions still allow its contents (`R5-P2-01`)!
             const sessionEvents = readSessionEventsSafe(agent.session)
-            const cleanSid = sid.replace(/^s_/, '')
             const isForkBranch =
               isSeededForkSession(agent.session, sessionEvents) ||
               sessionModeReasons.get(cleanSid) === 'fork_readonly' ||
@@ -3692,7 +3812,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                 committedInherited !== undefined &&
                 (shareAllowedNow || !hasSharedFactsSection(committedInherited))
               ) {
-                frozenPromptCache.set(sid, {
+                frozenPromptCache.set(cleanSid, {
                   prompt: committedInherited,
                   includeShared: shareAllowedNow,
                 })
@@ -3708,7 +3828,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                   (parentCached.includeShared === shareAllowedNow ||
                     (shareAllowedNow === false && !hasSharedFactsSection(parentCached.prompt)))
                 ) {
-                  frozenPromptCache.set(sid, {
+                  frozenPromptCache.set(cleanSid, {
                     prompt: parentCached.prompt,
                     includeShared: shareAllowedNow,
                   })
@@ -3717,7 +3837,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               }
             }
 
-            const agentId = resolveAgentIdForSession(agent.session)
+            const agentId = ownership.agentId || getDefaultAgentId()
             const paths = topology.ensureAgentScaffold(agentId)
             // Pure read-only frozen prompt assembly uses `cas.peek()` so pending external watcher diffs are never swallowed (`P2-06`).
             const sharedMarkdown = shareAllowedNow
@@ -3741,7 +3861,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               sessionMode: mode,
             })
 
-            frozenPromptCache.set(sid, { prompt: built, includeShared: shareAllowedNow })
+            frozenPromptCache.set(cleanSid, { prompt: built, includeShared: shareAllowedNow })
             return built
           } catch (err) {
             reportError('memory:system-prompt', err)
@@ -6119,14 +6239,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         return
       }
 
-      const agentId = resolveAgentIdForSession(agent.session)
+      const ownership = resolveAgentOwnershipForSession(agent.session)
+      if (ownership.conflict) {
+        return
+      }
+      const agentId = ownership.agentId || getDefaultAgentId()
+      const cleanSid = sid.replace(/^s_/, '')
       const curSeq = Math.max(
         Number(agent.session.seq ?? 0),
         sessionLastKnownSeqs.get(sid) ?? 0,
       )
       sessionLastKnownSeqs.delete(sid)
       if (curSeq > 0) {
-        upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+        upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
           origin: 'foreground',
           agentId,
           mode: 'write',
@@ -6783,6 +6908,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const ledgerSnap = readSessionLineageLedgerReadOnly(topology.sessionLineageFile)
       const ledger = ledgerSnap.ledger
       const ledgerCorrupt = ledgerSnap.status === 'corrupt'
+      const ledgerNeedsRebuild = ledgerSnap.needsRebuild
       const lookupLedger = (id: string): PersistedSessionLineageEntry | undefined => {
         const c = id.trim().replace(/^s_/, '')
         return ledger.sessions[c] ?? ledger.sessions[id]
@@ -6959,32 +7085,39 @@ export function apply(ctx: Context, config: Config = {}): void {
         mode = 'incognito'
         modeReason = liveExplicitReason ?? entry?.modeReason ?? logMeta?.modeReason ?? 'user'
       } else {
+        const hasPendingColdMode = entry?.pendingModeSyncToLog === true
         const wasLegacyReasonlessMisLock =
+          !hasPendingColdMode &&
           entry?.mode === 'readonly' &&
           entry?.modeReason === undefined &&
           logMeta?.modeReason !== 'user' &&
           !logMeta?.sawBlankUserReadonly &&
           !(liveExplicitMode === 'readonly' && liveExplicitReason === 'user')
         const wasMisLockedMainline =
-          (logMeta?.mode === 'readonly' && logMeta.modeReason === 'fork_readonly') ||
-          (entry?.mode === 'readonly' && entry.modeReason === 'fork_readonly') ||
-          wasLegacyReasonlessMisLock
+          !hasPendingColdMode &&
+          ((logMeta?.mode === 'readonly' && logMeta.modeReason === 'fork_readonly') ||
+            (entry?.mode === 'readonly' && entry.modeReason === 'fork_readonly') ||
+            wasLegacyReasonlessMisLock)
         if (wasMisLockedMainline && liveExplicitMode !== 'readonly') {
           mode = pendingDel ? 'readonly' : 'write'
           modeReason = 'user'
         } else {
-          // Cold `setSessionMode` writes to `sessionModes` + `lineage` without touching closed JSONL logs,
-          // so live/user-explicit modes take precedence over stale log mode on non-live sessions (`UX4-P1-03`).
+          // Cold `setSessionMode` writes to `sessionModes` + `lineage` (`pendingModeSyncToLog: true`)
+          // without touching closed JSONL logs, so live/pending user-explicit modes take precedence over stale log mode (`UX4-P1-03`).
           const resolved =
             liveExplicitMode ??
-            (!liveSession && entry?.modeReason === 'user' ? entry.mode : undefined) ??
+            ((hasPendingColdMode || !liveSession) && entry?.modeReason === 'user'
+              ? entry.mode
+              : undefined) ??
             logMeta?.mode ??
             entry?.mode ??
             getDefaultSessionMemoryMode()
           mode = pendingDel && resolved === 'write' ? 'readonly' : resolved
           modeReason =
             liveExplicitReason ??
-            (!liveSession && entry?.modeReason === 'user' ? entry.modeReason : undefined) ??
+            ((hasPendingColdMode || !liveSession) && entry?.modeReason === 'user'
+              ? entry.modeReason
+              : undefined) ??
             logMeta?.modeReason ??
             entry?.modeReason ??
             (mode !== 'write' && logMeta?.sawBlankUserReadonly ? 'user' : undefined)
@@ -7004,6 +7137,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         isSubagent,
         isGroup,
         ledgerCorrupt,
+        ledgerNeedsRebuild,
         ownershipAmbiguous,
         authoritativeAgentId,
         mode,
@@ -7126,7 +7260,15 @@ export function apply(ctx: Context, config: Config = {}): void {
               )
               if (hasSurfaceMarkers) {
                 try {
-                  obsSurfaceNodes = foldSurface(obsEvents).nodes.map(n => Number(n))
+                  const sessionsSvc = (
+                    ctx as unknown as {
+                      get(k: 'sessions'): {
+                        readonly messageProjections?: readonly SessionMessageProjection[]
+                      } | undefined
+                    }
+                  ).get('sessions')
+                  const projections = sessionsSvc?.messageProjections
+                  obsSurfaceNodes = foldSurface(obsEvents, projections).nodes.map(n => Number(n))
                 } catch {
                   obsSurfaceFoldFailed = true
                 }
@@ -7222,6 +7364,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (gov.ledgerCorrupt) {
       return buildEmpty('committed', agentId, gov.mode, gov.modeReason)
     }
+    if (gov.ownershipAmbiguous) {
+      // Intercept conflicting memory vs profile ownership BEFORE returning any committed or cached CORE (`UX4-P1-02`).
+      return buildEmpty('committed', '', gov.mode, gov.modeReason)
+    }
 
     if (committedSnapshot !== undefined) {
       const parsed = parseFrozenMemoryPromptSection(committedSnapshot)
@@ -7240,8 +7386,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    // Only genuinely unstarted foreground sessions with unambiguous ownership may assemble a preview.
-    if (gov.ownershipAmbiguous || (!liveAfterAwait && !coldObserved && !coldConfirmedNotFound)) {
+    // Only genuinely unstarted foreground sessions with trusted lineage and unambiguous ownership may assemble a preview.
+    // While `.governance-meta.json` flags `lineageQuarantinedNeedsRebuild: true` (`UX4-P2-01`), stay fail-closed.
+    if (
+      gov.ledgerNeedsRebuild ||
+      (!liveAfterAwait && !coldObserved && !coldConfirmedNotFound)
+    ) {
       return buildEmpty('committed', agentId, gov.mode, gov.modeReason)
     }
 

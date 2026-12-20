@@ -2074,4 +2074,87 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
     })
     expect(spacedChanges.map(c => c.path)).toEqual([' intro.md '])
   })
+
+  it('UX4-R3-P2-06: prevents late /btw create from re-expanding a manually collapsed rightbar or hijacking focus after cross-session initiation', async () => {
+    const branchNew = { ...makeBranch('btw_r3_new', 'R3 New'), parentSessionId: 's_r3_a' }
+    let resolveCreate!: (val: { branch: ApsisBtwBranchViewLike }) => void
+    const btwClient: ApsisBtwClientLike = {
+      store: createMutableStore<ApsisBtwSnapshotLike | null>({
+        revision: 1,
+        branches: [],
+        hiddenSessionIds: [],
+      }),
+      refresh: vi.fn(async () => {}),
+      create: vi.fn(
+        () =>
+          new Promise<{ branch: ApsisBtwBranchViewLike }>(r => {
+            resolveCreate = r
+          }),
+      ),
+      followup: vi.fn(async () => ({ branch: branchNew })),
+      promote: vi.fn(async () => ({ branch: branchNew })),
+      getMessages: vi.fn(async () => ({
+        sessionId: branchNew.sessionId,
+        parentSessionId: 's_r3_a',
+        running: false,
+        streamRevision: 1,
+        items: [],
+      })),
+    }
+
+    const mountedStore = createMutableStore<string | null>('s_r3_a')
+    let expanded = true
+    let activeTab: { id: string; kind: string } = { id: 't_ctx', kind: 'apsis-context' }
+    const openTabSpy = vi.fn((kind: string) => {
+      expanded = true
+      activeTab = { id: `t_${kind}`, kind }
+    })
+    const sidebarRight: SidebarRightServiceLike = {
+      mounted: mountedStore,
+      openTab: openTabSpy,
+      active: () => activeTab,
+      tabsIn: () => [activeTab],
+      isExpanded: () => expanded,
+    }
+
+    const tabCtrl = createBtwTabController({
+      slots: { register: () => () => {} },
+      get: key => (key === 'sidebarRight' ? sidebarRight : undefined),
+    })
+
+    try {
+      const triggerSource = createBtwInputTriggerSource({
+        getT: () => tZh,
+        getBtwClient: () => btwClient,
+      })
+
+      // Case 1: User starts `/btw` while rightbar is expanded, then manually collapses rightbar before create settles
+      const matched1 = triggerSource.matchSpace!({ sessionId: 's_r3_a' }, '/btw')
+      const p1 = matched1!.claim!.submit('collapse test')
+      expanded = false
+      resolveCreate({ branch: branchNew })
+      await p1
+      expect(getBtwCardUiState('s_r3_a').activeBranchSessionId).toBe('btw_r3_new')
+      expect(openTabSpy).not.toHaveBeenCalled()
+      expect(expanded).toBe(false)
+
+      // Case 2: Session B is mounted while `/btw` is initiated for Session A (Atlas), then user switches to A's Terminal
+      clearBtwStateForParent('s_r3_a')
+      mountedStore.set('s_r3_b')
+      expanded = true
+      activeTab = { id: 't_b_ctx', kind: 'apsis-context' }
+      const matched2 = triggerSource.matchSpace!({ sessionId: 's_r3_a' }, '/btw')
+      const p2 = matched2!.claim!.submit('atlas cross-session test')
+      // User switches to A and opens Terminal before create resolves
+      mountedStore.set('s_r3_a')
+      activeTab = { id: 't_a_term', kind: 'terminal' }
+      resolveCreate({ branch: branchNew })
+      await p2
+      expect(getBtwCardUiState('s_r3_a').activeBranchSessionId).toBe('btw_r3_new')
+      expect(openTabSpy).not.toHaveBeenCalled()
+      expect(activeTab.kind).toBe('terminal')
+    } finally {
+      tabCtrl.dispose()
+    }
+  })
 })

@@ -119,6 +119,8 @@ export interface ApsisAtlasFloatingWindowProps {
     moons: readonly AtlasMoonItem[] | null,
     preview: string,
   ) => void
+  /** Optional full DSH main-conversation renderer reused for active single-chat tabs (UX-4 R2-D). */
+  readonly renderEmbeddedConversation?: (sessionId: string) => ReactNode
   readonly t?: ShellTranslate
 }
 
@@ -799,6 +801,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   onClose,
   onSelectMoon,
   onMoonsHydrated,
+  renderEmbeddedConversation,
   t: providedT,
 }: ApsisAtlasFloatingWindowProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
@@ -923,6 +926,13 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     [t],
   )
 
+  // Reuse DSH's native main-conversation renderer + InputBar for active single-chat tabs (UX-4 R2-D),
+  // while keeping `useAtlasLiveSession` active for archived read-only inspection, Lounge group rooms,
+  // and standalone mounts where no host Slot/SessionProvider is supplied.
+  const useEmbeddedSingleChat = Boolean(
+    renderEmbeddedConversation && !session.isGroup && !session.archived && enabled,
+  )
+
   const {
     snapshot,
     sendMessage,
@@ -935,7 +945,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     sessionId: session.id,
     isGroup: session.isGroup,
     isArchived: session.archived,
-    enabled,
+    enabled: enabled && !useEmbeddedSingleChat,
     hostRunning: session.streaming,
     placeholders,
     onMoonsHydrated,
@@ -2136,7 +2146,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
                   {!isMultiTab && (
                     <span className={css.partnerBadge}>{tab.partnerName}</span>
                   )}
-                  {!isMultiTab && snapshot.running && (
+                  {!isMultiTab && (snapshot.running || session.streaming) && (
                     <span className={css.livePill} role="status">
                       {t('atlas.window.streaming')}
                     </span>
@@ -2230,6 +2240,37 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         </div>
       </header>
 
+      {useEmbeddedSingleChat && renderEmbeddedConversation ? (
+        <>
+          <div className={css.embeddedBody} data-atlas-embedded-body="true">
+            {renderEmbeddedConversation(session.id)}
+          </div>
+          {activeMoons.length > 0 && (
+            <div ref={moonsStripRef} className={css.moonsStrip} data-atlas-win-moons="true">
+              {activeMoons.slice(0, 8).map(moon => {
+                const dotColor = rgb01ToHex(MOON_KIND_RGB[moon.type] ?? MOON_KIND_RGB.code)
+                return (
+                  <button
+                    key={moon.id}
+                    type="button"
+                    className={css.moonChip}
+                    title={moon.detail || moon.name}
+                    onClick={() => onSelectMoon(moon, session)}
+                  >
+                    <span
+                      className={css.moonDot}
+                      style={{ backgroundColor: dotColor }}
+                      aria-hidden="true"
+                    />
+                    <span className={css.moonName}>{moon.name}</span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </>
+      ) : (
+        <>
       <div
         ref={bodyRef}
         className={css.body}
@@ -2674,6 +2715,8 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
           </div>
         </div>
       </div>
+        </>
+      )}
 
       {RESIZE_DIRS.map(dir => (
         <div

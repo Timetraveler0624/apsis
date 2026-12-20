@@ -375,6 +375,18 @@
     stroke: none;
   }
 
+  .embeddedBody {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    user-select: text;
+  }
+
   .body {
     position: relative;
     z-index: 1;
@@ -386,8 +398,13 @@
     flex-direction: column;
     gap: var(--apsis-space-3);
     user-select: text;
-    scrollbar-width: thin;
-    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    .body {
+      scrollbar-width: thin;
+      scrollbar-color: var(--apsis-scrollbar) transparent;
+    }
   }
 
   .loadOlderRow {

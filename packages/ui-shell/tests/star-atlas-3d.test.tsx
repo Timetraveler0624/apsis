@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { act, createElement, useEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ATLAS_BH_DISK_OUTER_RS,
@@ -6820,5 +6821,96 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(1)
     expect(dom!.container.querySelectorAll('[data-atlas-tab]').length).toBe(3)
     expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')).not.toBeNull()
+  })
+
+  it('UX-4 R2-D: reuses shared renderEmbeddedConversation for active single-chat floating tabs while keeping archived/group fallback and moons strip', () => {
+    const baseSession: AtlasSessionNode = {
+      id: 'sess-emb-1',
+      title: 'Single Chat Planet',
+      partnerId: 'liora',
+      partnerName: '洛洛',
+      partnerColor: '#7ca2c9',
+      workspaceId: 'ws-1',
+      workspaceName: 'Apsis',
+      updatedAt: 1_700_000_000_000,
+      archived: false,
+      isGroup: false,
+      streaming: true,
+      hasUnreadTrigger: false,
+      preview: 'Preview',
+      moons: [
+        {
+          id: 'moon-1',
+          sessionId: 'sess-emb-1',
+          type: 'artifact',
+          name: 'Flow Diagram',
+          detail: 'Mermaid',
+        },
+      ],
+    }
+    const baseWin: AtlasFloatingWindowState = {
+      windowId: 'win-emb-1',
+      sessionId: 'sess-emb-1',
+      tabs: ['sess-emb-1'],
+      x: 40,
+      y: 40,
+      w: 520,
+      h: 480,
+      z: 10,
+      minimized: false,
+    }
+    const noop = vi.fn()
+    const embeddedRenderer = vi.fn((sid: string) =>
+      createElement('div', { 'data-mock-atlas-embedded': sid }, `Embedded:${sid}`),
+    )
+
+    // 1. Active single-chat tab uses shared embedded conversation renderer, omits legacy textarea, preserves moonsStrip & streaming pill
+    const singleHtml = renderToStaticMarkup(
+      createElement(ApsisAtlasFloatingWindow, {
+        ctx: undefined,
+        win: baseWin,
+        session: baseSession,
+        focused: true,
+        enabled: true,
+        onFocus: noop,
+        onUpdateGeometry: noop,
+        onLocatePlanet: noop,
+        onMaximizeFocus: noop,
+        onMinimize: noop,
+        onClose: noop,
+        onSelectMoon: noop,
+        onMoonsHydrated: noop,
+        renderEmbeddedConversation: embeddedRenderer,
+      }),
+    )
+    expect(embeddedRenderer).toHaveBeenCalledWith('sess-emb-1')
+    expect(singleHtml).toContain('data-atlas-embedded-body="true"')
+    expect(singleHtml).toContain('Embedded:sess-emb-1')
+    expect(singleHtml).toContain('data-atlas-win-moons="true"')
+    expect(singleHtml).not.toContain('data-atlas-composer-input="true"')
+
+    // 2. Archived or group sessions bypass single-chat embedded slot and retain read-only / Lounge floating path
+    embeddedRenderer.mockClear()
+    const archivedHtml = renderToStaticMarkup(
+      createElement(ApsisAtlasFloatingWindow, {
+        ctx: undefined,
+        win: baseWin,
+        session: { ...baseSession, archived: true },
+        focused: true,
+        enabled: true,
+        onFocus: noop,
+        onUpdateGeometry: noop,
+        onLocatePlanet: noop,
+        onMaximizeFocus: noop,
+        onMinimize: noop,
+        onClose: noop,
+        onSelectMoon: noop,
+        onMoonsHydrated: noop,
+        renderEmbeddedConversation: embeddedRenderer,
+      }),
+    )
+    expect(embeddedRenderer).not.toHaveBeenCalled()
+    expect(archivedHtml).not.toContain('data-atlas-embedded-body="true"')
+    expect(archivedHtml).toContain('data-atlas-win-body="true"')
   })
 })

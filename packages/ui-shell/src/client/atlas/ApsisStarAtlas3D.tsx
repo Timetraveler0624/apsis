@@ -253,6 +253,8 @@ export interface ApsisStarAtlas3DProps {
   ) => Promise<ApsisDeleteSessionResultLike | void>
   /** Shared persistent draft store (`W-10`) syncing Focus single-chat, Lounge rooms, and Atlas floating windows. */
   readonly draftStore?: ApsisDraftStore
+  /** Optional full DSH main-conversation renderer reused inside active single-chat floating windows (UX-4 R2-D). */
+  readonly renderEmbeddedConversation?: (sessionId: string) => ReactNode
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -408,6 +410,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   previewDeleteSession,
   deleteSession,
   draftStore: providedDraftStore,
+  renderEmbeddedConversation,
   t: providedT,
   className,
 }: ApsisStarAtlas3DProps): ReactNode {
@@ -3802,6 +3805,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 onClose={handleCloseWindow}
                 onSelectMoon={handleSelectMoon}
                 onMoonsHydrated={handleMoonsHydrated}
+                renderEmbeddedConversation={renderEmbeddedConversation}
                 t={t}
               />
             )

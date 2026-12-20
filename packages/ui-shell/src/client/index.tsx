@@ -89,9 +89,12 @@ import {
 } from './navigation/index.js'
 import { isSharedGroupSessionId } from './navigation/session-model.js'
 import {
+  ApsisEmbeddedConversation,
+  ApsisEmbeddedConversationSlotPanel,
   ConnectedWingBtwBranchBadge,
   createBtwTabController,
   createRightWingController,
+  type EmbeddedSessionProviderComponent,
 } from './wing/index.js'
 import {
   ApsisModelOnboardingCard,
@@ -334,10 +337,14 @@ interface RenderFactorySlotFn {
 interface RootShellProps {
   readonly renderSlot: RenderSlotFn
   readonly renderFactorySlot?: RenderFactorySlotFn
+  readonly SessionProvider?: EmbeddedSessionProviderComponent
   readonly usePanelInfo?: <R>(selector: (info: PanelInfo) => R) => R
   readonly useSessions?: <R>(selector: (state: SessionsSnapshotLike) => R) => R
   readonly t?: (key: string, params?: Record<string, unknown>) => string
 }
+
+/** Session-scoped child slot rendering DSH's full conversation renderer + InputBar inside Star Atlas floating windows. */
+const APSIS_ATLAS_CONVERSATION_SLOT_NAME = 'apsis.atlas.conversation'
 
 interface SlotCrashRecord extends SlotCrashInfo {
   readonly entryKey?: string
@@ -1068,6 +1075,36 @@ function ConnectedApsisShellBody({
     [onOpenArtifactInFocus],
   )
 
+  const hasSessionsRetain = useMemo(() => {
+    if (typeof ctx.get !== 'function') return false
+    try {
+      const svc = ctx.get('sessions') as { readonly retain?: unknown } | undefined
+      return typeof svc?.retain === 'function'
+    } catch {
+      return false
+    }
+  }, [ctx])
+
+  const renderAtlasEmbeddedConversation = useMemo(() => {
+    const SessionProvider = rootProps.SessionProvider
+    const renderSlot = rootProps.renderSlot
+    if (!SessionProvider || typeof renderSlot !== 'function' || !hasSessionsRetain) {
+      return undefined
+    }
+    return (sessionId: string): ReactNode => (
+      <ApsisEmbeddedConversation
+        key={sessionId}
+        ctx={ctx}
+        sessionId={sessionId}
+        source="apsisAtlas"
+        SessionProvider={SessionProvider}
+        renderConversationSlot={() => renderSlot(APSIS_ATLAS_CONVERSATION_SLOT_NAME, {})}
+        hideInheritedHistory={false}
+        t={t}
+      />
+    )
+  }, [ctx, rootProps.SessionProvider, rootProps.renderSlot, hasSessionsRetain, t])
+
   const atlasContent = atlasHasMounted ? (
     <ApsisStarAtlas3D
       ctx={ctx}
@@ -1087,6 +1124,7 @@ function ConnectedApsisShellBody({
       navigationCommand={spatialBridge.atlasBridge.navigationCommand}
       activityMode={atlasActivityMode}
       captureBackdropOnExpand={false}
+      renderEmbeddedConversation={renderAtlasEmbeddedConversation}
       onCollapseUnpinnedDrawer={handleCloseFloatingDrawer}
       onOpenSessionFocus={spatialBridge.atlasBridge.onOpenSessionFocus}
       onOpenArtifactInFocus={handleAtlasOpenArtifactInFocus}
@@ -1925,10 +1963,23 @@ export function apply(ctx: ClientContextLike): void {
           [INTERNAL_HOST_SLOTS['shell.bottom']]: { kind: 'single', scope: 'root' },
           [INTERNAL_HOST_SLOTS['shell.leading']]: { kind: 'single', scope: 'root' },
           [INTERNAL_HOST_SLOTS['shell.overlay']]: { kind: 'single', scope: 'root' },
+          [APSIS_ATLAS_CONVERSATION_SLOT_NAME]: { kind: 'single', scope: 'session' },
         },
       },
       ApsisRootShell as (props: never) => ReactNode,
     )
+
+    const registerAtlasEmbeddedSlot = (): (() => void) =>
+      ctx.slots.register(
+        {
+          name: APSIS_ATLAS_CONVERSATION_SLOT_NAME,
+        },
+        ApsisEmbeddedConversationSlotPanel as (props: never) => ReactNode,
+      )
+    const disposeAtlasEmbeddedSlot =
+      typeof ctx.slots.inject === 'function'
+        ? ctx.slots.inject(APSIS_ATLAS_CONVERSATION_SLOT_NAME, registerAtlasEmbeddedSlot)
+        : registerAtlasEmbeddedSlot()
 
     // Register all 6 single-slot passthrough hosts synchronously so `ctx.slots.inject(...)`
     // fires immediately for every child plugin (sidebar, main, rightbar, bottom, leading, overlay).
@@ -2471,6 +2522,7 @@ export function apply(ctx: ClientContextLike): void {
         disposeHost()
       }
       hostDisposers.clear()
+      disposeAtlasEmbeddedSlot()
       disposeRootSlot()
       disposePanelRoot()
       void disposeLayoutService()

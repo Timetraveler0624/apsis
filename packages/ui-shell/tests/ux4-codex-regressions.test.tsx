@@ -3292,6 +3292,67 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
       'data:image/png;base64,FILE2_NO_SIZE',
     )
 
+    // R5-#2: Cross-message repeated `file2` MUST still index into message 2's path table so
+    // message 2's content[] thumbnail attaches to `file2` (NOT pathless `file1`)!
+    const repeatedCrossMsgRes = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          message: {
+            attachments: [
+              { attachmentId: 'file2', name: 'chart.png', path: 'a/chart.png', sizeBytes: 2048, mimeType: 'image/png' },
+            ],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          message: {
+            attachments: [
+              { attachmentId: 'file1', name: 'chart.png', sizeBytes: 1024, mimeType: 'image/png' },
+              { attachmentId: 'file2', name: 'chart.png', path: 'a/chart.png', sizeBytes: 2048, mimeType: 'image/png' },
+            ],
+            content: [
+              {
+                type: 'image',
+                name: 'chart.png',
+                path: 'a/chart.png',
+                mimeType: 'image/png',
+                thumbnailUrl: 'data:image/png;base64,REPEATED_FILE2',
+              },
+            ],
+          },
+        },
+      },
+    ])
+    expect(repeatedCrossMsgRes.items.find(i => i.id === 'file1')?.path).toBeUndefined()
+    expect(repeatedCrossMsgRes.items.find(i => i.id === 'file1')?.thumbnailUrl).toBeUndefined()
+    expect(repeatedCrossMsgRes.items.find(i => i.id === 'file2')?.thumbnailUrl).toBe(
+      'data:image/png;base64,REPEATED_FILE2',
+    )
+
+    // R5-#3: Tab-indented HTML body inside a 4-column nested list expands 4-column tab stops cleanly!
+    const tabIndentedListMd = [
+      '- outer',
+      '  - inner',
+      '    ```html',
+      '\t<p>TabBody</p>',
+      '    ```',
+      '',
+      '```svg',
+      '<svg/>',
+      '```',
+    ].join('\n')
+    const tabListRes = scanArtifactsFromSources([tabIndentedListMd])
+    expect(tabListRes.entries).toHaveLength(2)
+    expect(tabListRes.entries[0]?.kind).toBe('html')
+    expect(tabListRes.entries[0]?.code).toBe('<p>TabBody</p>')
+    expect(tabListRes.entries[1]?.kind).toBe('svg')
+    expect(tabListRes.entries[1]?.code).toBe('<svg/>')
+
     // R4-03 (R2-04): Nested list dedenting back to parent item preserves parent containerIndent
     // and closes cleanly without swallowing a following SVG fence!
     const nestedListDedentMd = [

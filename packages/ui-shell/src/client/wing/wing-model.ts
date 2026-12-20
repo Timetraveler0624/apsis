@@ -1796,10 +1796,46 @@ export function aggregateContextMediaWithMeta(
     ...(existing.language ? {} : incoming.language ? { language: incoming.language } : {}),
   })
 
+  const indexKeyForEvent = (
+    key: string,
+    item: WingMediaAttachmentItem,
+    attachmentId: string | undefined,
+    eventSeed: string | undefined,
+  ): void => {
+    if (!eventSeed) return
+    if (attachmentId) {
+      const attIdxKey = `${eventSeed}::${item.mediaKind}::att:${attachmentId}`
+      const list = eventScopedAttachmentKeys.get(attIdxKey) ?? []
+      if (!list.includes(key)) {
+        list.push(key)
+        eventScopedAttachmentKeys.set(attIdxKey, list)
+      }
+    }
+    const normPath = normalizeMediaPathKey(item.path)
+    if (normPath) {
+      const pathIdxKey = `${eventSeed}::${item.mediaKind}::path:${normPath}`
+      const list = eventScopedPathKeys.get(pathIdxKey) ?? []
+      if (!list.includes(key)) {
+        list.push(key)
+        eventScopedPathKeys.set(pathIdxKey, list)
+      }
+    }
+    const normName = normalizeMediaNameKey(item.name)
+    if (normName) {
+      const nameIdxKey = `${eventSeed}::${item.mediaKind}::name:${normName}`
+      const list = eventScopedNameKeys.get(nameIdxKey) ?? []
+      if (!list.includes(key)) {
+        list.push(key)
+        eventScopedNameKeys.set(nameIdxKey, list)
+      }
+    }
+  }
+
   const tryMergeIntoCandidate = (
     candidateKey: string,
     item: WingMediaAttachmentItem,
     explicitAttachmentId?: string,
+    eventSeed?: string,
   ): boolean => {
     const existing = byKey.get(candidateKey)
     if (!existing) return false
@@ -1814,30 +1850,15 @@ export function aggregateContextMediaWithMeta(
     ) {
       return false
     }
-    const hadPath = Boolean(normalizeMediaPathKey(existing.path))
     const merged = mergeMediaItems(existing, item)
+    const effectiveAttId = existingMeta?.attachmentId ?? explicitAttachmentId
     byKey.set(candidateKey, merged)
     if (!existingMeta?.attachmentId && explicitAttachmentId) {
       metaByKey.set(candidateKey, { ...existingMeta, attachmentId: explicitAttachmentId })
-      if (existingMeta?.eventSeed) {
-        const attIdxKey = `${existingMeta.eventSeed}::${merged.mediaKind}::att:${explicitAttachmentId}`
-        const list = eventScopedAttachmentKeys.get(attIdxKey) ?? []
-        if (!list.includes(candidateKey)) {
-          list.push(candidateKey)
-          eventScopedAttachmentKeys.set(attIdxKey, list)
-        }
-      }
     }
-    if (!hadPath && existingMeta?.eventSeed) {
-      const mergedPath = normalizeMediaPathKey(merged.path)
-      if (mergedPath) {
-        const pathIdxKey = `${existingMeta.eventSeed}::${merged.mediaKind}::path:${mergedPath}`
-        const list = eventScopedPathKeys.get(pathIdxKey) ?? []
-        if (!list.includes(candidateKey)) {
-          list.push(candidateKey)
-          eventScopedPathKeys.set(pathIdxKey, list)
-        }
-      }
+    indexKeyForEvent(candidateKey, merged, effectiveAttId, existingMeta?.eventSeed)
+    if (eventSeed && eventSeed !== existingMeta?.eventSeed) {
+      indexKeyForEvent(candidateKey, merged, effectiveAttId, eventSeed)
     }
     return true
   }
@@ -1865,14 +1886,14 @@ export function aggregateContextMediaWithMeta(
         const attCandidates =
           eventScopedAttachmentKeys.get(`${eventSeed}::${item.mediaKind}::att:${explicitAttachmentId}`) ?? []
         for (const candidateKey of attCandidates) {
-          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) return
+          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId, eventSeed)) return
         }
       }
       if (normalizedPath) {
         const pathCandidates =
           eventScopedPathKeys.get(`${eventSeed}::${item.mediaKind}::path:${normalizedPath}`) ?? []
         for (const candidateKey of pathCandidates) {
-          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) return
+          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId, eventSeed)) return
         }
       }
       if (normalizedName) {
@@ -1881,18 +1902,21 @@ export function aggregateContextMediaWithMeta(
         if (item.sizeBytes !== undefined) {
           for (const candidateKey of nameCandidates) {
             const existing = byKey.get(candidateKey)
-            if (existing?.sizeBytes === item.sizeBytes && tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) {
+            if (
+              existing?.sizeBytes === item.sizeBytes &&
+              tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId, eventSeed)
+            ) {
               return
             }
           }
         }
         for (const candidateKey of nameCandidates) {
-          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId)) return
+          if (tryMergeIntoCandidate(candidateKey, item, explicitAttachmentId, eventSeed)) return
         }
       }
     }
 
-    if (tryMergeIntoCandidate(dedupeKey, item, explicitAttachmentId)) return
+    if (tryMergeIntoCandidate(dedupeKey, item, explicitAttachmentId, eventSeed)) return
 
     const finalKey = byKey.has(dedupeKey) ? `${dedupeKey}#${String(order.length)}` : dedupeKey
     order.push(finalKey)
@@ -1901,26 +1925,7 @@ export function aggregateContextMediaWithMeta(
       ...(explicitAttachmentId ? { attachmentId: explicitAttachmentId } : {}),
       ...(eventSeed ? { eventSeed } : {}),
     })
-    if (eventSeed) {
-      if (explicitAttachmentId) {
-        const attIdxKey = `${eventSeed}::${item.mediaKind}::att:${explicitAttachmentId}`
-        const list = eventScopedAttachmentKeys.get(attIdxKey) ?? []
-        list.push(finalKey)
-        eventScopedAttachmentKeys.set(attIdxKey, list)
-      }
-      if (normalizedPath) {
-        const pathIdxKey = `${eventSeed}::${item.mediaKind}::path:${normalizedPath}`
-        const list = eventScopedPathKeys.get(pathIdxKey) ?? []
-        list.push(finalKey)
-        eventScopedPathKeys.set(pathIdxKey, list)
-      }
-      if (normalizedName) {
-        const nameIdxKey = `${eventSeed}::${item.mediaKind}::name:${normalizedName}`
-        const list = eventScopedNameKeys.get(nameIdxKey) ?? []
-        list.push(finalKey)
-        eventScopedNameKeys.set(nameIdxKey, list)
-      }
-    }
+    indexKeyForEvent(finalKey, item, explicitAttachmentId, eventSeed)
   }
 
   if (Array.isArray(extraItems)) {

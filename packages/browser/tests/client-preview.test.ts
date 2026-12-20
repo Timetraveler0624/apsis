@@ -639,6 +639,8 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
     // host:port, prose (`Note: ...`), and search operators (`site:github.com apsis`) stay accurate.
     expect(normalizeInputUrl('file:///C:/workspace/test.html')).toBe('file:///C:/workspace/test.html')
     expect(normalizeInputUrl('file:/C:/workspace/test.html')).toBe('file:/C:/workspace/test.html')
+    expect(normalizeInputUrl('https:/example.org/private?draft=1')).toBe('https:/example.org/private?draft=1')
+    expect(normalizeInputUrl('http:/intranet/staff')).toBe('http:/intranet/staff')
     expect(normalizeInputUrl('data:text/plain,meeting-notes')).toBe('data:text/plain,meeting-notes')
     expect(normalizeInputUrl('data:text/plain,secret notes')).toBe('data:text/plain,secret notes')
     expect(normalizeInputUrl('data: text/plain,meeting notes')).toBe('data: text/plain,meeting notes')

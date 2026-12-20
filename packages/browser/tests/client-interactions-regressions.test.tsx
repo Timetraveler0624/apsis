@@ -760,6 +760,7 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
       activeTabId: 'tab-2',
       url: 'https://example.org/2',
       title: 'Tab Two',
+      lastFrameSeq: 4,
       tabs: [
         { id: 'tab-1', title: 'Tab One', url: 'https://example.com/1', active: false },
         { id: 'tab-2', title: 'Tab Two', url: 'https://example.org/2', active: true },
@@ -769,16 +770,31 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
     let resolveTabSwitch:
       | ((val: { ok: boolean; snapshot: BrowserPublicSnapshot }) => void)
       | null = null
+    let currentSnap = tab1Snap
 
     const { container, postedActions } = await mountPreview({
       initialSnapshot: tab1Snap,
       onAction: req => {
         if (req.action === 'selectTab') {
           return new Promise(resolve => {
-            resolveTabSwitch = resolve
+            resolveTabSwitch = val => {
+              currentSnap = val.snapshot
+              resolve(val)
+            }
           })
         }
-        return { ok: true, snapshot: tab1Snap }
+        if (req.action === 'closeTab') {
+          currentSnap = makeSnapshot({
+            status: 'running',
+            activeTabId: 'tab-2',
+            url: 'https://example.org/2',
+            title: 'Tab Two',
+            lastFrameSeq: 4,
+            tabs: [{ id: 'tab-2', title: 'Tab Two', url: 'https://example.org/2', active: true }],
+          })
+          return { ok: true, snapshot: currentSnap }
+        }
+        return { ok: true, snapshot: currentSnap }
       },
     })
 
@@ -807,7 +823,18 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
     })
     expect(postedActions).toEqual([{ action: 'selectTab', tabId: 'tab-2' }])
 
-    // 2. 10ms later, wheel fires on the still-visible old frame; 80ms elapses BEFORE snapshot arrives
+    // 2. While selectTab is in flight, old tab emits stale `seq=3` AND wheel fires on old frame -> ZERO scroll!
+    await act(async () => {
+      FakeEventSource.latest?.emit('frame', {
+        seq: 3,
+        mime: 'image/jpeg',
+        data: 'ZmFrZS1vbGQz',
+        width: 1280,
+        height: 800,
+        ts: Date.now(),
+      })
+      await Promise.resolve()
+    })
     const wheelEvt = createFakeEvent('wheel', {
       clientX: 200,
       clientY: 200,
@@ -823,8 +850,8 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
     expect(wheelEvt.defaultPrevented).toBe(true)
     expect(postedActions.some(a => a.action === 'scroll')).toBe(false)
 
-    // 3. Complete selectTab with tab-2 snapshot BEFORE any new SSE frame arrives:
-    // old tab-1 <img> is still on screen, so wheeling MUST STILL send ZERO scroll to tab-2!
+    // 3. Complete selectTab with `lastFrameSeq: 4` BEFORE `seq: 4` arrives:
+    // stale `seq: 3` from old tab MUST NOT prematurely lift the guard!
     await act(async () => {
       resolveTabSwitch?.({ ok: true, snapshot: tab2Snap })
       await Promise.resolve()
@@ -844,10 +871,10 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
     })
     expect(postedActions.some(a => a.action === 'scroll')).toBe(false)
 
-    // 4. Once fresh SSE frame (`seq: 3`) for tab-2 arrives, wheel forwarding resumes cleanly!
+    // 4. Once fresh SSE frame (`seq: 4`) for tab-2 arrives, wheel forwarding resumes immediately!
     await act(async () => {
       FakeEventSource.latest?.emit('frame', {
-        seq: 3,
+        seq: 4,
         mime: 'image/jpeg',
         data: 'ZmFrZS10YWIy',
         width: 1280,
@@ -863,6 +890,30 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
           clientY: 200,
           deltaX: 0,
           deltaY: 100,
+          altKey: false,
+          cancelable: true,
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(80)
+    })
+    expect(postedActions.some(a => a.action === 'scroll')).toBe(true)
+
+    // 5. Closing an INACTIVE background tab (`tab-1` while `tab-2` is active) MUST NOT freeze wheel for 1.5s!
+    postedActions.length = 0
+    const closeBtns = container.querySelectorAll('button').filter(b => b.textContent.trim() === '×')
+    expect(closeBtns.length).toBeGreaterThanOrEqual(2)
+    await act(async () => {
+      closeBtns[0]!.click()
+      await Promise.resolve()
+    })
+    expect(postedActions).toContainEqual({ action: 'closeTab', tabId: 'tab-1' })
+    await act(async () => {
+      img.dispatchEvent(
+        createFakeEvent('wheel', {
+          clientX: 200,
+          clientY: 200,
+          deltaX: 0,
+          deltaY: 90,
           altKey: false,
           cancelable: true,
         }),

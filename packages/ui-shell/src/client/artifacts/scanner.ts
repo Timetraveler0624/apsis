@@ -250,10 +250,42 @@ const fencedBlocksCache = new Map<string, readonly ParsedFenceBlock[]>()
 const FENCE_MARKER_RE = /^(`{3,}|~{3,})([^\n]*)$/
 const LIST_MARKER_RE = /^(?:[-+*]|\d{1,9}[.)])([ \t]+|$)/
 
-function countLeadingSpaces(text: string): number {
-  let n = 0
-  while (n < text.length && text[n] === ' ') n += 1
-  return n
+/** CommonMark §2.2 leading column count with 4-column tab stops. */
+function countLeadingIndentCols(text: string): number {
+  let cols = 0
+  for (let idx = 0; idx < text.length; idx += 1) {
+    const ch = text[idx]
+    if (ch === ' ') cols += 1
+    else if (ch === '\t') cols += 4 - (cols % 4)
+    else break
+  }
+  return cols
+}
+
+/** Strip up to `maxCols` leading columns per CommonMark §2.2 (expanding partially-consumed tabs). */
+function stripLeadingIndentCols(text: string, maxCols: number): string {
+  if (maxCols <= 0) return text
+  let cols = 0
+  let idx = 0
+  while (idx < text.length && cols < maxCols) {
+    const ch = text[idx]
+    if (ch === ' ') {
+      cols += 1
+      idx += 1
+    } else if (ch === '\t') {
+      const tabWidth = 4 - (cols % 4)
+      if (cols + tabWidth <= maxCols) {
+        cols += tabWidth
+        idx += 1
+      } else {
+        const remaining = cols + tabWidth - maxCols
+        return ' '.repeat(remaining) + text.slice(idx + 1)
+      }
+    } else {
+      break
+    }
+  }
+  return text.slice(idx)
 }
 
 /**
@@ -277,15 +309,6 @@ function consumeBlockquotes(
     depth += 1
   }
   return { depth, rest: line.slice(pos) }
-}
-
-function stripUpToSpaces(text: string, count: number): string {
-  if (count <= 0) return text
-  let strip = 0
-  while (strip < count && strip < text.length && text[strip] === ' ') {
-    strip += 1
-  }
-  return text.slice(strip)
 }
 
 function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[] {
@@ -322,8 +345,8 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
 
     // Maintain a CommonMark §5.2 list container indentation stack so dedenting out of a nested
     // child list restores the enclosing parent list item's valid content column.
-    const leadingSpaces = countLeadingSpaces(rest)
-    const afterLeading = rest.slice(leadingSpaces)
+    const leadingCols = countLeadingIndentCols(rest)
+    const afterLeading = stripLeadingIndentCols(rest, leadingCols)
     if (afterLeading.length === 0) {
       // Blank line keeps active list container stack alive for loose list items
       i += 1
@@ -331,14 +354,14 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
     }
     while (
       listIndentStack.length > 0 &&
-      listIndentStack[listIndentStack.length - 1]! > leadingSpaces
+      listIndentStack[listIndentStack.length - 1]! > leadingCols
     ) {
       listIndentStack.pop()
     }
     const parentIndent =
       listIndentStack.length > 0 ? listIndentStack[listIndentStack.length - 1]! : 0
     const listMatch =
-      leadingSpaces <= parentIndent + 3 ? LIST_MARKER_RE.exec(afterLeading) : null
+      leadingCols <= parentIndent + 3 ? LIST_MARKER_RE.exec(afterLeading) : null
 
     if (listMatch) {
       const markerTotal = listMatch[0].length
@@ -346,23 +369,23 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
       // CommonMark §5.2: if a list marker is followed by 5+ spaces (indented code), content indent is marker + 1
       const effectiveMarkerSpaces = trailingSpaceLen >= 5 ? 1 : Math.max(1, trailingSpaceLen)
       const markerWidth = markerTotal - trailingSpaceLen + effectiveMarkerSpaces
-      containerIndent = leadingSpaces + markerWidth
+      containerIndent = leadingCols + markerWidth
       listIndentStack.push(containerIndent)
       activeListDepth = bq.depth
-      rest = rest.slice(Math.min(rest.length, containerIndent))
+      rest = stripLeadingIndentCols(rest, containerIndent)
     } else if (parentIndent > 0) {
       containerIndent = parentIndent
-      rest = rest.slice(containerIndent)
+      rest = stripLeadingIndentCols(rest, containerIndent)
     }
 
     // Per CommonMark §4.5, opening fence indentation relative to container MUST be 0..3 spaces
     // (top-level 4-space indented code blocks are NOT fenced artifacts!).
-    const fenceIndent = countLeadingSpaces(rest)
+    const fenceIndent = countLeadingIndentCols(rest)
     if (fenceIndent > 3) {
       i += 1
       continue
     }
-    const openMatch = FENCE_MARKER_RE.exec(rest.slice(fenceIndent))
+    const openMatch = FENCE_MARKER_RE.exec(stripLeadingIndentCols(rest, fenceIndent))
     if (!openMatch) {
       i += 1
       continue
@@ -397,21 +420,21 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
       if (
         containerIndent > 0 &&
         curBq.rest.trim().length > 0 &&
-        countLeadingSpaces(curBq.rest) < containerIndent
+        countLeadingIndentCols(curBq.rest) < containerIndent
       ) {
         // Exited enclosing list container before closing fence
         break
       }
-      // Strip container (list) indentation first, then evaluate CommonMark §4.5 closing fence (0..3 spaces)
-      // BEFORE stripping `fenceIndent`, so inner indented markers like `    ``` ` inside a 2-space fence
-      // are NEVER mistaken for the closing fence!
-      const afterContainer = stripUpToSpaces(curBq.rest, containerIndent)
+      // Strip container (list) indentation first (supporting 4-column CommonMark tab stops), then
+      // evaluate CommonMark §4.5 closing fence (0..3 spaces) BEFORE stripping `fenceIndent`, so
+      // inner indented markers like `    ``` ` inside a 2-space fence are NEVER mistaken for close!
+      const afterContainer = stripLeadingIndentCols(curBq.rest, containerIndent)
       if (closeRe.test(afterContainer)) {
         closed = true
         i += 1
         break
       }
-      bodyLines.push(stripUpToSpaces(afterContainer, fenceIndent))
+      bodyLines.push(stripLeadingIndentCols(afterContainer, fenceIndent))
       i += 1
     }
     if (closed && lang.length > 0) {

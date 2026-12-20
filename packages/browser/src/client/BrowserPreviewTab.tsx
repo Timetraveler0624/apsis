@@ -127,6 +127,8 @@ const KNOWN_BARE_SCHEMES: ReadonlySet<string> = new Set([
   'filesystem',
   'ftp',
   'ftps',
+  'http',
+  'https',
   'intent',
   'javascript',
   'magnet',
@@ -800,6 +802,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
               latestFrameSeqRef.current = parsed.data.seq
             }
             if (
+              navInFlightCountRef.current === 0 &&
               awaitingFrameAfterSeqRef.current !== null &&
               parsed.data.seq > awaitingFrameAfterSeqRef.current
             ) {
@@ -835,23 +838,30 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     request: BrowserUiActionRequest,
     options?: { readonly silentBusy?: boolean },
   ): Promise<BrowserUiActionResponse> => {
+    const isBackgroundTabClose =
+      request.action === 'closeTab' &&
+      Boolean(request.tabId) &&
+      request.tabId !== activeTabIdRef.current
+    const isSameTabSelect =
+      request.action === 'selectTab' &&
+      Boolean(request.tabId) &&
+      request.tabId === activeTabIdRef.current
     const isNavOrTabTransition =
-      request.action === 'selectTab' ||
+      (request.action === 'selectTab' && !isSameTabSelect) ||
       request.action === 'newTab' ||
-      request.action === 'closeTab' ||
+      (request.action === 'closeTab' && !isBackgroundTabClose) ||
       request.action === 'navigate' ||
       request.action === 'goBack' ||
       request.action === 'goForward' ||
       request.action === 'reload' ||
       request.action === 'close'
+    const startFrameSeq = latestFrameSeqRef.current
     if (isNavOrTabTransition) {
       navInFlightCountRef.current += 1
       clearPendingWheel()
-      if (request.action === 'close') {
-        clearAwaitingFrame()
-      } else {
-        clearAwaitingFrame()
-        awaitingFrameAfterSeqRef.current = latestFrameSeqRef.current
+      clearAwaitingFrame()
+      if (request.action !== 'close') {
+        awaitingFrameAfterSeqRef.current = startFrameSeq
       }
     }
     if (request.action === 'navigate') {
@@ -875,16 +885,24 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
           (nextStatus !== undefined && nextStatus !== 'running' && nextStatus !== 'paused_for_human')
         if (noNewFrameExpected) {
           clearAwaitingFrame()
-        } else if (awaitingFrameAfterSeqRef.current !== null) {
-          // Safety valve: if the backend screencast cannot emit a new frame (e.g. static/errored tab),
-          // release the post-navigation wheel guard after 1.5s so scrolling never wedges permanently.
-          const expectedSeq = awaitingFrameAfterSeqRef.current
-          awaitingFrameTimerRef.current = setTimeout(() => {
-            awaitingFrameTimerRef.current = null
-            if (awaitingFrameAfterSeqRef.current === expectedSeq) {
-              awaitingFrameAfterSeqRef.current = null
-            }
-          }, 1500)
+        } else {
+          const snapSeq = response.snapshot?.lastFrameSeq
+          const targetFrameSeq =
+            typeof snapSeq === 'number' && snapSeq > startFrameSeq ? snapSeq : startFrameSeq + 1
+          if (latestFrameSeqRef.current >= targetFrameSeq) {
+            clearAwaitingFrame()
+          } else {
+            const waitAfterSeq = targetFrameSeq - 1
+            awaitingFrameAfterSeqRef.current = waitAfterSeq
+            // Safety valve: if the backend screencast cannot emit a new frame (e.g. static/errored tab),
+            // release the post-navigation wheel guard after 1.5s so scrolling never wedges permanently.
+            awaitingFrameTimerRef.current = setTimeout(() => {
+              awaitingFrameTimerRef.current = null
+              if (awaitingFrameAfterSeqRef.current === waitAfterSeq) {
+                awaitingFrameAfterSeqRef.current = null
+              }
+            }, 1500)
+          }
         }
       }
       setState(prev => reduceBrowserPreviewState(prev, { type: 'actionResponse', response }))

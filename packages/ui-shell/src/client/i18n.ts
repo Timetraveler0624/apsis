@@ -2110,6 +2110,9 @@ export const APSIS_SHELL_ZH = {
   'btw.header.pillAria': '查看当前会话的 {count} 个旁路追问分支',
   'btw.tab.guideDesc': '不打断主对话，在右栏顺手发起多轮旁路追问',
   'btw.card.newBranch': '新追问',
+  'btw.card.cancelNew': '返回',
+  'btw.card.emptyTitle': '旁路追问',
+  'btw.card.newBranchHint': '发起一条新的旁路追问，不会打断当前主对话。',
   'btw.card.newPlaceholder': '输入一个旁路问题，不打断主对话…',
   'btw.card.emptyTab': '还没发起过旁路追问。可以直接在下方提问，或在主输入框输入 /btw。',
   'btw.card.reasoningToggle': '思考过程',
@@ -2118,6 +2121,9 @@ export const APSIS_SHELL_ZH = {
   'btw.card.blankDisabled': '请先在主会话开始对话后再发起旁路追问',
   'btw.card.subagentDisabled': '子代理会话不支持发起旁路追问',
   'btw.card.groupDisabled': '群聊会话暂不支持发起旁路追问',
+  'btw.embedded.loading': '正在载入对话…',
+  'btw.embedded.unavailable': '暂时无法载入此会话，请重试',
+  'btw.embedded.retry': '重新载入',
 
   // Step 5C: Right-Side Live Preview Canvas (Artifacts) & Inline Mermaid
   'artifact.tab.title': '产物画布',
@@ -4464,6 +4470,9 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'btw.header.pillAria': 'View {count} side-question branches for this session',
   'btw.tab.guideDesc': 'Ask multi-turn side questions in the right panel without interrupting the main chat',
   'btw.card.newBranch': 'New',
+  'btw.card.cancelNew': 'Back',
+  'btw.card.emptyTitle': 'Side question',
+  'btw.card.newBranchHint': 'Start a new side branch without interrupting the main chat.',
   'btw.card.newPlaceholder': 'Ask a side question without interrupting the main chat…',
   'btw.card.emptyTab': 'No side questions yet. Ask below or type /btw in the main composer.',
   'btw.card.reasoningToggle': 'Reasoning',
@@ -4472,6 +4481,9 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'btw.card.blankDisabled': 'Start a conversation in the main session before asking a side question',
   'btw.card.subagentDisabled': 'Side questions are not available inside subagent sessions',
   'btw.card.groupDisabled': 'Side questions are not available inside group chat sessions',
+  'btw.embedded.loading': 'Loading conversation…',
+  'btw.embedded.unavailable': 'Could not load this conversation. Please retry.',
+  'btw.embedded.retry': 'Retry',
 
   // Step 5C: Right-Side Live Preview Canvas (Artifacts) & Inline Mermaid
   'artifact.tab.title': 'Artifact Canvas',

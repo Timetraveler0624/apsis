@@ -182,6 +182,7 @@ export interface RightWingSlotRegisterOptions {
   readonly priority?: number
   readonly select?: (owner: unknown) => unknown
   readonly locale?: string
+  readonly children?: Readonly<Record<string, { readonly kind: string; readonly scope?: string }>>
 }
 
 export interface RightWingSlotRegistryLike {

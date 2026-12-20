@@ -124,6 +124,7 @@ export {
 } from './ApsisBtwBranchBadge.js'
 
 export {
+  APSIS_BTW_CONVERSATION_SLOT_NAME,
   APSIS_BTW_TAB_ID,
   APSIS_BTW_TAB_KIND,
   createBtwTabController,
@@ -131,6 +132,18 @@ export {
   type BtwTabSlotRuntimeProps,
   type RegisterBtwTabOptions,
 } from './register-btw-tab.js'
+
+export {
+  ApsisEmbeddedConversation,
+  ApsisEmbeddedConversationSlotPanel,
+  markInheritedBtwFlowNodes,
+  type ApsisEmbeddedConversationProps,
+  type EmbeddedConversationSlotRuntimeProps,
+  type EmbeddedSessionProviderComponent,
+  type EmbeddedSessionProviderProps,
+  type EmbeddedSessionReferenceLike,
+  type EmbeddedSessionsServiceLike,
+} from './ApsisEmbeddedConversation.js'
 
 export {
   ApsisRightbarGuide,

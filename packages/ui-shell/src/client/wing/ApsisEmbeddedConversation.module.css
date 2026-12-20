@@ -1,0 +1,98 @@
+@layer apsis-base {
+  .root {
+    container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    background: transparent;
+    color: var(--apsis-text);
+    position: relative;
+  }
+
+  .root :global([data-conversation-scroll]),
+  .root :global([data-composer-seat]) {
+    background: transparent;
+  }
+
+  /* In embedded views (rightbar /btw & Atlas floating windows), omit the outer edge turn rail so prose gets full width. */
+  .root :global([data-chat-turn-rail]) {
+    display: none;
+  }
+
+  /* `/btw` branch isolation: hide inherited parent history divider, all preceding parent nodes, and Load-Earlier button while keeping KV cache intact. */
+  .root[data-apsis-btw-embedded='true'] :global([data-apsis-btw-inherited='true']),
+  .root[data-apsis-btw-embedded='true'] :global([data-chat-flow-kind='inherited-history']),
+  .root[data-apsis-btw-embedded='true'] :global([data-chat-history]) {
+    display: none !important;
+  }
+
+  /* Keep full main-chat composer & transcript crisp in narrow rightbar / compact floating panes (<= 460px / 28.75rem). */
+  @container (max-width: 28.75rem) {
+    .root > * {
+      --dsh-chat-content-width: 100%;
+    }
+
+    .root :global([data-conversation-scroll]) {
+      padding-inline: var(--apsis-space-2);
+    }
+
+    .root :global([data-composer-seat]) {
+      padding-inline: var(--apsis-space-2);
+      padding-bottom: var(--apsis-space-2);
+    }
+
+    .root :global([data-slot='conversation.input.footer']) {
+      flex-wrap: wrap;
+      row-gap: var(--apsis-space-1);
+      column-gap: var(--apsis-space-2);
+    }
+  }
+
+  .statusWrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-6) var(--apsis-space-4);
+    text-align: center;
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+  }
+
+  .retryBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-1) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .retryBtn:hover {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .retryBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+}

@@ -353,7 +353,14 @@ export function createBtwInputTriggerSource(
       hint: t('btw.command.hint'),
       submit: async (args: string): Promise<InputTriggerSubmitOutcomeLike> => {
         const currentT = options.getT()
-        if (isDisallowedSession(session)) {
+        const sid = typeof session?.sessionId === 'string' ? session.sessionId.trim() : ''
+        if (sid && options.isSessionSubagent?.(sid)) {
+          return { kind: 'error', text: currentT('btw.card.subagentDisabled') }
+        }
+        if (sid && options.isSessionGroup?.(sid)) {
+          return { kind: 'error', text: currentT('btw.card.groupDisabled') }
+        }
+        if (isBlankSession(session)) {
           return { kind: 'error', text: currentT('btw.command.blankSession') }
         }
         const question = args.trim()
@@ -435,10 +442,13 @@ export function createBtwInputTriggerSource(
     async matchEnter(session, line) {
       const match = BTW_ENTER_RE.exec(line.trim())
       if (!match) return undefined
-      if (options.isSessionSubagent?.(session.sessionId) || options.isSessionGroup?.(session.sessionId)) {
-        return undefined
-      }
       const t = options.getT()
+      if (options.isSessionSubagent?.(session.sessionId)) {
+        throw new Error(t('btw.card.subagentDisabled'))
+      }
+      if (options.isSessionGroup?.(session.sessionId)) {
+        throw new Error(t('btw.card.groupDisabled'))
+      }
       if (isBlankSession(session)) {
         throw new Error(t('btw.command.blankSession'))
       }

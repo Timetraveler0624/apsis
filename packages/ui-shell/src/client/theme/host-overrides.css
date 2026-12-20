@@ -2385,6 +2385,7 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
 }
 
 [data-apsis-root-shell] [data-sidebar-chat] {
+  container-type: inline-size;
   background: transparent;
   color: var(--apsis-text);
 }
@@ -2395,6 +2396,27 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
 
 [data-apsis-root-shell] [data-sidebar-chat] [data-composer-seat] {
   background: transparent;
+}
+
+@container (max-width: 28.75rem) {
+  [data-apsis-root-shell] [data-sidebar-chat] > * {
+    --dsh-chat-content-width: 100%;
+  }
+
+  [data-apsis-root-shell] [data-sidebar-chat] [data-conversation-scroll] {
+    padding-inline: var(--apsis-space-2);
+  }
+
+  [data-apsis-root-shell] [data-sidebar-chat] [data-composer-seat] {
+    padding-inline: var(--apsis-space-2);
+    padding-bottom: var(--apsis-space-2);
+  }
+
+  [data-apsis-root-shell] [data-sidebar-chat] [data-slot='conversation.input.footer'] {
+    flex-wrap: wrap;
+    row-gap: var(--apsis-space-1);
+    column-gap: var(--apsis-space-2);
+  }
 }
 
 /* Style only the read-only notice card inside subagent sidebar chat; leave full interactive `[data-composer-card]` cleanly single-framed. */

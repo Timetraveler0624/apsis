@@ -804,7 +804,7 @@
   }
 
   /* Never flash transiently restored non-blank chat prose over the Rain Window during cold startup redirect */
-  .app[data-apsis-posture='home'] :global([data-phase='active']) {
+  .app[data-apsis-posture='home'] .main :global([data-phase='active']) {
     opacity: 0;
     pointer-events: none;
   }

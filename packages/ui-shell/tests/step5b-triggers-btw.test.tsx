@@ -62,14 +62,19 @@ import {
   type BrowserNotificationInstanceLike,
 } from '../src/client/shell/desktop-notifications.js'
 import {
+  APSIS_BTW_CONVERSATION_SLOT_NAME,
   APSIS_BTW_TAB_ID,
   APSIS_BTW_TAB_KIND,
   ApsisBtwBranchBadge,
   ApsisBtwFloatingOverlay,
   ApsisConversationWing,
+  ApsisEmbeddedConversation,
+  ApsisEmbeddedConversationSlotPanel,
   ConnectedWingBtwBranchBadge,
   createBtwTabController,
   EMPTY_WING_CONVERSATION_DATA,
+  markInheritedBtwFlowNodes,
+  type EmbeddedSessionReferenceLike,
 } from '../src/client/wing/index.js'
 
 const tZh = createShellTranslator('zh')
@@ -2504,6 +2509,7 @@ describe('UX-4C Docked /btw Rightbar Tab & Subagent Trigger Guard', () => {
       expect(registeredTabs).toHaveLength(1)
       expect(registeredSlots).toEqual([
         { name: 'sidebar.right.pane.tab', key: APSIS_BTW_TAB_ID },
+        { name: APSIS_BTW_CONVERSATION_SLOT_NAME, key: undefined },
         { name: 'sidebar.right.pane.tab.title', key: APSIS_BTW_TAB_ID },
       ])
 
@@ -2637,6 +2643,201 @@ describe('UX-4C Docked /btw Rightbar Tab & Subagent Trigger Guard', () => {
           container.querySelector('[data-apsis-btw-reasoning-body="true"]')?.textContent,
         ).toContain('Checking token contrast first.')
       })
+    } finally {
+      resetBtwCardUiForTest()
+    }
+  })
+
+  it('UX-4 R2-C: embeds full DSH conversation in /btw tab, isolates inherited parent turns, and guards subagent/group matchEnter', async () => {
+    // 1. matchEnter throws localized errors for subagent & group instead of letting literal "/btw ..." pass through.
+    const source = createBtwInputTriggerSource({
+      getT: () => tZh,
+      getBtwClient: () => ({ store: createMutableStore(null) }) as unknown as ApsisBtwClientLike,
+      isSessionBlank: () => false,
+      isSessionSubagent: sid => sid === 's_sub',
+      isSessionGroup: sid => sid === 's_grp',
+    })
+    const abortSig = new AbortController().signal
+    await expect(
+      source.matchEnter?.({ sessionId: 's_sub' }, '/btw hello', abortSig),
+    ).rejects.toThrow(tZh('btw.card.subagentDisabled'))
+    await expect(
+      source.matchEnter?.({ sessionId: 's_grp' }, '/btw hello', abortSig),
+    ).rejects.toThrow(tZh('btw.card.groupDisabled'))
+
+    // 2. ApsisEmbeddedConversationSlotPanel always forces hero: false even on blank sessions.
+    let capturedFactoryProps: Readonly<Record<string, unknown>> | null = null
+    const slotOutput = (ApsisEmbeddedConversationSlotPanel as unknown as {
+      type: (props: Record<string, unknown>) => unknown
+    }).type({
+      sessionId: 'btw_1',
+      useSession: (sel: (s: Record<string, unknown>) => unknown) =>
+        sel({ blank: true, awaitingFirstTurn: true, running: false, openState: 'open' }),
+      useConversation: (sel: (c: Record<string, unknown>) => unknown) =>
+        sel({ activeTargets: { size: 0 } }),
+      renderFactorySlot: (_name: string, ownerProps: Readonly<Record<string, unknown>>) => {
+        capturedFactoryProps = ownerProps
+        return 'rendered-embedded-chat'
+      },
+    })
+    expect(slotOutput).toBe('rendered-embedded-chat')
+    expect(capturedFactoryProps).toEqual({ variant: 'embedded', phase: 'active', hero: false })
+
+    // 3. markInheritedBtwFlowNodes marks inherited divider + all preceding parent nodes while preserving branch turns.
+    const attrs = (el: Record<string, string>) => ({
+      attrs: { ...el },
+      getAttribute(k: string) {
+        return this.attrs[k] ?? null
+      },
+      setAttribute(k: string, v: string) {
+        this.attrs[k] = v
+      },
+      hasAttribute(k: string) {
+        return k in this.attrs
+      },
+      removeAttribute(k: string) {
+        delete this.attrs[k]
+      },
+    })
+    const parentUser = attrs({ 'data-chat-flow-kind': 'user' })
+    const parentAssistant = attrs({ 'data-chat-flow-kind': 'turn-tail' })
+    const divider = attrs({ 'data-chat-flow-kind': 'inherited-history' })
+    const btwUser = attrs({ 'data-chat-flow-kind': 'user' })
+    const btwAssistant = attrs({ 'data-chat-flow-kind': 'turn-tail' })
+    const fakeRoot = {
+      querySelector: (sel: string) =>
+        sel === '[data-chat-flow]'
+          ? { children: [parentUser, parentAssistant, divider, btwUser, btwAssistant] }
+          : null,
+    } as unknown as Element
+    expect(markInheritedBtwFlowNodes(fakeRoot)).toBe(true)
+    expect(parentUser.getAttribute('data-apsis-btw-inherited')).toBe('true')
+    expect(parentAssistant.getAttribute('data-apsis-btw-inherited')).toBe('true')
+    expect(divider.getAttribute('data-apsis-btw-inherited')).toBe('true')
+    expect(btwUser.hasAttribute('data-apsis-btw-inherited')).toBe(false)
+    expect(btwAssistant.hasAttribute('data-apsis-btw-inherited')).toBe(false)
+
+    // 4. ApsisEmbeddedConversation retains, refreshes if freshly created, and releases symmetrically on unmount.
+    const listStore = createMutableStore<{ readonly byId: Record<string, { readonly id: string }> }>({
+      byId: {},
+    })
+    const releaseSpy = vi.fn()
+    const retainSpy = vi.fn((id: string): EmbeddedSessionReferenceLike => {
+      if (!listStore.getSnapshot().byId[id]) {
+        throw new Error(`Unknown session: ${id}`)
+      }
+      return { sessionId: id, release: releaseSpy }
+    })
+    const refreshSpy = vi.fn(async () => {
+      listStore.set({ byId: { btw_emb_1: { id: 'btw_emb_1' } } })
+    })
+    const fakeCtx = {
+      get: (name: string) =>
+        name === 'sessions'
+          ? { list: listStore, retain: retainSpy, refresh: refreshSpy }
+          : undefined,
+    }
+    const FakeSessionProvider = ({
+      session,
+      children,
+    }: {
+      readonly session: EmbeddedSessionReferenceLike
+      readonly children?: React.ReactNode
+    }) => createElement('div', { 'data-fake-session-provider': session.sessionId }, children)
+
+    const branch: ApsisBtwBranchViewLike = {
+      sessionId: 'btw_emb_1',
+      parentSessionId: 's_parent',
+      title: 'Embedded branch',
+      agentId: 'default',
+      memoryMode: 'readonly',
+      promoted: false,
+      forkedAtSeq: 2,
+      inheritedEventCount: 2,
+      running: false,
+      messageCount: 2,
+      streamRevision: 1,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    }
+    const btwStore = createMutableStore<ApsisBtwSnapshotLike | null>({
+      revision: 1,
+      branches: [branch],
+      hiddenSessionIds: ['btw_emb_1'],
+    })
+    const getMessagesSpy = vi.fn(async () => ({
+      sessionId: 'btw_emb_1',
+      parentSessionId: 's_parent',
+      running: false,
+      streamRevision: 1,
+      items: [],
+    }))
+    const btwClient: ApsisBtwClientLike = {
+      store: btwStore,
+      refresh: vi.fn(async () => {}),
+      create: vi.fn(async () => ({ branch })),
+      followup: vi.fn(async () => ({ branch })),
+      promote: vi.fn(async () => ({ branch })),
+      deleteBranch: vi.fn(async () => {}),
+      cancel: vi.fn(async () => {}),
+      getMessages: getMessagesSpy,
+    }
+
+    openBtwCard('s_parent', 'btw_emb_1')
+    try {
+      await withMountedDom(async ({ container, root }) => {
+        await act(async () => {
+          root.render(
+            createElement(ApsisBtwFloatingOverlay, {
+              variant: 'docked',
+              parentSessionId: 's_parent',
+              btwClient,
+              renderEmbeddedBranchConversation: branchId =>
+                createElement(ApsisEmbeddedConversation, {
+                  key: branchId,
+                  ctx: fakeCtx,
+                  sessionId: branchId,
+                  source: 'apsisBtw',
+                  SessionProvider: FakeSessionProvider,
+                  renderConversationSlot: () =>
+                    createElement('div', { 'data-fake-native-chat': branchId }, 'Full Main Chat'),
+                  hideInheritedHistory: true,
+                  t: tZh,
+                }),
+              t: tZh,
+            }),
+          )
+          await flushMicrotasks()
+          await flushMicrotasks()
+        })
+
+        // Skips legacy getMessages polling and renders native embedded chat instead of legacy bottom textarea
+        expect(getMessagesSpy).not.toHaveBeenCalled()
+        expect(refreshSpy).toHaveBeenCalledTimes(1)
+        expect(container.querySelector('[data-fake-session-provider="btw_emb_1"]')).not.toBeNull()
+        expect(container.querySelector('[data-fake-native-chat="btw_emb_1"]')?.textContent).toBe('Full Main Chat')
+        expect(container.querySelector('[data-apsis-btw-input="true"]')).toBeNull()
+
+        // Clicking "+ New" switches to composingNew with active button state + explicit Back button + accurate hint
+        const newBtn = container.querySelector('[data-apsis-btw-action="new-branch"]') as HTMLButtonElement | null
+        expect(newBtn).not.toBeNull()
+        await act(async () => {
+          newBtn?.click()
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-apsis-btw-empty="true"]')?.textContent).toContain(
+          tZh('btw.card.newBranchHint'),
+        )
+        const backBtn = container.querySelector('[data-apsis-btw-action="cancel-new"]') as HTMLButtonElement | null
+        expect(backBtn).not.toBeNull()
+        await act(async () => {
+          backBtn?.click()
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-fake-native-chat="btw_emb_1"]')).not.toBeNull()
+      })
+      // Unmounting releases the retained session cleanly
+      expect(releaseSpy).toHaveBeenCalled()
     } finally {
       resetBtwCardUiForTest()
     }

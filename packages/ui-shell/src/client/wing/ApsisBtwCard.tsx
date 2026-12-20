@@ -39,6 +39,7 @@ import {
   type MarkdownBlockNode,
   type MarkdownInlineToken,
 } from '../artifacts/markdown-lite.js'
+import { ApsisBtwIcon } from './ApsisRightbarIcons.js'
 import styles from './ApsisBtwCard.module.css'
 
 const NEW_BRANCH_DRAFT_KEY = '__new__'
@@ -226,9 +227,29 @@ export interface ApsisBtwCardProps {
   readonly onCancel?: (sessionId: string) => void | Promise<void>
   readonly onPromote?: (sessionId: string) => void | Promise<void>
   readonly onDelete?: (sessionId: string) => void | Promise<void>
+  /** Optional full DSH main-conversation element rendered for the active branch (UX-4 R2-C). */
+  readonly embeddedConversation?: ReactNode
   readonly onCollapse?: () => void
   readonly t?: ShellTranslate
   readonly className?: string
+}
+
+function localizeBtwError(err: unknown, t: ShellTranslate): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  const lower = raw.toLowerCase()
+  if (lower.includes('apsis_btw_empty_question') || lower.includes('empty question')) {
+    return t('btw.command.emptyQuestion')
+  }
+  if (lower.includes('subagent')) {
+    return t('btw.card.subagentDisabled')
+  }
+  if (lower.includes('group')) {
+    return t('btw.card.groupDisabled')
+  }
+  if (lower.includes('blank') || lower.includes('no messages') || lower.includes('empty session')) {
+    return t('btw.card.blankDisabled')
+  }
+  return raw
 }
 
 /**
@@ -255,6 +276,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
   onCancel,
   onPromote,
   onDelete,
+  embeddedConversation,
   onCollapse,
   t: providedT,
   className,
@@ -479,6 +501,18 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
           : t('btw.card.newPlaceholder')
     : t('btw.card.inputPlaceholder')
 
+  const emptyStateCopy =
+    effectiveIneligibleReason === 'subagent'
+      ? t('btw.card.subagentDisabled')
+      : effectiveIneligibleReason === 'group'
+        ? t('btw.card.groupDisabled')
+        : effectiveIneligibleReason === 'blank'
+          ? t('btw.card.blankDisabled')
+          : branches.length > 0
+            ? t('btw.card.newBranchHint')
+            : t('btw.card.emptyTab')
+
+  const useEmbeddedPane = !isNewMode && activeBranch !== null && embeddedConversation != null
   const showHeader = variant === 'floating' || branches.length > 0
 
   return (
@@ -540,9 +574,10 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
               {onCreateBranch && branches.length > 0 && !isParentIneligible ? (
                 <button
                   type="button"
-                  className={styles.iconBtn}
+                  className={cx(styles.iconBtn, composingNew && styles.iconBtnActive)}
                   disabled={busyAction !== null}
                   aria-label={t('btw.card.newBranch')}
+                  aria-pressed={composingNew}
                   title={t('btw.card.newBranch')}
                   data-apsis-btw-action="new-branch"
                   onClick={() => {
@@ -551,6 +586,17 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
                   }}
                 >
                   {PLUS_ICON}
+                </button>
+              ) : null}
+              {composingNew && branches.length > 0 ? (
+                <button
+                  type="button"
+                  className={styles.actionPill}
+                  disabled={busyAction !== null}
+                  data-apsis-btw-action="cancel-new"
+                  onClick={() => setComposingNew(false)}
+                >
+                  {t('btw.card.cancelNew')}
                 </button>
               ) : null}
               {activeBranch && !isNewMode && onPromote ? (
@@ -633,133 +679,152 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
         </div>
       )}
 
-      <div
-        ref={messagesRef}
-        className={styles.messages}
-        data-apsis-btw-messages="true"
-        onScroll={handleMessagesScroll}
-      >
-        {errorMessage && (
-          <div className={styles.errorBanner} role="alert" data-apsis-btw-error="true">
-            {errorMessage}
+      {useEmbeddedPane ? (
+        <>
+          {errorMessage && (
+            <div className={styles.errorBannerTop} role="alert" data-apsis-btw-error="true">
+              {errorMessage}
+            </div>
+          )}
+          <div className={styles.embeddedWrap} data-apsis-btw-embedded-pane="true">
+            {embeddedConversation}
           </div>
-        )}
-
-        {isNewMode ? (
-          <p className={styles.emptyNotice} data-apsis-btw-empty="true">
-            {parentSessionBlank ? t('btw.card.blankDisabled') : t('btw.card.emptyTab')}
-          </p>
-        ) : messages.length === 0 ? (
-          <p className={styles.emptyNotice}>
-            {loadingMessages || activeBranch?.running
-              ? t('btw.card.emptyMessages')
-              : activeBranch?.firstQuestion || t('btw.card.emptyMessages')}
-          </p>
-        ) : (
-          messages.map(item => {
-            if (item.role === 'user') {
-              return (
-                <div key={item.id} className={styles.msgUser} data-btw-role="user">
-                  {item.text}
-                </div>
-              )
-            }
-            if (item.role === 'tool') {
-              const toolLabel = resolveKnownToolDisplayLabel(item.toolName, t) || 'tool'
-              const text =
-                item.toolStatus === 'error'
-                  ? t('btw.card.toolError', { tool: toolLabel })
-                  : item.toolStatus === 'done'
-                    ? t('btw.card.toolDone', { tool: toolLabel })
-                    : t('btw.card.toolRunning', { tool: toolLabel })
-              return (
-                <div
-                  key={item.id}
-                  className={cx(styles.msgTool, item.toolStatus === 'error' && styles.msgToolError)}
-                  data-btw-role="tool"
-                >
-                  {item.toolStatus === 'running' && (
-                    <span className={styles.runningDot} aria-hidden="true" />
-                  )}
-                  <span>{text}</span>
-                </div>
-              )
-            }
-            const isCopied = copiedId === item.id
-            return (
-              <div key={item.id} className={styles.msgAssistant} data-btw-role="assistant">
-                {item.reasoning ? (
-                  <BtwReasoningDisclosure
-                    reasoning={item.reasoning}
-                    label={t('btw.card.reasoningToggle')}
-                  />
-                ) : null}
-                <BtwMarkdownBody text={item.text} />
-                {item.text ? (
-                  <div
-                    className={cx(
-                      styles.assistantFooter,
-                      isCopied && styles.assistantFooterVisible,
-                    )}
-                  >
-                    <button
-                      type="button"
-                      className={styles.copyBtn}
-                      data-apsis-btw-copy={item.id}
-                      onClick={() => void handleCopyText(item.id, item.text)}
-                    >
-                      {isCopied ? t('btw.card.copied') : t('btw.card.copy')}
-                    </button>
-                  </div>
-                ) : null}
+        </>
+      ) : (
+        <>
+          <div
+            ref={messagesRef}
+            className={styles.messages}
+            data-apsis-btw-messages="true"
+            onScroll={handleMessagesScroll}
+          >
+            {errorMessage && (
+              <div className={styles.errorBanner} role="alert" data-apsis-btw-error="true">
+                {errorMessage}
               </div>
-            )
-          })
-        )}
+            )}
 
-        {!isNewMode && activeBranch?.running && (
-          <div className={styles.streamingRow} role="status" data-apsis-btw-streaming="true">
-            <span className={styles.runningDot} aria-hidden="true" />
-            <span>{t('btw.card.streaming')}</span>
+            {isNewMode ? (
+              <div className={styles.emptyState} data-apsis-btw-empty="true">
+                <div className={styles.emptyIconBadge} aria-hidden="true">
+                  <ApsisBtwIcon size={18} />
+                </div>
+                <p className={styles.emptyTitle}>{t('btw.card.emptyTitle')}</p>
+                <p className={styles.emptyDesc}>{emptyStateCopy}</p>
+              </div>
+            ) : messages.length === 0 ? (
+              <p className={styles.emptyNotice}>
+                {loadingMessages || activeBranch?.running
+                  ? t('btw.card.emptyMessages')
+                  : activeBranch?.firstQuestion || t('btw.card.emptyMessages')}
+              </p>
+            ) : (
+              messages.map(item => {
+                if (item.role === 'user') {
+                  return (
+                    <div key={item.id} className={styles.msgUser} data-btw-role="user">
+                      {item.text}
+                    </div>
+                  )
+                }
+                if (item.role === 'tool') {
+                  const toolLabel = resolveKnownToolDisplayLabel(item.toolName, t) || 'tool'
+                  const text =
+                    item.toolStatus === 'error'
+                      ? t('btw.card.toolError', { tool: toolLabel })
+                      : item.toolStatus === 'done'
+                        ? t('btw.card.toolDone', { tool: toolLabel })
+                        : t('btw.card.toolRunning', { tool: toolLabel })
+                  return (
+                    <div
+                      key={item.id}
+                      className={cx(styles.msgTool, item.toolStatus === 'error' && styles.msgToolError)}
+                      data-btw-role="tool"
+                    >
+                      {item.toolStatus === 'running' && (
+                        <span className={styles.runningDot} aria-hidden="true" />
+                      )}
+                      <span>{text}</span>
+                    </div>
+                  )
+                }
+                const isCopied = copiedId === item.id
+                return (
+                  <div key={item.id} className={styles.msgAssistant} data-btw-role="assistant">
+                    {item.reasoning ? (
+                      <BtwReasoningDisclosure
+                        reasoning={item.reasoning}
+                        label={t('btw.card.reasoningToggle')}
+                      />
+                    ) : null}
+                    <BtwMarkdownBody text={item.text} />
+                    {item.text ? (
+                      <div
+                        className={cx(
+                          styles.assistantFooter,
+                          isCopied && styles.assistantFooterVisible,
+                        )}
+                      >
+                        <button
+                          type="button"
+                          className={styles.copyBtn}
+                          data-apsis-btw-copy={item.id}
+                          onClick={() => void handleCopyText(item.id, item.text)}
+                        >
+                          {isCopied ? t('btw.card.copied') : t('btw.card.copy')}
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              })
+            )}
+
+            {!isNewMode && activeBranch?.running && (
+              <div className={styles.streamingRow} role="status" data-apsis-btw-streaming="true">
+                <span className={styles.runningDot} aria-hidden="true" />
+                <span>{t('btw.card.streaming')}</span>
+              </div>
+            )}
           </div>
-        )}
-      </div>
 
-      <div className={styles.composer}>
-        <textarea
-          ref={textareaRef}
-          rows={1}
-          className={styles.input}
-          value={draft}
-          placeholder={placeholderText}
-          aria-label={placeholderText}
-          data-apsis-btw-input="true"
-          disabled={composerDisabled}
-          onChange={event => setCurrentDraft(event.target.value)}
-          onKeyDown={handleKeyDown}
-        />
-        {showStop && activeBranch ? (
-          <button
-            type="button"
-            className={cx(styles.sendBtn, styles.sendBtnStop)}
-            disabled={busyAction !== null}
-            data-apsis-btw-action="stop"
-            onClick={() => void onCancel?.(activeBranch.sessionId)}
-          >
-            {t('btw.card.stop')}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className={styles.sendBtn}
-            disabled={trimmedDraft.length === 0 || busyAction !== null || composerDisabled}
-            data-apsis-btw-action="send"
-            onClick={() => void handleSubmit()}
-          >
-            {t('btw.card.send')}
-          </button>
-        )}
-      </div>
+          <div className={styles.composer}>
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              className={styles.input}
+              value={draft}
+              placeholder={placeholderText}
+              aria-label={placeholderText}
+              data-apsis-btw-input="true"
+              disabled={composerDisabled}
+              onChange={event => setCurrentDraft(event.target.value)}
+              onKeyDown={handleKeyDown}
+            />
+            {showStop && activeBranch ? (
+              <button
+                type="button"
+                className={cx(styles.sendBtn, styles.sendBtnStop)}
+                disabled={busyAction !== null}
+                data-apsis-btw-action="stop"
+                onClick={() => void onCancel?.(activeBranch.sessionId)}
+              >
+                {t('btw.card.stop')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={styles.sendBtn}
+                disabled={trimmedDraft.length === 0 || busyAction !== null || composerDisabled}
+                data-apsis-btw-action="send"
+                onClick={() => void handleSubmit()}
+              >
+                {t('btw.card.send')}
+              </button>
+            )}
+          </div>
+        </>
+      )}
     </section>
   )
 })
@@ -770,6 +835,7 @@ export interface ApsisBtwFloatingOverlayProps {
   readonly parentSessionBlank?: boolean
   readonly parentIneligibleReason?: 'blank' | 'subagent' | 'group' | null
   readonly btwClient: ApsisBtwClientLike | undefined
+  readonly renderEmbeddedBranchConversation?: (branchSessionId: string) => ReactNode
   readonly onOpenPromotedSession?: (sessionId: string) => void | Promise<void>
   readonly t?: ShellTranslate
 }
@@ -784,9 +850,12 @@ export function ApsisBtwFloatingOverlay({
   parentSessionBlank = false,
   parentIneligibleReason = null,
   btwClient,
+  renderEmbeddedBranchConversation,
   onOpenPromotedSession,
-  t,
+  t: providedT,
 }: ApsisBtwFloatingOverlayProps): ReactNode {
+  const fallbackT = useMemo(() => createShellTranslator(), [])
+  const t = providedT ?? fallbackT
   const btwSnapshot = useApsisStore(btwClient?.store)
   const uiState = useSyncExternalStore(
     subscribeBtwCardUi,
@@ -831,8 +900,13 @@ export function ApsisBtwFloatingOverlay({
 
   const activeBranchIdRef = useRef<string | null>(activeBranchId)
   activeBranchIdRef.current = activeBranchId
+  const parentSessionIdRef = useRef<string | null | undefined>(parentSessionId)
+  parentSessionIdRef.current = parentSessionId
   const isVisibleRef = useRef<boolean>(isVisible)
   isVisibleRef.current = isVisible
+  const useEmbeddedForActive = Boolean(
+    renderEmbeddedBranchConversation && !uiState.composingNew && activeBranchId,
+  )
   const mountedRef = useRef<boolean>(true)
   const inFlightBranchRef = useRef<string | null>(null)
   const dirtyRef = useRef<boolean>(false)
@@ -927,16 +1001,22 @@ export function ApsisBtwFloatingOverlay({
     [btwClient, abortInFlight],
   )
 
+  // Reset transient error/busy states cleanly whenever the parent session switches.
+  useEffect(() => {
+    setErrorMessage(null)
+    setBusyAction(null)
+  }, [parentSessionId])
+
   useEffect(() => {
     abortInFlight()
     appliedRevisionRef.current = -1
     setMessages([])
     setErrorMessage(null)
-    setLoadingMessages(Boolean(isVisible && activeBranchId && btwClient))
-  }, [isVisible, activeBranchId, btwClient, abortInFlight])
+    setLoadingMessages(Boolean(isVisible && activeBranchId && btwClient && !useEmbeddedForActive))
+  }, [isVisible, activeBranchId, btwClient, useEmbeddedForActive, abortInFlight])
 
   useEffect(() => {
-    if (!isVisible || !activeBranchId || !btwClient) return
+    if (!isVisible || !activeBranchId || !btwClient || useEmbeddedForActive) return
     syncBranchMessages(activeBranchId)
   }, [
     isVisible,
@@ -945,6 +1025,7 @@ export function ApsisBtwFloatingOverlay({
     activeRunning,
     activeMessageCount,
     btwClient,
+    useEmbeddedForActive,
     syncBranchMessages,
   ])
 
@@ -980,18 +1061,19 @@ export function ApsisBtwFloatingOverlay({
   const handleCreateBranch = useCallback(
     async (question: string): Promise<boolean> => {
       if (!btwClient || !parentSessionId) return false
-      const commitToken = captureBtwSelectionToken(parentSessionId)
-      const submittedDraftVersion = getBtwDraftVersion(parentSessionId, NEW_BRANCH_DRAFT_KEY)
+      const requestParentId = parentSessionId
+      const commitToken = captureBtwSelectionToken(requestParentId)
+      const submittedDraftVersion = getBtwDraftVersion(requestParentId, NEW_BRANCH_DRAFT_KEY)
       setBusyAction('create')
       setErrorMessage(null)
       try {
-        const res = await btwClient.create(parentSessionId, question)
+        const res = await btwClient.create(requestParentId, question)
         const branchId = res?.branch?.sessionId
-        clearBtwDraftIfVersion(parentSessionId, NEW_BRANCH_DRAFT_KEY, submittedDraftVersion)
+        clearBtwDraftIfVersion(requestParentId, NEW_BRANCH_DRAFT_KEY, submittedDraftVersion)
         if (branchId) {
           // Commit branch selection only if user didn't pick another branch or reset/dispose meanwhile,
           // and NEVER hijack host rightbar tab focus if user switched to Files/Terminal in this session (`UX4-P2-06`).
-          commitBtwSelectionIfCurrent(parentSessionId, commitToken, {
+          commitBtwSelectionIfCurrent(requestParentId, commitToken, {
             open: true,
             activeBranchSessionId: branchId,
             composingNew: false,
@@ -1000,131 +1082,146 @@ export function ApsisBtwFloatingOverlay({
         }
         return true
       } catch (err) {
-        if (mountedRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
+          setErrorMessage(localizeBtwError(err, t))
         }
         return false
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
           setBusyAction(null)
         }
       }
     },
-    [btwClient, parentSessionId],
+    [btwClient, parentSessionId, t],
   )
 
   const handleFollowup = useCallback(
     async (branchSessionId: string, text: string): Promise<boolean> => {
       if (!btwClient) return false
-      const submittedDraftVersion = getBtwDraftVersion(parentSessionId, branchSessionId)
+      const requestParentId = parentSessionId
+      const submittedDraftVersion = getBtwDraftVersion(requestParentId, branchSessionId)
       setBusyAction('followup')
       setErrorMessage(null)
       try {
         await btwClient.followup(branchSessionId, text)
-        clearBtwDraftIfVersion(parentSessionId, branchSessionId, submittedDraftVersion)
-        if (mountedRef.current && activeBranchIdRef.current === branchSessionId) {
+        clearBtwDraftIfVersion(requestParentId, branchSessionId, submittedDraftVersion)
+        if (mountedRef.current && activeBranchIdRef.current === branchSessionId && !useEmbeddedForActive) {
           syncBranchMessages(branchSessionId)
         }
         return true
       } catch (err) {
-        if (mountedRef.current && activeBranchIdRef.current === branchSessionId) {
-          setErrorMessage(err instanceof Error ? err.message : String(err))
+        if (
+          mountedRef.current &&
+          parentSessionIdRef.current === requestParentId &&
+          activeBranchIdRef.current === branchSessionId
+        ) {
+          setErrorMessage(localizeBtwError(err, t))
         }
         return false
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
           setBusyAction(null)
         }
       }
     },
-    [btwClient, parentSessionId, syncBranchMessages],
+    [btwClient, parentSessionId, useEmbeddedForActive, syncBranchMessages, t],
   )
 
   const handleCancel = useCallback(
     async (branchSessionId: string) => {
       if (!btwClient) return
+      const requestParentId = parentSessionId
       setBusyAction('cancel')
       setErrorMessage(null)
       try {
         await btwClient.cancel(branchSessionId)
       } catch (err) {
-        if (mountedRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
+          setErrorMessage(localizeBtwError(err, t))
         }
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
           setBusyAction(null)
         }
       }
     },
-    [btwClient],
+    [btwClient, parentSessionId, t],
   )
 
   const handlePromote = useCallback(
     async (branchSessionId: string) => {
       if (!btwClient) return
+      const requestParentId = parentSessionId
+      const promoteToken = captureBtwSelectionToken(requestParentId)
       setBusyAction('promote')
       setErrorMessage(null)
       try {
         await btwClient.promote(branchSessionId)
-        clearBtwDraft(parentSessionId, branchSessionId)
+        clearBtwDraft(requestParentId, branchSessionId)
+        const remaining = branchesRef.current.filter(b => b.sessionId !== branchSessionId)
         if (variant === 'floating') {
-          closeBtwCard(parentSessionId)
+          closeBtwCard(requestParentId)
+        } else if (isBtwSelectionTokenCurrent(requestParentId, promoteToken)) {
+          commitBtwSelectionIfCurrent(requestParentId, promoteToken, {
+            activeBranchSessionId: remaining[0]?.sessionId ?? null,
+            composingNew: false,
+          })
         }
         await onOpenPromotedSession?.(branchSessionId)
       } catch (err) {
-        if (mountedRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
+          setErrorMessage(localizeBtwError(err, t))
         }
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
           setBusyAction(null)
         }
       }
     },
-    [btwClient, variant, parentSessionId, onOpenPromotedSession],
+    [btwClient, variant, parentSessionId, onOpenPromotedSession, t],
   )
 
   const handleDelete = useCallback(
     async (branchSessionId: string) => {
       if (!btwClient) return
-      const deleteToken = captureBtwSelectionToken(parentSessionId)
+      const requestParentId = parentSessionId
+      const deleteToken = captureBtwSelectionToken(requestParentId)
       setBusyAction('delete')
       setErrorMessage(null)
       try {
         await btwClient.deleteBranch(branchSessionId)
-        clearBtwDraft(parentSessionId, branchSessionId)
+        clearBtwDraft(requestParentId, branchSessionId)
         const remaining = branchesRef.current.filter(b => b.sessionId !== branchSessionId)
         // Only update branch selection if the user has NOT changed branch, entered `+ 新追问`,
         // deleted the parent session, or disposed the controller while deletion was in-flight (`UX4-P2-06`).
-        if (isBtwSelectionTokenCurrent(parentSessionId, deleteToken)) {
+        if (isBtwSelectionTokenCurrent(requestParentId, deleteToken)) {
           if (remaining.length === 0) {
             if (variant === 'floating') {
-              closeBtwCard(parentSessionId)
+              closeBtwCard(requestParentId)
             } else {
-              commitBtwSelectionIfCurrent(parentSessionId, deleteToken, {
+              commitBtwSelectionIfCurrent(requestParentId, deleteToken, {
                 activeBranchSessionId: null,
                 composingNew: false,
               })
             }
           } else {
-            commitBtwSelectionIfCurrent(parentSessionId, deleteToken, {
+            commitBtwSelectionIfCurrent(requestParentId, deleteToken, {
               activeBranchSessionId: remaining[0]!.sessionId,
               composingNew: false,
             })
           }
         }
       } catch (err) {
-        if (mountedRef.current) {
-          setErrorMessage(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
+          setErrorMessage(localizeBtwError(err, t))
         }
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
           setBusyAction(null)
         }
       }
     },
-    [btwClient, variant, parentSessionId],
+    [btwClient, variant, parentSessionId, t],
   )
 
   const handleCollapse = useCallback(() => {
@@ -1138,6 +1235,11 @@ export function ApsisBtwFloatingOverlay({
   const effectiveIneligibleReason =
     parentIneligibleReason ?? (parentSessionBlank ? 'blank' : null)
   const canCreateNew = Boolean(btwClient) && effectiveIneligibleReason === null
+
+  const embeddedConversationNode =
+    useEmbeddedForActive && activeBranchId && renderEmbeddedBranchConversation
+      ? renderEmbeddedBranchConversation(activeBranchId)
+      : undefined
 
   return (
     <ApsisBtwCard
@@ -1160,6 +1262,7 @@ export function ApsisBtwFloatingOverlay({
       onCancel={handleCancel}
       onPromote={handlePromote}
       onDelete={handleDelete}
+      embeddedConversation={embeddedConversationNode}
       onCollapse={variant === 'floating' ? handleCollapse : undefined}
       t={t}
     />

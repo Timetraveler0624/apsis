@@ -11,6 +11,11 @@ import {
 } from '../chat/apsis-stores.js'
 import { resolveBtwSessionEligibility } from '../chat/register-btw-trigger.js'
 import { ApsisBtwFloatingOverlay } from './ApsisBtwCard.js'
+import {
+  ApsisEmbeddedConversation,
+  ApsisEmbeddedConversationSlotPanel,
+  type EmbeddedSessionProviderComponent,
+} from './ApsisEmbeddedConversation.js'
 import { ApsisBtwIcon } from './ApsisRightbarIcons.js'
 import {
   DSH_SIDEBAR_RIGHT_STORAGE_PREFIX,
@@ -26,8 +31,13 @@ export const APSIS_BTW_TAB_ID = 'apsis-btw-tab'
 /** Tab kind passed to `ctx.sidebarRight.openTab('apsis-btw')`. */
 export const APSIS_BTW_TAB_KIND = 'apsis-btw'
 
+/** Session-scoped child slot rendering DSH's full conversation renderer + InputBar for a `/btw` branch. */
+export const APSIS_BTW_CONVERSATION_SLOT_NAME = 'apsis.btw.conversation'
+
 export interface BtwTabSlotRuntimeProps {
   readonly sessionId?: string
+  readonly SessionProvider?: EmbeddedSessionProviderComponent
+  readonly renderSlot?: (name: string, ownerProps: Readonly<Record<string, unknown>>) => ReactNode
   readonly t?: (key: string, params?: Record<string, unknown>) => string
 }
 
@@ -291,12 +301,42 @@ export function createBtwTabController(
       })
     }, [sessionId, sessionsListSnap, memorySnapshot, groupChatSnapshot])
 
+    const SessionProvider = props?.SessionProvider
+    const renderSlot = props?.renderSlot
+    const hasRetain = useMemo(() => {
+      if (typeof ctx.get !== 'function') return false
+      try {
+        const svc = ctx.get('sessions') as { readonly retain?: unknown } | undefined
+        return typeof svc?.retain === 'function'
+      } catch {
+        return false
+      }
+    }, [])
+
+    const renderEmbeddedBranchConversation = useMemo(() => {
+      if (!SessionProvider || typeof renderSlot !== 'function' || !hasRetain) {
+        return undefined
+      }
+      return (branchSessionId: string): ReactNode =>
+        createElement(ApsisEmbeddedConversation, {
+          key: branchSessionId,
+          ctx,
+          sessionId: branchSessionId,
+          source: 'apsisBtw',
+          SessionProvider,
+          renderConversationSlot: () => renderSlot(APSIS_BTW_CONVERSATION_SLOT_NAME, {}),
+          hideInheritedHistory: true,
+          t,
+        })
+    }, [SessionProvider, renderSlot, hasRetain, t])
+
     return createElement(ApsisBtwFloatingOverlay, {
       variant: 'docked',
       parentSessionId: sessionId,
       parentSessionBlank: eligibility.reason === 'blank',
       parentIneligibleReason: eligibility.reason === 'ok' ? null : eligibility.reason,
       btwClient,
+      renderEmbeddedBranchConversation,
       onOpenPromotedSession: options.onOpenPromotedSession,
       t,
     })
@@ -344,8 +384,19 @@ export function createBtwTabController(
         name: 'sidebar.right.pane.tab',
         key: APSIS_BTW_TAB_ID,
         locale: APSIS_SHELL_LOCALE_NS,
+        children: {
+          [APSIS_BTW_CONVERSATION_SLOT_NAME]: { kind: 'single', scope: 'session' },
+        },
       },
       BtwTabBodySlot as (props: never) => ReactNode,
+    )
+
+  const registerEmbeddedConversation = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: APSIS_BTW_CONVERSATION_SLOT_NAME,
+      },
+      ApsisEmbeddedConversationSlotPanel as (props: never) => ReactNode,
     )
 
   const registerTitle = (): (() => void) =>
@@ -360,9 +411,11 @@ export function createBtwTabController(
 
   if (typeof ctx.slots.inject === 'function') {
     disposers.push(ctx.slots.inject('sidebar.right.pane.tab', registerBody))
+    disposers.push(ctx.slots.inject(APSIS_BTW_CONVERSATION_SLOT_NAME, registerEmbeddedConversation))
     disposers.push(ctx.slots.inject('sidebar.right.pane.tab.title', registerTitle))
   } else {
     disposers.push(registerBody())
+    disposers.push(registerEmbeddedConversation())
     disposers.push(registerTitle())
   }
 

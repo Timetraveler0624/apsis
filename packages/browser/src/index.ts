@@ -333,6 +333,9 @@ function parseUiActionRequest(raw: unknown): BrowserUiActionRequest {
     case 'popOutVisible':
     case 'handback':
     case 'close':
+    case 'goBack':
+    case 'goForward':
+    case 'reload':
       return { action }
 
     case 'handoff':
@@ -368,7 +371,37 @@ function parseUiActionRequest(raw: unknown): BrowserUiActionRequest {
       if (btn !== undefined && btn !== 'left' && btn !== 'right' && btn !== 'middle') {
         throw new BrowserHttpError(400, 'clickAt "button" must be left, right, or middle.', 'BROWSER_BAD_ACTION')
       }
-      return { action, x: obj.x, y: obj.y, ...(btn ? { button: btn } : {}) }
+      const rawCount = obj.clickCount
+      let clickCount: number | undefined
+      if (rawCount !== undefined) {
+        if (typeof rawCount !== 'number' || !Number.isInteger(rawCount) || rawCount < 1 || rawCount > 3) {
+          throw new BrowserHttpError(400, 'clickAt "clickCount" must be an integer between 1 and 3.', 'BROWSER_BAD_ACTION')
+        }
+        clickCount = rawCount
+      }
+      return {
+        action,
+        x: obj.x,
+        y: obj.y,
+        ...(btn ? { button: btn } : {}),
+        ...(clickCount !== undefined ? { clickCount } : {}),
+      }
+    }
+
+    case 'drag': {
+      if (
+        typeof obj.fromX !== 'number' ||
+        !Number.isFinite(obj.fromX) ||
+        typeof obj.fromY !== 'number' ||
+        !Number.isFinite(obj.fromY) ||
+        typeof obj.toX !== 'number' ||
+        !Number.isFinite(obj.toX) ||
+        typeof obj.toY !== 'number' ||
+        !Number.isFinite(obj.toY)
+      ) {
+        throw new BrowserHttpError(400, 'drag requires finite numeric fromX, fromY, toX, toY.', 'BROWSER_BAD_ACTION')
+      }
+      return { action, fromX: obj.fromX, fromY: obj.fromY, toX: obj.toX, toY: obj.toY }
     }
 
     case 'scroll': {

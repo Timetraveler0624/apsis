@@ -620,4 +620,25 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
 
     dispose()
   })
+
+  it('UX-4 R2-E: normalizes local dev hosts & keyword searches cleanly and exposes error/nav/zoom locale parity', () => {
+    expect(normalizeInputUrl('localhost:5173/demo')).toBe('http://localhost:5173/demo')
+    expect(normalizeInputUrl('127.0.0.1:8080')).toBe('http://127.0.0.1:8080')
+    expect(normalizeInputUrl('apsis browser guide')).toBe(
+      'https://www.bing.com/search?q=apsis%20browser%20guide',
+    )
+    expect(normalizeInputUrl('example.org')).toBe('https://example.org')
+
+    // Error snapshot preserves error message without resetting status to idle
+    const errSnap = makeSnapshot({ status: 'error', error: 'Chromium executable not found' })
+    const reduced = reduceBrowserPreviewState(INITIAL_BROWSER_PREVIEW_STATE, {
+      type: 'snapshot',
+      snapshot: errSnap,
+    })
+    expect(reduced.snapshot?.status).toBe('error')
+    expect(reduced.error).toBe('Chromium executable not found')
+
+    // Ensure zh/en dictionaries stay strictly 1:1 on all new R2-E keys
+    expect(Object.keys(LOCALE_DICTS.zh).sort()).toEqual(Object.keys(LOCALE_DICTS.en).sort())
+  })
 })

@@ -3,9 +3,10 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
+  type CompositionEvent,
   type FormEvent,
   type KeyboardEvent,
-  type MouseEvent,
+  type PointerEvent,
   type WheelEvent,
 } from 'react'
 import { mountApsisStyles } from 'virtual:apsis-styles'
@@ -112,13 +113,27 @@ export function scaleCanvasPointerCoords(input: {
   }
 }
 
-/** Normalize user-typed address bar input into a valid URL string. */
+const LOCAL_HTTP_HOST_RE =
+  /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#].*)?$/i
+const DOMAIN_LIKE_RE =
+  /^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?(?:[/?#].*)?$/i
+const IPV4_LIKE_RE = /^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#].*)?$/
+
+/** Normalize user-typed address bar input into a valid URL string (or search URL for keywords/spaces). */
 export function normalizeInputUrl(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
   if (trimmed === 'about:blank') return trimmed
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed
-  return `https://${trimmed}`
+  if (!/\s/.test(trimmed) && LOCAL_HTTP_HOST_RE.test(trimmed)) {
+    return `http://${trimmed}`
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return trimmed
+  if (!/\s/.test(trimmed)) {
+    if (DOMAIN_LIKE_RE.test(trimmed) || IPV4_LIKE_RE.test(trimmed)) {
+      return `https://${trimmed}`
+    }
+  }
+  return `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`
 }
 
 export type ParsedBrowserSsePayload =
@@ -431,6 +446,54 @@ const CLOSE_BROWSER_ICON = (
   </svg>
 )
 
+const BACK_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.45"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.actionIcon}
+    aria-hidden="true"
+  >
+    <path d="M10.25 3.75 6 8l4.25 4.25" />
+  </svg>
+)
+
+const FORWARD_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.45"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.actionIcon}
+    aria-hidden="true"
+  >
+    <path d="M5.75 3.75 10 8l-4.25 4.25" />
+  </svg>
+)
+
+const RELOAD_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.45"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.actionIcon}
+    aria-hidden="true"
+  >
+    <path d="M12.75 8a4.75 4.75 0 1 1-1.3-3.25" />
+    <path d="M12.75 3.25v2.25H10.5" />
+  </svg>
+)
+
+const DRAG_THRESHOLD_PX = 6
+
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -448,13 +511,24 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   const [urlDraft, setUrlDraft] = useState('')
   const [editingUrl, setEditingUrl] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [zoomMode, setZoomMode] = useState<'fit' | 'actual'>('fit')
   const [cdpProbe, setCdpProbe] = useState<{
     readonly status: 'idle' | 'testing' | 'ok' | 'error'
     readonly detailText?: string
   }>({ status: 'idle' })
 
   const stageRef = useRef<HTMLDivElement | null>(null)
+  const imeInputRef = useRef<HTMLInputElement | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
+  const pointerDownRef = useRef<{
+    readonly clientX: number
+    readonly clientY: number
+    readonly vpX: number
+    readonly vpY: number
+    readonly button: 'left' | 'right' | 'middle'
+    readonly clickCount: number
+  } | null>(null)
+  const composingRef = useRef(false)
   const wheelBufferRef = useRef<{ x: number; y: number; dx: number; dy: number } | null>(null)
   const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -586,10 +660,18 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     height: state.frame?.height ?? snapshot?.viewport.height ?? 800,
   })
 
-  const handleImageMouseDown = (ev: MouseEvent<HTMLImageElement>) => {
+  const focusInteractiveCanvas = () => {
+    if (imeInputRef.current && typeof imeInputRef.current.focus === 'function') {
+      imeInputRef.current.focus({ preventScroll: true })
+      return
+    }
+    stageRef.current?.focus()
+  }
+
+  const handleImagePointerDown = (ev: PointerEvent<HTMLImageElement>) => {
     if (!imgRef.current) return
     ev.preventDefault()
-    stageRef.current?.focus()
+    focusInteractiveCanvas()
     const vp = resolveViewportSize()
     const pt = scaleCanvasPointerCoords({
       clientX: ev.clientX,
@@ -600,7 +682,57 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     })
     if (!pt) return
     const button = ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left'
-    void runAction({ action: 'clickAt', x: pt.x, y: pt.y, button }, { silentBusy: true })
+    if (button !== 'left') {
+      pointerDownRef.current = null
+      void runAction({ action: 'clickAt', x: pt.x, y: pt.y, button, clickCount: 1 }, { silentBusy: true })
+      return
+    }
+    pointerDownRef.current = {
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      vpX: pt.x,
+      vpY: pt.y,
+      button,
+      clickCount: ev.detail >= 2 ? 2 : 1,
+    }
+  }
+
+  const handleImagePointerUp = (ev: PointerEvent<HTMLImageElement>) => {
+    const start = pointerDownRef.current
+    pointerDownRef.current = null
+    if (!start || !imgRef.current) return
+    const vp = resolveViewportSize()
+    const endPt = scaleCanvasPointerCoords({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      rect: imgRef.current.getBoundingClientRect(),
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    })
+    const dist = Math.hypot(ev.clientX - start.clientX, ev.clientY - start.clientY)
+    if (endPt && dist >= DRAG_THRESHOLD_PX) {
+      void runAction(
+        {
+          action: 'drag',
+          fromX: start.vpX,
+          fromY: start.vpY,
+          toX: endPt.x,
+          toY: endPt.y,
+        },
+        { silentBusy: true },
+      )
+      return
+    }
+    void runAction(
+      {
+        action: 'clickAt',
+        x: endPt?.x ?? start.vpX,
+        y: endPt?.y ?? start.vpY,
+        button: start.button,
+        clickCount: start.clickCount,
+      },
+      { silentBusy: true },
+    )
   }
 
   const handleImageWheel = (ev: WheelEvent<HTMLImageElement>) => {
@@ -641,7 +773,10 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     }
   }
 
-  const handleStageKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
+  const handleStageKeyDown = (ev: KeyboardEvent<HTMLElement>) => {
+    if (composingRef.current || ev.nativeEvent.isComposing || ev.key === 'Process') {
+      return
+    }
     if (ev.key === 'Shift' || ev.key === 'Control' || ev.key === 'Alt' || ev.key === 'Meta') {
       return
     }
@@ -660,7 +795,20 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     }
   }
 
-  const handleStagePaste = (ev: ClipboardEvent<HTMLDivElement>) => {
+  const handleImeCompositionStart = () => {
+    composingRef.current = true
+  }
+
+  const handleImeCompositionEnd = (ev: CompositionEvent<HTMLInputElement>) => {
+    composingRef.current = false
+    const committed = ev.data || ev.currentTarget.value
+    ev.currentTarget.value = ''
+    if (committed) {
+      void runAction({ action: 'typeText', text: committed }, { silentBusy: true })
+    }
+  }
+
+  const handleStagePaste = (ev: ClipboardEvent<HTMLElement>) => {
     const pasted = ev.clipboardData?.getData('text')
     if (!pasted) return
     ev.preventDefault()
@@ -668,8 +816,75 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   }
 
   const isIdle = !snapshot || snapshot.status === 'idle'
+  const isErrorState = snapshot !== null && snapshot.status === 'error'
   const isDisabled = snapshot !== null && snapshot.enabled === false
   const isBusy = busyAction !== null
+
+  // ── Error recovery view (NEVER falsely display "waiting for first frame" on error!) ──
+  if (isErrorState) {
+    const retryTarget = normalizeInputUrl(urlDraft) || snapshot.url || 'about:blank'
+    return (
+      <div className={styles.root} data-apsis-browser-preview="error">
+        <div className={styles.idleWrap}>
+          <div className={styles.idleCard}>
+            <div className={styles.idleHeader}>
+              <div className={styles.idleTitleRow}>
+                {GLOBE_ICON}
+                <h3 className={styles.idleTitle}>{t('error.panelTitle')}</h3>
+              </div>
+              <span className={statusPillClass('error')}>
+                <span className={styles.statusDot} />
+                {t('status.error')}
+              </span>
+            </div>
+
+            <p className={styles.idleDesc}>{t('error.panelBody')}</p>
+
+            {(state.error || snapshot.error) && (
+              <div
+                className={`${styles.noticeBanner} ${styles.noticeBannerInline} ${styles.noticeError}`}
+                role="alert"
+                data-apsis-browser-error-detail="true"
+              >
+                {state.error || snapshot.error}
+              </div>
+            )}
+
+            <div className={styles.idleFooterActions}>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary}`}
+                disabled={isDisabled || isBusy}
+                data-apsis-browser-action="retry-launch"
+                onClick={() => void runAction({ action: 'navigate', url: retryTarget })}
+              >
+                {t('actions.retryLaunch')}
+              </button>
+              <button
+                type="button"
+                className={styles.btn}
+                disabled={isBusy}
+                data-apsis-browser-action="reset-browser"
+                onClick={() => void runAction({ action: 'close' })}
+              >
+                {t('actions.resetBrowser')}
+              </button>
+              {snapshot.customCdpConfigured && (
+                <button
+                  type="button"
+                  className={styles.btn}
+                  disabled={isBusy || cdpProbe.status === 'testing'}
+                  onClick={() => void handleTestRemoteCdp()}
+                >
+                  {t('actions.testRemoteCdp')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   // ── Idle view ──
   if (isIdle) {
@@ -691,6 +906,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
             <p className={styles.idleDesc}>
               {isDisabled ? t('empty.disabled') : t('empty.description')}
             </p>
+            {isDisabled && <p className={styles.idleSubHint}>{t('empty.disabledHint')}</p>}
 
             <form className={styles.idleForm} onSubmit={handleNavigateSubmit}>
               <input
@@ -713,16 +929,29 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
               </button>
             </form>
 
-            {snapshot?.customCdpConfigured && (
+            {(!isDisabled || snapshot?.customCdpConfigured) && (
               <div className={styles.idleFooterActions}>
-                <button
-                  type="button"
-                  className={styles.btn}
-                  disabled={isBusy || cdpProbe.status === 'testing'}
-                  onClick={() => void handleTestRemoteCdp()}
-                >
-                  {t('actions.testRemoteCdp')}
-                </button>
+                {!isDisabled && (
+                  <button
+                    type="button"
+                    className={styles.btn}
+                    disabled={isBusy}
+                    data-apsis-browser-action="open-blank"
+                    onClick={() => void runAction({ action: 'navigate', url: 'about:blank' })}
+                  >
+                    {t('actions.openBlank')}
+                  </button>
+                )}
+                {snapshot?.customCdpConfigured && (
+                  <button
+                    type="button"
+                    className={styles.btn}
+                    disabled={isBusy || cdpProbe.status === 'testing'}
+                    onClick={() => void handleTestRemoteCdp()}
+                  >
+                    {t('actions.testRemoteCdp')}
+                  </button>
+                )}
               </div>
             )}
 
@@ -825,16 +1054,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
             {showExpandedStatusLabel ? statusLabel(snapshot.status, t) : null}
           </span>
 
-          {snapshot.pausedForHuman ? (
-            <button
-              type="button"
-              className={`${styles.btn} ${styles.btnPrimary}`}
-              disabled={isBusy}
-              onClick={() => void runAction({ action: 'handback' })}
-            >
-              {t('actions.handback')}
-            </button>
-          ) : (
+          {!snapshot.pausedForHuman && (
             <button
               type="button"
               className={styles.btn}
@@ -875,8 +1095,43 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
         </div>
       </div>
 
-      {/* Row 2: Editable glass URL bar */}
+      {/* Row 2: Compact navigation controls (Back / Forward / Reload) + Editable glass URL bar */}
       <form className={styles.addressBar} onSubmit={handleNavigateSubmit}>
+        <div className={styles.navBtns}>
+          <button
+            type="button"
+            className={styles.iconActionBtn}
+            aria-label={t('actions.back')}
+            title={t('actions.back')}
+            disabled={isBusy}
+            data-apsis-browser-nav="back"
+            onClick={() => void runAction({ action: 'goBack' })}
+          >
+            {BACK_ICON}
+          </button>
+          <button
+            type="button"
+            className={styles.iconActionBtn}
+            aria-label={t('actions.forward')}
+            title={t('actions.forward')}
+            disabled={isBusy}
+            data-apsis-browser-nav="forward"
+            onClick={() => void runAction({ action: 'goForward' })}
+          >
+            {FORWARD_ICON}
+          </button>
+          <button
+            type="button"
+            className={styles.iconActionBtn}
+            aria-label={t('actions.reload')}
+            title={t('actions.reload')}
+            disabled={isBusy}
+            data-apsis-browser-nav="reload"
+            onClick={() => void runAction({ action: 'reload' })}
+          >
+            {RELOAD_ICON}
+          </button>
+        </div>
         <input
           type="text"
           className={styles.urlInput}
@@ -933,25 +1188,52 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
           tabIndex={0}
           role="region"
           aria-label={t('canvas.ariaLabel')}
-          className={
-            snapshot.pausedForHuman
-              ? `${styles.viewportStage} ${styles.viewportStagePaused}`
-              : styles.viewportStage
-          }
+          className={cx(
+            styles.viewportStage,
+            zoomMode === 'actual' && styles.viewportStageActual,
+            snapshot.pausedForHuman && styles.viewportStagePaused,
+          )}
+          data-apsis-browser-zoom={zoomMode}
           onKeyDown={handleStageKeyDown}
           onPaste={handleStagePaste}
           onContextMenu={e => {
             if (frameSrc) e.preventDefault()
           }}
         >
+          {/* Visually hidden IME capture input so CJK composition commits cleanly into remote browser */}
+          <input
+            ref={imeInputRef}
+            type="text"
+            tabIndex={-1}
+            aria-hidden="true"
+            className={styles.srOnlyImeInput}
+            data-apsis-browser-ime="true"
+            onCompositionStart={handleImeCompositionStart}
+            onCompositionEnd={handleImeCompositionEnd}
+            onKeyDown={handleStageKeyDown}
+            onPaste={handleStagePaste}
+          />
           {frameSrc ? (
             <img
               ref={imgRef}
               src={frameSrc}
               alt={snapshot.title || snapshot.url || t('tab.title')}
-              className={styles.frameImage}
+              className={
+                zoomMode === 'actual'
+                  ? `${styles.frameImage} ${styles.frameImageActual}`
+                  : styles.frameImage
+              }
+              style={
+                zoomMode === 'actual'
+                  ? {
+                      width: `${String(state.frame?.width ?? snapshot.viewport.width)}px`,
+                      height: `${String(state.frame?.height ?? snapshot.viewport.height)}px`,
+                    }
+                  : undefined
+              }
               draggable={false}
-              onMouseDown={handleImageMouseDown}
+              onPointerDown={handleImagePointerDown}
+              onPointerUp={handleImagePointerUp}
               onWheel={handleImageWheel}
             />
           ) : (
@@ -967,9 +1249,39 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
               ? t('canvas.disconnected')
               : t('canvas.interactionHint')}
           </span>
-          <span>
-            {String(snapshot.viewport.width)}×{String(snapshot.viewport.height)}
-          </span>
+          <div className={styles.stageFooterControls}>
+            <div className={styles.zoomToggle} role="group">
+              <button
+                type="button"
+                className={
+                  zoomMode === 'fit'
+                    ? `${styles.zoomBtn} ${styles.zoomBtnActive}`
+                    : styles.zoomBtn
+                }
+                aria-pressed={zoomMode === 'fit'}
+                data-apsis-browser-zoom-btn="fit"
+                onClick={() => setZoomMode('fit')}
+              >
+                {t('actions.zoomFit')}
+              </button>
+              <button
+                type="button"
+                className={
+                  zoomMode === 'actual'
+                    ? `${styles.zoomBtn} ${styles.zoomBtnActive}`
+                    : styles.zoomBtn
+                }
+                aria-pressed={zoomMode === 'actual'}
+                data-apsis-browser-zoom-btn="actual"
+                onClick={() => setZoomMode('actual')}
+              >
+                {t('actions.zoomActual')}
+              </button>
+            </div>
+            <span>
+              {String(snapshot.viewport.width)}×{String(snapshot.viewport.height)}
+            </span>
+          </div>
         </div>
       </div>
     </div>

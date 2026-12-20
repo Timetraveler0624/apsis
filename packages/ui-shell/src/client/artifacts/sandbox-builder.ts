@@ -109,18 +109,18 @@ export function readActiveApsisThemePalette(doc?: Document): ArtifactThemePalett
   }
 }
 
-function buildThemeBaseStyle(palette: ArtifactThemePalette): string {
+function buildThemeBaseStyle(palette: ArtifactThemePalette, lightBackdrop = false): string {
   return [
     ':root{',
-    'color-scheme:dark;',
-    `--bg:${palette.canvas};`,
-    `--s1:${palette.surface1};`,
-    `--s2:${palette.surface2};`,
-    `--fg:${palette.text};`,
-    `--fg-dim:${palette.textDim};`,
-    `--fg-muted:${palette.textMuted};`,
-    `--line1:${palette.line1};`,
-    `--line2:${palette.line2};`,
+    lightBackdrop ? 'color-scheme:light;' : 'color-scheme:dark;',
+    `--bg:${lightBackdrop ? 'Canvas' : palette.canvas};`,
+    `--s1:${lightBackdrop ? 'Canvas' : palette.surface1};`,
+    `--s2:${lightBackdrop ? 'Canvas' : palette.surface2};`,
+    `--fg:${lightBackdrop ? 'CanvasText' : palette.text};`,
+    `--fg-dim:${lightBackdrop ? 'CanvasText' : palette.textDim};`,
+    `--fg-muted:${lightBackdrop ? 'GrayText' : palette.textMuted};`,
+    `--line1:${lightBackdrop ? 'ButtonBorder' : palette.line1};`,
+    `--line2:${lightBackdrop ? 'ButtonBorder' : palette.line2};`,
     `--warm:${palette.warm};`,
     `--link:${palette.link};`,
     `--danger:${palette.danger};`,
@@ -144,6 +144,7 @@ function buildHtmlSandboxDoc(
   title: string,
   cspMeta: string,
   palette: ArtifactThemePalette,
+  lightBackdrop = false,
 ): string {
   const withoutBase = code.replace(BASE_TAG_RE, '').replace(META_REFRESH_RE, '')
   let remainder = withoutBase.replace(LEADING_BOM_WS_RE, '')
@@ -160,7 +161,7 @@ function buildHtmlSandboxDoc(
       cspMeta,
       '<meta name="viewport" content="width=device-width, initial-scale=1">',
       `<title>${escapeHtml(title)}</title>`,
-      `<style>${buildThemeBaseStyle(palette)}\nbody{padding:16px;}</style>`,
+      `<style>${buildThemeBaseStyle(palette, lightBackdrop)}\nbody{padding:16px;}</style>`,
       '</head>',
       '<body>',
       remainder,
@@ -177,6 +178,7 @@ function buildSvgSandboxDoc(
   title: string,
   cspMeta: string,
   palette: ArtifactThemePalette,
+  lightBackdrop = false,
 ): string {
   const sanitizedSvg = code.replace(BASE_TAG_RE, '').replace(META_REFRESH_RE, '')
   return [
@@ -188,7 +190,7 @@ function buildSvgSandboxDoc(
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<title>${escapeHtml(title)}</title>`,
     '<style>',
-    buildThemeBaseStyle(palette),
+    buildThemeBaseStyle(palette, lightBackdrop),
     'html,body{height:100%;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;}',
     '.apsis-svg-stage{display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%;}',
     '.apsis-svg-stage svg{max-width:100%;height:auto;display:block;}',
@@ -206,6 +208,7 @@ function buildMarkdownSandboxDoc(
   title: string,
   cspMeta: string,
   palette: ArtifactThemePalette,
+  lightBackdrop = false,
 ): string {
   const bodyHtml = renderMarkdownToSafeHtml(code)
   return [
@@ -217,7 +220,7 @@ function buildMarkdownSandboxDoc(
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<title>${escapeHtml(title)}</title>`,
     '<style>',
-    buildThemeBaseStyle(palette),
+    buildThemeBaseStyle(palette, lightBackdrop),
     'body{padding:1.5rem 1.75rem;max-width:48rem;margin:0 auto;}',
     'h1,h2,h3,h4,h5,h6{color:var(--fg);line-height:1.35;margin:1.3em 0 0.55em;}',
     'h1{font-size:1.5rem;border-bottom:1px solid var(--line1);padding-bottom:0.35rem;}',
@@ -250,9 +253,11 @@ function buildMermaidSandboxDoc(
   cspMeta: string,
   palette: ArtifactThemePalette,
   mermaidRuntime?: string,
+  lightBackdrop = false,
 ): string {
   const safeRuntime = mermaidRuntime ? escapeInlineScriptContent(mermaidRuntime) : ''
   const serializedCode = escapeInlineScriptContent(JSON.stringify(code))
+  const mermaidTheme = lightBackdrop ? 'default' : 'dark'
   return [
     '<!DOCTYPE html>',
     '<html lang="en">',
@@ -262,7 +267,7 @@ function buildMermaidSandboxDoc(
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<title>${escapeHtml(title)}</title>`,
     '<style>',
-    buildThemeBaseStyle(palette),
+    buildThemeBaseStyle(palette, lightBackdrop),
     'html,body{height:100%;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto;}',
     '#apsis-mermaid-root{width:100%;display:flex;align-items:center;justify-content:center;}',
     '#apsis-mermaid-root svg{max-width:100%;height:auto;display:block;}',
@@ -293,7 +298,7 @@ function buildMermaidSandboxDoc(
     '      showError("Offline Mermaid runtime is not loaded.");',
     '      return;',
     '    }',
-    '    window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true, theme: "dark" });',
+    `    window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true, theme: "${mermaidTheme}" });`,
     '    var res = await window.mermaid.render("apsis-canvas-mmd", source);',
     '    var svg = typeof res === "string" ? res : (res && res.svg ? res.svg : "");',
     '    if (!svg || svg.indexOf("<svg") === -1) {',
@@ -317,6 +322,7 @@ function buildReactSandboxDoc(
   cspMeta: string,
   palette: ArtifactThemePalette,
   runtimes?: ArtifactRuntimeBundle,
+  lightBackdrop = false,
 ): string {
   const safeReact = runtimes?.react ? escapeInlineScriptContent(runtimes.react) : ''
   const safeReactDom = runtimes?.reactDom ? escapeInlineScriptContent(runtimes.reactDom) : ''
@@ -332,7 +338,7 @@ function buildReactSandboxDoc(
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     `<title>${escapeHtml(title)}</title>`,
     '<style>',
-    buildThemeBaseStyle(palette),
+    buildThemeBaseStyle(palette, lightBackdrop),
     'body{padding:16px;}',
     '</style>',
     '</head>',
@@ -479,6 +485,7 @@ export interface BuildArtifactSandboxOptions {
   readonly allowExternal: boolean
   readonly runtimes?: ArtifactRuntimeBundle
   readonly palette?: ArtifactThemePalette
+  readonly backdrop?: 'theme' | 'light'
 }
 
 /**
@@ -487,19 +494,27 @@ export interface BuildArtifactSandboxOptions {
  */
 export function buildArtifactSandboxSrcDoc(options: BuildArtifactSandboxOptions): string {
   const palette = options.palette ?? FALLBACK_SYSTEM_PALETTE
+  const lightBackdrop = options.backdrop === 'light'
   const csp = buildArtifactCsp(options.allowExternal)
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`
 
   switch (options.kind) {
     case 'html':
-      return buildHtmlSandboxDoc(options.code, options.title, cspMeta, palette)
+      return buildHtmlSandboxDoc(options.code, options.title, cspMeta, palette, lightBackdrop)
     case 'svg':
-      return buildSvgSandboxDoc(options.code, options.title, cspMeta, palette)
+      return buildSvgSandboxDoc(options.code, options.title, cspMeta, palette, lightBackdrop)
     case 'markdown':
-      return buildMarkdownSandboxDoc(options.code, options.title, cspMeta, palette)
+      return buildMarkdownSandboxDoc(options.code, options.title, cspMeta, palette, lightBackdrop)
     case 'mermaid':
-      return buildMermaidSandboxDoc(options.code, options.title, cspMeta, palette, options.runtimes?.mermaid)
+      return buildMermaidSandboxDoc(
+        options.code,
+        options.title,
+        cspMeta,
+        palette,
+        options.runtimes?.mermaid,
+        lightBackdrop,
+      )
     case 'react':
-      return buildReactSandboxDoc(options.code, options.title, cspMeta, palette, options.runtimes)
+      return buildReactSandboxDoc(options.code, options.title, cspMeta, palette, options.runtimes, lightBackdrop)
   }
 }

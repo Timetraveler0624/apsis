@@ -941,15 +941,39 @@ describe('Step 5C interactive components: MermaidInlineBlock, ArtifactCardBlock,
       dom.container.querySelector('[data-apsis-artifact-stage="true"]')?.getAttribute('data-viewport'),
     ).toBe('mobile')
 
-    // Enable external HTTPS ONLY on v2 -> v1 MUST stay strictly offline!
+    // Enable external HTTPS ONLY on v2 via the compact `More` menu -> v1 MUST stay strictly offline!
+    const openMoreMenu = async () => {
+      const moreToggle = dom.container.querySelector('[data-apsis-artifact-more-toggle="true"]')
+      expect(moreToggle).not.toBeNull()
+      await act(async () => {
+        moreToggle?.click()
+      })
+    }
+
+    await openMoreMenu()
     const extBtn = dom.container.querySelector('[data-apsis-artifact-external="off"]')
+    expect(extBtn).not.toBeNull()
     await act(async () => {
       extBtn?.click()
     })
+    // Re-open More menu to verify `external="on"` persisted cleanly on v2
+    await openMoreMenu()
     expect(dom.container.querySelector('[data-apsis-artifact-external="on"]')).not.toBeNull()
+    await openMoreMenu() // close menu
     expect(
       dom.container.querySelector('[data-apsis-artifact-iframe="true"]')?.getAttribute('srcdoc'),
     ).toContain('https:')
+
+    // Backdrop toggle switches between theme dark and light Canvas cleanly
+    const backdropBtn = dom.container.querySelector('[data-apsis-artifact-backdrop="theme"]')
+    expect(backdropBtn).not.toBeNull()
+    await act(async () => {
+      backdropBtn?.click()
+    })
+    expect(dom.container.querySelector('[data-apsis-artifact-backdrop="light"]')).not.toBeNull()
+    expect(
+      dom.container.querySelector('[data-apsis-artifact-stage="true"]')?.getAttribute('data-backdrop'),
+    ).toBe('light')
 
     const v1Entry = scanned.entries[0]!
     // Glass version dropdown opens listbox and switches cleanly from v2 -> v1
@@ -965,6 +989,7 @@ describe('Step 5C interactive components: MermaidInlineBlock, ArtifactCardBlock,
       v1Option?.click()
     })
     expect(dom.container.querySelector('[data-apsis-artifact-menu="version"]')).toBeNull()
+    await openMoreMenu()
     expect(dom.container.querySelector('[data-apsis-artifact-external="off"]')).not.toBeNull()
     expect(
       dom.container.querySelector('[data-apsis-artifact-iframe="true"]')?.getAttribute('srcdoc'),
@@ -977,8 +1002,9 @@ describe('Step 5C interactive components: MermaidInlineBlock, ArtifactCardBlock,
     store.clearSession('sess-canvas')
     expect(store.getAllowExternal('sess-canvas', v2Entry.id)).toBe(false)
 
-    // Save to workspace via Host endpoint
+    // Save to workspace via Host endpoint (triggered from the open `More` menu)
     const saveToggle = dom.container.querySelector('[data-apsis-artifact-save-toggle="true"]')
+    expect(saveToggle).not.toBeNull()
     await act(async () => {
       saveToggle?.click()
     })
@@ -991,6 +1017,13 @@ describe('Step 5C interactive components: MermaidInlineBlock, ArtifactCardBlock,
     expect(savedPayloads).toHaveLength(1)
     expect(savedPayloads[0]?.url).toContain('/api/apsis/ui-shell/artifacts/save')
     expect(dom.container.querySelector('[data-apsis-artifact-status="success"]')).not.toBeNull()
+    // Dismissing status banner removes it cleanly
+    const dismissBtn = dom.container.querySelector('[data-apsis-artifact-status-dismiss="true"]')
+    expect(dismissBtn).not.toBeNull()
+    await act(async () => {
+      dismissBtn?.click()
+    })
+    expect(dom.container.querySelector('[data-apsis-artifact-status]')).toBeNull()
 
     // Fallback to browser download when session has no workspace (404)
     const fallbackRes = await saveArtifactToWorkspaceOrDownload({

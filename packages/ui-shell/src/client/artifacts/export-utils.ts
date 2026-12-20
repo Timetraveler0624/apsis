@@ -82,11 +82,17 @@ export function parseSvgDimensions(svgMarkup: string): { readonly width: number;
   return { width: 960, height: 640 }
 }
 
+export interface ExportPngOptions {
+  /** Optional opaque backdrop fill applied behind transparent SVGs so dark-mode diagrams stay legible in light apps. */
+  readonly backgroundColor?: string
+}
+
 /** Rasterize an SVG markup string to a crisp PNG Blob and trigger download. */
 export async function exportSvgAsPngDownload(
   svgMarkup: string,
   nameHint: string,
   scale = 2,
+  options?: ExportPngOptions,
 ): Promise<void> {
   if (typeof document === 'undefined' || typeof Image === 'undefined') {
     throw new Error('Canvas export is unavailable in this environment')
@@ -112,6 +118,10 @@ export async function exportSvgAsPngDownload(
     const ctx = canvas.getContext('2d')
     if (!ctx) throw new Error('Canvas 2D context unavailable')
     ctx.scale(scale, scale)
+    if (options?.backgroundColor) {
+      ctx.fillStyle = options.backgroundColor
+      ctx.fillRect(0, 0, width, height)
+    }
     ctx.drawImage(img, 0, 0, width, height)
 
     const pngBlob = await new Promise<Blob>((resolveBlob, rejectBlob) => {

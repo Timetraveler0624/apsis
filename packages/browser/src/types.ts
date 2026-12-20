@@ -71,10 +71,26 @@ export type BrowserUiActionRequest =
   | { readonly action: 'handoff'; readonly reason?: string }
   | { readonly action: 'handback' }
   | { readonly action: 'navigate'; readonly url: string }
+  | { readonly action: 'goBack' }
+  | { readonly action: 'goForward' }
+  | { readonly action: 'reload' }
   | { readonly action: 'selectTab'; readonly tabId: string }
   | { readonly action: 'newTab'; readonly url?: string }
   | { readonly action: 'closeTab'; readonly tabId: string }
-  | { readonly action: 'clickAt'; readonly x: number; readonly y: number; readonly button?: 'left' | 'right' | 'middle' }
+  | {
+      readonly action: 'clickAt'
+      readonly x: number
+      readonly y: number
+      readonly button?: 'left' | 'right' | 'middle'
+      readonly clickCount?: number
+    }
+  | {
+      readonly action: 'drag'
+      readonly fromX: number
+      readonly fromY: number
+      readonly toX: number
+      readonly toY: number
+    }
   | { readonly action: 'scroll'; readonly x: number; readonly y: number; readonly deltaX: number; readonly deltaY: number }
   | { readonly action: 'typeText'; readonly text: string }
   | { readonly action: 'keyPress'; readonly key: string }

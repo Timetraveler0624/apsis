@@ -8,6 +8,7 @@ export interface ArtifactCardBlockProps {
   readonly lang: string
   readonly code: string
   readonly meta?: string
+  readonly version?: number
   readonly streaming: boolean
   readonly children: ReactNode
   readonly t: ShellTranslate
@@ -31,6 +32,7 @@ export function ArtifactCardBlock({
   lang,
   code,
   meta,
+  version,
   streaming,
   children,
   t,
@@ -58,7 +60,18 @@ export function ArtifactCardBlock({
 
   return (
     <div className={css.wrapper} data-apsis-artifact-card={kind}>
-      <div className={css.card}>
+      <div
+        className={css.card}
+        role="button"
+        tabIndex={0}
+        onClick={onOpenInCanvas}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            onOpenInCanvas()
+          }
+        }}
+      >
         <div className={css.info}>
           <span className={css.badge}>{t(KIND_LOCALE_KEY[kind])}</span>
           <div className={css.titleGroup}>
@@ -67,6 +80,11 @@ export function ArtifactCardBlock({
             </span>
             <span className={css.submeta}>
               <span>{lang.toUpperCase()}</span>
+              {typeof version === 'number' && version > 0 ? (
+                <span data-apsis-artifact-card-version={version}>
+                  {t('artifact.card.versionBadge', { version })}
+                </span>
+              ) : null}
               <span>{t('artifact.card.lines', { count: lineCount })}</span>
             </span>
           </div>
@@ -76,7 +94,10 @@ export function ArtifactCardBlock({
             type="button"
             className={css.previewBtn}
             data-apsis-artifact-action="preview"
-            onClick={onOpenInCanvas}
+            onClick={(e) => {
+              e.stopPropagation()
+              onOpenInCanvas()
+            }}
           >
             {t('artifact.card.preview')}
           </button>
@@ -85,7 +106,10 @@ export function ArtifactCardBlock({
             className={css.sourceBtn}
             data-apsis-artifact-action="toggle-source"
             aria-pressed={showSource}
-            onClick={() => setShowSource((prev) => !prev)}
+            onClick={(e) => {
+              e.stopPropagation()
+              setShowSource((prev) => !prev)
+            }}
           >
             {showSource ? t('artifact.card.hideSource') : t('artifact.card.viewSource')}
           </button>

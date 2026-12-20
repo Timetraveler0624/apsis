@@ -549,6 +549,9 @@ export function createArtifactsController(
       entries: scanned.entries,
       store,
       navigationParams: tabInfo?.tab?.navigation?.params,
+      ...(typeof tabInfo?.tab?.navigation?.revision === 'number'
+        ? { navigationRevision: tabInfo.tab.navigation.revision }
+        : {}),
       t,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       ...(options.mermaidApi ? { mermaidApi: options.mermaidApi } : {}),

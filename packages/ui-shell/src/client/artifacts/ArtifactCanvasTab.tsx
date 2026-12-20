@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
 import type { ShellTranslate } from '../i18n.js'
@@ -44,12 +45,14 @@ export interface ArtifactCanvasTabProps {
   readonly entries: readonly ArtifactEntry[]
   readonly store: ArtifactStore
   readonly navigationParams?: Readonly<Record<string, unknown>>
+  readonly navigationRevision?: number
   readonly t: ShellTranslate
   readonly fetchImpl?: typeof fetch
   readonly mermaidApi?: MermaidApiLike
 }
 
 type CanvasViewMode = 'preview' | 'source'
+type CanvasBackdropMode = 'theme' | 'light'
 
 type SaveBannerState =
   | null
@@ -60,6 +63,79 @@ interface GlassSelectOption {
   readonly label: string
 }
 
+const VIEWPORT_TARGET_WIDTH: Readonly<Record<'tablet' | 'mobile', number>> = {
+  tablet: 768,
+  mobile: 390,
+}
+
+const STAGE_HORIZONTAL_GUTTER = 24
+const MIN_DIAGRAM_ZOOM = 50
+const MAX_DIAGRAM_ZOOM = 200
+const DIAGRAM_ZOOM_STEP = 25
+
+function resolveLightCanvasBackdropColor(): string {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function' || !document.body) {
+    return 'Canvas'
+  }
+  const probe = document.createElement('div')
+  probe.style.colorScheme = 'light'
+  probe.style.backgroundColor = 'Canvas'
+  probe.style.position = 'fixed'
+  probe.style.visibility = 'hidden'
+  probe.style.pointerEvents = 'none'
+  document.body.appendChild(probe)
+  try {
+    const resolved = getComputedStyle(probe).backgroundColor
+    return resolved && !resolved.endsWith(', 0)') && resolved !== 'transparent' ? resolved : 'Canvas'
+  } finally {
+    probe.remove()
+  }
+}
+
+const SUN_MOON_ICON = (
+  <svg
+    className={css.btnIcon}
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <circle cx="8" cy="8" r="3" />
+    <path d="M8 2.25v1.25M8 12.5v1.25M2.25 8H3.5M12.5 8h1.25M3.93 3.93l.89.89M11.18 11.18l.89.89M12.07 3.93l-.89.89M4.82 11.18l-.89.89" />
+  </svg>
+)
+
+const MOON_ICON = (
+  <svg
+    className={css.btnIcon}
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M12.75 9.65A5.25 5.25 0 0 1 6.35 3.25a5.25 5.25 0 1 0 6.4 6.4Z" />
+  </svg>
+)
+
+const MORE_ICON = (
+  <svg
+    className={css.btnIcon}
+    viewBox="0 0 16 16"
+    fill="currentColor"
+    aria-hidden="true"
+  >
+    <circle cx="3.5" cy="8" r="1.15" />
+    <circle cx="8" cy="8" r="1.15" />
+    <circle cx="12.5" cy="8" r="1.15" />
+  </svg>
+)
+
 function GlassArtifactSelect({
   ariaLabel,
   dataSelectKind,
@@ -67,6 +143,7 @@ function GlassArtifactSelect({
   options,
   onChange,
   compact = false,
+  align = 'left',
 }: {
   readonly ariaLabel: string
   readonly dataSelectKind: 'group' | 'version'
@@ -74,9 +151,22 @@ function GlassArtifactSelect({
   readonly options: readonly GlassSelectOption[]
   readonly onChange: (nextValue: string) => void
   readonly compact?: boolean
+  readonly align?: 'left' | 'right'
 }): ReactNode {
   const [open, setOpen] = useState(false)
+  const [focusedIndex, setFocusedIndex] = useState(0)
   const wrapRef = useRef<HTMLDivElement | null>(null)
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
+
+  const activeIndex = Math.max(
+    0,
+    options.findIndex((opt) => opt.value === value),
+  )
+
+  useEffect(() => {
+    if (!open) return
+    setFocusedIndex(activeIndex)
+  }, [open, activeIndex])
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
@@ -113,6 +203,52 @@ function GlassArtifactSelect({
     }
   }, [open])
 
+  const moveFocus = useCallback(
+    (nextIdx: number) => {
+      if (options.length === 0) return
+      const clamped = ((nextIdx % options.length) + options.length) % options.length
+      setFocusedIndex(clamped)
+      optionRefs.current[clamped]?.focus()
+    },
+    [options.length],
+  )
+
+  const handleTriggerKeyDown = (ev: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault()
+      if (!open) {
+        setOpen(true)
+        return
+      }
+      moveFocus(ev.key === 'ArrowDown' ? focusedIndex + 1 : focusedIndex - 1)
+    } else if (ev.key === 'Home' && open) {
+      ev.preventDefault()
+      moveFocus(0)
+    } else if (ev.key === 'End' && open) {
+      ev.preventDefault()
+      moveFocus(options.length - 1)
+    }
+  }
+
+  const handleMenuKeyDown = (ev: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (ev.key === 'ArrowDown') {
+      ev.preventDefault()
+      moveFocus(focusedIndex + 1)
+    } else if (ev.key === 'ArrowUp') {
+      ev.preventDefault()
+      moveFocus(focusedIndex - 1)
+    } else if (ev.key === 'Home') {
+      ev.preventDefault()
+      moveFocus(0)
+    } else if (ev.key === 'End') {
+      ev.preventDefault()
+      moveFocus(options.length - 1)
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault()
+      setOpen(false)
+    }
+  }
+
   const activeOption = options.find((opt) => opt.value === value) ?? options[0]
 
   return (
@@ -136,6 +272,7 @@ function GlassArtifactSelect({
         data-apsis-artifact-select={dataSelectKind}
         title={activeOption?.label}
         onClick={() => setOpen((prev) => !prev)}
+        onKeyDown={handleTriggerKeyDown}
       >
         <span className={css.selectValue}>{activeOption?.label ?? ''}</span>
         <svg
@@ -154,16 +291,20 @@ function GlassArtifactSelect({
 
       {open ? (
         <div
-          className={css.selectMenu}
+          className={align === 'right' ? `${css.selectMenu} ${css.selectMenuRight}` : css.selectMenu}
           role="listbox"
           aria-label={ariaLabel}
           data-apsis-artifact-menu={dataSelectKind}
+          onKeyDown={handleMenuKeyDown}
         >
-          {options.map((opt) => {
+          {options.map((opt, idx) => {
             const selected = opt.value === value
             return (
               <button
                 key={opt.value}
+                ref={(el) => {
+                  optionRefs.current[idx] = el
+                }}
                 type="button"
                 role="option"
                 aria-selected={selected}
@@ -191,6 +332,7 @@ export function ArtifactCanvasTab({
   entries,
   store,
   navigationParams,
+  navigationRevision,
   t,
   fetchImpl,
   mermaidApi,
@@ -200,12 +342,21 @@ export function ArtifactCanvasTab({
 
   const [viewMode, setViewMode] = useState<CanvasViewMode>('preview')
   const [viewport, setViewport] = useState<ArtifactViewportPreset>('desktop')
+  const [backdrop, setBackdrop] = useState<CanvasBackdropMode>('theme')
+  const [zoomPercent, setZoomPercent] = useState<number>(100)
   const [copied, setCopied] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
   const [saveOpen, setSaveOpen] = useState(false)
   const [savePath, setSavePath] = useState('')
   const [saving, setSaving] = useState(false)
   const [saveBanner, setSaveBanner] = useState<SaveBannerState>(null)
   const [exportBusy, setExportBusy] = useState(false)
+  const [runtimeRetrySeq, setRuntimeRetrySeq] = useState(0)
+  const [themeTick, setThemeTick] = useState(0)
+  const [stageWidth, setStageWidth] = useState(0)
+
+  const moreWrapRef = useRef<HTMLDivElement | null>(null)
+  const stageRef = useRef<HTMLDivElement | null>(null)
 
   const [runtimeState, setRuntimeState] = useState<{
     readonly kind: string | null
@@ -213,6 +364,73 @@ export function ArtifactCanvasTab({
     readonly error: string | null
     readonly bundle: ArtifactRuntimeBundle
   }>({ kind: null, loading: false, error: null, bundle: {} })
+
+  // Observe live Apsis theme changes (`data-apsis-theme`) so sandboxed previews repaint immediately.
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver !== 'function') return
+    const target =
+      document.querySelector('[data-apsis-root-shell]') ??
+      document.querySelector('[data-apsis-theme]') ??
+      document.documentElement
+    if (!target) return
+    const observer = new MutationObserver(() => {
+      setThemeTick((tick) => tick + 1)
+    })
+    observer.observe(target, { attributes: true, attributeFilter: ['data-apsis-theme', 'class'] })
+    return () => {
+      observer.disconnect()
+    }
+  }, [])
+
+  // Close the compact `More` menu on outside pointerdown, Escape, or iframe focus blur.
+  useEffect(() => {
+    if (!moreOpen || typeof document === 'undefined') return
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null
+      if (moreWrapRef.current && target && !moreWrapRef.current.contains(target)) {
+        setMoreOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setMoreOpen(false)
+    }
+    const onBlur = () => setMoreOpen(false)
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    const canListenWindow =
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function' &&
+      typeof window.removeEventListener === 'function'
+    if (canListenWindow) {
+      window.addEventListener('blur', onBlur)
+    }
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+      if (canListenWindow) {
+        window.removeEventListener('blur', onBlur)
+      }
+    }
+  }, [moreOpen])
+
+  // Track stage width so 768px / 390px viewport presets scale proportionally inside narrow rightbars.
+  useEffect(() => {
+    const el = stageRef.current
+    if (!el) return
+    const measure = () => {
+      const w = el.clientWidth
+      if (Number.isFinite(w) && w > 0) {
+        setStageWidth((prev) => (prev === w ? prev : w))
+      }
+    }
+    measure()
+    if (typeof ResizeObserver !== 'function') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+    }
+  }, [viewMode, viewport, runtimeState.loading, runtimeState.error])
 
   // Sync incoming navigation params (`openTab('apsis-artifact', { params })`) into selection store.
   const navArtifactId =
@@ -230,7 +448,7 @@ export function ArtifactCanvasTab({
       ...(navGroupKey ? { groupKey: navGroupKey } : {}),
     })
     setViewMode('preview')
-  }, [store, sessionKey, navArtifactId, navFingerprint, navGroupKey])
+  }, [store, sessionKey, navArtifactId, navFingerprint, navGroupKey, navigationRevision])
 
   const selection = storeSnap.selectionBySession[sessionKey]
 
@@ -267,6 +485,7 @@ export function ArtifactCanvasTab({
     if (!activeEntry) return
     setSavePath(activeEntry.filename)
     setSaveBanner(null)
+    setZoomPercent(100)
   }, [activeEntry?.id, activeEntry?.filename])
 
   // Lazily load offline runtimes only for `mermaid` and `react` artifacts.
@@ -283,7 +502,7 @@ export function ArtifactCanvasTab({
 
     let cancelled = false
     setRuntimeState((prev) =>
-      prev.kind === activeKind && !prev.error && Object.keys(prev.bundle).length > 0
+      prev.kind === activeKind && !prev.error && Object.keys(prev.bundle).length > 0 && runtimeRetrySeq === 0
         ? prev
         : { kind: activeKind, loading: true, error: null, bundle: {} },
     )
@@ -307,7 +526,7 @@ export function ArtifactCanvasTab({
     return () => {
       cancelled = true
     }
-  }, [activeKind, fetchImpl])
+  }, [activeKind, fetchImpl, runtimeRetrySeq])
 
   // Per-session, per-artifact external HTTPS opt-in (STRICTLY false by default).
   const allowExternal = activeEntry
@@ -315,6 +534,7 @@ export function ArtifactCanvasTab({
     : false
 
   const srcDoc = useMemo(() => {
+    void themeTick
     if (!activeEntry) return ''
     if (
       (activeEntry.kind === 'mermaid' || activeEntry.kind === 'react') &&
@@ -329,8 +549,9 @@ export function ArtifactCanvasTab({
       allowExternal,
       runtimes: runtimeState.bundle,
       palette: readActiveApsisThemePalette(),
+      backdrop,
     })
-  }, [activeEntry, allowExternal, runtimeState])
+  }, [activeEntry, allowExternal, runtimeState, backdrop, themeTick])
 
   const handleSelectGroup = useCallback(
     (nextGroupKey: string) => {
@@ -379,16 +600,17 @@ export function ArtifactCanvasTab({
     if (activeEntry.kind === 'svg') return activeEntry.code
     if (activeEntry.kind === 'mermaid') {
       const result = await preflightRenderMermaid(activeEntry.code, {
-        theme: 'dark',
+        theme: backdrop === 'light' ? 'default' : 'dark',
         ...(mermaidApi ? { mermaidApi } : {}),
       })
       return result.ok ? result.svg : null
     }
     return null
-  }, [activeEntry, mermaidApi])
+  }, [activeEntry, backdrop, mermaidApi])
 
   const handleExportSvg = useCallback(async () => {
     if (!activeEntry || exportBusy) return
+    setMoreOpen(false)
     setExportBusy(true)
     try {
       const svg = await resolveSvgForExport()
@@ -406,6 +628,7 @@ export function ArtifactCanvasTab({
 
   const handleExportPng = useCallback(async () => {
     if (!activeEntry || exportBusy) return
+    setMoreOpen(false)
     setExportBusy(true)
     try {
       const svg = await resolveSvgForExport()
@@ -413,16 +636,21 @@ export function ArtifactCanvasTab({
         setSaveBanner({ tone: 'error', message: t('artifact.canvas.exportError') })
         return
       }
-      await exportSvgAsPngDownload(svg, activeEntry.filename)
+      const bg =
+        backdrop === 'light'
+          ? resolveLightCanvasBackdropColor()
+          : readActiveApsisThemePalette().canvas
+      await exportSvgAsPngDownload(svg, activeEntry.filename, 2, { backgroundColor: bg })
     } catch {
       setSaveBanner({ tone: 'error', message: t('artifact.canvas.exportError') })
     } finally {
       setExportBusy(false)
     }
-  }, [activeEntry, exportBusy, resolveSvgForExport, t])
+  }, [activeEntry, backdrop, exportBusy, resolveSvgForExport, t])
 
   const handleExportHtml = useCallback(() => {
     if (!activeEntry) return
+    setMoreOpen(false)
     const htmlPayload =
       activeEntry.kind === 'html'
         ? activeEntry.code
@@ -434,9 +662,10 @@ export function ArtifactCanvasTab({
             allowExternal,
             runtimes: runtimeState.bundle,
             palette: readActiveApsisThemePalette(),
+            backdrop,
           })
     exportHtmlDownload(htmlPayload, activeEntry.filename)
-  }, [activeEntry, srcDoc, allowExternal, runtimeState.bundle])
+  }, [activeEntry, srcDoc, allowExternal, runtimeState.bundle, backdrop])
 
   const handleConfirmSave = useCallback(async () => {
     if (!activeEntry || saving) return
@@ -486,7 +715,8 @@ export function ArtifactCanvasTab({
     )
   }
 
-  const canExportSvgPng = activeEntry.kind === 'svg' || activeEntry.kind === 'mermaid'
+  const isDiagramKind = activeEntry.kind === 'svg' || activeEntry.kind === 'mermaid'
+  const canExportSvgPng = isDiagramKind
   const groupOptions: readonly GlassSelectOption[] = groups.map((group) => ({
     value: group.groupKey,
     label: group.title,
@@ -496,6 +726,33 @@ export function ArtifactCanvasTab({
     label: t('artifact.card.versionBadge', { version: ver.version }),
   }))
 
+  // Compute proportional viewport scale so 768px/390px frames genuinely reflect target layout width
+  // even inside a 360px-420px right sidebar.
+  const effectiveViewportScale = (() => {
+    if (isDiagramKind || viewport === 'desktop') return 1
+    const targetW = VIEWPORT_TARGET_WIDTH[viewport]
+    if (stageWidth <= 0) return 1
+    const availW = Math.max(160, stageWidth - STAGE_HORIZONTAL_GUTTER)
+    return availW < targetW ? Math.max(0.32, availW / targetW) : 1
+  })()
+
+  const diagramZoomScale = isDiagramKind ? zoomPercent / 100 : 1
+  const frameScaleStyle =
+    !isDiagramKind && effectiveViewportScale < 0.999
+      ? {
+          transform: `scale(${effectiveViewportScale.toFixed(4)})`,
+          transformOrigin: 'top center',
+          height: `${(100 / effectiveViewportScale).toFixed(2)}%`,
+        }
+      : isDiagramKind && zoomPercent !== 100
+        ? {
+            transform: `scale(${diagramZoomScale.toFixed(2)})`,
+            transformOrigin: 'top left',
+            width: `${(100 / diagramZoomScale).toFixed(2)}%`,
+            height: `${(100 / diagramZoomScale).toFixed(2)}%`,
+          }
+        : undefined
+
   return (
     <div
       className={css.root}
@@ -504,6 +761,7 @@ export function ArtifactCanvasTab({
       data-artifact-id={activeEntry.id}
     >
       <div className={css.toolbar} data-apsis-artifact-toolbar="true">
+        {/* Row 1: Artifact selector + version selector + Preview/Source switch */}
         <div className={css.toolbarRow}>
           <div className={css.toolbarLead}>
             {groups.length > 1 ? (
@@ -528,6 +786,7 @@ export function ArtifactCanvasTab({
                 options={versionOptions}
                 onChange={handleSelectVersion}
                 compact
+                align="right"
               />
             ) : (
               <span className={css.versionPill}>
@@ -558,92 +817,108 @@ export function ArtifactCanvasTab({
           </div>
         </div>
 
+        {/* Row 2 (strictly single-line): Viewport or Diagram Zoom on left; Backdrop + Copy + More menu on right */}
         <div className={css.toolbarSubRow}>
           {viewMode === 'preview' ? (
-            <div className={css.segmented} role="group">
-              <button
-                type="button"
-                className={css.segBtn}
-                aria-pressed={viewport === 'desktop'}
-                data-apsis-artifact-viewport="desktop"
-                onClick={() => setViewport('desktop')}
-              >
-                {t('artifact.canvas.viewportDesktop')}
-              </button>
-              <button
-                type="button"
-                className={css.segBtn}
-                aria-pressed={viewport === 'tablet'}
-                data-apsis-artifact-viewport="tablet"
-                onClick={() => setViewport('tablet')}
-              >
-                {t('artifact.canvas.viewportTablet')}
-              </button>
-              <button
-                type="button"
-                className={css.segBtn}
-                aria-pressed={viewport === 'mobile'}
-                data-apsis-artifact-viewport="mobile"
-                onClick={() => setViewport('mobile')}
-              >
-                {t('artifact.canvas.viewportMobile')}
-              </button>
-            </div>
+            isDiagramKind ? (
+              <div className={css.segmented} role="group" data-apsis-artifact-zoom="true">
+                <button
+                  type="button"
+                  className={css.segBtn}
+                  disabled={zoomPercent <= MIN_DIAGRAM_ZOOM}
+                  aria-label={t('artifact.canvas.zoomOut')}
+                  title={t('artifact.canvas.zoomOut')}
+                  data-apsis-artifact-zoom-action="out"
+                  onClick={() =>
+                    setZoomPercent((prev) => Math.max(MIN_DIAGRAM_ZOOM, prev - DIAGRAM_ZOOM_STEP))
+                  }
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className={css.segBtn}
+                  aria-label={t('artifact.canvas.zoomFit')}
+                  title={t('artifact.canvas.zoomFit')}
+                  data-apsis-artifact-zoom-action="fit"
+                  onClick={() => setZoomPercent(100)}
+                >
+                  {zoomPercent === 100 ? t('artifact.canvas.zoomFit') : `${String(zoomPercent)}%`}
+                </button>
+                <button
+                  type="button"
+                  className={css.segBtn}
+                  disabled={zoomPercent >= MAX_DIAGRAM_ZOOM}
+                  aria-label={t('artifact.canvas.zoomIn')}
+                  title={t('artifact.canvas.zoomIn')}
+                  data-apsis-artifact-zoom-action="in"
+                  onClick={() =>
+                    setZoomPercent((prev) => Math.min(MAX_DIAGRAM_ZOOM, prev + DIAGRAM_ZOOM_STEP))
+                  }
+                >
+                  +
+                </button>
+              </div>
+            ) : (
+              <div className={css.segmented} role="group">
+                <button
+                  type="button"
+                  className={css.segBtn}
+                  aria-pressed={viewport === 'desktop'}
+                  title={t('artifact.canvas.viewportDesktop')}
+                  data-apsis-artifact-viewport="desktop"
+                  onClick={() => setViewport('desktop')}
+                >
+                  {t('artifact.canvas.viewportDesktop')}
+                </button>
+                <button
+                  type="button"
+                  className={css.segBtn}
+                  aria-pressed={viewport === 'tablet'}
+                  title={t('artifact.canvas.viewportTablet')}
+                  data-apsis-artifact-viewport="tablet"
+                  onClick={() => setViewport('tablet')}
+                >
+                  {t('artifact.canvas.viewportTabletShort')}
+                </button>
+                <button
+                  type="button"
+                  className={css.segBtn}
+                  aria-pressed={viewport === 'mobile'}
+                  title={t('artifact.canvas.viewportMobile')}
+                  data-apsis-artifact-viewport="mobile"
+                  onClick={() => setViewport('mobile')}
+                >
+                  {t('artifact.canvas.viewportMobileShort')}
+                </button>
+              </div>
+            )
           ) : (
             <span className={css.subRowSpacer} />
           )}
 
           <div className={css.toolbarActions}>
-            <button
-              type="button"
-              className={allowExternal ? `${css.toolBtn} ${css.toolBtnWarn}` : css.toolBtn}
-              aria-pressed={allowExternal}
-              title={
-                allowExternal
-                  ? t('artifact.canvas.externalTooltipOn')
-                  : t('artifact.canvas.externalTooltipOff')
-              }
-              data-apsis-artifact-external={allowExternal ? 'on' : 'off'}
-              onClick={handleToggleExternal}
-            >
-              {allowExternal ? t('artifact.canvas.externalOn') : t('artifact.canvas.externalOff')}
-            </button>
-
-            {canExportSvgPng ? (
-              <>
-                <button
-                  type="button"
-                  className={css.toolBtn}
-                  disabled={exportBusy}
-                  data-apsis-artifact-export="svg"
-                  onClick={() => {
-                    void handleExportSvg()
-                  }}
-                >
-                  {t('artifact.canvas.exportSvg')}
-                </button>
-                <button
-                  type="button"
-                  className={css.toolBtn}
-                  disabled={exportBusy}
-                  data-apsis-artifact-export="png"
-                  onClick={() => {
-                    void handleExportPng()
-                  }}
-                >
-                  {t('artifact.canvas.exportPng')}
-                </button>
-              </>
-            ) : (
+            {viewMode === 'preview' ? (
               <button
                 type="button"
-                className={css.toolBtn}
-                data-apsis-artifact-export="html"
-                onClick={handleExportHtml}
+                className={css.toolIconBtn}
+                aria-pressed={backdrop === 'light'}
+                aria-label={
+                  backdrop === 'light'
+                    ? t('artifact.canvas.backdropDark')
+                    : t('artifact.canvas.backdropLight')
+                }
+                title={
+                  backdrop === 'light'
+                    ? t('artifact.canvas.backdropDark')
+                    : t('artifact.canvas.backdropLight')
+                }
+                data-apsis-artifact-backdrop={backdrop}
+                onClick={() => setBackdrop((prev) => (prev === 'theme' ? 'light' : 'theme'))}
               >
-                {t('artifact.canvas.exportHtml')}
+                {backdrop === 'light' ? MOON_ICON : SUN_MOON_ICON}
               </button>
-            )}
+            ) : null}
 
             <button
               type="button"
@@ -656,15 +931,111 @@ export function ArtifactCanvasTab({
               {copied ? t('artifact.canvas.copied') : t('artifact.canvas.copySource')}
             </button>
 
-            <button
-              type="button"
-              className={css.toolBtn}
-              aria-expanded={saveOpen}
-              data-apsis-artifact-save-toggle="true"
-              onClick={() => setSaveOpen((prev) => !prev)}
-            >
-              {t('artifact.canvas.saveWorkspace')}
-            </button>
+            <div ref={moreWrapRef} className={css.moreWrap}>
+              <button
+                type="button"
+                className={allowExternal ? `${css.toolIconBtn} ${css.toolBtnWarn}` : css.toolIconBtn}
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                aria-label={t('artifact.canvas.moreActions')}
+                title={
+                  allowExternal
+                    ? `${t('artifact.canvas.moreActions')} · ${t('artifact.canvas.externalOn')}`
+                    : t('artifact.canvas.moreActions')
+                }
+                data-apsis-artifact-more-toggle="true"
+                onClick={() => setMoreOpen((prev) => !prev)}
+              >
+                {MORE_ICON}
+                {allowExternal ? <span className={css.warnDot} aria-hidden="true" /> : null}
+              </button>
+
+              {moreOpen ? (
+                <div
+                  className={`${css.selectMenu} ${css.selectMenuRight}`}
+                  role="menu"
+                  aria-label={t('artifact.canvas.moreActions')}
+                  data-apsis-artifact-more-menu="true"
+                >
+                  {canExportSvgPng ? (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={css.selectOption}
+                        disabled={exportBusy}
+                        data-apsis-artifact-export="svg"
+                        onClick={() => {
+                          void handleExportSvg()
+                        }}
+                      >
+                        <span className={css.selectOptionLabel}>{t('artifact.canvas.exportSvg')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={css.selectOption}
+                        disabled={exportBusy}
+                        data-apsis-artifact-export="png"
+                        onClick={() => {
+                          void handleExportPng()
+                        }}
+                      >
+                        <span className={css.selectOptionLabel}>{t('artifact.canvas.exportPng')}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={css.selectOption}
+                      data-apsis-artifact-export="html"
+                      onClick={handleExportHtml}
+                    >
+                      <span className={css.selectOptionLabel}>{t('artifact.canvas.exportHtml')}</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={css.selectOption}
+                    aria-expanded={saveOpen}
+                    data-apsis-artifact-save-toggle="true"
+                    onClick={() => {
+                      setMoreOpen(false)
+                      setSaveOpen((prev) => !prev)
+                    }}
+                  >
+                    <span className={css.selectOptionLabel}>{t('artifact.canvas.saveWorkspace')}</span>
+                  </button>
+
+                  <div className={css.menuDivider} role="separator" />
+
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={allowExternal}
+                    className={allowExternal ? `${css.selectOption} ${css.selectOptionWarn}` : css.selectOption}
+                    title={
+                      allowExternal
+                        ? t('artifact.canvas.externalTooltipOn')
+                        : t('artifact.canvas.externalTooltipOff')
+                    }
+                    data-apsis-artifact-external={allowExternal ? 'on' : 'off'}
+                    onClick={() => {
+                      handleToggleExternal()
+                      setMoreOpen(false)
+                    }}
+                  >
+                    <span className={css.selectDot} aria-hidden="true" />
+                    <span className={css.selectOptionLabel}>
+                      {allowExternal ? t('artifact.canvas.externalOn') : t('artifact.canvas.externalOff')}
+                    </span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
         </div>
       </div>
@@ -722,6 +1093,16 @@ export function ArtifactCanvasTab({
           data-apsis-artifact-status={saveBanner.tone}
         >
           <span>{saveBanner.message}</span>
+          <button
+            type="button"
+            className={css.statusDismissBtn}
+            aria-label={t('artifact.canvas.dismissStatus')}
+            title={t('artifact.canvas.dismissStatus')}
+            data-apsis-artifact-status-dismiss="true"
+            onClick={() => setSaveBanner(null)}
+          >
+            ×
+          </button>
         </div>
       ) : null}
 
@@ -738,10 +1119,29 @@ export function ArtifactCanvasTab({
           <p className={css.emptyTitle}>
             {t('artifact.canvas.runtimeError', { message: runtimeState.error })}
           </p>
+          <button
+            type="button"
+            className={css.toolBtn}
+            data-apsis-artifact-runtime-retry="true"
+            onClick={() => setRuntimeRetrySeq((seq) => seq + 1)}
+          >
+            {t('artifact.canvas.retryRuntime')}
+          </button>
         </div>
       ) : (
-        <div className={css.stage} data-viewport={viewport} data-apsis-artifact-stage="true">
-          <div className={css.frameWrap}>
+        <div
+          ref={stageRef}
+          className={css.stage}
+          data-viewport={isDiagramKind ? 'desktop' : viewport}
+          data-backdrop={backdrop}
+          data-apsis-artifact-stage="true"
+        >
+          <div
+            className={
+              effectiveViewportScale < 0.999 ? `${css.frameWrap} ${css.frameWrapScaled}` : css.frameWrap
+            }
+            style={frameScaleStyle}
+          >
             <iframe
               className={css.iframe}
               // SECURITY INVARIANT: NEVER add `allow-same-origin`.

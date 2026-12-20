@@ -11,9 +11,15 @@
   border-radius: var(--apsis-artifact-card-radius);
   background: var(--apsis-artifact-card-fill);
   box-shadow: var(--apsis-artifact-card-ring);
+  cursor: pointer;
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.card:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
 }
 
 .card:hover {

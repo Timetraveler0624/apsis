@@ -6,6 +6,7 @@ import {
   sanitizeMermaidSvgForHost,
   type MermaidApiLike,
 } from './runtime-loader.js'
+import { readActiveApsisThemePalette } from './sandbox-builder.js'
 import { deriveArtifactFilename, deriveArtifactTitle } from './scanner.js'
 import css from './MermaidInlineBlock.module.css'
 
@@ -85,7 +86,10 @@ export function MermaidInlineBlock({
     if (renderState.status !== 'ready' || exportingPng) return
     setExportingPng(true)
     try {
-      await exportSvgAsPngDownload(renderState.svg, filename)
+      const palette = readActiveApsisThemePalette()
+      await exportSvgAsPngDownload(renderState.svg, filename, 2, {
+        backgroundColor: palette.canvas,
+      })
     } catch {
       // Quietly recover without crashing the message view.
     } finally {

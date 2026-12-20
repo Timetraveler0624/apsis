@@ -434,6 +434,19 @@
   background: var(--apsis-artifact-stage-bg);
 }
 
+/* When diagrams zoom past 100%, align flex start + auto-margin sizer so left/top scroll bounds never clip. */
+.stageZoomed {
+  justify-content: flex-start;
+  align-items: flex-start;
+}
+
+.scaleBox {
+  position: relative;
+  flex: none;
+  margin: auto;
+  overflow: hidden;
+}
+
 .stage[data-viewport='tablet'],
 .stage[data-viewport='mobile'] {
   padding: var(--apsis-artifact-stage-pad);
@@ -450,6 +463,11 @@
 }
 
 .stage[data-backdrop='light'] .frameWrap {
+  color-scheme: light;
+  background: Canvas;
+}
+
+.stage[data-backdrop='light'] .iframe {
   color-scheme: light;
   background: Canvas;
 }

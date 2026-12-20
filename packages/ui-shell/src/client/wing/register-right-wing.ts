@@ -16,6 +16,7 @@ import {
   type ShellTranslate,
 } from '../i18n.js'
 import {
+  classifyApsisPresetModeKind,
   createApsisStoreHooks,
   lookupBySessionId,
   normalizeApsisSessionId,
@@ -27,6 +28,7 @@ import {
   type ApsisSessionMemoryItemLike,
   type ApsisSessionOpeningMemoryLike,
 } from '../chat/apsis-stores.js'
+import { isDailyChatSession } from '../navigation/session-model.js'
 import {
   buildArtifactFingerprint,
   normalizeArtifactSessionKey,
@@ -191,7 +193,12 @@ export interface RightWingSlotRegistryLike {
     component: (props: never) => ReactNode,
   ): () => void
   inject?(slotName: string, callback: () => () => void): () => void
-  entriesOfSlot?(slotName: string): readonly { readonly options?: { readonly key?: string } }[]
+  entriesOfSlot?(
+    slotName: string,
+  ): readonly {
+    readonly id?: string
+    readonly options?: { readonly key?: string; readonly id?: string }
+  }[]
 }
 
 export interface RightWingContextLike extends ApsisServiceLookupLike {
@@ -1895,15 +1902,23 @@ export function createRightWingController(
 
   // Stage 2b: Replace native DSH Guide body with Apsis crystal-glass launcher (with native Terminal
   // multi-shell picker via `ctx.webTerminals`, yielding cleanly to DSH `GuideBody` if any unknown
-  // third-party provider registers `sidebar.right.tab.guide.entry`, while intentionally omitting
-  // duplicate plugin-market `guide.actions` because the left rail already hosts Workshop).
+  // third-party provider registers `sidebar.right.tab.guide.entry` or `sidebar.right.tab.guide.actions`,
+  // while explicitly excluding DSH's built-in `entry-customization` action because the left rail already hosts Workshop).
   const BUILTIN_TERMINAL_GUIDE_PROVIDER_ID = '@deepseek-ai/dsh-client-ui-sidebar-terminal'
+  const BUILTIN_DUPLICATE_GUIDE_ACTION_IDS = new Set(['entry-customization'])
   const shouldUseApsisGuide = (): boolean => {
     try {
       const customEntries = ctx.slots.entriesOfSlot?.('sidebar.right.tab.guide.entry') ?? []
       for (const entry of customEntries) {
         const providerKey = entry?.options?.key
         if (providerKey && providerKey !== BUILTIN_TERMINAL_GUIDE_PROVIDER_ID) {
+          return false
+        }
+      }
+      const customActions = ctx.slots.entriesOfSlot?.('sidebar.right.tab.guide.actions') ?? []
+      for (const entry of customActions) {
+        const actionId = entry?.options?.id ?? entry?.id ?? entry?.options?.key
+        if (!actionId || !BUILTIN_DUPLICATE_GUIDE_ACTION_IDS.has(actionId)) {
           return false
         }
       }
@@ -1960,41 +1975,181 @@ export function createRightWingController(
       return new Set()
     }, [activeSessionId, tabInfo])
 
-    const hasWorkspace = useMemo<boolean>(() => {
-      if (!activeSessionId || typeof ctx.get !== 'function') return true
+    const sessionsListObs = useMemo(() => {
+      if (typeof ctx.get !== 'function') return undefined
       try {
-        const sessionsSvc = ctx.get('sessions') as
+        const svc = ctx.get('sessions') as
           | {
-              readonly list?: {
-                getSnapshot?(): {
-                  readonly byId?: Readonly<
-                    Record<
-                      string,
-                      | {
-                          readonly cwd?: string
-                          readonly workspaceId?: string
-                        }
-                      | undefined
-                    >
+              readonly list?: HostObservable<{
+                readonly byId?: Readonly<
+                  Record<
+                    string,
+                    | {
+                        readonly id?: string
+                        readonly blank?: boolean
+                        readonly cwd?: string
+                        readonly projectionValues?: { readonly agentPreset?: string | null }
+                      }
+                    | undefined
                   >
-                }
-              }
+                >
+              }>
             }
           | undefined
-        const summary = sessionsSvc?.list?.getSnapshot?.()?.byId?.[activeSessionId]
-        if (!summary) return true
-        const cwd = typeof summary.cwd === 'string' ? summary.cwd.trim() : ''
-        const wsId = typeof summary.workspaceId === 'string' ? summary.workspaceId.trim() : ''
-        if (!cwd && !wsId) return false
-        // Daily Chat spaces live inside `.apsis-daily-chat` / `__daily__` without a user project folder.
-        if (wsId === '__daily__' || /(?:^|[\\/])\.apsis-daily-chat(?:[\\/]|$)/i.test(cwd)) {
-          return false
-        }
-        return true
+        return svc?.list
       } catch {
-        return true
+        return undefined
       }
-    }, [activeSessionId])
+    }, [])
+
+    const workspacesListObs = useMemo(() => {
+      if (typeof ctx.get !== 'function') return undefined
+      try {
+        const svc = ctx.get('workspaces') as
+          | {
+              readonly list?: HostObservable<{
+                readonly items?: readonly {
+                  readonly workspaceId?: string
+                  readonly sessionIds?: readonly string[]
+                }[]
+              }>
+            }
+          | undefined
+        return svc?.list
+      } catch {
+        return undefined
+      }
+    }, [])
+
+    const shortcutsCatalogObs = useMemo(() => {
+      if (typeof ctx.get !== 'function') return undefined
+      try {
+        const svc = ctx.get('shortcuts') as
+          | {
+              readonly catalog?: HostObservable<
+                readonly { readonly id?: string; readonly keys?: readonly string[] }[]
+              >
+            }
+          | undefined
+        return svc?.catalog
+      } catch {
+        return undefined
+      }
+    }, [])
+
+    const subscribeSessions = useCallback(
+      (cb: () => void) =>
+        sessionsListObs?.subscribe ? sessionsListObs.subscribe(cb) : () => {},
+      [sessionsListObs],
+    )
+    const getSessionsSnap = useCallback(
+      () => sessionsListObs?.getSnapshot?.(),
+      [sessionsListObs],
+    )
+    const sessionsSnap = useSyncExternalStore(subscribeSessions, getSessionsSnap, getSessionsSnap)
+
+    const subscribeWorkspaces = useCallback(
+      (cb: () => void) =>
+        workspacesListObs?.subscribe ? workspacesListObs.subscribe(cb) : () => {},
+      [workspacesListObs],
+    )
+    const getWorkspacesSnap = useCallback(
+      () => workspacesListObs?.getSnapshot?.(),
+      [workspacesListObs],
+    )
+    const workspacesSnap = useSyncExternalStore(
+      subscribeWorkspaces,
+      getWorkspacesSnap,
+      getWorkspacesSnap,
+    )
+
+    const subscribeShortcuts = useCallback(
+      (cb: () => void) =>
+        shortcutsCatalogObs?.subscribe ? shortcutsCatalogObs.subscribe(cb) : () => {},
+      [shortcutsCatalogObs],
+    )
+    const getShortcutsSnap = useCallback(
+      () => shortcutsCatalogObs?.getSnapshot?.(),
+      [shortcutsCatalogObs],
+    )
+    const shortcutsCatalog = useSyncExternalStore(
+      subscribeShortcuts,
+      getShortcutsSnap,
+      getShortcutsSnap,
+    )
+
+    const guideClients = readApsisClients(ctx)
+    const agentsStoreObs = guideClients.agentProfile?.store
+    const subscribeAgents = useCallback(
+      (cb: () => void) => (agentsStoreObs?.subscribe ? agentsStoreObs.subscribe(cb) : () => {}),
+      [agentsStoreObs],
+    )
+    const getAgentsSnap = useCallback(
+      () => agentsStoreObs?.getSnapshot?.() ?? null,
+      [agentsStoreObs],
+    )
+    const agentsSnap = useSyncExternalStore(subscribeAgents, getAgentsSnap, getAgentsSnap)
+
+    const shortcutHints = useMemo<Readonly<Record<string, string>> | undefined>(() => {
+      if (!shortcutsCatalog || !Array.isArray(shortcutsCatalog)) return undefined
+      const hints: Record<string, string> = {}
+      for (const item of shortcutsCatalog) {
+        if (!item || !Array.isArray(item.keys) || item.keys.length === 0) continue
+        const label = item.keys.join(' + ')
+        if (item.id === 'workspace.files') {
+          hints.files = label
+        } else if (item.id === 'terminal.new') {
+          hints.terminal = label
+        }
+      }
+      return hints
+    }, [shortcutsCatalog])
+
+    const hasWorkspace = useMemo<boolean>(() => {
+      if (!activeSessionId) return true
+      const targetNorm = normalizeApsisSessionId(activeSessionId)
+      const byId = sessionsSnap?.byId
+      const summary =
+        byId?.[activeSessionId] ??
+        (byId && targetNorm
+          ? Object.values(byId).find(
+              entry => entry?.id && normalizeApsisSessionId(entry.id) === targetNorm,
+            )
+          : undefined)
+
+      let matchedWorkspaceId: string | null = null
+      const wsItems = workspacesSnap?.items
+      if (Array.isArray(wsItems) && targetNorm) {
+        for (const ws of wsItems) {
+          if (!ws?.workspaceId || !Array.isArray(ws.sessionIds)) continue
+          if (ws.sessionIds.some((sid: string) => normalizeApsisSessionId(sid) === targetNorm)) {
+            matchedWorkspaceId = ws.workspaceId
+            break
+          }
+        }
+      }
+
+      const resolvedAgent = resolveSessionAgentView({
+        sessionId: activeSessionId,
+        sessionBlank: summary?.blank,
+        presetProjection: summary?.projectionValues?.agentPreset ?? null,
+        agentsSnapshot: agentsSnap,
+        memorySnapshot: null,
+      })
+      const modeKind =
+        resolvedAgent.modeKind ??
+        classifyApsisPresetModeKind(summary?.projectionValues?.agentPreset)
+
+      // When workspaces service is available, follow canonical `isDailyChatSession` directly.
+      if (Array.isArray(wsItems)) {
+        return !isDailyChatSession({ modeKind, workspaceId: matchedWorkspaceId })
+      }
+      if (modeKind === 'chat') return false
+      if (!summary) return true
+      const cwd = typeof summary.cwd === 'string' ? summary.cwd.trim() : ''
+      if (!cwd) return false
+      return !/(?:^|[\\/])\.apsis-daily-chat(?:[\\/]|$)/i.test(cwd)
+    }, [activeSessionId, sessionsSnap, workspacesSnap, agentsSnap])
 
     const handleOpenKind = useCallback(
       (kind: string) => {
@@ -2035,6 +2190,7 @@ export function createRightWingController(
       onOpenKind: handleOpenKind,
       hasWorkspace,
       openKinds,
+      ...(shortcutHints ? { shortcutHints } : {}),
       ...(terminalShells ? { terminalShells } : {}),
       t,
     })

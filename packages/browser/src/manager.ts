@@ -817,27 +817,48 @@ export class ApsisBrowserManager implements BrowserServiceApi {
             await this.ensureStarted({})
             this.touchActivity()
             const sid = this.requireActiveSession()
-            const hist = (await this.cdp!.send(
+            const client = this.cdp!
+            const hist = (await client.send(
               'Page.getNavigationHistory',
               {},
               { sessionId: sid },
-            )) as { readonly currentIndex?: number; readonly entries?: ReadonlyArray<{ readonly id: number }> }
+            )) as {
+              readonly currentIndex?: number
+              readonly entries?: ReadonlyArray<{ readonly id: number; readonly url?: string }>
+            }
             const entries = Array.isArray(hist?.entries) ? hist.entries : []
             const curIdx = typeof hist?.currentIndex === 'number' ? hist.currentIndex : -1
             const nextIdx = req.action === 'goBack' ? curIdx - 1 : curIdx + 1
             const targetEntry = nextIdx >= 0 && nextIdx < entries.length ? entries[nextIdx] : undefined
-            if (targetEntry) {
-              await this.cdp!.send(
+            if (!targetEntry) {
+              return {
+                ok: true,
+                snapshot: this.getSnapshot(),
+                detail: { moved: false },
+                summary:
+                  req.action === 'goBack'
+                    ? 'Already at the beginning of navigation history.'
+                    : 'Already at the end of navigation history.',
+              }
+            }
+            await this.runAndWaitForNavigation(client, sid, async () => {
+              await client.send(
                 'Page.navigateToHistoryEntry',
                 { entryId: targetEntry.id },
                 { sessionId: sid },
               )
-              await this.refreshActivePageMeta()
-              await this.captureAndBroadcastSingleFrame()
+            })
+            if (typeof targetEntry.url === 'string' && targetEntry.url) {
+              this.currentUrl = targetEntry.url
             }
+            await this.refreshTabsList().catch(() => undefined)
+            await this.refreshActivePageMeta().catch(() => undefined)
+            this.emitSnapshot()
+            await this.captureAndBroadcastSingleFrame()
             return {
               ok: true,
               snapshot: this.getSnapshot(),
+              detail: { moved: true, url: this.currentUrl },
               summary: req.action === 'goBack' ? 'Navigated back.' : 'Navigated forward.',
             }
           }
@@ -846,8 +867,13 @@ export class ApsisBrowserManager implements BrowserServiceApi {
             await this.ensureStarted({})
             this.touchActivity()
             const sid = this.requireActiveSession()
-            await this.cdp!.send('Page.reload', {}, { sessionId: sid })
-            await this.refreshActivePageMeta()
+            const client = this.cdp!
+            await this.runAndWaitForNavigation(client, sid, async () => {
+              await client.send('Page.reload', {}, { sessionId: sid })
+            })
+            await this.refreshTabsList().catch(() => undefined)
+            await this.refreshActivePageMeta().catch(() => undefined)
+            this.emitSnapshot()
             await this.captureAndBroadcastSingleFrame()
             return { ok: true, snapshot: this.getSnapshot(), summary: 'Reloaded active page.' }
           }
@@ -922,32 +948,52 @@ export class ApsisBrowserManager implements BrowserServiceApi {
             await this.enterHandoffInternal('human_input')
             this.touchActivity()
             const sid = this.requireActiveSession()
-            await this.cdp!.send(
-              'Input.dispatchMouseEvent',
-              { type: 'mouseMoved', x: req.fromX, y: req.fromY, button: 'none' },
-              { sessionId: sid },
-            )
-            await this.cdp!.send(
-              'Input.dispatchMouseEvent',
-              { type: 'mousePressed', x: req.fromX, y: req.fromY, button: 'left', clickCount: 1 },
-              { sessionId: sid },
-            )
-            const steps = 4
-            for (let step = 1; step <= steps; step += 1) {
-              const ratio = step / steps
-              const mx = Math.round(req.fromX + (req.toX - req.fromX) * ratio)
-              const my = Math.round(req.fromY + (req.toY - req.fromY) * ratio)
-              await this.cdp!.send(
+            const client = this.cdp!
+            let pressed = false
+            let lastX = req.fromX
+            let lastY = req.fromY
+            try {
+              await client.send(
                 'Input.dispatchMouseEvent',
-                { type: 'mouseMoved', x: mx, y: my, button: 'left', buttons: 1 },
+                { type: 'mouseMoved', x: req.fromX, y: req.fromY, button: 'none' },
                 { sessionId: sid },
               )
+              await client.send(
+                'Input.dispatchMouseEvent',
+                { type: 'mousePressed', x: req.fromX, y: req.fromY, button: 'left', clickCount: 1 },
+                { sessionId: sid },
+              )
+              pressed = true
+              const steps = 4
+              for (let step = 1; step <= steps; step += 1) {
+                const ratio = step / steps
+                const mx = Math.round(req.fromX + (req.toX - req.fromX) * ratio)
+                const my = Math.round(req.fromY + (req.toY - req.fromY) * ratio)
+                await client.send(
+                  'Input.dispatchMouseEvent',
+                  { type: 'mouseMoved', x: mx, y: my, button: 'left', buttons: 1 },
+                  { sessionId: sid },
+                )
+                lastX = mx
+                lastY = my
+              }
+              await client.send(
+                'Input.dispatchMouseEvent',
+                { type: 'mouseReleased', x: req.toX, y: req.toY, button: 'left', clickCount: 1 },
+                { sessionId: sid },
+              )
+              pressed = false
+            } finally {
+              if (pressed) {
+                await client
+                  .send(
+                    'Input.dispatchMouseEvent',
+                    { type: 'mouseReleased', x: lastX, y: lastY, button: 'left', clickCount: 1 },
+                    { sessionId: sid },
+                  )
+                  .catch(() => undefined)
+              }
             }
-            await this.cdp!.send(
-              'Input.dispatchMouseEvent',
-              { type: 'mouseReleased', x: req.toX, y: req.toY, button: 'left', clickCount: 1 },
-              { sessionId: sid },
-            )
             await this.refreshActivePageMeta()
             await this.captureAndBroadcastSingleFrame()
             return { ok: true, snapshot: this.getSnapshot(), summary: 'Dragged on viewport.' }
@@ -1782,6 +1828,35 @@ export class ApsisBrowserManager implements BrowserServiceApi {
         ? { ...t, url: this.currentUrl || t.url, title: this.currentTitle || t.title, active: true }
         : { ...t, active: false },
     )
+  }
+
+  private async runAndWaitForNavigation(
+    client: NonNullable<ApsisBrowserManager['cdp']>,
+    sid: string,
+    trigger: () => Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    let resolveNav: (() => void) | undefined
+    const navDone = new Promise<void>(r => {
+      resolveNav = r
+    })
+    const unsub = client.onEvent(ev => {
+      if (
+        ev.sessionId === sid &&
+        (ev.method === 'Page.loadEventFired' ||
+          ev.method === 'Page.domContentEventFired' ||
+          ev.method === 'Page.frameNavigated' ||
+          ev.method === 'Page.navigatedWithinDocument')
+      ) {
+        resolveNav?.()
+      }
+    })
+    try {
+      await trigger()
+      await Promise.race([navDone, sleepAbortable(2500, signal).catch(() => undefined)])
+    } finally {
+      unsub()
+    }
   }
 
   private async navigateActiveTab(normalizedUrl: string, signal?: AbortSignal): Promise<void> {

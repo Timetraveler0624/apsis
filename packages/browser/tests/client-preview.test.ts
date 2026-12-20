@@ -628,6 +628,12 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
       'https://www.bing.com/search?q=apsis%20browser%20guide',
     )
     expect(normalizeInputUrl('example.org')).toBe('https://example.org')
+    // P2-14: IDN, IPv6, intranet host:port, and explicit URL paths containing spaces navigate directly (not Bing)
+    expect(normalizeInputUrl('例子.中国')).toMatch(/^https:\/\/xn--/i)
+    expect(normalizeInputUrl('[2001:db8::1]:8080/path')).toBe('http://[2001:db8::1]:8080/path')
+    expect(normalizeInputUrl('intranet:8080/project')).toBe('http://intranet:8080/project')
+    expect(normalizeInputUrl('localhost:1234/a b')).toBe('http://localhost:1234/a%20b')
+    expect(normalizeInputUrl('v1.2')).toBe('https://www.bing.com/search?q=v1.2')
 
     // Error snapshot preserves error message without resetting status to idle
     const errSnap = makeSnapshot({ status: 'error', error: 'Chromium executable not found' })

@@ -23,10 +23,14 @@
     display: none;
   }
 
-  /* `/btw` branch isolation: hide inherited parent history divider, all preceding parent nodes, and Load-Earlier button while keeping KV cache intact. */
+  /* `/btw` branch isolation: hide inherited parent history divider & preceding parent nodes while keeping KV cache intact;
+     only hide `[data-chat-history]` once the fork divider is confirmed in DOM so long `/btw` branches can still load/retry their own earlier turns. */
   .root[data-apsis-btw-embedded='true'] :global([data-apsis-btw-inherited='true']),
-  .root[data-apsis-btw-embedded='true'] :global([data-chat-flow-kind='inherited-history']),
-  .root[data-apsis-btw-embedded='true'] :global([data-chat-history]) {
+  .root[data-apsis-btw-embedded='true'] :global([data-chat-flow-kind='inherited-history']) {
+    display: none !important;
+  }
+
+  .root[data-apsis-btw-embedded='true'][data-apsis-btw-reached-fork='true'] :global([data-chat-history]) {
     display: none !important;
   }
 

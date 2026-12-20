@@ -3765,3 +3765,29 @@ export function getBtwBranchesForParent(
     branch => !branch.promoted && normalizeApsisSessionId(branch.parentSessionId) === targetNorm,
   )
 }
+
+/**
+ * Returns true when `sessionId` is currently an unpromoted `/btw` side-question branch
+ * (defending against `^s_` prefix variance via both `hiddenSessionIds` and `branches`).
+ */
+export function isUnpromotedBtwBranchSession(
+  snapshot: ApsisBtwSnapshotLike | null | undefined,
+  sessionId: string | undefined | null,
+): boolean {
+  if (!snapshot || !sessionId) return false
+  const targetNorm = normalizeApsisSessionId(sessionId)
+  if (!targetNorm) return false
+  if (Array.isArray(snapshot.hiddenSessionIds)) {
+    for (const hiddenId of snapshot.hiddenSessionIds) {
+      if (normalizeApsisSessionId(hiddenId) === targetNorm) return true
+    }
+  }
+  if (Array.isArray(snapshot.branches)) {
+    for (const branch of snapshot.branches) {
+      if (!branch.promoted && normalizeApsisSessionId(branch.sessionId) === targetNorm) {
+        return true
+      }
+    }
+  }
+  return false
+}

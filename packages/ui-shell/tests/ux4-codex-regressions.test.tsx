@@ -28,11 +28,21 @@ import {
   resolveBtwSessionEligibility,
 } from '../src/client/chat/register-btw-trigger.js'
 import { ArtifactCanvasTab } from '../src/client/artifacts/ArtifactCanvasTab.js'
+import { ArtifactCardBlock } from '../src/client/artifacts/ArtifactCardBlock.js'
+import { ApsisEmbeddedArtifactOpenContext } from '../src/client/artifacts/artifact-open-context.js'
+import { createArtifactsController } from '../src/client/artifacts/register-artifacts.js'
+import { buildArtifactSandboxSrcDoc } from '../src/client/artifacts/sandbox-builder.js'
 import {
+  buildArtifactFingerprint,
   createArtifactStore,
   resolveSessionArtifactAssistantTexts,
   scanArtifactsFromSources,
 } from '../src/client/artifacts/scanner.js'
+import {
+  useAtlasEmbeddedSessionObserver,
+  useAtlasLiveSession,
+} from '../src/client/atlas/atlasSessionBridge.js'
+import { ApsisEmbeddedConversation, markInheritedBtwFlowNodes } from '../src/client/wing/ApsisEmbeddedConversation.js'
 import { ApsisBtwCard, ApsisBtwFloatingOverlay } from '../src/client/wing/ApsisBtwCard.js'
 import { ApsisConversationWing } from '../src/client/wing/ApsisConversationWing.js'
 import { ApsisRightbarGuide } from '../src/client/wing/ApsisRightbarGuide.js'
@@ -289,7 +299,8 @@ function createInteractiveDom() {
     private readonly ieListeners = new Map<string, Set<(e: FakeEvent & { propertyName?: string }) => void>>()
     scrollTop = 0
     scrollHeight = 100
-    clientHeight = 100
+    clientWidth = 400
+    clientHeight = 500
     oninput: unknown = null
     onchange: unknown = null
 
@@ -350,6 +361,18 @@ function createInteractiveDom() {
     set placeholder(v: string) {
       this.attributes.set('placeholder', String(v))
     }
+    get srcdoc(): string {
+      return this.attributes.get('srcdoc') ?? ''
+    }
+    set srcdoc(v: string) {
+      this.attributes.set('srcdoc', String(v))
+    }
+    get srcDoc(): string {
+      return this.attributes.get('srcdoc') ?? ''
+    }
+    set srcDoc(v: string) {
+      this.attributes.set('srcdoc', String(v))
+    }
     get checked(): boolean {
       return this._checked
     }
@@ -400,6 +423,17 @@ function createInteractiveDom() {
     }
     querySelector(selector: string): FakeElement | null {
       return this.querySelectorAll(selector)[0] ?? null
+    }
+    closest(selector: string): FakeElement | null {
+      const parts = selector.split(',').map(s => s.trim().toLowerCase())
+      let cur: FakeNode | null = this
+      while (cur) {
+        if (cur instanceof FakeElement && parts.includes(cur.tagName.toLowerCase())) {
+          return cur
+        }
+        cur = cur.parentNode
+      }
+      return null
     }
     focus(): void {
       if (this.ownerDocument) this.ownerDocument.activeElement = this
@@ -2164,5 +2198,576 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
     } finally {
       tabCtrl.dispose()
     }
+  })
+})
+
+describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
+  it('P1-02 & P2-02: markInheritedBtwFlowNodes handles real DSH nested [data-slot="conversation.chat.flow"] and gates [data-chat-history] hiding on confirmed fork divider', () => {
+    const mk = (attrs: Record<string, string>, children: ReturnType<typeof mk>[] = []) => {
+      const map = new Map<string, string>(Object.entries(attrs))
+      const el = {
+        children,
+        getAttribute: (k: string) => map.get(k) ?? null,
+        setAttribute: (k: string, v: string) => {
+          map.set(k, v)
+        },
+        hasAttribute: (k: string) => map.has(k),
+        removeAttribute: (k: string) => {
+          map.delete(k)
+        },
+        querySelector: (sel: string): unknown => {
+          if (sel === '[data-chat-flow]') {
+            return children.find(c => c.hasAttribute('data-chat-flow')) ?? null
+          }
+          return null
+        },
+      }
+      return el
+    }
+
+    const parentTurn = mk({ 'data-chat-flow-kind': 'user' })
+    const divider = mk({ 'data-chat-flow-kind': 'inherited-history' })
+    const btwTurn = mk({ 'data-chat-flow-kind': 'turn-tail' })
+    const historyBtn = mk({ 'data-chat-history': 'true' })
+    const slotWrap = mk({ 'data-slot': 'conversation.chat.flow' }, [btwTurn])
+    const flowEl = mk({ 'data-chat-flow': 'true' }, [historyBtn, slotWrap])
+    const rootEl = mk({ 'data-apsis-btw-embedded': 'true' }, [flowEl])
+
+    // Before fork divider loads (e.g. long /btw branch): fork not reached -> [data-chat-history] stays usable!
+    expect(markInheritedBtwFlowNodes(rootEl as unknown as Element)).toBe(false)
+    expect(rootEl.hasAttribute('data-apsis-btw-reached-fork')).toBe(false)
+    expect(btwTurn.hasAttribute('data-apsis-btw-inherited')).toBe(false)
+
+    // Once history loads and inherited-history divider arrives inside [data-slot="conversation.chat.flow"]:
+    slotWrap.children = [parentTurn, divider, btwTurn]
+    expect(markInheritedBtwFlowNodes(rootEl as unknown as Element)).toBe(true)
+    expect(rootEl.getAttribute('data-apsis-btw-reached-fork')).toBe('true')
+    expect(parentTurn.getAttribute('data-apsis-btw-inherited')).toBe('true')
+    expect(divider.getAttribute('data-apsis-btw-inherited')).toBe('true')
+    expect(btwTurn.hasAttribute('data-apsis-btw-inherited')).toBe(false)
+    expect(historyBtn.hasAttribute('data-apsis-btw-inherited')).toBe(false)
+  })
+
+  it('P1-03: embedded /btw artifact opens source session B in canvas (never falls back to A) and Star Atlas context intercepts embedded artifact clicks', async () => {
+    const htmlA = '<!doctype html><html><body><h1>Session A</h1></body></html>'
+    const htmlB = '<!doctype html><html><body><h1>Session B</h1></body></html>'
+    const openedTabs: Array<{ kind: string; options?: Record<string, unknown> }> = []
+    let registeredCanvasSlot: ((props: Record<string, unknown>) => unknown) | null = null
+    let registeredHtmlFence: ((props: Record<string, unknown>) => unknown) | null = null
+
+    const store = createArtifactStore()
+    store.registerLiveBlock('s_a', { kind: 'html', lang: 'html', code: htmlA, origin: 'chat' })
+
+    const ctrl = createArtifactsController(
+      {
+        slots: {
+          register(opts, comp) {
+            if (opts.name === 'sidebar.right.pane.tab') {
+              registeredCanvasSlot = comp as unknown as (props: Record<string, unknown>) => unknown
+            }
+            if (opts.name === 'conversation.chat.markdown.fence' && opts.key === 'html') {
+              registeredHtmlFence = comp as unknown as (props: Record<string, unknown>) => unknown
+            }
+            return () => {}
+          },
+        },
+        sidebarRight: {
+          mounted: createMutableStore<string | undefined>('s_a'),
+          openTab(kind, options) {
+            openedTabs.push({ kind, options })
+          },
+        },
+      },
+      { store, resolveT: () => tZh },
+    )
+
+    try {
+      // Clicking artifact from /btw session B while main rightbar is mounted on A
+      expect(ctrl.openInCanvas('s_b', { kind: 'html', lang: 'html', code: htmlB, origin: 'chat' })).toBe(true)
+      const openParams = (openedTabs[0]?.options?.params ?? {}) as Record<string, unknown>
+      expect(openParams.sourceSessionId).toBe('s_b')
+      expect(typeof openParams.fingerprint).toBe('string')
+
+      await withDom(async ({ container, root }) => {
+        const CanvasSlot = registeredCanvasSlot as (props: Record<string, unknown>) => ReturnType<typeof createElement>
+        await act(async () => {
+          root.render(
+            createElement(CanvasSlot, {
+              sessionId: 's_a',
+              useChat: () => ({ messages: [{ role: 'assistant', content: `\`\`\`html\n${htmlA}\n\`\`\`` }] }),
+              useTabInfo: () => ({
+                tab: { navigation: { revision: 1, params: openParams } },
+              }),
+            }),
+          )
+          await Promise.resolve()
+        })
+        const iframe = container.querySelector('[data-apsis-artifact-iframe="true"]') as
+          | (HTMLElement & { srcdoc?: string })
+          | null
+        expect(iframe).not.toBeNull()
+        const renderedDoc =
+          iframe?.getAttribute('srcdoc') ||
+          iframe?.getAttribute('srcDoc') ||
+          iframe?.srcdoc ||
+          ''
+        expect(renderedDoc).toContain('Session B')
+        expect(renderedDoc).not.toContain('Session A')
+
+        // Missing explicitly navigated fingerprint MUST NOT silently fall back to unrelated artifact A
+        const missingFp = buildArtifactFingerprint('html', 'html', '<div>Missing</div>')
+        const scannedA = scanArtifactsFromSources([`\`\`\`html\n${htmlA}\n\`\`\``])
+        await act(async () => {
+          root.render(
+            createElement(ArtifactCanvasTab, {
+              sessionId: 's_a',
+              groups: scannedA.groups,
+              entries: scannedA.entries,
+              store,
+              navigationParams: { fingerprint: missingFp },
+              navigationRevision: 2,
+              t: tZh,
+            }),
+          )
+          await Promise.resolve()
+        })
+        expect(container.querySelector('[data-apsis-artifact-canvas="empty"]')).not.toBeNull()
+
+        // Star Atlas embedded artifact opener context intercepts fence click instead of touching inert rightbar
+        const atlasOpened: Array<{ kind: string; code: string }> = []
+        const HtmlFence = registeredHtmlFence as (props: Record<string, unknown>) => ReturnType<typeof createElement>
+        openedTabs.length = 0
+        await act(async () => {
+          root.render(
+            createElement(
+              ApsisEmbeddedArtifactOpenContext.Provider,
+              {
+                value: req => {
+                  atlasOpened.push({ kind: req.kind, code: req.code })
+                  return true
+                },
+              },
+              createElement(HtmlFence, {
+                sessionId: 's_b',
+                lang: 'html',
+                code: htmlB,
+                streaming: false,
+                children: createElement('pre', null, htmlB),
+              }),
+            ),
+          )
+          await Promise.resolve()
+        })
+        const previewBtn = container.querySelector('[data-apsis-artifact-action="preview"]') as HTMLElement | null
+        expect(previewBtn).not.toBeNull()
+        act(() => {
+          previewBtn?.click()
+        })
+        expect(atlasOpened).toEqual([{ kind: 'html', code: htmlB }])
+        expect(openedTabs).toHaveLength(0)
+      })
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('P2-01: blocks nested /btw invocation inside an unpromoted /btw branch', async () => {
+    const btwSnap: ApsisBtwSnapshotLike = {
+      revision: 1,
+      branches: [
+        {
+          sessionId: 'btw_child_1',
+          parentSessionId: 's_parent_1',
+          title: 'Nested',
+          firstQuestion: 'q1',
+          memoryMode: 'readonly',
+          promoted: false,
+          forkedAtSeq: 2,
+          inheritedEventCount: 2,
+          running: false,
+          messageCount: 1,
+          streamRevision: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      branchesByParent: {},
+      hiddenSessionIds: ['btw_child_1'],
+    }
+    const createSpy = vi.fn(async () => ({ branch: btwSnap.branches[0]! }))
+    const btwClient: ApsisBtwClientLike = {
+      store: createMutableStore<ApsisBtwSnapshotLike | null>(btwSnap),
+      create: createSpy,
+      followup: vi.fn(async () => ({})),
+      cancel: vi.fn(async () => ({})),
+      promote: vi.fn(async () => ({ branch: btwSnap.branches[0]! })),
+      getMessages: vi.fn(async () => ({
+        sessionId: 'btw_child_1',
+        running: false,
+        memoryMode: 'readonly',
+        streamRevision: 1,
+        items: [],
+      })),
+    }
+    const source = createBtwInputTriggerSource({
+      getT: () => tZh,
+      getBtwClient: () => btwClient,
+    })
+
+    expect(await source.candidates({ sessionId: 'btw_child_1' }, { position: 'leading', query: 'btw' })).toEqual([])
+    expect(source.matchSpace!({ sessionId: 'btw_child_1' }, '/btw')).toBeUndefined()
+    await expect(source.matchEnter!({ sessionId: 'btw_child_1' }, '/btw nested question')).rejects.toThrow(
+      tZh('btw.card.nestedBtwDisabled'),
+    )
+    expect(createSpy).not.toHaveBeenCalled()
+  })
+
+  it('P2-03 & P2-04: useAtlasLiveSession resets stale running across idle switch and useAtlasEmbeddedSessionObserver projects moons & running with zero duplicate retain', async () => {
+    const retainSpy = vi.fn()
+    const eventStore = createMutableStore<{
+      readonly entries: readonly { readonly event: Record<string, unknown> }[]
+    }>({
+      entries: [],
+    })
+    const sessionStore = createMutableStore<{ readonly running: boolean }>({ running: true })
+    const fakeBinding = { eventSource: eventStore, session: sessionStore }
+    const stableSessionRef = { ready: Promise.resolve(fakeBinding) }
+    const fakeCtx: ApsisServiceLookupLike = {
+      get: key =>
+        key === 'sessions'
+          ? {
+              retain: retainSpy,
+              binding: (id: string) => (id === 's_emb_1' ? fakeBinding : undefined),
+            }
+          : undefined,
+    }
+
+    const hydrated: Array<{ sid: string; moonCount: number }> = []
+    let latestLiveRunning = false
+    let latestObs: { moons: readonly unknown[]; running: boolean } = { moons: [], running: false }
+
+    function Probe(props: { readonly sessionId: string; readonly hostRunning: boolean; readonly embedded: boolean }) {
+      const live = useAtlasLiveSession({
+        ctx: fakeCtx,
+        sessionId: props.sessionId,
+        isGroup: false,
+        isArchived: false,
+        enabled: !props.embedded,
+        hostRunning: props.hostRunning,
+      })
+      const obs = useAtlasEmbeddedSessionObserver({
+        ctx: fakeCtx,
+        sessionId: props.sessionId,
+        sessionRef: stableSessionRef,
+        enabled: props.embedded,
+        hostRunning: props.hostRunning,
+        onMoonsHydrated: (sid, moons) => {
+          hydrated.push({ sid, moonCount: moons?.length ?? 0 })
+        },
+      })
+      latestLiveRunning = live.snapshot.running
+      latestObs = obs
+      return null
+    }
+
+    await withDom(async ({ root }) => {
+      // A idle -> running -> idle -> switch to idle B while live hook is disabled (`embedded = true`):
+      await act(async () => {
+        root.render(createElement(Probe, { sessionId: 's_a', hostRunning: false, embedded: true }))
+      })
+      expect(latestLiveRunning).toBe(false)
+      await act(async () => {
+        root.render(createElement(Probe, { sessionId: 's_a', hostRunning: true, embedded: true }))
+      })
+      expect(latestLiveRunning).toBe(true)
+      await act(async () => {
+        root.render(createElement(Probe, { sessionId: 's_a', hostRunning: false, embedded: true }))
+      })
+      expect(latestLiveRunning).toBe(false)
+      await act(async () => {
+        root.render(createElement(Probe, { sessionId: 's_b', hostRunning: false, embedded: true }))
+      })
+      expect(latestLiveRunning).toBe(false)
+
+      // Embedded observer attaches to existing binding for `s_emb_1` WITHOUT calling retain()!
+      await act(async () => {
+        root.render(createElement(Probe, { sessionId: 's_emb_1', hostRunning: false, embedded: true }))
+        await Promise.resolve()
+      })
+      expect(retainSpy).not.toHaveBeenCalled()
+      expect(latestObs.running).toBe(true)
+
+      // Live event arrives with an HTML artifact -> moons update & notify Star Atlas immediately!
+      await act(async () => {
+        eventStore.set({
+          entries: [
+            {
+              event: {
+                type: 'assistant/message',
+                seq: 3,
+                data: {
+                  message: {
+                    role: 'assistant',
+                    content: [{ type: 'text', text: '```html\n<div>Moon Live</div>\n```' }],
+                  },
+                },
+              },
+            },
+          ],
+        })
+        sessionStore.set({ running: false })
+        await Promise.resolve()
+      })
+      expect(latestObs.running).toBe(false)
+      expect(latestObs.moons.length).toBeGreaterThan(0)
+      expect(hydrated.some(h => h.sid === 's_emb_1' && h.moonCount > 0)).toBe(true)
+    })
+  })
+
+  it('P2-05, P2-06, P2-07, P3-03, P3-04: Wing media identity isolation, opening error fallback, Guide third-party actions / live shortcuts / canonical workspace check', async () => {
+    // P2-05: Two distinct user messages with `a/chart.png` and `b/chart.png` MUST remain separate items!
+    const mediaRes = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          message: {
+            attachments: [{ attachmentId: 'a', name: 'chart.png', path: 'a/chart.png', mimeType: 'image/png' }],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          message: {
+            attachments: [
+              {
+                attachmentId: 'b',
+                name: 'chart.png',
+                path: 'b/chart.png',
+                mimeType: 'image/png',
+                thumbnailUrl: 'data:image/png;base64,BBB',
+              },
+            ],
+          },
+        },
+      },
+    ])
+    expect(mediaRes.items).toHaveLength(2)
+    expect(mediaRes.items[0]?.path).toBe('a/chart.png')
+    expect(mediaRes.items[0]?.thumbnailUrl).toBeUndefined()
+    expect(mediaRes.items[1]?.path).toBe('b/chart.png')
+    expect(mediaRes.items[1]?.thumbnailUrl).toBe('data:image/png;base64,BBB')
+
+    // P2-06: Opening memory error MUST render with retry button even when visibleSections is empty!
+    const retryOpening = vi.fn()
+    await withDom(async ({ container, root }) => {
+      await act(async () => {
+        root.render(
+          createElement(ApsisConversationWing, {
+            data: EMPTY_WING_CONVERSATION_DATA,
+            sessionId: 's_err',
+            openingError: 'Network error',
+            onRetryOpeningMemory: retryOpening,
+            t: tZh,
+          }),
+        )
+      })
+      const errNode = container.querySelector('[data-wing-opening-error="true"]')
+      expect(errNode).not.toBeNull()
+      expect(container.querySelector('[data-apsis-wing-empty="true"]')).toBeNull()
+      act(() => {
+        errNode?.querySelector('button')?.click()
+      })
+      expect(retryOpening).toHaveBeenCalledTimes(1)
+    })
+
+    // P2-07 & P3-03 & P3-04: Guide yields to third-party guide.actions (not builtin entry-customization),
+    // reads live shortcuts catalog, and respects canonical Daily Chat workspace mapping
+    let guideSelectFn: ((owner: unknown) => unknown) | undefined
+    let guideComponent: ((props: Record<string, unknown>) => unknown) | undefined
+    let guideActionsEntries: Array<{ id?: string; options?: { id?: string; key?: string } }> = [
+      { options: { id: 'entry-customization' } },
+    ]
+    const shortcutsCatalog = createMutableStore([
+      { id: 'workspace.files', keys: ['⌘', 'P'] },
+      { id: 'terminal.new', keys: ['Ctrl', '`'] },
+    ])
+    const sessionsStore = createMutableStore({
+      byId: {
+        s_daily: { id: 's_daily', cwd: '/tmp/placeholder', projectionValues: { agentPreset: 'apsis-chat' } },
+      },
+    })
+    const workspacesStore = createMutableStore({
+      items: [{ workspaceId: 'ws_1', sessionIds: ['s_daily'] }],
+    })
+
+    const ctrl = createRightWingController(
+      {
+        sidebarRightTabs: {
+          register: () => () => {},
+          guide: () => [
+            { id: 'files', kind: 'files', title: () => '文件', description: () => '' },
+          ],
+          subscribe: () => () => {},
+        },
+        sidebarRight: {
+          mounted: createMutableStore<string | undefined>('s_daily'),
+          openTab: () => {},
+        },
+        slots: {
+          register(opts, comp) {
+            if (opts.name === 'sidebar.right.tab.guide') {
+              guideSelectFn = opts.select
+              guideComponent = comp as unknown as (props: Record<string, unknown>) => unknown
+            }
+            return () => {}
+          },
+          entriesOfSlot(slotName) {
+            if (slotName === 'sidebar.right.tab.guide.actions') return guideActionsEntries
+            return []
+          },
+        },
+        get(key: string) {
+          if (key === 'shortcuts') return { catalog: shortcutsCatalog }
+          if (key === 'sessions') return { list: sessionsStore }
+          if (key === 'workspaces') return { list: workspacesStore }
+          return undefined
+        },
+      },
+      { resolveT: () => tZh },
+    )
+
+    try {
+      // Built-in `entry-customization` stays replaced by Apsis Guide
+      expect(guideSelectFn?.({})).toBe(true)
+      // Third-party `guide.actions` yields cleanly (`null`) to DSH GuideBody
+      guideActionsEntries = [
+        { options: { id: 'entry-customization' } },
+        { options: { id: 'third-party-plugin-action' } },
+      ]
+      expect(guideSelectFn?.({})).toBeNull()
+
+      await withDom(async ({ container, root }) => {
+        const GuideSlot = guideComponent as (props: Record<string, unknown>) => ReturnType<typeof createElement>
+        await act(async () => {
+          root.render(createElement(GuideSlot, { sessionId: 's_daily' }))
+        })
+        // P3-03: renders runtime macOS shortcut `⌘ + P` instead of hardcoded `Ctrl + Alt + P`
+        expect(container.textContent).toContain('⌘ + P')
+        expect(container.textContent).not.toContain('Ctrl + Alt + P')
+        // P3-04: `apsis-chat` with placeholder workspaceId still marked as needing workspace!
+        expect(container.querySelector('[data-apsis-guide-badge="needs-workspace"]')).not.toBeNull()
+      })
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('P2-08, P2-09, P3-01, P3-02: Artifacts diagram zoom preserves base layout width, card keyboard a11y isolates buttons, full HTML honors light backdrop, and select manages focus', async () => {
+    // P3-01: Full HTML doc differs cleanly between theme and light backdrop while keeping CSP strictly first
+    const fullHtml = '<!DOCTYPE html><html><head><title>Full</title></head><body>Hi</body></html>'
+    const darkDoc = buildArtifactSandboxSrcDoc({
+      kind: 'html',
+      code: fullHtml,
+      title: 'Full',
+      allowExternal: false,
+      backdrop: 'theme',
+    })
+    const lightDoc = buildArtifactSandboxSrcDoc({
+      kind: 'html',
+      code: fullHtml,
+      title: 'Full',
+      allowExternal: false,
+      backdrop: 'light',
+    })
+    expect(lightDoc).not.toBe(darkDoc)
+    expect(lightDoc).toContain('data-apsis-backdrop="light"')
+    expect(lightDoc.indexOf('Content-Security-Policy')).toBeLessThan(lightDoc.indexOf('data-apsis-backdrop="light"'))
+
+    await withDom(async ({ container, doc, root }) => {
+      // P2-09: Pressing Enter on "View Source" inside ArtifactCardBlock MUST NOT bubble to open canvas!
+      const openCanvasSpy = vi.fn()
+      await act(async () => {
+        root.render(
+          createElement(
+            ArtifactCardBlock,
+            {
+              lang: 'html',
+              code: '<div>Card</div>',
+              streaming: false,
+              t: tZh,
+              onOpenInCanvas: openCanvasSpy,
+            },
+            createElement('pre', null, '<div>Card</div>'),
+          ),
+        )
+      })
+      const toggleBtn = container.querySelector('[data-apsis-artifact-action="toggle-source"]') as HTMLElement | null
+      expect(toggleBtn).not.toBeNull()
+      act(() => {
+        toggleBtn?.focus()
+        toggleBtn?.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }) as unknown as Event,
+        )
+      })
+      expect(openCanvasSpy).not.toHaveBeenCalled()
+
+      // P2-08 & P3-02: Diagram 200% zoom keeps unshrunk base iframe width (400px -> scaled 800px box) and GlassArtifactSelect restores trigger focus
+      const svgCode1 = '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>'
+      const svgCode2 = '<svg viewBox="0 0 100 100"><rect width="80" height="80"/></svg>'
+      const scanned = scanArtifactsFromSources([
+        `\`\`\`svg title="Diagram One"\n${svgCode1}\n\`\`\`\n\`\`\`svg title="Diagram Two"\n${svgCode2}\n\`\`\``,
+      ])
+      const artStore = createArtifactStore()
+      await act(async () => {
+        root.render(
+          createElement(ArtifactCanvasTab, {
+            sessionId: 's_art_zoom',
+            groups: scanned.groups,
+            entries: scanned.entries,
+            store: artStore,
+            t: tZh,
+          }),
+        )
+        await Promise.resolve()
+      })
+
+      // Click zoom in 4 times (100 -> 200%)
+      const zoomInBtn = container.querySelector('[data-apsis-artifact-zoom-action="in"]') as HTMLElement | null
+      expect(zoomInBtn).not.toBeNull()
+      await act(async () => {
+        zoomInBtn?.click()
+        zoomInBtn?.click()
+        zoomInBtn?.click()
+        zoomInBtn?.click()
+        await Promise.resolve()
+      })
+      const scaleBox = container.querySelector('[data-apsis-artifact-scale-box="true"]') as HTMLElement | null
+      expect(scaleBox).not.toBeNull()
+      expect(scaleBox?.style.width).toBe('800px')
+      expect(scaleBox?.style.height).toBe('1000px')
+      const frameWrap = scaleBox?.firstChild as HTMLElement | null
+      expect(frameWrap?.style.width).toBe('400px')
+      expect(frameWrap?.style.transform).toContain('scale(2.00)')
+
+      // P3-02: GlassArtifactSelect focuses active option on open and restores focus to trigger on Escape
+      const selectTrigger = container.querySelector('[data-apsis-artifact-select="group"]') as HTMLElement | null
+      expect(selectTrigger).not.toBeNull()
+      await act(async () => {
+        selectTrigger?.click()
+        await Promise.resolve()
+      })
+      const activeElWhenOpen = doc.activeElement as HTMLElement | null
+      expect(activeElWhenOpen?.getAttribute('role')).toBe('option')
+      await act(async () => {
+        activeElWhenOpen?.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        )
+        await Promise.resolve()
+      })
+      expect(doc.activeElement).toBe(selectTrigger)
+    })
   })
 })

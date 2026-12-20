@@ -1728,14 +1728,47 @@ export function aggregateContextMediaWithMeta(
   extraItems?: readonly WingMediaAttachmentItem[] | null,
 ): ContextMediaAggregationResult {
   const byKey = new Map<string, WingMediaAttachmentItem>()
-  const nameFallbackKeyBySignature = new Map<string, string>()
+  const metaByKey = new Map<
+    string,
+    { readonly attachmentId?: string; readonly eventSeed?: string }
+  >()
+  const nameFallbackKeysByEventSignature = new Map<string, string[]>()
   const order: string[] = []
   let collapsedToolScreenshotCount = 0
 
-  const buildContentSignature = (item: WingMediaAttachmentItem): string | null => {
+  const normalizeMediaPathKey = (rawPath: string | undefined): string | undefined =>
+    rawPath ? rawPath.replace(/\\/g, '/') : undefined
+
+  const buildEventScopedSignature = (
+    item: WingMediaAttachmentItem,
+    eventSeed?: string,
+  ): string | null => {
+    if (!eventSeed) return null
     const normalizedName = item.name.trim().toLowerCase()
     if (!normalizedName || /^image-\d+$/.test(normalizedName)) return null
-    return `${item.mediaKind}:${normalizedName}:${String(item.sizeBytes ?? '')}`
+    return `${eventSeed}::${item.mediaKind}:${normalizedName}:${String(item.sizeBytes ?? '')}`
+  }
+
+  const hasConflictingStrongIdentity = (
+    existing: WingMediaAttachmentItem,
+    existingAttachmentId: string | undefined,
+    incoming: WingMediaAttachmentItem,
+    incomingAttachmentId: string | undefined,
+  ): boolean => {
+    const existingPath = normalizeMediaPathKey(existing.path)
+    const incomingPath = normalizeMediaPathKey(incoming.path)
+    if (existingPath && incomingPath && existingPath !== incomingPath) return true
+    if (existingAttachmentId && incomingAttachmentId && existingAttachmentId !== incomingAttachmentId) {
+      return true
+    }
+    if (
+      existing.thumbnailUrl &&
+      incoming.thumbnailUrl &&
+      existing.thumbnailUrl !== incoming.thumbnailUrl
+    ) {
+      return true
+    }
+    return false
   }
 
   const mergeMediaItems = (
@@ -1758,9 +1791,14 @@ export function aggregateContextMediaWithMeta(
     ...(existing.language ? {} : incoming.language ? { language: incoming.language } : {}),
   })
 
-  const addItem = (item: WingMediaAttachmentItem, explicitAttachmentId?: string): void => {
-    const dedupeKey = item.path
-      ? `${item.mediaKind}:${item.path.replace(/\\/g, '/')}`
+  const addItem = (
+    item: WingMediaAttachmentItem,
+    explicitAttachmentId?: string,
+    eventSeed?: string,
+  ): void => {
+    const normalizedPath = normalizeMediaPathKey(item.path)
+    const dedupeKey = normalizedPath
+      ? `${item.mediaKind}:${normalizedPath}`
       : item.thumbnailUrl
         ? `${item.mediaKind}:${item.thumbnailUrl}`
         : explicitAttachmentId
@@ -1768,23 +1806,57 @@ export function aggregateContextMediaWithMeta(
           : `${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
     const existingExact = byKey.get(dedupeKey)
     if (existingExact) {
-      byKey.set(dedupeKey, mergeMediaItems(existingExact, item))
-      return
-    }
-    const signature = buildContentSignature(item)
-    if (signature) {
-      const existingSigKey = nameFallbackKeyBySignature.get(signature)
-      if (existingSigKey) {
-        const existingBySig = byKey.get(existingSigKey)
-        if (existingBySig) {
-          byKey.set(existingSigKey, mergeMediaItems(existingBySig, item))
-          return
+      const existingMeta = metaByKey.get(dedupeKey)
+      if (
+        !hasConflictingStrongIdentity(
+          existingExact,
+          existingMeta?.attachmentId,
+          item,
+          explicitAttachmentId,
+        )
+      ) {
+        byKey.set(dedupeKey, mergeMediaItems(existingExact, item))
+        if (!existingMeta?.attachmentId && explicitAttachmentId) {
+          metaByKey.set(dedupeKey, { ...existingMeta, attachmentId: explicitAttachmentId })
         }
+        return
       }
-      nameFallbackKeyBySignature.set(signature, dedupeKey)
     }
-    order.push(dedupeKey)
-    byKey.set(dedupeKey, item)
+    // Weak fallback merge ONLY pairs complementary `attachments[]` + `content[]` projections
+    // belonging to the SAME message (`eventSeed`) and NEVER merges conflicting strong identities.
+    const signature = buildEventScopedSignature(item, eventSeed)
+    if (signature) {
+      const candidateKeys = nameFallbackKeysByEventSignature.get(signature) ?? []
+      for (const candidateKey of candidateKeys) {
+        const existingBySig = byKey.get(candidateKey)
+        const existingMeta = metaByKey.get(candidateKey)
+        if (!existingBySig) continue
+        if (
+          hasConflictingStrongIdentity(
+            existingBySig,
+            existingMeta?.attachmentId,
+            item,
+            explicitAttachmentId,
+          )
+        ) {
+          continue
+        }
+        byKey.set(candidateKey, mergeMediaItems(existingBySig, item))
+        if (!existingMeta?.attachmentId && explicitAttachmentId) {
+          metaByKey.set(candidateKey, { ...existingMeta, attachmentId: explicitAttachmentId })
+        }
+        return
+      }
+      candidateKeys.push(dedupeKey)
+      nameFallbackKeysByEventSignature.set(signature, candidateKeys)
+    }
+    const finalKey = byKey.has(dedupeKey) ? `${dedupeKey}#${String(order.length)}` : dedupeKey
+    order.push(finalKey)
+    byKey.set(finalKey, item)
+    metaByKey.set(finalKey, {
+      ...(explicitAttachmentId ? { attachmentId: explicitAttachmentId } : {}),
+      ...(eventSeed ? { eventSeed } : {}),
+    })
   }
 
   if (Array.isArray(extraItems)) {
@@ -1923,11 +1995,13 @@ export function aggregateContextMediaWithMeta(
         ...(language ? { language } : {}),
       },
       attachmentId,
+      eventDedupeSeed,
     )
   }
 
   if (Array.isArray(events)) {
-    for (const rawEvent of events) {
+    for (let eventIdx = 0; eventIdx < events.length; eventIdx += 1) {
+      const rawEvent = events[eventIdx]
       const fromToolResult = isToolResultEvent(rawEvent)
       const rawRec = asPlainRecord(rawEvent)
       const dataRec = asPlainRecord(rawEvent?.data)
@@ -1942,7 +2016,9 @@ export function aggregateContextMediaWithMeta(
         nonEmptyString(msgRec?.toolCallId) ??
         nonEmptyString(msgSourceRec?.callId) ??
         nonEmptyString(rawSourceRec?.callId) ??
-        (typeof rawEvent?.seq === 'number' ? `seq:${String(rawEvent.seq)}` : undefined)
+        (typeof rawEvent?.seq === 'number'
+          ? `seq:${String(rawEvent.seq)}`
+          : `idx:${String(eventIdx)}`)
       const { content, attachments } = unwrapEventPayload(rawEvent)
       if (Array.isArray(attachments)) {
         for (let i = 0; i < attachments.length; i += 1) {

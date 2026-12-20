@@ -1,8 +1,10 @@
 import {
+  createContext,
   createElement,
   Fragment,
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -27,6 +29,15 @@ export interface EmbeddedSessionReferenceLike {
   readonly ready?: Promise<unknown>
   release(): void
 }
+
+/**
+ * Optional observer context so parent containers (such as Star Atlas floating windows) can
+ * inspect the already-retained session reference for lightweight moons/running projections
+ * without calling `sessions.retain` a second time.
+ */
+export const ApsisEmbeddedSessionRefContext = createContext<
+  ((sessionId: string, ref: EmbeddedSessionReferenceLike | null) => void) | null
+>(null)
 
 export interface EmbeddedSessionProviderProps {
   readonly session: EmbeddedSessionReferenceLike
@@ -145,15 +156,50 @@ function findCatalogSessionId(
 
 /**
  * Pure DOM helper used by `/btw` embedded conversations (`hideInheritedHistory: true`):
- * marks `[data-chat-flow-kind='inherited-history']` and every preceding direct sibling inside
- * `[data-chat-flow]` with `data-apsis-btw-inherited="true"` so only the current `/btw` branch's
- * own turns remain visible while keeping the underlying event log and KV cache 100% untouched.
+ * locates the actual chat row container (supporting both DSH's nested
+ * `[data-chat-flow] > [data-slot="conversation.chat.flow"]` wrapper and flat test DOM),
+ * marks `[data-chat-flow-kind='inherited-history']` and every preceding sibling with
+ * `data-apsis-btw-inherited="true"`, and sets `data-apsis-btw-reached-fork="true"` on `rootEl`
+ * ONLY once the fork boundary is confirmed in DOM (so `[data-chat-history]` stays usable for
+ * loading/retrying earlier turns of long `/btw` branches until the fork point is reached).
  */
 export function markInheritedBtwFlowNodes(rootEl: Element | null | undefined): boolean {
   if (!rootEl || typeof rootEl.querySelector !== 'function') return false
+  const setReachedFork = (reached: boolean): void => {
+    if (
+      typeof rootEl.getAttribute !== 'function' ||
+      typeof rootEl.setAttribute !== 'function' ||
+      typeof rootEl.hasAttribute !== 'function' ||
+      typeof rootEl.removeAttribute !== 'function'
+    ) {
+      return
+    }
+    if (reached) {
+      if (rootEl.getAttribute('data-apsis-btw-reached-fork') !== 'true') {
+        rootEl.setAttribute('data-apsis-btw-reached-fork', 'true')
+      }
+    } else if (rootEl.hasAttribute('data-apsis-btw-reached-fork')) {
+      rootEl.removeAttribute('data-apsis-btw-reached-fork')
+    }
+  }
   const flowEl = rootEl.querySelector('[data-chat-flow]')
-  if (!flowEl) return false
-  const children = Array.from(flowEl.children)
+  if (!flowEl) {
+    setReachedFork(false)
+    return false
+  }
+  const flowDirectChildren = Array.from(flowEl.children)
+  const slotContainer =
+    flowDirectChildren.find(child => child.getAttribute('data-slot') === 'conversation.chat.flow') ??
+    null
+  const rowContainer = slotContainer ?? flowEl
+  if (slotContainer) {
+    for (const directChild of flowDirectChildren) {
+      if (directChild !== slotContainer && directChild.hasAttribute('data-apsis-btw-inherited')) {
+        directChild.removeAttribute('data-apsis-btw-inherited')
+      }
+    }
+  }
+  const children = Array.from(rowContainer.children)
   let dividerIdx = -1
   for (let i = 0; i < children.length; i += 1) {
     if (children[i]?.getAttribute('data-chat-flow-kind') === 'inherited-history') {
@@ -171,7 +217,12 @@ export function markInheritedBtwFlowNodes(rootEl: Element | null | undefined): b
       child.removeAttribute('data-apsis-btw-inherited')
     }
   }
-  return dividerIdx >= 0
+  if (dividerIdx >= 0) {
+    setReachedFork(true)
+    return true
+  }
+  setReachedFork(false)
+  return false
 }
 
 export interface ApsisEmbeddedConversationProps {
@@ -331,8 +382,13 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
 
   // Local MutationObserver for `/btw` branches: hides inherited parent turns above the fork divider with zero global `:has()`.
   useIsomorphicLayoutEffect(() => {
-    if (!hideInheritedHistory) return
     const container = rootRef.current
+    if (!hideInheritedHistory) {
+      if (container?.hasAttribute('data-apsis-btw-reached-fork')) {
+        container.removeAttribute('data-apsis-btw-reached-fork')
+      }
+      return
+    }
     if (!container) return
 
     const sync = (): void => {
@@ -342,13 +398,26 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
 
     if (typeof MutationObserver !== 'function') return
     const observer = new MutationObserver(sync)
-    observer.observe(container, { childList: true, subtree: true })
+    observer.observe(container, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-chat-flow-kind'],
+    })
     return () => {
       observer.disconnect()
     }
   }, [hideInheritedHistory, sessionId, retained])
 
   const activeReference = retained && retained.sessionId === sessionId ? retained.ref : null
+  const onSessionRef = useContext(ApsisEmbeddedSessionRefContext)
+  useEffect(() => {
+    if (!onSessionRef) return
+    onSessionRef(sessionId, activeReference)
+    return () => {
+      onSessionRef(sessionId, null)
+    }
+  }, [onSessionRef, sessionId, activeReference])
 
   return (
     <div

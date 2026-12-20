@@ -1231,8 +1231,11 @@ export function useAtlasLiveSession({
   placeholdersRef.current = placeholders
 
   useEffect(() => {
-    setRunning(prev => (hostRunning ? true : prev))
-  }, [hostRunning])
+    setRunning(prev => {
+      if (!enabled || isArchived) return Boolean(hostRunning)
+      return hostRunning ? true : prev
+    })
+  }, [hostRunning, enabled, isArchived])
 
   useEffect(() => {
     let disposed = false
@@ -1241,6 +1244,7 @@ export function useAtlasLiveSession({
     setError(null)
     setHasMore(false)
     setCanSend(false)
+    setRunning(Boolean(hostRunning))
     setLoading(true)
     setModelInfo(EMPTY_MODEL_INFO)
     setContextUsage(null)
@@ -2296,4 +2300,180 @@ export async function readAtlasWorkspaceFileBlobUrl(
 
 export function normalizeAtlasSessionKey(id: string): string {
   return normalizeApsisSessionId(id) || id
+}
+
+export interface UseAtlasEmbeddedSessionObserverOptions {
+  readonly ctx?: ApsisServiceLookupLike
+  readonly sessionId: string
+  readonly sessionRef: { readonly ready?: Promise<unknown> } | null
+  readonly enabled: boolean
+  readonly hostRunning: boolean
+  readonly placeholders?: {
+    readonly image: string
+    readonly attachment: string
+  }
+  readonly onMoonsHydrated?: (
+    sessionId: string,
+    moons: readonly AtlasMoonItem[] | null,
+    preview: string,
+  ) => void
+}
+
+export interface AtlasEmbeddedSessionProjection {
+  readonly moons: readonly AtlasMoonItem[]
+  readonly running: boolean
+}
+
+const EMPTY_ATLAS_MOONS: readonly AtlasMoonItem[] = Object.freeze([])
+
+/**
+ * Lightweight observer for embedded Star Atlas single-chat windows (`useEmbeddedSingleChat === true`):
+ * attaches directly to the ALREADY-RETAINED session binding (zero duplicate `sessions.retain()` calls)
+ * to keep the floating window's moons strip, 3D planet moons/preview, and streaming indicator live.
+ */
+export function useAtlasEmbeddedSessionObserver({
+  ctx,
+  sessionId,
+  sessionRef,
+  enabled,
+  hostRunning,
+  placeholders,
+  onMoonsHydrated,
+}: UseAtlasEmbeddedSessionObserverOptions): AtlasEmbeddedSessionProjection {
+  const [moons, setMoons] = useState<readonly AtlasMoonItem[]>(EMPTY_ATLAS_MOONS)
+  const [running, setRunning] = useState<boolean>(Boolean(hostRunning))
+
+  const onMoonsRef = useRef(onMoonsHydrated)
+  onMoonsRef.current = onMoonsHydrated
+  const placeholdersRef = useRef(placeholders)
+  placeholdersRef.current = placeholders
+
+  useEffect(() => {
+    if (!enabled) {
+      setRunning(Boolean(hostRunning))
+    }
+  }, [enabled, hostRunning])
+
+  useEffect(() => {
+    let disposed = false
+    setMoons(prev => (prev.length === 0 ? prev : EMPTY_ATLAS_MOONS))
+    setRunning(prev => {
+      const next = Boolean(hostRunning)
+      return prev === next ? prev : next
+    })
+
+    if (!enabled || !sessionId) {
+      return () => {
+        disposed = true
+      }
+    }
+
+    let unsubEvents: (() => void) | null = null
+    let unsubSession: (() => void) | null = null
+    let didEmitInitialMoons = false
+    let latestMessages: readonly AtlasLiveMessageItem[] = []
+    let attached = false
+
+    const syncFromBinding = (binding: HostSessionBindingLike): void => {
+      if (disposed) return
+      const evSnap = binding.eventSource?.getSnapshot?.()
+      if (evSnap) {
+        const projected = projectAtlasSessionEventWindow({
+          sessionId,
+          eventSourceSnapshot: evSnap,
+          placeholders: placeholdersRef.current,
+          prevMessages: latestMessages,
+        })
+        latestMessages = projected.messages
+        setMoons(prev => (prev === projected.moons ? prev : projected.moons))
+        if (!didEmitInitialMoons || projected.durableChanged) {
+          didEmitInitialMoons = true
+          onMoonsRef.current?.(sessionId, projected.moons, projected.preview)
+        }
+      }
+      const sessSnap = binding.session?.getSnapshot?.()
+      if (sessSnap) {
+        const nextRunning = Boolean(sessSnap.running)
+        setRunning(prev => (prev === nextRunning ? prev : nextRunning))
+      }
+    }
+
+    const attachBinding = (binding: HostSessionBindingLike | undefined): void => {
+      if (disposed || attached || !binding) return
+      attached = true
+      syncFromBinding(binding)
+      if (binding.eventSource && typeof binding.eventSource.subscribe === 'function') {
+        unsubEvents = binding.eventSource.subscribe(() => {
+          syncFromBinding(binding)
+        })
+      }
+      if (binding.session && typeof binding.session.subscribe === 'function') {
+        unsubSession = binding.session.subscribe(() => {
+          if (disposed) return
+          const snap = binding.session?.getSnapshot?.()
+          if (snap) {
+            const nextRunning = Boolean(snap.running)
+            setRunning(prev => (prev === nextRunning ? prev : nextRunning))
+          }
+        })
+      }
+    }
+
+    const resolveExistingBinding = (): HostSessionBindingLike | undefined => {
+      if (!ctx || typeof ctx.get !== 'function') return undefined
+      try {
+        const sessionsSvc = ctx.get('sessions') as
+          | {
+              binding?(id: string): HostSessionBindingLike | undefined
+            }
+          | undefined
+        if (!sessionsSvc || typeof sessionsSvc.binding !== 'function') return undefined
+        const direct = sessionsSvc.binding(sessionId)
+        if (direct) return direct
+        if (!sessionId.startsWith('s_')) {
+          return sessionsSvc.binding(`s_${sessionId}`)
+        }
+      } catch {
+        // Binding not yet attached.
+      }
+      return undefined
+    }
+
+    const existing = resolveExistingBinding()
+    if (existing) {
+      attachBinding(existing)
+    } else if (sessionRef?.ready && typeof sessionRef.ready.then === 'function') {
+      void sessionRef.ready.then(
+        resolved => {
+          if (disposed) return
+          const binding =
+            resolved && typeof resolved === 'object'
+              ? (resolved as HostSessionBindingLike)
+              : resolveExistingBinding()
+          attachBinding(binding)
+        },
+        () => {
+          // Non-fatal: embedded conversation UI handles retain errors directly.
+        },
+      )
+    }
+
+    return () => {
+      disposed = true
+      unsubEvents?.()
+      unsubSession?.()
+      unsubEvents = null
+      unsubSession = null
+    }
+  }, [ctx, sessionId, sessionRef, enabled])
+
+  // Sync running with host summary when session binding is not yet attached.
+  useEffect(() => {
+    if (!enabled) return
+    if (!sessionRef) {
+      setRunning(Boolean(hostRunning))
+    }
+  }, [enabled, sessionRef, hostRunning])
+
+  return { moons, running }
 }

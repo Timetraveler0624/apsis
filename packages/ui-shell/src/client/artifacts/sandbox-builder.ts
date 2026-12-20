@@ -170,7 +170,13 @@ function buildHtmlSandboxDoc(
   }
 
   // Always place CSP meta strictly ahead of every byte of artifact markup.
-  return `<!DOCTYPE html><meta charset="utf-8">${cspMeta}\n${remainder}`
+  // When Light canvas backdrop is toggled on, inject a low-specificity `:root` light default
+  // before author styles so transparent full HTML docs switch to light while explicit author
+  // `html`/`body` backgrounds still win.
+  const fullDocBackdropStyle = lightBackdrop
+    ? '<style data-apsis-backdrop="light">:root{color-scheme:light;background:#ffffff;}</style>'
+    : ''
+  return `<!DOCTYPE html><meta charset="utf-8">${cspMeta}${fullDocBackdropStyle}\n${remainder}`
 }
 
 function buildSvgSandboxDoc(

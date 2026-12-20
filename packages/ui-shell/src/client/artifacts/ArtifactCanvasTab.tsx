@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
@@ -156,6 +157,7 @@ function GlassArtifactSelect({
   const [open, setOpen] = useState(false)
   const [focusedIndex, setFocusedIndex] = useState(0)
   const wrapRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   const activeIndex = Math.max(
@@ -166,6 +168,7 @@ function GlassArtifactSelect({
   useEffect(() => {
     if (!open) return
     setFocusedIndex(activeIndex)
+    optionRefs.current[activeIndex]?.focus?.()
   }, [open, activeIndex])
 
   useEffect(() => {
@@ -178,7 +181,13 @@ function GlassArtifactSelect({
     }
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
+        const hadFocusInside = Boolean(
+          wrapRef.current && document.activeElement && wrapRef.current.contains(document.activeElement),
+        )
         setOpen(false)
+        if (hadFocusInside) {
+          triggerRef.current?.focus?.()
+        }
       }
     }
     const onWindowBlur = () => {
@@ -208,7 +217,7 @@ function GlassArtifactSelect({
       if (options.length === 0) return
       const clamped = ((nextIdx % options.length) + options.length) % options.length
       setFocusedIndex(clamped)
-      optionRefs.current[clamped]?.focus()
+      optionRefs.current[clamped]?.focus?.()
     },
     [options.length],
   )
@@ -245,7 +254,9 @@ function GlassArtifactSelect({
       moveFocus(options.length - 1)
     } else if (ev.key === 'Escape') {
       ev.preventDefault()
+      ev.stopPropagation()
       setOpen(false)
+      triggerRef.current?.focus?.()
     }
   }
 
@@ -264,6 +275,7 @@ function GlassArtifactSelect({
       }}
     >
       <button
+        ref={triggerRef}
         type="button"
         className={compact ? `${css.selectTrigger} ${css.selectTriggerCompact}` : css.selectTrigger}
         aria-label={ariaLabel}
@@ -310,9 +322,11 @@ function GlassArtifactSelect({
                 aria-selected={selected}
                 className={selected ? `${css.selectOption} ${css.selectOptionActive}` : css.selectOption}
                 data-apsis-artifact-option={opt.value}
+                onFocus={() => setFocusedIndex(idx)}
                 onClick={() => {
                   onChange(opt.value)
                   setOpen(false)
+                  triggerRef.current?.focus?.()
                 }}
               >
                 <span className={css.selectDot} aria-hidden="true" />
@@ -353,7 +367,10 @@ export function ArtifactCanvasTab({
   const [exportBusy, setExportBusy] = useState(false)
   const [runtimeRetrySeq, setRuntimeRetrySeq] = useState(0)
   const [themeTick, setThemeTick] = useState(0)
-  const [stageWidth, setStageWidth] = useState(0)
+  const [stageSize, setStageSize] = useState<{ readonly width: number; readonly height: number }>({
+    width: 0,
+    height: 0,
+  })
 
   const moreWrapRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -413,14 +430,17 @@ export function ArtifactCanvasTab({
     }
   }, [moreOpen])
 
-  // Track stage width so 768px / 390px viewport presets scale proportionally inside narrow rightbars.
+  // Track stage dimensions so 768px / 390px viewport presets and diagram zoom compute true
+  // layout boxes without shrinking iframe viewports or leaving phantom scroll tails.
   useEffect(() => {
     const el = stageRef.current
     if (!el) return
     const measure = () => {
       const w = el.clientWidth
+      const h = el.clientHeight
       if (Number.isFinite(w) && w > 0) {
-        setStageWidth((prev) => (prev === w ? prev : w))
+        const nextH = Number.isFinite(h) && h > 0 ? h : 0
+        setStageSize((prev) => (prev.width === w && prev.height === nextH ? prev : { width: w, height: nextH }))
       }
     }
     measure()
@@ -457,6 +477,7 @@ export function ArtifactCanvasTab({
     if (selection?.artifactId) {
       const byId = entries.find((entry) => entry.id === selection.artifactId)
       if (byId) return byId
+      if (navArtifactId && selection.artifactId === navArtifactId) return undefined
     }
     if (selection?.fingerprint) {
       const byFp = [...entries]
@@ -467,13 +488,28 @@ export function ArtifactCanvasTab({
             selection.fingerprint,
         )
       if (byFp) return byFp
+      if (navFingerprint && selection.fingerprint === navFingerprint) return undefined
+    }
+    if (!selection && (navArtifactId || navFingerprint)) {
+      if (navArtifactId) {
+        return entries.find((entry) => entry.id === navArtifactId)
+      }
+      if (navFingerprint) {
+        return [...entries]
+          .reverse()
+          .find(
+            (entry) =>
+              buildArtifactFingerprint(entry.kind, entry.lang, entry.code, entry.meta) ===
+              navFingerprint,
+          )
+      }
     }
     if (selection?.groupKey) {
       const group = groups.find((g) => g.groupKey === selection.groupKey)
       if (group) return group.latest
     }
     return groups[groups.length - 1]?.latest ?? entries[entries.length - 1]
-  }, [entries, groups, selection])
+  }, [entries, groups, selection, navArtifactId, navFingerprint])
 
   const activeGroup: ArtifactVersionGroup | undefined = useMemo(() => {
     if (!activeEntry) return undefined
@@ -727,7 +763,9 @@ export function ArtifactCanvasTab({
   }))
 
   // Compute proportional viewport scale so 768px/390px frames genuinely reflect target layout width
-  // even inside a 360px-420px right sidebar.
+  // even inside a 360px-420px right sidebar, with an outer layout sizer box preventing phantom scroll tails.
+  const stageWidth = stageSize.width
+  const stageHeight = stageSize.height
   const effectiveViewportScale = (() => {
     if (isDiagramKind || viewport === 'desktop') return 1
     const targetW = VIEWPORT_TARGET_WIDTH[viewport]
@@ -737,21 +775,57 @@ export function ArtifactCanvasTab({
   })()
 
   const diagramZoomScale = isDiagramKind ? zoomPercent / 100 : 1
-  const frameScaleStyle =
-    !isDiagramKind && effectiveViewportScale < 0.999
-      ? {
-          transform: `scale(${effectiveViewportScale.toFixed(4)})`,
-          transformOrigin: 'top center',
-          height: `${(100 / effectiveViewportScale).toFixed(2)}%`,
-        }
-      : isDiagramKind && zoomPercent !== 100
-        ? {
-            transform: `scale(${diagramZoomScale.toFixed(2)})`,
-            transformOrigin: 'top left',
-            width: `${(100 / diagramZoomScale).toFixed(2)}%`,
-            height: `${(100 / diagramZoomScale).toFixed(2)}%`,
-          }
-        : undefined
+  const isViewportScaled = !isDiagramKind && effectiveViewportScale < 0.999
+  const isDiagramZoomed = isDiagramKind && zoomPercent !== 100
+
+  let scaleBoxStyle: CSSProperties | undefined
+  let frameScaleStyle: CSSProperties | undefined
+
+  if (isViewportScaled && viewport !== 'desktop') {
+    const targetW = VIEWPORT_TARGET_WIDTH[viewport]
+    const availH = stageHeight > 0 ? Math.max(240, stageHeight - STAGE_HORIZONTAL_GUTTER) : 480
+    const targetH = Math.round(availH / effectiveViewportScale)
+    const scaledW = Math.round(targetW * effectiveViewportScale)
+    const scaledH = Math.round(targetH * effectiveViewportScale)
+    scaleBoxStyle = {
+      width: `${String(scaledW)}px`,
+      height: `${String(scaledH)}px`,
+    }
+    frameScaleStyle = {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      width: `${String(targetW)}px`,
+      height: `${String(targetH)}px`,
+      transform: `scale(${effectiveViewportScale.toFixed(4)})`,
+      transformOrigin: 'top left',
+    }
+  } else if (isDiagramZoomed) {
+    if (stageWidth > 0 && stageHeight > 0) {
+      const baseW = Math.max(240, stageWidth)
+      const baseH = Math.max(240, stageHeight)
+      const scaledW = Math.round(baseW * diagramZoomScale)
+      const scaledH = Math.round(baseH * diagramZoomScale)
+      scaleBoxStyle = {
+        width: `${String(scaledW)}px`,
+        height: `${String(scaledH)}px`,
+      }
+      frameScaleStyle = {
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: `${String(baseW)}px`,
+        height: `${String(baseH)}px`,
+        transform: `scale(${diagramZoomScale.toFixed(2)})`,
+        transformOrigin: 'top left',
+      }
+    } else {
+      frameScaleStyle = {
+        transform: `scale(${diagramZoomScale.toFixed(2)})`,
+        transformOrigin: 'top left',
+      }
+    }
+  }
 
   return (
     <div
@@ -1131,26 +1205,45 @@ export function ArtifactCanvasTab({
       ) : (
         <div
           ref={stageRef}
-          className={css.stage}
+          className={isDiagramZoomed ? `${css.stage} ${css.stageZoomed}` : css.stage}
           data-viewport={isDiagramKind ? 'desktop' : viewport}
           data-backdrop={backdrop}
+          data-zoom-percent={isDiagramKind ? String(zoomPercent) : undefined}
           data-apsis-artifact-stage="true"
         >
-          <div
-            className={
-              effectiveViewportScale < 0.999 ? `${css.frameWrap} ${css.frameWrapScaled}` : css.frameWrap
-            }
-            style={frameScaleStyle}
-          >
-            <iframe
-              className={css.iframe}
-              // SECURITY INVARIANT: NEVER add `allow-same-origin`.
-              sandbox="allow-scripts"
-              srcDoc={srcDoc}
-              title={t('artifact.canvas.iframeTitle', { title: activeEntry.title })}
-              data-apsis-artifact-iframe="true"
-            />
-          </div>
+          {scaleBoxStyle ? (
+            <div className={css.scaleBox} style={scaleBoxStyle} data-apsis-artifact-scale-box="true">
+              <div
+                className={`${css.frameWrap} ${css.frameWrapScaled}`}
+                style={frameScaleStyle}
+              >
+                <iframe
+                  className={css.iframe}
+                  // SECURITY INVARIANT: NEVER add `allow-same-origin`.
+                  sandbox="allow-scripts"
+                  srcDoc={srcDoc}
+                  title={t('artifact.canvas.iframeTitle', { title: activeEntry.title })}
+                  data-apsis-artifact-iframe="true"
+                />
+              </div>
+            </div>
+          ) : (
+            <div
+              className={
+                frameScaleStyle ? `${css.frameWrap} ${css.frameWrapScaled}` : css.frameWrap
+              }
+              style={frameScaleStyle}
+            >
+              <iframe
+                className={css.iframe}
+                // SECURITY INVARIANT: NEVER add `allow-same-origin`.
+                sandbox="allow-scripts"
+                srcDoc={srcDoc}
+                title={t('artifact.canvas.iframeTitle', { title: activeEntry.title })}
+                data-apsis-artifact-iframe="true"
+              />
+            </div>
+          )}
         </div>
       )}
     </div>

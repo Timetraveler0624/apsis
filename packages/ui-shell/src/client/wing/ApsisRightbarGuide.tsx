@@ -52,15 +52,22 @@ export interface ApsisRightbarGuideProps {
   readonly hasWorkspace?: boolean
   /** Tab kinds already open in the active session rightbar (surfaced as a quiet status badge). */
   readonly openKinds?: ReadonlySet<string>
+  /** Runtime shortcut hints resolved from DSH `ctx.shortcuts.catalog` keyed by guide entry kind. */
+  readonly shortcutHints?: Readonly<Record<string, string>>
   readonly t: ShellTranslate
 }
 
 const EMPTY_GUIDE_ITEMS: readonly RightbarGuideEntryItem[] = Object.freeze([])
 
-const BUILTIN_SHORTCUT_HINTS: Readonly<Record<string, string>> = Object.freeze({
-  files: 'Ctrl + Alt + P',
-  terminal: 'Ctrl + `',
-})
+function getDefaultShortcutHints(): Readonly<Record<string, string>> {
+  const isMac =
+    typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+  return {
+    files: isMac ? '⌘ + P' : 'Ctrl + P',
+    terminal: 'Ctrl + `',
+  }
+}
 
 const SINGLETON_GUIDE_KINDS = new Set<string>([
   'apsis-context',
@@ -258,6 +265,7 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
   terminalShells,
   hasWorkspace = true,
   openKinds,
+  shortcutHints,
   t,
 }: ApsisRightbarGuideProps): ReactElement {
   const subscribe = useCallback(
@@ -275,7 +283,13 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
     const prev = lastEntriesRef.current
     if (
       prev.length === next.length &&
-      prev.every((item, idx) => item === next[idx])
+      prev.every(
+        (item, idx) =>
+          item === next[idx] ||
+          (item.id === next[idx]?.id &&
+            item.kind === next[idx]?.kind &&
+            item.providerId === next[idx]?.providerId),
+      )
     ) {
       return prev
     }
@@ -305,7 +319,10 @@ export const ApsisRightbarGuide = memo(function ApsisRightbarGuide({
             const IconComp = resolveApsisRightbarIcon(entry.kind, entry.icon)
             const key = `${entry.providerId ?? entry.kind}:${entry.id}`
             const showShellPicker = entry.kind === 'terminal' && Boolean(terminalShells)
-            const shortcutHint = BUILTIN_SHORTCUT_HINTS[entry.kind]
+            const shortcutHint =
+              shortcutHints !== undefined
+                ? shortcutHints[entry.kind]
+                : getDefaultShortcutHints()[entry.kind]
             const needsWorkspace = entry.kind === 'files' && !hasWorkspace
             const isAlreadyOpen =
               SINGLETON_GUIDE_KINDS.has(entry.kind) && Boolean(openKinds?.has(entry.kind))

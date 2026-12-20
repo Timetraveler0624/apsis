@@ -1549,6 +1549,12 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
             <div className={styles.inlineNotice} role="status" data-wing-memory-loading="true">
               <span className={styles.inlineNoticeText}>{t('wing.section.memoryLoading')}</span>
             </div>
+          ) : openingLoading ? (
+            <div className={styles.inlineNotice} role="status" data-wing-opening-loading="true">
+              <span className={styles.inlineNoticeText}>
+                {t('wing.section.memoryOpeningLoading')}
+              </span>
+            </div>
           ) : memoryError ? (
             <div
               className={`${styles.inlineNotice} ${styles.inlineNoticeError}`}
@@ -1565,6 +1571,25 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                   onClick={onRetryLoadMemory}
                 >
                   {t('chat.error.retry')}
+                </button>
+              )}
+            </div>
+          ) : openingError ? (
+            <div
+              className={`${styles.inlineNotice} ${styles.inlineNoticeError}`}
+              role="alert"
+              data-wing-opening-error="true"
+            >
+              <span className={styles.inlineNoticeText} title={openingError}>
+                {t('wing.section.memoryOpeningError')}
+              </span>
+              {onRetryOpeningMemory && (
+                <button
+                  type="button"
+                  className={styles.inlineActionBtn}
+                  onClick={onRetryOpeningMemory}
+                >
+                  {t('wing.section.memoryOpeningRetry')}
                 </button>
               )}
             </div>
@@ -1591,6 +1616,26 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                     onClick={onRetryLoadMemory}
                   >
                     {t('chat.error.retry')}
+                  </button>
+                )}
+              </div>
+            )}
+            {openingError && !hasMemorySection && (
+              <div
+                className={`${styles.inlineNotice} ${styles.inlineNoticeError}`}
+                role="alert"
+                data-wing-opening-error="true"
+              >
+                <span className={styles.inlineNoticeText} title={openingError}>
+                  {t('wing.section.memoryOpeningError')}
+                </span>
+                {onRetryOpeningMemory && (
+                  <button
+                    type="button"
+                    className={styles.inlineActionBtn}
+                    onClick={onRetryOpeningMemory}
+                  >
+                    {t('wing.section.memoryOpeningRetry')}
                   </button>
                 )}
               </div>

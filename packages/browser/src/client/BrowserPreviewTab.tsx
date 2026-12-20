@@ -7,7 +7,6 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type PointerEvent,
-  type WheelEvent,
 } from 'react'
 import { mountApsisStyles } from 'virtual:apsis-styles'
 import {
@@ -113,26 +112,135 @@ export function scaleCanvasPointerCoords(input: {
   }
 }
 
-const LOCAL_HTTP_HOST_RE =
-  /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#].*)?$/i
-const DOMAIN_LIKE_RE =
-  /^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?(?:[/?#].*)?$/i
-const IPV4_LIKE_RE = /^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#].*)?$/
+const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
+const IPV6_AUTHORITY_RE = /^\[[0-9a-fA-F:]+\](?::(\d{1,5}))?$/
+const IPV4_AUTHORITY_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?$/
+const HOST_WITH_PORT_RE = /^([^:/?#\s]+):(\d{1,5})$/
+const VALID_TLD_RE = /^(?:xn--[a-z0-9-]{2,}|[\p{L}]{2,})$/iu
 
-/** Normalize user-typed address bar input into a valid URL string (or search URL for keywords/spaces). */
+function isValidPortNumber(rawPort: string | undefined): boolean {
+  if (!rawPort) return true
+  const n = Number(rawPort)
+  return Number.isInteger(n) && n >= 1 && n <= 65535
+}
+
+function isValidIpv4Host(authority: string): boolean {
+  const m = IPV4_AUTHORITY_RE.exec(authority)
+  if (!m) return false
+  if (!isValidPortNumber(m[5])) return false
+  for (let i = 1; i <= 4; i += 1) {
+    const octet = Number(m[i])
+    if (!Number.isInteger(octet) || octet < 0 || octet > 255) return false
+  }
+  return true
+}
+
+function finalizeNormalizedUrl(candidate: string, preserveBareOrigin: boolean): string | null {
+  try {
+    const parsed = new URL(candidate)
+    if (!parsed.hostname) return null
+    let href = parsed.href
+    if (preserveBareOrigin && parsed.pathname === '/' && !parsed.search && !parsed.hash && href.endsWith('/')) {
+      href = href.slice(0, -1)
+    }
+    return href
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Normalize user-typed address bar input into a valid URL string (or Bing search URL for plain keywords).
+ * Supports localhost/loopback, IPv4, bracketed IPv6 (`[2001:db8::1]:8080/path`), intranet `host:port`,
+ * Unicode/IDN domains (`例子.中国`), and properly percent-encodes spaces inside explicit URL paths.
+ */
 export function normalizeInputUrl(raw: string): string {
   const trimmed = raw.trim()
   if (!trimmed) return ''
-  if (trimmed === 'about:blank') return trimmed
-  if (!/\s/.test(trimmed) && LOCAL_HTTP_HOST_RE.test(trimmed)) {
-    return `http://${trimmed}`
+  if (trimmed.toLowerCase() === 'about:blank') return 'about:blank'
+
+  if (EXPLICIT_SCHEME_RE.test(trimmed)) {
+    const schemeEnd = trimmed.indexOf('://') + 3
+    const afterScheme = trimmed.slice(schemeEnd)
+    const hasExplicitPath = /[/?#]/.test(afterScheme)
+    const normalized = finalizeNormalizedUrl(trimmed, !hasExplicitPath)
+    if (normalized) return normalized
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) return trimmed
-  if (!/\s/.test(trimmed)) {
-    if (DOMAIN_LIKE_RE.test(trimmed) || IPV4_LIKE_RE.test(trimmed)) {
-      return `https://${trimmed}`
+
+  // Split leading authority (host[:port]) from optional path/query/hash so paths with spaces
+  // such as `localhost:1234/a b` still parse as direct URLs while plain phrases become searches.
+  const firstDelimiterIdx = trimmed.search(/[/?#]/)
+  const authority = firstDelimiterIdx >= 0 ? trimmed.slice(0, firstDelimiterIdx) : trimmed
+  const rest = firstDelimiterIdx >= 0 ? trimmed.slice(firstDelimiterIdx) : ''
+
+  if (authority && !/\s/.test(authority)) {
+    const hasPathOrSlash = rest.length > 0
+    const lowerAuth = authority.toLowerCase()
+
+    // 1. Localhost / loopback / *.localhost
+    const portMatch = HOST_WITH_PORT_RE.exec(authority)
+    const hostWithoutPort = portMatch ? portMatch[1]! : authority
+    const portStr = portMatch ? portMatch[2] : undefined
+    const lowerHost = hostWithoutPort.toLowerCase()
+
+    if (
+      (lowerHost === 'localhost' || lowerHost.endsWith('.localhost')) &&
+      isValidPortNumber(portStr)
+    ) {
+      const normalized = finalizeNormalizedUrl(`http://${authority}${rest}`, !hasPathOrSlash)
+      if (normalized) return normalized
+    }
+
+    // 2. Bracketed IPv6 literal (`[::1]:5173`, `[2001:db8::1]:8080/path`)
+    const ipv6Match = IPV6_AUTHORITY_RE.exec(authority)
+    if (ipv6Match && isValidPortNumber(ipv6Match[1])) {
+      const normalized = finalizeNormalizedUrl(`http://${authority}${rest}`, !hasPathOrSlash)
+      if (normalized) return normalized
+    }
+
+    // 3. IPv4 address (`127.0.0.1:8080`, `192.168.1.10/status`)
+    if (isValidIpv4Host(authority)) {
+      const scheme =
+        lowerAuth.startsWith('127.') ||
+        lowerAuth.startsWith('10.') ||
+        lowerAuth.startsWith('192.168.')
+          ? 'http://'
+          : 'https://'
+      const normalized = finalizeNormalizedUrl(`${scheme}${authority}${rest}`, !hasPathOrSlash)
+      if (normalized) return normalized
+    }
+
+    // 4. Explicit host:port (e.g. `intranet:8080/project`, `devbox:3000`)
+    if (
+      portMatch &&
+      isValidPortNumber(portStr) &&
+      !hostWithoutPort.startsWith('.') &&
+      !hostWithoutPort.endsWith('.')
+    ) {
+      const scheme = hostWithoutPort.includes('.') ? 'https://' : 'http://'
+      const normalized = finalizeNormalizedUrl(`${scheme}${authority}${rest}`, !hasPathOrSlash)
+      if (normalized) return normalized
+    }
+
+    // 5. Multi-label ASCII or Unicode/IDN domain (`example.org`, `例子.中国/path`)
+    if (
+      hostWithoutPort.includes('.') &&
+      !hostWithoutPort.startsWith('.') &&
+      !hostWithoutPort.endsWith('.') &&
+      isValidPortNumber(portStr)
+    ) {
+      const labels = hostWithoutPort.split('.')
+      const tld = labels[labels.length - 1] ?? ''
+      const allNonEmpty = labels.every(
+        label => label.length > 0 && !label.startsWith('-') && !label.endsWith('-'),
+      )
+      if (allNonEmpty && VALID_TLD_RE.test(tld)) {
+        const normalized = finalizeNormalizedUrl(`https://${authority}${rest}`, !hasPathOrSlash)
+        if (normalized) return normalized
+      }
     }
   }
+
   return `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`
 }
 
@@ -509,6 +617,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
 
   const [state, setState] = useState<BrowserPreviewState>(INITIAL_BROWSER_PREVIEW_STATE)
   const [urlDraft, setUrlDraft] = useState('')
+  const [lastSubmittedUrl, setLastSubmittedUrl] = useState('')
   const [editingUrl, setEditingUrl] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [zoomMode, setZoomMode] = useState<'fit' | 'actual'>('fit')
@@ -521,29 +630,49 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   const imeInputRef = useRef<HTMLInputElement | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
   const pointerDownRef = useRef<{
+    readonly pointerId: number
     readonly clientX: number
     readonly clientY: number
     readonly vpX: number
     readonly vpY: number
     readonly button: 'left' | 'right' | 'middle'
-    readonly clickCount: number
+  } | null>(null)
+  const lastClickRef = useRef<{
+    readonly time: number
+    readonly clientX: number
+    readonly clientY: number
+    readonly button: 'left' | 'right' | 'middle'
+    readonly count: number
   } | null>(null)
   const composingRef = useRef(false)
   const wheelBufferRef = useRef<{ x: number; y: number; dx: number; dy: number } | null>(null)
   const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const wheelContextRef = useRef<{
+    zoomMode: 'fit' | 'actual'
+    resolveViewportSize: () => { readonly width: number; readonly height: number }
+    sendScroll: (payload: { x: number; y: number; deltaX: number; deltaY: number }) => void
+  } | null>(null)
 
   const snapshot = state.snapshot
   const snapshotUrl = snapshot?.url ?? ''
+  const snapshotStatus = snapshot?.status ?? 'idle'
+  const activeTabId = snapshot?.activeTabId ?? null
 
   // Lazily mount preview stylesheet strictly while at least one tab instance is mounted
   useEffect(() => acquireBrowserPreviewStyles(), [])
 
-  // Keep address bar in sync with active page URL unless user is typing
+  // Keep address bar in sync with active page URL unless user is typing or inspecting a launch error
   useEffect(() => {
-    if (!editingUrl) {
+    if (!editingUrl && snapshotStatus !== 'error') {
       setUrlDraft(snapshotUrl)
     }
-  }, [snapshotUrl, editingUrl])
+  }, [snapshotUrl, editingUrl, snapshotStatus])
+
+  // Clear in-flight pointer drag and multi-click state whenever active tab or browser status changes
+  useEffect(() => {
+    pointerDownRef.current = null
+    lastClickRef.current = null
+  }, [activeTabId, snapshotStatus])
 
   // Initial snapshot fetch + live SSE stream subscription (closes immediately on unmount!)
   useEffect(() => {
@@ -633,6 +762,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     if (!normalized) return
     setEditingUrl(false)
     setUrlDraft(normalized)
+    setLastSubmittedUrl(normalized)
     void runAction({ action: 'navigate', url: normalized })
   }
 
@@ -684,23 +814,35 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     const button = ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left'
     if (button !== 'left') {
       pointerDownRef.current = null
+      lastClickRef.current = null
       void runAction({ action: 'clickAt', x: pt.x, y: pt.y, button, clickCount: 1 }, { silentBusy: true })
       return
     }
+    try {
+      ev.currentTarget.setPointerCapture?.(ev.pointerId)
+    } catch {
+      // Ignore synthetic PointerEvent capture errors in non-DOM test environments.
+    }
     pointerDownRef.current = {
+      pointerId: ev.pointerId,
       clientX: ev.clientX,
       clientY: ev.clientY,
       vpX: pt.x,
       vpY: pt.y,
       button,
-      clickCount: ev.detail >= 2 ? 2 : 1,
     }
   }
 
   const handleImagePointerUp = (ev: PointerEvent<HTMLImageElement>) => {
     const start = pointerDownRef.current
+    if (!start || start.pointerId !== ev.pointerId) return
     pointerDownRef.current = null
-    if (!start || !imgRef.current) return
+    try {
+      ev.currentTarget.releasePointerCapture?.(ev.pointerId)
+    } catch {
+      // Ignore if pointer capture was already released.
+    }
+    if (!imgRef.current) return
     const vp = resolveViewportSize()
     const endPt = scaleCanvasPointerCoords({
       clientX: ev.clientX,
@@ -711,6 +853,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     })
     const dist = Math.hypot(ev.clientX - start.clientX, ev.clientY - start.clientY)
     if (endPt && dist >= DRAG_THRESHOLD_PX) {
+      lastClickRef.current = null
       void runAction(
         {
           action: 'drag',
@@ -723,55 +866,101 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       )
       return
     }
+    // W3C Pointer Events §4.1.3.1 leaves `pointerdown.detail === 0`; derive reliable multi-click
+    // counts (1..3) by button, time window (<= 450ms), and spatial proximity (<= 8px).
+    const now = Date.now()
+    const prev = lastClickRef.current
+    const isConsecutive =
+      prev !== null &&
+      prev.button === start.button &&
+      now - prev.time <= 450 &&
+      Math.hypot(ev.clientX - prev.clientX, ev.clientY - prev.clientY) <= 8
+    const clickCount = isConsecutive ? Math.min(3, prev.count + 1) : 1
+    lastClickRef.current = {
+      time: now,
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      button: start.button,
+      count: clickCount,
+    }
     void runAction(
       {
         action: 'clickAt',
         x: endPt?.x ?? start.vpX,
         y: endPt?.y ?? start.vpY,
         button: start.button,
-        clickCount: start.clickCount,
+        clickCount,
       },
       { silentBusy: true },
     )
   }
 
-  const handleImageWheel = (ev: WheelEvent<HTMLImageElement>) => {
-    if (!imgRef.current) return
-    const vp = resolveViewportSize()
-    const pt = scaleCanvasPointerCoords({
-      clientX: ev.clientX,
-      clientY: ev.clientY,
-      rect: imgRef.current.getBoundingClientRect(),
-      viewportWidth: vp.width,
-      viewportHeight: vp.height,
-    })
-    if (!pt) return
-    const existing = wheelBufferRef.current
-    wheelBufferRef.current = {
-      x: pt.x,
-      y: pt.y,
-      dx: (existing?.dx ?? 0) + ev.deltaX,
-      dy: (existing?.dy ?? 0) + ev.deltaY,
+  const handleImagePointerCancel = (ev: PointerEvent<HTMLImageElement>) => {
+    const start = pointerDownRef.current
+    if (start && start.pointerId === ev.pointerId) {
+      pointerDownRef.current = null
     }
-    if (wheelTimerRef.current === null) {
-      wheelTimerRef.current = setTimeout(() => {
-        wheelTimerRef.current = null
-        const pending = wheelBufferRef.current
-        wheelBufferRef.current = null
-        if (!pending) return
-        void runAction(
-          {
-            action: 'scroll',
+    lastClickRef.current = null
+  }
+
+  const hasFrame = Boolean(state.frame)
+  wheelContextRef.current = {
+    zoomMode,
+    resolveViewportSize,
+    sendScroll: payload => {
+      void runAction({ action: 'scroll', ...payload }, { silentBusy: true })
+    },
+  }
+
+  // Register a non-passive wheel listener on the screencast image so plain wheel exclusively
+  // scrolls the remote webpage (`preventDefault()` blocks dual local+remote scrolling in 100% zoom),
+  // while `Alt + Wheel` (or scrollbars) in 100% zoom pans the local viewport without scrolling the page.
+  useEffect(() => {
+    const imgEl = imgRef.current
+    if (!imgEl || typeof imgEl.addEventListener !== 'function') return
+    const onWheel = (ev: globalThis.WheelEvent) => {
+      const ctx = wheelContextRef.current
+      if (!ctx) return
+      if (ctx.zoomMode === 'actual' && ev.altKey) {
+        return
+      }
+      const vp = ctx.resolveViewportSize()
+      const pt = scaleCanvasPointerCoords({
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        rect: imgEl.getBoundingClientRect(),
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+      })
+      if (!pt) return
+      ev.preventDefault()
+      const existing = wheelBufferRef.current
+      wheelBufferRef.current = {
+        x: pt.x,
+        y: pt.y,
+        dx: (existing?.dx ?? 0) + ev.deltaX,
+        dy: (existing?.dy ?? 0) + ev.deltaY,
+      }
+      if (wheelTimerRef.current === null) {
+        wheelTimerRef.current = setTimeout(() => {
+          wheelTimerRef.current = null
+          const pending = wheelBufferRef.current
+          wheelBufferRef.current = null
+          if (!pending) return
+          wheelContextRef.current?.sendScroll({
             x: pending.x,
             y: pending.y,
             deltaX: Math.round(pending.dx),
             deltaY: Math.round(pending.dy),
-          },
-          { silentBusy: true },
-        )
-      }, 60)
+          })
+        }, 60)
+      }
     }
-  }
+    imgEl.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      imgEl.removeEventListener('wheel', onWheel)
+    }
+  }, [hasFrame, snapshotStatus])
 
   const handleStageKeyDown = (ev: KeyboardEvent<HTMLElement>) => {
     if (composingRef.current || ev.nativeEvent.isComposing || ev.key === 'Process') {
@@ -820,9 +1009,30 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   const isDisabled = snapshot !== null && snapshot.enabled === false
   const isBusy = busyAction !== null
 
+  const renderCdpProbeBanner = () =>
+    cdpProbe.status !== 'idle' ? (
+      <div
+        className={`${styles.noticeBanner} ${styles.noticeBannerInline} ${
+          cdpProbe.status === 'error' ? styles.noticeError : styles.noticeOk
+        }`}
+        data-apsis-browser-cdp-probe={cdpProbe.status}
+      >
+        {cdpProbe.status === 'testing'
+          ? t('cdpTest.testing')
+          : cdpProbe.status === 'ok'
+            ? cdpProbe.detailText
+              ? `${t('cdpTest.ok')}: ${cdpProbe.detailText}`
+              : t('cdpTest.ok')
+            : cdpProbe.detailText
+              ? `${t('cdpTest.failed')}: ${cdpProbe.detailText}`
+              : t('cdpTest.failed')}
+      </div>
+    ) : null
+
   // ── Error recovery view (NEVER falsely display "waiting for first frame" on error!) ──
   if (isErrorState) {
-    const retryTarget = normalizeInputUrl(urlDraft) || snapshot.url || 'about:blank'
+    const retryTarget =
+      normalizeInputUrl(urlDraft) || lastSubmittedUrl || snapshot.url || 'about:blank'
     return (
       <div className={styles.root} data-apsis-browser-preview="error">
         <div className={styles.idleWrap}>
@@ -880,6 +1090,8 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
                 </button>
               )}
             </div>
+
+            {renderCdpProbeBanner()}
           </div>
         </div>
       </div>
@@ -955,23 +1167,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
               </div>
             )}
 
-            {cdpProbe.status !== 'idle' && (
-              <div
-                className={`${styles.noticeBanner} ${styles.noticeBannerInline} ${
-                  cdpProbe.status === 'error' ? styles.noticeError : styles.noticeOk
-                }`}
-              >
-                {cdpProbe.status === 'testing'
-                  ? t('cdpTest.testing')
-                  : cdpProbe.status === 'ok'
-                    ? cdpProbe.detailText
-                      ? `${t('cdpTest.ok')}: ${cdpProbe.detailText}`
-                      : t('cdpTest.ok')
-                    : cdpProbe.detailText
-                      ? `${t('cdpTest.failed')}: ${cdpProbe.detailText}`
-                      : t('cdpTest.failed')}
-              </div>
-            )}
+            {renderCdpProbeBanner()}
 
             {state.error && (
               <div className={`${styles.noticeBanner} ${styles.noticeBannerInline} ${styles.noticeError}`}>
@@ -1200,7 +1396,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
             if (frameSrc) e.preventDefault()
           }}
         >
-          {/* Visually hidden IME capture input so CJK composition commits cleanly into remote browser */}
+          {/* Visually hidden IME capture input: handles CJK composition only; keydown/paste bubble once to stageRef */}
           <input
             ref={imeInputRef}
             type="text"
@@ -1210,8 +1406,6 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
             data-apsis-browser-ime="true"
             onCompositionStart={handleImeCompositionStart}
             onCompositionEnd={handleImeCompositionEnd}
-            onKeyDown={handleStageKeyDown}
-            onPaste={handleStagePaste}
           />
           {frameSrc ? (
             <img
@@ -1234,7 +1428,8 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
               draggable={false}
               onPointerDown={handleImagePointerDown}
               onPointerUp={handleImagePointerUp}
-              onWheel={handleImageWheel}
+              onPointerCancel={handleImagePointerCancel}
+              onLostPointerCapture={handleImagePointerCancel}
             />
           ) : (
             <div className={styles.stagePlaceholder}>

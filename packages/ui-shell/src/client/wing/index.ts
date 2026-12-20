@@ -136,6 +136,7 @@ export {
 export {
   ApsisEmbeddedConversation,
   ApsisEmbeddedConversationSlotPanel,
+  ApsisEmbeddedSessionRefContext,
   markInheritedBtwFlowNodes,
   type ApsisEmbeddedConversationProps,
   type EmbeddedConversationSlotRuntimeProps,

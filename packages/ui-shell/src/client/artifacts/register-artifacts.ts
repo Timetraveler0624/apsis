@@ -2,6 +2,7 @@ import {
   createElement,
   memo,
   useCallback,
+  useContext,
   useMemo,
   useSyncExternalStore,
   type ReactNode,
@@ -19,6 +20,7 @@ import type {
   SidebarRightTabsRegistryLike,
 } from '../wing/register-right-wing.js'
 import { ApsisArtifactIcon } from '../wing/ApsisRightbarIcons.js'
+import { ApsisEmbeddedArtifactOpenContext } from './artifact-open-context.js'
 import { ArtifactCanvasTab } from './ArtifactCanvasTab.js'
 import { ArtifactCardBlock } from './ArtifactCardBlock.js'
 import { DocumentMarkdownMermaid, type DocumentMarkdownContentLike } from './DocumentMarkdownMermaid.js'
@@ -186,9 +188,31 @@ function resolveSessionEventSource(
           binding?(id: string): {
             readonly eventSource?: HostObservable<unknown>
           } | undefined
+          readonly list?: {
+            getSnapshot?(): {
+              readonly byId?: Readonly<Record<string, { readonly id?: string } | undefined>>
+            }
+          }
         }
       | undefined
-    const eventSource = sessionsSvc?.binding?.(sessionId)?.eventSource
+    const directBinding = sessionsSvc?.binding?.(sessionId)
+    let eventSource = directBinding?.eventSource
+    if (!eventSource && sessionsSvc?.binding) {
+      const targetNorm = normalizeArtifactSessionKey(sessionId)
+      const byId = sessionsSvc.list?.getSnapshot?.()?.byId
+      if (byId) {
+        for (const [key, entry] of Object.entries(byId)) {
+          const candidate = entry?.id ?? key
+          if (normalizeArtifactSessionKey(candidate) === targetNorm) {
+            eventSource = sessionsSvc.binding(candidate)?.eventSource
+            if (eventSource) break
+          }
+        }
+      }
+      if (!eventSource && !sessionId.startsWith('s_')) {
+        eventSource = sessionsSvc.binding(`s_${sessionId}`)?.eventSource
+      }
+    }
     if (
       eventSource &&
       typeof eventSource.getSnapshot === 'function' &&
@@ -365,7 +389,10 @@ export function createArtifactsController(
     if (sr && typeof sr.openTab === 'function') {
       try {
         sr.openTab(APSIS_ARTIFACT_TAB_KIND, {
-          params: { fingerprint: fp },
+          params: {
+            fingerprint: fp,
+            ...(resolvedSessionId ? { sourceSessionId: resolvedSessionId } : {}),
+          },
         })
         return true
       } catch {
@@ -381,6 +408,7 @@ export function createArtifactsController(
     props: FenceLayerRuntimeProps,
   ): ReactNode {
     const t = resolveT(props.t)
+    const embeddedOpener = useContext(ApsisEmbeddedArtifactOpenContext)
     const code = props.code ?? ''
     const meta = props.meta
     const streaming = Boolean(props.streaming)
@@ -397,6 +425,17 @@ export function createArtifactsController(
     }, [sessionKey, code, meta])
 
     const handleOpen = useCallback(() => {
+      if (embeddedOpener) {
+        embeddedOpener({
+          sessionId: props.sessionId,
+          kind: 'mermaid',
+          lang: 'mermaid',
+          code,
+          ...(meta ? { meta } : {}),
+          origin: 'chat',
+        })
+        return
+      }
       openInCanvas(props.sessionId, {
         kind: 'mermaid',
         lang: 'mermaid',
@@ -404,7 +443,7 @@ export function createArtifactsController(
         ...(meta ? { meta } : {}),
         origin: 'chat',
       })
-    }, [props.sessionId, code, meta])
+    }, [embeddedOpener, props.sessionId, code, meta])
 
     return createElement(MermaidInlineBlock, {
       code,
@@ -436,6 +475,7 @@ export function createArtifactsController(
     props: FenceLayerRuntimeProps,
   ): ReactNode {
     const t = resolveT(props.t)
+    const embeddedOpener = useContext(ApsisEmbeddedArtifactOpenContext)
     const lang = (props.lang ?? '').toLowerCase()
     const code = props.code ?? ''
     const meta = props.meta
@@ -464,6 +504,17 @@ export function createArtifactsController(
             : lang === 'markdown' || lang === 'md'
               ? 'markdown'
               : 'html'
+      if (embeddedOpener) {
+        embeddedOpener({
+          sessionId: props.sessionId,
+          kind: normalizedKind,
+          lang,
+          code,
+          ...(meta ? { meta } : {}),
+          origin: 'chat',
+        })
+        return
+      }
       openInCanvas(props.sessionId, {
         kind: normalizedKind,
         lang,
@@ -471,7 +522,7 @@ export function createArtifactsController(
         ...(meta ? { meta } : {}),
         origin: 'chat',
       })
-    }, [props.sessionId, lang, code, meta])
+    }, [embeddedOpener, props.sessionId, lang, code, meta])
 
     return createElement(ArtifactCardBlock, {
       lang,
@@ -507,11 +558,24 @@ export function createArtifactsController(
   ): ReactNode {
     const t = resolveT(props.t)
     const tabInfo = props.useTabInfo?.()
-    const effectiveSessionId =
+    const mountedSessionId =
       props.sessionId ?? (liveSidebarRight ?? resolveSidebarRight(ctx))?.mounted?.getSnapshot?.()
+    const rawSourceSessionId = tabInfo?.tab?.navigation?.params?.sourceSessionId
+    const navSourceSessionId =
+      typeof rawSourceSessionId === 'string' && rawSourceSessionId.trim().length > 0
+        ? rawSourceSessionId.trim()
+        : undefined
+    const effectiveSessionId = navSourceSessionId ?? mountedSessionId
     const sessionKey = normalizeArtifactSessionKey(effectiveSessionId)
+    const isForeignSession = Boolean(
+      navSourceSessionId &&
+        mountedSessionId &&
+        normalizeArtifactSessionKey(navSourceSessionId) !==
+          normalizeArtifactSessionKey(mountedSessionId),
+    )
 
-    const chatSnapshot = props.useChat ? props.useChat((snap) => snap) : undefined
+    const rawChatSnapshot = props.useChat ? props.useChat((snap) => snap) : undefined
+    const chatSnapshot = isForeignSession ? undefined : rawChatSnapshot
     const eventSource = useMemo(
       () => resolveSessionEventSource(ctx, effectiveSessionId),
       [effectiveSessionId],

@@ -66,6 +66,13 @@ function createMockCdpRig(options?: {
   let deepActiveSensitive = false
   let forceFocusStatus: 'ok' | 'focus_mismatch' | 'sensitive_active' | null = null
   let redirectNextNavigateTo: string | null = null
+  let failNextDragMoveAtCall: number | null = null
+  let dragMoveCount = 0
+  let navHistory: {
+    currentIndex: number
+    entries: Array<{ id: number; url: string; title: string }>
+    delayMs: number
+  } | null = null
 
   const findTabBySession = (sid?: string): MockTabState =>
     tabs.find(t => t.sessionId === sid) ?? tabs[0]!
@@ -171,6 +178,77 @@ function createMockCdpRig(options?: {
           queueMicrotask(() => {
             this.emitCdpEvent('Page.loadEventFired', { timestamp: Date.now() }, msg.sessionId)
           })
+          break
+        }
+        case 'Page.getNavigationHistory': {
+          if (navHistory) {
+            result = {
+              currentIndex: navHistory.currentIndex,
+              entries: navHistory.entries.map(e => ({ id: e.id, url: e.url, title: e.title })),
+            }
+          } else {
+            result = {
+              currentIndex: 0,
+              entries: [{ id: 1, url: tab.url, title: tab.title }],
+            }
+          }
+          break
+        }
+        case 'Page.navigateToHistoryEntry': {
+          const entryId = Number(msg.params?.entryId ?? -1)
+          const idx = navHistory?.entries.findIndex(e => e.id === entryId) ?? -1
+          result = {}
+          if (navHistory && idx >= 0) {
+            const target = navHistory.entries[idx]!
+            const commit = () => {
+              if (this.readyState !== 1) return
+              navHistory!.currentIndex = idx
+              tab.url = target.url
+              tab.title = target.title
+              this.emitCdpEvent('Page.loadEventFired', { timestamp: Date.now() }, msg.sessionId)
+            }
+            if (navHistory.delayMs > 0) {
+              setTimeout(commit, navHistory.delayMs)
+            } else {
+              queueMicrotask(commit)
+            }
+          }
+          break
+        }
+        case 'Page.reload': {
+          result = {}
+          const delay = navHistory?.delayMs ?? 0
+          const commit = () => {
+            if (this.readyState !== 1) return
+            tab.title = `Reloaded ${tab.url}`
+            this.emitCdpEvent('Page.loadEventFired', { timestamp: Date.now() }, msg.sessionId)
+          }
+          if (delay > 0) setTimeout(commit, delay)
+          else queueMicrotask(commit)
+          break
+        }
+        case 'Input.dispatchMouseEvent': {
+          if (
+            msg.params?.type === 'mouseMoved' &&
+            msg.params?.buttons === 1 &&
+            failNextDragMoveAtCall !== null
+          ) {
+            dragMoveCount += 1
+            if (dragMoveCount === failNextDragMoveAtCall) {
+              failNextDragMoveAtCall = null
+              queueMicrotask(() => {
+                if (this.readyState !== 1) return
+                this.emitEvent('message', {
+                  data: JSON.stringify({
+                    id: msg.id,
+                    error: { code: -32000, message: 'Injected mouseMoved failure' },
+                  }),
+                })
+              })
+              return
+            }
+          }
+          result = {}
           break
         }
         case 'Page.captureScreenshot':
@@ -329,6 +407,25 @@ function createMockCdpRig(options?: {
     },
     setRedirectNextNavigateTo: (url: string | null) => {
       redirectNextNavigateTo = url
+    },
+    setFailDragMoveAtCall: (callIdx: number | null) => {
+      failNextDragMoveAtCall = callIdx
+      dragMoveCount = 0
+    },
+    setNavigationHistory: (
+      history: {
+        currentIndex: number
+        entries: Array<{ id: number; url: string; title: string }>
+        delayMs?: number
+      } | null,
+    ) => {
+      navHistory = history
+        ? {
+            currentIndex: history.currentIndex,
+            entries: history.entries.map(e => ({ ...e })),
+            delayMs: history.delayMs ?? 0,
+          }
+        : null
     },
     setActiveTabState(url: string, title: string, idx = 0) {
       if (tabs[idx]) {
@@ -1080,6 +1177,90 @@ describe('@apsis-ai/browser manager & zero-dep CDP engine', () => {
       expect(terminateCalled).toBe(0)
       expect(manager.getSnapshot().status).toBe('idle')
     } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('UX-4 R2 Codex P2-11 & P2-12: drag always releases mouse on mid-move error and goBack/goForward/reload wait for commit + emit snapshot', async () => {
+    const homeDir = makeTempDir('apsis-browser-r2-codex-')
+    const rig = createMockCdpRig()
+    const snapshots: Array<{ url: string; title: string }> = []
+
+    const manager = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig(),
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => ({
+          child: { pid: 7771, exitCode: null, killed: false } as unknown as ChildProcess,
+          wsUrl: 'ws://127.0.0.1:7771/devtools/browser/1',
+          executablePath: opts.executablePath,
+          executableLabel: opts.executableLabel,
+          profileDir: opts.profileDir,
+          headless: opts.headless,
+        }),
+        terminateProcess: async () => undefined,
+      },
+    })
+    const unsub = manager.subscribeStream(ev => {
+      if (ev.type === 'snapshot') {
+        snapshots.push({ url: ev.data.url, title: ev.data.title })
+      }
+    })
+
+    try {
+      await manager.executeToolAction({ action: 'open', url: 'https://example.com/page-2' })
+
+      // P2-12: Delayed goBack waits for navigation commit, refreshes meta, emits snapshot, and captures updated frame
+      rig.setNavigationHistory({
+        currentIndex: 1,
+        entries: [
+          { id: 10, url: 'https://example.com/page-1', title: 'Page One' },
+          { id: 20, url: 'https://example.com/page-2', title: 'Page Two' },
+        ],
+        delayMs: 35,
+      })
+      snapshots.length = 0
+      const backRes = await manager.executeUiAction({ action: 'goBack' })
+      expect(backRes.ok).toBe(true)
+      expect(backRes.snapshot?.url).toBe('https://example.com/page-1')
+      expect(backRes.snapshot?.title).toBe('Page One')
+      expect(snapshots.some(s => s.url === 'https://example.com/page-1')).toBe(true)
+      const frameDecoded = Buffer.from(manager.getLatestFrame()!.data, 'base64').toString('utf8')
+      expect(frameDecoded).toContain('https://example.com/page-1')
+
+      // At history start boundary: honest `moved: false` summary instead of misleading "Navigated back."
+      const boundaryRes = await manager.executeUiAction({ action: 'goBack' })
+      expect(boundaryRes.ok).toBe(true)
+      expect((boundaryRes.detail as { moved?: boolean } | undefined)?.moved).toBe(false)
+      expect(boundaryRes.summary).toMatch(/beginning/i)
+
+      // Reload waits for load commit and updates title + broadcasts snapshot
+      snapshots.length = 0
+      const reloadRes = await manager.executeUiAction({ action: 'reload' })
+      expect(reloadRes.ok).toBe(true)
+      expect(reloadRes.snapshot?.title).toBe('Reloaded https://example.com/page-1')
+      expect(snapshots.some(s => s.title === 'Reloaded https://example.com/page-1')).toBe(true)
+
+      // P2-11: If a mid-drag `mouseMoved` fails, `finally` MUST still send `mouseReleased` to original CDP session!
+      rig.sentCommands.length = 0
+      rig.setFailDragMoveAtCall(1)
+      const dragRes = await manager.executeUiAction({
+        action: 'drag',
+        fromX: 100,
+        fromY: 120,
+        toX: 300,
+        toY: 220,
+      })
+      expect(dragRes.ok).toBe(false)
+      const mouseTypes = rig.sentCommands
+        .filter(c => c.method === 'Input.dispatchMouseEvent')
+        .map(c => String(c.params?.type))
+      expect(mouseTypes).toContain('mousePressed')
+      expect(mouseTypes[mouseTypes.length - 1]).toBe('mouseReleased')
+    } finally {
+      unsub()
       await manager.dispose()
     }
   })

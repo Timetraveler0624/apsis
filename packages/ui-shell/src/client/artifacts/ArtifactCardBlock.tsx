@@ -64,8 +64,13 @@ export function ArtifactCardBlock({
         className={css.card}
         role="button"
         tabIndex={0}
-        onClick={onOpenInCanvas}
+        onClick={(e) => {
+          const target = e.target as HTMLElement | null
+          if (target?.closest?.('button, a, input, select, textarea')) return
+          onOpenInCanvas()
+        }}
         onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             onOpenInCanvas()

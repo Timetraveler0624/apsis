@@ -1,4 +1,5 @@
 export * from './types.js'
+export * from './artifact-open-context.js'
 export * from './markdown-lite.js'
 export * from './scanner.js'
 export * from './runtime-loader.js'

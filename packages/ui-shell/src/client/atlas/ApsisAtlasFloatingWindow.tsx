@@ -14,6 +14,10 @@ import {
   type ReactNode,
 } from 'react'
 import { ArtifactCardBlock } from '../artifacts/ArtifactCardBlock.js'
+import {
+  ApsisEmbeddedArtifactOpenContext,
+  type EmbeddedArtifactOpenRequest,
+} from '../artifacts/artifact-open-context.js'
 import { MermaidInlineBlock } from '../artifacts/MermaidInlineBlock.js'
 import {
   classifyArtifactFence,
@@ -38,7 +42,14 @@ import {
 } from '../lounge/markdown.js'
 import { LOUNGE_MAX_ATTACHMENTS } from '../lounge/types.js'
 import { MOON_KIND_RGB, rgb01ToHex } from './atlasMath.js'
-import { useAtlasLiveSession } from './atlasSessionBridge.js'
+import {
+  useAtlasEmbeddedSessionObserver,
+  useAtlasLiveSession,
+} from './atlasSessionBridge.js'
+import {
+  ApsisEmbeddedSessionRefContext,
+  type EmbeddedSessionReferenceLike,
+} from '../wing/ApsisEmbeddedConversation.js'
 import type {
   AtlasFloatingWindowState,
   AtlasLiveMessageItem,
@@ -933,6 +944,39 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     renderEmbeddedConversation && !session.isGroup && !session.archived && enabled,
   )
 
+  const [embeddedSessionRefState, setEmbeddedSessionRefState] = useState<{
+    readonly sessionId: string
+    readonly ref: EmbeddedSessionReferenceLike
+  } | null>(null)
+
+  const handleEmbeddedSessionRef = useCallback(
+    (refSessionId: string, ref: EmbeddedSessionReferenceLike | null) => {
+      setEmbeddedSessionRefState(prev => {
+        if (!ref) {
+          return prev && prev.sessionId === refSessionId ? null : prev
+        }
+        if (prev && prev.sessionId === refSessionId && prev.ref === ref) return prev
+        return { sessionId: refSessionId, ref }
+      })
+    },
+    [],
+  )
+
+  const activeEmbeddedRef =
+    embeddedSessionRefState && embeddedSessionRefState.sessionId === session.id
+      ? embeddedSessionRefState.ref
+      : null
+
+  const embeddedObserver = useAtlasEmbeddedSessionObserver({
+    ctx,
+    sessionId: session.id,
+    sessionRef: activeEmbeddedRef,
+    enabled: useEmbeddedSingleChat,
+    hostRunning: session.streaming,
+    placeholders,
+    onMoonsHydrated,
+  })
+
   const {
     snapshot,
     sendMessage,
@@ -950,7 +994,9 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     placeholders,
     onMoonsHydrated,
   })
-  const activeMoons = snapshot.moons.length > 0 ? snapshot.moons : session.moons
+  const activeRunning = useEmbeddedSingleChat ? embeddedObserver.running : snapshot.running
+  const liveMoons = useEmbeddedSingleChat ? embeddedObserver.moons : snapshot.moons
+  const activeMoons = liveMoons.length > 0 ? liveMoons : session.moons
   const hasMoons = activeMoons.length > 0
 
   const activeMoonsRef = useRef(activeMoons)
@@ -983,6 +1029,19 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       onSelectMoonRef.current(targetMoon, sessionRef.current)
     },
     [],
+  )
+
+  const handleEmbeddedArtifactOpen = useCallback(
+    (req: EmbeddedArtifactOpenRequest): boolean => {
+      openInlineArtifact({
+        kind: req.kind,
+        lang: req.lang,
+        code: req.code,
+        ...(req.meta ? { meta: req.meta } : {}),
+      })
+      return true
+    },
+    [openInlineArtifact],
   )
 
   const renderMarkdownCodeBlock = useCallback(
@@ -2087,7 +2146,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
           >
             {effectiveTabs.map((tab, idx) => {
               const isActive = tab.id === session.id
-              const isTabRunning = isActive ? snapshot.running : tab.streaming
+              const isTabRunning = isActive ? activeRunning : tab.streaming
               const isDraggingThis = draggingTabId === tab.id
               const showInsertBefore = mergeDropActive && mergeInsertIndex === idx
               const showInsertAfter =
@@ -2146,7 +2205,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
                   {!isMultiTab && (
                     <span className={css.partnerBadge}>{tab.partnerName}</span>
                   )}
-                  {!isMultiTab && (snapshot.running || session.streaming) && (
+                  {!isMultiTab && activeRunning && (
                     <span className={css.livePill} role="status">
                       {t('atlas.window.streaming')}
                     </span>
@@ -2243,7 +2302,11 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       {useEmbeddedSingleChat && renderEmbeddedConversation ? (
         <>
           <div className={css.embeddedBody} data-atlas-embedded-body="true">
-            {renderEmbeddedConversation(session.id)}
+            <ApsisEmbeddedArtifactOpenContext.Provider value={handleEmbeddedArtifactOpen}>
+              <ApsisEmbeddedSessionRefContext.Provider value={handleEmbeddedSessionRef}>
+                {renderEmbeddedConversation(session.id)}
+              </ApsisEmbeddedSessionRefContext.Provider>
+            </ApsisEmbeddedArtifactOpenContext.Provider>
           </div>
           {activeMoons.length > 0 && (
             <div ref={moonsStripRef} className={css.moonsStrip} data-atlas-win-moons="true">

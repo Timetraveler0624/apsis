@@ -3,6 +3,7 @@ import {
   captureBtwHostFocusToken,
   captureBtwSelectionToken,
   commitBtwSelectionIfCurrent,
+  isUnpromotedBtwBranchSession,
   normalizeApsisSessionId,
   readApsisClients,
   type ApsisBtwClientLike,
@@ -328,9 +329,17 @@ export function createBtwInputTriggerSource(
     readonly isSessionBlank?: (sessionId: string) => boolean
     readonly isSessionSubagent?: (sessionId: string) => boolean
     readonly isSessionGroup?: (sessionId: string) => boolean
+    readonly isSessionBtwBranch?: (sessionId: string) => boolean
     readonly onBranchCreated?: (parentSessionId: string, branchSessionId: string) => void
   },
 ): InputTriggerSourceLike {
+  const isBtwBranch = (sessionId: string): boolean => {
+    if (!sessionId) return false
+    if (options.isSessionBtwBranch) return Boolean(options.isSessionBtwBranch(sessionId))
+    const btwSnap = options.getBtwClient()?.store?.getSnapshot?.()
+    return isUnpromotedBtwBranchSession(btwSnap, sessionId)
+  }
+
   const isBlankSession = (session: InputTriggerSessionProjectionLike): boolean => {
     const sid = typeof session?.sessionId === 'string' ? session.sessionId.trim() : ''
     if (!sid) return true
@@ -342,7 +351,11 @@ export function createBtwInputTriggerSource(
     if (isBlankSession(session)) return true
     const sid = typeof session?.sessionId === 'string' ? session.sessionId.trim() : ''
     if (!sid) return true
-    return Boolean(options.isSessionSubagent?.(sid) || options.isSessionGroup?.(sid))
+    return Boolean(
+      options.isSessionSubagent?.(sid) ||
+        options.isSessionGroup?.(sid) ||
+        isBtwBranch(sid),
+    )
   }
 
   const buildClaim = (session: InputTriggerSessionProjectionLike): InputTriggerCommandClaimLike => {
@@ -359,6 +372,9 @@ export function createBtwInputTriggerSource(
         }
         if (sid && options.isSessionGroup?.(sid)) {
           return { kind: 'error', text: currentT('btw.card.groupDisabled') }
+        }
+        if (sid && isBtwBranch(sid)) {
+          return { kind: 'error', text: currentT('btw.card.nestedBtwDisabled') }
         }
         if (isBlankSession(session)) {
           return { kind: 'error', text: currentT('btw.command.blankSession') }
@@ -449,6 +465,9 @@ export function createBtwInputTriggerSource(
       if (options.isSessionGroup?.(session.sessionId)) {
         throw new Error(t('btw.card.groupDisabled'))
       }
+      if (isBtwBranch(session.sessionId)) {
+        throw new Error(t('btw.card.nestedBtwDisabled'))
+      }
       if (isBlankSession(session)) {
         throw new Error(t('btw.command.blankSession'))
       }
@@ -481,6 +500,8 @@ export function registerBtwInputTrigger(
     options.isSessionBlank ?? ((sessionId: string) => readLiveSessionBlank(ctx, sessionId))
   const isSessionSubagent = (sessionId: string) => readLiveSessionSubagent(ctx, sessionId)
   const isSessionGroup = (sessionId: string) => readLiveSessionGroupChat(ctx, sessionId)
+  const isSessionBtwBranch = (sessionId: string) =>
+    isUnpromotedBtwBranchSession(getBtwClient()?.store?.getSnapshot?.(), sessionId)
 
   const source = createBtwInputTriggerSource({
     getT,
@@ -488,6 +509,7 @@ export function registerBtwInputTrigger(
     isSessionBlank,
     isSessionSubagent,
     isSessionGroup,
+    isSessionBtwBranch,
     onBranchCreated: options.onBranchCreated,
   })
 

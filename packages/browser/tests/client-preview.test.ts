@@ -634,6 +634,12 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
     expect(normalizeInputUrl('intranet:8080/project')).toBe('http://intranet:8080/project')
     expect(normalizeInputUrl('localhost:1234/a b')).toBe('http://localhost:1234/a%20b')
     expect(normalizeInputUrl('v1.2')).toBe('https://www.bing.com/search?q=v1.2')
+    // R2-02: Explicit schemes NEVER leak to Bing; IPv4-mapped IPv6, ideographic dots & Indic combining-mark TLDs parse directly
+    expect(normalizeInputUrl('file:///C:/workspace/test.html')).toBe('file:///C:/workspace/test.html')
+    expect(normalizeInputUrl('https://intranet:65536/docs')).toBe('https://intranet:65536/docs')
+    expect(normalizeInputUrl('[::ffff:192.0.2.1]:8080/a')).toBe('http://[::ffff:c000:201]:8080/a')
+    expect(normalizeInputUrl('例子。中国/abc')).toMatch(/^https:\/\/xn--.*\/abc$/i)
+    expect(normalizeInputUrl('example.भारत/project')).toMatch(/^https:\/\/example\.xn--.*\/project$/i)
 
     // Error snapshot preserves error message without resetting status to idle
     const errSnap = makeSnapshot({ status: 'error', error: 'Chromium executable not found' })

@@ -2654,11 +2654,21 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
         await act(async () => {
           root.render(createElement(GuideSlot, { sessionId: 's_daily' }))
         })
-        // P3-03: renders runtime macOS shortcut `⌘ + P` instead of hardcoded `Ctrl + Alt + P`
-        expect(container.textContent).toContain('⌘ + P')
+        // P3-03 & R2-14: renders runtime macOS shortcut `⌘ P` without bogus `+` duplication
+        expect(container.textContent).toContain('⌘ P')
         expect(container.textContent).not.toContain('Ctrl + Alt + P')
         // P3-04: `apsis-chat` with placeholder workspaceId still marked as needing workspace!
         expect(container.querySelector('[data-apsis-guide-badge="needs-workspace"]')).not.toBeNull()
+
+        // R2-14: DSH Windows `presentBinding` keys already contain `'+'` -> MUST render `Ctrl + Alt + P` (NOT `Ctrl + + + Alt + + + P`)!
+        await act(async () => {
+          shortcutsCatalog.set([
+            { id: 'workspace.files', keys: ['Ctrl', '+', 'Alt', '+', 'P'] },
+            { id: 'terminal.new', keys: ['Ctrl', '+', '`'] },
+          ])
+        })
+        expect(container.textContent).toContain('Ctrl + Alt + P')
+        expect(container.textContent).not.toContain('+ +')
       })
     } finally {
       ctrl.dispose()
@@ -2768,6 +2778,282 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
         await Promise.resolve()
       })
       expect(doc.activeElement).toBe(selectTrigger)
+    })
+  })
+
+  it('R2-03, R2-04, R2-05, R2-06, R2-10, R2-11, R2-12, R2-13: closes all Codex Round 2 findings across Wing, Guide, Artifacts & Canvas', async () => {
+    // R2-03: Same path with different attachmentId across two messages MUST NOT cross-attach thumbnail,
+    // AND nameless/pathless same-name same-size files across two messages MUST stay separate!
+    const r203 = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          message: {
+            attachments: [{ attachmentId: 'file1', name: 'chart.png', path: 'a/chart.png', mimeType: 'image/png' }],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          message: {
+            attachments: [{ attachmentId: 'file2', name: 'chart.png', path: 'a/chart.png', mimeType: 'image/png' }],
+            content: [{ type: 'image', name: 'chart.png', mimeType: 'image/png', thumbnailUrl: 'data:image/png;base64,FILE2' }],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        seq: 3,
+        data: { message: { attachments: [{ type: 'file', name: 'notes.txt', sizeBytes: 120 }] } },
+      },
+      {
+        type: 'user/message',
+        seq: 4,
+        data: { message: { attachments: [{ type: 'file', name: 'notes.txt', sizeBytes: 120 }] } },
+      },
+    ])
+    const chart1 = r203.items.find(i => i.id === 'file1')
+    const chart2 = r203.items.find(i => i.id === 'file2')
+    expect(chart1?.thumbnailUrl).toBeUndefined()
+    expect(chart2?.thumbnailUrl).toBe('data:image/png;base64,FILE2')
+    expect(r203.items.filter(i => i.name === 'notes.txt')).toHaveLength(2)
+
+    // R2-04: 2-space indented, ordered-list nested, and blockquote nested HTML fences dedent to match DSH parser
+    const expectedHtml = '<div>Hello</div>\n<p>World</p>'
+    const indentedMd = '  ```html\n  <div>Hello</div>\n  <p>World</p>\n  ```'
+    const listMd = '1. Demo\n   ```html\n   <div>Hello</div>\n   <p>World</p>\n   ```'
+    const quoteMd = '> ```html\n> <div>Hello</div>\n> <p>World</p>\n> ```'
+    for (const md of [indentedMd, listMd, quoteMd]) {
+      const scanned = scanArtifactsFromSources([md])
+      expect(scanned.entries).toHaveLength(1)
+      expect(scanned.entries[0]?.code).toBe(expectedHtml)
+      expect(
+        buildArtifactFingerprint(
+          scanned.entries[0]!.kind,
+          scanned.entries[0]!.lang,
+          scanned.entries[0]!.code,
+          scanned.entries[0]!.meta,
+        ),
+      ).toBe(buildArtifactFingerprint('html', 'html', expectedHtml))
+    }
+
+    // R2-13: Full HTML light backdrop uses zero-specificity `:where(:root)` so bare `html` rules win
+    const lightDoc = buildArtifactSandboxSrcDoc({
+      kind: 'html',
+      code: '<!DOCTYPE html><html><head><style>html{background:#123456;}</style></head><body>Hi</body></html>',
+      title: 'Full',
+      allowExternal: false,
+      backdrop: 'light',
+    })
+    expect(lightDoc).toContain(':where(:root){color-scheme:light;background:#ffffff;}')
+
+    // R2-11: Hot-registering a third-party `guide.actions` while Guide is open unregisters Apsis Guide slot immediately
+    let guideRegistered = false
+    let guideActions = [{ options: { id: 'entry-customization' } }]
+    const actionListeners = new Set<() => void>()
+    const guideCtrl = createRightWingController(
+      {
+        sidebarRightTabs: { register: () => () => {} },
+        sidebarRight: { mounted: createMutableStore<string | undefined>('s_1'), openTab: () => {} },
+        slots: {
+          register(opts) {
+            if (opts.name === 'sidebar.right.tab.guide') {
+              guideRegistered = true
+              return () => {
+                guideRegistered = false
+              }
+            }
+            return () => {}
+          },
+          entriesOfSlot(name) {
+            if (name === 'sidebar.right.tab.guide.actions') return guideActions
+            return []
+          },
+          subscribe(name, fn) {
+            if (name === 'sidebar.right.tab.guide.actions') {
+              actionListeners.add(fn)
+              return () => actionListeners.delete(fn)
+            }
+            return () => {}
+          },
+        },
+      },
+      { resolveT: () => tZh },
+    )
+    try {
+      expect(guideRegistered).toBe(true)
+      guideActions = [{ options: { id: 'entry-customization' } }, { options: { id: 'plugin-x' } }]
+      for (const fn of [...actionListeners]) fn()
+      expect(guideRegistered).toBe(false)
+      guideActions = [{ options: { id: 'entry-customization' } }]
+      for (const fn of [...actionListeners]) fn()
+      expect(guideRegistered).toBe(true)
+    } finally {
+      guideCtrl.dispose()
+    }
+
+    await withDom(async ({ container, root }) => {
+      // R2-10: Opening loading displays even when media section exists without memory section,
+      // AND simultaneous memoryError + openingError both surface in zero-section state!
+      await act(async () => {
+        root.render(
+          createElement(ApsisConversationWing, {
+            data: {
+              ...EMPTY_WING_CONVERSATION_DATA,
+              media: [{ id: 'm1', name: 'pic.png', mediaKind: 'image' }],
+            },
+            sessionId: 's_r210',
+            openingLoading: true,
+            t: tZh,
+          }),
+        )
+      })
+      expect(container.querySelector('[data-wing-opening-loading="true"]')).not.toBeNull()
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisConversationWing, {
+            data: EMPTY_WING_CONVERSATION_DATA,
+            sessionId: 's_r210b',
+            memoryError: 'Saved failed',
+            openingError: 'Opening failed',
+            t: tZh,
+          }),
+        )
+      })
+      expect(container.querySelector('[data-wing-memory-error="true"]')).not.toBeNull()
+      expect(container.querySelector('[data-wing-opening-error="true"]')).not.toBeNull()
+
+      // R2-05: Re-retaining a `/btw` branch produces a new binding -> Canvas switches from stale dead binding to fresh binding!
+      const binding1Events = createMutableStore({
+        entries: [{ event: { type: 'assistant/message', seq: 1, data: { message: { role: 'assistant', content: [{ type: 'text', text: '```html\n<div>Old</div>\n```' }] } } } }],
+      })
+      const binding2Events = createMutableStore({
+        entries: [
+          { event: { type: 'assistant/message', seq: 1, data: { message: { role: 'assistant', content: [{ type: 'text', text: '```html\n<div>Old</div>\n```' }] } } } },
+          { event: { type: 'assistant/message', seq: 2, data: { message: { role: 'assistant', content: [{ type: 'text', text: '```html\n<div>Fresh Binding</div>\n```' }] } } } },
+        ],
+      })
+      let currentBinding = { eventSource: binding1Events }
+      let canvasSlotComp: ((props: Record<string, unknown>) => unknown) | null = null
+      const artStore2 = createArtifactStore()
+      const artCtrl2 = createArtifactsController(
+        {
+          slots: {
+            register(opts, comp) {
+              if (opts.name === 'sidebar.right.pane.tab') {
+                canvasSlotComp = comp as unknown as (props: Record<string, unknown>) => unknown
+              }
+              return () => {}
+            },
+          },
+          sidebarRight: { mounted: createMutableStore<string | undefined>('s_main'), openTab: () => {} },
+          get: key => (key === 'sessions' ? { binding: (id: string) => (id === 's_btw' ? currentBinding : undefined) } : undefined),
+        },
+        { store: artStore2, resolveT: () => tZh },
+      )
+      try {
+        const CanvasSlot = canvasSlotComp as (props: Record<string, unknown>) => ReturnType<typeof createElement>
+        const fpOld = buildArtifactFingerprint('html', 'html', '<div>Old</div>')
+        const fpFresh = buildArtifactFingerprint('html', 'html', '<div>Fresh Binding</div>')
+        await act(async () => {
+          root.render(
+            createElement(CanvasSlot, {
+              sessionId: 's_main',
+              useTabInfo: () => ({ tab: { navigation: { revision: 1, params: { sourceSessionId: 's_btw', fingerprint: fpOld } } } }),
+            }),
+          )
+        })
+        // Simulate `/btw` release & re-retain with new binding + clicking fresh artifact!
+        currentBinding = { eventSource: binding2Events }
+        await act(async () => {
+          root.render(
+            createElement(CanvasSlot, {
+              sessionId: 's_main',
+              useTabInfo: () => ({ tab: { navigation: { revision: 2, params: { sourceSessionId: 's_btw', fingerprint: fpFresh } } } }),
+            }),
+          )
+        })
+        const iframeFresh = container.querySelector('[data-apsis-artifact-iframe="true"]') as
+          | (HTMLElement & { srcdoc?: string })
+          | null
+        const freshDoc =
+          iframeFresh?.getAttribute('srcdoc') || iframeFresh?.getAttribute('srcDoc') || iframeFresh?.srcdoc || ''
+        expect(freshDoc).toContain('Fresh Binding')
+      } finally {
+        artCtrl2.dispose()
+      }
+
+      // R2-06 & R2-12: Opening empty canvas -> receiving first SVG measures stage immediately (400 -> 500px at 125%),
+      // AND toggling Desktop -> Tablet -> Mobile -> Desktop preserves exact iframe DOM node identity!
+      const artStore3 = createArtifactStore()
+      await act(async () => {
+        root.render(
+          createElement(ArtifactCanvasTab, {
+            sessionId: 's_empty_then_svg',
+            groups: [],
+            entries: [],
+            store: artStore3,
+            t: tZh,
+          }),
+        )
+      })
+      expect(container.querySelector('[data-apsis-artifact-canvas="empty"]')).not.toBeNull()
+
+      const svgScanned = scanArtifactsFromSources(['```svg\n<svg viewBox="0 0 50 50"></svg>\n```'])
+      await act(async () => {
+        root.render(
+          createElement(ArtifactCanvasTab, {
+            sessionId: 's_empty_then_svg',
+            groups: svgScanned.groups,
+            entries: svgScanned.entries,
+            store: artStore3,
+            t: tZh,
+          }),
+        )
+        await Promise.resolve()
+      })
+      const zoomIn = container.querySelector('[data-apsis-artifact-zoom-action="in"]') as HTMLElement | null
+      await act(async () => {
+        zoomIn?.click()
+        await Promise.resolve()
+      })
+      const zoomedBox = container.querySelector('[data-apsis-artifact-scale-box="true"]') as HTMLElement | null
+      expect(zoomedBox?.style.width).toBe('500px')
+
+      const htmlScanned = scanArtifactsFromSources(['```html\n<div>Stateful</div>\n```'])
+      await act(async () => {
+        root.render(
+          createElement(ArtifactCanvasTab, {
+            sessionId: 's_vp_preserve',
+            groups: htmlScanned.groups,
+            entries: htmlScanned.entries,
+            store: artStore3,
+            t: tZh,
+          }),
+        )
+        await Promise.resolve()
+      })
+      const iframeDesktop = container.querySelector('[data-apsis-artifact-iframe="true"]')
+      expect(iframeDesktop).not.toBeNull()
+      await act(async () => {
+        ;(container.querySelector('[data-apsis-artifact-viewport="tablet"]') as HTMLElement | null)?.click()
+        await Promise.resolve()
+      })
+      expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).toBe(iframeDesktop)
+      await act(async () => {
+        ;(container.querySelector('[data-apsis-artifact-viewport="mobile"]') as HTMLElement | null)?.click()
+        await Promise.resolve()
+      })
+      expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).toBe(iframeDesktop)
+      await act(async () => {
+        ;(container.querySelector('[data-apsis-artifact-viewport="desktop"]') as HTMLElement | null)?.click()
+        await Promise.resolve()
+      })
+      expect(container.querySelector('[data-apsis-artifact-iframe="true"]')).toBe(iframeDesktop)
     })
   })
 })

@@ -199,6 +199,7 @@ export interface RightWingSlotRegistryLike {
     readonly id?: string
     readonly options?: { readonly key?: string; readonly id?: string }
   }[]
+  subscribe?(slotName: string, listener: () => void): () => void
 }
 
 export interface RightWingContextLike extends ApsisServiceLookupLike {
@@ -2092,10 +2093,19 @@ export function createRightWingController(
 
     const shortcutHints = useMemo<Readonly<Record<string, string>> | undefined>(() => {
       if (!shortcutsCatalog || !Array.isArray(shortcutsCatalog)) return undefined
+      const formatShortcutKeys = (keys: readonly string[]): string => {
+        if (keys.length === 0) return ''
+        // DSH Windows `presentBinding` already includes literal `'+'` tokens (`['Ctrl', '+', 'Alt', '+', 'P']`).
+        if (keys.includes('+')) return keys.join(' ')
+        // macOS symbol keycaps (`['⌘', 'P']`, `['⌃', '`']`) stay compact without inserting `'+'`.
+        if (keys.some(k => /[⌘⌃⌥⇧]/.test(k))) return keys.join(' ')
+        return keys.join(' + ')
+      }
       const hints: Record<string, string> = {}
       for (const item of shortcutsCatalog) {
         if (!item || !Array.isArray(item.keys) || item.keys.length === 0) continue
-        const label = item.keys.join(' + ')
+        const label = formatShortcutKeys(item.keys)
+        if (!label) continue
         if (item.id === 'workspace.files') {
           hints.files = label
         } else if (item.id === 'terminal.new') {
@@ -2196,19 +2206,48 @@ export function createRightWingController(
     })
   }
 
-  const registerGuideSlot = (): (() => void) =>
-    ctx.slots.register(
-      {
-        name: 'sidebar.right.tab.guide',
-        priority: -10,
-        // DSH chain-slot election checks `matched !== null` (`scoped-slots.tsx:1451-1479`),
-        // so returning `null` (not `false`) cleanly yields to DSH `GuideBody` when unknown
-        // third-party `guide.entry` / `guide.actions` providers exist (`UX4-P2-11`).
-        select: () => (shouldUseApsisGuide() ? true : null),
-        locale: APSIS_SHELL_LOCALE_NS,
-      },
-      ApsisGuideSlot as (props: never) => ReactNode,
-    )
+  const registerGuideSlot = (): (() => void) => {
+    const doRegister = (): (() => void) =>
+      ctx.slots.register(
+        {
+          name: 'sidebar.right.tab.guide',
+          priority: -10,
+          // DSH chain-slot election checks `matched !== null` (`scoped-slots.tsx:1451-1479`),
+          // so returning `null` (not `false`) cleanly yields to DSH `GuideBody` when unknown
+          // third-party `guide.entry` / `guide.actions` providers exist (`UX4-P2-11`).
+          select: () => (shouldUseApsisGuide() ? true : null),
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        ApsisGuideSlot as (props: never) => ReactNode,
+      )
+
+    if (typeof ctx.slots.subscribe !== 'function') {
+      return doRegister()
+    }
+
+    // Subscribe to both `guide.entry` and `guide.actions` slot mutations so hot-registering or
+    // unloading a third-party provider while Guide is open immediately bumps `sidebar.right.tab.guide`
+    // and forces DSH `SlotOutlet` to re-elect (`R2-11`).
+    let activeDispose: (() => void) | null = shouldUseApsisGuide() ? doRegister() : null
+    const syncRegistration = (): void => {
+      const wantApsis = shouldUseApsisGuide()
+      if (wantApsis && !activeDispose) {
+        activeDispose = doRegister()
+      } else if (!wantApsis && activeDispose) {
+        const prev = activeDispose
+        activeDispose = null
+        prev()
+      }
+    }
+    const unsubEntry = ctx.slots.subscribe('sidebar.right.tab.guide.entry', syncRegistration)
+    const unsubActions = ctx.slots.subscribe('sidebar.right.tab.guide.actions', syncRegistration)
+    return () => {
+      unsubEntry()
+      unsubActions()
+      activeDispose?.()
+      activeDispose = null
+    }
+  }
 
   if (typeof ctx.slots.inject === 'function') {
     disposers.push(ctx.slots.inject('sidebar.right.tab.guide', registerGuideSlot))

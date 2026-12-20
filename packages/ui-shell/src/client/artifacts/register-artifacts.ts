@@ -576,9 +576,13 @@ export function createArtifactsController(
 
     const rawChatSnapshot = props.useChat ? props.useChat((snap) => snap) : undefined
     const chatSnapshot = isForeignSession ? undefined : rawChatSnapshot
+    const storeSnap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+    const navRevision = tabInfo?.tab?.navigation?.revision
+    // Resolve live binding on navigation revision or store revision updates so re-retaining a
+    // previously released `/btw` branch immediately switches from the old dead binding to the new one (`R2-05`).
     const eventSource = useMemo(
       () => resolveSessionEventSource(ctx, effectiveSessionId),
-      [effectiveSessionId],
+      [effectiveSessionId, navRevision, storeSnap.revision],
     )
     // Preserve `this` binding on DSH `eventSource` methods (class instances reading `this.snapshot`/`this.listeners`).
     const subscribeEventSource = useCallback(
@@ -594,7 +598,6 @@ export function createArtifactsController(
       getEventSourceSnapshot,
       getEventSourceSnapshot,
     )
-    const storeSnap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
 
     const chatTexts = useMemo(() => {
       const resolved = resolveSessionArtifactAssistantTexts(chatSnapshot, eventSourceSnap)

@@ -170,11 +170,11 @@ function buildHtmlSandboxDoc(
   }
 
   // Always place CSP meta strictly ahead of every byte of artifact markup.
-  // When Light canvas backdrop is toggled on, inject a low-specificity `:root` light default
-  // before author styles so transparent full HTML docs switch to light while explicit author
-  // `html`/`body` backgrounds still win.
+  // When Light canvas backdrop is toggled on, inject a zero-specificity `:where(:root)` light
+  // default before author styles so transparent full HTML docs switch to light while even bare
+  // author `html`/`body` background rules win with higher specificity (`R2-13`).
   const fullDocBackdropStyle = lightBackdrop
-    ? '<style data-apsis-backdrop="light">:root{color-scheme:light;background:#ffffff;}</style>'
+    ? '<style data-apsis-backdrop="light">:where(:root){color-scheme:light;background:#ffffff;}</style>'
     : ''
   return `<!DOCTYPE html><meta charset="utf-8">${cspMeta}${fullDocBackdropStyle}\n${remainder}`
 }

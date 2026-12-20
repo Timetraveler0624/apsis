@@ -1803,7 +1803,7 @@ export function aggregateContextMediaWithMeta(
         ? `${item.mediaKind}:${item.thumbnailUrl}`
         : explicitAttachmentId
           ? `${item.mediaKind}:att:${explicitAttachmentId}`
-          : `${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
+          : `${eventSeed ?? 'extra'}::${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
     const existingExact = byKey.get(dedupeKey)
     if (existingExact) {
       const existingMeta = metaByKey.get(dedupeKey)
@@ -1847,8 +1847,6 @@ export function aggregateContextMediaWithMeta(
         }
         return
       }
-      candidateKeys.push(dedupeKey)
-      nameFallbackKeysByEventSignature.set(signature, candidateKeys)
     }
     const finalKey = byKey.has(dedupeKey) ? `${dedupeKey}#${String(order.length)}` : dedupeKey
     order.push(finalKey)
@@ -1857,6 +1855,11 @@ export function aggregateContextMediaWithMeta(
       ...(explicitAttachmentId ? { attachmentId: explicitAttachmentId } : {}),
       ...(eventSeed ? { eventSeed } : {}),
     })
+    if (signature) {
+      const candidateKeys = nameFallbackKeysByEventSignature.get(signature) ?? []
+      candidateKeys.push(finalKey)
+      nameFallbackKeysByEventSignature.set(signature, candidateKeys)
+    }
   }
 
   if (Array.isArray(extraItems)) {

@@ -67,11 +67,14 @@ function createMockCdpRig(options?: {
   let forceFocusStatus: 'ok' | 'focus_mismatch' | 'sensitive_active' | null = null
   let redirectNextNavigateTo: string | null = null
   let failNextDragMoveAtCall: number | null = null
+  let failNextMousePressed = false
   let dragMoveCount = 0
   let navHistory: {
     currentIndex: number
     entries: Array<{ id: number; url: string; title: string }>
     delayMs: number
+    emitSubframeFirst?: boolean
+    suppressCommit?: boolean
   } | null = null
 
   const findTabBySession = (sid?: string): MockTabState =>
@@ -180,6 +183,10 @@ function createMockCdpRig(options?: {
           })
           break
         }
+        case 'Page.getFrameTree': {
+          result = { frameTree: { frame: { id: 'main-frame-1', url: tab.url } } }
+          break
+        }
         case 'Page.getNavigationHistory': {
           if (navHistory) {
             result = {
@@ -200,12 +207,29 @@ function createMockCdpRig(options?: {
           result = {}
           if (navHistory && idx >= 0) {
             const target = navHistory.entries[idx]!
+            if (navHistory.emitSubframeFirst) {
+              queueMicrotask(() => {
+                if (this.readyState !== 1) return
+                this.emitCdpEvent(
+                  'Page.frameNavigated',
+                  { frame: { id: 'subframe-ad-1', parentId: 'main-frame-1', url: 'https://ads.example/' } },
+                  msg.sessionId,
+                )
+              })
+            }
+            if (navHistory.suppressCommit) {
+              break
+            }
             const commit = () => {
               if (this.readyState !== 1) return
               navHistory!.currentIndex = idx
               tab.url = target.url
               tab.title = target.title
-              this.emitCdpEvent('Page.loadEventFired', { timestamp: Date.now() }, msg.sessionId)
+              this.emitCdpEvent(
+                'Page.frameNavigated',
+                { frame: { id: 'main-frame-1', url: target.url } },
+                msg.sessionId,
+              )
             }
             if (navHistory.delayMs > 0) {
               setTimeout(commit, navHistory.delayMs)
@@ -228,6 +252,19 @@ function createMockCdpRig(options?: {
           break
         }
         case 'Input.dispatchMouseEvent': {
+          if (msg.params?.type === 'mousePressed' && failNextMousePressed) {
+            failNextMousePressed = false
+            queueMicrotask(() => {
+              if (this.readyState !== 1) return
+              this.emitEvent('message', {
+                data: JSON.stringify({
+                  id: msg.id,
+                  error: { code: -32000, message: 'Injected mousePressed timeout' },
+                }),
+              })
+            })
+            return
+          }
           if (
             msg.params?.type === 'mouseMoved' &&
             msg.params?.buttons === 1 &&
@@ -412,11 +449,16 @@ function createMockCdpRig(options?: {
       failNextDragMoveAtCall = callIdx
       dragMoveCount = 0
     },
+    setFailNextMousePressed: (v: boolean) => {
+      failNextMousePressed = v
+    },
     setNavigationHistory: (
       history: {
         currentIndex: number
         entries: Array<{ id: number; url: string; title: string }>
         delayMs?: number
+        emitSubframeFirst?: boolean
+        suppressCommit?: boolean
       } | null,
     ) => {
       navHistory = history
@@ -424,6 +466,8 @@ function createMockCdpRig(options?: {
             currentIndex: history.currentIndex,
             entries: history.entries.map(e => ({ ...e })),
             delayMs: history.delayMs ?? 0,
+            ...(history.emitSubframeFirst ? { emitSubframeFirst: true } : {}),
+            ...(history.suppressCommit ? { suppressCommit: true } : {}),
           }
         : null
     },
@@ -1259,6 +1303,59 @@ describe('@apsis-ai/browser manager & zero-dep CDP engine', () => {
         .map(c => String(c.params?.type))
       expect(mouseTypes).toContain('mousePressed')
       expect(mouseTypes[mouseTypes.length - 1]).toBe('mouseReleased')
+
+      // R2-08: Even when `mousePressed` itself fails/times out after wire send, `finally` MUST send `mouseReleased`!
+      rig.sentCommands.length = 0
+      rig.setFailNextMousePressed(true)
+      const pressFailDrag = await manager.executeUiAction({
+        action: 'drag',
+        fromX: 80,
+        fromY: 90,
+        toX: 200,
+        toY: 190,
+      })
+      expect(pressFailDrag.ok).toBe(false)
+      const pressFailMouseTypes = rig.sentCommands
+        .filter(c => c.method === 'Input.dispatchMouseEvent')
+        .map(c => String(c.params?.type))
+      expect(pressFailMouseTypes).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased'])
+
+      // R2-07a: Subframe `Page.frameNavigated` fires before main frame -> MUST wait for main frame commit!
+      rig.setNavigationHistory({
+        currentIndex: 1,
+        entries: [
+          { id: 10, url: 'https://example.com/main-1', title: 'Main One' },
+          { id: 20, url: 'https://example.com/main-2', title: 'Main Two' },
+        ],
+        delayMs: 35,
+        emitSubframeFirst: true,
+      })
+      const subRes = await manager.executeUiAction({ action: 'goBack' })
+      expect(subRes.ok).toBe(true)
+      expect(subRes.snapshot?.url).toBe('https://example.com/main-1')
+      expect(subRes.snapshot?.title).toBe('Main One')
+
+      // R2-07b: When navigation never commits before timeout and history never advances -> returns ok: false, moved: false!
+      vi.useFakeTimers()
+      try {
+        rig.setNavigationHistory({
+          currentIndex: 1,
+          entries: [
+            { id: 10, url: 'https://example.com/stuck-1', title: 'Stuck One' },
+            { id: 20, url: 'https://example.com/stuck-2', title: 'Stuck Two' },
+          ],
+          suppressCommit: true,
+        })
+        rig.setActiveTabState('https://example.com/stuck-2', 'Stuck Two')
+        const stuckPromise = manager.executeUiAction({ action: 'goBack' })
+        await vi.advanceTimersByTimeAsync(2600)
+        const stuckRes = await stuckPromise
+        expect(stuckRes.ok).toBe(false)
+        expect((stuckRes.detail as { moved?: boolean; timedOut?: boolean } | undefined)?.moved).toBe(false)
+        expect(stuckRes.snapshot?.url).toBe('https://example.com/stuck-2')
+      } finally {
+        vi.useRealTimers()
+      }
     } finally {
       unsub()
       await manager.dispose()

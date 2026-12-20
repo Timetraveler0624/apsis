@@ -528,13 +528,18 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
       { action: 'typeText', text: '中文' },
     ])
 
-    // P2-10: Two standard W3C pointer taps (`detail: 0`) at same spot within 450ms send clickCount 1 then 2!
+    // P2-10 & R2-01: Two standard W3C pointer taps (`detail: 0`) MUST emit clickCount [1, 2]
+    // even when normal `lostpointercapture` fires after `pointerup` AND first click triggers `running -> paused_for_human`!
     postedActions.length = 0
     await act(async () => {
       img.dispatchEvent(createFakeEvent('pointerdown', { pointerId: 1, button: 0, detail: 0, clientX: 100, clientY: 100 }))
       img.dispatchEvent(createFakeEvent('pointerup', { pointerId: 1, button: 0, detail: 0, clientX: 100, clientY: 100 }))
+      img.dispatchEvent(createFakeEvent('lostpointercapture', { pointerId: 1 }))
+      FakeEventSource.latest?.emit('snapshot', makeSnapshot({ status: 'paused_for_human', pausedForHuman: true }))
+      await Promise.resolve()
       img.dispatchEvent(createFakeEvent('pointerdown', { pointerId: 1, button: 0, detail: 0, clientX: 101, clientY: 100 }))
       img.dispatchEvent(createFakeEvent('pointerup', { pointerId: 1, button: 0, detail: 0, clientX: 101, clientY: 100 }))
+      img.dispatchEvent(createFakeEvent('lostpointercapture', { pointerId: 1 }))
       await Promise.resolve()
     })
     expect(postedActions.filter(a => a.action === 'clickAt').map(a => (a as { clickCount?: number }).clickCount)).toEqual([1, 2])
@@ -588,6 +593,40 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
       await vi.advanceTimersByTimeAsync(80)
     })
     expect(altWheel.defaultPrevented).toBe(false)
+    expect(postedActions).toEqual([])
+
+    // Baseline wheel-buffer hygiene: switching tabs within 60ms cancels pending wheel scroll from old tab!
+    postedActions.length = 0
+    await act(async () => {
+      img.dispatchEvent(
+        createFakeEvent('wheel', {
+          clientX: 200,
+          clientY: 200,
+          deltaX: 0,
+          deltaY: 90,
+          altKey: false,
+          cancelable: true,
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(15)
+    })
+    await act(async () => {
+      FakeEventSource.latest?.emit(
+        'snapshot',
+        makeSnapshot({
+          status: 'running',
+          activeTabId: 'tab-2',
+          tabs: [
+            { id: 'tab-1', title: 'One', url: 'https://example.com/', active: false },
+            { id: 'tab-2', title: 'Two', url: 'https://example.org/', active: true },
+          ],
+        }),
+      )
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(80)
+    })
     expect(postedActions).toEqual([])
   })
 
@@ -666,5 +705,39 @@ describe('@apsis-ai/browser UX-4 Round 2 Codex interactive regressions', () => {
     const probeBanner = container.querySelector('[data-apsis-browser-cdp-probe="ok"]')
     expect(probeBanner).not.toBeNull()
     expect(probeBanner?.textContent).toContain('Chrome/136 ready')
+
+    // R2-09: Reset browser -> open blank page fails -> clicking Retry MUST retry `about:blank`, NOT stale `example.org`!
+    const resetBtn = container.querySelector('[data-apsis-browser-action="reset-browser"]')!
+    await act(async () => {
+      resetBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      FakeEventSource.latest?.emit('snapshot', idleSnap)
+      await Promise.resolve()
+    })
+    const openBlankBtn = container.querySelector('[data-apsis-browser-action="open-blank"]')!
+    expect(openBlankBtn).not.toBeNull()
+    await act(async () => {
+      openBlankBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const retryBlankBtn = container.querySelector('[data-apsis-browser-action="retry-launch"]')!
+    await act(async () => {
+      retryBlankBtn.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const navHistory = postedActions
+      .filter(a => a.action === 'navigate')
+      .map(a => (a as { url: string }).url)
+    expect(navHistory).toEqual([
+      'https://example.org',
+      'https://example.org',
+      'about:blank',
+      'about:blank',
+    ])
   })
 })

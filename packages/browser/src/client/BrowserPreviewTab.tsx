@@ -113,10 +113,11 @@ export function scaleCanvasPointerCoords(input: {
 }
 
 const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
-const IPV6_AUTHORITY_RE = /^\[[0-9a-fA-F:]+\](?::(\d{1,5}))?$/
+const IPV6_AUTHORITY_RE = /^\[[0-9a-fA-F:.]+\](?::(\d{1,5}))?$/
 const IPV4_AUTHORITY_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?$/
 const HOST_WITH_PORT_RE = /^([^:/?#\s]+):(\d{1,5})$/
-const VALID_TLD_RE = /^(?:xn--[a-z0-9-]{2,}|[\p{L}]{2,})$/iu
+const VALID_TLD_RE = /^(?:xn--[a-z0-9-]{2,}|(?=\p{L})[\p{L}\p{M}]{2,})$/iu
+const IDEOGRAPHIC_DOTS_RE = /[\u3002\uFF0E\uFF61]/g
 
 function isValidPortNumber(rawPort: string | undefined): boolean {
   if (!rawPort) return true
@@ -164,13 +165,16 @@ export function normalizeInputUrl(raw: string): string {
     const afterScheme = trimmed.slice(schemeEnd)
     const hasExplicitPath = /[/?#]/.test(afterScheme)
     const normalized = finalizeNormalizedUrl(trimmed, !hasExplicitPath)
-    if (normalized) return normalized
+    // Explicit schemes (`file:///...`, invalid ports like `https://intranet:65536/docs`) MUST
+    // NEVER leak into an external search engine: pass through for strict backend rejection.
+    return normalized ?? trimmed
   }
 
   // Split leading authority (host[:port]) from optional path/query/hash so paths with spaces
   // such as `localhost:1234/a b` still parse as direct URLs while plain phrases become searches.
   const firstDelimiterIdx = trimmed.search(/[/?#]/)
-  const authority = firstDelimiterIdx >= 0 ? trimmed.slice(0, firstDelimiterIdx) : trimmed
+  const rawAuthority = firstDelimiterIdx >= 0 ? trimmed.slice(0, firstDelimiterIdx) : trimmed
+  const authority = rawAuthority.replace(IDEOGRAPHIC_DOTS_RE, '.')
   const rest = firstDelimiterIdx >= 0 ? trimmed.slice(firstDelimiterIdx) : ''
 
   if (authority && !/\s/.test(authority)) {
@@ -668,10 +672,29 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     }
   }, [snapshotUrl, editingUrl, snapshotStatus])
 
-  // Clear in-flight pointer drag and multi-click state whenever active tab or browser status changes
+  const prevActiveTabIdRef = useRef<string | null>(activeTabId)
+  const activeTabIdRef = useRef<string | null>(activeTabId)
+  activeTabIdRef.current = activeTabId
+
+  const clearPendingWheel = () => {
+    wheelBufferRef.current = null
+    if (wheelTimerRef.current !== null) {
+      clearTimeout(wheelTimerRef.current)
+      wheelTimerRef.current = null
+    }
+  }
+
+  // Clear in-flight pointer drag and wheel buffer on tab switch or idle/error teardown,
+  // while preserving double-click timing across normal `running -> paused_for_human` handoff!
   useEffect(() => {
-    pointerDownRef.current = null
-    lastClickRef.current = null
+    const tabChanged = prevActiveTabIdRef.current !== activeTabId
+    prevActiveTabIdRef.current = activeTabId
+    const isTerminalStatus = snapshotStatus === 'idle' || snapshotStatus === 'error'
+    if (tabChanged || isTerminalStatus) {
+      pointerDownRef.current = null
+      lastClickRef.current = null
+      clearPendingWheel()
+    }
   }, [activeTabId, snapshotStatus])
 
   // Initial snapshot fetch + live SSE stream subscription (closes immediately on unmount!)
@@ -742,6 +765,24 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     request: BrowserUiActionRequest,
     options?: { readonly silentBusy?: boolean },
   ): Promise<BrowserUiActionResponse> => {
+    if (
+      request.action === 'selectTab' ||
+      request.action === 'newTab' ||
+      request.action === 'closeTab' ||
+      request.action === 'navigate' ||
+      request.action === 'goBack' ||
+      request.action === 'goForward' ||
+      request.action === 'reload' ||
+      request.action === 'close'
+    ) {
+      clearPendingWheel()
+    }
+    if (request.action === 'navigate') {
+      setLastSubmittedUrl(request.url)
+    } else if (request.action === 'close') {
+      setLastSubmittedUrl('')
+      setUrlDraft('')
+    }
     if (!options?.silentBusy) {
       setBusyAction(request.action)
     }
@@ -903,6 +944,16 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
     lastClickRef.current = null
   }
 
+  // Per W3C Pointer Events, normal `releasePointerCapture` on `pointerup` ALSO fires
+  // `lostpointercapture`. Only cancel gesture/double-click history if a gesture was still in flight!
+  const handleImageLostPointerCapture = (ev: PointerEvent<HTMLImageElement>) => {
+    const start = pointerDownRef.current
+    if (start && start.pointerId === ev.pointerId) {
+      pointerDownRef.current = null
+      lastClickRef.current = null
+    }
+  }
+
   const hasFrame = Boolean(state.frame)
   wheelContextRef.current = {
     zoomMode,
@@ -942,11 +993,12 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
         dy: (existing?.dy ?? 0) + ev.deltaY,
       }
       if (wheelTimerRef.current === null) {
+        const queuedTabId = activeTabIdRef.current
         wheelTimerRef.current = setTimeout(() => {
           wheelTimerRef.current = null
           const pending = wheelBufferRef.current
           wheelBufferRef.current = null
-          if (!pending) return
+          if (!pending || activeTabIdRef.current !== queuedTabId) return
           wheelContextRef.current?.sendScroll({
             x: pending.x,
             y: pending.y,
@@ -1032,7 +1084,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   // ── Error recovery view (NEVER falsely display "waiting for first frame" on error!) ──
   if (isErrorState) {
     const retryTarget =
-      normalizeInputUrl(urlDraft) || lastSubmittedUrl || snapshot.url || 'about:blank'
+      lastSubmittedUrl || normalizeInputUrl(urlDraft) || snapshot.url || 'about:blank'
     return (
       <div className={styles.root} data-apsis-browser-preview="error">
         <div className={styles.idleWrap}>
@@ -1429,7 +1481,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
               onPointerDown={handleImagePointerDown}
               onPointerUp={handleImagePointerUp}
               onPointerCancel={handleImagePointerCancel}
-              onLostPointerCapture={handleImagePointerCancel}
+              onLostPointerCapture={handleImageLostPointerCapture}
             />
           ) : (
             <div className={styles.stagePlaceholder}>

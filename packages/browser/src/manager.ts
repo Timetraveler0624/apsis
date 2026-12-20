@@ -841,18 +841,49 @@ export class ApsisBrowserManager implements BrowserServiceApi {
                     : 'Already at the end of navigation history.',
               }
             }
-            await this.runAndWaitForNavigation(client, sid, async () => {
+            const committed = await this.runAndWaitForNavigation(client, sid, async () => {
               await client.send(
                 'Page.navigateToHistoryEntry',
                 { entryId: targetEntry.id },
                 { sessionId: sid },
               )
             })
-            if (typeof targetEntry.url === 'string' && targetEntry.url) {
-              this.currentUrl = targetEntry.url
-            }
             await this.refreshTabsList().catch(() => undefined)
             await this.refreshActivePageMeta().catch(() => undefined)
+            if (!committed) {
+              const postHist = (await client
+                .send('Page.getNavigationHistory', {}, { sessionId: sid })
+                .catch(() => null)) as
+                | {
+                    readonly currentIndex?: number
+                    readonly entries?: ReadonlyArray<{ readonly id: number; readonly url?: string }>
+                  }
+                | null
+              const postIdx = typeof postHist?.currentIndex === 'number' ? postHist.currentIndex : -1
+              const postEntry =
+                Array.isArray(postHist?.entries) && postIdx >= 0
+                  ? postHist.entries[postIdx]
+                  : undefined
+              const actuallyMoved =
+                postIdx === nextIdx ||
+                postEntry?.id === targetEntry.id ||
+                (Boolean(targetEntry.url) && this.currentUrl === targetEntry.url)
+              if (!actuallyMoved) {
+                this.emitSnapshot()
+                return {
+                  ok: false,
+                  snapshot: this.getSnapshot(),
+                  detail: { moved: false, timedOut: true },
+                  error:
+                    req.action === 'goBack'
+                      ? 'Back navigation timed out before committing.'
+                      : 'Forward navigation timed out before committing.',
+                }
+              }
+            }
+            if (typeof targetEntry.url === 'string' && targetEntry.url && !this.currentUrl) {
+              this.currentUrl = targetEntry.url
+            }
             this.emitSnapshot()
             await this.captureAndBroadcastSingleFrame()
             return {
@@ -868,13 +899,21 @@ export class ApsisBrowserManager implements BrowserServiceApi {
             this.touchActivity()
             const sid = this.requireActiveSession()
             const client = this.cdp!
-            await this.runAndWaitForNavigation(client, sid, async () => {
+            const committed = await this.runAndWaitForNavigation(client, sid, async () => {
               await client.send('Page.reload', {}, { sessionId: sid })
             })
             await this.refreshTabsList().catch(() => undefined)
             await this.refreshActivePageMeta().catch(() => undefined)
             this.emitSnapshot()
             await this.captureAndBroadcastSingleFrame()
+            if (!committed) {
+              return {
+                ok: false,
+                snapshot: this.getSnapshot(),
+                detail: { timedOut: true },
+                error: 'Page reload timed out before committing.',
+              }
+            }
             return { ok: true, snapshot: this.getSnapshot(), summary: 'Reloaded active page.' }
           }
 
@@ -958,12 +997,14 @@ export class ApsisBrowserManager implements BrowserServiceApi {
                 { type: 'mouseMoved', x: req.fromX, y: req.fromY, button: 'none' },
                 { sessionId: sid },
               )
+              // Arm cleanup BEFORE transmitting `mousePressed` so even a response timeout after
+              // wire send triggers a best-effort `mouseReleased` on the original CDP session.
+              pressed = true
               await client.send(
                 'Input.dispatchMouseEvent',
                 { type: 'mousePressed', x: req.fromX, y: req.fromY, button: 'left', clickCount: 1 },
                 { sessionId: sid },
               )
-              pressed = true
               const steps = 4
               for (let step = 1; step <= steps; step += 1) {
                 const ratio = step / steps
@@ -1835,19 +1876,43 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     sid: string,
     trigger: () => Promise<void>,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    let mainFrameId: string | undefined
+    try {
+      const tree = (await client.send('Page.getFrameTree', {}, { sessionId: sid, timeoutMs: 1000 })) as
+        | { readonly frameTree?: { readonly frame?: { readonly id?: string } } }
+        | undefined
+      if (typeof tree?.frameTree?.frame?.id === 'string' && tree.frameTree.frame.id) {
+        mainFrameId = tree.frameTree.frame.id
+      }
+    } catch {
+      // Optional in minimal mock CDP rigs; fall back to inspecting `frame.parentId`.
+    }
+
+    let committed = false
     let resolveNav: (() => void) | undefined
     const navDone = new Promise<void>(r => {
       resolveNav = r
     })
     const unsub = client.onEvent(ev => {
-      if (
-        ev.sessionId === sid &&
-        (ev.method === 'Page.loadEventFired' ||
-          ev.method === 'Page.domContentEventFired' ||
-          ev.method === 'Page.frameNavigated' ||
-          ev.method === 'Page.navigatedWithinDocument')
-      ) {
+      if (ev.sessionId !== sid) return
+      if (ev.method === 'Page.loadEventFired' || ev.method === 'Page.domContentEventFired') {
+        committed = true
+        resolveNav?.()
+        return
+      }
+      if (ev.method === 'Page.frameNavigated') {
+        const frame = (ev.params as { readonly frame?: { readonly id?: string; readonly parentId?: string } } | undefined)?.frame
+        if (frame?.parentId) return
+        if (mainFrameId && frame?.id && frame.id !== mainFrameId) return
+        committed = true
+        resolveNav?.()
+        return
+      }
+      if (ev.method === 'Page.navigatedWithinDocument') {
+        const frameId = (ev.params as { readonly frameId?: string } | undefined)?.frameId
+        if (mainFrameId && frameId && frameId !== mainFrameId) return
+        committed = true
         resolveNav?.()
       }
     })
@@ -1857,6 +1922,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     } finally {
       unsub()
     }
+    return committed
   }
 
   private async navigateActiveTab(normalizedUrl: string, signal?: AbortSignal): Promise<void> {

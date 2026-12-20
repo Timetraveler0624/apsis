@@ -5,7 +5,6 @@ import type {
   ArtifactVersionGroup,
 } from './types.js'
 
-const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/
 const META_KV_RE = /\b(title|filename|file|name|id)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))/gi
 const HTML_TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/i
 const MD_HEADING_RE = /^[ ]{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/m
@@ -248,6 +247,38 @@ export function deriveArtifactFilename(
 const FENCED_BLOCKS_CACHE_LIMIT = 256
 const fencedBlocksCache = new Map<string, readonly ParsedFenceBlock[]>()
 
+const FENCE_OPEN_CONTAINER_RE =
+  /^((?:[ ]{0,3}>[ ]?)*)([ ]*)((?:(?:[-+*]|\d{1,9}[.)])[ ]+)?)([ ]*)(`{3,}|~{3,})([^\n]*)$/
+
+function countBlockquoteMarkers(prefix: string): number {
+  let count = 0
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (prefix[i] === '>') count += 1
+  }
+  return count
+}
+
+function stripContainerPrefix(
+  line: string,
+  blockquoteDepth: number,
+  indentLen: number,
+): { readonly matchedQuote: boolean; readonly text: string } {
+  let rest = line
+  for (let q = 0; q < blockquoteDepth; q += 1) {
+    const m = /^[ ]{0,3}>[ ]?/.exec(rest)
+    if (!m) return { matchedQuote: false, text: rest }
+    rest = rest.slice(m[0].length)
+  }
+  if (indentLen > 0) {
+    let strip = 0
+    while (strip < indentLen && strip < rest.length && rest[strip] === ' ') {
+      strip += 1
+    }
+    rest = rest.slice(strip)
+  }
+  return { matchedQuote: true, text: rest }
+}
+
 function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[] {
   if (!markdown || markdown.length === 0) return []
   // Fast reject when no fence delimiter exists anywhere in the text
@@ -269,15 +300,23 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
 
   while (i < lines.length) {
     const line = lines[i] ?? ''
-    const open = FENCE_OPEN_RE.exec(line)
+    const open = FENCE_OPEN_CONTAINER_RE.exec(line)
     if (!open) {
       i += 1
       continue
     }
-    const marker = open[1]!
+    const quotePrefix = open[1] ?? ''
+    const blockquoteDepth = countBlockquoteMarkers(quotePrefix)
+    const indentLen = (open[2] ?? '').length + (open[3] ?? '').length + (open[4] ?? '').length
+    const marker = open[5]!
     const markerChar = marker[0]!
     const markerLen = marker.length
-    const infoRaw = (open[2] ?? '').trim()
+    const infoRaw = (open[6] ?? '').trim()
+    // Backtick info strings cannot contain backticks per CommonMark §4.5
+    if (markerChar === '`' && infoRaw.includes('`')) {
+      i += 1
+      continue
+    }
     const langMatch = /^([\w-]+)/.exec(infoRaw)
     const lang = (langMatch?.[1] ?? '').toLowerCase()
     const meta = langMatch ? infoRaw.slice(langMatch[0].length).trim() : infoRaw
@@ -289,12 +328,17 @@ function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[
     let closed = false
     while (i < lines.length) {
       const cur = lines[i] ?? ''
-      if (closeRe.test(cur)) {
+      const stripped = stripContainerPrefix(cur, blockquoteDepth, indentLen)
+      if (!stripped.matchedQuote) {
+        // Exited blockquote container before closing fence
+        break
+      }
+      if (closeRe.test(stripped.text)) {
         closed = true
         i += 1
         break
       }
-      bodyLines.push(cur)
+      bodyLines.push(stripped.text)
       i += 1
     }
     if (closed && lang.length > 0) {

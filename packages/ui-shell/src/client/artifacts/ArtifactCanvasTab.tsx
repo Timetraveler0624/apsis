@@ -367,13 +367,13 @@ export function ArtifactCanvasTab({
   const [exportBusy, setExportBusy] = useState(false)
   const [runtimeRetrySeq, setRuntimeRetrySeq] = useState(0)
   const [themeTick, setThemeTick] = useState(0)
+  const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null)
   const [stageSize, setStageSize] = useState<{ readonly width: number; readonly height: number }>({
     width: 0,
     height: 0,
   })
 
   const moreWrapRef = useRef<HTMLDivElement | null>(null)
-  const stageRef = useRef<HTMLDivElement | null>(null)
 
   const [runtimeState, setRuntimeState] = useState<{
     readonly kind: string | null
@@ -430,14 +430,12 @@ export function ArtifactCanvasTab({
     }
   }, [moreOpen])
 
-  // Track stage dimensions so 768px / 390px viewport presets and diagram zoom compute true
-  // layout boxes without shrinking iframe viewports or leaving phantom scroll tails.
+  // Track stage dimensions via callback ref so empty -> first artifact mount measures immediately (`R2-12`).
   useEffect(() => {
-    const el = stageRef.current
-    if (!el) return
+    if (!stageEl) return
     const measure = () => {
-      const w = el.clientWidth
-      const h = el.clientHeight
+      const w = stageEl.clientWidth
+      const h = stageEl.clientHeight
       if (Number.isFinite(w) && w > 0) {
         const nextH = Number.isFinite(h) && h > 0 ? h : 0
         setStageSize((prev) => (prev.width === w && prev.height === nextH ? prev : { width: w, height: nextH }))
@@ -446,11 +444,11 @@ export function ArtifactCanvasTab({
     measure()
     if (typeof ResizeObserver !== 'function') return
     const ro = new ResizeObserver(measure)
-    ro.observe(el)
+    ro.observe(stageEl)
     return () => {
       ro.disconnect()
     }
-  }, [viewMode, viewport, runtimeState.loading, runtimeState.error])
+  }, [stageEl, viewMode, viewport, runtimeState.loading, runtimeState.error])
 
   // Sync incoming navigation params (`openTab('apsis-artifact', { params })`) into selection store.
   const navArtifactId =
@@ -1204,30 +1202,20 @@ export function ArtifactCanvasTab({
         </div>
       ) : (
         <div
-          ref={stageRef}
+          ref={setStageEl}
           className={isDiagramZoomed ? `${css.stage} ${css.stageZoomed}` : css.stage}
           data-viewport={isDiagramKind ? 'desktop' : viewport}
           data-backdrop={backdrop}
           data-zoom-percent={isDiagramKind ? String(zoomPercent) : undefined}
           data-apsis-artifact-stage="true"
         >
-          {scaleBoxStyle ? (
-            <div className={css.scaleBox} style={scaleBoxStyle} data-apsis-artifact-scale-box="true">
-              <div
-                className={`${css.frameWrap} ${css.frameWrapScaled}`}
-                style={frameScaleStyle}
-              >
-                <iframe
-                  className={css.iframe}
-                  // SECURITY INVARIANT: NEVER add `allow-same-origin`.
-                  sandbox="allow-scripts"
-                  srcDoc={srcDoc}
-                  title={t('artifact.canvas.iframeTitle', { title: activeEntry.title })}
-                  data-apsis-artifact-iframe="true"
-                />
-              </div>
-            </div>
-          ) : (
+          {/* Always preserve the single `.scaleBox > .frameWrap > iframe` tree so switching
+              Desktop <-> Tablet <-> Mobile or Zoom never unmounts/rebuilds the iframe (`R2-06`). */}
+          <div
+            className={scaleBoxStyle ? css.scaleBox : css.scaleBoxFluid}
+            style={scaleBoxStyle}
+            data-apsis-artifact-scale-box={scaleBoxStyle ? 'true' : 'false'}
+          >
             <div
               className={
                 frameScaleStyle ? `${css.frameWrap} ${css.frameWrapScaled}` : css.frameWrap
@@ -1243,7 +1231,7 @@ export function ArtifactCanvasTab({
                 data-apsis-artifact-iframe="true"
               />
             </div>
-          )}
+          </div>
         </div>
       )}
     </div>

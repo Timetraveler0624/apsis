@@ -36,6 +36,7 @@ import {
   buildArtifactFingerprint,
   createArtifactStore,
   resolveSessionArtifactAssistantTexts,
+  resolveSessionPresentedFiles,
   scanArtifactsFromSources,
 } from '../src/client/artifacts/scanner.js'
 import {
@@ -3634,5 +3635,119 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
     expect(hostOverridesCss).toContain(
       "[data-apsis-root-shell] [data-sidebar-chat] [data-content-phase='active'] [data-composer-seat]::before",
     )
+  })
+
+  it('UX4-R2 Real-Device #3 (Option B): surfaces session deliverables/presented in empty ArtifactCanvasTab to open DSH native preview tabs directly', async () => {
+    const presented = resolveSessionPresentedFiles(
+      undefined,
+      {
+        entries: [
+          {
+            event: {
+              type: 'deliverables/presented',
+              seq: 10,
+              data: {
+                turn: 1,
+                files: [
+                  { path: 'index.html' },
+                  { path: 'C:\\Users\\PC\\AppData\\Local\\Temp\\scratch.png' },
+                ],
+              },
+            },
+          },
+          {
+            event: {
+              type: 'deliverables/presented',
+              seq: 14,
+              data: {
+                turn: 2,
+                files: [{ path: 'index.html' }, { path: 'assets/preview.png' }, { path: 'report.pdf' }],
+              },
+            },
+          },
+        ],
+      },
+      (p) => !isTransientTempFilePath(p, 'D:/workspace/minesweeper'),
+    )
+    expect(presented.map((f) => [f.path, f.ext, f.directory])).toEqual([
+      ['index.html', 'HTML', undefined],
+      ['assets/preview.png', 'PNG', 'assets'],
+      ['report.pdf', 'PDF', undefined],
+    ])
+
+    await withDom(async ({ container, root }) => {
+      const openResource = vi.fn()
+      const eventSource = createMutableStore({
+        entries: [
+          {
+            event: {
+              type: 'deliverables/presented',
+              seq: 14,
+              data: {
+                turn: 1,
+                files: [{ path: 'index.html' }, { path: 'preview.png' }],
+              },
+            },
+          },
+        ],
+      })
+      const sessionsList = createMutableStore({
+        byId: { s_mine: { id: 's_mine', cwd: 'D:/workspace/minesweeper' } },
+      })
+      let canvasSlotComp: ((props: Record<string, unknown>) => unknown) | null = null
+      const artStore = createArtifactStore()
+      const artCtrl = createArtifactsController(
+        {
+          slots: {
+            register(opts, comp) {
+              if (opts.name === 'sidebar.right.pane.tab') {
+                canvasSlotComp = comp as unknown as (props: Record<string, unknown>) => unknown
+              }
+              return () => {}
+            },
+          },
+          sidebarRight: {
+            mounted: createMutableStore<string | undefined>('s_mine'),
+            openTab: () => {},
+            openResource,
+          },
+          get: (key) =>
+            key === 'sessions'
+              ? {
+                  list: sessionsList,
+                  binding: (id: string) => (id === 's_mine' ? { eventSource } : undefined),
+                }
+              : undefined,
+        },
+        { store: artStore, resolveT: () => tZh },
+      )
+      try {
+        const CanvasSlot = canvasSlotComp as (props: Record<string, unknown>) => ReturnType<typeof createElement>
+        await act(async () => {
+          root.render(createElement(CanvasSlot, { sessionId: 's_mine' }))
+          await flushMicrotasks()
+        })
+
+        expect(container.querySelector('[data-apsis-artifact-canvas="empty"]')).not.toBeNull()
+        expect(container.querySelector('[data-apsis-artifact-presented-list="true"]')).not.toBeNull()
+        const htmlBtn = container.querySelector(
+          '[data-apsis-artifact-presented-file="index.html"]',
+        ) as HTMLButtonElement | null
+        const pngBtn = container.querySelector(
+          '[data-apsis-artifact-presented-file="preview.png"]',
+        ) as HTMLButtonElement | null
+        expect(htmlBtn).not.toBeNull()
+        expect(pngBtn).not.toBeNull()
+
+        act(() => {
+          htmlBtn?.click()
+          pngBtn?.click()
+        })
+        expect(openResource).toHaveBeenNthCalledWith(1, 'dsh-resource://file/session/s_mine/index.html')
+        expect(openResource).toHaveBeenNthCalledWith(2, 'dsh-resource://file/session/s_mine/preview.png')
+      } finally {
+        artCtrl.dispose()
+      }
+    })
   })
 })

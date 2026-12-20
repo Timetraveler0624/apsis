@@ -598,6 +598,123 @@ export function resolveSessionArtifactAssistantTexts(
   return extractAssistantTextsFromEventSourceSnapshot(eventSourceSnapshot)
 }
 
+export interface ArtifactPresentedFileItem {
+  readonly path: string
+  readonly basename: string
+  readonly directory?: string
+  readonly ext: string
+}
+
+const CONTROL_CHAR_PATH_RE = /[\u0000-\u001f\u007f]/
+
+function buildPresentedFileItem(rawPath: string): ArtifactPresentedFileItem | null {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) return null
+  if (CONTROL_CHAR_PATH_RE.test(rawPath)) return null
+  const norm = rawPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (!norm) return null
+  const slash = norm.lastIndexOf('/')
+  const basename = slash >= 0 ? norm.slice(slash + 1) : norm
+  const directory = slash > 0 ? norm.slice(0, slash) : undefined
+  if (!basename) return null
+  const dot = basename.lastIndexOf('.')
+  const ext = dot > 0 && dot < basename.length - 1 ? basename.slice(dot + 1).toUpperCase().slice(0, 6) : 'FILE'
+  return {
+    path: rawPath,
+    basename,
+    ...(directory ? { directory } : {}),
+    ext,
+  }
+}
+
+function collectPresentedItemsFromChat(snapshot: unknown): readonly ArtifactPresentedFileItem[] {
+  if (!snapshot || typeof snapshot !== 'object') return []
+  const timeline = (snapshot as { readonly timeline?: unknown }).timeline
+  if (!timeline || typeof timeline !== 'object') return []
+  const tl = timeline as {
+    readonly turnOrder?: readonly number[]
+    readonly turns?: ReadonlyMap<number, unknown> | Readonly<Record<string, unknown>>
+  }
+  const turns = tl.turns
+  if (!turns) return []
+
+  const dedup = new Map<string, ArtifactPresentedFileItem>()
+  const order: string[] = []
+  const readTurn = (turnId: number | string): unknown =>
+    turns instanceof Map ? turns.get(Number(turnId)) : (turns as Readonly<Record<string, unknown>>)[String(turnId)]
+
+  const keys: readonly (number | string)[] = Array.isArray(tl.turnOrder)
+    ? tl.turnOrder
+    : turns instanceof Map
+      ? Array.from(turns.keys())
+      : Object.keys(turns)
+
+  for (const turnId of keys) {
+    const loc = readTurn(turnId) as { readonly data?: { get?(k: string): unknown } } | undefined
+    const deliv = loc?.data?.get?.('deliverables') as
+      | { readonly presented?: readonly { readonly path?: unknown }[] }
+      | undefined
+    if (!Array.isArray(deliv?.presented)) continue
+    for (const item of deliv.presented) {
+      if (!item || typeof item !== 'object' || typeof item.path !== 'string') continue
+      const parsed = buildPresentedFileItem(item.path)
+      if (!parsed) continue
+      const key = parsed.path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+      if (!dedup.has(key)) order.push(key)
+      dedup.set(key, parsed)
+    }
+  }
+  return order.map((k) => dedup.get(k)!).filter(Boolean)
+}
+
+function collectPresentedItemsFromEventSource(snapshot: unknown): readonly ArtifactPresentedFileItem[] {
+  if (!snapshot || typeof snapshot !== 'object') return []
+  const rec = snapshot as Record<string, unknown>
+  const rawEvents: unknown[] = Array.isArray(rec.entries)
+    ? rec.entries.map((entry) =>
+        entry && typeof entry === 'object' ? ((entry as { readonly event?: unknown }).event ?? entry) : null,
+      )
+    : Array.isArray(rec.events)
+      ? rec.events
+      : []
+
+  const dedup = new Map<string, ArtifactPresentedFileItem>()
+  const order: string[] = []
+
+  for (const rawEv of rawEvents) {
+    if (!rawEv || typeof rawEv !== 'object') continue
+    const ev = rawEv as Record<string, unknown>
+    if (ev.type !== 'deliverables/presented') continue
+    const data = ev.data && typeof ev.data === 'object' ? (ev.data as Record<string, unknown>) : undefined
+    if (!data || !Array.isArray(data.files)) continue
+    for (const f of data.files) {
+      if (!f || typeof f !== 'object') continue
+      const rawPath = (f as { readonly path?: unknown }).path
+      if (typeof rawPath !== 'string') continue
+      const parsed = buildPresentedFileItem(rawPath)
+      if (!parsed) continue
+      const key = parsed.path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+      if (!dedup.has(key)) order.push(key)
+      dedup.set(key, parsed)
+    }
+  }
+  return order.map((k) => dedup.get(k)!).filter(Boolean)
+}
+
+/**
+ * Resolve deduplicated `deliverables/presented` files from the active session so Artifact Canvas
+ * empty state can link directly into DSH's native Document Preview tabs without duplicating renderers.
+ */
+export function resolveSessionPresentedFiles(
+  chatSnapshot: unknown,
+  eventSourceSnapshot: unknown,
+  filterPath?: (path: string) => boolean,
+): readonly ArtifactPresentedFileItem[] {
+  const fromChat = collectPresentedItemsFromChat(chatSnapshot)
+  const raw = fromChat.length > 0 ? fromChat : collectPresentedItemsFromEventSource(eventSourceSnapshot)
+  if (raw.length === 0) return []
+  return filterPath ? raw.filter((item) => filterPath(item.path)) : raw
+}
+
 export interface ScannedArtifactsResult {
   readonly entries: readonly ArtifactEntry[]
   readonly groups: readonly ArtifactVersionGroup[]

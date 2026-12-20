@@ -13,12 +13,14 @@ import {
   type ShellTranslate,
 } from '../i18n.js'
 import type { HostObservable } from '../shell/layout-store.js'
-import type {
-  RightWingContextLike,
-  SidebarRightServiceLike,
-  SidebarRightTabInfoLike,
-  SidebarRightTabsRegistryLike,
+import {
+  buildSessionFileAddress,
+  type RightWingContextLike,
+  type SidebarRightServiceLike,
+  type SidebarRightTabInfoLike,
+  type SidebarRightTabsRegistryLike,
 } from '../wing/register-right-wing.js'
+import { isTransientTempFilePath } from '../wing/wing-model.js'
 import { ApsisArtifactIcon } from '../wing/ApsisRightbarIcons.js'
 import { ApsisEmbeddedArtifactOpenContext } from './artifact-open-context.js'
 import { ArtifactCanvasTab } from './ArtifactCanvasTab.js'
@@ -30,6 +32,7 @@ import {
   createArtifactStore,
   normalizeArtifactSessionKey,
   resolveSessionArtifactAssistantTexts,
+  resolveSessionPresentedFiles,
   scanArtifactsFromSources,
   type ArtifactStore,
 } from './scanner.js'
@@ -183,8 +186,21 @@ interface SessionsServiceForArtifactsLike {
   readonly list?: {
     subscribe?(listener: () => void): () => void
     getSnapshot?(): {
-      readonly byId?: Readonly<Record<string, { readonly id?: string } | undefined>>
+      readonly byId?: Readonly<
+        Record<string, { readonly id?: string; readonly cwd?: string } | undefined>
+      >
     }
+  }
+}
+
+function resolveSessionsServiceSafe(
+  ctx: ArtifactsContextLike,
+): SessionsServiceForArtifactsLike | undefined {
+  if (typeof ctx.get !== 'function') return undefined
+  try {
+    return ctx.get('sessions') as SessionsServiceForArtifactsLike | undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -671,6 +687,40 @@ export function createArtifactsController(
       return resolved.length > 0 ? resolved : EMPTY_STRING_ARRAY
     }, [chatSnapshot, eventSourceSnap])
 
+    const sessionsSvc = resolveSessionsServiceSafe(ctx)
+    const canonicalSessionId =
+      resolveCanonicalArtifactSessionId(sessionsSvc, effectiveSessionId) ?? effectiveSessionId
+    const sessionCwd = canonicalSessionId
+      ? sessionsSvc?.list?.getSnapshot?.()?.byId?.[canonicalSessionId]?.cwd
+      : undefined
+
+    const presentedFiles = useMemo(
+      () =>
+        resolveSessionPresentedFiles(
+          chatSnapshot,
+          eventSourceSnap,
+          (filePath) => !isTransientTempFilePath(filePath, sessionCwd),
+        ),
+      [chatSnapshot, eventSourceSnap, sessionCwd],
+    )
+
+    const handleOpenPresentedFile = useCallback(
+      (_sid: string, filePath: string) => {
+        const targetSid = canonicalSessionId ?? effectiveSessionId
+        if (!targetSid) return
+        const address = buildSessionFileAddress(targetSid, filePath)
+        if (!address) return
+        const openViaTab = tabInfo?.tab?.actions?.openResource
+        if (typeof openViaTab === 'function') {
+          openViaTab(address)
+          return
+        }
+        const sr = liveSidebarRight ?? resolveSidebarRight(ctx)
+        sr?.openResource?.(address)
+      },
+      [canonicalSessionId, effectiveSessionId, tabInfo],
+    )
+
     const liveBlocks = storeSnap.liveBySession[sessionKey] ?? []
     const scanned = useMemo(
       () => scanArtifactsFromSources(chatTexts, liveBlocks),
@@ -689,6 +739,8 @@ export function createArtifactsController(
       t,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
       ...(options.mermaidApi ? { mermaidApi: options.mermaidApi } : {}),
+      ...(presentedFiles.length > 0 ? { presentedFiles } : {}),
+      onOpenPresentedFile: handleOpenPresentedFile,
     })
   })
 

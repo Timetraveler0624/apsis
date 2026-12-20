@@ -30,6 +30,7 @@ import {
   buildArtifactFingerprint,
   makeArtifactExternalKey,
   normalizeArtifactSessionKey,
+  type ArtifactPresentedFileItem,
   type ArtifactStore,
 } from './scanner.js'
 import type {
@@ -50,6 +51,9 @@ export interface ArtifactCanvasTabProps {
   readonly t: ShellTranslate
   readonly fetchImpl?: typeof fetch
   readonly mermaidApi?: MermaidApiLike
+  /** Session `deliverables/presented` files surfaced as direct launchers to native Document Preview when inline canvas is empty. */
+  readonly presentedFiles?: readonly ArtifactPresentedFileItem[]
+  readonly onOpenPresentedFile?: (sessionId: string, path: string) => void
 }
 
 type CanvasViewMode = 'preview' | 'source'
@@ -134,6 +138,22 @@ const MORE_ICON = (
     <circle cx="3.5" cy="8" r="1.15" />
     <circle cx="8" cy="8" r="1.15" />
     <circle cx="12.5" cy="8" r="1.15" />
+  </svg>
+)
+
+const OPEN_ARROW_ICON = (
+  <svg
+    className={css.presentedArrow}
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M5.5 10.5 10.5 5.5" />
+    <path d="M6.25 5.5h4.25v4.25" />
   </svg>
 )
 
@@ -350,6 +370,8 @@ export function ArtifactCanvasTab({
   t,
   fetchImpl,
   mermaidApi,
+  presentedFiles,
+  onOpenPresentedFile,
 }: ArtifactCanvasTabProps): ReactNode {
   const storeSnap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const sessionKey = normalizeArtifactSessionKey(sessionId)
@@ -736,6 +758,7 @@ export function ArtifactCanvasTab({
   }, [activeEntry, saving, sessionId, savePath, fetchImpl, t])
 
   if (!activeEntry || !activeGroup) {
+    const hasPresented = Boolean(presentedFiles && presentedFiles.length > 0)
     return (
       <div className={css.root} data-apsis-artifact-canvas="empty">
         <div className={css.emptyState}>
@@ -743,7 +766,42 @@ export function ArtifactCanvasTab({
             <ApsisArtifactIcon size={20} />
           </span>
           <p className={css.emptyTitle}>{t('artifact.canvas.emptyTitle')}</p>
-          <p className={css.emptyHint}>{t('artifact.canvas.emptyHint')}</p>
+          {hasPresented && presentedFiles ? (
+            <div className={css.presentedSection} data-apsis-artifact-presented-list="true">
+              <p className={css.presentedHeading}>{t('artifact.canvas.presentedFilesTitle')}</p>
+              <ul className={css.presentedList}>
+                {presentedFiles.map((file) => (
+                  <li key={file.path}>
+                    <button
+                      type="button"
+                      className={css.presentedBtn}
+                      disabled={!sessionId || !onOpenPresentedFile}
+                      title={file.path}
+                      data-apsis-artifact-presented-file={file.path}
+                      onClick={() => {
+                        if (sessionId && onOpenPresentedFile) {
+                          onOpenPresentedFile(sessionId, file.path)
+                        }
+                      }}
+                    >
+                      <span className={css.presentedBadge} aria-hidden="true">
+                        {file.ext}
+                      </span>
+                      <span className={css.presentedMeta}>
+                        <span className={css.presentedName}>{file.basename}</span>
+                        {file.directory ? (
+                          <span className={css.presentedDir}>{file.directory}</span>
+                        ) : null}
+                      </span>
+                      {OPEN_ARROW_ICON}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <p className={css.emptyHint}>{t('artifact.canvas.emptyHint')}</p>
+          )}
         </div>
       </div>
     )

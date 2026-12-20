@@ -39,16 +39,19 @@ import {
   extractChangedFilesFromDeliverables,
   extractWorkspaceChangesAnnouncements,
   formatByteSize,
+  formatWingArtifactBadge,
   getSessionWingExpandedSections,
   hasPersistedSidebarRightLayout,
   isTransientTempFilePath,
   normalizeChangedFiles,
   normalizeSavedMemoryItems,
   parseHostChangesSummary,
+  parseOpeningHandoffEntry,
   registerRightWing,
   resetSessionWingExpansionForTest,
   resolveHandoffAnchor,
   resolveWingCardMode,
+  sanitizeOpeningCoreMarkdown,
   saveSessionWingExpandedSections,
   selectHostSession,
   shouldAutoOpenApsisContext,
@@ -814,10 +817,11 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
     })
   })
 
-  it('enforces zero-empty-section filtering and default expansion policy (only memory expanded)', () => {
+  it('enforces zero-empty-section filtering and default expansion policy (all collapsed by default, artifacts separated from files)', () => {
     expect(buildVisibleWingSections(EMPTY_WING_CONVERSATION_DATA)).toEqual([])
     expect(DEFAULT_WING_EXPANDED_SECTIONS).toEqual({
-      memory: true,
+      memory: false,
+      artifacts: false,
       files: false,
       subagents: false,
       media: false,
@@ -838,6 +842,7 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
         ],
         saved: [],
       },
+      artifacts: [{ id: 'art_1', kind: 'mermaid', title: 'Architecture Flow' }],
       files: [
         {
           path: 'src/index.ts',
@@ -854,15 +859,39 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
     }
 
     const visible = buildVisibleWingSections(partial)
-    expect(visible.map(s => [s.id, s.count, s.defaultExpanded])).toEqual([
-      ['memory', 1, true],
-      ['files', 1, false],
-      ['skills', 1, false],
+    expect(visible.map(s => [s.id, s.count, s.showCountBadge, s.defaultExpanded])).toEqual([
+      ['memory', 1, true, false],
+      ['artifacts', 1, true, false],
+      ['files', 1, true, false],
+      ['skills', 1, true, false],
     ])
+
+    // Incognito / disabled / group notice keeps memory section visible WITHOUT misleading numeric "1" badge
+    const incognitoSections = buildVisibleWingSections({
+      ...EMPTY_WING_CONVERSATION_DATA,
+      memory: {
+        recalled: [],
+        saved: [],
+        opening: {
+          sessionId: 's_incog',
+          agentId: 'default',
+          status: 'incognito',
+          mode: 'incognito',
+          sharePublicFacts: false,
+          coreMarkdown: '',
+          coreLineCount: 0,
+          sharedFacts: [],
+          handoffEntries: [],
+          soloAwaySummary: null,
+        },
+      },
+    })
+    expect(incognitoSections).toHaveLength(1)
+    expect(incognitoSections[0]).toMatchObject({ id: 'memory', count: 0, showCountBadge: false })
 
     // Per-session remembered expansion state
     const initial = getSessionWingExpandedSections('s_1')
-    expect(initial.memory).toBe(true)
+    expect(initial.memory).toBe(false)
     expect(initial.files).toBe(false)
     const toggled = toggleWingSectionExpanded(initial, 'files')
     saveSessionWingExpandedSections('s_1', toggled)
@@ -939,7 +968,7 @@ describe('ApsisConversationWing: rendering, interactions, forget flow & /btw mou
       ],
     })
 
-    const html = renderToStaticMarkup(
+    const htmlCollapsed = renderToStaticMarkup(
       createElement(ApsisConversationWing, {
         data,
         sessionId: 's_demo',
@@ -953,13 +982,28 @@ describe('ApsisConversationWing: rendering, interactions, forget flow & /btw mou
       }),
     )
 
-    expect(html).toContain('data-wing-section="memory"')
-    expect(html).toContain('data-wing-section="files"')
-    expect(html).not.toContain('data-wing-section="subagents"')
-    expect(html).not.toContain('data-wing-section="media"')
-    expect(html).not.toContain('data-wing-section="skills"')
+    expect(htmlCollapsed).toContain('data-wing-section="memory"')
+    expect(htmlCollapsed).toContain('data-wing-section="files"')
+    expect(htmlCollapsed).not.toContain('data-wing-section="subagents"')
+    expect(htmlCollapsed).not.toContain('data-wing-section="media"')
+    expect(htmlCollapsed).not.toContain('data-wing-section="skills"')
 
-    // Memory expanded by default; files collapsed by default
+    // All sections start collapsed by default (UX-4 R2)
+    expect(htmlCollapsed).not.toContain('data-wing-panel="memory"')
+    expect(htmlCollapsed).not.toContain('data-wing-panel="files"')
+
+    // Expanding memory reveals recalled + saved cards cleanly
+    const html = renderToStaticMarkup(
+      createElement(ApsisConversationWing, {
+        data,
+        sessionId: 's_demo',
+        expandedSections: { memory: true },
+        onToggleSection: () => {},
+        onForgetMemory: () => {},
+        sideQuestionSlot: createElement('div', { 'data-btw-probe': 'ready' }, '/btw slot'),
+        t: tZh,
+      }),
+    )
     expect(html).toContain('data-wing-panel="memory"')
     expect(html).not.toContain('data-wing-panel="files"')
     expect(html).toContain('用到的记忆')
@@ -1051,7 +1095,10 @@ describe('ApsisConversationWing: rendering, interactions, forget flow & /btw mou
       expect(toggleModeSpy).toHaveBeenCalledTimes(1)
       expect(closeSpy).toHaveBeenCalledTimes(1)
 
-      // 2. Long memory text expands on click
+      // 2. Expand memory accordion (collapsed by default) then expand long memory text on click
+      act(() => {
+        container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
+      })
       const expandTextBtn = container.querySelector('[data-wing-memory-expand="true"]')
       expect(expandTextBtn?.getAttribute('aria-expanded')).toBe('false')
       act(() => {
@@ -1559,6 +1606,10 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         })
 
         expect(listSessionItems).toHaveBeenCalledTimes(1)
+        // Expand memory section (collapsed by default in UX-4 R2)
+        act(() => {
+          container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
+        })
         expect(container.textContent).toContain('Live recalled fact')
         expect(container.textContent).toContain('Initial saved memory')
 
@@ -1857,6 +1908,9 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         })
 
         expect(listSessionItems).toHaveBeenCalledTimes(1)
+        act(() => {
+          container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
+        })
         expect(container.textContent).toContain('Loaded once without loop')
 
         // Memory plugin absent branch: re-renders stay completely quiet and reuse stable empty array
@@ -2415,6 +2469,10 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         expect(
           container.querySelector('[data-apsis-memory-recall="true"]')?.getAttribute('data-recall-count'),
         ).toBe('2')
+        // Expand memory section in Right Wing (collapsed by default)
+        act(() => {
+          container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
+        })
         expect(container.querySelector('[data-wing-recalled-id="m_rec_1"]')).not.toBeNull()
 
         // 1. Forget m_rec_1 from Right Wing -> immediately updates Chat Recall Card!
@@ -2582,6 +2640,8 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
       createElement(ApsisConversationWing, {
         sessionId: 'sess-wing-m5',
         data,
+        expandedSections: { memory: true },
+        onToggleSection: () => {},
         t: tZh,
         onForgetMemory: async () => ({ found: true }),
         onOpenPartnerMemory: () => {},
@@ -2718,7 +2778,7 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
                   handoffEntries: ['[2026-12-19] 正在推进 UX-4C。'],
                 },
               },
-              artifacts: [{ id: 'art_1', title: 'Preview Card', language: 'html' }],
+              artifacts: [{ id: 'art_1', kind: 'mermaid', title: 'Preview Card', lang: 'mermaid' }],
               files: [
                 {
                   path: 'src/index.html',
@@ -2730,9 +2790,10 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
                 },
               ],
               subagents: subItems,
-              collapsedToolImageCount: 3,
+              collapsedMediaScreenshotCount: 3,
             },
-            expandedSections: { memory: true, files: true, subagents: true, media: true },
+            expandedSections: { memory: true, artifacts: true, files: true, subagents: true, media: true },
+            onToggleSection: () => {},
             onOpenArtifact: openArtifactSpy,
             onOpenSubagent: openSubagentSpy,
             t: tZh,
@@ -2740,7 +2801,7 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         )
       })
 
-      // Opening static memory starts collapsed -> click expands body
+      // Opening static memory starts collapsed -> click expands body (with clean sanitized Markdown & no raw HTML comments)
       const openingToggle = container.querySelector('[data-wing-opening-toggle="true"]') as HTMLButtonElement | null
       expect(openingToggle).not.toBeNull()
       expect(openingToggle?.getAttribute('aria-expanded')).toBe('false')
@@ -2750,7 +2811,10 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
       expect(openingToggle?.getAttribute('aria-expanded')).toBe('true')
       expect(container.textContent).toContain('喜欢清爽克制的玻璃质感。')
 
-      // Artifact row invokes onOpenArtifact
+      // Artifact row lives in its own `artifacts` section with full non-truncated badge (`MERMAID`, not `MERMAI`)
+      const artifactsPanel = container.querySelector('[data-wing-panel="artifacts"]')
+      expect(artifactsPanel?.textContent).toContain('MERMAID')
+      expect(artifactsPanel?.textContent).not.toContain('MERMAI ')
       const artBtn = container
         .querySelector('[data-wing-artifact-id="art_1"]')
         ?.querySelector('button') as HTMLButtonElement | null
@@ -2758,6 +2822,33 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         artBtn?.click()
       })
       expect(openArtifactSpy).toHaveBeenCalledWith('art_1', expect.objectContaining({ id: 'art_1' }))
+
+      // Helper assertions: sanitizeOpeningCoreMarkdown, parseOpeningHandoffEntry, formatWingArtifactBadge & media dedupe
+      expect(sanitizeOpeningCoreMarkdown('<!-- derived_from: s_1 -->\n## 偏好\n- 极简\n\n\n- 透明')).toBe(
+        '## 偏好\n- 极简\n\n- 透明',
+      )
+      expect(
+        parseOpeningHandoffEntry('[2026-12-19 18:04 · 右栏排查] User: 检查右栏 | Latest outcome: 已修复菜单透明度'),
+      ).toEqual({
+        timestamp: '2026-12-19 18:04',
+        title: '右栏排查',
+        summary: '检查右栏\n已修复菜单透明度',
+      })
+      expect(formatWingArtifactBadge('mermaid')).toBe('MERMAID')
+      expect(formatWingArtifactBadge('markdown')).toBe('MD')
+      expect(formatWingArtifactBadge('react')).toBe('REACT')
+      const dedupedMedia = aggregateContextMediaWithMeta([
+        {
+          type: 'user/message',
+          seq: 1,
+          data: {
+            attachments: [{ type: 'image', filename: 'dup.png', sizeBytes: 1024, url: 'data:image/png;base64,AA' }],
+            content: [{ type: 'image', filename: 'dup.png', sizeBytes: 1024 }],
+          },
+        },
+      ])
+      expect(dedupedMedia.items).toHaveLength(1)
+      expect(dedupedMedia.items[0]?.thumbnailUrl).toBe('data:image/png;base64,AA')
 
       // Zero-delta file omits `+0`
       const filesPanel = container.querySelector('[data-wing-panel="files"]')

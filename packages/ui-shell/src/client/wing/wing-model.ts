@@ -24,12 +24,13 @@ import {
 // Section identities, ordering & default expansion policy
 // ---------------------------------------------------------------------------
 
-export type WingSectionId = 'memory' | 'files' | 'subagents' | 'media' | 'skills'
+export type WingSectionId = 'memory' | 'artifacts' | 'files' | 'subagents' | 'media' | 'skills'
 
 export type WingCardMode = 'floating-card' | 'docked-wing'
 
 export const WING_SECTION_ORDER: readonly WingSectionId[] = Object.freeze([
   'memory',
+  'artifacts',
   'files',
   'subagents',
   'media',
@@ -39,6 +40,7 @@ export const WING_SECTION_ORDER: readonly WingSectionId[] = Object.freeze([
 export const WING_SECTION_TITLE_KEYS: Readonly<Record<WingSectionId, ApsisShellLocaleKey>> =
   Object.freeze({
     memory: 'wing.section.memory',
+    artifacts: 'wing.section.artifacts',
     files: 'wing.section.files',
     subagents: 'wing.section.subagents',
     media: 'wing.section.media',
@@ -46,12 +48,13 @@ export const WING_SECTION_TITLE_KEYS: Readonly<Record<WingSectionId, ApsisShellL
   })
 
 /**
- * Default accordion expansion policy:
- * ONLY `memory` starts expanded; the other 4 low-frequency sections start collapsed.
+ * Default accordion expansion policy (UX-4 Round 2):
+ * ALL sections start collapsed to single-row headers so the right wing opens cleanly and expands on demand.
  */
 export const DEFAULT_WING_EXPANDED_SECTIONS: Readonly<Record<WingSectionId, boolean>> =
   Object.freeze({
-    memory: true,
+    memory: false,
+    artifacts: false,
     files: false,
     subagents: false,
     media: false,
@@ -339,8 +342,125 @@ export interface WingConversationData {
 export interface WingVisibleSection {
   readonly id: WingSectionId
   readonly count: number
+  readonly showCountBadge: boolean
   readonly titleKey: ApsisShellLocaleKey
   readonly defaultExpanded: boolean
+}
+
+export interface ParsedOpeningHandoffEntry {
+  readonly timestamp?: string
+  readonly title?: string
+  readonly summary: string
+}
+
+const ARTIFACT_BADGE_MAP: Readonly<Record<string, string>> = Object.freeze({
+  mermaid: 'MERMAID',
+  markdown: 'MD',
+  md: 'MD',
+  html: 'HTML',
+  htm: 'HTML',
+  svg: 'SVG',
+  react: 'REACT',
+  jsx: 'REACT',
+  tsx: 'REACT',
+})
+
+/**
+ * Returns a clean, never-truncated artifact type badge (eliminates ugly `MERMAI` / `MARKDO` slices).
+ */
+export function formatWingArtifactBadge(kind: string | undefined, lang?: string): string {
+  const normalizedKind = (kind ?? '').trim().toLowerCase()
+  if (normalizedKind && Object.prototype.hasOwnProperty.call(ARTIFACT_BADGE_MAP, normalizedKind)) {
+    return ARTIFACT_BADGE_MAP[normalizedKind]!
+  }
+  const normalizedLang = (lang ?? '').trim().toLowerCase()
+  if (normalizedLang && Object.prototype.hasOwnProperty.call(ARTIFACT_BADGE_MAP, normalizedLang)) {
+    return ARTIFACT_BADGE_MAP[normalizedLang]!
+  }
+  const raw = normalizedKind || normalizedLang || 'view'
+  return raw.toUpperCase().slice(0, 7)
+}
+
+/**
+ * Strips machine-only HTML comments (e.g. `<!-- derived_from: ... -->`) and collapses noisy blank lines
+ * from opening static memory prose before rendering to users.
+ */
+export function sanitizeOpeningCoreMarkdown(raw: string | null | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) return ''
+  return raw
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Parses a raw `HANDOFF.md` bullet/line into structured human-readable metadata and summary prose,
+ * stripping internal protocol prefixes (`## Primary Request`, `User:`, `Latest outcome:`, HTML comments).
+ */
+export function parseOpeningHandoffEntry(raw: string): ParsedOpeningHandoffEntry {
+  const cleaned = sanitizeOpeningCoreMarkdown(raw).replace(/^[-*•]\s+/, '').trim()
+  if (!cleaned) return { summary: '' }
+
+  let timestamp: string | undefined
+  let title: string | undefined
+  let rest = cleaned
+
+  // Pattern: "[2026-12-19 18:04 · Session title] body..." or "[2026-12-19] body..."
+  const bracketMatch = /^\[([^\]]+)\]\s*([\s\S]*)$/.exec(rest)
+  if (bracketMatch) {
+    const headerRaw = bracketMatch[1]?.trim() ?? ''
+    rest = bracketMatch[2]?.trim() ?? ''
+    const sepParts = headerRaw
+      .split(/\s*[·|—–-]{1,2}\s+/)
+      .map(part => part.trim())
+      .filter(Boolean)
+    if (sepParts.length >= 2 && /^\d{4}-\d{2}-\d{2}/.test(sepParts[0]!)) {
+      timestamp = sepParts[0]
+      title = sepParts.slice(1).join(' · ')
+    } else if (/^\d{4}-\d{2}-\d{2}/.test(headerRaw)) {
+      timestamp = headerRaw
+    } else if (headerRaw) {
+      title = headerRaw
+    }
+  }
+
+  // Strip raw markdown heading walls and boilerplate prefixes inside handoff summaries
+  const normalizedBody = rest
+    .replace(/(?:^|\n)#{1,6}\s*(?:Primary Request|User Request|Latest Outcome|Outcome|Context|Summary)\s*:?\s*/gi, '\n')
+    .replace(/\s*\|\s*(?:Latest outcome|Outcome|Result|Assistant)\s*:\s*/gi, '\n')
+    .replace(/^(?:User|Request|Prompt)\s*:\s*/i, '')
+    .replace(/(?:^|\n)(?:User|Assistant|Latest outcome)\s*:\s*/gi, '\n')
+    .replace(/\n{2,}/g, '\n')
+    .trim()
+
+  return {
+    ...(timestamp ? { timestamp } : {}),
+    ...(title ? { title } : {}),
+    summary: normalizedBody || title || cleaned,
+  }
+}
+
+/**
+ * Counts substantive opening memory units (returns 0 for policy notices like incognito/disabled/group).
+ */
+export function countOpeningMemoryEntries(
+  opening: ApsisSessionOpeningMemoryLike | null | undefined,
+): number {
+  if (!opening) return 0
+  if (
+    opening.status === 'incognito' ||
+    opening.status === 'group_ephemeral' ||
+    opening.status === 'disabled'
+  ) {
+    return 0
+  }
+  const hasCore = sanitizeOpeningCoreMarkdown(opening.coreMarkdown).length > 0 || (opening.coreLineCount ?? 0) > 0
+  const sharedCount = Array.isArray(opening.sharedFacts) ? opening.sharedFacts.length : 0
+  const handoffCount = Array.isArray(opening.handoffEntries) ? opening.handoffEntries.length : 0
+  const hasAway = Boolean(opening.soloAwaySummary && sanitizeOpeningCoreMarkdown(opening.soloAwaySummary).length > 0)
+  return (hasCore ? 1 : 0) + sharedCount + handoffCount + (hasAway ? 1 : 0)
 }
 
 export const EMPTY_WING_CONVERSATION_DATA: WingConversationData = Object.freeze({
@@ -1608,8 +1728,35 @@ export function aggregateContextMediaWithMeta(
   extraItems?: readonly WingMediaAttachmentItem[] | null,
 ): ContextMediaAggregationResult {
   const byKey = new Map<string, WingMediaAttachmentItem>()
+  const nameFallbackKeyBySignature = new Map<string, string>()
   const order: string[] = []
   let collapsedToolScreenshotCount = 0
+
+  const buildContentSignature = (item: WingMediaAttachmentItem): string | null => {
+    const normalizedName = item.name.trim().toLowerCase()
+    if (!normalizedName || /^image-\d+$/.test(normalizedName)) return null
+    return `${item.mediaKind}:${normalizedName}:${String(item.sizeBytes ?? '')}`
+  }
+
+  const mergeMediaItems = (
+    existing: WingMediaAttachmentItem,
+    incoming: WingMediaAttachmentItem,
+  ): WingMediaAttachmentItem => ({
+    ...existing,
+    ...(existing.mimeType ? {} : incoming.mimeType ? { mimeType: incoming.mimeType } : {}),
+    ...(existing.sizeBytes !== undefined
+      ? {}
+      : incoming.sizeBytes !== undefined
+        ? { sizeBytes: incoming.sizeBytes }
+        : {}),
+    ...(existing.thumbnailUrl
+      ? {}
+      : incoming.thumbnailUrl
+        ? { thumbnailUrl: incoming.thumbnailUrl }
+        : {}),
+    ...(existing.path ? {} : incoming.path ? { path: incoming.path } : {}),
+    ...(existing.language ? {} : incoming.language ? { language: incoming.language } : {}),
+  })
 
   const addItem = (item: WingMediaAttachmentItem, explicitAttachmentId?: string): void => {
     const dedupeKey = item.path
@@ -1619,7 +1766,23 @@ export function aggregateContextMediaWithMeta(
         : explicitAttachmentId
           ? `${item.mediaKind}:att:${explicitAttachmentId}`
           : `${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
-    if (byKey.has(dedupeKey)) return
+    const existingExact = byKey.get(dedupeKey)
+    if (existingExact) {
+      byKey.set(dedupeKey, mergeMediaItems(existingExact, item))
+      return
+    }
+    const signature = buildContentSignature(item)
+    if (signature) {
+      const existingSigKey = nameFallbackKeyBySignature.get(signature)
+      if (existingSigKey) {
+        const existingBySig = byKey.get(existingSigKey)
+        if (existingBySig) {
+          byKey.set(existingSigKey, mergeMediaItems(existingBySig, item))
+          return
+        }
+      }
+      nameFallbackKeyBySignature.set(signature, dedupeKey)
+    }
     order.push(dedupeKey)
     byKey.set(dedupeKey, item)
   }
@@ -2085,10 +2248,12 @@ export function countWingSectionItems(data: WingConversationData, id: WingSectio
     case 'memory': {
       const dynamicCount = data.memory.recalled.length + data.memory.saved.length
       if (dynamicCount > 0) return dynamicCount
-      return hasOpeningMemorySignal(data.memory.opening) ? 1 : 0
+      return countOpeningMemoryEntries(data.memory.opening)
     }
+    case 'artifacts':
+      return data.artifacts?.length ?? 0
     case 'files':
-      return data.files.length + (data.artifacts?.length ?? 0)
+      return data.files.length
     case 'subagents':
       return data.subagents.length
     case 'media':
@@ -2100,17 +2265,20 @@ export function countWingSectionItems(data: WingConversationData, id: WingSectio
 
 /**
  * Pure zero-empty-section filter (hard rule):
- * Automatically strips every section with 0 items so no empty accordion drawer is ever rendered.
- * Returns sections in canonical order; returns `[]` when all 5 sections are empty.
+ * Automatically strips every section with no signal so no empty accordion drawer is ever rendered.
+ * For `memory`, policy notices (incognito / disabled / group) still surface the section with `showCountBadge: false`
+ * instead of displaying a misleading `1` count badge.
  */
 export function buildVisibleWingSections(data: WingConversationData): readonly WingVisibleSection[] {
   const visible: WingVisibleSection[] = []
   for (const id of WING_SECTION_ORDER) {
     const count = countWingSectionItems(data, id)
-    if (count <= 0) continue
+    const hasMemoryNotice = id === 'memory' && hasOpeningMemorySignal(data.memory.opening)
+    if (count <= 0 && !hasMemoryNotice) continue
     visible.push({
       id,
       count,
+      showCountBadge: count > 0,
       titleKey: WING_SECTION_TITLE_KEYS[id],
       defaultExpanded: DEFAULT_WING_EXPANDED_SECTIONS[id],
     })
@@ -2130,6 +2298,7 @@ export function createDefaultWingExpandedSections(
 ): WingExpandedSectionsMap {
   return {
     memory: overrides?.memory ?? DEFAULT_WING_EXPANDED_SECTIONS.memory,
+    artifacts: overrides?.artifacts ?? DEFAULT_WING_EXPANDED_SECTIONS.artifacts,
     files: overrides?.files ?? DEFAULT_WING_EXPANDED_SECTIONS.files,
     subagents: overrides?.subagents ?? DEFAULT_WING_EXPANDED_SECTIONS.subagents,
     media: overrides?.media ?? DEFAULT_WING_EXPANDED_SECTIONS.media,

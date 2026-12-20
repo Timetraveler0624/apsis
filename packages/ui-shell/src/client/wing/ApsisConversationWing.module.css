@@ -111,8 +111,27 @@
     display: flex;
     flex-direction: column;
     gap: var(--apsis-wing-section-gap);
-    scrollbar-width: thin;
-    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .body::-webkit-scrollbar {
+    width: var(--apsis-scrollbar-size);
+    height: var(--apsis-scrollbar-size);
+  }
+
+  .body::-webkit-scrollbar-thumb {
+    background: var(--apsis-scrollbar);
+    border-radius: var(--apsis-radius-full);
+  }
+
+  .body::-webkit-scrollbar-thumb:hover {
+    background: var(--apsis-scrollbar-hover);
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    .body {
+      scrollbar-width: thin;
+      scrollbar-color: var(--apsis-scrollbar) transparent;
+    }
   }
 
   /* ── Quiet empty / loading / error states (zero empty accordion drawers) ── */
@@ -840,30 +859,168 @@
     white-space: nowrap;
   }
 
+  .openingChevronWrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    color: var(--apsis-text-faint);
+  }
+
+  .openingCard[data-expanded='true'] .openingChevronWrap .chevron {
+    transform: rotate(90deg);
+  }
+
   .openingBody {
     padding: var(--apsis-space-2) var(--apsis-space-3) var(--apsis-space-3);
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
     display: flex;
     flex-direction: column;
-    gap: var(--apsis-space-2);
+    gap: var(--apsis-space-3);
   }
 
   .openingGroup {
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-1);
+    min-width: 0;
   }
 
   .openingGroupTitle {
     margin: 0;
     font-size: var(--apsis-type-xs);
     font-weight: var(--apsis-weight-medium);
+    letter-spacing: var(--apsis-tracking-label);
     color: var(--apsis-text-muted);
   }
 
-  .openingPre {
-    margin: 0;
+  .openingMarkdown {
     font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+    word-break: break-word;
+    min-width: 0;
+  }
+
+  .openingMarkdown :global(p) {
+    margin: 0 0 var(--apsis-space-1);
+  }
+
+  .openingMarkdown :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .openingMarkdown :global(h1),
+  .openingMarkdown :global(h2),
+  .openingMarkdown :global(h3),
+  .openingMarkdown :global(h4) {
+    margin: var(--apsis-space-2) 0 var(--apsis-space-1);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text);
+  }
+
+  .openingMarkdown :global(h1:first-child),
+  .openingMarkdown :global(h2:first-child),
+  .openingMarkdown :global(h3:first-child),
+  .openingMarkdown :global(h4:first-child) {
+    margin-top: 0;
+  }
+
+  .openingMarkdown :global(ul),
+  .openingMarkdown :global(ol) {
+    margin: 0 0 var(--apsis-space-1);
+    padding-left: var(--apsis-space-4);
+  }
+
+  .openingMarkdown :global(li) {
+    margin: calc(var(--apsis-space-1) / 2) 0;
+  }
+
+  .openingMarkdownClamped {
+    max-height: calc(var(--apsis-space-8) * 5);
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, var(--apsis-canvas) 65%, transparent);
+    mask-image: linear-gradient(to bottom, var(--apsis-canvas) 65%, transparent);
+  }
+
+  .openingMoreBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    align-self: flex-start;
+    padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .openingMoreBtn:hover {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text);
+  }
+
+  .openingMoreBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .openingHandoffList {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .openingHandoffCard {
+    padding: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+  }
+
+  .openingHandoffHead {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .openingHandoffTitle {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .openingHandoffTime {
+    font-size: var(--apsis-type-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--apsis-text-faint);
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .openingHandoffSummary {
+    margin: 0;
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-snug);
     color: var(--apsis-text-dim);
@@ -921,12 +1078,13 @@
     padding: 0 var(--apsis-space-1);
   }
 
-  /* ── Phase 5 `/btw` extension mount slot ── */
+  /* ── Phase 5 `/btw` extension mount slot (in-flow, collapses cleanly when empty to prevent phantom bottom hairlines) ── */
   .sideQuestionSlot {
-    margin-top: auto;
-    padding-top: var(--apsis-space-2);
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
     min-width: 0;
+  }
+
+  .sideQuestionSlot:empty {
+    display: none;
   }
 
   @keyframes wingStatusPulse {

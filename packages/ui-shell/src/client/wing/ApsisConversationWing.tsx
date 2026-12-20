@@ -23,11 +23,15 @@ import type {
   ParsedMemoryCategory,
   ParsedMemorySourceKind,
 } from '../chat/process-model.js'
+import { LoungeMarkdown } from '../lounge/markdown.js'
 import {
   buildVisibleWingSections,
   formatByteSize,
+  formatWingArtifactBadge,
   getSessionWingExpandedSections,
   hasOpeningMemorySignal,
+  parseOpeningHandoffEntry,
+  sanitizeOpeningCoreMarkdown,
   saveSessionWingExpandedSections,
   toggleWingSectionExpanded,
   type WingArtifactItem,
@@ -279,6 +283,9 @@ export interface ApsisConversationWingProps {
   readonly memoryLoading?: boolean
   readonly memoryError?: string | null
   readonly onRetryLoadMemory?: () => void
+  readonly openingLoading?: boolean
+  readonly openingError?: string | null
+  readonly onRetryOpeningMemory?: () => void
   readonly onOpenFileDiff?: (file: WingChangedFileItem) => void
   readonly onOpenArtifact?: (artifactId: string, item?: WingArtifactItem) => void
   readonly onOpenSubagent?: (sessionId: string, mode?: string) => void
@@ -342,6 +349,9 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
   memoryLoading = false,
   memoryError = null,
   onRetryLoadMemory,
+  openingLoading = false,
+  openingError = null,
+  onRetryOpeningMemory,
   onOpenFileDiff,
   onOpenArtifact,
   onOpenSubagent,
@@ -372,6 +382,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
 
   const [expandedTextIds, setExpandedTextIds] = useState<ReadonlySet<string>>(() => new Set())
   const [openingExpanded, setOpeningExpanded] = useState(false)
+  const [openingCoreFull, setOpeningCoreFull] = useState(false)
   const [confirmingTarget, setConfirmingTarget] = useState<{
     readonly key: string
     readonly itemId: string
@@ -391,9 +402,11 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
     }
   }, [])
 
-  // Reset transient item text / forget state when switching sessions.
+  // Reset transient item text, opening disclosure & forget state when switching sessions.
   useEffect(() => {
     setExpandedTextIds(new Set())
+    setOpeningExpanded(false)
+    setOpeningCoreFull(false)
     setConfirmingTarget(null)
     setLocalForgettingIds(new Set())
     setLocalForgetErrors({})
@@ -546,6 +559,35 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
     const showSavedGroup = saved.length > 0 || memoryLoading || Boolean(memoryError)
 
     const renderOpeningBlock = (): ReactNode => {
+      if (openingLoading && (!opening || !hasOpeningMemorySignal(opening))) {
+        return (
+          <div className={styles.inlineNotice} role="status" data-wing-opening-loading="true">
+            <span className={styles.inlineNoticeText}>{t('wing.section.memoryOpeningLoading')}</span>
+          </div>
+        )
+      }
+      if (openingError && (!opening || !hasOpeningMemorySignal(opening))) {
+        return (
+          <div
+            className={`${styles.inlineNotice} ${styles.inlineNoticeError}`}
+            role="alert"
+            data-wing-opening-error="true"
+          >
+            <span className={styles.inlineNoticeText} title={openingError}>
+              {t('wing.section.memoryOpeningError')}
+            </span>
+            {onRetryOpeningMemory ? (
+              <button
+                type="button"
+                className={styles.inlineActionBtn}
+                onClick={onRetryOpeningMemory}
+              >
+                {t('wing.section.memoryOpeningRetry')}
+              </button>
+            ) : null}
+          </div>
+        )
+      }
       if (!opening || !hasOpeningMemorySignal(opening)) return null
       if (opening.status === 'incognito') {
         return (
@@ -569,17 +611,36 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
         )
       }
 
+      const cleanedCore = sanitizeOpeningCoreMarkdown(opening.coreMarkdown)
+      const cleanedAway = sanitizeOpeningCoreMarkdown(opening.soloAwaySummary)
+      const parsedHandoffs = opening.handoffEntries
+        .map(entry => parseOpeningHandoffEntry(entry))
+        .filter(item => item.summary.length > 0)
+      const cleanedSharedFacts = opening.sharedFacts
+        .map(fact => sanitizeOpeningCoreMarkdown(fact))
+        .filter(Boolean)
+
       const summaryParts: string[] = []
-      if (opening.coreLineCount > 0) {
-        summaryParts.push(`${t('wing.section.memoryOpeningCore')} ${String(opening.coreLineCount)}`)
+      if (cleanedCore.length > 0) {
+        summaryParts.push(
+          `${t('wing.section.memoryOpeningCore')} ${t('wing.section.memoryOpeningChars', { count: cleanedCore.length })}`,
+        )
+      } else if (opening.coreLineCount > 0) {
+        summaryParts.push(
+          `${t('wing.section.memoryOpeningCore')} ${t('wing.section.memoryOpeningItems', { count: opening.coreLineCount })}`,
+        )
       }
-      if (opening.sharedFacts.length > 0) {
-        summaryParts.push(`${t('wing.section.memoryOpeningShared')} ${String(opening.sharedFacts.length)}`)
+      if (cleanedSharedFacts.length > 0) {
+        summaryParts.push(
+          `${t('wing.section.memoryOpeningShared')} ${t('wing.section.memoryOpeningItems', { count: cleanedSharedFacts.length })}`,
+        )
       }
-      if (opening.handoffEntries.length > 0) {
-        summaryParts.push(`${t('wing.section.memoryOpeningHandoff')} ${String(opening.handoffEntries.length)}`)
+      if (parsedHandoffs.length > 0) {
+        summaryParts.push(
+          `${t('wing.section.memoryOpeningHandoff')} ${t('wing.section.memoryOpeningSessions', { count: parsedHandoffs.length })}`,
+        )
       }
-      if (opening.soloAwaySummary) {
+      if (cleanedAway.length > 0) {
         summaryParts.push(t('wing.section.memoryOpeningAway'))
       }
       if (summaryParts.length === 0) return null
@@ -588,12 +649,14 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
         opening.status === 'preview'
           ? t('wing.section.memoryOpeningPreview')
           : t('wing.section.memoryOpening')
+      const coreIsLong = cleanedCore.length > 360 || cleanedCore.split('\n').length > 9
 
       return (
         <div
           className={styles.openingCard}
           data-wing-memory-group="opening"
           data-wing-opening-status={opening.status}
+          data-expanded={openingExpanded ? 'true' : 'false'}
         >
           <button
             type="button"
@@ -606,22 +669,45 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
               <span className={styles.openingLabel}>{titleLabel}</span>
               <span className={styles.openingSummary}>{summaryParts.join(' · ')}</span>
             </span>
-            <span aria-hidden="true">{openingExpanded ? '▾' : '▸'}</span>
+            <span className={styles.openingChevronWrap} aria-hidden="true">
+              {CHEVRON_RIGHT_ICON}
+            </span>
           </button>
 
           {openingExpanded ? (
             <div className={styles.openingBody} data-wing-opening-body="true">
-              {opening.coreMarkdown.trim().length > 0 ? (
+              {cleanedCore.length > 0 ? (
                 <div className={styles.openingGroup}>
                   <h5 className={styles.openingGroupTitle}>{t('wing.section.memoryOpeningCore')}</h5>
-                  <pre className={styles.openingPre}>{opening.coreMarkdown}</pre>
+                  <div
+                    className={
+                      coreIsLong && !openingCoreFull
+                        ? `${styles.openingMarkdown} ${styles.openingMarkdownClamped}`
+                        : styles.openingMarkdown
+                    }
+                    data-wing-opening-core="true"
+                  >
+                    <LoungeMarkdown text={cleanedCore} t={t} />
+                  </div>
+                  {coreIsLong ? (
+                    <button
+                      type="button"
+                      className={styles.openingMoreBtn}
+                      onClick={() => setOpeningCoreFull(prev => !prev)}
+                      data-wing-opening-core-toggle="true"
+                    >
+                      {openingCoreFull
+                        ? t('wing.section.memoryOpeningCollapse')
+                        : t('wing.section.memoryOpeningExpand')}
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
-              {opening.sharedFacts.length > 0 ? (
+              {cleanedSharedFacts.length > 0 ? (
                 <div className={styles.openingGroup}>
                   <h5 className={styles.openingGroupTitle}>{t('wing.section.memoryOpeningShared')}</h5>
                   <ul className={styles.openingList}>
-                    {opening.sharedFacts.map((fact, idx) => (
+                    {cleanedSharedFacts.map((fact, idx) => (
                       <li key={`sh:${idx}`} className={styles.openingListItem}>
                         {fact}
                       </li>
@@ -629,22 +715,34 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                   </ul>
                 </div>
               ) : null}
-              {opening.handoffEntries.length > 0 ? (
+              {parsedHandoffs.length > 0 ? (
                 <div className={styles.openingGroup}>
                   <h5 className={styles.openingGroupTitle}>{t('wing.section.memoryOpeningHandoff')}</h5>
-                  <ul className={styles.openingList}>
-                    {opening.handoffEntries.map((entry, idx) => (
-                      <li key={`ho:${idx}`} className={styles.openingListItem}>
-                        {entry}
+                  <ul className={styles.openingHandoffList}>
+                    {parsedHandoffs.map((item, idx) => (
+                      <li key={`ho:${idx}`} className={styles.openingHandoffCard}>
+                        {(item.title || item.timestamp) ? (
+                          <div className={styles.openingHandoffHead}>
+                            {item.title ? (
+                              <span className={styles.openingHandoffTitle}>{item.title}</span>
+                            ) : null}
+                            {item.timestamp ? (
+                              <span className={styles.openingHandoffTime}>{item.timestamp}</span>
+                            ) : null}
+                          </div>
+                        ) : null}
+                        <p className={styles.openingHandoffSummary}>{item.summary}</p>
                       </li>
                     ))}
                   </ul>
                 </div>
               ) : null}
-              {opening.soloAwaySummary ? (
+              {cleanedAway.length > 0 ? (
                 <div className={styles.openingGroup}>
                   <h5 className={styles.openingGroupTitle}>{t('wing.section.memoryOpeningAway')}</h5>
-                  <p className={styles.openingPre}>{opening.soloAwaySummary}</p>
+                  <div className={styles.openingMarkdown}>
+                    <LoungeMarkdown text={cleanedAway} t={t} />
+                  </div>
                 </div>
               ) : null}
             </div>
@@ -930,122 +1028,123 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
     )
   }
 
-  const renderFilesSection = (): ReactNode => {
+  const renderArtifactsSection = (): ReactNode => {
     const artifacts = data.artifacts ?? []
+    if (artifacts.length === 0) return null
     return (
-      <>
-        {artifacts.length > 0 && (
-          <div className={styles.memoryGroup} data-wing-artifacts-list="true">
-            <h4 className={styles.subgroupLabel}>{t('wing.section.artifacts')}</h4>
-            <ul className={styles.itemList}>
-              {artifacts.map((art: WingArtifactItem) => {
-                const badge = (art.kind || art.lang || 'view').slice(0, 6)
-                const inner = (
-                  <>
-                    <span className={styles.rowLead}>
-                      <span className={styles.artifactBadge} aria-hidden="true">
-                        {badge}
-                      </span>
-                      <span className={styles.rowTextCol}>
-                        <span className={styles.rowPrimary} title={art.title}>
-                          {art.title}
-                        </span>
-                      </span>
-                    </span>
-                    <span className={styles.statusMeta}>{t('wing.section.artifactsOpen')}</span>
-                  </>
-                )
-                return (
-                  <li key={art.id} className={styles.rowItem} data-wing-artifact-id={art.id}>
-                    {onOpenArtifact ? (
-                      <button
-                        type="button"
-                        className={styles.rowBtn}
-                        title={`${art.title} · ${t('wing.section.artifactsOpen')}`}
-                        onClick={() => onOpenArtifact(art.id, art)}
-                      >
-                        {inner}
-                      </button>
-                    ) : (
-                      <div className={styles.rowStatic} title={art.title}>
-                        {inner}
-                      </div>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          </div>
-        )}
-
-        {data.files.length > 0 && (
-          <ul className={styles.itemList} data-wing-files-list="true">
-            {data.files.map((file: WingChangedFileItem) => {
-              const statusGlyph =
-                file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'
-              const statusClass =
-                file.status === 'added'
-                  ? `${styles.fileStatusGlyph} ${styles.fileStatusAdded}`
-                  : file.status === 'deleted'
-                    ? `${styles.fileStatusGlyph} ${styles.fileStatusDeleted}`
-                    : styles.fileStatusGlyph
-              const hasLineDelta = file.added > 0 || file.deleted > 0
-
-              const rowInner = (
-                <>
-                  <span className={styles.rowLead}>
-                    <span className={statusClass} aria-hidden="true">
-                      {statusGlyph}
-                    </span>
-                    <span className={styles.rowTextCol}>
-                      <span className={styles.rowPrimary} title={file.path}>
-                        {file.basename}
-                      </span>
-                      {file.directory ? (
-                        <span className={styles.rowSecondary} title={file.path}>
-                          {file.directory}
-                        </span>
-                      ) : null}
-                    </span>
+      <ul className={styles.itemList} data-wing-artifacts-list="true">
+        {artifacts.map((art: WingArtifactItem) => {
+          const badge = formatWingArtifactBadge(art.kind, art.lang)
+          const versionTag =
+            typeof art.revisionCount === 'number' && art.revisionCount > 1
+              ? t('artifact.card.versionBadge', { version: art.revisionCount })
+              : null
+          const inner = (
+            <>
+              <span className={styles.rowLead}>
+                <span className={styles.artifactBadge} aria-hidden="true">
+                  {badge}
+                </span>
+                <span className={styles.rowTextCol}>
+                  <span className={styles.rowPrimary} title={art.title}>
+                    {art.title}
                   </span>
-                  {hasLineDelta ? (
-                    <span className={styles.diffStats}>
-                      {file.added > 0 ? (
-                        <span className={styles.diffAdded}>+{file.added}</span>
-                      ) : null}
-                      {file.deleted > 0 ? (
-                        <span className={styles.diffDeleted}>-{file.deleted}</span>
-                      ) : null}
-                    </span>
-                  ) : null}
-                </>
-              )
-
-              return (
-                <li key={file.path} className={styles.rowItem} data-wing-file-path={file.path}>
-                  {onOpenFileDiff ? (
-                    <button
-                      type="button"
-                      className={styles.rowBtn}
-                      title={`${file.path} · ${t('wing.section.filesOpenDiff')}`}
-                      aria-label={`${file.basename} · ${t('wing.section.filesOpenDiff')}`}
-                      onClick={() => onOpenFileDiff(file)}
-                    >
-                      {rowInner}
-                    </button>
-                  ) : (
-                    <div className={styles.rowStatic} title={file.path}>
-                      {rowInner}
-                    </div>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        )}
-      </>
+                </span>
+              </span>
+              <span className={styles.statusMeta}>
+                {versionTag ? `${versionTag} · ` : ''}
+                {t('wing.section.artifactsOpen')}
+              </span>
+            </>
+          )
+          return (
+            <li key={art.id} className={styles.rowItem} data-wing-artifact-id={art.id}>
+              {onOpenArtifact ? (
+                <button
+                  type="button"
+                  className={styles.rowBtn}
+                  title={`${art.title} · ${t('wing.section.artifactsOpen')}`}
+                  onClick={() => onOpenArtifact(art.id, art)}
+                >
+                  {inner}
+                </button>
+              ) : (
+                <div className={styles.rowStatic} title={art.title}>
+                  {inner}
+                </div>
+              )}
+            </li>
+          )
+        })}
+      </ul>
     )
   }
+
+  const renderFilesSection = (): ReactNode => (
+    <ul className={styles.itemList} data-wing-files-list="true">
+      {data.files.map((file: WingChangedFileItem) => {
+        const statusGlyph =
+          file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'
+        const statusClass =
+          file.status === 'added'
+            ? `${styles.fileStatusGlyph} ${styles.fileStatusAdded}`
+            : file.status === 'deleted'
+              ? `${styles.fileStatusGlyph} ${styles.fileStatusDeleted}`
+              : styles.fileStatusGlyph
+        const hasLineDelta = file.added > 0 || file.deleted > 0
+
+        const rowInner = (
+          <>
+            <span className={styles.rowLead}>
+              <span className={statusClass} aria-hidden="true">
+                {statusGlyph}
+              </span>
+              <span className={styles.rowTextCol}>
+                <span className={styles.rowPrimary} title={file.path}>
+                  {file.basename}
+                </span>
+                {file.directory ? (
+                  <span className={styles.rowSecondary} title={file.path}>
+                    {file.directory}
+                  </span>
+                ) : null}
+              </span>
+            </span>
+            {hasLineDelta ? (
+              <span className={styles.diffStats}>
+                {file.added > 0 ? (
+                  <span className={styles.diffAdded}>+{file.added}</span>
+                ) : null}
+                {file.deleted > 0 ? (
+                  <span className={styles.diffDeleted}>-{file.deleted}</span>
+                ) : null}
+              </span>
+            ) : null}
+          </>
+        )
+
+        return (
+          <li key={file.path} className={styles.rowItem} data-wing-file-path={file.path}>
+            {onOpenFileDiff ? (
+              <button
+                type="button"
+                className={styles.rowBtn}
+                title={`${file.path} · ${t('wing.section.filesOpenDiff')}`}
+                aria-label={`${file.basename} · ${t('wing.section.filesOpenDiff')}`}
+                onClick={() => onOpenFileDiff(file)}
+              >
+                {rowInner}
+              </button>
+            ) : (
+              <div className={styles.rowStatic} title={file.path}>
+                {rowInner}
+              </div>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
 
   const renderSubagentsSection = (): ReactNode => {
     const queuedLabel = formatQueuedLabel(t)
@@ -1183,11 +1282,6 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                     <span className={dotClass} aria-hidden="true" />
                     <span className={styles.rowTextCol}>
                       <span className={styles.rowPrimary}>{t('chat.background.dreaming')}</span>
-                      {item.phase ? (
-                        <span className={styles.rowSecondary} title={item.phase}>
-                          {item.phase}
-                        </span>
-                      ) : null}
                     </span>
                   </span>
                   <span className={styles.statusMeta}>{progressText}</span>
@@ -1221,11 +1315,6 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                     <span className={styles.rowPrimary} title={displayLabel}>
                       {displayLabel}
                     </span>
-                    {item.taskKind !== displayLabel && item.taskKind === item.label ? null : item.taskKind !== displayLabel ? (
-                      <span className={styles.rowSecondary} title={item.taskKind}>
-                        {item.taskKind}
-                      </span>
-                    ) : null}
                   </span>
                 </span>
                 <span className={styles.statusMeta}>{taskStatusText}</span>
@@ -1382,6 +1471,8 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
     switch (sectionId) {
       case 'memory':
         return renderMemorySection()
+      case 'artifacts':
+        return renderArtifactsSection()
       case 'files':
         return renderFilesSection()
       case 'subagents':
@@ -1530,13 +1621,15 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                         {CHEVRON_RIGHT_ICON}
                         <span className={styles.sectionTitle}>{titleText}</span>
                       </span>
-                      <span
-                        className={styles.countBadge}
-                        data-wing-badge-count={section.count}
-                        aria-hidden="true"
-                      >
-                        {section.count}
-                      </span>
+                      {section.showCountBadge ? (
+                        <span
+                          className={styles.countBadge}
+                          data-wing-badge-count={section.count}
+                          aria-hidden="true"
+                        >
+                          {section.count}
+                        </span>
+                      ) : null}
                     </button>
                     {section.id === 'memory' && onOpenPartnerMemory && (
                       <button

@@ -676,6 +676,11 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
           await flushMicrotasks()
         })
 
+        // Expand memory section first (all accordion sections start collapsed in UX-4 R2)
+        act(() => {
+          container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
+        })
+
         // Expand opening disclosure -> shows preview body
         const toggle = container.querySelector('[data-wing-opening-toggle="true"]') as HTMLButtonElement | null
         expect(toggle).not.toBeNull()
@@ -1722,6 +1727,9 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
           await flushMicrotasks()
         })
         expect(fetchCount).toBe(3)
+        act(() => {
+          container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
+        })
         expect(container.textContent).toContain('开场带入')
       })
     } finally {

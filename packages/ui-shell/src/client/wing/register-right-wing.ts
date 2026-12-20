@@ -903,11 +903,15 @@ function createApsisContextTabSlot(deps: {
       readonly requestedAgentHint: string | null | undefined
       readonly visibilityKey: string
       readonly snapshot: ApsisSessionOpeningMemoryLike | null
+      readonly loading: boolean
+      readonly error: string | null
     }>(() => ({
       sessionId: undefined,
       requestedAgentHint: undefined,
       visibilityKey: '',
       snapshot: null,
+      loading: false,
+      error: null,
     }))
     const openingRequestSeqRef = useRef(0)
 
@@ -1017,13 +1021,17 @@ function createApsisContextTabSlot(deps: {
           prev.sessionId === sessionId &&
           prev.requestedAgentHint === openingRequestAgentHint &&
           prev.visibilityKey === openingVisibilityKey &&
-          prev.snapshot === null
+          prev.snapshot === null &&
+          !prev.loading &&
+          prev.error === null
             ? prev
             : {
                 sessionId,
                 requestedAgentHint: openingRequestAgentHint,
                 visibilityKey: openingVisibilityKey,
                 snapshot: null,
+                loading: false,
+                error: null,
               },
         )
         return
@@ -1031,6 +1039,19 @@ function createApsisContextTabSlot(deps: {
 
       const seq = ++openingRequestSeqRef.current
       let cancelled = false
+      setOpeningState(prev => ({
+        sessionId,
+        requestedAgentHint: openingRequestAgentHint,
+        visibilityKey: openingVisibilityKey,
+        snapshot:
+          prev.sessionId === sessionId &&
+          prev.requestedAgentHint === openingRequestAgentHint &&
+          prev.visibilityKey === openingVisibilityKey
+            ? prev.snapshot
+            : null,
+        loading: true,
+        error: null,
+      }))
       void memoryClient
         .getSessionOpeningMemory(sessionId, {
           ...(openingRequestAgentHint ? { agentId: openingRequestAgentHint } : {}),
@@ -1043,16 +1064,24 @@ function createApsisContextTabSlot(deps: {
               requestedAgentHint: openingRequestAgentHint,
               visibilityKey: openingVisibilityKey,
               snapshot: snap ?? null,
+              loading: false,
+              error: null,
             })
           },
-          () => {
+          err => {
             if (cancelled || openingRequestSeqRef.current !== seq) return
             // Clear stale snapshot on failure so outdated memory content never lingers (`UX4-P1-03`).
+            const message =
+              err instanceof Error && err.message
+                ? err.message
+                : tRef.current('wing.section.memoryOpeningError')
             setOpeningState({
               sessionId,
               requestedAgentHint: openingRequestAgentHint,
               visibilityKey: openingVisibilityKey,
               snapshot: null,
+              loading: false,
+              error: message,
             })
           },
         )
@@ -1562,6 +1591,13 @@ function createApsisContextTabSlot(deps: {
           agentsSnapshot.profiles.some(profile => profile.agentId === resolvedAgent.agentId)),
     )
 
+    const openingMatchesActive =
+      openingState.sessionId === sessionId &&
+      openingState.requestedAgentHint === openingRequestAgentHint &&
+      openingState.visibilityKey === openingVisibilityKey
+    const openingLoading = openingMatchesActive && openingState.loading
+    const openingError = openingMatchesActive ? openingState.error : null
+
     return createElement(ApsisConversationWing, {
       data,
       sessionId,
@@ -1580,6 +1616,9 @@ function createApsisContextTabSlot(deps: {
       memoryLoading,
       memoryError,
       onRetryLoadMemory: handleRetryLoadMemory,
+      openingLoading,
+      openingError,
+      onRetryOpeningMemory: handleRetryLoadMemory,
       onOpenFileDiff: handleOpenFileDiff,
       onOpenArtifact: wingArtifacts.length > 0 ? handleOpenArtifact : undefined,
       onOpenSubagent: handleOpenSubagent,

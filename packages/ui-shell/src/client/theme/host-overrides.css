@@ -1405,9 +1405,16 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab] {
   color: var(--apsis-text-muted);
   border-radius: var(--apsis-radius-sm);
+  padding-right: var(--apsis-space-6);
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+/* Close button sits cleanly inside the reserved 24px right inset, so unclipped labels never fade out mid-word. */
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab] > :first-child:not([data-dockkit-tab-clipped]) {
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] :is([data-dockkit-tab], [data-dockkit-float-title]) svg {

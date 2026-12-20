@@ -178,6 +178,7 @@
 .cardSplit {
   box-sizing: border-box;
   position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: var(--apsis-space-2);
@@ -190,6 +191,10 @@
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     border-color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.cardSplit:focus-within {
+  z-index: var(--apsis-z-popover);
 }
 
 .cardSplit:hover {
@@ -235,8 +240,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--apsis-space-7);
-  height: var(--apsis-space-7);
+  width: var(--apsis-wing-tab-h);
+  height: var(--apsis-wing-tab-h);
   padding: 0;
   border: var(--apsis-line-width) solid var(--apsis-line-1);
   border-radius: var(--apsis-radius-sm);
@@ -280,9 +285,9 @@
   padding: var(--apsis-space-1);
   overflow-y: auto;
   border-radius: var(--apsis-radius-sm);
-  background: var(--apsis-popover-fill);
-  backdrop-filter: var(--apsis-glass-filter);
-  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  background: var(--apsis-gooey-popover-fill);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
   box-shadow:
     inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
     var(--apsis-glass-elevation);

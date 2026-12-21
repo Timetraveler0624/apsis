@@ -5,6 +5,7 @@ import {
   type ApsisGroupChatSnapshotLike,
   type ApsisGroupCompactResultLike,
   type ApsisGroupDeleteResultLike,
+  type ApsisGroupEnqueuedRetryResultLike,
   type ApsisGroupEnqueuedTurnResultLike,
   type ApsisGroupGetMessagesResultLike,
   type ApsisGroupGetSpeakersResultLike,
@@ -31,6 +32,7 @@ export type {
   ApsisGroupChatSnapshotLike,
   ApsisGroupCompactResultLike,
   ApsisGroupDeleteResultLike,
+  ApsisGroupEnqueuedRetryResultLike,
   ApsisGroupEnqueuedTurnResultLike,
   ApsisGroupGetMessagesResultLike,
   ApsisGroupGetSpeakersResultLike,
@@ -112,6 +114,8 @@ export interface LoungeRelayState {
   readonly activeTurn: number
   readonly currentRelayHop: number
   readonly lastSpeakerAgentId: string | null
+  /** Authoritative list of queued/in-flight retry target messageIds when reported by backend (`[]` when idle). */
+  readonly pendingRetryMessageIds?: readonly string[]
 }
 
 export interface LoungeRoomSummary {
@@ -144,6 +148,8 @@ export interface LoungeRecallBadge {
   readonly itemId: string
   readonly sinceDate?: string
   readonly sourceKind: string
+  /** Optional concise human-readable recall summary from backend. */
+  readonly summary?: string
 }
 
 export interface LoungeMessageSpeaker {
@@ -157,6 +163,7 @@ export interface LoungeMessageSpeaker {
   readonly model?: string
   readonly recallSummary?: readonly LoungeRecallBadge[]
   readonly error?: { readonly code: string; readonly message: string }
+  readonly retryOfMessageId?: string
   readonly removed?: boolean
 }
 
@@ -176,6 +183,8 @@ export interface LoungeMessage {
   readonly role: 'user' | 'assistant' | 'compaction'
   readonly text: string
   readonly reasoning?: string
+  /** Persisted human display name snapshot at the time this user message was sent. */
+  readonly senderDisplayName?: string
   readonly attachments?: readonly LoungeMessageAttachment[]
   readonly createdAt: number
   readonly interrupted?: boolean
@@ -271,6 +280,14 @@ export interface LoungeSendMessageInput {
   readonly attachments?: readonly LoungeAttachmentDraft[]
 }
 
+export interface LoungeRoomStreamErrorEvent {
+  readonly seq: number
+  readonly code?: string
+  readonly message: string
+  readonly agentId?: string
+  readonly retryOfMessageId?: string
+}
+
 export interface LoungeRoomTimelineState {
   readonly sessionId: string
   readonly messages: readonly LoungeMessage[]
@@ -280,11 +297,31 @@ export interface LoungeRoomTimelineState {
   readonly loading: boolean
   readonly loadingOlder: boolean
   readonly streamConnected: boolean
+  /** True strictly when the room SSE transport has transiently dropped and is auto-reconnecting. */
+  readonly streamDisconnected?: boolean
+  /** True when the room SSE transport closed terminally (`APSIS_GROUP_STREAM_CLOSED`) and requires manual reconnect. */
+  readonly streamClosed?: boolean
+  /** Non-fatal error event delivered over an active room SSE stream. */
+  readonly streamError?: string | null
+  /** Monotonic sequence of the latest `streamError` event (so dismissing one error never hides a later identical-text error). */
+  readonly streamErrorSeq?: number
+  /** Bounded list of recent structured room SSE error events (used to unlock failed/cancelled retries). */
+  readonly recentStreamErrors?: readonly LoungeRoomStreamErrorEvent[]
+  /** Monotonic counter bumped whenever an authoritative SSE relay update (`relay_phase` / `message_committed.relay`) arrives. */
+  readonly relaySyncSeq?: number
+  /** Error from fetching history / opening / sending messages. */
   readonly error: string | null
+}
+
+export type LoungeCompactResult = ApsisGroupCompactResultLike & {
+  /** True when compaction succeeded on the server but the follow-up history reload failed. */
+  readonly refreshFailed?: boolean
 }
 
 export interface LoungeSnapshot {
   readonly available: boolean
+  /** True when `rooms` reflects an authoritative room list snapshot (false during hot-disable or pre-init). */
+  readonly roomsAuthoritative?: boolean
   readonly memoryConnected: boolean
   readonly defaultRoutingMode: LoungeRoutingMode
   readonly defaultMaxRelayHops: number
@@ -321,19 +358,33 @@ export interface LoungeAdapter {
   readonly locale: HostObservable<LoungeLocale>
   setLocale?(locale: LoungeLocale): void
   refresh(): Promise<void>
-  selectRoom(sessionId: string | null): Promise<void>
+  selectRoom(
+    sessionId: string | null,
+    options?: { readonly forceRefresh?: boolean },
+  ): Promise<void>
   openRoom(sessionId: string): Promise<LoungeRoomSummary>
   loadMessages(
     sessionId: string,
     options?: { readonly beforeSeq?: number; readonly limit?: number },
   ): Promise<void>
   loadEarlierMessages(sessionId: string): Promise<void>
-  createRoom(input: LoungeCreateInput): Promise<LoungeRoomSummary>
+  createRoom(
+    input: LoungeCreateInput,
+    options?: { readonly shouldActivate?: () => boolean },
+  ): Promise<LoungeRoomSummary>
+  clearStreamError?(sessionId: string): void
   updateRoom(input: LoungeRosterUpdateInput): Promise<LoungeRoomSummary>
   sendMessage(input: LoungeSendMessageInput): Promise<void>
   stopRelay(sessionId: string, abortActiveStream?: boolean): Promise<void>
-  compactRoom(sessionId: string, keepRecentMessages?: number): Promise<void>
-  deleteRoom(sessionId: string): Promise<void>
+  retrySpeaker?(
+    sessionId: string,
+    options?: { readonly messageId?: string; readonly agentId?: string },
+  ): Promise<ApsisGroupEnqueuedRetryResultLike | void>
+  compactRoom(sessionId: string, keepRecentMessages?: number): Promise<LoungeCompactResult | void>
+  deleteRoom(
+    sessionId: string,
+    options?: { readonly archivedSessionIds?: ReadonlySet<string> },
+  ): Promise<void>
   prepareAttachments(
     files: readonly LoungeAttachmentFileLike[],
     existingCount?: number,
@@ -411,6 +462,46 @@ export function isGroupNotFoundError(err: unknown): boolean {
     const code = typeof rec.code === 'string' ? rec.code.trim() : ''
     if (code === 'APSIS_GROUP_NOT_FOUND') return true
     return message.includes('APSIS_GROUP_NOT_FOUND')
+  })
+}
+
+/** Detects `409 APSIS_GROUP_NOT_LOADED` (cold indexed room accessed before wake). */
+export function isGroupNotLoadedError(err: unknown): boolean {
+  return inspectLoungeError(err, (rec, message) => {
+    const code = typeof rec.code === 'string' ? rec.code.trim() : ''
+    if (code === 'APSIS_GROUP_NOT_LOADED') return true
+    return message.includes('APSIS_GROUP_NOT_LOADED')
+  })
+}
+
+/** Detects `413 APSIS_HTTP_PAYLOAD_TOO_LARGE` (request body exceeds server limit). */
+export function isPayloadTooLargeError(err: unknown): boolean {
+  return inspectLoungeError(err, (rec, message) => {
+    const code = typeof rec.code === 'string' ? rec.code.trim() : ''
+    if (code === 'APSIS_HTTP_PAYLOAD_TOO_LARGE') return true
+    if (rec.status === 413 || rec.statusCode === 413) return true
+    return (
+      message.includes('APSIS_HTTP_PAYLOAD_TOO_LARGE') ||
+      /\bpayload\s+too\s+large\b/i.test(message)
+    )
+  })
+}
+
+/** Detects terminal SSE closure (`APSIS_GROUP_STREAM_CLOSED`, e.g. EventSource CLOSED). */
+export function isGroupStreamClosedError(err: unknown): boolean {
+  return inspectLoungeError(err, (rec, message) => {
+    const code = typeof rec.code === 'string' ? rec.code.trim() : ''
+    if (code === 'APSIS_GROUP_STREAM_CLOSED') return true
+    return message.includes('APSIS_GROUP_STREAM_CLOSED')
+  })
+}
+
+/** Detects `409 APSIS_GROUP_RETRY_UNAVAILABLE` (original turn context was compacted out and cannot be retried). */
+export function isGroupRetryUnavailableError(err: unknown): boolean {
+  return inspectLoungeError(err, (rec, message) => {
+    const code = typeof rec.code === 'string' ? rec.code.trim() : ''
+    if (code === 'APSIS_GROUP_RETRY_UNAVAILABLE') return true
+    return message.includes('APSIS_GROUP_RETRY_UNAVAILABLE')
   })
 }
 

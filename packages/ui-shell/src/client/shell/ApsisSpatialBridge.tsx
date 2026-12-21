@@ -18,14 +18,21 @@ import {
   classifyApsisPresetModeKind,
   clearBtwStateForParent,
   createApsisStoreHooks,
+  getLoungeArchiveBridgeSnapshot,
+  isLoungeRoomArchived,
+  loungeArchiveBridgeStore,
   normalizeApsisSessionId,
+  publishLoungeArchiveBridge,
   readApsisClients,
+  resetLoungeArchiveBridge,
   resolveSessionAgentView,
+  subscribeLoungeArchiveBridge,
   type ApsisAgentProfileSnapshotLike,
   type ApsisBtwSnapshotLike,
   type ApsisDeleteSessionPreviewLike,
   type ApsisDeleteSessionResultLike,
   type ApsisGroupChatSnapshotLike,
+  type ApsisLoungeArchiveBridgeSnapshot,
   type ApsisMemorySnapshotLike,
   type ApsisServiceLookupLike,
   type ApsisTriggersSnapshotLike,
@@ -85,11 +92,11 @@ import {
   ApsisEdgeOutline,
   attachLongCodeFoldManager,
   createInkFadeController,
-  isSingleChatCodeBlock,
   type AmbientAuraState,
   type EdgeOutlineTurnItem,
   type InkFadeController,
 } from '../prism/index.js'
+import { isChatStreamCodeBlock } from '../prism/long-code-fold.js'
 import type { ApsisOnboardingController } from '../onboarding/onboarding-store.js'
 import {
   resolveShellGeometry,
@@ -104,6 +111,98 @@ import {
 } from '../settings/index.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+export {
+  getLoungeArchiveBridgeSnapshot,
+  isLoungeRoomArchived,
+  loungeArchiveBridgeStore,
+  publishLoungeArchiveBridge,
+  resetLoungeArchiveBridge,
+  subscribeLoungeArchiveBridge,
+  type ApsisLoungeArchiveBridgeSnapshot,
+}
+
+/**
+ * Resolves the canonical raw session ID currently stored in host `sessionsState.byId`
+ * (or existing `archivedSessionIds`) for an archive write so `s_`-prefixed host records
+ * match Lounge bare IDs (and vice versa).
+ */
+export function resolveHostSessionIdForArchive(
+  sessionId: string,
+  sessionsById?: Readonly<Record<string, { readonly id?: string } | undefined>> | null,
+  archivedSessionIds?: readonly string[] | null,
+): string {
+  const trimmed = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!trimmed) return ''
+  const norm = normalizeApsisSessionId(trimmed)
+
+  if (sessionsById) {
+    const exact = sessionsById[trimmed]
+    if (exact?.id?.trim()) return exact.id.trim()
+    if (Object.prototype.hasOwnProperty.call(sessionsById, trimmed)) return trimmed
+    if (norm) {
+      const prefixedKey = `s_${norm}`
+      if (sessionsById[prefixedKey]?.id?.trim()) return sessionsById[prefixedKey]!.id!.trim()
+      if (Object.prototype.hasOwnProperty.call(sessionsById, prefixedKey)) return prefixedKey
+      if (sessionsById[norm]?.id?.trim()) return sessionsById[norm]!.id!.trim()
+      if (Object.prototype.hasOwnProperty.call(sessionsById, norm)) return norm
+      for (const [key, entry] of Object.entries(sessionsById)) {
+        const candidate = entry?.id?.trim() || key.trim()
+        if (candidate && normalizeApsisSessionId(candidate) === norm) {
+          return candidate
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(archivedSessionIds)) {
+    for (const raw of archivedSessionIds) {
+      if (raw === trimmed) return raw
+    }
+    if (norm) {
+      for (const raw of archivedSessionIds) {
+        if (typeof raw === 'string' && normalizeApsisSessionId(raw) === norm) {
+          return raw
+        }
+      }
+    }
+  }
+
+  return trimmed
+}
+
+/**
+ * Resolves all raw archived session IDs currently persisted by host `workspacesState.archivedSessionIds`
+ * matching `sessionId` (defending against `s_` prefix mismatch) so `unarchiveSession` always removes
+ * the actual stored entry rather than silently succeeding on a mismatched ID.
+ */
+export function resolveHostArchivedSessionIdsForUnarchive(
+  sessionId: string,
+  archivedSessionIds?: readonly string[] | null,
+  sessionsById?: Readonly<Record<string, { readonly id?: string } | undefined>> | null,
+): readonly string[] {
+  const trimmed = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!trimmed) return []
+  const norm = normalizeApsisSessionId(trimmed)
+  const matched: string[] = []
+  const seen = new Set<string>()
+
+  if (Array.isArray(archivedSessionIds)) {
+    for (const raw of archivedSessionIds) {
+      if (typeof raw !== 'string') continue
+      if (raw === trimmed || (norm && normalizeApsisSessionId(raw) === norm)) {
+        if (!seen.has(raw)) {
+          seen.add(raw)
+          matched.push(raw)
+        }
+      }
+    }
+  }
+
+  if (matched.length > 0) return matched
+  const fallback = resolveHostSessionIdForArchive(trimmed, sessionsById, null)
+  return fallback ? [fallback] : [trimmed]
+}
 const HOME_TRANSITION_TIMEOUT_MS = 1800
 const NATIVE_SESSION_IN_USE_RE =
   /session\/writer-held|\bdsh\s+web\b|正在运行的\s*DSH|running\s+DSH/i
@@ -889,6 +988,8 @@ export interface SpatialShellBridgeResult {
   readonly openLoungeRoom: (sessionId: string) => void
   /** Live Star Atlas 3D data & bidirectional navigation bridge. */
   readonly atlasBridge: SpatialAtlasBridgeData
+  /** Reactive Lounge archive snapshot & archive/unarchive callbacks synchronized with Star Atlas. */
+  readonly loungeArchiveBridge: ApsisLoungeArchiveBridgeSnapshot
   /** Active bidirectional FLIP spatial zoom transition between Star Atlas and Focus/Lounge. */
   readonly atlasTransition: AtlasSpatialTransitionState | null
   readonly clearAtlasTransition: (seq: number) => void
@@ -2094,12 +2195,20 @@ export function useSpatialShellBridge({
 
   const handleArchiveSession = useCallback(
     async (sessionId: string) => {
+      const targetId = resolveHostSessionIdForArchive(
+        sessionId,
+        sessionsStateRef.current?.byId,
+        workspacesStateRef.current?.archivedSessionIds,
+      )
+      if (!targetId) {
+        throw new Error('Invalid session ID for archive')
+      }
       if (typeof uiWorkspaceService?.archiveSession === 'function') {
-        await uiWorkspaceService.archiveSession(sessionId)
+        await uiWorkspaceService.archiveSession(targetId)
         return
       }
       if (typeof workspacesService?.archiveSession === 'function') {
-        await workspacesService.archiveSession(sessionId)
+        await workspacesService.archiveSession(targetId)
         return
       }
       throw new Error('Archive session service unavailable')
@@ -2109,11 +2218,26 @@ export function useSpatialShellBridge({
 
   const handleUnarchiveSession = useCallback(
     async (sessionId: string) => {
-      if (typeof uiWorkspaceService?.unarchiveSession === 'function') {
-        await uiWorkspaceService.unarchiveSession(sessionId)
-        return
+      const targets = resolveHostArchivedSessionIdsForUnarchive(
+        sessionId,
+        workspacesStateRef.current?.archivedSessionIds,
+        sessionsStateRef.current?.byId,
+      )
+      if (targets.length === 0) {
+        throw new Error('Invalid session ID for unarchive')
       }
-      await workspacesService?.unarchiveSession?.(sessionId)
+      const unarchiveFn =
+        typeof uiWorkspaceService?.unarchiveSession === 'function'
+          ? uiWorkspaceService.unarchiveSession.bind(uiWorkspaceService)
+          : typeof workspacesService?.unarchiveSession === 'function'
+            ? workspacesService.unarchiveSession.bind(workspacesService)
+            : null
+      if (!unarchiveFn) {
+        throw new Error('Unarchive session service unavailable')
+      }
+      for (const targetId of targets) {
+        await unarchiveFn(targetId)
+      }
     },
     [uiWorkspaceService, workspacesService],
   )
@@ -3953,14 +4077,14 @@ export function useSpatialShellBridge({
     t,
   ])
 
-  // Long code block sticky manual folding manager (zero residue on unmount; default-folded strictly in single-chat)
+  // Long code block sticky manual folding manager (zero residue on unmount; default-folded in single-chat & Lounge streams)
   useEffect(() => {
     const shellEl = shellRef.current
     if (!shellEl) return
     const controller = attachLongCodeFoldManager(shellEl, {
       t,
       defaultFolded: true,
-      shouldDefaultFold: isSingleChatCodeBlock,
+      shouldDefaultFold: isChatStreamCodeBlock,
     })
     return () => {
       controller.dispose()
@@ -4197,11 +4321,29 @@ export function useSpatialShellBridge({
     onboardingController.toggle()
   }, [onboardingController, posture, handleSelectHome])
 
+  const loungeRunning = useMemo(() => {
+    for (const room of groupChatSnapshot?.groups ?? []) {
+      const relay = room?.relay
+      if (!relay) continue
+      if (
+        (relay.phase !== undefined && relay.phase !== 'idle') ||
+        Boolean(relay.thinkingAgentId) ||
+        Boolean(relay.activeAttemptId) ||
+        (relay.queuedAgentIds?.length ?? 0) > 0 ||
+        (relay.pendingUserQueueSize ?? 0) > 0
+      ) {
+        return true
+      }
+    }
+    return false
+  }, [groupChatSnapshot])
+
   const railContent = useMemo(
     () => (
       <ApsisLeftRail
         activeId={activeRailId}
         characters={characters}
+        loungeRunning={loungeRunning}
         drawerOpen={effectiveDrawerPinnedInFlow || floatingDrawerOpen}
         workshopPanels={workshopPanels}
         activeWorkshopPanelId={isWorkshopHostPanel(activePanelId) ? activePanelId : null}
@@ -4228,6 +4370,7 @@ export function useSpatialShellBridge({
     [
       activeRailId,
       characters,
+      loungeRunning,
       effectiveDrawerPinnedInFlow,
       floatingDrawerOpen,
       workshopPanels,
@@ -4503,6 +4646,31 @@ export function useSpatialShellBridge({
     ],
   )
 
+  const loungeArchiveBridge = useMemo<ApsisLoungeArchiveBridgeSnapshot>(
+    () => ({
+      archivedSessionIds: atlasArchivedSessionIds,
+      archiveRoom: handleArchiveSession,
+      unarchiveRoom: handleUnarchiveSession,
+    }),
+    [atlasArchivedSessionIds, handleArchiveSession, handleUnarchiveSession],
+  )
+
+  const loungeArchiveBridgeOwnerRef = useRef<symbol | null>(null)
+  if (loungeArchiveBridgeOwnerRef.current === null) {
+    loungeArchiveBridgeOwnerRef.current = Symbol('apsis.loungeArchiveBridge')
+  }
+
+  useIsomorphicLayoutEffect(() => {
+    publishLoungeArchiveBridge(loungeArchiveBridge, loungeArchiveBridgeOwnerRef.current!)
+  }, [loungeArchiveBridge])
+
+  useIsomorphicLayoutEffect(() => {
+    const owner = loungeArchiveBridgeOwnerRef.current!
+    return () => {
+      resetLoungeArchiveBridge(owner)
+    }
+  }, [])
+
   return {
     railContent,
     sessionDrawerContent,
@@ -4519,6 +4687,7 @@ export function useSpatialShellBridge({
     navigationSessionsStore,
     openLoungeRoom,
     atlasBridge,
+    loungeArchiveBridge,
     atlasTransition,
     clearAtlasTransition,
   }

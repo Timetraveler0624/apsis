@@ -286,8 +286,8 @@
   overflow-y: auto;
   border-radius: var(--apsis-radius-sm);
   background: var(--apsis-gooey-popover-fill);
-  backdrop-filter: var(--apsis-lounge-overlay-filter);
   -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
   box-shadow:
     inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
     var(--apsis-glass-elevation);

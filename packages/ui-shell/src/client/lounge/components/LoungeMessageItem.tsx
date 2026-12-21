@@ -1,7 +1,8 @@
-import { useState, type CSSProperties, type ReactNode } from 'react'
+import { memo, useState, type CSSProperties, type ReactNode } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
 import { memorySourceLabelKey } from '../../memory-page/components/MemoryPageShared.js'
 import type { ApsisMemorySourceKind } from '../../memory-page/types.js'
+import { SettingsButton } from '../../settings/components/SettingsControls.js'
 import {
   LoungeMarkdown,
   type LoungeMarkdownClassNames,
@@ -16,6 +17,7 @@ import {
   cx,
   formatByteSize,
   formatLoungeTimestamp,
+  isDefaultHumanPlaceholder,
   LoungeAvatarBadge,
   sanitizeSpeakerAccent,
   type ImageLightboxTarget,
@@ -30,12 +32,14 @@ const MARKDOWN_CLASS_NAMES: LoungeMarkdownClassNames = {
   list: css.mdList,
   listItem: css.mdListItem,
   hr: css.mdHr,
+  tableShell: css.mdTableShell,
   tableWrap: css.mdTableWrap,
   table: css.mdTable,
   th: css.mdTh,
   td: css.mdTd,
   inlineCode: css.mdInlineCode,
   link: css.mdLink,
+  image: css.mdImage,
   mention: css.mdMention,
   mentionAll: css.mdMentionAll,
   codeBlock: css.mdCodeBlock,
@@ -43,6 +47,59 @@ const MARKDOWN_CLASS_NAMES: LoungeMarkdownClassNames = {
   codeLang: css.mdCodeLang,
   codeCopyBtn: css.mdCodeCopyBtn,
   codeContent: css.mdCodeContent,
+}
+
+const LEGACY_COMPACTION_PREFIX_RE =
+  /^Neutral third-party summary of earlier group conversation:\s*/i
+const LEGACY_FAILED_PLACEHOLDER_RE = /^\[[^\]]+\bfailed to reply\b[^\]]*\](?:\s*:\s*.*)?$/is
+
+const COMPACT_LEAD_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    width="14"
+    height="14"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={css.compactionLeadIcon}
+    aria-hidden="true"
+  >
+    <path d="M3 4.25h10M4.75 8h6.5M6.5 11.75h3" />
+  </svg>
+)
+
+const COMPACT_CHEVRON_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    width="14"
+    height="14"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={css.compactionChevron}
+    aria-hidden="true"
+  >
+    <path d="m6 4 4 4-4 4" />
+  </svg>
+)
+
+function stripLegacyCompactionWrapper(raw: string): string {
+  let cleaned = raw.trim().replace(LEGACY_COMPACTION_PREFIX_RE, '').trim()
+  const summaryMatch = /^<summary>([\s\S]*?)<\/summary>$/i.exec(cleaned)
+  if (summaryMatch) {
+    cleaned = summaryMatch[1]!.trim()
+  }
+  return cleaned
+}
+
+function isLegacyFailedReplyPlaceholder(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return true
+  return LEGACY_FAILED_PLACEHOLDER_RE.test(trimmed)
 }
 
 function formatRecallSource(sourceKind: string, t: ShellTranslate): string {
@@ -114,14 +171,23 @@ export interface LoungeMessageItemProps {
   readonly message: LoungeMessage
   readonly mentionTargets: readonly LoungeMentionTarget[]
   readonly humanDisplayName?: string
+  readonly relayActive?: boolean
+  readonly retrying?: boolean
+  /** True when a later committed reply carries `speaker.retryOfMessageId === message.id`. */
+  readonly retried?: boolean
+  readonly onRetryMessage?: (message: LoungeMessage) => void
   readonly onPreviewImage?: (target: ImageLightboxTarget) => void
   readonly t: ShellTranslate
 }
 
-export function LoungeMessageItem({
+export const LoungeMessageItem = memo(function LoungeMessageItem({
   message,
   mentionTargets,
   humanDisplayName,
+  relayActive = false,
+  retrying = false,
+  retried = false,
+  onRetryMessage,
   onPreviewImage,
   t,
 }: LoungeMessageItemProps): ReactNode {
@@ -129,38 +195,42 @@ export function LoungeMessageItem({
   const [recallExpanded, setRecallExpanded] = useState(false)
   const [reasoningExpanded, setReasoningExpanded] = useState(false)
 
-  // 1. Neutral Compaction Divider (collapsed by default)
+  // 1. Frameless Left-Aligned Compaction Row (mirrors single-chat ApsisCompactionNode)
   if (message.role === 'compaction') {
+    const cleanText = stripLegacyCompactionWrapper(message.text)
+    const expandable = cleanText.length > 0
+    const open = expandable && compactionExpanded
     return (
       <article
         className={css.compactionRow}
         data-apsis-lounge-message={message.id}
         data-role="compaction"
+        data-open={open ? 'true' : 'false'}
         data-testid={`lounge-compaction-${message.id}`}
       >
-        <div className={css.compactionDivider}>
+        <button
+          type="button"
+          className={css.compactionHeaderBtn}
+          disabled={!expandable}
+          aria-expanded={expandable ? open : undefined}
+          data-testid={`lounge-compaction-toggle-${message.id}`}
+          onClick={() => {
+            if (expandable) setCompactionExpanded(prev => !prev)
+          }}
+        >
+          {COMPACT_LEAD_ICON}
+          <span className={css.compactionTitle}>{t('lounge.stream.compactionHeader')}</span>
           <span className={css.compactionRule} aria-hidden="true" />
-          <button
-            type="button"
-            className={css.compactionPill}
-            aria-expanded={compactionExpanded}
-            data-testid={`lounge-compaction-toggle-${message.id}`}
-            onClick={() => setCompactionExpanded(prev => !prev)}
-          >
-            <span>{t('lounge.stream.compactionHeader')}</span>
-            <span className={css.compactionToggleLabel}>
-              {compactionExpanded
-                ? t('lounge.stream.compactionCollapse')
-                : t('lounge.stream.compactionExpand')}
-            </span>
-          </button>
-          <span className={css.compactionRule} aria-hidden="true" />
-        </div>
+          <span className={css.compactionToggleLabel}>
+            {open ? t('lounge.stream.compactionCollapse') : t('lounge.stream.compactionExpand')}
+          </span>
+          {expandable ? COMPACT_CHEVRON_ICON : null}
+        </button>
 
-        {compactionExpanded && (
+        {open && (
           <div className={css.compactionDigest} data-testid={`lounge-compaction-body-${message.id}`}>
             <LoungeMarkdown
-              text={message.text}
+              text={cleanText}
               mentions={mentionTargets}
               classNames={MARKDOWN_CLASS_NAMES}
               t={t}
@@ -171,9 +241,22 @@ export function LoungeMessageItem({
     )
   }
 
-  // 2. Frameless Right-Aligned User Message (no bubble card; left-aligned prose inside)
+  // 2. Frameless Right-Aligned User Message (fit-content right-seated, left-aligned prose, NO bubble)
   if (message.role === 'user') {
     const timeLabel = formatLoungeTimestamp(message.createdAt)
+    // B-P2-05: A persisted `senderDisplayName` of `'User'` represents the default human identity at send time
+    // and localizes directly to "你 / You" instead of retro-falling back to a later-switched persona.
+    const trimmedPersisted =
+      typeof message.senderDisplayName === 'string' ? message.senderDisplayName.trim() : ''
+    const resolvedAuthor =
+      trimmedPersisted.length > 0
+        ? isDefaultHumanPlaceholder(trimmedPersisted)
+          ? t('lounge.stream.youLabel')
+          : trimmedPersisted
+        : !isDefaultHumanPlaceholder(humanDisplayName)
+          ? humanDisplayName!.trim()
+          : t('lounge.stream.youLabel')
+
     return (
       <article
         className={cx(css.userMessage, message.optimistic && css.userMessageOptimistic)}
@@ -182,9 +265,7 @@ export function LoungeMessageItem({
         data-optimistic={message.optimistic ? 'true' : 'false'}
       >
         <div className={css.userMeta}>
-          <span className={css.userAuthor}>
-            {humanDisplayName?.trim() || t('lounge.stream.youLabel')}
-          </span>
+          <span className={css.userAuthor}>{resolvedAuthor}</span>
           {timeLabel && <span className={css.metaTime}>{timeLabel}</span>}
         </div>
 
@@ -225,6 +306,14 @@ export function LoungeMessageItem({
       ? t('lounge.stream.recallChipSingle')
       : t('lounge.stream.recallChip', { count: recallSummary.length })
 
+  const hasSpeakerError = Boolean(speaker?.error)
+  // Never mislabel a failed speaker reply as user-interrupted, and suppress legacy `[Name failed to reply]` placeholder text.
+  const showInterruptedBadge = Boolean(message.interrupted) && !hasSpeakerError
+  const showBodyText =
+    message.text.trim().length > 0 &&
+    (!hasSpeakerError || !isLegacyFailedReplyPlaceholder(message.text))
+  const canRetry = Boolean(hasSpeakerError && onRetryMessage && !speaker?.removed && !retried)
+
   return (
     <article
       className={css.agentMessage}
@@ -260,7 +349,7 @@ export function LoungeMessageItem({
           </button>
         )}
 
-        {message.interrupted && (
+        {showInterruptedBadge && (
           <span className={css.interruptedBadge}>{t('lounge.stream.interruptedBadge')}</span>
         )}
 
@@ -283,11 +372,17 @@ export function LoungeMessageItem({
       {hasRecall && recallExpanded && (
         <div className={css.recallList} data-testid={`lounge-recall-list-${message.id}`}>
           {recallSummary.map((item, idx) => (
-            <span key={`${item.itemId}-${String(idx)}`} className={css.recallEntry}>
-              <code className={css.recallItemId}>{item.itemId}</code>
-              {item.sinceDate && <span className={css.recallMeta}>{item.sinceDate}</span>}
-              <span className={css.recallMeta}>{formatRecallSource(item.sourceKind, t)}</span>
-            </span>
+            <div key={`${item.itemId}-${String(idx)}`} className={css.recallEntry}>
+              {item.summary ? (
+                <span className={css.recallSummaryText}>{item.summary}</span>
+              ) : (
+                <code className={css.recallItemId}>{item.itemId}</code>
+              )}
+              <span className={css.recallMetaCluster}>
+                {item.sinceDate && <span className={css.recallMeta}>{item.sinceDate}</span>}
+                <span className={css.recallMeta}>{formatRecallSource(item.sourceKind, t)}</span>
+              </span>
+            </div>
           ))}
         </div>
       )}
@@ -308,14 +403,41 @@ export function LoungeMessageItem({
       )}
 
       {speaker?.error && (
-        <div className={css.errorNotice} role="alert">
-          {t('lounge.stream.failedNotice', {
-            message: speaker.error.message || speaker.error.code,
-          })}
+        <div
+          className={cx(css.errorNotice, retried && css.errorNoticeRetried)}
+          role={retried ? 'status' : 'alert'}
+          data-retried={retried ? 'true' : 'false'}
+          data-testid={`lounge-error-notice-${message.id}`}
+        >
+          <span className={css.errorNoticeText}>
+            {t('lounge.stream.failedNotice', {
+              message: speaker.error.message || speaker.error.code,
+            })}
+          </span>
+          {retried ? (
+            <span
+              className={css.retriedBadge}
+              data-testid={`lounge-retried-badge-${message.id}`}
+            >
+              {t('lounge.stream.retriedBadge')}
+            </span>
+          ) : (
+            canRetry && (
+              <SettingsButton
+                size="sm"
+                variant="default"
+                disabled={relayActive || retrying}
+                data-testid={`lounge-retry-speaker-${message.id}`}
+                onClick={() => onRetryMessage?.(message)}
+              >
+                {retrying ? t('lounge.stream.retryingSpeaker') : t('lounge.common.retry')}
+              </SettingsButton>
+            )
+          )}
         </div>
       )}
 
-      {message.text.length > 0 && (
+      {showBodyText && (
         <div className={css.agentBody}>
           <LoungeMarkdown
             text={message.text}
@@ -328,7 +450,7 @@ export function LoungeMessageItem({
       )}
     </article>
   )
-}
+})
 
 export interface LoungeLiveDraftItemProps {
   readonly draft: LoungeLiveDraft
@@ -336,7 +458,7 @@ export interface LoungeLiveDraftItemProps {
   readonly t: ShellTranslate
 }
 
-export function LoungeLiveDraftItem({
+export const LoungeLiveDraftItem = memo(function LoungeLiveDraftItem({
   draft,
   mentionTargets,
   t,
@@ -407,4 +529,4 @@ export function LoungeLiveDraftItem({
       )}
     </article>
   )
-}
+})

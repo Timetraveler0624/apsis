@@ -191,6 +191,36 @@
       var(--apsis-onboarding-warm-glow);
   }
 
+  @keyframes apsisLoungeRunningPulse {
+    0%,
+    100% {
+      opacity: 0.52;
+      transform: scale(0.92);
+    }
+
+    50% {
+      opacity: 1;
+      transform: scale(1.06);
+    }
+  }
+
+  .loungeRunningBtn {
+    color: var(--apsis-text);
+  }
+
+  .loungeRunningDot {
+    position: absolute;
+    right: var(--apsis-space-1);
+    bottom: var(--apsis-space-1);
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-presence-busy);
+    box-shadow: 0 0 var(--apsis-space-2) color-mix(in srgb, var(--apsis-presence-busy) 72%, transparent);
+    pointer-events: none;
+    animation: apsisLoungeRunningPulse var(--apsis-orb-halo-dur) ease-in-out infinite;
+  }
+
   .setupModelDot {
     position: absolute;
     top: var(--apsis-space-1);
@@ -370,7 +400,8 @@
     transform: scale(0.4);
   }
 
-  :global([data-apsis-motion='off']) .avatar[data-running='true']::before {
+  :global([data-apsis-motion='off']) .avatar[data-running='true']::before,
+  :global([data-apsis-motion='off']) .loungeRunningDot {
     animation: none;
   }
 
@@ -380,7 +411,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .avatar[data-running='true']::before {
+    .avatar[data-running='true']::before,
+    .loungeRunningDot {
       animation: none;
     }
 

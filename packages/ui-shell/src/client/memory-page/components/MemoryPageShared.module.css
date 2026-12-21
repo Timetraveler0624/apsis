@@ -235,9 +235,9 @@
     gap: var(--apsis-space-4);
     padding: var(--apsis-space-5);
     border-radius: var(--apsis-radius-lg);
-    background: var(--apsis-popover-fill);
-    backdrop-filter: var(--apsis-glass-filter);
-    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    background: var(--apsis-lounge-overlay-fill);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
     box-shadow:
       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
       var(--apsis-shadow-float);
@@ -247,7 +247,7 @@
     outline: none;
   }
 
-  @supports not (backdrop-filter: blur(1px)) {
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     .modalPanel {
       background: var(--apsis-surface-2);
     }

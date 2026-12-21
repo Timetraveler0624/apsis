@@ -105,8 +105,8 @@
   @supports (backdrop-filter: blur(1px)) {
     .editorCard {
       background: var(--apsis-glass-fill);
-      backdrop-filter: var(--apsis-glass-filter);
       -webkit-backdrop-filter: var(--apsis-glass-filter);
+      backdrop-filter: var(--apsis-glass-filter);
     }
   }
 

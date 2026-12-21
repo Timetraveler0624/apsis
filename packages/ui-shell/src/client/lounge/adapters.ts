@@ -1,4 +1,5 @@
 import {
+  isLoungeRoomArchived,
   lookupBySessionId,
   normalizeApsisSessionId,
   readApsisClients,
@@ -6,6 +7,8 @@ import {
   type ApsisGroupAttachmentInputLike,
   type ApsisGroupChatClientLike,
   type ApsisGroupChatSnapshotLike,
+  type ApsisGroupCompactResultLike,
+  type ApsisGroupEnqueuedRetryResultLike,
   type ApsisGroupMemberInfoLike,
   type ApsisGroupMemoryMode,
   type ApsisGroupRelayLiveStateLike,
@@ -22,6 +25,8 @@ import {
 import { detectDocumentLocale } from '../i18n.js'
 import { AGENT_ACCENT_PRESETS, normalizeHexColor } from '../memory-page/avatar-utils.js'
 import {
+  isGroupStreamClosedError,
+  isRoomRelayActive,
   LOUNGE_ALLOWED_IMAGE_MIMES,
   LOUNGE_MAX_ATTACHMENTS,
   LOUNGE_MAX_FILE_BYTES,
@@ -37,6 +42,7 @@ import {
   type LoungeAttachmentDraft,
   type LoungeAttachmentFileLike,
   type LoungeAttachmentValidationError,
+  type LoungeCompactResult,
   type LoungeCreateInput,
   type LoungeLiveDraft,
   type LoungeLocale,
@@ -524,6 +530,11 @@ function normalizeRelayState(
     typeof rawRelay?.remainingRelayHops === 'number' && Number.isFinite(rawRelay.remainingRelayHops)
       ? Math.max(0, Math.floor(rawRelay.remainingRelayHops))
       : maxRelayHops
+  const pendingRetryMessageIds = Array.isArray(rawRelay?.pendingRetryMessageIds)
+    ? rawRelay.pendingRetryMessageIds.filter(
+        (id): id is string => typeof id === 'string' && id.trim().length > 0,
+      )
+    : undefined
 
   return {
     phase,
@@ -546,6 +557,7 @@ function normalizeRelayState(
       rawRelay.lastSpeakerAgentId.trim().length > 0
         ? rawRelay.lastSpeakerAgentId.trim()
         : null,
+    ...(pendingRetryMessageIds !== undefined ? { pendingRetryMessageIds } : {}),
   }
 }
 
@@ -672,6 +684,22 @@ function enrichSpeaker(
     prof?.displayName ?? activeMember?.displayName ?? rawSpeaker.displayName ?? rawSpeaker.agentId
   const removed = room ? !room.memberAgentIds.includes(rawSpeaker.agentId) : false
 
+  const recallSummary =
+    Array.isArray(rawSpeaker.recallSummary) && rawSpeaker.recallSummary.length > 0
+      ? rawSpeaker.recallSummary.map(item => ({
+          itemId: item.itemId,
+          ...(item.sinceDate ? { sinceDate: item.sinceDate } : {}),
+          sourceKind: item.sourceKind,
+          ...(typeof item.summary === 'string' && item.summary.trim()
+            ? { summary: item.summary.trim() }
+            : {}),
+        }))
+      : undefined
+  const retryOfMessageId =
+    typeof rawSpeaker.retryOfMessageId === 'string' && rawSpeaker.retryOfMessageId.trim()
+      ? rawSpeaker.retryOfMessageId.trim()
+      : undefined
+
   return {
     agentId: rawSpeaker.agentId,
     displayName,
@@ -681,10 +709,9 @@ function enrichSpeaker(
     turn: typeof rawSpeaker.turn === 'number' ? rawSpeaker.turn : 0,
     ...(rawSpeaker.provider ? { provider: rawSpeaker.provider } : {}),
     ...(rawSpeaker.model ? { model: rawSpeaker.model } : {}),
-    ...(Array.isArray(rawSpeaker.recallSummary) && rawSpeaker.recallSummary.length > 0
-      ? { recallSummary: rawSpeaker.recallSummary }
-      : {}),
+    ...(recallSummary ? { recallSummary } : {}),
     ...(rawSpeaker.error ? { error: rawSpeaker.error } : {}),
+    ...(retryOfMessageId ? { retryOfMessageId } : {}),
     ...(removed ? { removed: true } : {}),
   }
 }
@@ -701,6 +728,10 @@ function normalizeTimelineMessage(
     (raw.role === 'assistant' ? rawGroup?.speakerByMessageId?.[raw.id] : undefined)
   const speaker = enrichSpeaker(speakerRaw, room, profileMap)
   const attachments = normalizeAttachments(raw.attachments)
+  const senderDisplayName =
+    typeof raw.senderDisplayName === 'string' && raw.senderDisplayName.trim()
+      ? raw.senderDisplayName.trim()
+      : undefined
 
   return {
     id: raw.id,
@@ -710,6 +741,7 @@ function normalizeTimelineMessage(
     ...(typeof raw.reasoning === 'string' && raw.reasoning.length > 0
       ? { reasoning: raw.reasoning }
       : {}),
+    ...(senderDisplayName ? { senderDisplayName } : {}),
     ...(attachments ? { attachments } : {}),
     createdAt: parseTimestampMs(raw.createdAt, fallbackNowMs),
     ...(raw.interrupted ? { interrupted: true } : {}),
@@ -737,6 +769,8 @@ function createEmptyTimeline(sessionId: string): LoungeRoomTimelineState {
     loading: false,
     loadingOlder: false,
     streamConnected: false,
+    streamDisconnected: false,
+    streamError: null,
     error: null,
   }
 }
@@ -785,17 +819,28 @@ export function createLiveLoungeAdapter(
   >()
   const loadedMessageRooms = new Set<string>()
   const needsBackfillRooms = new Set<string>()
+  const pendingHandshakeBackfillRooms = new Set<string>()
+  const handshakeCompletedRooms = new Set<string>()
   let lastKnownUpstreamNorms = new Set<string>(
     (getClients().groupChat?.store.getSnapshot()?.groups ?? [])
       .map(g => normalizeApsisSessionId(g.sessionId))
       .filter(Boolean),
   )
   const inFlightOpens = new Map<string, Promise<LoungeRoomSummary>>()
+  const updateQueues = new Map<string, Promise<unknown>>()
+  const updateSeqByRoom = new Map<string, number>()
+  const appliedUpdateSeqByRoom = new Map<string, number>()
+  const roomDeleteGenByRoom = new Map<string, number>()
+  const timelineErrorGenByRoom = new Map<string, number>()
+  const pendingDeleteArchiveSets = new Map<string, ReadonlySet<string>>()
 
   let activeStreamRoomNorm: string | null = null
   let unsubRoomStream: (() => void) | null = null
   let nonceSeq = 0
   let selectGen = 0
+  let streamErrorSeq = 0
+  let relaySyncSeq = 0
+  let serviceGeneration = 0
 
   const disconnectRoomStream = (): void => {
     const prevRoom = activeStreamRoomNorm
@@ -803,6 +848,7 @@ export function createLiveLoungeAdapter(
     unsubRoomStream = null
     activeStreamRoomNorm = null
     if (prevRoom) {
+      handshakeCompletedRooms.delete(prevRoom)
       if (loadedMessageRooms.has(prevRoom)) {
         needsBackfillRooms.add(prevRoom)
       }
@@ -845,6 +891,7 @@ export function createLiveLoungeAdapter(
     if (!groupClient) {
       return {
         available: false,
+        roomsAuthoritative: false,
         memoryConnected: Boolean(clients.memory),
         defaultRoutingMode: 'mention_and_judge',
         defaultMaxRelayHops: 3,
@@ -866,6 +913,9 @@ export function createLiveLoungeAdapter(
     const defaultMaxRelayHops = clampRelayHops(groupSnapshot?.defaultMaxRelayHops, 3)
 
     const hasAuthoritativeGroups = Array.isArray(groupSnapshot?.groups)
+    // R5-B-P1-01: Treat the room list as authoritative only when the backend's initial cold-room
+    // index scan has completed (`indexReady !== false`), preventing draft cleanup mid-scan.
+    const roomsAuthoritative = hasAuthoritativeGroups && groupSnapshot?.indexReady !== false
     const mergedGroupsByNorm = new Map<string, ApsisGroupSessionViewLike>()
     for (const g of groupSnapshot?.groups ?? []) {
       const norm = normalizeApsisSessionId(g.sessionId)
@@ -948,6 +998,7 @@ export function createLiveLoungeAdapter(
 
     return {
       available: true,
+      roomsAuthoritative,
       memoryConnected:
         typeof groupSnapshot?.memoryConnected === 'boolean'
           ? groupSnapshot.memoryConnected
@@ -1053,17 +1104,21 @@ export function createLiveLoungeAdapter(
 
   const loadMessages = async (
     sessionId: string,
-    opts?: { readonly beforeSeq?: number; readonly limit?: number },
+    opts?: { readonly beforeSeq?: number; readonly limit?: number; readonly background?: boolean },
   ): Promise<void> => {
     if (disposed) return
     const client = requireGroupClient()
     const norm = normalizeApsisSessionId(sessionId)
+    const startDeleteGen = roomDeleteGenByRoom.get(norm) ?? 0
+    const startErrorGen = timelineErrorGenByRoom.get(norm) ?? 0
+    const startStreamErrorSeq = timelines.get(norm)?.streamErrorSeq ?? 0
     const isOlder = opts?.beforeSeq !== undefined
+    const isBackground = Boolean(opts?.background)
     updateTimeline(sessionId, prev => ({
       ...prev,
       loading: isOlder ? prev.loading : true,
       loadingOlder: isOlder ? true : prev.loadingOlder,
-      error: null,
+      error: isBackground ? prev.error : null,
     }))
 
     try {
@@ -1071,7 +1126,7 @@ export function createLiveLoungeAdapter(
         ...(opts?.beforeSeq !== undefined ? { beforeSeq: opts.beforeSeq } : {}),
         limit: opts?.limit ?? defaultLimit,
       })
-      if (disposed) return
+      if (disposed || (roomDeleteGenByRoom.get(norm) ?? 0) !== startDeleteGen) return
 
       const clients = getClients()
       const profileMap = buildProfileMap(clients.agentProfile?.store.getSnapshot()?.profiles)
@@ -1123,18 +1178,53 @@ export function createLiveLoungeAdapter(
             (!prev.hasMore && Boolean(res.hasMore)))
 
         const nextMessages = sortTimelineMessages([...mergedById.values(), ...pendingOptimistic])
+        // B-P2-03 & R2-P2-04: prune orphaned/stale liveDrafts when refreshing latest history (e.g. after reconnect)
+        // if the room is idle or a newly committed assistant reply supersedes a non-active draft.
+        // Never prune the draft belonging to the currently active attempt (`activeAttemptId`).
+        let nextLiveDrafts = prev.liveDrafts
+        if (!isOlder && prev.liveDrafts.length > 0) {
+          const roomRelayIdle = !room || !isRoomRelayActive(room.relay)
+          if (roomRelayIdle) {
+            nextLiveDrafts = []
+          } else {
+            const activeAttemptId = room.relay.activeAttemptId?.trim() || null
+            nextLiveDrafts = prev.liveDrafts.filter(draft => {
+              if (draft.ended) return false
+              if (activeAttemptId && draft.attemptId === activeAttemptId) {
+                return true
+              }
+              const superseded = incoming.some(
+                msg =>
+                  msg.role === 'assistant' &&
+                  msg.speaker?.agentId === draft.agentId &&
+                  msg.createdAt >= draft.startedAt - 2000,
+              )
+              return !superseded
+            })
+          }
+        }
+        const hasNewerError = (timelineErrorGenByRoom.get(norm) ?? 0) !== startErrorGen
+        const hasNewerStreamError = (prev.streamErrorSeq ?? 0) > startStreamErrorSeq
         return {
           ...prev,
           messages: nextMessages,
+          liveDrafts: nextLiveDrafts,
           hasMore: keepEarlierCursor ? prev.hasMore : Boolean(res.hasMore),
           nextBeforeSeq: keepEarlierCursor ? prev.nextBeforeSeq : nextBeforeFromRes,
           loading: false,
           loadingOlder: false,
-          error: null,
+          // R3-B-P2-04 & R5-A-P2-02: explicit recovery refresh clears stale streamError as well as history error,
+          // while background backfill or a delayed loadMessages never wipes a newer in-flight send/SSE error.
+          streamError:
+            isOlder || isBackground || hasNewerError || hasNewerStreamError
+              ? prev.streamError
+              : null,
+          error: hasNewerError ? prev.error : null,
         }
       })
     } catch (err) {
-      if (disposed) return
+      if (disposed || (roomDeleteGenByRoom.get(norm) ?? 0) !== startDeleteGen) return
+      timelineErrorGenByRoom.set(norm, (timelineErrorGenByRoom.get(norm) ?? 0) + 1)
       updateTimeline(sessionId, prev => ({
         ...prev,
         loading: false,
@@ -1157,14 +1247,29 @@ export function createLiveLoungeAdapter(
     const room = snap.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
     const rawGroup = getRawGroupByNorm(groupSnap, norm)
 
-    // After a stream disconnect/reconnect, backfill latest messages automatically to close gaps.
+    // R4-B-P2-03: Mark SSE handshake complete on the first non-delete frame for this room.
+    if (event.type !== 'room_deleted') {
+      handshakeCompletedRooms.add(norm)
+    }
+
+    // After a stream disconnect/reconnect or a fresh SSE handshake, backfill latest messages automatically to close gaps.
+    // R2-P2-02 & R3-B-P2-03: preserve backfill flag if the reload fails so a later event/retry recovers.
     if (
       event.type !== 'room_deleted' &&
       event.type !== 'error' &&
-      needsBackfillRooms.has(norm)
+      (needsBackfillRooms.has(norm) || pendingHandshakeBackfillRooms.has(norm))
     ) {
+      const fromHandshake = pendingHandshakeBackfillRooms.has(norm)
+      const fromReconnect = needsBackfillRooms.has(norm)
       needsBackfillRooms.delete(norm)
-      void loadMessages(sessionId).catch(() => {})
+      pendingHandshakeBackfillRooms.delete(norm)
+      const deleteGenAtTrigger = roomDeleteGenByRoom.get(norm) ?? 0
+      void loadMessages(sessionId, { background: true }).catch(() => {
+        if (!disposed && (roomDeleteGenByRoom.get(norm) ?? 0) === deleteGenAtTrigger) {
+          if (fromHandshake) pendingHandshakeBackfillRooms.add(norm)
+          if (fromReconnect) needsBackfillRooms.add(norm)
+        }
+      })
     }
 
     switch (event.type) {
@@ -1174,11 +1279,13 @@ export function createLiveLoungeAdapter(
         updateTimeline(sessionId, prev => ({
           ...prev,
           streamConnected: true,
-          error: null,
-          liveDrafts:
-            phase === 'idle' && !event.relay.activeAttemptId
-              ? prev.liveDrafts.filter(d => !d.ended)
-              : prev.liveDrafts,
+          streamDisconnected: false,
+          streamClosed: false,
+          // R4-A-P2-01: Preserve real business `streamError` across trailing `relay_phase` idle frames
+          // until explicit refresh recovery, user dismiss, new message send, or active streaming resumes.
+          relaySyncSeq: ++relaySyncSeq,
+          // B-P2-03: returning to idle with no active attempt clears all stale liveDrafts (even if stream_end was missed).
+          liveDrafts: phase === 'idle' && !event.relay.activeAttemptId ? [] : prev.liveDrafts,
         }))
         return
       }
@@ -1213,6 +1320,9 @@ export function createLiveLoungeAdapter(
           return {
             ...prev,
             streamConnected: true,
+            streamDisconnected: false,
+            streamClosed: false,
+            streamError: null,
             liveDrafts: [...rest, draft],
           }
         })
@@ -1245,6 +1355,8 @@ export function createLiveLoungeAdapter(
             return {
               ...prev,
               streamConnected: true,
+              streamDisconnected: false,
+              streamClosed: false,
               liveDrafts: [...prev.liveDrafts, created],
             }
           }
@@ -1265,6 +1377,8 @@ export function createLiveLoungeAdapter(
           return {
             ...prev,
             streamConnected: true,
+            streamDisconnected: false,
+            streamClosed: false,
             liveDrafts: nextDrafts,
           }
         })
@@ -1283,6 +1397,8 @@ export function createLiveLoungeAdapter(
           return {
             ...prev,
             streamConnected: true,
+            streamDisconnected: false,
+            streamClosed: false,
             liveDrafts: nextDrafts,
           }
         })
@@ -1340,6 +1456,10 @@ export function createLiveLoungeAdapter(
           return {
             ...prev,
             streamConnected: true,
+            streamDisconnected: false,
+            streamClosed: false,
+            streamError: committed.speaker?.error ? prev.streamError : null,
+            ...(event.relay ? { relaySyncSeq: ++relaySyncSeq } : {}),
             messages: nextMessages,
             liveDrafts: nextDrafts,
           }
@@ -1363,11 +1483,21 @@ export function createLiveLoungeAdapter(
             const filtered = prev.messages.filter(m => m.id !== compMsg.id)
             return {
               ...prev,
+              ...(event.relay ? { relaySyncSeq: ++relaySyncSeq } : {}),
               messages: sortTimelineMessages([...filtered, compMsg]),
             }
           })
+        } else if (event.relay) {
+          updateTimeline(sessionId, prev => ({
+            ...prev,
+            relaySyncSeq: ++relaySyncSeq,
+          }))
         }
-        void loadMessages(sessionId).catch(() => {})
+        void loadMessages(sessionId).catch(() => {
+          if (!disposed) {
+            needsBackfillRooms.add(norm)
+          }
+        })
         return
       }
 
@@ -1389,22 +1519,68 @@ export function createLiveLoungeAdapter(
         pendingCreatedRooms.delete(norm)
         loadedMessageRooms.delete(norm)
         needsBackfillRooms.delete(norm)
+        pendingHandshakeBackfillRooms.delete(norm)
+        handshakeCompletedRooms.delete(norm)
+        updateQueues.delete(norm)
+        updateSeqByRoom.delete(norm)
+        appliedUpdateSeqByRoom.delete(norm)
+        roomDeleteGenByRoom.set(norm, (roomDeleteGenByRoom.get(norm) ?? 0) + 1)
+        let nextAutoRoomId: string | null = null
         if (activeRoomId && normalizeApsisSessionId(activeRoomId) === norm) {
           selectGen += 1
           const remaining = stateBox
             .get()
             .rooms.filter(r => normalizeApsisSessionId(r.sessionId) !== norm)
-          activeRoomId = remaining[0]?.sessionId ?? null
+          const archiveSet = pendingDeleteArchiveSets.get(norm) ?? null
+          nextAutoRoomId =
+            remaining.find(r => !isLoungeRoomArchived(r.sessionId, archiveSet))?.sessionId ??
+            remaining[0]?.sessionId ??
+            null
+          activeRoomId = nextAutoRoomId
         }
         syncState()
+        if (!disposed && nextAutoRoomId) {
+          void api.selectRoom(nextAutoRoomId).catch(() => {})
+        }
         return
       }
 
       case 'error': {
+        // R2-P2-05 & R3-B-P2-04: capture optional `code`, `agentId`, and `retryOfMessageId` from room SSE error events
+        // so pending retry UI immediately unlocks if a retry fails or is cancelled pre-start.
+        // User-initiated cancellation (`APSIS_GROUP_RETRY_CANCELLED`) does NOT stick a persistent danger `streamError`.
+        const extra = event as {
+          readonly code?: unknown
+          readonly agentId?: unknown
+          readonly retryOfMessageId?: unknown
+        }
+        const code = typeof extra.code === 'string' && extra.code.trim() ? extra.code.trim() : undefined
+        const agentId =
+          typeof extra.agentId === 'string' && extra.agentId.trim() ? extra.agentId.trim() : undefined
+        const retryOfMessageId =
+          typeof extra.retryOfMessageId === 'string' && extra.retryOfMessageId.trim()
+            ? extra.retryOfMessageId.trim()
+            : undefined
+        const errorRecord = {
+          seq: ++streamErrorSeq,
+          ...(code ? { code } : {}),
+          message: event.message,
+          ...(agentId ? { agentId } : {}),
+          ...(retryOfMessageId ? { retryOfMessageId } : {}),
+        }
+        const isCancelledRetry = code === 'APSIS_GROUP_RETRY_CANCELLED'
+        if (!isCancelledRetry) {
+          // R5-A-P2-02: Bump per-room error generation so an already-in-flight `loadMessages`
+          // cannot wipe this newer SSE business error upon resolving.
+          timelineErrorGenByRoom.set(norm, (timelineErrorGenByRoom.get(norm) ?? 0) + 1)
+        }
         updateTimeline(sessionId, prev => ({
           ...prev,
-          error: event.message,
+          streamError: isCancelledRetry ? prev.streamError : event.message,
+          ...(isCancelledRetry ? {} : { streamErrorSeq: errorRecord.seq }),
+          recentStreamErrors: [...(prev.recentStreamErrors ?? []).slice(-19), errorRecord],
         }))
+        return
       }
     }
   }
@@ -1428,19 +1604,42 @@ export function createLiveLoungeAdapter(
       return
     }
     activeStreamRoomNorm = nextNorm
+    handshakeCompletedRooms.delete(nextNorm)
+    const existingTimeline = timelines.get(nextNorm)
+    if (existingTimeline && (existingTimeline.streamClosed || existingTimeline.streamDisconnected)) {
+      timelines.set(nextNorm, {
+        ...existingTimeline,
+        streamClosed: false,
+        streamDisconnected: false,
+      })
+      syncState()
+    }
     unsubRoomStream = client.subscribeRoomStream(
       sessionId,
       event => handleRoomStreamEvent(sessionId, event),
       {
         onError: err => {
           if (disposed || activeStreamRoomNorm !== nextNorm) return
+          handshakeCompletedRooms.delete(nextNorm)
           if (loadedMessageRooms.has(nextNorm)) {
             needsBackfillRooms.add(nextNorm)
+          }
+          if (isGroupStreamClosedError(err)) {
+            // Terminal closure (`EventSource.CLOSED`): tear down dead subscription so retry/reselect rebuilds it.
+            disconnectRoomStream()
+            updateTimeline(sessionId, prev => ({
+              ...prev,
+              streamConnected: false,
+              streamDisconnected: false,
+              streamClosed: true,
+            }))
+            return
           }
           updateTimeline(sessionId, prev => ({
             ...prev,
             streamConnected: false,
-            error: err instanceof Error ? err.message : prev.error,
+            streamDisconnected: true,
+            streamClosed: false,
           }))
         },
       },
@@ -1472,8 +1671,12 @@ export function createLiveLoungeAdapter(
   const rebindServices = (): void => {
     if (disposed) return
     const clients = getClients()
-    const hadGroupClient = Boolean(dynamicSubs.groupChat?.target)
+    const prevGroupClient = dynamicSubs.groupChat?.target
+    const hadGroupClient = Boolean(prevGroupClient)
     const hasGroupClient = Boolean(clients.groupChat)
+    if (hadGroupClient && prevGroupClient !== clients.groupChat) {
+      serviceGeneration += 1
+    }
 
     bindSub(
       'groupChat',
@@ -1527,6 +1730,7 @@ export function createLiveLoungeAdapter(
                   }
                 }
 
+                let nextAutoRoomFromUpstream: string | null = null
                 for (const prevNorm of lastKnownUpstreamNorms) {
                   if (!liveNorms.has(prevNorm) && !pendingCreatedRooms.has(prevNorm)) {
                     if (activeStreamRoomNorm === prevNorm) {
@@ -1535,14 +1739,31 @@ export function createLiveLoungeAdapter(
                     timelines.delete(prevNorm)
                     loadedMessageRooms.delete(prevNorm)
                     needsBackfillRooms.delete(prevNorm)
+                    pendingHandshakeBackfillRooms.delete(prevNorm)
+                    handshakeCompletedRooms.delete(prevNorm)
+                    updateQueues.delete(prevNorm)
+                    updateSeqByRoom.delete(prevNorm)
+                    appliedUpdateSeqByRoom.delete(prevNorm)
+                    roomDeleteGenByRoom.set(prevNorm, (roomDeleteGenByRoom.get(prevNorm) ?? 0) + 1)
                     if (activeRoomId && normalizeApsisSessionId(activeRoomId) === prevNorm) {
                       selectGen += 1
-                      activeRoomId = upstreamSnap.groups[0]?.sessionId ?? null
+                      const archiveSet = pendingDeleteArchiveSets.get(prevNorm) ?? null
+                      nextAutoRoomFromUpstream =
+                        upstreamSnap.groups.find(g => !isLoungeRoomArchived(g.sessionId, archiveSet))
+                          ?.sessionId ??
+                        upstreamSnap.groups[0]?.sessionId ??
+                        null
+                      activeRoomId = nextAutoRoomFromUpstream
                     }
                   }
                 }
 
                 lastKnownUpstreamNorms = liveNorms
+                syncState()
+                if (!disposed && nextAutoRoomFromUpstream) {
+                  void api.selectRoom(nextAutoRoomFromUpstream).catch(() => {})
+                }
+                return
               }
               syncState()
             })
@@ -1581,7 +1802,14 @@ export function createLiveLoungeAdapter(
       timelines.clear()
       loadedMessageRooms.clear()
       needsBackfillRooms.clear()
+      pendingHandshakeBackfillRooms.clear()
+      handshakeCompletedRooms.clear()
       lastKnownUpstreamNorms.clear()
+      updateQueues.clear()
+      updateSeqByRoom.clear()
+      appliedUpdateSeqByRoom.clear()
+      roomDeleteGenByRoom.clear()
+      timelineErrorGenByRoom.clear()
       syncState()
     } else if (!hadGroupClient && hasGroupClient) {
       lastKnownUpstreamNorms = new Set(
@@ -1680,7 +1908,10 @@ export function createLiveLoungeAdapter(
     }
   }
 
-  const selectRoom = async (sessionId: string | null): Promise<void> => {
+  const selectRoom = async (
+    sessionId: string | null,
+    selectOpts?: { readonly forceRefresh?: boolean },
+  ): Promise<void> => {
     if (disposed) return
     const gen = ++selectGen
     if (!sessionId || !sessionId.trim()) {
@@ -1715,13 +1946,42 @@ export function createLiveLoungeAdapter(
     }
 
     if (disposed || selectGen !== gen || normalizeApsisSessionId(activeRoomId) !== norm) return
+    const forceRefresh = Boolean(selectOpts?.forceRefresh)
     const alreadySubscribed = activeStreamRoomNorm === norm && unsubRoomStream !== null
+    const existingTimeline = timelines.get(norm)
+    const streamNeedsRebind =
+      !alreadySubscribed ||
+      Boolean(existingTimeline?.streamClosed || existingTimeline?.streamDisconnected)
+    if (forceRefresh && streamNeedsRebind) {
+      disconnectRoomStream()
+    }
     const shouldBackfill =
-      !loadedMessageRooms.has(norm) || needsBackfillRooms.has(norm) || !alreadySubscribed
+      forceRefresh ||
+      !loadedMessageRooms.has(norm) ||
+      needsBackfillRooms.has(norm) ||
+      !alreadySubscribed
     needsBackfillRooms.delete(norm)
     bindRoomStream(trimmed)
     if (shouldBackfill) {
-      await loadMessages(trimmed)
+      try {
+        await loadMessages(trimmed)
+      } catch (err) {
+        if (!disposed) {
+          needsBackfillRooms.add(norm)
+        }
+        throw err
+      }
+      // R5-B-P2-02: If `loadMessages` returned before the newly bound SSE stream received its
+      // initial handshake frame, arm one background handshake reconciliation so replies committed
+      // between `get_messages` and EventSource open are never missed.
+      if (
+        !disposed &&
+        activeStreamRoomNorm === norm &&
+        unsubRoomStream !== null &&
+        !handshakeCompletedRooms.has(norm)
+      ) {
+        pendingHandshakeBackfillRooms.add(norm)
+      }
     }
   }
 
@@ -1737,7 +1997,10 @@ export function createLiveLoungeAdapter(
     })
   }
 
-  const createRoom = async (input: LoungeCreateInput): Promise<LoungeRoomSummary> => {
+  const createRoom = async (
+    input: LoungeCreateInput,
+    createOpts?: { readonly shouldActivate?: () => boolean },
+  ): Promise<LoungeRoomSummary> => {
     const client = requireGroupClient()
     const trimmedUserPersonaId =
       typeof input.userPersonaId === 'string' ? input.userPersonaId.trim() : ''
@@ -1794,13 +2057,20 @@ export function createLiveLoungeAdapter(
         snapshotsSeen: 0,
       })
     }
-    selectGen += 1
-    activeRoomId = view.sessionId
+    // R3-B-P1-02: Decouple adding the newly created room to the roster from auto-activating it,
+    // so if the user switched to another room while creation was in flight, their active view & drawer stay intact.
     ensureTimeline(view.sessionId)
     loadedMessageRooms.add(norm)
     needsBackfillRooms.delete(norm)
-    syncState()
-    bindRoomStream(view.sessionId)
+    const shouldActivate = createOpts?.shouldActivate ? createOpts.shouldActivate() : true
+    if (shouldActivate) {
+      selectGen += 1
+      activeRoomId = view.sessionId
+      syncState()
+      bindRoomStream(view.sessionId)
+    } else {
+      syncState()
+    }
 
     const room = stateBox
       .get()
@@ -1818,82 +2088,125 @@ export function createLiveLoungeAdapter(
   }
 
   const updateRoom = async (input: LoungeRosterUpdateInput): Promise<LoungeRoomSummary> => {
-    const client = requireGroupClient()
-    const userPersonaPatch =
-      input.userPersonaId === undefined
-        ? {}
-        : {
-            userPersonaId:
-              typeof input.userPersonaId === 'string' && input.userPersonaId.trim()
-                ? input.userPersonaId.trim()
-                : null,
+    const inputNorm = normalizeApsisSessionId(input.sessionId)
+    const startServiceGen = serviceGeneration
+    const reqSeq = (updateSeqByRoom.get(inputNorm) ?? 0) + 1
+    updateSeqByRoom.set(inputNorm, reqSeq)
+    const startDeleteGen = roomDeleteGenByRoom.get(inputNorm) ?? 0
+
+    const prevTail = updateQueues.get(inputNorm) ?? Promise.resolve()
+    const run = prevTail
+      .catch(() => {})
+      .then(async (): Promise<LoungeRoomSummary> => {
+        // R5-B-P2-01: Abort stale queued updates if the group-chat service was hot-disabled or rebound.
+        if (disposed || serviceGeneration !== startServiceGen) {
+          throw new Error('Group chat client service is unavailable')
+        }
+        const client = requireGroupClient()
+        const existingRoom = stateBox
+          .get()
+          .rooms.find(r => normalizeApsisSessionId(r.sessionId) === inputNorm)
+        if (existingRoom?.state === 'indexed') {
+          await api.openRoom(input.sessionId)
+          if (disposed || serviceGeneration !== startServiceGen) {
+            throw new Error('Group chat client service is unavailable')
           }
-    const patch = {
-      ...(input.title !== undefined ? { title: input.title } : {}),
-      ...(input.topic !== undefined
-        ? { topic: input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) }
-        : {}),
-      ...(input.memberAgentIds !== undefined ? { memberAgentIds: [...input.memberAgentIds] } : {}),
-      ...(input.maxRelayHops !== undefined ? { maxRelayHops: input.maxRelayHops } : {}),
-      ...(input.routingMode !== undefined ? { routingMode: input.routingMode } : {}),
-      ...(input.hideHumanIdentity !== undefined
-        ? { hideHumanIdentity: input.hideHumanIdentity }
-        : {}),
-      ...userPersonaPatch,
-    }
-    const payload = {
-      sessionId: input.sessionId,
-      ...patch,
-    }
+        }
+        const userPersonaPatch =
+          input.userPersonaId === undefined
+            ? {}
+            : {
+                userPersonaId:
+                  typeof input.userPersonaId === 'string' && input.userPersonaId.trim()
+                    ? input.userPersonaId.trim()
+                    : null,
+              }
+        const patch = {
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.topic !== undefined
+            ? { topic: input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) }
+            : {}),
+          ...(input.memberAgentIds !== undefined
+            ? { memberAgentIds: [...input.memberAgentIds] }
+            : {}),
+          ...(input.maxRelayHops !== undefined ? { maxRelayHops: input.maxRelayHops } : {}),
+          ...(input.routingMode !== undefined ? { routingMode: input.routingMode } : {}),
+          ...(input.hideHumanIdentity !== undefined
+            ? { hideHumanIdentity: input.hideHumanIdentity }
+            : {}),
+          ...userPersonaPatch,
+        }
+        const payload = {
+          sessionId: input.sessionId,
+          ...patch,
+        }
 
-    const view =
-      typeof client.updateRoster === 'function'
-        ? client.updateRoster.length >= 2
-          ? await (
-              client.updateRoster as unknown as (
-                sessionId: string,
-                p: typeof patch,
-              ) => Promise<ApsisGroupSessionViewLike>
-            )(input.sessionId, patch)
-          : await client.updateRoster(payload)
-        : typeof client.invokeAction === 'function'
-          ? await client.invokeAction<ApsisGroupSessionViewLike>({
-              action: 'update_roster',
-              ...payload,
-            })
-          : (() => {
-              throw new Error('Group chat client does not support updateRoster')
-            })()
+        const view =
+          typeof client.updateRoster === 'function'
+            ? client.updateRoster.length >= 2
+              ? await (
+                  client.updateRoster as unknown as (
+                    sessionId: string,
+                    p: typeof patch,
+                  ) => Promise<ApsisGroupSessionViewLike>
+                )(input.sessionId, patch)
+              : await client.updateRoster(payload)
+            : typeof client.invokeAction === 'function'
+              ? await client.invokeAction<ApsisGroupSessionViewLike>({
+                  action: 'update_roster',
+                  ...payload,
+                })
+              : (() => {
+                  throw new Error('Group chat client does not support updateRoster')
+                })()
 
-    const norm = normalizeApsisSessionId(view.sessionId)
-    if (disposed) {
-      const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
-      return normalizeRoomSummary(
-        view,
-        profileMap,
-        getClients().memory?.store.getSnapshot() ?? null,
-        relayOverrides.get(norm)?.relay,
-        stateBox.get().defaultRoutingMode,
-        stateBox.get().defaultMaxRelayHops,
-      )
+        const norm = normalizeApsisSessionId(view.sessionId)
+        if (disposed || serviceGeneration !== startServiceGen) {
+          const profileMap = buildProfileMap(
+            getClients().agentProfile?.store.getSnapshot()?.profiles,
+          )
+          return normalizeRoomSummary(
+            view,
+            profileMap,
+            getClients().memory?.store.getSnapshot() ?? null,
+            relayOverrides.get(norm)?.relay,
+            stateBox.get().defaultRoutingMode,
+            stateBox.get().defaultMaxRelayHops,
+          )
+        }
+
+        // R2-P2-01: commit every succeeded serialized step monotonically (not only when `reqSeq === latest`),
+        // so if a later queued request fails, earlier committed server updates stay reflected in UI state.
+        const notDeletedDuringReq = (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen
+        if (notDeletedDuringReq && reqSeq > (appliedUpdateSeqByRoom.get(norm) ?? 0)) {
+          appliedUpdateSeqByRoom.set(norm, reqSeq)
+          const latestSnap = getClients().groupChat?.store.getSnapshot() ?? null
+          roomOverrides.set(norm, { view, baseRevision: latestSnap?.revision })
+          syncState()
+        }
+        const room = stateBox
+          .get()
+          .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+        if (room) return room
+        const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
+        return normalizeRoomSummary(
+          view,
+          profileMap,
+          getClients().memory?.store.getSnapshot() ?? null,
+          relayOverrides.get(norm)?.relay,
+          stateBox.get().defaultRoutingMode,
+          stateBox.get().defaultMaxRelayHops,
+        )
+      })
+
+    updateQueues.set(inputNorm, run)
+    try {
+      return await run
+    } finally {
+      if (updateQueues.get(inputNorm) === run) {
+        updateQueues.delete(inputNorm)
+      }
     }
-
-    const latestSnap = getClients().groupChat?.store.getSnapshot() ?? null
-    roomOverrides.set(norm, { view, baseRevision: latestSnap?.revision })
-    syncState()
-    const room = stateBox
-      .get()
-      .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
-    if (room) return room
-    const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
-    return normalizeRoomSummary(
-      view,
-      profileMap,
-      getClients().memory?.store.getSnapshot() ?? null,
-      relayOverrides.get(norm)?.relay,
-      stateBox.get().defaultRoutingMode,
-      stateBox.get().defaultMaxRelayHops,
-    )
   }
 
   const sendMessage = async (input: LoungeSendMessageInput): Promise<void> => {
@@ -1906,22 +2219,54 @@ export function createLiveLoungeAdapter(
     }
 
     const norm = normalizeApsisSessionId(input.sessionId)
-    const currentRoom = stateBox
+    const startDeleteGen = roomDeleteGenByRoom.get(norm) ?? 0
+    let currentRoom = stateBox
       .get()
       .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    let wokeColdRoom = false
     if (currentRoom?.state === 'indexed') {
       await api.openRoom(input.sessionId)
-      if (disposed) return
+      if (disposed || (roomDeleteGenByRoom.get(norm) ?? 0) !== startDeleteGen) return
+      wokeColdRoom = true
+      currentRoom = stateBox
+        .get()
+        .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    }
+
+    // R2-P2-03 & R4-B-P2-03: Ensure active/unbound room has an SSE subscription before dispatching,
+    // and arm handshake backfill whenever the room's initial SSE handshake has not yet completed
+    // (covering cold direct send, post-selectRoom immediate send, and freshly created rooms uniformly).
+    const isActiveOrUnbound =
+      activeRoomId === null || normalizeApsisSessionId(activeRoomId) === norm
+    if (isActiveOrUnbound && typeof client.subscribeRoomStream === 'function') {
+      bindRoomStream(input.sessionId)
+      if (
+        activeStreamRoomNorm === norm &&
+        unsubRoomStream !== null &&
+        !handshakeCompletedRooms.has(norm)
+      ) {
+        pendingHandshakeBackfillRooms.add(norm)
+      }
+    }
+    if (wokeColdRoom && !loadedMessageRooms.has(norm)) {
+      void loadMessages(input.sessionId).catch(() => {
+        if (!disposed && (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen) {
+          needsBackfillRooms.add(norm)
+        }
+      })
     }
 
     const clientNonce = `opt-${String(Date.now())}-${String(++nonceSeq)}`
     const currentTimeline = ensureTimeline(input.sessionId)
     const maxSeq = currentTimeline.messages.reduce((max, m) => Math.max(max, m.seq), 0)
+    const optimisticSenderName =
+      currentRoom?.effectiveHumanDisplayName?.trim() || stateBox.get().humanDisplayName.trim()
     const optimisticMessage: LoungeMessage = {
       id: clientNonce,
       seq: maxSeq + 1,
       role: 'user',
       text: trimmedText,
+      ...(optimisticSenderName ? { senderDisplayName: optimisticSenderName } : {}),
       ...(drafts.length > 0
         ? {
             attachments: drafts.map(att => ({
@@ -1942,6 +2287,7 @@ export function createLiveLoungeAdapter(
 
     updateTimeline(input.sessionId, prev => ({
       ...prev,
+      streamError: null,
       error: null,
       messages: sortTimelineMessages([...prev.messages, optimisticMessage]),
     }))
@@ -1974,11 +2320,29 @@ export function createLiveLoungeAdapter(
         throw new Error('Group chat client does not support sendMessage')
       }
 
-      if (!disposed && typeof client.subscribeRoomStream !== 'function') {
-        void loadMessages(input.sessionId).catch(() => {})
+      // R4-B-P3-01: Guard fallback reload against rooms deleted while sendMessage was in flight.
+      const roomStillAliveAfterSend =
+        (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen &&
+        stateBox.get().rooms.some(r => normalizeApsisSessionId(r.sessionId) === norm)
+      if (
+        !disposed &&
+        roomStillAliveAfterSend &&
+        (typeof client.subscribeRoomStream !== 'function' || activeStreamRoomNorm !== norm)
+      ) {
+        void loadMessages(input.sessionId).catch(() => {
+          if (!disposed && (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen) {
+            needsBackfillRooms.add(norm)
+          }
+        })
       }
     } catch (err) {
-      if (!disposed) {
+      // R3-B-P2-01: Never recreate or mutate timeline state for a room deleted while sendMessage was in flight.
+      const roomStillAlive =
+        (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen &&
+        timelines.has(norm) &&
+        stateBox.get().rooms.some(r => normalizeApsisSessionId(r.sessionId) === norm)
+      if (!disposed && roomStillAlive) {
+        timelineErrorGenByRoom.set(norm, (timelineErrorGenByRoom.get(norm) ?? 0) + 1)
         updateTimeline(input.sessionId, prev => ({
           ...prev,
           messages: prev.messages.filter(m => m.clientNonce !== clientNonce),
@@ -2006,62 +2370,189 @@ export function createLiveLoungeAdapter(
     throw new Error('Group chat client does not support stopRelay')
   }
 
-  const compactRoom = async (sessionId: string, keepRecentMessages?: number): Promise<void> => {
+  const retrySpeaker = async (
+    sessionId: string,
+    opts?: { readonly messageId?: string; readonly agentId?: string },
+  ): Promise<ApsisGroupEnqueuedRetryResultLike | void> => {
+    if (disposed) return
     const client = requireGroupClient()
+    const norm = normalizeApsisSessionId(sessionId)
+    const startDeleteGen = roomDeleteGenByRoom.get(norm) ?? 0
+    const currentRoom = stateBox
+      .get()
+      .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    let wokeColdRoom = false
+    if (currentRoom?.state === 'indexed') {
+      await api.openRoom(sessionId)
+      if (disposed || (roomDeleteGenByRoom.get(norm) ?? 0) !== startDeleteGen) return
+      wokeColdRoom = true
+    }
+    const isActiveOrUnbound =
+      activeRoomId === null || normalizeApsisSessionId(activeRoomId) === norm
+    if (isActiveOrUnbound && typeof client.subscribeRoomStream === 'function') {
+      bindRoomStream(sessionId)
+      if (
+        activeStreamRoomNorm === norm &&
+        unsubRoomStream !== null &&
+        !handshakeCompletedRooms.has(norm)
+      ) {
+        pendingHandshakeBackfillRooms.add(norm)
+      }
+    }
+    if (wokeColdRoom && !loadedMessageRooms.has(norm)) {
+      void loadMessages(sessionId).catch(() => {
+        if (!disposed && (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen) {
+          needsBackfillRooms.add(norm)
+        }
+      })
+    }
+    const payload = {
+      sessionId,
+      ...(opts?.messageId ? { messageId: opts.messageId } : {}),
+      ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+    }
+    let result: ApsisGroupEnqueuedRetryResultLike | void
+    if (typeof client.retrySpeaker === 'function') {
+      result = await client.retrySpeaker(payload)
+    } else if (typeof client.invokeAction === 'function') {
+      result = await client.invokeAction<ApsisGroupEnqueuedRetryResultLike>({
+        action: 'retry_speaker',
+        ...payload,
+      })
+    } else {
+      throw new Error('Group chat client does not support retrySpeaker')
+    }
+    const roomStillAliveAfterRetry =
+      (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen &&
+      stateBox.get().rooms.some(r => normalizeApsisSessionId(r.sessionId) === norm)
+    if (
+      !disposed &&
+      roomStillAliveAfterRetry &&
+      (typeof client.subscribeRoomStream !== 'function' || activeStreamRoomNorm !== norm)
+    ) {
+      void loadMessages(sessionId).catch(() => {
+        if (!disposed && (roomDeleteGenByRoom.get(norm) ?? 0) === startDeleteGen) {
+          needsBackfillRooms.add(norm)
+        }
+      })
+    }
+    return result
+  }
+
+  const compactRoom = async (
+    sessionId: string,
+    keepRecentMessages?: number,
+  ): Promise<LoungeCompactResult | void> => {
+    const client = requireGroupClient()
+    const norm = normalizeApsisSessionId(sessionId)
+    const currentRoom = stateBox
+      .get()
+      .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    if (currentRoom?.state === 'indexed') {
+      await api.openRoom(sessionId)
+      if (disposed) return
+    }
+    let result: ApsisGroupCompactResultLike | void
     if (typeof client.invokeAction === 'function') {
-      await client.invokeAction({
+      result = await client.invokeAction<ApsisGroupCompactResultLike>({
         action: 'compact_group',
         sessionId,
         ...(keepRecentMessages !== undefined ? { keepRecentMessages } : {}),
       })
     } else if (typeof client.compactGroup === 'function') {
-      await client.compactGroup(
+      result = await client.compactGroup(
         sessionId,
         keepRecentMessages !== undefined ? { keepRecentMessages } : undefined,
       )
     } else {
       throw new Error('Group chat client does not support compactGroup')
     }
-    if (disposed) return
-    await loadMessages(sessionId)
+    if (disposed) return result
+    // B-P2-09: isolate follow-up history reload so a transient reload error never makes a completed compaction appear failed.
+    let refreshFailed = false
+    try {
+      await loadMessages(sessionId)
+    } catch {
+      refreshFailed = true
+    }
+    if (refreshFailed) {
+      return {
+        ...(result ?? { compacted: true }),
+        refreshFailed: true,
+      }
+    }
+    return result
   }
 
-  const deleteRoom = async (sessionId: string): Promise<void> => {
+  const deleteRoom = async (
+    sessionId: string,
+    deleteOpts?: { readonly archivedSessionIds?: ReadonlySet<string> },
+  ): Promise<void> => {
     const client = requireGroupClient()
     const norm = normalizeApsisSessionId(sessionId)
-    if (typeof client.deleteGroup === 'function') {
-      await client.deleteGroup(sessionId)
-    } else if (typeof client.invokeAction === 'function') {
-      await client.invokeAction({
-        action: 'delete_group',
-        sessionId,
-      })
-    } else {
-      throw new Error('Group chat client does not support deleteGroup')
+    if (deleteOpts?.archivedSessionIds) {
+      pendingDeleteArchiveSets.set(norm, deleteOpts.archivedSessionIds)
     }
+    try {
+      if (typeof client.deleteGroup === 'function') {
+        await client.deleteGroup(sessionId)
+      } else if (typeof client.invokeAction === 'function') {
+        await client.invokeAction({
+          action: 'delete_group',
+          sessionId,
+        })
+      } else {
+        throw new Error('Group chat client does not support deleteGroup')
+      }
 
+      if (disposed) return
+      if (activeStreamRoomNorm === norm) {
+        disconnectRoomStream()
+      }
+      timelines.delete(norm)
+      relayOverrides.delete(norm)
+      roomOverrides.delete(norm)
+      pendingCreatedRooms.delete(norm)
+      loadedMessageRooms.delete(norm)
+      needsBackfillRooms.delete(norm)
+      pendingHandshakeBackfillRooms.delete(norm)
+      handshakeCompletedRooms.delete(norm)
+      updateQueues.delete(norm)
+      updateSeqByRoom.delete(norm)
+      appliedUpdateSeqByRoom.delete(norm)
+      roomDeleteGenByRoom.set(norm, (roomDeleteGenByRoom.get(norm) ?? 0) + 1)
+
+      let nextActiveAfterDelete: string | null = null
+      if (activeRoomId && normalizeApsisSessionId(activeRoomId) === norm) {
+        selectGen += 1
+        const remaining = stateBox
+          .get()
+          .rooms.filter(r => normalizeApsisSessionId(r.sessionId) !== norm)
+        const archiveSet = deleteOpts?.archivedSessionIds ?? null
+        nextActiveAfterDelete =
+          remaining.find(r => !isLoungeRoomArchived(r.sessionId, archiveSet))?.sessionId ??
+          remaining[0]?.sessionId ??
+          null
+        activeRoomId = nextActiveAfterDelete
+      }
+      syncState()
+      if (!disposed && nextActiveAfterDelete) {
+        await api.selectRoom(nextActiveAfterDelete).catch(() => {})
+      } else if (!disposed && activeRoomId) {
+        bindRoomStream(activeRoomId)
+      }
+    } finally {
+      pendingDeleteArchiveSets.delete(norm)
+    }
+  }
+
+  const clearStreamError = (sessionId: string): void => {
     if (disposed) return
-    if (activeStreamRoomNorm === norm) {
-      disconnectRoomStream()
-    }
-    timelines.delete(norm)
-    relayOverrides.delete(norm)
-    roomOverrides.delete(norm)
-    pendingCreatedRooms.delete(norm)
-    loadedMessageRooms.delete(norm)
-    needsBackfillRooms.delete(norm)
-
-    if (activeRoomId && normalizeApsisSessionId(activeRoomId) === norm) {
-      selectGen += 1
-      const remaining = stateBox
-        .get()
-        .rooms.filter(r => normalizeApsisSessionId(r.sessionId) !== norm)
-      activeRoomId = remaining[0]?.sessionId ?? null
-    }
+    const norm = normalizeApsisSessionId(sessionId)
+    const existing = timelines.get(norm)
+    if (!existing || !existing.streamError) return
+    timelines.set(norm, { ...existing, streamError: null })
     syncState()
-    if (!disposed && activeRoomId) {
-      bindRoomStream(activeRoomId)
-    }
   }
 
   const refresh = async (): Promise<void> => {
@@ -2097,9 +2588,11 @@ export function createLiveLoungeAdapter(
     loadMessages,
     loadEarlierMessages,
     createRoom,
+    clearStreamError,
     updateRoom,
     sendMessage,
     stopRelay,
+    retrySpeaker,
     compactRoom,
     deleteRoom,
     prepareAttachments: prepareLoungeAttachments,
@@ -2114,6 +2607,14 @@ export function createLiveLoungeAdapter(
         }
       }
       cleanups.length = 0
+      pendingHandshakeBackfillRooms.clear()
+      handshakeCompletedRooms.clear()
+      updateQueues.clear()
+      updateSeqByRoom.clear()
+      appliedUpdateSeqByRoom.clear()
+      roomDeleteGenByRoom.clear()
+      timelineErrorGenByRoom.clear()
+      pendingDeleteArchiveSets.clear()
       stateBox.clear()
       localeBox.clear()
     },
@@ -2541,8 +3042,22 @@ export function createMockLoungeAdapter(
           provider: 'openai',
           model: 'gpt-5.2',
           recallSummary: [
-            { itemId: 'mem_arch_01', sinceDate: '2026-11-28', sourceKind: 'session' },
-            { itemId: 'mem_arch_02', sinceDate: '2026-12-01', sourceKind: 'manual' },
+            {
+              itemId: 'mem_arch_01',
+              sinceDate: '2026-11-28',
+              sourceKind: 'session',
+              summary: isZh
+                ? '群聊流式草稿按 attemptId + agentId 双键归属，防止快切跨人串台'
+                : 'Key live drafts by attemptId + agentId to avoid cross-speaker bleed',
+            },
+            {
+              itemId: 'mem_arch_02',
+              sinceDate: '2026-12-01',
+              sourceKind: 'manual',
+              summary: isZh
+                ? '冷房间按需唤醒后再绑定 SSE 实时流'
+                : 'Wake indexed rooms before attaching per-room SSE stream',
+            },
           ],
         },
       },
@@ -2562,7 +3077,16 @@ export function createMockLoungeAdapter(
           turn: 2,
           provider: 'anthropic',
           model: 'claude-sonnet-4',
-          recallSummary: [{ itemId: 'mem_res_04', sinceDate: '2026-11-30', sourceKind: 'session' }],
+          recallSummary: [
+            {
+              itemId: 'mem_res_04',
+              sinceDate: '2026-11-30',
+              sourceKind: 'session',
+              summary: isZh
+                ? '150ms 共享节流会在 <90ms 交接时合并相邻发言帧'
+                : '150ms shared throttle coalesces handoffs under 90ms',
+            },
+          ],
         },
       },
       {
@@ -2607,6 +3131,7 @@ export function createMockLoungeAdapter(
 
     return {
       available: true,
+      roomsAuthoritative: true,
       memoryConnected: true,
       defaultRoutingMode: 'mention_and_judge',
       defaultMaxRelayHops: 3,
@@ -2687,7 +3212,10 @@ export function createMockLoungeAdapter(
 
   let mockSelectGen = 0
 
-  const selectRoom = async (sessionId: string | null): Promise<void> => {
+  const selectRoom = async (
+    sessionId: string | null,
+    _options?: { readonly forceRefresh?: boolean },
+  ): Promise<void> => {
     if (disposed) return
     const gen = ++mockSelectGen
     if (!sessionId) {
@@ -2778,7 +3306,10 @@ export function createMockLoungeAdapter(
     })
   }
 
-  const createRoom = async (input: LoungeCreateInput): Promise<LoungeRoomSummary> => {
+  const createRoom = async (
+    input: LoungeCreateInput,
+    createOpts?: { readonly shouldActivate?: () => boolean },
+  ): Promise<LoungeRoomSummary> => {
     const distinctIds = [...new Set(input.memberAgentIds.filter(id => profileById.has(id)))]
     if (distinctIds.length < LOUNGE_MIN_MEMBERS) {
       const err = new Error('At least 2 members are required') as Error & { code?: string }
@@ -2830,11 +3361,14 @@ export function createMockLoungeAdapter(
       updatedAt: createdAt,
     }
 
-    mockSelectGen += 1
+    const shouldActivate = createOpts?.shouldActivate ? createOpts.shouldActivate() : true
+    if (shouldActivate) {
+      mockSelectGen += 1
+    }
     updateState(prev => ({
       ...prev,
       rooms: [room, ...prev.rooms],
-      activeRoomId: room.sessionId,
+      activeRoomId: shouldActivate ? room.sessionId : prev.activeRoomId,
       timelines: {
         ...prev.timelines,
         [room.sessionId]: { ...createEmptyTimeline(room.sessionId), streamConnected: true },
@@ -2946,6 +3480,9 @@ export function createMockLoungeAdapter(
         seq: maxSeq + 1,
         role: 'user',
         text: trimmed,
+        ...(room.effectiveHumanDisplayName
+          ? { senderDisplayName: room.effectiveHumanDisplayName }
+          : {}),
         ...(drafts.length > 0
           ? {
               attachments: drafts.map(att => ({
@@ -3078,7 +3615,68 @@ export function createMockLoungeAdapter(
     })
   }
 
-  const compactRoom = async (sessionId: string): Promise<void> => {
+  const retrySpeaker = async (
+    sessionId: string,
+    opts?: { readonly messageId?: string; readonly agentId?: string },
+  ): Promise<ApsisGroupEnqueuedRetryResultLike | void> => {
+    const norm = normalizeApsisSessionId(sessionId)
+    const zh = localeBox.get() === 'zh'
+    let enqueued: ApsisGroupEnqueuedRetryResultLike | undefined
+    updateState(prev => {
+      const room = prev.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+      if (!room) return prev
+      const tl = prev.timelines[room.sessionId] ?? createEmptyTimeline(room.sessionId)
+      const failedMsg = opts?.messageId
+        ? tl.messages.find(m => m.id === opts.messageId)
+        : undefined
+      const targetAgentId = opts?.agentId ?? failedMsg?.speaker?.agentId ?? room.members[0]?.agentId
+      const responder =
+        room.members.find(m => m.agentId === targetAgentId) ??
+        (targetAgentId ? profileById.get(targetAgentId) : undefined) ??
+        room.members[0]
+      if (!responder) return prev
+      const maxSeq = tl.messages.reduce((m, msg) => Math.max(m, msg.seq), 0)
+      const nextTurn = room.relay.activeTurn + 1
+      const replyMsg: LoungeMessage = {
+        id: `mock-retry-${String(++nextMsgSeq)}`,
+        seq: maxSeq + 1,
+        role: 'assistant',
+        text: zh
+          ? '已重新整理回复：刚才的连接抖动已恢复，这里补上完整结论。'
+          : 'Retried reply: transient error cleared, here is the complete follow-up.',
+        createdAt: nowMs + 1500,
+        speaker: {
+          agentId: responder.agentId,
+          displayName: responder.displayName,
+          accentColor: responder.accentColor,
+          relayHop: 1,
+          turn: nextTurn,
+          ...(failedMsg ? { retryOfMessageId: failedMsg.id } : {}),
+        },
+      }
+      enqueued = {
+        accepted: true,
+        sessionId: room.sessionId,
+        turn: nextTurn,
+        agentId: responder.agentId,
+        ...(failedMsg ? { retryOfMessageId: failedMsg.id } : {}),
+        mode: 'direct',
+      }
+      return {
+        ...prev,
+        timelines: {
+          ...prev.timelines,
+          [room.sessionId]: {
+            ...tl,
+            messages: sortTimelineMessages([...tl.messages, replyMsg]),
+          },
+        },
+      }
+    })
+    return enqueued
+  }
+
+  const compactRoom = async (sessionId: string): Promise<ApsisGroupCompactResultLike> => {
     const norm = normalizeApsisSessionId(sessionId)
     const snap = stateBox.get()
     const room = snap.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
@@ -3094,11 +3692,15 @@ export function createMockLoungeAdapter(
     }
 
     const zh = localeBox.get() === 'zh'
+    let shadowedSeqs: number[] = []
+    let compactionId = ''
     updateState(prev => {
       const tl = prev.timelines[room.sessionId] ?? createEmptyTimeline(room.sessionId)
       const maxSeq = tl.messages.reduce((m, msg) => Math.max(m, msg.seq), 0)
+      shadowedSeqs = tl.messages.filter(m => m.role !== 'compaction').map(m => m.seq)
+      compactionId = `mock-compact-${String(++nextMsgSeq)}`
       const compMsg: LoungeMessage = {
-        id: `mock-compact-${String(++nextMsgSeq)}`,
+        id: compactionId,
         seq: maxSeq + 1,
         role: 'compaction',
         text: zh
@@ -3117,19 +3719,31 @@ export function createMockLoungeAdapter(
         },
       }
     })
+    return { compacted: true, compactionId, shadowedSeqs }
   }
 
-  const deleteRoom = async (sessionId: string): Promise<void> => {
+  const deleteRoom = async (
+    sessionId: string,
+    deleteOpts?: { readonly archivedSessionIds?: ReadonlySet<string> },
+  ): Promise<void> => {
     const norm = normalizeApsisSessionId(sessionId)
     mockSelectGen += 1
+    let nextActiveToSelect: string | null = null
     updateState(prev => {
       const nextRooms = prev.rooms.filter(r => normalizeApsisSessionId(r.sessionId) !== norm)
       const nextTimelines = { ...prev.timelines }
       delete nextTimelines[sessionId]
-      const nextActive =
+      const isDeletingActive =
         prev.activeRoomId && normalizeApsisSessionId(prev.activeRoomId) === norm
-          ? (nextRooms[0]?.sessionId ?? null)
-          : prev.activeRoomId
+      const archiveSet = deleteOpts?.archivedSessionIds ?? null
+      const nextActive = isDeletingActive
+        ? (nextRooms.find(r => !isLoungeRoomArchived(r.sessionId, archiveSet))?.sessionId ??
+          nextRooms[0]?.sessionId ??
+          null)
+        : prev.activeRoomId
+      if (isDeletingActive && nextActive) {
+        nextActiveToSelect = nextActive
+      }
       return {
         ...prev,
         rooms: nextRooms,
@@ -3137,6 +3751,9 @@ export function createMockLoungeAdapter(
         timelines: nextTimelines,
       }
     })
+    if (nextActiveToSelect) {
+      await api.selectRoom(nextActiveToSelect).catch(() => {})
+    }
   }
 
   const api: LoungeAdapter = {
@@ -3155,9 +3772,26 @@ export function createMockLoungeAdapter(
     loadMessages,
     loadEarlierMessages,
     createRoom,
+    clearStreamError(sessionId) {
+      const norm = normalizeApsisSessionId(sessionId)
+      updateState(prev => {
+        const entry = Object.entries(prev.timelines).find(
+          ([key]) => normalizeApsisSessionId(key) === norm,
+        )
+        if (!entry || !entry[1].streamError) return prev
+        return {
+          ...prev,
+          timelines: {
+            ...prev.timelines,
+            [entry[0]]: { ...entry[1], streamError: null },
+          },
+        }
+      })
+    },
     updateRoom,
     sendMessage,
     stopRelay,
+    retrySpeaker,
     compactRoom,
     deleteRoom,
     prepareAttachments: prepareLoungeAttachments,

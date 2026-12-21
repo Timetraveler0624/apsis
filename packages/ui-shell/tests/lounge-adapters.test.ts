@@ -11,6 +11,7 @@ import {
   type ApsisGroupChatSnapshotLike,
   type ApsisGroupRoomStreamEventLike,
   type ApsisGroupSessionViewLike,
+  type ApsisGroupTimelineMessageLike,
   type ApsisMemoryClientLike,
   type ApsisMemorySnapshotLike,
   type HostObservable,
@@ -21,6 +22,7 @@ import {
   createShellTranslator,
   type ApsisShellLocaleKey,
 } from '../src/client/i18n.js'
+import { formatLoungeError } from '../src/client/lounge/components/LoungeShared.js'
 import {
   createLiveLoungeAdapter,
   createMockLoungeAdapter,
@@ -33,12 +35,15 @@ import {
   LoungeMarkdown,
   parseMarkdownBlocks,
   sanitizeMarkdownUrl,
+  sanitizeSameOriginImageUrl,
   tokenizeMentions,
   type LoungeMentionTarget,
 } from '../src/client/lounge/markdown.js'
 import {
   isGroupBusyError,
   isGroupNotFoundError,
+  isGroupRetryUnavailableError,
+  isGroupStreamClosedError,
   isRoomRelayActive,
   LOUNGE_MAX_ATTACHMENTS,
   LOUNGE_MAX_FILE_BYTES,
@@ -923,7 +928,7 @@ describe('createLiveLoungeAdapter', () => {
           {
             id: 'msg-removed-1',
             seq: 1,
-            role: 'assistant',
+            role: 'assistant' as const,
             text: 'Earlier note from removed speaker.',
             createdAt: LOUNGE_MOCK_FIXED_NOW_MS - 60_000,
             speaker: {
@@ -972,7 +977,7 @@ describe('createLiveLoungeAdapter', () => {
     profileStore.set({
       revision: 2,
       profiles: [
-        ...(profileStore.getSnapshot()?.profiles.filter(p => p.agentId !== 'former-critic') ?? []),
+        ...(profileStore.getSnapshot()?.profiles?.filter(p => p.agentId !== 'former-critic') ?? []),
         {
           agentId: 'former-critic',
           displayName: 'Former Critic Updated',
@@ -1933,6 +1938,1184 @@ describe('Lounge user personas plumbing (live & mock adapters)', () => {
     expect(broken.resolvedUserPersonaId).toBeNull()
     expect(broken.effectiveHumanDisplayName).toBe('User')
 
+    adapter.dispose()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 11. UX-5 Codex Part B Regressions (Serialized updateRoom, Terminal Stream Closed,
+//     Stale liveDrafts Pruning, Compact Refresh Separation, Delete Archive Fallback,
+//     True Indentation-Stack Nested Lists & Zero-Implicit-External Image Privacy)
+// ---------------------------------------------------------------------------
+
+describe('UX-5 Codex Part B — Live Adapter & Markdown Hardening', () => {
+  it('[B-P1-01] serializes concurrent updateRoom calls per room so older responses never overwrite newer state', async () => {
+    const order: string[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>(resolve => {
+      releaseFirst = resolve
+    })
+
+    const initialGroup: ApsisGroupSessionViewLike = {
+      sessionId: 'room_serial',
+      title: 'Initial',
+      topic: '',
+      state: 'loaded',
+      memberAgentIds: ['arch', 'res'],
+      maxRelayHops: 3,
+      routingMode: 'mention_and_judge',
+      memoryMode: 'readonly',
+      hideHumanIdentity: false,
+    }
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [initialGroup],
+    })
+    let serverState: ApsisGroupSessionViewLike = { ...initialGroup }
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async updateRoster(input) {
+        const tag = input.hideHumanIdentity !== undefined ? 'hideHuman' : 'title'
+        order.push(`start:${tag}`)
+        if (tag === 'hideHuman') {
+          await firstGate
+        }
+        serverState = {
+          ...serverState,
+          ...(input.title !== undefined ? { title: input.title } : {}),
+          ...(input.hideHumanIdentity !== undefined
+            ? { hideHumanIdentity: input.hideHumanIdentity }
+            : {}),
+        }
+        order.push(`end:${tag}`)
+        return { ...serverState }
+      },
+    }
+
+    const ctx: LiveLoungeContextLike = {
+      get(name: string) {
+        if (name === 'apsisGroupChatClient') return groupClient
+        return undefined
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter(ctx)
+    const p1 = adapter.updateRoom({ sessionId: 'room_serial', hideHumanIdentity: true })
+    const p2 = adapter.updateRoom({ sessionId: 'room_serial', title: 'Renamed Room' })
+
+    // Second update MUST wait until first completes (strict per-room serialization)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(order).toEqual(['start:hideHuman'])
+
+    releaseFirst()
+    await Promise.all([p1, p2])
+
+    expect(order).toEqual(['start:hideHuman', 'end:hideHuman', 'start:title', 'end:title'])
+    const finalRoom = adapter.state.getSnapshot().rooms[0]!
+    expect(finalRoom.hideHumanIdentity).toBe(true)
+    expect(finalRoom.title).toBe('Renamed Room')
+    adapter.dispose()
+  })
+
+  it('[B-P2-02, B-P2-03, B-P2-09, B-P3-01] distinguishes APSIS_GROUP_STREAM_CLOSED, prunes stale liveDrafts, isolates compact refresh failures, and respects deleteRoom archivedSessionIds', async () => {
+    let subscribeCalls = 0
+    let unsubCalls = 0
+    let emitEvent: ((ev: ApsisGroupRoomStreamEventLike) => void) | null = null
+    let emitError: ((err: unknown) => void) | null = null
+    let failNextGetMessages = false
+
+    const makeGroup = (
+      id: string,
+      title: string,
+      state: 'loaded' | 'indexed' = 'loaded',
+    ): ApsisGroupSessionViewLike => ({
+      sessionId: id,
+      title,
+      topic: '',
+      state,
+      memberAgentIds: ['arch', 'res'],
+      maxRelayHops: 3,
+      routingMode: 'mention_and_judge',
+      memoryMode: 'readonly',
+      hideHumanIdentity: false,
+    })
+
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [
+        makeGroup('room_1', 'Room 1'),
+        makeGroup('room_2_archived', 'Room 2 Archived'),
+        makeGroup('room_3_active', 'Room 3 Active'),
+      ],
+    })
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async getMessages(sessionId) {
+        if (failNextGetMessages) {
+          failNextGetMessages = false
+          throw new Error('Transient reload timeout')
+        }
+        return {
+          sessionId,
+          messages: [
+            {
+              id: 'm1',
+              seq: 1,
+              role: 'assistant',
+              text: 'Final committed answer',
+              createdAt: LOUNGE_MOCK_FIXED_NOW_MS,
+              speaker: {
+                messageId: 'm1',
+                turn: 1,
+                agentId: 'arch',
+                displayName: 'Architect',
+                relayHop: 1,
+              },
+            },
+          ],
+          hasMore: false,
+          nextBeforeSeq: null,
+        }
+      },
+      subscribeRoomStream(_sessionId, onEvent, opts) {
+        subscribeCalls += 1
+        emitEvent = onEvent
+        emitError = opts?.onError ?? null
+        return () => {
+          unsubCalls += 1
+        }
+      },
+      async invokeAction<T = unknown>(payload: Record<string, unknown>): Promise<T> {
+        if (payload.action === 'compact_group') {
+          return { compacted: true, compactionId: 'cmp-1', shadowedSeqs: [1, 2] } as T
+        }
+        return undefined as T
+      },
+      async deleteGroup(sessionId) {
+        const prev = groupStore.getSnapshot()!
+        groupStore.set({
+          revision: (prev.revision ?? 1) + 1,
+          groups: (prev.groups ?? []).filter(g => g.sessionId !== sessionId),
+        })
+        return { deleted: true, sessionId }
+      },
+    }
+
+    const ctx: LiveLoungeContextLike = {
+      get(name: string) {
+        if (name === 'apsisGroupChatClient') return groupClient
+        return undefined
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter(ctx)
+    await adapter.selectRoom('room_1')
+    expect(subscribeCalls).toBe(1)
+
+    // B-P2-03: Unended liveDraft without stream_end MUST be cleared when relay_phase returns to idle
+    emitEvent!({
+      type: 'stream_start',
+      sessionId: 'room_1',
+      attemptId: 'att-orphan',
+      agentId: 'arch',
+      displayName: 'Architect',
+      relayHop: 1,
+    })
+    emitEvent!({
+      type: 'stream_delta',
+      sessionId: 'room_1',
+      attemptId: 'att-orphan',
+      agentId: 'arch',
+      deltaText: 'Half-written draft',
+    })
+    expect(adapter.state.getSnapshot().timelines['room_1']?.liveDrafts).toHaveLength(1)
+
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_1',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 0,
+      },
+    })
+    expect(adapter.state.getSnapshot().timelines['room_1']?.liveDrafts).toHaveLength(0)
+
+    // B-P2-02: Transient APSIS_GROUP_STREAM_DISCONNECTED sets streamDisconnected (keeps subscription)
+    const transientErr = Object.assign(new Error('transient'), {
+      code: 'APSIS_GROUP_STREAM_DISCONNECTED',
+    })
+    expect(isGroupStreamClosedError(transientErr)).toBe(false)
+    emitError!(transientErr)
+    expect(adapter.state.getSnapshot().timelines['room_1']?.streamDisconnected).toBe(true)
+    expect(adapter.state.getSnapshot().timelines['room_1']?.streamClosed).toBe(false)
+    expect(unsubCalls).toBe(0)
+
+    // B-P2-02: Terminal APSIS_GROUP_STREAM_CLOSED unsubscribes dead stream & sets streamClosed: true
+    const closedErr = Object.assign(new Error('closed'), { code: 'APSIS_GROUP_STREAM_CLOSED' })
+    expect(isGroupStreamClosedError(closedErr)).toBe(true)
+    emitError!(closedErr)
+    expect(unsubCalls).toBe(1)
+    expect(adapter.state.getSnapshot().timelines['room_1']?.streamClosed).toBe(true)
+    expect(adapter.state.getSnapshot().timelines['room_1']?.streamDisconnected).toBe(false)
+
+    // Re-selecting room rebuilds fresh EventSource subscription & clears streamClosed
+    await adapter.selectRoom('room_1')
+    expect(subscribeCalls).toBe(2)
+    expect(adapter.state.getSnapshot().timelines['room_1']?.streamClosed).toBe(false)
+
+    // B-P2-09: compactRoom resolves with refreshFailed: true if follow-up getMessages fails
+    failNextGetMessages = true
+    const compactRes = await adapter.compactRoom('room_1')
+    expect(compactRes).toMatchObject({ compacted: true, refreshFailed: true })
+
+    // B-P3-01: deleteRoom with explicit archivedSessionIds skips room_2_archived and selects room_3_active
+    await adapter.deleteRoom('room_1', {
+      archivedSessionIds: new Set(['room_2_archived']),
+    })
+    expect(adapter.state.getSnapshot().activeRoomId).toBe('room_3_active')
+    adapter.dispose()
+  })
+
+  it('[B-P3-04 + Privacy Redline] parses arbitrary multi-level nested lists by indentation stack and never emits <img> for external URLs', () => {
+    // Indentation-stack nested lists: 0 -> 3 -> 6 spaces + mixed ordered/unordered
+    const nestedMd = [
+      '- Root A',
+      '   1. Child 1 (3-space indent)',
+      '      - Grandchild i (6-space indent)',
+      '      - Grandchild ii',
+      '   2. Child 2',
+      '- Root B',
+    ].join('\n')
+    const blocks = parseMarkdownBlocks(nestedMd)
+    expect(blocks).toHaveLength(1)
+    const rootList = blocks[0]!
+    expect(rootList.type).toBe('list')
+    if (rootList.type === 'list') {
+      expect(rootList.ordered).toBe(false)
+      expect(rootList.items).toEqual(['Root A', 'Root B'])
+      const childList = rootList.nestedItems?.[0]?.children?.[0]
+      expect(childList?.type).toBe('list')
+      if (childList?.type === 'list') {
+        expect(childList.ordered).toBe(true)
+        expect(childList.items).toEqual(['Child 1 (3-space indent)', 'Child 2'])
+        const grandList = childList.nestedItems?.[0]?.children?.[0]
+        expect(grandList?.type).toBe('list')
+        if (grandList?.type === 'list') {
+          expect(grandList.ordered).toBe(false)
+          expect(grandList.items).toEqual(['Grandchild i (6-space indent)', 'Grandchild ii'])
+        }
+      }
+    }
+
+    // Same-origin image sanitizer vs external URL privacy redline
+    expect(sanitizeSameOriginImageUrl('/api/apsis/groups/attachments?id=1')).toBe(
+      '/api/apsis/groups/attachments?id=1',
+    )
+    expect(sanitizeSameOriginImageUrl('https://evil.example/tracker.png')).toBeNull()
+    expect(sanitizeSameOriginImageUrl('//evil.example/tracker.png')).toBeNull()
+    expect(sanitizeSameOriginImageUrl('/api/../secret')).toBeNull()
+    expect(sanitizeSameOriginImageUrl('data:image/png;base64,AAA')).toBeNull()
+
+    const html = renderToStaticMarkup(
+      createElement(LoungeMarkdown, {
+        text: [
+          '![local](/api/apsis/groups/attachments?id=42)',
+          '![tracker](https://third-party.example/pixel.png)',
+          '![proto](//third-party.example/proto.png)',
+          '![xss](javascript:alert(1))',
+        ].join('\n\n'),
+      }),
+    )
+    // Only the same-origin path renders inline <img>
+    expect(html).toContain('<img src="/api/apsis/groups/attachments?id=42" alt="local"')
+    expect(html).not.toContain('<img src="https://third-party.example')
+    // External https:// image degrades to a safe external link (zero implicit third-party fetch)
+    expect(html).toContain('href="https://third-party.example/pixel.png"')
+    expect(html).toContain('data-apsis-lounge-external-image-link="true"')
+    // Protocol-relative and javascript: schemes render plain alt text only
+    expect(html).not.toContain('//third-party.example/proto.png')
+    expect(html).not.toContain('javascript:')
+
+    // APSIS_GROUP_RETRY_UNAVAILABLE bilingual error mapping
+    const retryErr = Object.assign(new Error('compacted out'), {
+      code: 'APSIS_GROUP_RETRY_UNAVAILABLE',
+    })
+    expect(isGroupRetryUnavailableError(retryErr)).toBe(true)
+    expect(formatLoungeError(retryErr, createShellTranslator('zh'))).toBe(
+      '该条发言的原上下文已被压缩，无法重试',
+    )
+    expect(formatLoungeError(retryErr, createShellTranslator('en'))).toBe(
+      'The context for this reply was compacted and cannot be retried',
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 12. UX-5 Codex Round 2 Regressions (Serialized updateRoom Per-Step Merge,
+//     Backfill Retry Preservation & forceRefresh, Cold-Room Send/Retry Wake,
+//     Active Attempt Draft Protection, Structured SSE Error Events &
+//     Interleaved Nested List Order)
+// ---------------------------------------------------------------------------
+
+describe('UX-5 Codex Round 2 — Live Adapter & Markdown Regressions', () => {
+  it('[R2-P2-01] preserves earlier succeeded serialized updateRoom step when a subsequent queued updateRoom rejects', async () => {
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>(resolve => {
+      releaseFirst = resolve
+    })
+
+    const initialGroup: ApsisGroupSessionViewLike = {
+      sessionId: 'room_r2_serial',
+      title: 'Original Title',
+      topic: 'Original Topic',
+      state: 'loaded',
+      memberAgentIds: ['arch', 'res'],
+      maxRelayHops: 3,
+      routingMode: 'mention_and_judge',
+      memoryMode: 'readonly',
+      hideHumanIdentity: false,
+    }
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [initialGroup],
+    })
+    let serverState: ApsisGroupSessionViewLike = { ...initialGroup }
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async updateRoster(input) {
+        if (input.title !== undefined) {
+          await firstGate
+          serverState = { ...serverState, title: input.title }
+          return { ...serverState }
+        }
+        throw new Error('Second queued update rejected by server')
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? groupClient : undefined),
+    })
+
+    const p1 = adapter.updateRoom({ sessionId: 'room_r2_serial', title: 'Committed Step 1' })
+    const p2 = adapter.updateRoom({ sessionId: 'room_r2_serial', topic: 'Rejected Step 2' })
+
+    releaseFirst()
+    await expect(p1).resolves.toMatchObject({ title: 'Committed Step 1' })
+    await expect(p2).rejects.toThrow('Second queued update rejected by server')
+
+    // Req 1's committed title MUST still be reflected in snapshot state even though Req 2 was already queued and failed
+    expect(adapter.state.getSnapshot().rooms[0]?.title).toBe('Committed Step 1')
+    expect(adapter.state.getSnapshot().rooms[0]?.topic).toBe('Original Topic')
+    adapter.dispose()
+  })
+
+  it('[R2-P2-02, R2-P2-04, R2-P2-05] preserves needsBackfill on failed reload, forces refresh/rebind via selectRoom(forceRefresh), protects activeAttemptId draft, and records structured SSE error metadata', async () => {
+    let subscribeCalls = 0
+    let getMessagesCalls = 0
+    let failGetMessages = false
+    let emitEvent: ((ev: ApsisGroupRoomStreamEventLike) => void) | null = null
+    let emitError: ((err: unknown) => void) | null = null
+    let serverMessages: ApsisGroupTimelineMessageLike[] = [
+      {
+        id: 'm-init',
+        seq: 1,
+        role: 'assistant',
+        text: 'First reply from arch',
+        createdAt: Date.now(),
+        speaker: {
+          messageId: 'm-init',
+          turn: 1,
+          agentId: 'arch',
+          displayName: 'Architect',
+          relayHop: 1,
+        },
+      },
+    ]
+
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [makeGroupView({ sessionId: 'room_r2_stream', state: 'loaded', title: 'Stream Room' })],
+    })
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async getMessages(sessionId) {
+        getMessagesCalls += 1
+        if (failGetMessages) {
+          throw new Error('Temporary 503')
+        }
+        return {
+          sessionId,
+          messages: serverMessages,
+          hasMore: false,
+          nextBeforeSeq: null,
+        }
+      },
+      subscribeRoomStream(_sessionId, onEvent, opts) {
+        subscribeCalls += 1
+        emitEvent = onEvent
+        emitError = opts?.onError ?? null
+        return () => {}
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? groupClient : undefined),
+    })
+
+    await adapter.selectRoom('room_r2_stream')
+    expect(subscribeCalls).toBe(1)
+    expect(getMessagesCalls).toBe(1)
+
+    // R2-P2-02 (reconnect backfill failure): disconnect -> reconnect event fails reload -> next event retries backfill!
+    emitError!(Object.assign(new Error('drop'), { code: 'APSIS_GROUP_STREAM_DISCONNECTED' }))
+    failGetMessages = true
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r2_stream',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(getMessagesCalls).toBe(2)
+
+    // Because reload #2 failed, needsBackfillRooms stayed set — next stream event triggers backfill #3!
+    failGetMessages = false
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r2_stream',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(getMessagesCalls).toBe(3)
+
+    // R2-P2-02 (forceRefresh): even when already loaded & subscribed, selectRoom(id, { forceRefresh: true }) reloads history and rebinds disconnected stream
+    emitError!(Object.assign(new Error('drop2'), { code: 'APSIS_GROUP_STREAM_DISCONNECTED' }))
+    await adapter.selectRoom('room_r2_stream', { forceRefresh: true })
+    expect(subscribeCalls).toBe(2)
+    expect(getMessagesCalls).toBe(4)
+
+    // R2-P2-04: activeAttemptId draft MUST NOT be pruned by an adjacent committed message from the same speaker within 2s
+    const now = Date.now()
+    serverMessages = [
+      {
+        id: 'm-prev-hop',
+        seq: 2,
+        role: 'assistant',
+        text: 'Earlier hop from arch',
+        createdAt: now,
+        speaker: {
+          messageId: 'm-prev-hop',
+          turn: 2,
+          agentId: 'arch',
+          displayName: 'Architect',
+          relayHop: 1,
+        },
+      },
+    ]
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r2_stream',
+      relay: {
+        phase: 'speaking',
+        thinkingAgentId: 'arch',
+        activeAttemptId: 'att-active-2',
+        queuedAgentIds: [],
+        remainingRelayHops: 1,
+      },
+    })
+    emitEvent!({
+      type: 'stream_start',
+      sessionId: 'room_r2_stream',
+      attemptId: 'att-active-2',
+      agentId: 'arch',
+      displayName: 'Architect',
+      relayHop: 2,
+    })
+    emitEvent!({
+      type: 'stream_start',
+      sessionId: 'room_r2_stream',
+      attemptId: 'att-stale-1',
+      agentId: 'arch',
+      displayName: 'Architect',
+      relayHop: 1,
+    })
+    await adapter.loadMessages('room_r2_stream')
+    const draftsAfterRefresh = adapter.state.getSnapshot().timelines['room_r2_stream']?.liveDrafts ?? []
+    expect(draftsAfterRefresh.map(d => d.attemptId)).toEqual(['att-active-2'])
+
+    // R2-P2-05: SSE error event carrying retryOfMessageId + agentId + code is captured in recentStreamErrors
+    emitEvent!({
+      type: 'error',
+      sessionId: 'room_r2_stream',
+      code: 'APSIS_GROUP_RETRY_CANCELLED',
+      message: 'Retry cancelled before speaker start',
+      agentId: 'critic',
+      retryOfMessageId: 'msg-fail-9',
+    } as ApsisGroupRoomStreamEventLike)
+    const errEvents =
+      adapter.state.getSnapshot().timelines['room_r2_stream']?.recentStreamErrors ?? []
+    expect(errEvents).toHaveLength(1)
+    expect(errEvents[0]).toMatchObject({
+      code: 'APSIS_GROUP_RETRY_CANCELLED',
+      agentId: 'critic',
+      retryOfMessageId: 'msg-fail-9',
+      message: 'Retry cancelled before speaker start',
+    })
+    expect(errEvents[0]!.seq).toBeGreaterThan(0)
+    adapter.dispose()
+  })
+
+  it('[R2-P2-03] direct sendMessage and retrySpeaker on a cold indexed room bind SSE before dispatch and backfill history', async () => {
+    const events: string[] = []
+    const coldRoom = makeGroupView({ sessionId: 'room_r2_cold', state: 'indexed', title: 'Cold Room' })
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [coldRoom],
+    })
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async openGroup(sid) {
+        events.push(`open:${sid}`)
+        const loaded = { ...coldRoom, state: 'loaded' as const }
+        groupStore.set({ revision: 2, groups: [loaded] })
+        return loaded
+      },
+      subscribeRoomStream(sid) {
+        events.push(`sub:${sid}`)
+        return () => {}
+      },
+      async getMessages(sid) {
+        events.push(`getMessages:${sid}`)
+        return { sessionId: sid, messages: [], hasMore: false, nextBeforeSeq: null }
+      },
+      async sendMessage(input) {
+        events.push(`send:${input.sessionId}`)
+        return { accepted: true, sessionId: input.sessionId, turn: 1, mode: 'direct' }
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? groupClient : undefined),
+    })
+
+    await adapter.sendMessage({ sessionId: 'room_r2_cold', text: 'Wake and stream' })
+    await Promise.resolve()
+
+    expect(events).toContain('open:room_r2_cold')
+    expect(events).toContain('sub:room_r2_cold')
+    expect(events).toContain('getMessages:room_r2_cold')
+    expect(events).toContain('send:room_r2_cold')
+    // SSE stream MUST be subscribed BEFORE sendMessage fires so live chunks are never missed
+    expect(events.indexOf('sub:room_r2_cold')).toBeLessThan(events.indexOf('send:room_r2_cold'))
+    adapter.dispose()
+  })
+
+  it('[R2-P3-03] preserves exact source order for continuation text interleaved after nested sub-lists', () => {
+    const md = [
+      '- Before text',
+      '  - Nested child A',
+      '  - Nested child B',
+      '  After text line 1',
+      '  After text line 2',
+      '- Sibling item',
+    ].join('\n')
+
+    const blocks = parseMarkdownBlocks(md)
+    expect(blocks).toHaveLength(1)
+    const list = blocks[0]!
+    expect(list.type).toBe('list')
+    if (list.type === 'list') {
+      const firstItem = list.nestedItems?.[0]
+      expect(firstItem?.parts).toHaveLength(3)
+      expect(firstItem?.parts?.[0]).toEqual({ kind: 'text', text: 'Before text' })
+      expect(firstItem?.parts?.[1]?.kind).toBe('block')
+      expect(firstItem?.parts?.[2]).toEqual({
+        kind: 'text',
+        text: 'After text line 1\nAfter text line 2',
+      })
+    }
+
+    const html = renderToStaticMarkup(createElement(LoungeMarkdown, { text: md }))
+    const idxBefore = html.indexOf('Before text')
+    const idxChildA = html.indexOf('Nested child A')
+    const idxCloseSubUl = html.indexOf('</ul>')
+    const idxAfter1 = html.indexOf('After text line 1')
+    const idxAfter2 = html.indexOf('After text line 2')
+    expect(idxBefore).toBeGreaterThan(-1)
+    expect(idxChildA).toBeGreaterThan(idxBefore)
+    expect(idxCloseSubUl).toBeGreaterThan(idxChildA)
+    expect(idxAfter1).toBeGreaterThan(idxCloseSubUl)
+    expect(idxAfter2).toBeGreaterThan(idxAfter1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 13. UX-5 Codex Round 3 Regressions (Decoupled createRoom Activation,
+//     Deleted-Room Timeline Guard, Authoritative pendingRetryMessageIds +
+//     relaySyncSeq, Cold-Room Handshake Backfill & Retry Cancel vs Stream Error)
+// ---------------------------------------------------------------------------
+
+describe('UX-5 Codex Round 3 — Live Adapter Edge-Case Regressions', () => {
+  it('[R3-B-P1-02] createRoom honors shouldActivate=false by inserting room into list without stealing activeRoomId or SSE stream', async () => {
+    const existing = makeGroupView({ sessionId: 'room_existing', state: 'loaded', title: 'Existing' })
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [existing],
+    })
+    const subscribedRooms: string[] = []
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async getMessages(sid) {
+        return { sessionId: sid, messages: [], hasMore: false, nextBeforeSeq: null }
+      },
+      subscribeRoomStream(sid) {
+        subscribedRooms.push(sid)
+        return () => {}
+      },
+      async createGroup(input) {
+        return makeGroupView({
+          sessionId: 'room_created_bg',
+          title: input.title ?? 'Created BG',
+          state: 'loaded',
+        })
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? groupClient : undefined),
+    })
+
+    await adapter.selectRoom('room_existing')
+    expect(adapter.state.getSnapshot().activeRoomId).toBe('room_existing')
+    expect(subscribedRooms).toEqual(['room_existing'])
+
+    await adapter.createRoom(
+      { title: 'Created BG', memberAgentIds: ['architect', 'researcher'] },
+      { shouldActivate: () => false },
+    )
+
+    const snap = adapter.state.getSnapshot()
+    expect(snap.rooms.some(r => r.sessionId === 'room_created_bg')).toBe(true)
+    expect(snap.activeRoomId).toBe('room_existing')
+    expect(subscribedRooms).toEqual(['room_existing'])
+    adapter.dispose()
+  })
+
+  it('[R3-B-P2-01] never resurrects timeline for a room deleted while sendMessage is in flight and rejects', async () => {
+    const roomA = makeGroupView({ sessionId: 'room_del_race', state: 'loaded', title: 'Room A' })
+    const roomB = makeGroupView({ sessionId: 'room_other', state: 'loaded', title: 'Room B' })
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [roomA, roomB],
+    })
+    let rejectSend!: (err: Error) => void
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async getMessages(sid) {
+        return { sessionId: sid, messages: [], hasMore: false, nextBeforeSeq: null }
+      },
+      subscribeRoomStream: () => () => {},
+      sendMessage: () =>
+        new Promise((_resolve, reject) => {
+          rejectSend = reject
+        }),
+      async deleteGroup(sid) {
+        const prev = groupStore.getSnapshot()!
+        groupStore.set({
+          revision: (prev.revision ?? 1) + 1,
+          groups: (prev.groups ?? []).filter(g => g.sessionId !== sid),
+        })
+        return { deleted: true, sessionId: sid }
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? groupClient : undefined),
+    })
+
+    await adapter.selectRoom('room_del_race')
+    const pendingSend = adapter.sendMessage({ sessionId: 'room_del_race', text: 'In flight' })
+    await Promise.resolve()
+
+    await adapter.deleteRoom('room_del_race')
+    expect(adapter.state.getSnapshot().timelines['room_del_race']).toBeUndefined()
+
+    rejectSend(new Error('Room deleted during send'))
+    await expect(pendingSend).rejects.toThrow('Room deleted during send')
+
+    // Deleted room timeline MUST remain absent (no zombie timeline resurrection)
+    expect(adapter.state.getSnapshot().timelines['room_del_race']).toBeUndefined()
+    adapter.dispose()
+  })
+
+  it('[R3-B-P2-02, R3-B-P2-03, R3-B-P2-04] reconciles pendingRetryMessageIds + relaySyncSeq, closes cold-room SSE handshake gap, isolates APSIS_GROUP_RETRY_CANCELLED from streamError, and clears streamError on loadMessages/clearStreamError', async () => {
+    let getMessagesCalls = 0
+    let emitEvent: ((ev: ApsisGroupRoomStreamEventLike) => void) | null = null
+    const coldRoom = makeGroupView({ sessionId: 'room_r3_cold', state: 'indexed', title: 'Cold R3' })
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [coldRoom],
+    })
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async openGroup(sid) {
+        const loaded = { ...coldRoom, state: 'loaded' as const }
+        groupStore.set({ revision: 2, groups: [loaded] })
+        return loaded
+      },
+      async getMessages(sid) {
+        getMessagesCalls += 1
+        return { sessionId: sid, messages: [], hasMore: false, nextBeforeSeq: null }
+      },
+      subscribeRoomStream(_sid, onEvent) {
+        emitEvent = onEvent
+        return () => {}
+      },
+      async sendMessage(input) {
+        return { accepted: true, sessionId: input.sessionId, turn: 1, mode: 'direct' }
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? groupClient : undefined),
+    })
+
+    // R3-B-P2-03: Cold-room direct sendMessage wakes room, binds SSE, and arms first-handshake backfill
+    await adapter.sendMessage({ sessionId: 'room_r3_cold', text: 'Quick turn' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const callsBeforeHandshake = getMessagesCalls
+
+    // First SSE handshake relay_phase triggers reconciling getMessages + bumps relaySyncSeq + propagates pendingRetryMessageIds
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r3_cold',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+        pendingRetryMessageIds: ['msg-retry-target'],
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(getMessagesCalls).toBe(callsBeforeHandshake + 1)
+
+    const afterHandshake = adapter.state.getSnapshot()
+    expect(afterHandshake.rooms[0]?.relay.pendingRetryMessageIds).toEqual(['msg-retry-target'])
+    const seq1 = afterHandshake.timelines['room_r3_cold']?.relaySyncSeq ?? 0
+    expect(seq1).toBeGreaterThan(0)
+
+    // R3-B-P2-04: APSIS_GROUP_RETRY_CANCELLED records recentStreamErrors WITHOUT polluting persistent streamError
+    emitEvent!({
+      type: 'error',
+      sessionId: 'room_r3_cold',
+      code: 'APSIS_GROUP_RETRY_CANCELLED',
+      message: 'Retry cancelled by user',
+      agentId: 'critic',
+      retryOfMessageId: 'msg-retry-target',
+    })
+    const tlAfterCancel = adapter.state.getSnapshot().timelines['room_r3_cold']!
+    expect(tlAfterCancel.streamError).toBeNull()
+    expect(tlAfterCancel.recentStreamErrors?.at(-1)).toMatchObject({
+      code: 'APSIS_GROUP_RETRY_CANCELLED',
+      retryOfMessageId: 'msg-retry-target',
+    })
+
+    // Regular execution error DOES set streamError, and clearStreamError + loadMessages both clear it cleanly
+    emitEvent!({
+      type: 'error',
+      sessionId: 'room_r3_cold',
+      code: 'GROUP_MODEL_ERROR',
+      message: 'Provider rate limited',
+    })
+    expect(adapter.state.getSnapshot().timelines['room_r3_cold']?.streamError).toBe(
+      'Provider rate limited',
+    )
+    adapter.clearStreamError?.('room_r3_cold')
+    expect(adapter.state.getSnapshot().timelines['room_r3_cold']?.streamError).toBeNull()
+
+    emitEvent!({
+      type: 'error',
+      sessionId: 'room_r3_cold',
+      code: 'GROUP_MODEL_ERROR',
+      message: 'Transient failure',
+    })
+    expect(adapter.state.getSnapshot().timelines['room_r3_cold']?.streamError).toBe(
+      'Transient failure',
+    )
+    await adapter.loadMessages('room_r3_cold')
+    expect(adapter.state.getSnapshot().timelines['room_r3_cold']?.streamError).toBeNull()
+
+    // Authoritative idle relay_phase with empty pendingRetryMessageIds: [] bumps relaySyncSeq
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r3_cold',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+        pendingRetryMessageIds: [],
+      },
+    })
+    const finalSnap = adapter.state.getSnapshot()
+    expect(finalSnap.rooms[0]?.relay.pendingRetryMessageIds).toEqual([])
+    expect(finalSnap.timelines['room_r3_cold']?.relaySyncSeq).toBeGreaterThan(seq1)
+    adapter.dispose()
+  })
+
+  it('[R4-A-P2-01, R4-B-P2-03, R4-B-P3-01, R4-B-P3-02, R4-B-P3-03] preserves business streamError across relay_phase, tracks handshake completion for selectRoom+send, guards deleted-room send success, increments streamErrorSeq, and resets appliedUpdateSeq on hot-disable', async () => {
+    let getMessagesCalls = 0
+    let emitEvent: ((ev: ApsisGroupRoomStreamEventLike) => void) | null = null
+    let resolveSend!: (v: { accepted: true; sessionId: string; turn: number; mode: 'direct' }) => void
+    const roomA = makeGroupView({ sessionId: 'room_r4_a', state: 'loaded', title: 'R4 A' })
+    const roomB = makeGroupView({ sessionId: 'room_r4_b', state: 'loaded', title: 'R4 B' })
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [roomA, roomB],
+    })
+    let groupClientActive = true
+    let updateTitleCount = 0
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async getMessages(sid) {
+        getMessagesCalls += 1
+        return { sessionId: sid, messages: [], hasMore: false, nextBeforeSeq: null }
+      },
+      subscribeRoomStream(_sid, onEvent) {
+        emitEvent = onEvent
+        return () => {}
+      },
+      sendMessage(input) {
+        if (input.sessionId === 'room_r4_b') {
+          return new Promise(resolve => {
+            resolveSend = resolve
+          })
+        }
+        return Promise.resolve({ accepted: true, sessionId: input.sessionId, turn: 1, mode: 'direct' })
+      },
+      async updateRoster(input) {
+        updateTitleCount += 1
+        return makeGroupView({
+          sessionId: input.sessionId,
+          title: input.title ?? `Updated ${String(updateTitleCount)}`,
+          state: 'loaded',
+        })
+      },
+      async deleteGroup(sid) {
+        const prev = groupStore.getSnapshot()!
+        groupStore.set({
+          revision: (prev.revision ?? 1) + 1,
+          groups: (prev.groups ?? []).filter(g => g.sessionId !== sid),
+        })
+        return { deleted: true, sessionId: sid }
+      },
+    }
+
+    const serviceListeners = new Set<() => void>()
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' && groupClientActive ? groupClient : undefined),
+      on: (_ev, fn) => {
+        serviceListeners.add(fn as () => void)
+        return () => serviceListeners.delete(fn as () => void)
+      },
+    })
+
+    // R4-B-P2-03: selectRoom followed IMMEDIATELY by sendMessage BEFORE first SSE handshake frame arrives
+    // MUST still arm handshake backfill via !handshakeCompletedRooms.has(norm)!
+    await adapter.selectRoom('room_r4_a')
+    expect(getMessagesCalls).toBe(1)
+    await adapter.sendMessage({ sessionId: 'room_r4_a', text: 'Immediate send before handshake' })
+    // First SSE handshake frame lands -> triggers reconciling getMessages (#2) AND marks handshake completed
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r4_a',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+        pendingRetryMessageIds: [],
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(getMessagesCalls).toBe(2)
+
+    // Subsequent send AFTER handshake completed does NOT trigger redundant handshake backfill on next relay_phase
+    await adapter.sendMessage({ sessionId: 'room_r4_a', text: 'Second send after handshake' })
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r4_a',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+        pendingRetryMessageIds: [],
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(getMessagesCalls).toBe(2)
+
+    // R4-A-P2-01 & R4-B-P3-02: Real SSE business error survives trailing idle relay_phase AND increments streamErrorSeq on repeat
+    emitEvent!({
+      type: 'error',
+      sessionId: 'room_r4_a',
+      code: 'GROUP_RETRY_ERROR',
+      message: 'Provider rate limited',
+    })
+    const seqErr1 = adapter.state.getSnapshot().timelines['room_r4_a']?.streamErrorSeq ?? 0
+    expect(seqErr1).toBeGreaterThan(0)
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r4_a',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+        pendingRetryMessageIds: [],
+      },
+    })
+    expect(adapter.state.getSnapshot().timelines['room_r4_a']?.streamError).toBe(
+      'Provider rate limited',
+    )
+
+    // Second identical-text error bumps streamErrorSeq strictly higher
+    emitEvent!({
+      type: 'error',
+      sessionId: 'room_r4_a',
+      code: 'GROUP_RETRY_ERROR',
+      message: 'Provider rate limited',
+    })
+    const seqErr2 = adapter.state.getSnapshot().timelines['room_r4_a']?.streamErrorSeq ?? 0
+    expect(seqErr2).toBeGreaterThan(seqErr1)
+
+    // R4-B-P3-01: sendMessage succeeding AFTER room_r4_b was deleted MUST NOT call getMessages or resurrect timeline
+    const callsBeforeB = getMessagesCalls
+    const pendingSendB = adapter.sendMessage({ sessionId: 'room_r4_b', text: 'Send on deleted B' })
+    await Promise.resolve()
+    await adapter.deleteRoom('room_r4_b')
+    resolveSend({ accepted: true, sessionId: 'room_r4_b', turn: 1, mode: 'direct' })
+    await pendingSendB
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(getMessagesCalls).toBe(callsBeforeB)
+    expect(adapter.state.getSnapshot().timelines['room_r4_b']).toBeUndefined()
+
+    // R4-B-P3-03: Hot-disable clears appliedUpdateSeqByRoom paired with updateSeqByRoom so re-enable updates cleanly
+    await adapter.updateRoom({ sessionId: 'room_r4_a', title: 'Before Hot Disable' })
+    await adapter.updateRoom({ sessionId: 'room_r4_a', title: 'Before Hot Disable 2' })
+    expect(adapter.state.getSnapshot().rooms[0]?.title).toBe('Before Hot Disable 2')
+
+    groupClientActive = false
+    for (const fn of serviceListeners) fn()
+    expect(adapter.state.getSnapshot().available).toBe(false)
+    expect(adapter.state.getSnapshot().roomsAuthoritative).toBe(false)
+
+    groupClientActive = true
+    for (const fn of serviceListeners) fn()
+    await adapter.updateRoom({ sessionId: 'room_r4_a', title: 'After Re-Enable' })
+    expect(adapter.state.getSnapshot().rooms[0]?.title).toBe('After Re-Enable')
+    adapter.dispose()
+  })
+
+  it('[R5-B-P1-01, R5-A-P2-02, R5-B-P2-01, R5-B-P2-02] maps indexReady to roomsAuthoritative, protects newer SSE streamError from delayed loadMessages, isolates updateRoom across serviceGeneration, and reconciles selectRoom handshake gap', async () => {
+    const roomA = makeGroupView({ sessionId: 'room_r5_a', state: 'loaded', title: 'Room A' })
+    const roomB = makeGroupView({ sessionId: 'room_r5_b', state: 'loaded', title: 'Room B' })
+    const groupStore1 = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      indexReady: false,
+      groups: [roomA],
+    })
+
+    let emitEvent: ((ev: ApsisGroupRoomStreamEventLike) => void) | null = null
+    let getMessagesCalls = 0
+    let deferNextGetMessages = false
+    let resolveDeferredGetMessages!: (res: {
+      sessionId: string
+      messages: readonly ApsisGroupTimelineMessageLike[]
+      hasMore: boolean
+      nextBeforeSeq: null
+    }) => void
+    let serverMessagesA: ApsisGroupTimelineMessageLike[] = []
+    let resolveUpdate1!: (v: ApsisGroupSessionViewLike) => void
+    let update2CallsOnClient2 = 0
+
+    const groupClient1: ApsisGroupChatClientLike = {
+      store: groupStore1,
+      getMessages(sid) {
+        getMessagesCalls += 1
+        if (deferNextGetMessages) {
+          deferNextGetMessages = false
+          return new Promise(resolve => {
+            resolveDeferredGetMessages = resolve
+          })
+        }
+        return Promise.resolve({
+          sessionId: sid,
+          messages: sid === 'room_r5_a' ? serverMessagesA : [],
+          hasMore: false,
+          nextBeforeSeq: null,
+        })
+      },
+      subscribeRoomStream(_sid, onEvent) {
+        emitEvent = onEvent
+        return () => {}
+      },
+      updateRoster: () =>
+        new Promise(resolve => {
+          resolveUpdate1 = resolve
+        }),
+    }
+
+    const groupStore2 = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      indexReady: true,
+      groups: [makeGroupView({ sessionId: 'room_r5_a', state: 'loaded', title: 'Fresh Service Title' })],
+    })
+    const groupClient2: ApsisGroupChatClientLike = {
+      store: groupStore2,
+      async getMessages(sid) {
+        return { sessionId: sid, messages: [], hasMore: false, nextBeforeSeq: null }
+      },
+      subscribeRoomStream: () => () => {},
+      async updateRoster(input) {
+        update2CallsOnClient2 += 1
+        return makeGroupView({
+          sessionId: input.sessionId,
+          title: input.title ?? 'Client2',
+          state: 'loaded',
+        })
+      },
+    }
+
+    let currentClient: ApsisGroupChatClientLike | undefined = groupClient1
+    const serviceListeners = new Set<() => void>()
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? currentClient : undefined),
+      on: (_ev, fn) => {
+        serviceListeners.add(fn as () => void)
+        return () => serviceListeners.delete(fn as () => void)
+      },
+    })
+
+    // R5-B-P1-01: indexReady: false -> roomsAuthoritative: false; indexReady: true -> roomsAuthoritative: true
+    expect(adapter.state.getSnapshot().available).toBe(true)
+    expect(adapter.state.getSnapshot().roomsAuthoritative).toBe(false)
+    groupStore1.set({ revision: 2, indexReady: true, groups: [roomA, roomB] })
+    expect(adapter.state.getSnapshot().roomsAuthoritative).toBe(true)
+
+    // R5-B-P2-02: Regular selectRoom where get_messages returns BEFORE initial SSE handshake lands
+    // reconciles a message committed during the handshake gap once the first handshake frame arrives!
+    await adapter.selectRoom('room_r5_a')
+    expect(getMessagesCalls).toBe(1)
+    // Message commits on server between get_messages return and EventSource handshake completion
+    serverMessagesA = [
+      {
+        id: 'm-gap-retry',
+        seq: 1,
+        role: 'assistant',
+        text: 'Committed during handshake gap',
+        createdAt: Date.now(),
+        speaker: {
+          messageId: 'm-gap-retry',
+          turn: 1,
+          agentId: 'architect',
+          displayName: 'Architect',
+          relayHop: 1,
+        },
+      },
+    ]
+    emitEvent!({
+      type: 'relay_phase',
+      sessionId: 'room_r5_a',
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 3,
+        pendingRetryMessageIds: [],
+      },
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(getMessagesCalls).toBe(2)
+    expect(
+      adapter.state.getSnapshot().timelines['room_r5_a']?.messages.some(m => m.id === 'm-gap-retry'),
+    ).toBe(true)
+
+    // R5-A-P2-02: Delayed loadMessages resolving AFTER a newer SSE business error MUST preserve streamError
+    deferNextGetMessages = true
+    const delayedLoad = adapter.loadMessages('room_r5_a')
+    emitEvent!({
+      type: 'error',
+      sessionId: 'room_r5_a',
+      code: 'GROUP_MODEL_ERROR',
+      message: 'Newer SSE quota error',
+    })
+    expect(adapter.state.getSnapshot().timelines['room_r5_a']?.streamError).toBe(
+      'Newer SSE quota error',
+    )
+    resolveDeferredGetMessages({
+      sessionId: 'room_r5_a',
+      messages: serverMessagesA,
+      hasMore: false,
+      nextBeforeSeq: null,
+    })
+    await delayedLoad
+    expect(adapter.state.getSnapshot().timelines['room_r5_a']?.streamError).toBe(
+      'Newer SSE quota error',
+    )
+
+    // R5-B-P2-01: Queued updateRoom calls from an older serviceGeneration MUST NOT write to or override a new service instance
+    const staleUpdate1 = adapter.updateRoom({ sessionId: 'room_r5_a', title: 'Stale 1' })
+    const staleUpdate2 = adapter.updateRoom({ sessionId: 'room_r5_a', title: 'Stale 2' })
+    // Attach rejection assertion early so queued abort never triggers an unhandled rejection warning
+    const staleUpdate2Expect = expect(staleUpdate2).rejects.toThrow(
+      'Group chat client service is unavailable',
+    )
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    // Hot-disable -> rebind fresh service instance
+    currentClient = undefined
+    for (const fn of serviceListeners) fn()
+    currentClient = groupClient2
+    for (const fn of serviceListeners) fn()
+    expect(adapter.state.getSnapshot().rooms[0]?.title).toBe('Fresh Service Title')
+
+    // Resolve staleUpdate1 from dead service #1 -> must NOT clobber Fresh Service Title, and staleUpdate2 MUST abort without touching client2!
+    resolveUpdate1(makeGroupView({ sessionId: 'room_r5_a', title: 'Stale 1', state: 'loaded' }))
+    await staleUpdate1
+    await staleUpdate2Expect
+    expect(update2CallsOnClient2).toBe(0)
+    expect(adapter.state.getSnapshot().rooms[0]?.title).toBe('Fresh Service Title')
     adapter.dispose()
   })
 })

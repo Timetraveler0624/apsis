@@ -1295,6 +1295,8 @@ export interface ApsisGroupRecallSummaryBadgeLike {
   readonly itemId: string
   readonly sinceDate?: string
   readonly sourceKind: string
+  /** Optional safe, human-readable summary excerpt for UI recall disclosure. */
+  readonly summary?: string
 }
 
 export interface ApsisGroupMemberInfoLike {
@@ -1318,6 +1320,8 @@ export interface ApsisGroupRelayLiveStateLike {
   readonly activeTurn?: number
   readonly currentRelayHop?: number
   readonly lastSpeakerAgentId?: string | null
+  /** Authoritative list of queued/in-flight retry target messageIds (explicit `[]` when idle). */
+  readonly pendingRetryMessageIds?: readonly string[]
 }
 
 export interface ApsisGroupSpeakerAttributionLike {
@@ -1332,6 +1336,7 @@ export interface ApsisGroupSpeakerAttributionLike {
   readonly avatar?: string
   readonly recallSummary?: readonly ApsisGroupRecallSummaryBadgeLike[]
   readonly error?: { readonly code: string; readonly message: string }
+  readonly retryOfMessageId?: string
 }
 
 export interface ApsisGroupTimelineAttachmentLike {
@@ -1353,6 +1358,8 @@ export interface ApsisGroupTimelineMessageLike {
   readonly attachments?: readonly ApsisGroupTimelineAttachmentLike[]
   readonly createdAt: string | number
   readonly interrupted?: boolean
+  /** Historical human display name recorded when a `role: 'user'` message was sent. */
+  readonly senderDisplayName?: string
   readonly speaker?: ApsisGroupSpeakerAttributionLike
 }
 
@@ -1394,6 +1401,8 @@ export interface ApsisGroupChatSnapshotLike {
   readonly enablePerTurnMemoryRecall?: boolean
   readonly sharePublicFactsInGroup?: boolean
   readonly memoryConnected?: boolean
+  /** True once the group-chat service has completed its initial cold-room persistence index scan. */
+  readonly indexReady?: boolean
   readonly groups?: readonly ApsisGroupSessionViewLike[]
   readonly lastError?: ApsisLastErrorLike | null
 }
@@ -1416,6 +1425,15 @@ export interface ApsisGroupEnqueuedTurnResultLike {
   readonly accepted: true
   readonly sessionId: string
   readonly turn: number
+  readonly mode: 'agent' | 'direct'
+}
+
+export interface ApsisGroupEnqueuedRetryResultLike {
+  readonly accepted: true
+  readonly sessionId: string
+  readonly turn: number
+  readonly agentId: string
+  readonly retryOfMessageId?: string
   readonly mode: 'agent' | 'direct'
 }
 
@@ -1496,6 +1514,8 @@ export type ApsisGroupRoomStreamEventLike =
       readonly sessionId?: string
       readonly code?: string
       readonly message: string
+      readonly agentId?: string
+      readonly retryOfMessageId?: string
     }
 
 export interface ApsisGroupChatClientLike {
@@ -1538,6 +1558,19 @@ export interface ApsisGroupChatClientLike {
     readonly text?: string
     readonly attachments?: readonly ApsisGroupAttachmentInputLike[]
   }): Promise<ApsisGroupEnqueuedTurnResultLike>
+  retrySpeaker?(
+    input:
+      | {
+          readonly sessionId: string
+          readonly messageId?: string
+          readonly agentId?: string
+        }
+      | string,
+    options?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<ApsisGroupEnqueuedRetryResultLike>
   stopRelay?(
     sessionId: string,
     abortActiveStream?: boolean,
@@ -3790,4 +3823,100 @@ export function isUnpromotedBtwBranchSession(
     }
   }
   return false
+}
+
+// ---------------------------------------------------------------------------
+// Shared Lounge Archive Bridge (Star Atlas <-> Lounge sidebar archive sync)
+// ---------------------------------------------------------------------------
+
+export interface ApsisLoungeArchiveBridgeSnapshot {
+  /** Raw and normalized archived session IDs synchronized from host workspaces state. */
+  readonly archivedSessionIds: ReadonlySet<string>
+  /** Archives a Lounge room session so both Star Atlas and Lounge sidebar stay in sync. */
+  readonly archiveRoom?: (sessionId: string) => Promise<void>
+  /** Restores an archived Lounge room session back to the active list. */
+  readonly unarchiveRoom?: (sessionId: string) => Promise<void>
+}
+
+const EMPTY_ARCHIVED_SESSION_IDS: ReadonlySet<string> = new Set()
+
+const DEFAULT_LOUNGE_ARCHIVE_BRIDGE_SNAPSHOT: ApsisLoungeArchiveBridgeSnapshot = Object.freeze({
+  archivedSessionIds: EMPTY_ARCHIVED_SESSION_IDS,
+})
+
+let currentLoungeArchiveBridge: ApsisLoungeArchiveBridgeSnapshot =
+  DEFAULT_LOUNGE_ARCHIVE_BRIDGE_SNAPSHOT
+let currentLoungeArchiveBridgeOwner: symbol | object | null = null
+const loungeArchiveBridgeListeners = new Set<() => void>()
+
+function emitLoungeArchiveBridge(): void {
+  for (const listener of [...loungeArchiveBridgeListeners]) {
+    listener()
+  }
+}
+
+export function getLoungeArchiveBridgeSnapshot(): ApsisLoungeArchiveBridgeSnapshot {
+  return currentLoungeArchiveBridge
+}
+
+export function subscribeLoungeArchiveBridge(listener: () => void): () => void {
+  loungeArchiveBridgeListeners.add(listener)
+  return () => {
+    loungeArchiveBridgeListeners.delete(listener)
+  }
+}
+
+export const loungeArchiveBridgeStore: HostObservable<ApsisLoungeArchiveBridgeSnapshot> = {
+  getSnapshot: getLoungeArchiveBridgeSnapshot,
+  subscribe: subscribeLoungeArchiveBridge,
+}
+
+export function publishLoungeArchiveBridge(
+  next: ApsisLoungeArchiveBridgeSnapshot,
+  publisherToken?: symbol | object,
+): void {
+  currentLoungeArchiveBridgeOwner = publisherToken ?? null
+  if (
+    currentLoungeArchiveBridge.archivedSessionIds === next.archivedSessionIds &&
+    currentLoungeArchiveBridge.archiveRoom === next.archiveRoom &&
+    currentLoungeArchiveBridge.unarchiveRoom === next.unarchiveRoom
+  ) {
+    return
+  }
+  currentLoungeArchiveBridge = Object.freeze({
+    archivedSessionIds: next.archivedSessionIds,
+    ...(next.archiveRoom ? { archiveRoom: next.archiveRoom } : {}),
+    ...(next.unarchiveRoom ? { unarchiveRoom: next.unarchiveRoom } : {}),
+  })
+  emitLoungeArchiveBridge()
+}
+
+export function resetLoungeArchiveBridge(publisherToken?: symbol | object): void {
+  if (
+    publisherToken !== undefined &&
+    currentLoungeArchiveBridgeOwner !== publisherToken
+  ) {
+    return
+  }
+  currentLoungeArchiveBridgeOwner = null
+  if (currentLoungeArchiveBridge === DEFAULT_LOUNGE_ARCHIVE_BRIDGE_SNAPSHOT) return
+  currentLoungeArchiveBridge = DEFAULT_LOUNGE_ARCHIVE_BRIDGE_SNAPSHOT
+  emitLoungeArchiveBridge()
+}
+
+/**
+ * Checks whether a Lounge room `sessionId` is archived (tolerant of `^s_` prefix variance).
+ */
+export function isLoungeRoomArchived(
+  sessionId: string | null | undefined,
+  archivedSessionIds?: ReadonlySet<string> | null,
+): boolean {
+  if (typeof sessionId !== 'string') return false
+  const trimmed = sessionId.trim()
+  if (!trimmed) return false
+  const set = archivedSessionIds ?? currentLoungeArchiveBridge.archivedSessionIds
+  if (!set || set.size === 0) return false
+  if (set.has(trimmed)) return true
+  const norm = normalizeApsisSessionId(trimmed)
+  return norm.length > 0 && (set.has(norm) || set.has(`s_${norm}`))
 }

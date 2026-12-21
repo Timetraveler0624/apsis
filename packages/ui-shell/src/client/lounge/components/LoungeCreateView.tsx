@@ -31,9 +31,12 @@ import {
 import {
   cx,
   HideHumanIdentityField,
+  isDefaultHumanPlaceholder,
   LoungeAvatarBadge,
+  LoungeHelpTip,
   routingModeDescKey,
   routingModeLabelKey,
+  routingModeShortLabelKey,
   sanitizeSpeakerAccent,
 } from './LoungeShared.js'
 import css from './LoungeCreateView.module.css'
@@ -46,6 +49,7 @@ export interface LoungeCreateViewProps {
   readonly defaultUserPersonaId?: string | null
   readonly humanDisplayName?: string
   readonly submitting?: boolean
+  readonly submitError?: string | null
   readonly canCancel?: boolean
   readonly hasTopCloseButton?: boolean
   readonly initialHideIdentityModalOpen?: boolean
@@ -69,6 +73,7 @@ export function LoungeCreateView({
   defaultUserPersonaId = null,
   humanDisplayName,
   submitting = false,
+  submitError = null,
   canCancel = true,
   hasTopCloseButton = false,
   initialHideIdentityModalOpen = false,
@@ -85,6 +90,7 @@ export function LoungeCreateView({
   const [memoryMode, setMemoryMode] = useState<LoungeMemoryMode>('readonly')
   const [userPersonaId, setUserPersonaId] = useState('')
   const [hideHumanIdentity, setHideHumanIdentity] = useState(false)
+  const [moreOpen, setMoreOpen] = useState<boolean>(initialHideIdentityModalOpen)
   const [validationError, setValidationError] = useState<string | null>(null)
 
   const nameId = useId()
@@ -93,6 +99,8 @@ export function LoungeCreateView({
   const userPersonaSelectId = useId()
 
   const notEnoughProfiles = availableProfiles.length < LOUNGE_MIN_MEMBERS
+  const hasEnoughMembers = selectedIds.length >= LOUNGE_MIN_MEMBERS
+  const canSubmit = !submitting && !notEnoughProfiles && hasEnoughMembers
 
   const defaultPersona = useMemo(
     () =>
@@ -104,7 +112,9 @@ export function LoungeCreateView({
   const followGlobalLabel = defaultPersona
     ? t('lounge.userPersona.followGlobal', { name: defaultPersona.displayName })
     : t('lounge.userPersona.followGlobalFallback')
-  const fallbackDisplayName = humanDisplayName?.trim() || 'User'
+  const fallbackDisplayName = !isDefaultHumanPlaceholder(humanDisplayName)
+    ? humanDisplayName!.trim()
+    : t('lounge.stream.youLabel')
 
   const routingOptions = useMemo(
     () =>
@@ -116,13 +126,22 @@ export function LoungeCreateView({
   )
 
   const memoryModeOptions = useMemo(
-    () =>
-      [
-        { value: 'readonly' as const, label: t('lounge.create.memoryMode.readonly') },
-        { value: 'incognito' as const, label: t('lounge.create.memoryMode.incognito') },
-      ],
+    () => [
+      { value: 'readonly' as const, label: t('lounge.create.memoryMode.readonly') },
+      { value: 'incognito' as const, label: t('lounge.create.memoryMode.incognito') },
+    ],
     [t],
   )
+
+  const moreSummary = useMemo(() => {
+    const routingShort = t(routingModeShortLabelKey(routingMode))
+    const hopsSummary = t('lounge.create.moreSummaryHops', { count: maxRelayHops })
+    const memorySummary =
+      memoryMode === 'incognito'
+        ? t('lounge.header.memoryIncognito')
+        : t('lounge.header.memoryReadonly')
+    return `${routingShort} · ${hopsSummary} · ${memorySummary}`
+  }, [routingMode, maxRelayHops, memoryMode, t])
 
   const toggleProfile = useCallback((agentId: string) => {
     setValidationError(null)
@@ -151,12 +170,13 @@ export function LoungeCreateView({
     })
   }
 
+  const inlineError = validationError || submitError
+
   return (
     <div className={css.createScroll} data-apsis-lounge-create="true" data-testid="lounge-create-view">
       <form className={css.createForm} onSubmit={handleSubmit}>
         <header className={cx(css.header, hasTopCloseButton && css.headerWithClose)}>
           <h2 className={css.title}>{t('lounge.create.title')}</h2>
-          <p className={css.subtitle}>{t('lounge.create.subtitle')}</p>
         </header>
 
         {notEnoughProfiles && (
@@ -165,57 +185,21 @@ export function LoungeCreateView({
           </SettingsBanner>
         )}
 
-        {validationError && (
-          <SettingsBanner tone="danger" data-testid="lounge-create-validation-error">
-            {validationError}
-          </SettingsBanner>
-        )}
-
-        <div className={css.sectionCard}>
-          <div className={css.field}>
-            <label htmlFor={nameId} className={css.label}>
-              {t('lounge.create.nameLabel')}
-            </label>
-            <SettingsInput
-              id={nameId}
-              value={title}
-              disabled={submitting}
-              placeholder={t('lounge.create.namePlaceholder')}
-              data-testid="lounge-create-name-input"
-              onChange={event => setTitle(event.target.value)}
-            />
-          </div>
-
-          <div className={css.field}>
-            <div className={css.labelRow}>
-              <label htmlFor={topicId} className={css.label}>
-                {t('lounge.create.topicLabel')}
-              </label>
-              <span className={css.metaCount}>
-                {topic.length}/{LOUNGE_MAX_TOPIC_LENGTH}
-              </span>
-            </div>
-            <MemoryTextarea
-              id={topicId}
-              rows={2}
-              maxLength={LOUNGE_MAX_TOPIC_LENGTH}
-              value={topic}
-              disabled={submitting}
-              placeholder={t('lounge.create.topicPlaceholder')}
-              data-testid="lounge-create-topic-input"
-              onChange={event => setTopic(event.target.value)}
-            />
-          </div>
-        </div>
-
-        <div className={css.sectionCard}>
+        {/* Essential 1: Participating Partners (>= 2) */}
+        <section className={css.fieldGroup}>
           <div className={css.labelRow}>
-            <span className={css.label}>{t('lounge.create.membersLabel')}</span>
+            <div className={css.labelWithHelp}>
+              <span className={css.label}>{t('lounge.create.membersLabel')}</span>
+              <LoungeHelpTip
+                text={t('lounge.create.membersHint')}
+                triggerTestId="lounge-create-members-help"
+                tooltipTestId="lounge-create-members-tooltip"
+              />
+            </div>
             <span className={css.metaCount} data-testid="lounge-create-selected-count">
               {t('lounge.create.membersSelectedCount', { count: selectedIds.length })}
             </span>
           </div>
-          <p className={css.hint}>{t('lounge.create.membersHint')}</p>
 
           <div className={css.memberGrid} data-testid="lounge-create-member-grid">
             {availableProfiles.map(profile => {
@@ -256,125 +240,216 @@ export function LoungeCreateView({
               )
             })}
           </div>
-        </div>
+        </section>
 
-        <div className={css.sectionCard}>
-          <div className={css.field}>
-            <span className={css.label}>{t('lounge.create.routingLabel')}</span>
-            <SettingsSegment
-              value={routingMode}
-              options={routingOptions}
-              disabled={submitting}
-              ariaLabel={t('lounge.create.routingLabel')}
-              onChange={setRoutingMode}
-            />
-            <p className={css.hint}>{t(routingModeDescKey(routingMode))}</p>
-          </div>
-
-          <div className={css.field}>
-            <label htmlFor={hopsId} className={css.label}>
-              {t('lounge.create.maxHopsLabel')}
+        {/* Essential 2: Optional Name */}
+        <section className={css.fieldGroup}>
+          <div className={css.labelRow}>
+            <label htmlFor={nameId} className={css.label}>
+              {t('lounge.create.nameLabel')}
             </label>
-            <SettingsSlider
-              id={hopsId}
-              min={LOUNGE_MIN_RELAY_HOPS}
-              max={LOUNGE_MAX_RELAY_HOPS}
-              step={1}
-              value={maxRelayHops}
-              displayValue={String(maxRelayHops)}
-              disabled={submitting}
-              ariaLabel={t('lounge.create.maxHopsLabel')}
-              onChange={setMaxRelayHops}
-            />
-            <p className={css.hint}>{t('lounge.create.maxHopsHint')}</p>
+            <span className={css.metaCount}>{t('lounge.common.optional')}</span>
           </div>
-
-          <div className={css.field}>
-            <span className={css.label}>{t('lounge.create.memoryModeLabel')}</span>
-            <SettingsSegment
-              value={memoryMode}
-              options={memoryModeOptions}
-              disabled={submitting}
-              ariaLabel={t('lounge.create.memoryModeLabel')}
-              onChange={setMemoryMode}
-            />
-            <p className={css.hint}>
-              {memoryMode === 'incognito'
-                ? t('lounge.create.memoryModeDesc.incognito')
-                : t('lounge.create.memoryModeDesc.readonly')}
-            </p>
-            <p className={css.subtleNote}>{t('lounge.create.memoryModeLockNote')}</p>
-          </div>
-
-          <div className={css.field}>
-            <div className={css.labelRow}>
-              <label htmlFor={userPersonaSelectId} className={css.label}>
-                {t('lounge.userPersona.label')}
-              </label>
-              {onOpenUserPersonas && (
-                <button
-                  type="button"
-                  className={css.manageLinkBtn}
-                  disabled={submitting}
-                  data-testid="lounge-manage-identities-btn"
-                  onClick={onOpenUserPersonas}
-                >
-                  {t('lounge.userPersona.manageLink')}
-                </button>
-              )}
-            </div>
-            <SettingsSelect
-              id={userPersonaSelectId}
-              value={userPersonaId}
-              disabled={submitting}
-              data-testid="lounge-create-user-persona-select"
-              onChange={event => setUserPersonaId(event.target.value)}
-            >
-              <option value="">{followGlobalLabel}</option>
-              {userPersonas.map(persona => (
-                <option key={persona.personaId} value={persona.personaId}>
-                  {persona.displayName}
-                </option>
-              ))}
-            </SettingsSelect>
-            <p className={css.hint}>
-              {userPersonas.length > 0
-                ? t('lounge.userPersona.desc')
-                : t('lounge.userPersona.emptyHint', { name: fallbackDisplayName })}
-            </p>
-          </div>
-
-          <HideHumanIdentityField
-            checked={hideHumanIdentity}
+          <SettingsInput
+            id={nameId}
+            value={title}
             disabled={submitting}
-            initialModalOpen={initialHideIdentityModalOpen}
-            testIdPrefix="lounge-create-hide-human"
-            t={t}
-            onChange={setHideHumanIdentity}
+            placeholder={t('lounge.create.namePlaceholder')}
+            data-testid="lounge-create-name-input"
+            onChange={event => setTitle(event.target.value)}
           />
+        </section>
+
+        {/* Secondary Options (Collapsed by default with compact summary) */}
+        <div className={css.disclosure} data-apsis-disclosure="lounge-create-more">
+          <button
+            type="button"
+            className={css.disclosureTrigger}
+            aria-expanded={moreOpen}
+            data-testid="lounge-create-more-toggle"
+            onClick={() => setMoreOpen(prev => !prev)}
+          >
+            <span
+              className={cx(css.disclosureChevron, moreOpen && css.disclosureChevronOpen)}
+              aria-hidden="true"
+            >
+              ▸
+            </span>
+            <span className={css.disclosureLabel}>{t('lounge.create.moreSettings')}</span>
+            {!moreOpen && (
+              <span className={css.disclosureSummary} data-testid="lounge-create-more-summary">
+                {moreSummary}
+              </span>
+            )}
+          </button>
+
+          {moreOpen && (
+            <div className={css.moreBody} data-testid="lounge-create-more-body">
+              <div className={css.field}>
+                <div className={css.labelRow}>
+                  <label htmlFor={topicId} className={css.label}>
+                    {t('lounge.create.topicLabel')}
+                  </label>
+                  <span className={css.metaCount}>
+                    {topic.length}/{LOUNGE_MAX_TOPIC_LENGTH}
+                  </span>
+                </div>
+                <MemoryTextarea
+                  id={topicId}
+                  rows={2}
+                  maxLength={LOUNGE_MAX_TOPIC_LENGTH}
+                  value={topic}
+                  disabled={submitting}
+                  placeholder={t('lounge.create.topicPlaceholder')}
+                  data-testid="lounge-create-topic-input"
+                  onChange={event => setTopic(event.target.value)}
+                />
+              </div>
+
+              <div className={css.field}>
+                <div className={css.labelWithHelp}>
+                  <span className={css.label}>{t('lounge.create.routingLabel')}</span>
+                  <LoungeHelpTip text={t(routingModeDescKey(routingMode))} />
+                </div>
+                <SettingsSegment
+                  value={routingMode}
+                  options={routingOptions}
+                  disabled={submitting}
+                  ariaLabel={t('lounge.create.routingLabel')}
+                  onChange={setRoutingMode}
+                />
+              </div>
+
+              <div className={css.field}>
+                <div className={css.labelWithHelp}>
+                  <label htmlFor={hopsId} className={css.label}>
+                    {t('lounge.create.maxHopsLabel')}
+                  </label>
+                  <LoungeHelpTip text={t('lounge.create.maxHopsHint')} />
+                </div>
+                <SettingsSlider
+                  id={hopsId}
+                  min={LOUNGE_MIN_RELAY_HOPS}
+                  max={LOUNGE_MAX_RELAY_HOPS}
+                  step={1}
+                  value={maxRelayHops}
+                  displayValue={String(maxRelayHops)}
+                  disabled={submitting}
+                  ariaLabel={t('lounge.create.maxHopsLabel')}
+                  onChange={setMaxRelayHops}
+                />
+              </div>
+
+              <div className={css.field}>
+                <div className={css.labelWithHelp}>
+                  <span className={css.label}>{t('lounge.create.memoryModeLabel')}</span>
+                  <LoungeHelpTip
+                    text={`${memoryMode === 'incognito' ? t('lounge.create.memoryModeDesc.incognito') : t('lounge.create.memoryModeDesc.readonly')} · ${t('lounge.create.memoryModeLockNote')}`}
+                  />
+                </div>
+                <SettingsSegment
+                  value={memoryMode}
+                  options={memoryModeOptions}
+                  disabled={submitting}
+                  ariaLabel={t('lounge.create.memoryModeLabel')}
+                  onChange={setMemoryMode}
+                />
+              </div>
+
+              <div className={css.field}>
+                <div className={css.labelRow}>
+                  <div className={css.labelWithHelp}>
+                    <label htmlFor={userPersonaSelectId} className={css.label}>
+                      {t('lounge.userPersona.label')}
+                    </label>
+                    <LoungeHelpTip
+                      text={
+                        userPersonas.length > 0
+                          ? t('lounge.userPersona.desc')
+                          : t('lounge.userPersona.emptyHint', { name: fallbackDisplayName })
+                      }
+                    />
+                  </div>
+                  {onOpenUserPersonas && (
+                    <button
+                      type="button"
+                      className={css.manageLinkBtn}
+                      disabled={submitting}
+                      data-testid="lounge-manage-identities-btn"
+                      onClick={onOpenUserPersonas}
+                    >
+                      {t('lounge.userPersona.manageLink')}
+                    </button>
+                  )}
+                </div>
+                <SettingsSelect
+                  id={userPersonaSelectId}
+                  value={userPersonaId}
+                  disabled={submitting}
+                  data-testid="lounge-create-user-persona-select"
+                  onChange={event => setUserPersonaId(event.target.value)}
+                >
+                  <option value="">{followGlobalLabel}</option>
+                  {userPersonas.map(persona => (
+                    <option key={persona.personaId} value={persona.personaId}>
+                      {persona.displayName}
+                    </option>
+                  ))}
+                </SettingsSelect>
+              </div>
+
+              <HideHumanIdentityField
+                checked={hideHumanIdentity}
+                disabled={submitting}
+                initialModalOpen={initialHideIdentityModalOpen}
+                testIdPrefix="lounge-create-hide-human"
+                t={t}
+                onChange={setHideHumanIdentity}
+              />
+            </div>
+          )}
         </div>
 
+        {/* Footer Actions — inline hint / error always visible right beside submit */}
         <div className={css.actions}>
-          {canCancel && onCancel && (
+          <div className={css.actionFeedback}>
+            {inlineError ? (
+              <span
+                className={css.actionError}
+                role="alert"
+                data-testid="lounge-create-validation-error"
+              >
+                {inlineError}
+              </span>
+            ) : !notEnoughProfiles && !hasEnoughMembers ? (
+              <span className={css.actionHint} data-testid="lounge-create-min-hint">
+                {t('lounge.create.membersMinError')}
+              </span>
+            ) : null}
+          </div>
+
+          <div className={css.actionButtons}>
+            {canCancel && onCancel && (
+              <SettingsButton
+                size="md"
+                variant="ghost"
+                disabled={submitting}
+                data-testid="lounge-create-cancel-btn"
+                onClick={onCancel}
+              >
+                {t('lounge.create.cancel')}
+              </SettingsButton>
+            )}
             <SettingsButton
+              type="submit"
               size="md"
-              variant="ghost"
-              disabled={submitting}
-              data-testid="lounge-create-cancel-btn"
-              onClick={onCancel}
+              variant="primary"
+              disabled={!canSubmit}
+              data-testid="lounge-create-submit-btn"
             >
-              {t('lounge.create.cancel')}
+              {submitting ? t('lounge.create.creating') : t('lounge.create.submit')}
             </SettingsButton>
-          )}
-          <SettingsButton
-            type="submit"
-            size="md"
-            variant="primary"
-            disabled={submitting || notEnoughProfiles}
-            data-testid="lounge-create-submit-btn"
-          >
-            {submitting ? t('lounge.create.creating') : t('lounge.create.submit')}
-          </SettingsButton>
+          </div>
         </div>
       </form>
     </div>

@@ -1,16 +1,21 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type ClipboardEvent,
+  type CSSProperties,
+  type DragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
+import { createPortal } from 'react-dom'
 import { ApsisBorderBeam } from '../../fx/ApsisBorderBeam.js'
 import { ApsisMetalSend } from '../../fx/ApsisMetalSend.js'
+import { normalizeApsisSessionId } from '../../chat/apsis-stores.js'
 import type { ShellTranslate } from '../../i18n.js'
 import {
   getSharedApsisDraftStore,
@@ -28,10 +33,13 @@ import {
   type LoungeRoomSummary,
 } from '../types.js'
 import {
+  bumpLoungeDraftRevision,
   cx,
   formatAttachmentValidationError,
   formatByteSize,
+  getLoungeDraftGuardState,
   LoungeAvatarBadge,
+  resolveActiveApsisTheme,
 } from './LoungeShared.js'
 import css from './LoungeComposer.module.css'
 
@@ -39,6 +47,7 @@ export interface LoungeComposerProps {
   readonly room: LoungeRoomSummary
   readonly adapter: LoungeAdapter
   readonly disabled?: boolean
+  readonly interruptActiveStreamOnUserMessage?: boolean
   readonly initialMentionOpen?: boolean
   readonly draftStore?: ApsisDraftStore
   readonly onSend: (text: string, attachments: readonly LoungeAttachmentDraft[]) => Promise<void>
@@ -93,10 +102,23 @@ function detectActiveMention(value: string, cursor: number): ActiveMentionSpan |
   return null
 }
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+const TEXTAREA_MAX_HEIGHT_PX = 180
+const MENTION_POPOVER_GAP_PX = 8
+const MENTION_SAFE_MARGIN_PX = 12
+const MENTION_ESTIMATED_W_PX = 320
+
+interface MentionPopoverCoords {
+  readonly left: number
+  readonly bottom: number
+  readonly maxWidth: number
+}
+
 export function LoungeComposer({
   room,
   adapter,
   disabled = false,
+  interruptActiveStreamOnUserMessage = true,
   initialMentionOpen = false,
   draftStore: providedDraftStore,
   onSend,
@@ -111,16 +133,31 @@ export function LoungeComposer({
     initialMentionOpen ? '@' : draftStore.getLoungeDraft(room.sessionId),
   )
   const [attachments, setAttachments] = useState<readonly LoungeAttachmentDraft[]>([])
+  const [pendingAttachmentCount, setPendingAttachmentCount] = useState(0)
   const [attachErrors, setAttachErrors] = useState<readonly string[]>([])
   const [submitting, setSubmitting] = useState(false)
+  const [dragOver, setDragOver] = useState(false)
   const [mentionSpan, setMentionSpan] = useState<ActiveMentionSpan | null>(() =>
     initialMentionOpen ? { start: 0, end: 1, query: '' } : null,
   )
   const [mentionDismissed, setMentionDismissed] = useState(false)
   const [activeMentionIdx, setActiveMentionIdx] = useState(0)
+  const [mentionCoords, setMentionCoords] = useState<MentionPopoverCoords | null>(null)
+  const [portalTheme, setPortalTheme] = useState<string>(() => resolveActiveApsisTheme(null))
 
+  const composerWrapRef = useRef<HTMLDivElement | null>(null)
+  const composerCardRef = useRef<HTMLDivElement | null>(null)
+  const mentionPopoverRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const textRef = useRef(text)
+  textRef.current = text
+  const attachmentsRef = useRef<readonly LoungeAttachmentDraft[]>(attachments)
+  attachmentsRef.current = attachments
+  const pendingAttachmentCountRef = useRef(pendingAttachmentCount)
+  pendingAttachmentCountRef.current = pendingAttachmentCount
+  const ingestQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const dragDepthRef = useRef(0)
   const composingRef = useRef(false)
   const mountedRef = useRef(true)
 
@@ -145,8 +182,13 @@ export function LoungeComposer({
   useEffect(() => {
     if (prevRoomIdRef.current !== room.sessionId) {
       prevRoomIdRef.current = room.sessionId
-      setText(draftStore.getLoungeDraft(room.sessionId))
+      const restored = draftStore.getLoungeDraft(room.sessionId)
+      textRef.current = restored
+      setText(restored)
+      attachmentsRef.current = []
       setAttachments([])
+      pendingAttachmentCountRef.current = 0
+      setPendingAttachmentCount(0)
       setAttachErrors([])
       setSubmitting(false)
       setMentionSpan(null)
@@ -159,15 +201,25 @@ export function LoungeComposer({
   useEffect(() => {
     return draftStore.state.subscribe(() => {
       if (!mountedRef.current || composingRef.current || initialMentionOpen) return
-      const external = draftStore.getLoungeDraft(currentRoomIdRef.current)
-      setText(prev => (prev === external ? prev : external))
+      const activeId = currentRoomIdRef.current
+      const external = draftStore.getLoungeDraft(activeId)
+      if (external !== textRef.current) {
+        bumpLoungeDraftRevision(draftStore, activeId)
+        textRef.current = external
+        setText(external)
+      }
     })
   }, [draftStore, initialMentionOpen])
 
   const relayActive = isRoomRelayActive(room.relay)
   // Strict §3/§5 single-protagonist mutex: BorderBeam lights up ONLY during `speaking`.
   const beamActive = room.relay.phase === 'speaking'
-  const canSend = (text.trim().length > 0 || attachments.length > 0) && !disabled && !submitting
+  // B-P2-06: Block submit while async attachment reads are still in flight.
+  const canSend =
+    (text.trim().length > 0 || attachments.length > 0) &&
+    !disabled &&
+    !submitting &&
+    pendingAttachmentCount === 0
 
   const mentionOptions = useMemo<readonly MentionOption[]>(() => {
     if (!mentionSpan || mentionDismissed) return []
@@ -223,6 +275,101 @@ export function LoungeComposer({
     }
   }, [activeMentionIdx, mentionOptions.length])
 
+  const computeMentionCoords = useCallback((): MentionPopoverCoords => {
+    const anchor = composerCardRef.current ?? composerWrapRef.current
+    const vw =
+      (typeof document !== 'undefined' ? document.documentElement?.clientWidth : 0) ||
+      (typeof window !== 'undefined' ? window.innerWidth : 0) ||
+      1280
+    const vh =
+      (typeof document !== 'undefined' ? document.documentElement?.clientHeight : 0) ||
+      (typeof window !== 'undefined' ? window.innerHeight : 0) ||
+      860
+    if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
+      return { left: MENTION_SAFE_MARGIN_PX * 2, bottom: 120, maxWidth: MENTION_ESTIMATED_W_PX }
+    }
+    const rect = anchor.getBoundingClientRect()
+    if (rect.width <= 0 && rect.height <= 0) {
+      return { left: MENTION_SAFE_MARGIN_PX * 2, bottom: 120, maxWidth: MENTION_ESTIMATED_W_PX }
+    }
+    const maxWidth = Math.max(200, Math.min(rect.width, vw - MENTION_SAFE_MARGIN_PX * 2))
+    const estimatedW = Math.min(MENTION_ESTIMATED_W_PX, maxWidth)
+    const left = Math.max(
+      MENTION_SAFE_MARGIN_PX,
+      Math.min(vw - MENTION_SAFE_MARGIN_PX - estimatedW, rect.left),
+    )
+    const bottom = Math.max(MENTION_SAFE_MARGIN_PX, vh - rect.top + MENTION_POPOVER_GAP_PX)
+    return { left, bottom, maxWidth }
+  }, [])
+
+  // Keep portaled `@mention` popover anchored directly above the composer card across resize, scroll, and auto-grow.
+  useIsomorphicLayoutEffect(() => {
+    if (!mentionOpen) return
+    const syncPosition = (): void => {
+      setPortalTheme(resolveActiveApsisTheme(composerWrapRef.current))
+      setMentionCoords(computeMentionCoords())
+    }
+    syncPosition()
+    window.addEventListener('resize', syncPosition)
+    window.addEventListener('scroll', syncPosition, true)
+    let ro: ResizeObserver | null = null
+    const anchor = composerCardRef.current ?? composerWrapRef.current
+    if (anchor && typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(syncPosition)
+      ro.observe(anchor)
+    }
+    return () => {
+      window.removeEventListener('resize', syncPosition)
+      window.removeEventListener('scroll', syncPosition, true)
+      ro?.disconnect()
+    }
+  }, [mentionOpen, text, attachments.length, computeMentionCoords])
+
+  // Dismiss `@mention` popover cleanly on outside pointerdown or global Escape so it never locks `usePageEscapeToClose`.
+  useEffect(() => {
+    if (!mentionOpen) return
+    const handlePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null
+      if (
+        target &&
+        (composerWrapRef.current?.contains(target) || mentionPopoverRef.current?.contains(target))
+      ) {
+        return
+      }
+      setMentionDismissed(true)
+    }
+    const handleWindowKeyDown = (event: KeyboardEvent): void => {
+      // B-P2-10: Respect CJK IME composition state before dismissing `@mention` on Escape.
+      const kev = event as KeyboardEvent & { readonly keyCode?: number }
+      if (composingRef.current || kev.isComposing || kev.keyCode === 229) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        setMentionDismissed(true)
+      }
+    }
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    window.addEventListener('keydown', handleWindowKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true)
+      window.removeEventListener('keydown', handleWindowKeyDown)
+    }
+  }, [mentionOpen])
+
+  // Auto-grow textarea height smoothly on wrapped lines using real `scrollHeight`.
+  useIsomorphicLayoutEffect(() => {
+    const el = textareaRef.current
+    if (!el || typeof el.scrollHeight !== 'number') return
+    el.style.height = 'auto'
+    const sh = el.scrollHeight
+    if (sh > 0) {
+      // apsis-token-allow: dynamic auto-grow textarea height derived from scrollHeight
+      el.style.height = `${String(Math.min(sh, TEXTAREA_MAX_HEIGHT_PX))}px`
+    } else {
+      el.style.height = ''
+    }
+  }, [text, room.sessionId])
+
   const highlightedOption = mentionOpen ? mentionOptions[activeMentionIdx] : undefined
   const draftMentionsAll = MENTION_ALL_DRAFT_RE.test(text)
   const showAllClippedHint =
@@ -264,6 +411,8 @@ export function LoungeComposer({
       const inserted = `${option.insertToken} `
       const nextText = `${prefix}${inserted}${suffix}`
       const nextCaret = prefix.length + inserted.length
+      bumpLoungeDraftRevision(draftStore, room.sessionId)
+      textRef.current = nextText
       setText(nextText)
       draftStore.setLoungeDraft(room.sessionId, nextText)
       setMentionSpan(null)
@@ -292,25 +441,72 @@ export function LoungeComposer({
       if (files.length === 0) return
       const targetRoomId = room.sessionId
       const targetGen = roomGenRef.current
-      const prepared = await adapter.prepareAttachments(files, attachments.length)
-      if (
-        !mountedRef.current ||
-        currentRoomIdRef.current !== targetRoomId ||
-        roomGenRef.current !== targetGen
-      ) {
-        return
-      }
-      if (prepared.accepted.length > 0) {
-        setAttachments(prev => [...prev, ...prepared.accepted].slice(0, LOUNGE_MAX_ATTACHMENTS))
-      }
-      if (prepared.errors.length > 0) {
-        const messages = prepared.errors.map(err => formatAttachmentValidationError(err, t))
-        setAttachErrors([...new Set(messages)])
-      } else {
-        setAttachErrors([])
-      }
+      const batchCount = files.length
+      // R4-B-P2-01: Bump shared draft revision immediately on file intake (before async encoding settles)
+      // so an earlier in-flight send failure across remounts cannot roll back stale text/attachments onto it.
+      bumpLoungeDraftRevision(draftStore, targetRoomId)
+      pendingAttachmentCountRef.current += batchCount
+      setPendingAttachmentCount(prev => prev + batchCount)
+
+      const run = ingestQueueRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (
+            !mountedRef.current ||
+            currentRoomIdRef.current !== targetRoomId ||
+            roomGenRef.current !== targetGen
+          ) {
+            return
+          }
+          const existingCount = attachmentsRef.current.length
+          const prepared = await adapter.prepareAttachments(files, existingCount)
+          if (
+            !mountedRef.current ||
+            currentRoomIdRef.current !== targetRoomId ||
+            roomGenRef.current !== targetGen
+          ) {
+            return
+          }
+          // B-P2-06: Validate against the live latest count and explicitly report any excess files (never silently slice).
+          const remainingSlots = Math.max(0, LOUNGE_MAX_ATTACHMENTS - attachmentsRef.current.length)
+          const acceptedNow = prepared.accepted.slice(0, remainingSlots)
+          const overflowFiles = prepared.accepted.slice(remainingSlots)
+          if (acceptedNow.length > 0) {
+            bumpLoungeDraftRevision(draftStore, targetRoomId)
+            const nextList = [...attachmentsRef.current, ...acceptedNow]
+            attachmentsRef.current = nextList
+            setAttachments(nextList)
+          }
+          const allErrors = [
+            ...prepared.errors,
+            ...overflowFiles.map(file => ({
+              fileName: file.name,
+              code: 'max_count_exceeded' as const,
+            })),
+          ]
+          if (allErrors.length > 0) {
+            const messages = allErrors.map(err => formatAttachmentValidationError(err, t))
+            setAttachErrors(prev => [...new Set([...prev, ...messages])])
+          }
+        })
+        .finally(() => {
+          if (
+            mountedRef.current &&
+            currentRoomIdRef.current === targetRoomId &&
+            roomGenRef.current === targetGen
+          ) {
+            pendingAttachmentCountRef.current = Math.max(
+              0,
+              pendingAttachmentCountRef.current - batchCount,
+            )
+            setPendingAttachmentCount(prev => Math.max(0, prev - batchCount))
+          }
+        })
+
+      ingestQueueRef.current = run
+      await run
     },
-    [adapter, attachments.length, room.sessionId, t],
+    [adapter, room.sessionId, t],
   )
 
   const handleFileInputChange = useCallback(
@@ -347,21 +543,78 @@ export function LoungeComposer({
     [ingestFiles],
   )
 
-  const handleRemoveAttachment = useCallback((id: string) => {
-    setAttachments(prev => prev.filter(att => att.id !== id))
-    setAttachErrors([])
+  const handleDragEnter = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      if (disabled) return
+      if (!event.dataTransfer?.types?.includes('Files')) return
+      event.preventDefault()
+      dragDepthRef.current += 1
+      setDragOver(true)
+    },
+    [disabled],
+  )
+
+  const handleDragOver = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      if (disabled) return
+      if (!event.dataTransfer?.types?.includes('Files')) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'copy'
+      if (!dragOver) setDragOver(true)
+    },
+    [disabled, dragOver],
+  )
+
+  const handleDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return
+    event.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) {
+      setDragOver(false)
+    }
   }, [])
+
+  const handleDrop = useCallback(
+    (event: DragEvent<HTMLDivElement>) => {
+      event.preventDefault()
+      dragDepthRef.current = 0
+      setDragOver(false)
+      if (disabled) return
+      const dropped = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : []
+      if (dropped.length > 0) {
+        void ingestFiles(dropped)
+      }
+    },
+    [disabled, ingestFiles],
+  )
+
+  const handleRemoveAttachment = useCallback(
+    (id: string) => {
+      bumpLoungeDraftRevision(draftStore, currentRoomIdRef.current)
+      const next = attachmentsRef.current.filter(att => att.id !== id)
+      attachmentsRef.current = next
+      setAttachments(next)
+      setAttachErrors([])
+    },
+    [draftStore],
+  )
 
   const handleSubmit = useCallback(async () => {
     const trimmed = text.trim()
-    if ((!trimmed && attachments.length === 0) || disabled || submitting) return
+    if ((!trimmed && attachments.length === 0) || disabled || submitting || pendingAttachmentCount > 0) {
+      return
+    }
     const targetRoomId = room.sessionId
     const targetGen = roomGenRef.current
     const snapshotText = trimmed
     const snapshotAttachments = attachments
     setSubmitting(true)
+    textRef.current = ''
     setText('')
     draftStore.clearLoungeDraft(targetRoomId)
+    bumpLoungeDraftRevision(draftStore, targetRoomId)
+    const sendGuard = getLoungeDraftGuardState(draftStore, targetRoomId)
+    attachmentsRef.current = []
     setAttachments([])
     setAttachErrors([])
     setMentionSpan(null)
@@ -370,17 +623,48 @@ export function LoungeComposer({
     try {
       await onSend(snapshotText, snapshotAttachments)
     } catch {
-      // Restore failed draft to its owning room only — never leak into another room after switching.
-      if (snapshotText.length > 0 && draftStore.getLoungeDraft(targetRoomId).length === 0) {
-        draftStore.setLoungeDraft(targetRoomId, snapshotText)
+      // R2-P2-07 & R3-B-P2-01: Verify the target room still exists and has NOT been deleted or edited
+      // across remounts before atomically rolling back failed text/attachments.
+      const targetNorm = normalizeApsisSessionId(targetRoomId)
+      const latestSnap = adapter.state.getSnapshot()
+      const roomConfirmedDeleted =
+        latestSnap.available &&
+        latestSnap.roomsAuthoritative !== false &&
+        !latestSnap.rooms.some(r => normalizeApsisSessionId(r.sessionId) === targetNorm)
+      const liveGuard = getLoungeDraftGuardState(draftStore, targetRoomId)
+      const draftUnmodifiedSinceSend =
+        !roomConfirmedDeleted &&
+        liveGuard.deletedGen === sendGuard.deletedGen &&
+        liveGuard.revision === sendGuard.revision
+
+      if (!draftUnmodifiedSinceSend) {
+        return
       }
-      if (
+
+      const stillOnTargetRoom =
         mountedRef.current &&
         currentRoomIdRef.current === targetRoomId &&
         roomGenRef.current === targetGen
-      ) {
-        setText(prev => (prev.length === 0 ? snapshotText : prev))
-        setAttachments(prev => (prev.length === 0 ? snapshotAttachments : prev))
+      if (stillOnTargetRoom) {
+        const composerUntouched =
+          textRef.current.length === 0 &&
+          attachmentsRef.current.length === 0 &&
+          pendingAttachmentCountRef.current === 0 &&
+          draftStore.getLoungeDraft(targetRoomId).length === 0
+        if (composerUntouched) {
+          if (snapshotText.length > 0) {
+            draftStore.setLoungeDraft(targetRoomId, snapshotText)
+            textRef.current = snapshotText
+            setText(snapshotText)
+          }
+          if (snapshotAttachments.length > 0) {
+            attachmentsRef.current = snapshotAttachments
+            setAttachments(snapshotAttachments)
+          }
+        }
+      } else if (snapshotText.length > 0 && draftStore.getLoungeDraft(targetRoomId).length === 0) {
+        // User already switched away from `targetRoomId` without touching its draft: restore text only to owning room.
+        draftStore.setLoungeDraft(targetRoomId, snapshotText)
       }
     } finally {
       if (
@@ -391,7 +675,17 @@ export function LoungeComposer({
         setSubmitting(false)
       }
     }
-  }, [text, attachments, disabled, submitting, room.sessionId, onSend, draftStore])
+  }, [
+    text,
+    attachments,
+    disabled,
+    submitting,
+    pendingAttachmentCount,
+    room.sessionId,
+    onSend,
+    draftStore,
+    adapter,
+  ])
 
   const handleStop = useCallback(() => {
     void onStopRelay()
@@ -443,17 +737,105 @@ export function LoungeComposer({
     [mentionOpen, mentionOptions, activeMentionIdx, applyMentionOption, canSend, handleSubmit],
   )
 
-  const lineCount = Math.min(6, Math.max(1, text.split('\n').length))
+  const interruptHint = interruptActiveStreamOnUserMessage
+    ? t('lounge.composer.interruptTooltip')
+    : t('lounge.composer.interruptQueueOnlyTooltip')
+
+  const resolvedPortalTheme = mentionOpen
+    ? resolveActiveApsisTheme(composerWrapRef.current) || portalTheme
+    : portalTheme
+  const canPortal = typeof document !== 'undefined' && Boolean(document.body)
+
+  const mentionPopoverStyle = useMemo<CSSProperties | undefined>(() => {
+    if (!mentionCoords) return undefined
+    // apsis-token-allow: dynamic viewport anchor coordinates computed from composer card getBoundingClientRect()
+    return {
+      left: `${String(Math.round(mentionCoords.left))}px`,
+      bottom: `${String(Math.round(mentionCoords.bottom))}px`,
+      maxWidth: `${String(Math.round(mentionCoords.maxWidth))}px`,
+    }
+  }, [mentionCoords])
+
+  const mentionPopoverNode = mentionOpen ? (
+    <div
+      ref={mentionPopoverRef}
+      className={css.mentionPopover}
+      style={mentionPopoverStyle}
+      role="listbox"
+      aria-label={t('lounge.composer.mentionMenuAria')}
+      data-apsis-theme={resolvedPortalTheme}
+      data-apsis-lounge-portal={canPortal ? 'true' : undefined}
+      data-testid="lounge-mention-popover"
+    >
+      {mentionOptions.length === 0 ? (
+        <div className={css.mentionEmpty}>{t('lounge.composer.mentionEmpty')}</div>
+      ) : (
+        <div className={css.mentionList}>
+          {mentionOptions.map((option, idx) => {
+            const active = idx === activeMentionIdx
+            return (
+              <button
+                key={option.key}
+                type="button"
+                role="option"
+                aria-selected={active}
+                data-mention-key={option.key}
+                data-testid={`lounge-mention-option-${option.key}`}
+                className={cx(css.mentionOption, active && css.mentionOptionActive)}
+                onMouseDown={event => {
+                  event.preventDefault()
+                  applyMentionOption(option)
+                }}
+                onMouseEnter={() => setActiveMentionIdx(idx)}
+              >
+                {option.kind === 'all' ? (
+                  <>
+                    <span className={css.mentionAllIcon} aria-hidden="true">
+                      @
+                    </span>
+                    <span className={css.mentionTextCol}>
+                      <span className={css.mentionName}>{option.label}</span>
+                      <span className={css.mentionSub}>{option.description}</span>
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <LoungeAvatarBadge
+                      displayName={option.member.displayName}
+                      avatar={option.member.avatar}
+                      accentColor={option.member.accentColor}
+                    />
+                    <span className={css.mentionTextCol}>
+                      <span className={css.mentionName}>{option.member.displayName}</span>
+                      <span className={css.mentionSlug}>@{option.member.agentId}</span>
+                    </span>
+                  </>
+                )}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {showAllClippedHint && (
+        <div className={css.mentionClippedNote} data-testid="lounge-mention-all-clipped">
+          {t('lounge.composer.mentionAllClippedHint', {
+            max: room.maxRelayHops,
+            total: room.members.length,
+          })}
+        </div>
+      )}
+    </div>
+  ) : null
 
   return (
     <div
       className={css.composerDock}
       data-apsis-lounge-composer="true"
       data-beam-active={beamActive ? 'true' : 'false'}
+      data-pending-attachments={String(pendingAttachmentCount)}
     >
-      <div className={css.warmPool} aria-hidden="true" />
-
-      <div className={css.composerWrap}>
+      <div ref={composerWrapRef} className={css.composerWrap}>
         {attachErrors.length > 0 && (
           <div className={css.attachErrorBar} role="alert" data-testid="lounge-attach-error">
             <span>{attachErrors.join(' · ')}</span>
@@ -468,222 +850,179 @@ export function LoungeComposer({
           </div>
         )}
 
-        {mentionOpen && (
+        {mentionPopoverNode && (canPortal ? createPortal(mentionPopoverNode, document.body) : mentionPopoverNode)}
+
+        <ApsisBorderBeam active={beamActive}>
           <div
-            className={css.mentionPopover}
-            role="listbox"
-            aria-label={t('lounge.composer.mentionMenuAria')}
-            data-testid="lounge-mention-popover"
+            ref={composerCardRef}
+            className={cx(css.composerCard, dragOver && css.composerCardDragOver)}
+            data-drag-over={dragOver ? 'true' : 'false'}
+            onDragEnter={handleDragEnter}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
           >
-            {mentionOptions.length === 0 ? (
-              <div className={css.mentionEmpty}>{t('lounge.composer.mentionEmpty')}</div>
-            ) : (
-              <div className={css.mentionList}>
-                {mentionOptions.map((option, idx) => {
-                  const active = idx === activeMentionIdx
-                  return (
-                    <button
-                      key={option.key}
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      data-mention-key={option.key}
-                      data-testid={`lounge-mention-option-${option.key}`}
-                      className={cx(css.mentionOption, active && css.mentionOptionActive)}
-                      onMouseDown={event => {
-                        event.preventDefault()
-                        applyMentionOption(option)
-                      }}
-                      onMouseEnter={() => setActiveMentionIdx(idx)}
-                    >
-                      {option.kind === 'all' ? (
-                        <>
-                          <span className={css.mentionAllIcon} aria-hidden="true">
-                            @
-                          </span>
-                          <span className={css.mentionTextCol}>
-                            <span className={css.mentionName}>{option.label}</span>
-                            <span className={css.mentionSub}>{option.description}</span>
-                          </span>
-                        </>
+            <div className={css.cardContent}>
+              {attachments.length > 0 && (
+                <div className={css.pendingAttachments} data-testid="lounge-pending-attachments">
+                  {attachments.map(att => (
+                    <div key={att.id} className={css.pendingItem}>
+                      {att.kind === 'image' && att.previewUrl ? (
+                        <img
+                          className={css.pendingThumb}
+                          src={att.previewUrl}
+                          alt={t('lounge.stream.attachmentImageAlt', { name: att.name })}
+                        />
                       ) : (
-                        <>
-                          <LoungeAvatarBadge
-                            displayName={option.member.displayName}
-                            avatar={option.member.avatar}
-                            accentColor={option.member.accentColor}
-                          />
-                          <span className={css.mentionTextCol}>
-                            <span className={css.mentionName}>{option.member.displayName}</span>
-                            <span className={css.mentionSlug}>@{option.member.agentId}</span>
-                          </span>
-                        </>
+                        <div className={css.pendingFile}>
+                          <span className={css.pendingFileName}>{att.name}</span>
+                          <span className={css.pendingFileSize}>{formatByteSize(att.sizeBytes)}</span>
+                        </div>
                       )}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
+                      <button
+                        type="button"
+                        className={css.pendingRemoveBtn}
+                        aria-label={t('lounge.composer.removeAttachment', { name: att.name })}
+                        title={t('lounge.composer.removeAttachment', { name: att.name })}
+                        onClick={() => handleRemoveAttachment(att.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
-            {showAllClippedHint && (
-              <div className={css.mentionClippedNote} data-testid="lounge-mention-all-clipped">
-                {t('lounge.composer.mentionAllClippedHint', {
-                  max: room.maxRelayHops,
-                  total: room.members.length,
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        <div className={css.composerCard}>
-          <ApsisBorderBeam active={beamActive} overlayOnly />
-
-          <div className={css.cardContent}>
-            {attachments.length > 0 && (
-              <div className={css.pendingAttachments} data-testid="lounge-pending-attachments">
-                {attachments.map(att => (
-                  <div key={att.id} className={css.pendingItem}>
-                    {att.kind === 'image' && att.previewUrl ? (
-                      <img
-                        className={css.pendingThumb}
-                        src={att.previewUrl}
-                        alt={t('lounge.stream.attachmentImageAlt', { name: att.name })}
-                      />
-                    ) : (
-                      <div className={css.pendingFile}>
-                        <span className={css.pendingFileName}>{att.name}</span>
-                        <span className={css.pendingFileSize}>{formatByteSize(att.sizeBytes)}</span>
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      className={css.pendingRemoveBtn}
-                      aria-label={t('lounge.composer.removeAttachment', { name: att.name })}
-                      title={t('lounge.composer.removeAttachment', { name: att.name })}
-                      onClick={() => handleRemoveAttachment(att.id)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <textarea
-              ref={textareaRef}
-              rows={lineCount}
-              className={css.textarea}
-              value={text}
-              disabled={disabled}
-              placeholder={
-                disabled
-                  ? t('lounge.composer.placeholderDisabled')
-                  : t('lounge.composer.placeholder')
-              }
-              aria-label={t('lounge.composer.placeholder')}
-              data-testid="lounge-composer-input"
-              onCompositionStart={() => {
-                composingRef.current = true
-              }}
-              onCompositionEnd={event => {
-                composingRef.current = false
-                syncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart)
-              }}
-              onChange={event => {
-                const next = event.target.value
-                setText(next)
-                draftStore.setLoungeDraft(room.sessionId, next)
-                if (!composingRef.current) {
-                  syncMentionAtCaret(next, event.target.selectionStart)
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                className={css.textarea}
+                value={text}
+                disabled={disabled}
+                placeholder={
+                  disabled
+                    ? t('lounge.composer.placeholderDisabled')
+                    : t('lounge.composer.placeholder')
                 }
-              }}
-              onSelect={event => {
-                if (!composingRef.current) {
-                  syncMentionAtCaret(
-                    event.currentTarget.value,
-                    event.currentTarget.selectionStart,
-                    true,
-                  )
-                }
-              }}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-            />
+                aria-label={t('lounge.composer.placeholder')}
+                data-testid="lounge-composer-input"
+                onCompositionStart={() => {
+                  composingRef.current = true
+                }}
+                onCompositionEnd={event => {
+                  composingRef.current = false
+                  syncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart)
+                }}
+                onChange={event => {
+                  const next = event.target.value
+                  bumpLoungeDraftRevision(draftStore, room.sessionId)
+                  textRef.current = next
+                  setText(next)
+                  draftStore.setLoungeDraft(room.sessionId, next)
+                  if (!composingRef.current) {
+                    syncMentionAtCaret(next, event.target.selectionStart)
+                  }
+                }}
+                onSelect={event => {
+                  if (!composingRef.current) {
+                    syncMentionAtCaret(
+                      event.currentTarget.value,
+                      event.currentTarget.selectionStart,
+                      true,
+                    )
+                  }
+                }}
+                onBlur={event => {
+                  const related = event.relatedTarget as Node | null
+                  if (
+                    related &&
+                    (composerWrapRef.current?.contains(related) ||
+                      mentionPopoverRef.current?.contains(related))
+                  ) {
+                    return
+                  }
+                  setMentionDismissed(true)
+                }}
+                onKeyDown={handleKeyDown}
+                onPaste={handlePaste}
+              />
 
-            <div className={css.actionBar}>
-              <div className={css.leftActions}>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className={css.hiddenFileInput}
-                  aria-hidden="true"
-                  tabIndex={-1}
-                  onChange={handleFileInputChange}
-                />
-                <button
-                  type="button"
-                  className={css.attachBtn}
-                  disabled={disabled || attachments.length >= LOUNGE_MAX_ATTACHMENTS}
-                  aria-label={t('lounge.composer.attachButton')}
-                  title={t('lounge.composer.attachButton')}
-                  data-testid="lounge-composer-attach-btn"
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <svg
-                    className={css.attachIcon}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
+              <div className={css.actionBar}>
+                <div className={css.leftActions}>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    className={css.hiddenFileInput}
                     aria-hidden="true"
+                    tabIndex={-1}
+                    onChange={handleFileInputChange}
+                  />
+                  <button
+                    type="button"
+                    className={css.attachBtn}
+                    disabled={disabled || attachments.length >= LOUNGE_MAX_ATTACHMENTS}
+                    aria-label={t('lounge.composer.attachButton')}
+                    title={t('lounge.composer.attachButton')}
+                    data-testid="lounge-composer-attach-btn"
+                    onClick={() => fileInputRef.current?.click()}
                   >
-                    <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                  </svg>
-                </button>
+                    <svg
+                      className={css.attachIcon}
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                    </svg>
+                  </button>
 
-                {showAllClippedHint && !mentionOpen && (
-                  <span className={css.inlineClippedNote} data-testid="lounge-inline-all-clipped">
-                    {t('lounge.composer.mentionAllClippedHint', {
-                      max: room.maxRelayHops,
-                      total: room.members.length,
-                    })}
-                  </span>
-                )}
-              </div>
+                  {showAllClippedHint && !mentionOpen && (
+                    <span className={css.inlineClippedNote} data-testid="lounge-inline-all-clipped">
+                      {t('lounge.composer.mentionAllClippedHint', {
+                        max: room.maxRelayHops,
+                        total: room.members.length,
+                      })}
+                    </span>
+                  )}
+                </div>
 
-              <div className={css.rightActions}>
-                {relayActive && canSend && (
-                  <SettingsButton
-                    size="sm"
-                    variant="ghost"
-                    disabled={submitting}
-                    data-testid="lounge-composer-interrupt-btn"
-                    onClick={() => void handleSubmit()}
-                  >
-                    {t('lounge.composer.interrupt')}
-                  </SettingsButton>
-                )}
+                <div className={css.rightActions}>
+                  {relayActive && canSend && (
+                    <SettingsButton
+                      size="sm"
+                      variant="ghost"
+                      disabled={submitting}
+                      title={interruptHint}
+                      ariaLabel={interruptHint}
+                      data-testid="lounge-composer-interrupt-btn"
+                      onClick={() => void handleSubmit()}
+                    >
+                      {t('lounge.composer.interrupt')}
+                    </SettingsButton>
+                  )}
 
-                <ApsisMetalSend
-                  canSend={canSend}
-                  running={relayActive}
-                  mode={relayActive ? 'stop' : 'send'}
-                  disabled={disabled || submitting}
-                  ariaBusy={submitting}
-                  sendLabel={t('lounge.composer.send')}
-                  stopLabel={t('lounge.composer.stop')}
-                  onMouseDown={event => event.preventDefault()}
-                  onSend={() => void handleSubmit()}
-                  onStop={handleStop}
-                />
+                  <ApsisMetalSend
+                    canSend={canSend}
+                    running={relayActive}
+                    mode={relayActive ? 'stop' : 'send'}
+                    disabled={disabled || submitting}
+                    ariaBusy={submitting}
+                    sendLabel={t('lounge.composer.send')}
+                    stopLabel={t('lounge.composer.stop')}
+                    onMouseDown={event => event.preventDefault()}
+                    onSend={() => void handleSubmit()}
+                    onStop={handleStop}
+                  />
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        </ApsisBorderBeam>
       </div>
     </div>
   )

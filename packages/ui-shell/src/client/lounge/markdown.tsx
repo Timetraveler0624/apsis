@@ -30,12 +30,14 @@ export interface LoungeMarkdownClassNames {
   readonly list?: string
   readonly listItem?: string
   readonly hr?: string
+  readonly tableShell?: string
   readonly tableWrap?: string
   readonly table?: string
   readonly th?: string
   readonly td?: string
   readonly inlineCode?: string
   readonly link?: string
+  readonly image?: string
   readonly mention?: string
   readonly mentionAll?: string
   readonly codeBlock?: string
@@ -68,12 +70,29 @@ export interface LoungeMarkdownProps {
 
 export type MarkdownTableAlignment = 'left' | 'center' | 'right' | null
 
+export type MarkdownListItemPart =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'block'; readonly block: MarkdownBlock }
+
+export interface MarkdownListItem {
+  readonly text: string
+  readonly children?: readonly MarkdownBlock[]
+  /** Ordered interleaved parts when continuation text appears after a nested sub-list. */
+  readonly parts?: readonly MarkdownListItemPart[]
+}
+
 export type MarkdownBlock =
   | { readonly type: 'heading'; readonly level: 1 | 2 | 3 | 4; readonly text: string }
   | { readonly type: 'paragraph'; readonly text: string }
   | { readonly type: 'code'; readonly language: string; readonly meta?: string; readonly code: string }
   | { readonly type: 'blockquote'; readonly blocks: readonly MarkdownBlock[] }
-  | { readonly type: 'list'; readonly ordered: boolean; readonly start: number; readonly items: readonly string[] }
+  | {
+      readonly type: 'list'
+      readonly ordered: boolean
+      readonly start: number
+      readonly items: readonly string[]
+      readonly nestedItems?: readonly MarkdownListItem[]
+    }
   | {
       readonly type: 'table'
       readonly headers: readonly string[]
@@ -125,6 +144,21 @@ export function sanitizeMarkdownUrl(rawUrl: string): string | null {
   } catch {
     return null
   }
+}
+
+/**
+ * Strictly validates that an inline markdown image URL is a same-origin relative path
+ * (e.g. `/api/apsis/groups/attachments?...`), preventing implicit third-party outbound requests
+ * (Apsis zero-outbound-traffic privacy redline).
+ */
+export function sanitizeSameOriginImageUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) return null
+  const pathPart = trimmed.split(/[?#]/, 1)[0] ?? ''
+  if (pathPart.split('/').some(seg => seg === '..')) return null
+  return trimmed
 }
 
 interface CompiledMentionCandidate {
@@ -268,7 +302,154 @@ const HR_RE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
 const BLOCKQUOTE_RE = /^[ \t]{0,3}>[ \t]?(.*)$/
 const UNORDERED_LIST_RE = /^[ \t]{0,3}[-*+][ \t]+(.*)$/
 const ORDERED_LIST_RE = /^[ \t]{0,3}(\d{1,6})[.)][ \t]+(.*)$/
+const INDENTED_UL_MARKER_RE = /^[-*+][ \t]+(.*)$/
+const INDENTED_OL_MARKER_RE = /^(\d{1,6})[.)][ \t]+(.*)$/
 const TABLE_ALIGN_CELL_RE = /^:?-{1,}:?$/
+
+function measureIndent(line: string): number {
+  let cols = 0
+  for (let idx = 0; idx < line.length; idx += 1) {
+    const ch = line[idx]
+    if (ch === ' ') {
+      cols += 1
+    } else if (ch === '\t') {
+      cols += 4 - (cols % 4)
+    } else {
+      break
+    }
+  }
+  return cols
+}
+
+function matchListMarkerAtIndent(
+  line: string,
+): { readonly indent: number; readonly ordered: boolean; readonly start: number; readonly text: string } | null {
+  const indent = measureIndent(line)
+  const trimmed = line.trimStart()
+  const ul = INDENTED_UL_MARKER_RE.exec(trimmed)
+  if (ul) {
+    return { indent, ordered: false, start: 1, text: ul[1] ?? '' }
+  }
+  const ol = INDENTED_OL_MARKER_RE.exec(trimmed)
+  if (ol) {
+    return {
+      indent,
+      ordered: true,
+      start: Math.max(1, Number.parseInt(ol[1]!, 10) || 1),
+      text: ol[2] ?? '',
+    }
+  }
+  return null
+}
+
+function parseListBlock(
+  lines: readonly string[],
+  startIndex: number,
+  depth = 0,
+): { readonly block: Extract<MarkdownBlock, { readonly type: 'list' }>; readonly nextIndex: number } {
+  const first = matchListMarkerAtIndent(lines[startIndex] ?? '')!
+  const baseIndent = first.indent
+  const ordered = first.ordered
+  const startNum = first.start
+  const rawItems: Array<{
+    text: string
+    children: MarkdownBlock[]
+    parts: Array<{ kind: 'text'; text: string } | { kind: 'block'; block: MarkdownBlock }>
+    hasInterleavedTextAfterChild: boolean
+  }> = [
+    {
+      text: first.text,
+      children: [],
+      parts: [{ kind: 'text', text: first.text }],
+      hasInterleavedTextAfterChild: false,
+    },
+  ]
+
+  const appendContinuationText = (
+    item: (typeof rawItems)[number],
+    continuation: string,
+  ): void => {
+    item.text = `${item.text}\n${continuation}`
+    if (item.children.length > 0) {
+      item.hasInterleavedTextAfterChild = true
+    }
+    const lastPart = item.parts[item.parts.length - 1]
+    if (lastPart && lastPart.kind === 'text') {
+      lastPart.text = `${lastPart.text}\n${continuation}`
+    } else {
+      item.parts.push({ kind: 'text', text: continuation })
+    }
+  }
+
+  let i = startIndex + 1
+  while (i < lines.length) {
+    const cur = lines[i] ?? ''
+    if (cur.trim().length === 0) break
+
+    const marker = matchListMarkerAtIndent(cur)
+    if (marker) {
+      if (marker.indent < baseIndent) {
+        break
+      }
+      if (marker.indent === baseIndent) {
+        if (marker.ordered !== ordered) break
+        rawItems.push({
+          text: marker.text,
+          children: [],
+          parts: [{ kind: 'text', text: marker.text }],
+          hasInterleavedTextAfterChild: false,
+        })
+        i += 1
+        continue
+      }
+      // Strictly deeper indentation -> nested sub-list belonging to the current item.
+      if (depth < 8) {
+        const nested = parseListBlock(lines, i, depth + 1)
+        const currentItem = rawItems[rawItems.length - 1]!
+        currentItem.children.push(nested.block)
+        currentItem.parts.push({ kind: 'block', block: nested.block })
+        i = nested.nextIndex
+        continue
+      }
+      appendContinuationText(rawItems[rawItems.length - 1]!, cur.trim())
+      i += 1
+      continue
+    }
+
+    const indent = measureIndent(cur)
+    if (indent > baseIndent && !isBlockStarter(cur.trimStart(), lines, i)) {
+      appendContinuationText(rawItems[rawItems.length - 1]!, cur.trim())
+      i += 1
+      continue
+    }
+    break
+  }
+
+  const items = rawItems.map(entry => entry.text)
+  const hasNested = rawItems.some(entry => entry.children.length > 0)
+  const nestedItems: MarkdownListItem[] | undefined = hasNested
+    ? rawItems.map(entry =>
+        entry.children.length > 0
+          ? {
+              text: entry.text,
+              children: entry.children,
+              ...(entry.hasInterleavedTextAfterChild ? { parts: entry.parts } : {}),
+            }
+          : { text: entry.text },
+      )
+    : undefined
+
+  return {
+    block: {
+      type: 'list',
+      ordered,
+      start: ordered ? startNum : 1,
+      items,
+      ...(nestedItems ? { nestedItems } : {}),
+    },
+    nextIndex: i,
+  }
+}
 
 function splitTableRow(line: string): string[] {
   let trimmed = line.trim()
@@ -475,54 +656,11 @@ export function parseMarkdownBlocks(source: string): readonly MarkdownBlock[] {
       }
     }
 
-    // 5. Unordered list
-    const ulMatch = UNORDERED_LIST_RE.exec(line)
-    if (ulMatch) {
-      const items: string[] = [ulMatch[1] ?? '']
-      i += 1
-      while (i < lines.length) {
-        const cur = lines[i] ?? ''
-        if (cur.trim().length === 0) break
-        const nextUl = UNORDERED_LIST_RE.exec(cur)
-        if (nextUl) {
-          items.push(nextUl[1] ?? '')
-          i += 1
-          continue
-        }
-        if (/^[ \t]{2,}/.test(cur) && !isBlockStarter(cur.trimStart())) {
-          items[items.length - 1] = `${items[items.length - 1]}\n${cur.trim()}`
-          i += 1
-          continue
-        }
-        break
-      }
-      blocks.push({ type: 'list', ordered: false, start: 1, items })
-      continue
-    }
-
-    // 6. Ordered list
-    const olMatch = ORDERED_LIST_RE.exec(line)
-    if (olMatch) {
-      const startNum = Math.max(1, Number.parseInt(olMatch[1]!, 10) || 1)
-      const items: string[] = [olMatch[2] ?? '']
-      i += 1
-      while (i < lines.length) {
-        const cur = lines[i] ?? ''
-        if (cur.trim().length === 0) break
-        const nextOl = ORDERED_LIST_RE.exec(cur)
-        if (nextOl) {
-          items.push(nextOl[2] ?? '')
-          i += 1
-          continue
-        }
-        if (/^[ \t]{2,}/.test(cur) && !isBlockStarter(cur.trimStart())) {
-          items[items.length - 1] = `${items[items.length - 1]}\n${cur.trim()}`
-          i += 1
-          continue
-        }
-        break
-      }
-      blocks.push({ type: 'list', ordered: true, start: startNum, items })
+    // 5 & 6. Unordered or Ordered list (true indentation-column nested tree)
+    if (UNORDERED_LIST_RE.test(line) || ORDERED_LIST_RE.test(line)) {
+      const parsed = parseListBlock(lines, i)
+      blocks.push(parsed.block)
+      i = parsed.nextIndex
       continue
     }
 
@@ -744,6 +882,54 @@ function renderInlineNodes(
       }
     }
 
+    // Markdown image ![alt](url):
+    // Only same-origin relative paths (e.g. `/api/apsis/groups/attachments?...`) render inline `<img>`;
+    // external `http(s)://` URLs degrade to a safe external link to preserve Apsis's zero implicit outbound-fetch privacy rule.
+    if (ch === '!' && text[i + 1] === '[') {
+      const closeBracket = findMatchingBracket(text, i + 1)
+      if (closeBracket !== -1 && text[closeBracket + 1] === '(') {
+        const closeParen = findMatchingLinkParen(text, closeBracket + 1)
+        if (closeParen !== -1) {
+          const alt = text.slice(i + 2, closeBracket)
+          const rawSrc = text.slice(closeBracket + 2, closeParen).trim()
+          const sameOriginSrc = sanitizeSameOriginImageUrl(rawSrc)
+          const safeExternalHref = sameOriginSrc ? null : sanitizeMarkdownUrl(rawSrc)
+          flushPlain()
+          const imgKey = `${keyPrefix}-img${String(tokenSeq++)}`
+          if (sameOriginSrc) {
+            out.push(
+              <img
+                key={imgKey}
+                src={sameOriginSrc}
+                alt={alt}
+                loading="lazy"
+                className={ctx.classNames?.image}
+                data-apsis-lounge-md-image="true"
+              />,
+            )
+          } else if (safeExternalHref) {
+            out.push(
+              <a
+                key={imgKey}
+                href={safeExternalHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={ctx.classNames?.link}
+                data-apsis-lounge-link="true"
+                data-apsis-lounge-external-image-link="true"
+              >
+                {alt || safeExternalHref}
+              </a>,
+            )
+          } else if (alt) {
+            out.push(<Fragment key={imgKey}>{alt}</Fragment>)
+          }
+          i = closeParen + 1
+          continue
+        }
+      }
+    }
+
     // Markdown link [label](url)
     if (ch === '[') {
       const closeBracket = findMatchingBracket(text, i)
@@ -913,7 +1099,7 @@ const LoungeCodeBlock = memo(function LoungeCodeBlock({
   classNames,
   t,
 }: LoungeCodeBlockProps): ReactNode {
-  const [copied, setCopied] = useState(false)
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
@@ -925,33 +1111,46 @@ const LoungeCodeBlock = memo(function LoungeCodeBlock({
     }
   }, [])
 
+  const scheduleReset = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current)
+    }
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null
+      setCopyState('idle')
+    }, COPY_FEEDBACK_MS)
+  }, [])
+
   const handleCopy = useCallback(() => {
     const finishCopied = (): void => {
-      setCopied(true)
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current)
-      }
-      timerRef.current = setTimeout(() => {
-        timerRef.current = null
-        setCopied(false)
-      }, COPY_FEEDBACK_MS)
+      setCopyState('copied')
+      scheduleReset()
+    }
+    const finishFailed = (): void => {
+      setCopyState('failed')
+      scheduleReset()
     }
 
     try {
       const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
       if (clipboard && typeof clipboard.writeText === 'function') {
-        void clipboard.writeText(code).then(finishCopied, () => {
-          // Ignore clipboard permission denials in restricted browser contexts.
-        })
+        void clipboard.writeText(code).then(finishCopied, finishFailed)
         return
       }
+      finishFailed()
     } catch {
-      // Ignore unavailable clipboard API.
+      finishFailed()
     }
-  }, [code])
+  }, [code, scheduleReset])
 
   const langLabel = language.trim() || t('lounge.stream.codeBlockLanguageFallback')
   const lineCount = useMemo(() => countCodeLinesFast(code), [code])
+  const copyLabel =
+    copyState === 'copied'
+      ? t('lounge.common.copied')
+      : copyState === 'failed'
+        ? t('lounge.common.copyFailed')
+        : t('lounge.common.copy')
 
   return (
     <div
@@ -967,16 +1166,119 @@ const LoungeCodeBlock = memo(function LoungeCodeBlock({
           type="button"
           className={classNames?.codeCopyBtn}
           data-apsis-lounge-code-copy="true"
-          data-copied={copied ? 'true' : 'false'}
+          data-copied={copyState === 'copied' ? 'true' : 'false'}
+          data-copy-state={copyState}
           onClick={handleCopy}
         >
-          {copied ? t('lounge.common.copied') : t('lounge.common.copy')}
+          {copyLabel}
         </button>
       </div>
       <div className={classNames?.codeContent} data-code-block-content="true">
         <pre>
           <code>{code}</code>
         </pre>
+      </div>
+    </div>
+  )
+})
+
+interface LoungeMarkdownTableProps {
+  readonly headers: readonly string[]
+  readonly alignments: readonly MarkdownTableAlignment[]
+  readonly rows: readonly (readonly string[])[]
+  readonly inlineCtx: InlineRenderContext
+  readonly keyPrefix: string
+}
+
+const LoungeMarkdownTable = memo(function LoungeMarkdownTable({
+  headers,
+  alignments,
+  rows,
+  inlineCtx,
+  keyPrefix,
+}: LoungeMarkdownTableProps): ReactNode {
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const [scrollCue, setScrollCue] = useState<{ readonly left: boolean; readonly right: boolean }>({
+    left: false,
+    right: false,
+  })
+
+  const updateScrollCue = useCallback(() => {
+    const el = wrapRef.current
+    if (!el) return
+    const maxScroll = el.scrollWidth - el.clientWidth
+    const canRight = maxScroll > 2 && el.scrollLeft < maxScroll - 2
+    const canLeft = maxScroll > 2 && el.scrollLeft > 2
+    setScrollCue(prev =>
+      prev.left === canLeft && prev.right === canRight ? prev : { left: canLeft, right: canRight },
+    )
+  }, [])
+
+  useEffect(() => {
+    const el = wrapRef.current
+    if (!el) return
+    updateScrollCue()
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(updateScrollCue)
+      ro.observe(el)
+      return () => ro.disconnect()
+    }
+    return undefined
+  }, [updateScrollCue, headers.length, rows.length])
+
+  return (
+    <div
+      className={inlineCtx.classNames?.tableShell}
+      data-apsis-lounge-table-shell="true"
+      data-scroll-left={scrollCue.left ? 'true' : 'false'}
+      data-scroll-right={scrollCue.right ? 'true' : 'false'}
+    >
+      <div
+        ref={wrapRef}
+        className={inlineCtx.classNames?.tableWrap}
+        data-apsis-lounge-table="true"
+        onScroll={updateScrollCue}
+      >
+        <table className={inlineCtx.classNames?.table}>
+          <thead>
+            <tr>
+              {headers.map((headerText, colIdx) => {
+                const align = alignments[colIdx] ?? null
+                return (
+                  <th
+                    key={`${keyPrefix}-th${String(colIdx)}`}
+                    className={inlineCtx.classNames?.th}
+                    style={align ? { textAlign: align } : undefined}
+                  >
+                    {renderInlineNodes(headerText, inlineCtx, `${keyPrefix}-th${String(colIdx)}`)}
+                  </th>
+                )
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row, rowIdx) => (
+              <tr key={`${keyPrefix}-tr${String(rowIdx)}`}>
+                {row.map((cellText, colIdx) => {
+                  const align = alignments[colIdx] ?? null
+                  return (
+                    <td
+                      key={`${keyPrefix}-td${String(rowIdx)}-${String(colIdx)}`}
+                      className={inlineCtx.classNames?.td}
+                      style={align ? { textAlign: align } : undefined}
+                    >
+                      {renderInlineNodes(
+                        cellText,
+                        inlineCtx,
+                        `${keyPrefix}-td${String(rowIdx)}-${String(colIdx)}`,
+                      )}
+                    </td>
+                  )
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     </div>
   )
@@ -1078,68 +1380,70 @@ function renderBlocks(
         )
       case 'list': {
         const ListTag = block.ordered ? 'ol' : 'ul'
+        const entries: readonly MarkdownListItem[] =
+          block.nestedItems ?? block.items.map(text => ({ text }))
         return (
           <ListTag
             key={key}
             className={inlineCtx.classNames?.list}
             start={block.ordered && block.start !== 1 ? block.start : undefined}
           >
-            {block.items.map((itemText, itemIdx) => (
-              <li key={`${key}-li${String(itemIdx)}`} className={inlineCtx.classNames?.listItem}>
-                {renderInlineNodes(itemText, inlineCtx, `${key}-li${String(itemIdx)}`)}
-              </li>
-            ))}
+            {entries.map((entry, itemIdx) => {
+              const liKey = `${key}-li${String(itemIdx)}`
+              return (
+                <li key={liKey} className={inlineCtx.classNames?.listItem}>
+                  {entry.parts && entry.parts.length > 0 ? (
+                    entry.parts.map((part, partIdx) =>
+                      part.kind === 'text' ? (
+                        <Fragment key={`${liKey}-p${String(partIdx)}`}>
+                          {renderInlineNodes(part.text, inlineCtx, `${liKey}-p${String(partIdx)}`)}
+                        </Fragment>
+                      ) : (
+                        <Fragment key={`${liKey}-b${String(partIdx)}`}>
+                          {renderBlocks(
+                            [part.block],
+                            inlineCtx,
+                            streaming,
+                            t,
+                            `${liKey}-b${String(partIdx)}`,
+                            renderCodeBlock,
+                            counter,
+                          )}
+                        </Fragment>
+                      ),
+                    )
+                  ) : (
+                    <>
+                      {renderInlineNodes(entry.text, inlineCtx, liKey)}
+                      {entry.children &&
+                        entry.children.length > 0 &&
+                        renderBlocks(
+                          entry.children,
+                          inlineCtx,
+                          streaming,
+                          t,
+                          `${liKey}-sub`,
+                          renderCodeBlock,
+                          counter,
+                        )}
+                    </>
+                  )}
+                </li>
+              )
+            })}
           </ListTag>
         )
       }
       case 'table':
         return (
-          <div
+          <LoungeMarkdownTable
             key={key}
-            className={inlineCtx.classNames?.tableWrap}
-            data-apsis-lounge-table="true"
-          >
-            <table className={inlineCtx.classNames?.table}>
-              <thead>
-                <tr>
-                  {block.headers.map((headerText, colIdx) => {
-                    const align = block.alignments[colIdx] ?? null
-                    return (
-                      <th
-                        key={`${key}-th${String(colIdx)}`}
-                        className={inlineCtx.classNames?.th}
-                        style={align ? { textAlign: align } : undefined}
-                      >
-                        {renderInlineNodes(headerText, inlineCtx, `${key}-th${String(colIdx)}`)}
-                      </th>
-                    )
-                  })}
-                </tr>
-              </thead>
-              <tbody>
-                {block.rows.map((row, rowIdx) => (
-                  <tr key={`${key}-tr${String(rowIdx)}`}>
-                    {row.map((cellText, colIdx) => {
-                      const align = block.alignments[colIdx] ?? null
-                      return (
-                        <td
-                          key={`${key}-td${String(rowIdx)}-${String(colIdx)}`}
-                          className={inlineCtx.classNames?.td}
-                          style={align ? { textAlign: align } : undefined}
-                        >
-                          {renderInlineNodes(
-                            cellText,
-                            inlineCtx,
-                            `${key}-td${String(rowIdx)}-${String(colIdx)}`,
-                          )}
-                        </td>
-                      )
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+            headers={block.headers}
+            alignments={block.alignments}
+            rows={block.rows}
+            inlineCtx={inlineCtx}
+            keyPrefix={key}
+          />
         )
       case 'hr':
         return <hr key={key} className={inlineCtx.classNames?.hr} />

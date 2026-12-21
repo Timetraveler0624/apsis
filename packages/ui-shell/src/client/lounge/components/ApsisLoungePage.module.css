@@ -43,6 +43,13 @@
     padding-right: var(--apsis-space-12);
   }
 
+  .bannerActions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    flex-shrink: 0;
+  }
+
   .roomStage {
     position: relative;
     flex: 1 1 auto;
@@ -54,6 +61,8 @@
   }
 
   .relayBarSlot {
+    position: relative;
+    z-index: calc(var(--apsis-z-room) + 1);
     flex: none;
     padding: 0 var(--apsis-gutter-min);
     box-sizing: border-box;

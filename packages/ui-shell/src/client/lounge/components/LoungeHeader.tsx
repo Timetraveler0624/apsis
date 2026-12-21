@@ -1,19 +1,14 @@
 import type { ReactNode } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
-import {
-  ApsisPageCloseButton,
-  SettingsButton,
-} from '../../settings/components/SettingsControls.js'
-import { isRoomRelayActive, type LoungeRoomSummary } from '../types.js'
+import { ApsisPageCloseButton } from '../../settings/components/SettingsControls.js'
+import type { LoungeRoomSummary } from '../types.js'
 import { cx, MemberAvatarStack } from './LoungeShared.js'
 import css from './LoungeHeader.module.css'
 
 export interface LoungeHeaderProps {
   readonly room: LoungeRoomSummary
   readonly drawerOpen: boolean
-  readonly compacting?: boolean
   readonly onToggleDrawer: () => void
-  readonly onRequestCompact?: () => void
   readonly onMinimizeToAtlas?: () => void
   readonly onClose?: () => void
   readonly t: ShellTranslate
@@ -34,6 +29,22 @@ const MINIMIZE_TO_ATLAS_ICON = (
   </svg>
 )
 
+const DRAWER_SETTINGS_ICON = (
+  <svg
+    className={css.settingsIcon}
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <circle cx="8" cy="8" r="2.2" />
+    <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+  </svg>
+)
+
 export function LoungeHeader({
   room,
   drawerOpen,
@@ -42,18 +53,9 @@ export function LoungeHeader({
   onClose,
   t,
 }: LoungeHeaderProps): ReactNode {
-  const relayActive = isRoomRelayActive(room.relay)
   const displayTitle = room.title.trim() || t('lounge.common.untitledRoom')
   const trimmedTopic = room.topic.trim()
 
-  const hopsLabel = t('lounge.header.hopsBadge', {
-    remaining: room.relay.remainingRelayHops,
-    max: room.maxRelayHops,
-  })
-  const hopsTooltip = t('lounge.header.hopsTooltip', {
-    remaining: room.relay.remainingRelayHops,
-    max: room.maxRelayHops,
-  })
   const memoryLabel =
     room.memoryMode === 'incognito'
       ? t('lounge.header.memoryIncognito')
@@ -61,6 +63,7 @@ export function LoungeHeader({
   const memoryTitle = room.memoryModeLocked
     ? `${memoryLabel} · ${t('lounge.header.memoryLocked')}`
     : memoryLabel
+  const membersSettingsTitle = t('lounge.header.membersTrigger', { count: room.members.length })
 
   return (
     <header className={css.header} data-apsis-lounge-header="true">
@@ -80,26 +83,15 @@ export function LoungeHeader({
           type="button"
           className={cx(css.membersTrigger, drawerOpen && css.membersTriggerActive)}
           aria-expanded={drawerOpen}
-          aria-label={t('lounge.header.membersTrigger', { count: room.members.length })}
-          title={t('lounge.header.membersTrigger', { count: room.members.length })}
+          aria-label={membersSettingsTitle}
+          title={membersSettingsTitle}
           data-testid="lounge-header-members-btn"
           onClick={onToggleDrawer}
         >
           <MemberAvatarStack members={room.members} maxVisible={3} />
-          <span className={css.membersCount}>
-            {t('lounge.header.membersTrigger', { count: room.members.length })}
-          </span>
+          <span className={css.membersCount}>{room.members.length}</span>
+          {DRAWER_SETTINGS_ICON}
         </button>
-
-        {relayActive && (
-          <span
-            className={cx(css.metaPill, css.hopsPill)}
-            title={hopsTooltip}
-            data-testid="lounge-header-hops"
-          >
-            {hopsLabel}
-          </span>
-        )}
 
         <span
           className={cx(
@@ -127,18 +119,6 @@ export function LoungeHeader({
             </svg>
           )}
         </span>
-
-        <SettingsButton
-          size="sm"
-          variant="default"
-          className={drawerOpen ? css.settingsBtnActive : undefined}
-          ariaLabel={t('lounge.header.settingsTrigger')}
-          title={t('lounge.header.settingsTrigger')}
-          data-testid="lounge-header-settings-btn"
-          onClick={onToggleDrawer}
-        >
-          {t('lounge.header.settingsTrigger')}
-        </SettingsButton>
 
         {onMinimizeToAtlas && (
           <button

@@ -130,7 +130,7 @@ export function LoungeRelayBar({
             data-testid="lounge-relay-queued"
           >
             <span className={css.queueLabel}>
-              {t('lounge.status.queued', { names: '' }).replace(/[:：]\s*$/, '')}
+              {t('lounge.status.queuedLabel')}
             </span>
             {queuedMembers.map(item => {
               const dotStyle: CSSProperties | undefined = item.accentColor
@@ -146,7 +146,14 @@ export function LoungeRelayBar({
           </div>
         )}
 
-        <span className={css.hopsBadge} data-testid="lounge-relay-hops">
+        <span
+          className={css.hopsBadge}
+          data-testid="lounge-relay-hops"
+          title={t('lounge.header.hopsTooltip', {
+            remaining: relay.remainingRelayHops,
+            max: room.maxRelayHops,
+          })}
+        >
           {t('lounge.header.hopsBadge', {
             remaining: relay.remainingRelayHops,
             max: room.maxRelayHops,

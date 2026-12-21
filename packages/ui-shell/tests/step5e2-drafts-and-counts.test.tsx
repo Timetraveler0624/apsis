@@ -1113,20 +1113,24 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
         dom.container.querySelector(`[data-testid="lounge-room-item-${roomB.sessionId}"]`)!.click()
         await Promise.resolve()
       })
-      const settingsBtn = dom.container.querySelector('[data-testid="lounge-header-settings-btn"]')
+      const settingsBtn =
+        dom.container.querySelector('[data-testid="lounge-header-members-btn"]') ??
+        dom.container.querySelector('[data-testid="lounge-header-settings-btn"]')
       expect(settingsBtn).not.toBeNull()
       await act(async () => {
         settingsBtn!.click()
         await Promise.resolve()
       })
-      const deleteBtn = dom.container.querySelector('[data-testid="lounge-drawer-delete-btn"]')
+      const deleteBtn = dom.doc.body.querySelector('[data-testid="lounge-drawer-delete-btn"]')
       expect(deleteBtn).not.toBeNull()
       await act(async () => {
         deleteBtn!.click()
         await Promise.resolve()
       })
-      const confirmModal = dom.container.querySelector('[data-testid="lounge-delete-confirm-modal"]')
+      expect(dom.container.querySelector('[data-testid="lounge-delete-confirm-modal"]')).toBeNull()
+      const confirmModal = dom.doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')
       expect(confirmModal).not.toBeNull()
+      expect(confirmModal?.closest('[data-apsis-modal-portal="true"]')?.parentNode).toBe(dom.doc.body)
       const confirmButtons = confirmModal!.querySelectorAll('button')
       expect(confirmButtons.length).toBeGreaterThanOrEqual(2)
       const confirmDeleteBtn = confirmButtons[confirmButtons.length - 1]!

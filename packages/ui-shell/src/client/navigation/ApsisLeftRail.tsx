@@ -114,6 +114,8 @@ export interface ApsisLeftRailProps {
   readonly characters: readonly NavigationCharacterItem[]
   /** Whether to show the multi-agent Lounge entry below characters (default `true`). */
   readonly showLounge?: boolean
+  /** Subtle indicator when any Lounge room is actively routing, recalling, thinking, speaking, or compacting. */
+  readonly loungeRunning?: boolean
   /** Whether the session drawer is currently open (used for `aria-expanded` on active character). */
   readonly drawerOpen?: boolean
   /** Dynamically projected host/extension full-page panels (`sidebar.panellist`) shown in the Workshop hover card. */
@@ -250,6 +252,7 @@ export function ApsisLeftRail({
   activeId,
   characters,
   showLounge = true,
+  loungeRunning = false,
   drawerOpen = false,
   workshopPanels,
   activeWorkshopPanelId = null,
@@ -1171,17 +1174,37 @@ export function ApsisLeftRail({
           <button
             ref={setButtonRef('lounge')}
             type="button"
-            className={cx(css.railBtn, activeId === 'lounge' && css.railBtnActive)}
+            className={cx(
+              css.railBtn,
+              activeId === 'lounge' && css.railBtnActive,
+              loungeRunning && css.loungeRunningBtn,
+            )}
             data-apsis-rail-id="lounge"
-            aria-label={t('rail.lounge')}
+            data-lounge-running={loungeRunning ? 'true' : 'false'}
+            aria-label={
+              loungeRunning
+                ? `${t('rail.lounge')} · ${t('home.whosHome.status.busy')}`
+                : t('rail.lounge')
+            }
             aria-current={activeId === 'lounge' ? 'page' : undefined}
-            title={t('rail.lounge')}
+            title={
+              loungeRunning
+                ? `${t('rail.lounge')} · ${t('home.whosHome.status.busy')}`
+                : t('rail.lounge')
+            }
             onClick={() => {
               closeWorkshopCardImmediate()
               onSelectLounge?.()
             }}
           >
             {LOUNGE_ICON}
+            {loungeRunning && (
+              <span
+                className={css.loungeRunningDot}
+                data-apsis-lounge-running-dot="true"
+                aria-hidden="true"
+              />
+            )}
           </button>
         )}
       </div>

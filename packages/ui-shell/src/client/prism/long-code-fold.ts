@@ -190,6 +190,30 @@ export function isSingleChatCodeBlock(blockEl: Element): boolean {
   )
 }
 
+/**
+ * Returns true for `.md-code-block` nodes inside a Lounge group-chat message stream
+ * (excluding document previews and text previews).
+ */
+export function isLoungeChatCodeBlock(blockEl: Element): boolean {
+  if (typeof blockEl.closest !== 'function') return false
+  if (blockEl.closest('[data-document-markdown], [data-textpreview-body]') !== null) {
+    return false
+  }
+  return (
+    blockEl.closest(
+      '[data-apsis-lounge-stream], [data-apsis-lounge-message], [data-apsis-lounge]',
+    ) !== null
+  )
+}
+
+/**
+ * Returns true for `.md-code-block` nodes inside either a single-chat flow or a Lounge
+ * message stream (while keeping document previews and non-Lounge page shells expanded).
+ */
+export function isChatStreamCodeBlock(blockEl: Element): boolean {
+  return isSingleChatCodeBlock(blockEl) || isLoungeChatCodeBlock(blockEl)
+}
+
 export interface LongCodeFoldManagerOptions {
   /** Minimum lines required to attach manual folding. Default: `48`. */
   readonly minLines?: number

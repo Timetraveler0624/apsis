@@ -139,7 +139,7 @@
     font-weight: var(--apsis-weight-medium);
     letter-spacing: var(--apsis-tracking-label);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-faint);
+    color: var(--apsis-text-muted);
   }
 
   .emptyHint {
@@ -156,12 +156,27 @@
     min-width: 0;
   }
 
+  .roomRowWrap {
+    position: relative;
+    min-width: 0;
+  }
+
+  .roomRowWrapArchived {
+    opacity: 0.78;
+  }
+
+  .roomRowWrapArchived:hover,
+  .roomRowWrapArchived:focus-within {
+    opacity: 1;
+  }
+
   .roomItem {
     appearance: none;
     border: 0;
     margin: 0;
     width: 100%;
     padding: var(--apsis-lounge-room-item-pad);
+    padding-right: var(--apsis-space-8);
     border-radius: var(--apsis-radius-sm);
     background: transparent;
     color: var(--apsis-text-dim);
@@ -178,6 +193,7 @@
       box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
+  .roomRowWrap:hover .roomItem,
   .roomItem:hover {
     background: var(--apsis-hover);
     color: var(--apsis-text-strong);
@@ -194,9 +210,74 @@
     color: var(--apsis-text-strong);
   }
 
+  .roomRowWrap:hover .roomItemActive,
   .roomItemActive:hover {
     background: var(--apsis-selected-hover);
     color: var(--apsis-text-strong);
+  }
+
+  .rowMoreBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    position: absolute;
+    top: var(--apsis-space-2);
+    right: var(--apsis-space-1);
+    width: var(--apsis-action-btn);
+    height: var(--apsis-action-btn);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-sm);
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .roomRowWrap:hover .rowMoreBtn,
+  .roomRowWrap:focus-within .rowMoreBtn,
+  .roomRowWrapMenuOpen .rowMoreBtn {
+    opacity: 1;
+  }
+
+  .rowMoreBtn:hover {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .rowMoreBtn:focus-visible {
+    opacity: 1;
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .renameWrap {
+    padding: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: var(--apsis-settings-input-ring-focus);
+  }
+
+  .renameInput {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    background: transparent;
+    color: var(--apsis-text-strong);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    outline: none;
   }
 
   .roomTopRow {
@@ -293,10 +374,125 @@
     color: var(--apsis-text-dim);
   }
 
-  .stateTagIndexed {
-    background: var(--apsis-fill-1);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    color: var(--apsis-text-faint);
+  /* ── Collapsible Archived Rooms Section ── */
+  .archivedSection {
+    margin-top: var(--apsis-space-3);
+    padding-top: var(--apsis-space-2);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .archivedToggle {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .archivedToggle:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .archivedToggle:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .archivedChevron {
+    display: inline-block;
+    transition: transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .archivedChevronOpen {
+    transform: rotate(90deg);
+  }
+
+  /* ── Crystal-Glass Room Quick Action Menu (Portaled) ── */
+  .actionMenu {
+    position: fixed;
+    z-index: var(--apsis-z-popover);
+    min-width: var(--apsis-artifact-menu-min-w);
+    padding: var(--apsis-space-1);
+    border-radius: var(--apsis-radius-popover);
+    background: var(--apsis-lounge-overlay-fill);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-shadow-float);
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    font-family: var(--apsis-font-sans);
+    box-sizing: border-box;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .actionMenu {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  .actionMenuItem {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-popover-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .actionMenuItem:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .actionMenuItem:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .actionMenuItemDanger {
+    color: var(--apsis-banner-danger-text);
+  }
+
+  .actionMenuItemDanger:hover:not(:disabled) {
+    background: var(--apsis-danger-fill);
+    color: var(--apsis-banner-danger-text);
+  }
+
+  @media (hover: none) {
+    .rowMoreBtn {
+      opacity: 1;
+    }
   }
 
   @keyframes loungePulse {

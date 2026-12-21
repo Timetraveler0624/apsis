@@ -610,7 +610,7 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             abortActiveStream: true,
           })
 
-          await page.locator('[data-testid="lounge-header-settings-btn"]').click()
+          await page.locator('[data-testid="lounge-header-members-btn"]').click()
           await page.locator('[data-testid="lounge-room-drawer"]').waitFor({
             state: 'visible',
             timeout: 10_000,
@@ -637,6 +637,7 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
           await page.locator('[data-testid="lounge-create-name-input"]').fill('Persona Lounge Room')
           await page.locator('[data-testid="lounge-create-member-e2e-arch"]').click()
           await page.locator('[data-testid="lounge-create-member-e2e-res"]').click()
+          await page.locator('[data-testid="lounge-create-more-toggle"]').click()
           await page
             .locator('[data-testid="lounge-create-user-persona-select"]')
             .selectOption('e2e-reviewer')
@@ -653,7 +654,7 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
           // Verify single-line LoungeHeader + rightmost top-right `lounge-page-close` at 1360x860
           const headerMetrics = await page.evaluate(() => {
             const header = document.querySelector('[data-apsis-lounge-header="true"]')
-            const settingsBtn = header?.querySelector('[data-testid="lounge-header-settings-btn"]')
+            const settingsBtn = header?.querySelector('[data-testid="lounge-header-members-btn"]')
             const closeBtn = header?.querySelector('[data-testid="lounge-page-close"]')
             if (!header || !settingsBtn || !closeBtn) return null
             const hr = header.getBoundingClientRect()
@@ -672,7 +673,7 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
           expect(headerMetrics!.verticalDelta).toBeLessThanOrEqual(4)
 
           // Verify room drawer preserves selected User Persona
-          await page.locator('[data-testid="lounge-header-settings-btn"]').click()
+          await page.locator('[data-testid="lounge-header-members-btn"]').click()
           await page.locator('[data-testid="lounge-room-drawer"]').waitFor({
             state: 'visible',
             timeout: 10_000,

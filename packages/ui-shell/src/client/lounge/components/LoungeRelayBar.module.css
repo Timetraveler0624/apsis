@@ -51,7 +51,7 @@
 
   .queueLabel {
     font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-faint);
+    color: var(--apsis-text-muted);
     line-height: 1;
   }
 

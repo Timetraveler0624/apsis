@@ -1997,7 +1997,8 @@ describe('MemoryDefaultsSection — Open Memory & Profiles jump button', () => {
 
 describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Delete Confirm', () => {
   it('renders saved personas, sets/clears global default, creates/edits personas, and deletes with confirmation modal', async () => {
-    await withMountedDom(async ({ container, root, changeInputValue, dispatchWindowKeyDown }) => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue, dispatchWindowKeyDown }) => {
+      container.setAttribute('data-apsis-theme', 'night')
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
       const onClose = vi.fn()
       const createSpy = vi.spyOn(adapter.profiles, 'createUserPersona')
@@ -2112,22 +2113,28 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
         container.querySelector('[data-testid="user-persona-card-field-reviewer"]')?.textContent,
       ).toContain('Lead Reviewer')
 
-      // Delete persona -> opens MemoryConfirmModal; Escape closes modal first without closing page
+      // Delete persona -> opens portaled MemoryConfirmModal mounted on document.body; Escape closes modal first without closing page
       act(() => {
         container.querySelector('[data-testid="user-persona-delete-field-reviewer"]')!.click()
       })
-      expect(container.querySelector('[data-testid="user-persona-delete-modal"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="user-persona-delete-modal"]')).toBeNull()
+      const firstDeleteModal = doc.body.querySelector('[data-testid="user-persona-delete-modal"]')
+      expect(firstDeleteModal).not.toBeNull()
+      const portalBackdrop = firstDeleteModal?.closest('[data-apsis-modal-portal="true"]')
+      expect(portalBackdrop).not.toBeNull()
+      expect(portalBackdrop?.parentNode).toBe(doc.body)
+      expect(portalBackdrop?.getAttribute('data-apsis-theme')).toBe('night')
       act(() => {
         dispatchWindowKeyDown({ key: 'Escape' })
       })
-      expect(container.querySelector('[data-testid="user-persona-delete-modal"]')).toBeNull()
+      expect(doc.body.querySelector('[data-testid="user-persona-delete-modal"]')).toBeNull()
       expect(onClose).not.toHaveBeenCalled()
 
       // Re-open delete modal and confirm deletion
       act(() => {
         container.querySelector('[data-testid="user-persona-delete-field-reviewer"]')!.click()
       })
-      const deleteModal = container.querySelector('[data-testid="user-persona-delete-modal"]')!
+      const deleteModal = doc.body.querySelector('[data-testid="user-persona-delete-modal"]')!
       const confirmDeleteBtn = deleteModal
         .querySelectorAll('button')
         .find(b => b.textContent === tEn('memoryPage.identities.delete'))!
@@ -2136,6 +2143,7 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
         await flushMicrotasks()
       })
       expect(deleteSpy).toHaveBeenCalledWith('field-reviewer')
+      expect(doc.body.querySelector('[data-testid="user-persona-delete-modal"]')).toBeNull()
       expect(container.querySelector('[data-testid="user-persona-card-field-reviewer"]')).toBeNull()
     })
   })
@@ -2740,7 +2748,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
 
   it('M5 regressions: unsaved-change leave modal, fresh 0-item memory clean state, passersby filter, and empty identity quick CTA', async () => {
     // 1. Unsaved changes in AgentProfileTab prompt confirm modal before switching partners or closing
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
       const onClose = vi.fn()
 
@@ -2761,12 +2769,14 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
         changeInputValue(nameInput, 'Default Unsaved')
       })
 
-      // Attempting to switch to Nova intercepts with unsaved modal
+      // Attempting to switch to Nova intercepts with portaled unsaved modal on document.body
       act(() => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
       })
-      const modal = container.querySelector('[data-testid="memory-page-unsaved-modal"]')
+      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
+      const modal = doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')
       expect(modal).not.toBeNull()
+      expect(modal?.closest('[data-apsis-modal-portal="true"]')?.parentNode).toBe(doc.body)
 
       // Stay keeps us on Default with unsaved draft intact
       const stayBtn = modal!
@@ -2775,7 +2785,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       act(() => {
         stayBtn.click()
       })
-      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
+      expect(doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
       expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
         'Default Assistant',
       )
@@ -2784,7 +2794,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       act(() => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
       })
-      const discardBtn = container
+      const discardBtn = doc.body
         .querySelector('[data-testid="memory-page-unsaved-modal"]')!
         .querySelectorAll('button')
         .find(b => b.textContent === tZh('memoryPage.common.unsavedDiscard'))!
@@ -2850,7 +2860,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
     })
 
     // 3. M5 Codex regressions: deep-link respects unsaved modal (#6) & unlink clears residual external path (#8)
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
       const deepLink = createDeepLinkSubject()
       const linkSpy = vi.spyOn(adapter.profiles, 'linkExternalPersona')
@@ -2882,11 +2892,13 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
         deepLink.push({ target: { agentId: 'nova', tab: 'memories' }, seq: 1 })
         await flushMicrotasks()
       })
-      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
+      const deepLinkModal = doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')
+      expect(deepLinkModal).not.toBeNull()
+      expect(deepLinkModal?.closest('[data-apsis-modal-portal="true"]')?.parentNode).toBe(doc.body)
 
       // Stay and save -> updateProfile succeeds without triggering linkExternalPersona
-      const stayBtn = container
-        .querySelector('[data-testid="memory-page-unsaved-modal"]')!
+      const stayBtn = deepLinkModal!
         .querySelectorAll('button')
         .find(b => b.textContent === tZh('memoryPage.common.unsavedStay'))!
       act(() => {

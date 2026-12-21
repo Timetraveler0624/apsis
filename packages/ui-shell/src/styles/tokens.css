@@ -857,10 +857,8 @@
   --apsis-lounge-user-ring:          inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 26%, var(--apsis-line-1));
   --apsis-lounge-mention-pill-fill:  color-mix(in srgb, var(--apsis-p-link) 16%, transparent);
   --apsis-lounge-mention-pill-ink:   var(--apsis-link);
-  --apsis-lounge-mention-pill-ring:  inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-link) 32%, transparent);
   --apsis-lounge-mention-all-fill:   color-mix(in srgb, var(--apsis-p-warm) 18%, transparent);
   --apsis-lounge-mention-all-ink:    var(--apsis-warm);
-  --apsis-lounge-mention-all-ring:   inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 36%, transparent);
   --apsis-lounge-compaction-line:    var(--apsis-line-2);
   --apsis-lounge-compaction-fill:    var(--apsis-fill-1);
   --apsis-lounge-compaction-ring:    inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
@@ -878,11 +876,10 @@
   --apsis-lounge-tooltip-bg:         var(--apsis-surface-2);
   --apsis-lounge-tooltip-pad:        8px 10px;
   --apsis-lounge-tooltip-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
-  --apsis-lounge-overlay-fill:       color-mix(in srgb, var(--apsis-surface-1) 95%, var(--apsis-canvas) 5%);
-  --apsis-lounge-overlay-filter:     blur(24px) saturate(1.25);
+  --apsis-lounge-overlay-fill:       color-mix(in srgb, var(--apsis-surface-2) 78%, transparent);
+  --apsis-lounge-overlay-filter:     blur(20px) saturate(1.35);
   --apsis-lounge-exp-fill:           var(--apsis-fill-2);
   --apsis-lounge-exp-ink:            var(--apsis-text-muted);
-  --apsis-lounge-exp-ring:           inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   --apsis-lounge-help-btn:           18px;
   --apsis-lounge-quote-border-w:     2px;
   --apsis-lounge-md-list-indent:     20px;

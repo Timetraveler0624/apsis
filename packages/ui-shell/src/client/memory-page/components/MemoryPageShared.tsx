@@ -9,6 +9,7 @@ import {
   type ReactNode,
   type TextareaHTMLAttributes,
 } from 'react'
+import { createPortal } from 'react-dom'
 import {
   createShellTranslator,
   type ApsisShellLocaleKey,
@@ -389,6 +390,26 @@ export interface MemoryConfirmModalProps {
   readonly 'data-testid'?: string
 }
 
+function resolveActiveApsisTheme(anchorEl: Element | null): string {
+  const fromAncestor = anchorEl
+    ?.closest?.('[data-apsis-theme]')
+    ?.getAttribute?.('data-apsis-theme')
+    ?.trim()
+  if (fromAncestor) return fromAncestor
+  if (typeof document !== 'undefined') {
+    const fromRoot = document.documentElement?.getAttribute?.('data-apsis-theme')?.trim()
+    if (fromRoot) return fromRoot
+    const fromBody = document.body?.getAttribute?.('data-apsis-theme')?.trim()
+    if (fromBody) return fromBody
+    const fromAny = document
+      .querySelector?.('[data-apsis-theme]')
+      ?.getAttribute?.('data-apsis-theme')
+      ?.trim()
+    if (fromAny) return fromAny
+  }
+  return 'nord'
+}
+
 export function MemoryConfirmModal({
   open,
   title,
@@ -410,12 +431,15 @@ export function MemoryConfirmModal({
   const titleId = useId()
   const descId = useId()
   const inputId = useId()
+  const anchorRef = useRef<HTMLSpanElement | null>(null)
   const panelRef = useRef<HTMLDivElement | null>(null)
   const onCancelRef = useRef(onCancel)
   onCancelRef.current = onCancel
+  const [portalTheme, setPortalTheme] = useState<string>(() => resolveActiveApsisTheme(null))
 
   useEffect(() => {
     if (!open) return
+    setPortalTheme(resolveActiveApsisTheme(anchorRef.current))
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape' && !busy) {
         event.stopPropagation()
@@ -431,9 +455,12 @@ export function MemoryConfirmModal({
 
   if (!open) return null
 
-  return (
+  const resolvedTheme = resolveActiveApsisTheme(anchorRef.current) || portalTheme
+  const modalNode = (
     <div
       className={css.modalBackdrop}
+      data-apsis-theme={resolvedTheme}
+      data-apsis-modal-portal="true"
       onClick={event => {
         if (event.target === event.currentTarget && !busy) {
           onCancel()
@@ -493,6 +520,15 @@ export function MemoryConfirmModal({
         </div>
       </div>
     </div>
+  )
+
+  return (
+    <>
+      <span ref={anchorRef} hidden aria-hidden="true" />
+      {typeof document !== 'undefined' && document.body
+        ? createPortal(modalNode, document.body)
+        : modalNode}
+    </>
   )
 }
 

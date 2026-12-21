@@ -745,8 +745,8 @@
     padding: var(--apsis-lounge-tooltip-pad);
     border-radius: var(--apsis-radius-sm);
     background: var(--apsis-lounge-overlay-fill);
-    backdrop-filter: var(--apsis-lounge-overlay-filter);
     -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
     box-shadow:
       var(--apsis-lounge-tooltip-ring),
       var(--apsis-shadow-float);

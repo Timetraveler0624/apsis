@@ -100,6 +100,20 @@
 
   .membersCount {
     font-variant-numeric: tabular-nums;
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .settingsIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    flex: none;
+    color: var(--apsis-text-muted);
+    transition: color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .membersTrigger:hover .settingsIcon,
+  .membersTriggerActive .settingsIcon {
+    color: var(--apsis-text-strong);
   }
 
   .metaPill {
@@ -117,13 +131,6 @@
     white-space: nowrap;
   }
 
-  .hopsPill {
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
-    color: var(--apsis-text-dim);
-    font-variant-numeric: tabular-nums;
-  }
-
   .memoryReadonly {
     background: var(--apsis-fill-2);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
@@ -134,12 +141,6 @@
     background: var(--apsis-fill-2);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
     color: var(--apsis-text-dim);
-  }
-
-  .settingsBtnActive {
-    background: var(--apsis-selected);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
-    color: var(--apsis-text-strong);
   }
 
   .lockIcon {

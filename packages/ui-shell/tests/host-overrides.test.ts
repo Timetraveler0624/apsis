@@ -898,14 +898,32 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'overflow-wrap': 'anywhere',
     })
 
-    // Sticky code block banners sit below the soft top scroll fade so mask never dims them (`P2-08`),
-    // while excluding Apsis's bottom frosted fold bar (`[data-apsis-code-fold-bar]`).
+    // Sticky code block banner wrapper in single-chat sits below the soft top scroll fade (`P2-08`),
+    // while strictly excluding Apsis's bottom fold bar (`[data-apsis-code-fold-bar]`) AND direct-child
+    // Lounge code headers (`[data-code-block-banner]`) so Lounge sticky headers never turn transparent
+    // or float down into scrolled code lines (UX-5).
     expect(
       getDeclMap(
-        '[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content]):not([data-apsis-code-fold-bar])',
+        '[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content]):not([data-apsis-code-fold-bar]):not([data-code-block-banner])',
       ),
     ).toMatchObject({
       top: 'var(--apsis-scroll-top-fade)',
+      background: 'transparent',
+    })
+    expect(
+      findRule(
+        '[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content]):not([data-apsis-code-fold-bar])',
+      ),
+    ).toBeUndefined()
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] .md-code-block[data-apsis-lounge-code-block='true'] [data-code-block-banner]",
+      ),
+    ).toMatchObject({
+      top: '0',
+      'z-index': 'calc(var(--apsis-z-room) + 1)',
+      background: 'color-mix(in srgb, var(--apsis-surface-1) 88%, var(--apsis-canvas) 12%)',
+      'backdrop-filter': 'none',
     })
 
     // Long-session containment & offscreen skipping for 100+ step process timelines & long thinking blocks

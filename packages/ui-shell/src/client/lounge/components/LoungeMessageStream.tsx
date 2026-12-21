@@ -11,7 +11,7 @@ import type { ShellTranslate } from '../../i18n.js'
 import { attachLongCodeFoldManager } from '../../prism/long-code-fold.js'
 import { SettingsButton } from '../../settings/components/SettingsControls.js'
 import type { LoungeMentionTarget } from '../markdown.js'
-import type { LoungeRoomSummary, LoungeRoomTimelineState } from '../types.js'
+import { isRoomRelayActive, type LoungeMessage, type LoungeRoomSummary, type LoungeRoomTimelineState } from '../types.js'
 import { LoungeLiveDraftItem, LoungeMessageItem } from './LoungeMessageItem.js'
 import type { ImageLightboxTarget } from './LoungeShared.js'
 import css from './LoungeMessageStream.module.css'
@@ -23,7 +23,9 @@ export interface LoungeMessageStreamProps {
   readonly room: LoungeRoomSummary
   readonly timeline: LoungeRoomTimelineState | undefined
   readonly humanDisplayName?: string
+  readonly pendingRetryIds?: ReadonlySet<string>
   readonly onLoadEarlier: () => void
+  readonly onRetryMessage?: (message: LoungeMessage) => void
   readonly onPreviewImage?: (target: ImageLightboxTarget) => void
   readonly t: ShellTranslate
 }
@@ -32,7 +34,9 @@ export function LoungeMessageStream({
   room,
   timeline,
   humanDisplayName,
+  pendingRetryIds,
   onLoadEarlier,
+  onRetryMessage,
   onPreviewImage,
   t,
 }: LoungeMessageStreamProps): ReactNode {
@@ -47,6 +51,7 @@ export function LoungeMessageStream({
   const loading = timeline?.loading ?? false
   const loadingOlder = timeline?.loadingOlder ?? false
   const hasMore = timeline?.hasMore ?? false
+  const relayActive = isRoomRelayActive(room.relay)
 
   const mentionTargets = useMemo<readonly LoungeMentionTarget[]>(
     () =>
@@ -57,6 +62,15 @@ export function LoungeMessageStream({
       })),
     [room.members],
   )
+
+  const retriedMessageIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const msg of messages) {
+      const targetId = msg.speaker?.retryOfMessageId?.trim()
+      if (targetId) ids.add(targetId)
+    }
+    return ids
+  }, [messages])
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     const el = scrollRef.current
@@ -128,7 +142,11 @@ export function LoungeMessageStream({
     if (typeof el.closest === 'function' && el.closest('[data-apsis-root-shell]') !== null) {
       return
     }
-    const controller = attachLongCodeFoldManager(el, { scrollContainer: el, t })
+    const controller = attachLongCodeFoldManager(el, {
+      scrollContainer: el,
+      defaultFolded: true,
+      t,
+    })
     return () => {
       controller.dispose()
     }
@@ -188,6 +206,10 @@ export function LoungeMessageStream({
                   message={message}
                   mentionTargets={mentionTargets}
                   humanDisplayName={humanDisplayName}
+                  relayActive={relayActive}
+                  retrying={Boolean(pendingRetryIds?.has(message.id))}
+                  retried={retriedMessageIds.has(message.id)}
+                  onRetryMessage={onRetryMessage}
                   onPreviewImage={onPreviewImage}
                   t={t}
                 />

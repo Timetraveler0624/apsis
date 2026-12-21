@@ -1388,6 +1388,16 @@ export interface ApsisGroupSessionViewLike {
   readonly speakerByMessageId?: Readonly<Record<string, ApsisGroupSpeakerAttributionLike>>
   readonly speakerAttributionCount?: number
   readonly speakersTruncated?: boolean
+  readonly contextUsage?: {
+    readonly estimatedTokens: number
+    readonly contextWindow: number | null
+    readonly systemTokens?: number
+    readonly messageTokens?: number
+    readonly surfaceMessageCount?: number
+    readonly canCompact?: boolean
+    readonly usedTokens?: number
+    readonly percent?: number
+  }
   readonly createdAt?: string
   readonly updatedAt?: string
 }
@@ -1401,6 +1411,8 @@ export interface ApsisGroupChatSnapshotLike {
   readonly enablePerTurnMemoryRecall?: boolean
   readonly sharePublicFactsInGroup?: boolean
   readonly memoryConnected?: boolean
+  readonly persistenceConnected?: boolean
+  readonly autoCompactionThresholdRatio?: number
   /** True once the group-chat service has completed its initial cold-room persistence index scan. */
   readonly indexReady?: boolean
   readonly groups?: readonly ApsisGroupSessionViewLike[]

@@ -7,6 +7,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
+import { createPortal } from 'react-dom'
 import {
   getLoungeArchiveBridgeSnapshot,
   isLoungeRoomArchived,
@@ -38,6 +39,7 @@ import {
   type LoungeRoomSummary,
   type LoungeRosterUpdateInput,
 } from '../types.js'
+import type { LoungeRightbarBridge } from '../lounge-rightbar-bridge.js'
 import { LoungeComposer } from './LoungeComposer.js'
 import { LoungeCreateView } from './LoungeCreateView.js'
 import { LoungeHeader } from './LoungeHeader.js'
@@ -121,6 +123,10 @@ export interface ApsisLoungePageProps {
   readonly onArchiveRoom?: (sessionId: string) => Promise<void>
   readonly onUnarchiveRoom?: (sessionId: string) => Promise<void>
   readonly onClose?: () => void
+  /** When true (unified Focus single-chat shell mode), omits the legacy internal `LoungeRoomList` sidebar because rooms live in `ApsisSessionDrawer`. */
+  readonly hideRoomList?: boolean
+  /** Optional host Rightbar bridge: when supplied, projects Lounge room settings directly into `ApsisShellFrame`'s standard crystal-glass Rightbar. */
+  readonly rightbarBridge?: LoungeRightbarBridge
   readonly initialDrawerOpen?: boolean
   readonly initialCreateMode?: boolean
   readonly initialMentionOpen?: boolean
@@ -140,6 +146,8 @@ export function ApsisLoungePage({
   onArchiveRoom: explicitArchiveRoom,
   onUnarchiveRoom: explicitUnarchiveRoom,
   onClose,
+  hideRoomList = false,
+  rightbarBridge,
   initialDrawerOpen = false,
   initialCreateMode = false,
   initialMentionOpen = false,
@@ -186,6 +194,7 @@ export function ApsisLoungePage({
   const [drawerOpen, setDrawerOpen] = useState<boolean>(
     Boolean(initialDrawerOpen || (initialHideIdentityModalOpen && !initialCreateMode)),
   )
+  const [drawerCloseRequestSeq, setDrawerCloseRequestSeq] = useState(0)
   const [drawerDirty, setDrawerDirty] = useState(false)
   const [pendingNavAction, setPendingNavAction] = useState<PendingNavigationAction | null>(null)
   const [pendingRenameRoomId, setPendingRenameRoomId] = useState<string | null>(null)
@@ -356,14 +365,14 @@ export function ApsisLoungePage({
 
     if (compactTargetRoom) {
       const targetNorm = normalizeApsisSessionId(compactTargetRoom.sessionId)
-      if (!authoritativeRooms || !roomNorms.has(targetNorm) || targetNorm !== activeNorm) {
+      if ((authoritativeRooms && !roomNorms.has(targetNorm)) || (activeNorm && targetNorm !== activeNorm)) {
         setCompactTargetRoom(null)
         setCompactModalError(null)
       }
     }
     if (deleteTargetRoom) {
       const delNorm = normalizeApsisSessionId(deleteTargetRoom.sessionId)
-      if (!authoritativeRooms || !roomNorms.has(delNorm)) {
+      if (authoritativeRooms && !roomNorms.has(delNorm)) {
         setDeleteTargetRoom(null)
         setDeleteModalError(null)
       }
@@ -1314,32 +1323,113 @@ export function ApsisLoungePage({
 
   const showFloatingClose = Boolean(onClose) && workspaceView !== 'room'
 
+  // Forward host Rightbar outside-click / Esc close requests cleanly: close immediately when clean,
+  // or ask `LoungeRoomDrawer` to show its unsaved-changes discard prompt when dirty.
+  useEffect(() => {
+    if (!rightbarBridge) return
+    return rightbarBridge.subscribeCloseRequest(() => {
+      if (!drawerOpenRef.current) return
+      if (!drawerDirtyRef.current || workspaceView !== 'room' || !activeRoomIdRef.current) {
+        setPendingNavAction(null)
+        drawerOwnerRoomNormRef.current = ''
+        drawerOpenRef.current = false
+        setDrawerOpen(false)
+        return
+      }
+      setDrawerCloseRequestSeq(seq => seq + 1)
+    })
+  }, [rightbarBridge, workspaceView])
+
+  const roomSettingsElement =
+    workspaceView === 'room' && activeRoom ? (
+      <LoungeRoomDrawer
+        key={`drawer:${activeRoom.sessionId}`}
+        open={drawerOpen}
+        embeddedInRightbar={Boolean(rightbarBridge)}
+        closeRequestSeq={drawerCloseRequestSeq}
+        room={activeRoom}
+        availableProfiles={snapshot.availableProfiles}
+        anchorRef={workspaceRef}
+        userPersonas={snapshot.userPersonas}
+        defaultUserPersonaId={snapshot.defaultUserPersonaId}
+        humanDisplayName={snapshot.humanDisplayName}
+        saving={savingDrawer}
+        savingHideHuman={savingHideHuman}
+        compacting={compacting}
+        hasTopModalOpen={
+          compactTargetRoom !== null || deleteTargetRoom !== null || lightboxTarget !== null
+        }
+        initialHideIdentityModalOpen={initialHideIdentityModalOpen}
+        externalDiscardPrompt={pendingNavAction !== null}
+        onDirtyChange={handleDrawerDirtyChange}
+        onConfirmExternalDiscard={handleConfirmExternalDiscard}
+        onCancelExternalDiscard={handleCancelExternalDiscard}
+        onClose={() => {
+          setPendingNavAction(null)
+          drawerOwnerRoomNormRef.current = ''
+          drawerOpenRef.current = false
+          setDrawerOpen(false)
+        }}
+        onSave={handleSaveDrawer}
+        onToggleHideHumanIdentity={handleToggleHideHumanIdentity}
+        onRequestCompact={handleOpenCompactModal}
+        onRequestDelete={() => handleOpenDeleteModal(activeRoom)}
+        onOpenUserPersonas={onOpenUserPersonas ? handleRequestOpenUserPersonas : undefined}
+        t={t}
+      />
+    ) : null
+
+  const rightbarPortalHost = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => (rightbarBridge ? rightbarBridge.state.subscribe(listener) : NOOP_SUB()),
+      [rightbarBridge],
+    ),
+    () => (rightbarBridge ? rightbarBridge.state.getSnapshot().portalHost : null),
+    () => (rightbarBridge ? rightbarBridge.state.getSnapshot().portalHost : null),
+  )
+
+  const openInRightbar = Boolean(rightbarBridge && drawerOpen && workspaceView === 'room' && activeRoom)
+
+  useEffect(() => {
+    if (!rightbarBridge) return
+    rightbarBridge.setOpen(openInRightbar)
+  }, [rightbarBridge, openInRightbar])
+
+  useEffect(() => {
+    if (!rightbarBridge) return
+    return () => {
+      rightbarBridge.reset()
+    }
+  }, [rightbarBridge])
+
   return (
     <div
-      className={cx(css.pageShell, className)}
+      className={cx(css.pageShell, hideRoomList && css.pageShellSingleCol, className)}
       data-apsis-lounge-page="true"
       data-lounge-available={snapshot.available ? 'true' : 'false'}
       data-lounge-view={workspaceView}
     >
-      <LoungeRoomList
-        rooms={snapshot.rooms}
-        activeRoomId={activeRoom?.sessionId ?? null}
-        createMode={createMode}
-        openingRoomId={openingRoomId}
-        available={snapshot.available}
-        draftRoomIds={draftSnapshot.loungeDraftIds}
-        archivedSessionIds={archivedSessionIds}
-        onSelectRoom={requestSelectRoom}
-        onStartCreate={handleStartCreate}
-        onBeforeStartRename={handleBeforeStartRename}
-        pendingRenameRoomId={pendingRenameRoomId}
-        onConsumePendingRename={() => setPendingRenameRoomId(null)}
-        onRenameRoom={handleRenameRoom}
-        onArchiveRoom={archiveRoomFn ? handleArchiveRoom : undefined}
-        onUnarchiveRoom={unarchiveRoomFn ? handleUnarchiveRoom : undefined}
-        onDeleteRoom={room => handleOpenDeleteModal(room)}
-        t={t}
-      />
+      {!hideRoomList && (
+        <LoungeRoomList
+          rooms={snapshot.rooms}
+          activeRoomId={activeRoom?.sessionId ?? null}
+          createMode={createMode}
+          openingRoomId={openingRoomId}
+          available={snapshot.available}
+          draftRoomIds={draftSnapshot.loungeDraftIds}
+          archivedSessionIds={archivedSessionIds}
+          onSelectRoom={requestSelectRoom}
+          onStartCreate={handleStartCreate}
+          onBeforeStartRename={handleBeforeStartRename}
+          pendingRenameRoomId={pendingRenameRoomId}
+          onConsumePendingRename={() => setPendingRenameRoomId(null)}
+          onRenameRoom={handleRenameRoom}
+          onArchiveRoom={archiveRoomFn ? handleArchiveRoom : undefined}
+          onUnarchiveRoom={unarchiveRoomFn ? handleUnarchiveRoom : undefined}
+          onDeleteRoom={room => handleOpenDeleteModal(room)}
+          t={t}
+        />
+      )}
 
       <main ref={workspaceRef} className={css.workspace}>
         {showFloatingClose && onClose && (
@@ -1531,39 +1621,11 @@ export function ApsisLoungePage({
               t={t}
             />
 
-            <LoungeRoomDrawer
-              key={`drawer:${activeRoom.sessionId}`}
-              open={drawerOpen}
-              room={activeRoom}
-              availableProfiles={snapshot.availableProfiles}
-              anchorRef={workspaceRef}
-              userPersonas={snapshot.userPersonas}
-              defaultUserPersonaId={snapshot.defaultUserPersonaId}
-              humanDisplayName={snapshot.humanDisplayName}
-              saving={savingDrawer}
-              savingHideHuman={savingHideHuman}
-              compacting={compacting}
-              hasTopModalOpen={
-                compactTargetRoom !== null || deleteTargetRoom !== null || lightboxTarget !== null
-              }
-              initialHideIdentityModalOpen={initialHideIdentityModalOpen}
-              externalDiscardPrompt={pendingNavAction !== null}
-              onDirtyChange={handleDrawerDirtyChange}
-              onConfirmExternalDiscard={handleConfirmExternalDiscard}
-              onCancelExternalDiscard={handleCancelExternalDiscard}
-              onClose={() => {
-                setPendingNavAction(null)
-                drawerOwnerRoomNormRef.current = ''
-                drawerOpenRef.current = false
-                setDrawerOpen(false)
-              }}
-              onSave={handleSaveDrawer}
-              onToggleHideHumanIdentity={handleToggleHideHumanIdentity}
-              onRequestCompact={handleOpenCompactModal}
-              onRequestDelete={() => handleOpenDeleteModal(activeRoom)}
-              onOpenUserPersonas={onOpenUserPersonas ? handleRequestOpenUserPersonas : undefined}
-              t={t}
-            />
+            {!rightbarBridge
+              ? roomSettingsElement
+              : openInRightbar && rightbarPortalHost && roomSettingsElement
+                ? createPortal(roomSettingsElement, rightbarPortalHost)
+                : null}
           </div>
         )}
       </main>

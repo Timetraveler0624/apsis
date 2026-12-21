@@ -87,6 +87,8 @@ import {
   type WorkshopSlotsRegistryLike,
 } from '../navigation/index.js'
 import { isSharedGroupSessionId } from '../navigation/session-model.js'
+import { isLoungePanelId } from '../lounge/lounge-rightbar-bridge.js'
+import type { LoungeAdapter } from '../lounge/types.js'
 import {
   ApsisAmbientAura,
   ApsisEdgeOutline,
@@ -872,6 +874,12 @@ export interface UseSpatialShellBridgeOptions {
   readonly appearanceStore?: ApsisAppearanceStore
   /** Optional Lounge room deep-link handler invoked when a shared group session is clicked. */
   readonly onOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
+  /** Optional Lounge create-room handler invoked when clicking `+` in the Lounge drawer scope. */
+  readonly onOpenLoungeCreate?: () => void
+  /** Currently active Lounge room sessionId for highlighting inside the unified left session drawer. */
+  readonly activeLoungeRoomId?: string | null
+  /** Live Lounge adapter for cold-room rename/archive/select coordination (P1-03 & P1-04). */
+  readonly loungeAdapter?: LoungeAdapter
   /** Optional minimize-to-Atlas bridge shared with single-chat and Lounge fullscreen headers. */
   readonly atlasMinimizeBridge?: AtlasMinimizeBridge
   /** Optional native icon renderer backed by DSH's `sidebar.panel.icon` factory slot for Workshop panels. */
@@ -1014,6 +1022,9 @@ export function useSpatialShellBridge({
   hasSlotError,
   appearanceStore,
   onOpenLoungeRoom,
+  onOpenLoungeCreate,
+  activeLoungeRoomId = null,
+  loungeAdapter,
   atlasMinimizeBridge,
   renderWorkshopPanelIcon,
   draftStore,
@@ -1041,6 +1052,16 @@ export function useSpatialShellBridge({
   const uiSessionService = resolveHostService<HostUiSessionServiceLike>(ctx, 'uiSession')
   const workspacesService = resolveHostService<HostWorkspacesServiceLike>(ctx, 'workspaces')
   const uiWorkspaceService = resolveHostService<HostUiWorkspaceServiceLike>(ctx, 'uiWorkspace')
+  // P0-01: Keep refs to Cordis Service proxies (which return new bound Proxies on every ctx.get())
+  // so archive/unarchive callbacks keep stable identities across renders and never trigger bridge loops.
+  const workspacesServiceRef = useRef(workspacesService)
+  workspacesServiceRef.current = workspacesService
+  const uiWorkspaceServiceRef = useRef(uiWorkspaceService)
+  uiWorkspaceServiceRef.current = uiWorkspaceService
+  const loungeAdapterRef = useRef(loungeAdapter)
+  loungeAdapterRef.current = loungeAdapter
+  const activeLoungeRoomIdRef = useRef(activeLoungeRoomId)
+  activeLoungeRoomIdRef.current = activeLoungeRoomId
 
   const sessionsState = useOptionalObservable(sessionsService?.list)
   const pendingInteractionsMap = useOptionalObservable(uiSessionService?.pendingInteractions)
@@ -1270,6 +1291,60 @@ export function useSpatialShellBridge({
     t,
   ])
 
+  const loungeDrawerSessions = useMemo<readonly NavigationSessionItem[]>(() => {
+    const groups = groupChatSnapshot?.groups
+    if (!Array.isArray(groups) || groups.length === 0) return []
+    const archivedSet = new Set(
+      (workspacesState?.archivedSessionIds ?? []).map(id => normalizeApsisSessionId(id)),
+    )
+    const profileNameById = new Map<string, string>()
+    for (const p of agentsSnapshot?.profiles ?? []) {
+      if (p?.agentId) {
+        profileNameById.set(p.agentId, p.displayName?.trim() || p.agentId)
+      }
+    }
+    const items: NavigationSessionItem[] = []
+    for (const room of groups) {
+      const sid = room?.sessionId?.trim()
+      if (!sid) continue
+      const cleanId = normalizeApsisSessionId(sid)
+      if (!cleanId) continue
+      const relay = room.relay
+      const isRoomBusy =
+        Boolean(relay?.thinkingAgentId) ||
+        Boolean(relay?.activeAttemptId) ||
+        (relay?.phase !== undefined && relay.phase !== 'idle') ||
+        (relay?.queuedAgentIds?.length ?? 0) > 0 ||
+        (relay?.pendingUserQueueSize ?? 0) > 0
+      const updatedMs = room.updatedAt ? Date.parse(room.updatedAt) : Number.NaN
+      const createdMs = room.createdAt ? Date.parse(room.createdAt) : Number.NaN
+      const memberNames: string[] = []
+      if (Array.isArray(room.members) && room.members.length > 0) {
+        for (const m of room.members) {
+          if (!m?.agentId) continue
+          memberNames.push(m.displayName?.trim() || profileNameById.get(m.agentId) || m.agentId)
+        }
+      } else if (Array.isArray(room.memberAgentIds)) {
+        for (const id of room.memberAgentIds) {
+          memberNames.push(profileNameById.get(id) || id)
+        }
+      }
+      items.push({
+        id: sid,
+        title: room.title?.trim() || t('lounge.common.untitledRoom'),
+        isGroup: true,
+        blank: false,
+        archived: archivedSet.has(cleanId),
+        running: isRoomBusy,
+        ...(Number.isFinite(updatedMs) ? { updatedAt: updatedMs } : {}),
+        ...(Number.isFinite(createdMs) ? { createdAt: createdMs } : {}),
+        ...(typeof room.topic === 'string' && room.topic.trim() ? { loungeTopic: room.topic.trim() } : {}),
+        ...(memberNames.length > 0 ? { loungeMemberNames: memberNames, loungeMemberCount: memberNames.length } : {}),
+      })
+    }
+    return items
+  }, [groupChatSnapshot, workspacesState, agentsSnapshot, t])
+
   const navigationSessionsRef = useRef(navigationSessions)
   navigationSessionsRef.current = navigationSessions
   const navigationSessionsListenersRef = useRef(new Set<() => void>())
@@ -1434,7 +1509,8 @@ export function useSpatialShellBridge({
     const current = layoutStore.getState().posture
     if (activePanelId !== null) {
       startupHomeHoldRef.current = false
-      if (current !== 'page') layoutStore.setPosture('page')
+      const targetPanelPosture = isLoungePanelId(activePanelId) ? 'focus' : 'page'
+      if (current !== targetPanelPosture) layoutStore.setPosture(targetPanelPosture)
       return
     }
     if (current === 'atlas') {
@@ -1698,13 +1774,13 @@ export function useSpatialShellBridge({
   )
 
   const trySelectRegisteredPanel = useCallback(
-    (candidates: readonly string[]): boolean => {
+    (candidates: readonly string[], targetPosture: 'page' | 'focus' = 'page'): boolean => {
       cancelPendingHomeTransition()
       const entries = ctx?.slots?.entries?.('main') ?? []
       const keys = new Set(entries.map(entry => entry.options.key).filter(Boolean))
       for (const candidate of candidates) {
         if (keys.has(candidate)) {
-          layoutStore.setPosture('page')
+          layoutStore.setPosture(targetPosture)
           layoutStore.setFloatingDrawerOpen(false)
           layout.selectPanel(candidate)
           return true
@@ -1732,14 +1808,50 @@ export function useSpatialShellBridge({
   }, [cancelPendingHomeTransition, layout, layoutStore, posture])
 
   const handleSelectLounge = useCallback(() => {
+    setDrawerScope('lounge')
+    if (isLoungePanelId(activePanelId) && posture === 'focus') {
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(!floatingDrawerOpen)
+      }
+      return
+    }
     if (!effectiveDrawerPinnedInFlow) {
       layoutStore.setFloatingDrawerOpen(false)
     }
-    if (!trySelectRegisteredPanel(['apsis-lounge', 'lounge', 'group-chat'])) {
+    if (!trySelectRegisteredPanel(['apsis-lounge', 'lounge', 'group-chat'], 'focus')) {
       layout.selectPanel(null)
       layoutStore.setPosture('home')
     }
-  }, [effectiveDrawerPinnedInFlow, trySelectRegisteredPanel, layout, layoutStore])
+  }, [
+    activePanelId,
+    posture,
+    effectiveDrawerPinnedInFlow,
+    floatingDrawerOpen,
+    trySelectRegisteredPanel,
+    layout,
+    layoutStore,
+  ])
+
+  const handleHoverLounge = useCallback(() => {
+    if (characterDraggingRef.current) return
+    setDrawerScope('lounge')
+    if (!effectiveDrawerPinnedInFlow) {
+      layoutStore.setFloatingDrawerOpen(true)
+    }
+  }, [effectiveDrawerPinnedInFlow, layoutStore])
+
+  const handleRequestOpenLoungeDrawer = useCallback(() => {
+    setDrawerScope('lounge')
+    if (!effectiveDrawerPinnedInFlow) {
+      layoutStore.setFloatingDrawerOpen(!floatingDrawerOpen)
+    }
+  }, [effectiveDrawerPinnedInFlow, floatingDrawerOpen, layoutStore])
+
+  useEffect(() => {
+    if (isLoungePanelId(activePanelId)) {
+      setDrawerScope('lounge')
+    }
+  }, [activePanelId])
 
   const openLoungeRoom = useCallback(
     (sessionId: string) => {
@@ -2106,6 +2218,74 @@ export function useSpatialShellBridge({
     return atlasMinimizeBridge.subscribe(handleMinimizeToAtlas)
   }, [atlasMinimizeBridge, handleMinimizeToAtlas])
 
+  const handleNewLoungeRoom = useCallback(() => {
+    if (!effectiveDrawerPinnedInFlow) {
+      layoutStore.setFloatingDrawerOpen(false)
+    }
+    if (onOpenLoungeCreate) {
+      onOpenLoungeCreate()
+      return
+    }
+    handleSelectLounge()
+  }, [effectiveDrawerPinnedInFlow, layoutStore, onOpenLoungeCreate, handleSelectLounge])
+
+  const handleSelectLoungeRoom = useCallback(
+    (sessionId: string) => {
+      if (posture === 'atlas') {
+        if (!effectiveDrawerPinnedInFlow) {
+          layoutStore.setFloatingDrawerOpen(false)
+        }
+        atlasNavSeqRef.current += 1
+        setAtlasNavCommand({
+          seq: atlasNavSeqRef.current,
+          kind: 'fly-planet',
+          targetId: sessionId,
+          openWindow: true,
+        })
+        return
+      }
+      openLoungeRoom(sessionId)
+    },
+    [posture, effectiveDrawerPinnedInFlow, layoutStore, openLoungeRoom],
+  )
+
+  const handleRenameLoungeRoom = useCallback(
+    async (sessionId: string, nextTitle: string) => {
+      // P1-04: Route through `loungeAdapter.updateRoom` so cold indexed rooms auto-open and serialize cleanly.
+      const adapter = loungeAdapterRef.current
+      if (adapter && typeof adapter.updateRoom === 'function') {
+        await adapter.updateRoom({ sessionId, title: nextTitle })
+        return
+      }
+      const groupClient = getClients().groupChat
+      if (!groupClient || typeof groupClient.updateRoster !== 'function') return
+      await groupClient.updateRoster({ sessionId, title: nextTitle })
+    },
+    [getClients],
+  )
+
+  const handleDeleteLoungeRoom = useCallback(
+    async (sessionId: string) => {
+      const adapter = loungeAdapterRef.current
+      if (adapter && typeof adapter.deleteRoom === 'function') {
+        await adapter.deleteRoom(sessionId)
+      } else {
+        const groupClient = getClients().groupChat
+        if (!groupClient || typeof groupClient.deleteGroup !== 'function') {
+          throw new Error('Group chat delete service unavailable')
+        }
+        await groupClient.deleteGroup(sessionId)
+      }
+      draftStore?.clearLoungeDraft(sessionId)
+      try {
+        await sessionsService?.refresh?.()
+      } catch {
+        // Best-effort client session list reconciliation
+      }
+    },
+    [getClients, draftStore, sessionsService],
+  )
+
   const handleSelectSession = useCallback(
     (sessionId: string) => {
       if (posture === 'atlas') {
@@ -2193,53 +2373,94 @@ export function useSpatialShellBridge({
     [getClients, handleSelectSession],
   )
 
-  const handleArchiveSession = useCallback(
-    async (sessionId: string) => {
-      const targetId = resolveHostSessionIdForArchive(
-        sessionId,
-        sessionsStateRef.current?.byId,
-        workspacesStateRef.current?.archivedSessionIds,
-      )
-      if (!targetId) {
-        throw new Error('Invalid session ID for archive')
-      }
-      if (typeof uiWorkspaceService?.archiveSession === 'function') {
-        await uiWorkspaceService.archiveSession(targetId)
-        return
-      }
-      if (typeof workspacesService?.archiveSession === 'function') {
-        await workspacesService.archiveSession(targetId)
-        return
-      }
-      throw new Error('Archive session service unavailable')
-    },
-    [uiWorkspaceService, workspacesService],
-  )
+  const handleArchiveSession = useCallback(async (sessionId: string) => {
+    const targetId = resolveHostSessionIdForArchive(
+      sessionId,
+      sessionsStateRef.current?.byId,
+      workspacesStateRef.current?.archivedSessionIds,
+    )
+    if (!targetId) {
+      throw new Error('Invalid session ID for archive')
+    }
+    const uiWs = uiWorkspaceServiceRef.current
+    if (typeof uiWs?.archiveSession === 'function') {
+      await uiWs.archiveSession(targetId)
+      return
+    }
+    const ws = workspacesServiceRef.current
+    if (typeof ws?.archiveSession === 'function') {
+      await ws.archiveSession(targetId)
+      return
+    }
+    throw new Error('Archive session service unavailable')
+  }, [])
 
-  const handleUnarchiveSession = useCallback(
+  const handleUnarchiveSession = useCallback(async (sessionId: string) => {
+    const targets = resolveHostArchivedSessionIdsForUnarchive(
+      sessionId,
+      workspacesStateRef.current?.archivedSessionIds,
+      sessionsStateRef.current?.byId,
+    )
+    if (targets.length === 0) {
+      throw new Error('Invalid session ID for unarchive')
+    }
+    const uiWs = uiWorkspaceServiceRef.current
+    const ws = workspacesServiceRef.current
+    const unarchiveFn =
+      typeof uiWs?.unarchiveSession === 'function'
+        ? uiWs.unarchiveSession.bind(uiWs)
+        : typeof ws?.unarchiveSession === 'function'
+          ? ws.unarchiveSession.bind(ws)
+          : null
+    if (!unarchiveFn) {
+      throw new Error('Unarchive session service unavailable')
+    }
+    for (const targetId of targets) {
+      await unarchiveFn(targetId)
+    }
+  }, [])
+
+  // P1-03: Lounge archive preserves busy-room guard and auto-switches away if archiving the active room.
+  const handleArchiveLoungeRoom = useCallback(
     async (sessionId: string) => {
-      const targets = resolveHostArchivedSessionIdsForUnarchive(
-        sessionId,
-        workspacesStateRef.current?.archivedSessionIds,
-        sessionsStateRef.current?.byId,
+      const targetNorm = normalizeApsisSessionId(sessionId)
+      const latestRoom = (groupChatSnapshotRef.current?.groups ?? []).find(
+        g => normalizeApsisSessionId(g?.sessionId) === targetNorm,
       )
-      if (targets.length === 0) {
-        throw new Error('Invalid session ID for unarchive')
+      const relay = latestRoom?.relay
+      const isBusy =
+        Boolean(relay?.thinkingAgentId) ||
+        Boolean(relay?.activeAttemptId) ||
+        (relay?.phase !== undefined && relay.phase !== 'idle') ||
+        (relay?.queuedAgentIds?.length ?? 0) > 0 ||
+        (relay?.pendingUserQueueSize ?? 0) > 0
+      if (isBusy) {
+        const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+          ctx,
+          'contextMenus',
+        )
+        contextMenus?.notify?.(t('drawer.delete.liveWarning'), false)
+        return
       }
-      const unarchiveFn =
-        typeof uiWorkspaceService?.unarchiveSession === 'function'
-          ? uiWorkspaceService.unarchiveSession.bind(uiWorkspaceService)
-          : typeof workspacesService?.unarchiveSession === 'function'
-            ? workspacesService.unarchiveSession.bind(workspacesService)
-            : null
-      if (!unarchiveFn) {
-        throw new Error('Unarchive session service unavailable')
-      }
-      for (const targetId of targets) {
-        await unarchiveFn(targetId)
+      await handleArchiveSession(sessionId)
+      const currentActiveNorm = normalizeApsisSessionId(activeLoungeRoomIdRef.current)
+      if (currentActiveNorm && currentActiveNorm === targetNorm) {
+        const archivedNorms = new Set<string>(
+          (workspacesStateRef.current?.archivedSessionIds ?? []).map(id =>
+            normalizeApsisSessionId(id),
+          ),
+        )
+        archivedNorms.add(targetNorm)
+        const nextRoom = (groupChatSnapshotRef.current?.groups ?? []).find(g => {
+          const n = normalizeApsisSessionId(g?.sessionId)
+          return Boolean(n) && !archivedNorms.has(n)
+        })
+        if (nextRoom?.sessionId) {
+          void loungeAdapterRef.current?.selectRoom(nextRoom.sessionId).catch(() => {})
+        }
       }
     },
-    [uiWorkspaceService, workspacesService],
+    [ctx, handleArchiveSession, t],
   )
 
   const handleRestoreAndOpenSession = useCallback(
@@ -2248,6 +2469,14 @@ export function useSpatialShellBridge({
       handleOpenSessionFocus(sessionId, false)
     },
     [handleUnarchiveSession, handleOpenSessionFocus],
+  )
+
+  const handleRestoreAndOpenLoungeRoom = useCallback(
+    async (sessionId: string) => {
+      await handleUnarchiveSession(sessionId)
+      openLoungeRoom(sessionId)
+    },
+    [handleUnarchiveSession, openLoungeRoom],
   )
 
   const handleLoadArchivedHistory = useCallback(
@@ -4358,6 +4587,8 @@ export function useSpatialShellBridge({
         onReorderCharacters={handleReorderCharacters}
         onCharacterDragStateChange={handleCharacterDragStateChange}
         onSelectLounge={handleSelectLounge}
+        onHoverLounge={handleHoverLounge}
+        onRequestOpenLoungeDrawer={handleRequestOpenLoungeDrawer}
         onSelectWorkshop={workshopPanels.length > 0 ? handleSelectWorkshop : undefined}
         onSelectWorkshopPanel={workshopPanels.length > 0 ? handleSelectWorkshopPanel : undefined}
         onOpenWorkshopHover={handleOpenWorkshopHover}
@@ -4386,6 +4617,8 @@ export function useSpatialShellBridge({
       handleReorderCharacters,
       handleCharacterDragStateChange,
       handleSelectLounge,
+      handleHoverLounge,
+      handleRequestOpenLoungeDrawer,
       handleSelectWorkshop,
       handleSelectWorkshopPanel,
       handleOpenWorkshopHover,
@@ -4428,6 +4661,9 @@ export function useSpatialShellBridge({
     () => (
       <ApsisSessionDrawer
         sessions={navigationSessions}
+        loungeSessions={loungeDrawerSessions}
+        activeLoungeRoomId={activeLoungeRoomId}
+        loungeDraftSessionIds={draftSnapshot?.loungeDraftIds}
         activeSessionId={activeSessionId}
         activeCharacterId={drawerEffectiveCharacterId}
         activeCharacterName={drawerEffectiveCharacterName}
@@ -4440,6 +4676,13 @@ export function useSpatialShellBridge({
         onRequestDeleteWorkspace={handleRequestDeleteWorkspace}
         onNewSession={handleNewSession}
         onSelectSession={handleSelectSession}
+        onNewLoungeRoom={handleNewLoungeRoom}
+        onSelectLoungeRoom={handleSelectLoungeRoom}
+        onRenameLoungeRoom={handleRenameLoungeRoom}
+        onArchiveLoungeRoom={handleArchiveLoungeRoom}
+        onUnarchiveLoungeRoom={handleUnarchiveSession}
+        onRestoreAndOpenLoungeRoom={handleRestoreAndOpenLoungeRoom}
+        onDeleteLoungeRoom={handleDeleteLoungeRoom}
         onHoverSession={posture === 'atlas' ? setHoveredDrawerSessionId : undefined}
         onRenameSession={handleRenameSession}
         onTogglePinSession={handleTogglePinSession}
@@ -4460,6 +4703,9 @@ export function useSpatialShellBridge({
     ),
     [
       navigationSessions,
+      loungeDrawerSessions,
+      activeLoungeRoomId,
+      draftSnapshot?.loungeDraftIds,
       activeSessionId,
       drawerEffectiveCharacterId,
       drawerEffectiveCharacterName,
@@ -4471,6 +4717,12 @@ export function useSpatialShellBridge({
       handleRequestDeleteWorkspace,
       handleNewSession,
       handleSelectSession,
+      handleNewLoungeRoom,
+      handleSelectLoungeRoom,
+      handleRenameLoungeRoom,
+      handleArchiveLoungeRoom,
+      handleRestoreAndOpenLoungeRoom,
+      handleDeleteLoungeRoom,
       posture,
       handleRenameSession,
       handleTogglePinSession,

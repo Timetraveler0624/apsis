@@ -44,6 +44,9 @@ export interface NavigationSessionItem {
   readonly archived?: boolean
   readonly isFork?: boolean
   readonly isGroup?: boolean
+  readonly loungeTopic?: string
+  readonly loungeMemberNames?: readonly string[]
+  readonly loungeMemberCount?: number
   readonly isSideQuestion?: boolean
   readonly isTriggerSession?: boolean
   readonly triggerRuleId?: string | null
@@ -107,6 +110,8 @@ export interface PresenceResolutionOptions {
 export interface FilterSessionsOptions {
   /** `'all'` for cross-character overview, or a specific `agentId`. */
   readonly scope: 'all' | string
+  /** Explicit scope kind disambiguating `'lounge'` from a character whose `agentId` is `'lounge'` (P2-06). */
+  readonly scopeKind?: 'character' | 'lounge' | 'all'
   /** Optional free-text `[H24]` fuzzy query matched against title, workspace, cwd, and id. */
   readonly query?: string
   /** Include archived sessions (default `false`). Superseded by `archivedMode` when set. */
@@ -781,6 +786,10 @@ export function filterSessions(
   options: FilterSessionsOptions,
 ): readonly NavigationSessionItem[] {
   const scope = options.scope
+  const isLoungeScope =
+    options.scopeKind === 'lounge' || (options.scopeKind === undefined && scope === 'lounge')
+  const isAllScope =
+    options.scopeKind === 'all' || (options.scopeKind === undefined && scope === 'all')
   const query = options.query?.trim() ?? ''
   const archivedMode: 'exclude' | 'include' | 'only' =
     options.archivedMode ?? (options.includeArchived ? 'include' : 'exclude')
@@ -791,14 +800,18 @@ export function filterSessions(
     if (session.isSideQuestion || isHiddenBtwSessionId(session.id, options.btwSnapshot)) {
       return false
     }
-    if (session.isGroup || isSharedGroupSession(session.id, groupMap, options.memorySnapshot)) {
+    const isGroup =
+      Boolean(session.isGroup) || isSharedGroupSession(session.id, groupMap, options.memorySnapshot)
+    if (isLoungeScope) {
+      if (!isGroup) return false
+    } else if (isGroup) {
       return false
     }
     const isArchived = Boolean(session.archived)
     if (archivedMode === 'exclude' && isArchived) return false
     if (archivedMode === 'only' && !isArchived) return false
     if (excludeBlank && session.blank) return false
-    if (scope !== 'all') {
+    if (!isAllScope && !isLoungeScope) {
       const owner = resolveSessionAgentId(session, options.memorySnapshot, options.agentsSnapshot)
       if (owner !== scope) return false
     }
@@ -807,6 +820,8 @@ export function filterSessions(
         session.title ?? '',
         session.workspaceTitle ?? '',
         session.cwd ?? '',
+        session.loungeTopic ?? '',
+        ...(session.loungeMemberNames ?? []),
         session.id,
       ].join(' ')
       if (!fuzzyMatchSession(query, haystack)) return false

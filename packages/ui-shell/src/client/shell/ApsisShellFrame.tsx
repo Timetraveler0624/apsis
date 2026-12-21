@@ -380,6 +380,8 @@ export interface ApsisShellViewProps {
   /** Wide-screen rightbar card presentation (`floating-card` default vs full-height `docked-wing`). */
   readonly rightbarCardMode?: RightbarCardMode
   readonly mainContent?: ReactNode
+  /** Optional active focus-mode chat overlay (e.g. Lounge group chat) rendered directly on the live Focus Rain Window stage while keeping `mainContent` (single chat) mounted & hidden underneath with zero Lexical remount. */
+  readonly focusOverlayContent?: ReactNode
   /** Optional active full-page panel rendered inside `.pageShell` when `posture === 'page'` while keeping `mainContent` (conversation) mounted & hidden underneath so closing full-page panels reveals the conversation on frame 0 without remounting Lexical/MetalFx/Gooey. */
   readonly pageContent?: ReactNode
   /** Optional lightweight `.pageShell` top chrome header (sibling switcher pills + `×` close button for host/extension full-page panels). */
@@ -477,6 +479,7 @@ export function ApsisShellView({
   onCloseFloatingDrawer,
   rightbarCardMode,
   mainContent,
+  focusOverlayContent,
   pageContent,
   pageChromeHeader,
   rightbarContent,
@@ -1694,20 +1697,45 @@ export function ApsisShellView({
                 (!isAtlasPosture && rightbarMode === 'fullscreen'),
             )}
           >
-            {pageContent !== undefined ? (
+            {pageContent !== undefined || focusOverlayContent !== undefined ? (
               <>
                 <div
                   className={cx(
                     css.mainConversationLayer,
-                    effectivePosture === 'page' && css.mainConversationLayerHidden,
+                    (effectivePosture === 'page' ||
+                      (effectivePosture === 'focus' &&
+                        focusOverlayContent !== undefined &&
+                        focusOverlayContent !== null)) &&
+                      css.mainConversationLayerHidden,
                   )}
                   data-apsis-main-conversation-layer="true"
-                  aria-hidden={effectivePosture === 'page' || undefined}
-                  {...inertProp(effectivePosture === 'page')}
+                  aria-hidden={
+                    effectivePosture === 'page' ||
+                    (effectivePosture === 'focus' &&
+                      focusOverlayContent !== undefined &&
+                      focusOverlayContent !== null) ||
+                    undefined
+                  }
+                  {...inertProp(
+                    effectivePosture === 'page' ||
+                      (effectivePosture === 'focus' &&
+                        focusOverlayContent !== undefined &&
+                        focusOverlayContent !== null),
+                  )}
                 >
                   {mainContent}
                 </div>
-                {effectivePosture === 'page' && pageContent !== null && (
+                {effectivePosture === 'focus' &&
+                  focusOverlayContent !== undefined &&
+                  focusOverlayContent !== null && (
+                    <div
+                      className={css.mainFocusOverlayLayer}
+                      data-apsis-focus-overlay="true"
+                    >
+                      {focusOverlayContent}
+                    </div>
+                  )}
+                {effectivePosture === 'page' && pageContent !== null && pageContent !== undefined && (
                   <div className={cx(css.pageShell, css.glass)} data-apsis-page-shell="true">
                     <div className={css.pageShellViewport}>
                       {pageChromeHeader ? (
@@ -1768,7 +1796,8 @@ export function ApsisShellView({
 
             {edgeOutlineContent !== undefined &&
               edgeOutlineContent !== null &&
-              effectivePosture === 'focus' && (
+              effectivePosture === 'focus' &&
+              !(focusOverlayContent !== undefined && focusOverlayContent !== null) && (
                 <div className={css.edgeOutlineHost} data-apsis-slot="edge-outline">
                   {edgeOutlineContent}
                 </div>
@@ -1776,7 +1805,8 @@ export function ApsisShellView({
 
             {sideQuestionOverlayContent !== undefined &&
               sideQuestionOverlayContent !== null &&
-              effectivePosture === 'focus' && (
+              effectivePosture === 'focus' &&
+              !(focusOverlayContent !== undefined && focusOverlayContent !== null) && (
                 <div className={css.sideQuestionOverlayHost} data-apsis-slot="btw-overlay">
                   {sideQuestionOverlayContent}
                 </div>

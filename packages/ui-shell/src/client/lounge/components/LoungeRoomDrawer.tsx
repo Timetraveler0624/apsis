@@ -45,6 +45,10 @@ import css from './LoungeRoomDrawer.module.css'
 
 export interface LoungeRoomDrawerProps {
   readonly open: boolean
+  /** When true, renders flush inside the standard shell Rightbar without creating a body Portal or separate backdrop. */
+  readonly embeddedInRightbar?: boolean
+  /** Incrementing signal from the host Rightbar (Esc / outside click) requesting close through dirty-state checks. */
+  readonly closeRequestSeq?: number
   readonly room: LoungeRoomSummary
   readonly availableProfiles: readonly LoungeMember[]
   readonly anchorRef?: RefObject<HTMLElement | null>
@@ -89,6 +93,8 @@ interface DrawerAnchorRect {
 
 export function LoungeRoomDrawer({
   open,
+  embeddedInRightbar = false,
+  closeRequestSeq = 0,
   room,
   availableProfiles,
   anchorRef,
@@ -175,7 +181,7 @@ export function LoungeRoomDrawer({
   }, [anchorRef])
 
   useIsomorphicLayoutEffect(() => {
-    if (!open) return
+    if (!open || embeddedInRightbar) return
     const syncGeometry = (): void => {
       setPortalTheme(resolveActiveApsisTheme(anchorRef?.current ?? null))
       setAnchorRect(computeAnchorRect())
@@ -194,7 +200,7 @@ export function LoungeRoomDrawer({
       window.removeEventListener('scroll', syncGeometry, true)
       ro?.disconnect()
     }
-  }, [open, anchorRef, computeAnchorRect])
+  }, [open, embeddedInRightbar, anchorRef, computeAnchorRect])
 
   const titleId = useId()
   const nameInputId = useId()
@@ -322,9 +328,23 @@ export function LoungeRoomDrawer({
   const cancelDiscardPromptRef = useRef(cancelDiscardPrompt)
   cancelDiscardPromptRef.current = cancelDiscardPrompt
 
-  // Escape key closes inline discard prompt first, otherwise requests drawer close cleanly unless a modal/tooltip sits above.
+  // Sync external close requests (from standard shell Rightbar outside-click / Esc).
+  const lastCloseReqSeqRef = useRef(closeRequestSeq)
   useEffect(() => {
+    if (closeRequestSeq <= 0 || closeRequestSeq === lastCloseReqSeqRef.current) return
+    lastCloseReqSeqRef.current = closeRequestSeq
     if (!open || hasTopModalOpen) return
+    if (discardPromptVisibleRef.current) {
+      cancelDiscardPromptRef.current()
+    } else {
+      requestCloseRef.current()
+    }
+  }, [closeRequestSeq, open, hasTopModalOpen])
+
+  // Escape key closes inline discard prompt first, otherwise requests drawer close cleanly unless a modal/tooltip sits above.
+  // When `embeddedInRightbar` is true, the shell host owns the single global Escape listener (P2-02) so Escape never fires twice.
+  useEffect(() => {
+    if (!open || embeddedInRightbar || hasTopModalOpen) return
     const handleKeyDown = (event: KeyboardEvent): void => {
       // R2-P3-01: Respect CJK IME composition state before intercepting Escape.
       const kev = event as KeyboardEvent & { readonly keyCode?: number }
@@ -349,7 +369,31 @@ export function LoungeRoomDrawer({
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [open, hasTopModalOpen])
+  }, [open, embeddedInRightbar, hasTopModalOpen])
+
+  // Standalone (non-Rightbar) click-outside-anywhere dismissal: clicking ANY region outside the settings panel
+  // (other than the gear toggle button or open modals/tooltips/menus) closes the drawer.
+  useEffect(() => {
+    if (!open || embeddedInRightbar || hasTopModalOpen || typeof document === 'undefined') return
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target as HTMLElement | null
+      if (!target) return
+      if (panelRef.current?.contains(target)) return
+      if (
+        typeof target.closest === 'function' &&
+        target.closest(
+          '[data-apsis-lounge-settings-trigger="true"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="tooltip"], [data-apsis-drawer-menu="true"]',
+        )
+      ) {
+        return
+      }
+      requestCloseRef.current()
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+    }
+  }, [open, embeddedInRightbar, hasTopModalOpen])
 
   const profileById = useMemo(() => {
     const map = new Map<string, LoungeMember>()
@@ -516,43 +560,25 @@ export function LoungeRoomDrawer({
 
   if (!open) return null
 
-  const drawerTree = (
-    <>
-      <div
-        className={css.backdrop}
-        style={backdropStyle}
-        data-apsis-theme={resolvedPortalTheme}
-        data-apsis-lounge-portal={canPortal ? 'true' : undefined}
-        data-testid="lounge-drawer-backdrop"
-        onClick={requestClose}
-      />
-
-      <aside
-        ref={panelRef}
-        className={css.drawer}
-        style={drawerStyle}
-        role="complementary"
-        aria-labelledby={titleId}
-        data-apsis-theme={resolvedPortalTheme}
-        data-apsis-lounge-portal={canPortal ? 'true' : undefined}
-        data-apsis-lounge-drawer="true"
-        data-dirty={isDirty ? 'true' : 'false'}
-        data-testid="lounge-room-drawer"
-      >
-        <header className={css.drawerHeader}>
-          <h3 id={titleId} className={css.drawerTitle}>
-            {t('lounge.drawer.title')}
-          </h3>
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            ariaLabel={t('lounge.drawer.close')}
-            data-testid="lounge-drawer-close-btn"
-            onClick={requestClose}
-          >
-            {t('lounge.common.close')}
-          </SettingsButton>
-        </header>
+  const drawerPanel = (
+    <aside
+      ref={panelRef}
+      className={embeddedInRightbar ? css.drawerEmbedded : css.drawer}
+      style={embeddedInRightbar ? undefined : drawerStyle}
+      role="complementary"
+      aria-labelledby={titleId}
+      data-apsis-theme={embeddedInRightbar ? undefined : resolvedPortalTheme}
+      data-apsis-lounge-portal={!embeddedInRightbar && canPortal ? 'true' : undefined}
+      data-apsis-rightbar-content={embeddedInRightbar ? 'true' : undefined}
+      data-apsis-lounge-drawer="true"
+      data-dirty={isDirty ? 'true' : 'false'}
+      data-testid="lounge-room-drawer"
+    >
+      <header className={css.drawerHeader}>
+        <h3 id={titleId} className={css.drawerTitle}>
+          {t('lounge.drawer.title')}
+        </h3>
+      </header>
 
         <div className={css.drawerBody}>
           {/* 1. Basic Info */}
@@ -913,6 +939,23 @@ export function LoungeRoomDrawer({
           </div>
         </footer>
       </aside>
+  )
+
+  if (embeddedInRightbar) {
+    return drawerPanel
+  }
+
+  const drawerTree = (
+    <>
+      <div
+        className={css.backdrop}
+        style={backdropStyle}
+        data-apsis-theme={resolvedPortalTheme}
+        data-apsis-lounge-portal={canPortal ? 'true' : undefined}
+        data-testid="lounge-drawer-backdrop"
+        onClick={requestClose}
+      />
+      {drawerPanel}
     </>
   )
 

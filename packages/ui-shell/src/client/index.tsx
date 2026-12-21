@@ -25,6 +25,7 @@ import {
   readShellMetrics,
   resolveRightbarEscapeAction,
   resolveShellGeometry,
+  RIGHTBAR_MIN_WIDTH,
   shouldHandleDrawerSearchKeydown,
   shouldHandleSidebarToggleKeydown,
   type ApsisLayoutStore,
@@ -130,8 +131,12 @@ import {
 import {
   ApsisLoungePage,
   createLiveLoungeAdapter,
+  createLoungeRightbarBridge,
+  isLoungePanelId,
+  type LoungeAdapter,
   type LoungeDeepLinkEnvelope,
   type LoungeDeepLinkTarget,
+  type LoungeRightbarBridge,
 } from './lounge/index.js'
 import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
 import { mountApsisBrandFavicons } from './shell/brand-favicon.js'
@@ -491,6 +496,9 @@ interface ConnectedShellBodyProps {
   readonly environmentStore: WindowEnvironmentStore
   readonly appearanceStore: ApsisAppearanceStore
   readonly onOpenLoungeRoom?: (sessionId: string) => void
+  readonly onOpenLoungeCreate?: () => void
+  readonly loungeAdapter?: LoungeAdapter
+  readonly loungeRightbarBridge?: LoungeRightbarBridge
   readonly onOpenSession?: (sessionId: string) => void | Promise<void>
   readonly onOpenArtifactInFocus?: (
     sessionId: string,
@@ -550,6 +558,9 @@ function ConnectedApsisShellBody({
   environmentStore,
   appearanceStore,
   onOpenLoungeRoom,
+  onOpenLoungeCreate,
+  loungeAdapter,
+  loungeRightbarBridge,
   onOpenSession,
   onOpenArtifactInFocus,
   atlasMinimizeBridge,
@@ -638,9 +649,71 @@ function ConnectedApsisShellBody({
     }
   }, [layoutStore])
 
+  const activePanelId = rootProps.usePanelInfo
+    ? rootProps.usePanelInfo(info => info.activePanelId)
+    : layoutState.panelInfo.activePanelId
+  const isLoungeActive = isLoungePanelId(activePanelId)
+
+  const loungeRightbarState = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) =>
+        loungeRightbarBridge ? loungeRightbarBridge.state.subscribe(listener) : () => {},
+      [loungeRightbarBridge],
+    ),
+    () =>
+      loungeRightbarBridge
+        ? loungeRightbarBridge.state.getSnapshot()
+        : { open: false, portalHost: null },
+    () =>
+      loungeRightbarBridge
+        ? loungeRightbarBridge.state.getSnapshot()
+        : { open: false, portalHost: null },
+  )
+
+  const [loungeRightbarWidth, setLoungeRightbarWidth] = useState<number | null>(null)
+  const isLoungeActiveRef = useRef(isLoungeActive)
+  isLoungeActiveRef.current = isLoungeActive
+
+  const handleLoungeRightbarHostRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      loungeRightbarBridge?.setPortalHost(el)
+    },
+    [loungeRightbarBridge],
+  )
+
+  const activeLoungeRoomId = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) =>
+        loungeAdapter ? loungeAdapter.state.subscribe(listener) : () => {},
+      [loungeAdapter],
+    ),
+    () => (loungeAdapter ? loungeAdapter.state.getSnapshot().activeRoomId : null),
+    () => (loungeAdapter ? loungeAdapter.state.getSnapshot().activeRoomId : null),
+  )
+
+  // Close Lounge Rightbar automatically when navigating away from Lounge, leaving single-chat Rightbar intact.
+  useEffect(() => {
+    if (!isLoungeActive && loungeRightbarState.open) {
+      loungeRightbarBridge?.setOpen(false)
+    }
+  }, [isLoungeActive, loungeRightbarState.open, loungeRightbarBridge])
+
+  const effectiveLayoutState = useMemo(() => {
+    if (!isLoungeActive) return layoutState
+    return {
+      ...layoutState,
+      rightbarShown: loungeRightbarState.open,
+      rightbarFullscreen: false,
+      rightbarCardMode: 'docked-wing' as const,
+      rightbarWidth: loungeRightbarWidth,
+      rightbarFloatWidth: loungeRightbarWidth,
+      pendingCollapseRightbar: false,
+    }
+  }, [isLoungeActive, layoutState, loungeRightbarState.open, loungeRightbarWidth])
+
   const geometry = useMemo(
-    () => resolveShellGeometry(layoutState, metrics),
-    [layoutState, metrics],
+    () => resolveShellGeometry(effectiveLayoutState, metrics),
+    [effectiveLayoutState, metrics],
   )
   const geometryRef = useRef(geometry)
   geometryRef.current = geometry
@@ -694,7 +767,7 @@ function ConnectedApsisShellBody({
     }
   }, [animating])
 
-  // Rightbar left-edge resize gesture
+  // Rightbar left-edge resize gesture (isolated per Lounge vs single-chat so Lounge resizing never mutates single-chat preferences)
   const rightbarDragOriginW = useRef(geometry.rightbarVisibleW)
   const handleRightbarResizeStart = useCallback(() => {
     rightbarDragOriginW.current = geometryRef.current.rightbarVisibleW
@@ -702,7 +775,16 @@ function ConnectedApsisShellBody({
   }, [])
   const handleRightbarResizeDelta = useCallback(
     (dx: number) => {
-      layoutStore.setRightbarWidth(rightbarDragOriginW.current - dx, metricsRef.current)
+      const targetW = rightbarDragOriginW.current - dx
+      if (isLoungeActiveRef.current) {
+        const clamped = Math.max(
+          RIGHTBAR_MIN_WIDTH,
+          Math.min(geometryRef.current.rightbarMaxW, Math.round(targetW)),
+        )
+        setLoungeRightbarWidth(clamped)
+        return
+      }
+      layoutStore.setRightbarWidth(targetW, metricsRef.current)
     },
     [layoutStore],
   )
@@ -710,20 +792,51 @@ function ConnectedApsisShellBody({
     setDragging(false)
   }, [])
   const handleRightbarResizeReset = useCallback(() => {
+    if (isLoungeActiveRef.current) {
+      setLoungeRightbarWidth(null)
+      return
+    }
     layoutStore.resetRightbarWidth(metricsRef.current)
   }, [layoutStore])
   const handleRightbarResizeStep = useCallback(
     (deltaPx: number) => {
-      layoutStore.setRightbarWidth(geometryRef.current.rightbarVisibleW + deltaPx, metricsRef.current)
+      const targetW = geometryRef.current.rightbarVisibleW + deltaPx
+      if (isLoungeActiveRef.current) {
+        const clamped = Math.max(
+          RIGHTBAR_MIN_WIDTH,
+          Math.min(geometryRef.current.rightbarMaxW, Math.round(targetW)),
+        )
+        setLoungeRightbarWidth(clamped)
+        return
+      }
+      layoutStore.setRightbarWidth(targetW, metricsRef.current)
     },
     [layoutStore],
   )
 
-  // §7 C #4 Rightbar Esc handler (float -> close, fullscreen -> exit fullscreen, docked -> ignore)
+  // §7 C #4 Rightbar Esc handler (single-chat: float -> close, fullscreen -> exit fullscreen, docked -> ignore;
+  // Lounge: Esc closes the settings rightbar whenever no modal/tooltip sits above).
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onKeyDown = (event: KeyboardEvent): void => {
       if (layoutStore.getState().posture === 'atlas') return
+      if (isLoungeActive && loungeRightbarBridge) {
+        if (event.key !== 'Escape') return
+        const kev = event as KeyboardEvent & { readonly keyCode?: number }
+        if (kev.isComposing || kev.keyCode === 229) return
+        if (!loungeRightbarBridge.getState().open) return
+        if (
+          typeof document !== 'undefined' &&
+          document.querySelector(
+            '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="tooltip"][data-apsis-lounge-portal="true"]',
+          )
+        ) {
+          return
+        }
+        event.preventDefault()
+        loungeRightbarBridge.requestClose()
+        return
+      }
       const action = resolveRightbarEscapeAction(
         event,
         rightbarRef.current,
@@ -754,11 +867,46 @@ function ConnectedApsisShellBody({
     return () => {
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [getSidebarRight])
+  }, [getSidebarRight, isLoungeActive, layoutStore, loungeRightbarBridge])
 
-  const activePanelId = rootProps.usePanelInfo
-    ? rootProps.usePanelInfo(info => info.activePanelId)
-    : layoutState.panelInfo.activePanelId
+  // Lounge Rightbar outside-click dismissal: clicking ANY region outside the settings panel
+  // (excluding resize handle, gear trigger, dialogs, tooltips, and menus) cleanly closes settings.
+  useEffect(() => {
+    if (
+      !isLoungeActive ||
+      !loungeRightbarBridge ||
+      !loungeRightbarState.open ||
+      typeof document === 'undefined'
+    ) {
+      return
+    }
+    const onPointerDown = (event: PointerEvent): void => {
+      // P2-03: Pause outside-click close while any top-level modal dialog (e.g. compact/delete confirm) is open.
+      if (
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return
+      }
+      const target = event.target as HTMLElement | null
+      if (!target) return
+      if (rightbarRef.current?.contains(target)) return
+      if (
+        typeof target.closest === 'function' &&
+        target.closest(
+          '[data-apsis-resize-handle="rightbar"], [data-apsis-lounge-settings-trigger="true"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="tooltip"], [data-apsis-drawer-menu="true"]',
+        )
+      ) {
+        return
+      }
+      loungeRightbarBridge.requestClose()
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+    }
+  }, [isLoungeActive, loungeRightbarBridge, loungeRightbarState.open])
 
   const conversationCrash =
     slotCrashes.main &&
@@ -822,9 +970,9 @@ function ConnectedApsisShellBody({
     [rootProps.renderSlot, conversationCrash, supervisor, t],
   )
 
-  const pageContent = useMemo(
+  const focusOverlayContent = useMemo(
     () =>
-      activePanelId !== null ? (
+      isLoungeActive && activePanelId !== null ? (
         <SlotErrorBoundary
           slotName="main"
           pluginId={supervisor.getOccupantPluginId('main', activePanelId)}
@@ -837,10 +985,30 @@ function ConnectedApsisShellBody({
           })}
         </SlotErrorBoundary>
       ) : null,
-    [rootProps.renderSlot, activePanelId, pageCrash, supervisor, t],
+    [rootProps.renderSlot, isLoungeActive, activePanelId, pageCrash, supervisor, t],
   )
 
-  const rightbarContent = useMemo(
+  const pageContent = useMemo(
+    () =>
+      !isLoungeActive && activePanelId !== null ? (
+        <SlotErrorBoundary
+          slotName="main"
+          pluginId={supervisor.getOccupantPluginId('main', activePanelId)}
+          externalCrash={pageCrash}
+          onReload={() => supervisor.reloadSlot('main')}
+          t={t}
+        >
+          {rootProps.renderSlot(INTERNAL_HOST_SLOTS.main, {
+            entryKey: activePanelId,
+          })}
+        </SlotErrorBoundary>
+      ) : null,
+    [rootProps.renderSlot, isLoungeActive, activePanelId, pageCrash, supervisor, t],
+  )
+
+  // P0-01 & P2-01: Keep single-chat Rightbar subtree persistently mounted (hidden while Lounge is active)
+  // and provide a stable DOM portal host inside the same Rightbar for Lounge settings (zero ReactNode loop).
+  const singleChatRightbarSlot = useMemo(
     () => (
       <SlotErrorBoundary
         slotName="rightbar"
@@ -867,6 +1035,28 @@ function ConnectedApsisShellBody({
       supervisor,
       t,
     ],
+  )
+
+  const rightbarContent = useMemo(
+    () => (
+      <>
+        <div
+          style={isLoungeActive ? { display: 'none' } : { height: '100%' }}
+          aria-hidden={isLoungeActive || undefined}
+          data-apsis-single-rightbar-layer="true"
+        >
+          {singleChatRightbarSlot}
+        </div>
+        <div
+          ref={handleLoungeRightbarHostRef}
+          style={isLoungeActive ? { height: '100%' } : { display: 'none' }}
+          aria-hidden={!isLoungeActive || undefined}
+          data-apsis-rightbar-content={isLoungeActive ? 'true' : undefined}
+          data-apsis-lounge-rightbar-host="true"
+        />
+      </>
+    ),
+    [isLoungeActive, singleChatRightbarSlot, handleLoungeRightbarHostRef],
   )
 
   const bottomContent = useMemo(
@@ -941,6 +1131,9 @@ function ConnectedApsisShellBody({
     hasSlotError: Object.keys(slotCrashes).length > 0,
     appearanceStore,
     onOpenLoungeRoom,
+    onOpenLoungeCreate,
+    activeLoungeRoomId,
+    loungeAdapter,
     atlasMinimizeBridge,
     renderWorkshopPanelIcon: rootProps.renderFactorySlot ? renderWorkshopPanelIcon : undefined,
     draftStore,
@@ -1174,8 +1367,9 @@ function ConnectedApsisShellBody({
         drawerPinned={layoutState.drawerPinned}
         floatingDrawerOpen={layoutState.floatingDrawerOpen}
         onCloseFloatingDrawer={handleCloseFloatingDrawer}
-        rightbarCardMode={layoutState.rightbarCardMode}
+        rightbarCardMode={effectiveLayoutState.rightbarCardMode}
         mainContent={mainContent}
+        focusOverlayContent={focusOverlayContent}
         pageContent={pageContent}
         pageChromeHeader={spatialBridge.pageChromeHeader}
         atlasContent={atlasContent}
@@ -1622,7 +1816,7 @@ export function apply(ctx: ClientContextLike): void {
       }
       try {
         layoutStore.setFloatingDrawerOpen(false)
-        layoutStore.setPosture('page')
+        layoutStore.setPosture('focus')
         layout.selectPanel(loungePanelKey)
       } finally {
         selectingLoungeViaDeepLink = false
@@ -1633,6 +1827,9 @@ export function apply(ctx: ClientContextLike): void {
       const trimmed = sessionId.trim()
       if (!trimmed) return
       openLoungePagePanel({ sessionId: trimmed, mode: 'room' })
+    }
+    const openLoungeCreate = (): void => {
+      openLoungePagePanel({ mode: 'create' })
     }
     const openSettingsPanel = (target?: SettingsDeepLinkTarget): boolean => {
       const settingsPanelKey = ctx.slots
@@ -1730,6 +1927,7 @@ export function apply(ctx: ClientContextLike): void {
     const liveLoungeAdapter = createLiveLoungeAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
     })
+    const loungeRightbarBridge = createLoungeRightbarBridge()
 
     const getMainSessionIdForOnboarding = (): string | undefined => {
       try {
@@ -1934,6 +2132,9 @@ export function apply(ctx: ClientContextLike): void {
                 environmentStore={windowEnvironmentStore}
                 appearanceStore={appearanceStore}
                 onOpenLoungeRoom={openLoungeRoom}
+                onOpenLoungeCreate={openLoungeCreate}
+                loungeAdapter={liveLoungeAdapter}
+                loungeRightbarBridge={loungeRightbarBridge}
                 onOpenSession={openHomeSession}
                 onOpenArtifactInFocus={openArtifactInFocus}
                 atlasMinimizeBridge={atlasMinimizeBridge}
@@ -2082,13 +2283,7 @@ export function apply(ctx: ClientContextLike): void {
       ApsisMemoryMainPanel as (props: never) => ReactNode,
     )
 
-    // Register full-viewport `'apsis-lounge'` panel inside DSH `'main'` slot
-    const closeLoungePanel = (): void => {
-      loungeDeepLink.clearPending()
-      layoutStore.setFloatingDrawerOpen(false)
-      layoutStore.setPosture(resolveReturnPostureFromHost(ctx))
-      layout.selectPanel(null)
-    }
+    // Register first-class Focus-stage `'apsis-lounge'` panel inside DSH `'main'` slot
     const openUserPersonasFromLounge = (): void => {
       loungeDeepLink.clearPending()
       openMemoryPagePanel({ kind: 'user-personas' })
@@ -2111,7 +2306,8 @@ export function apply(ctx: ClientContextLike): void {
           onMinimizeToAtlas={sessionId =>
             atlasMinimizeBridge.requestMinimize({ sessionId, isGroup: true })
           }
-          onClose={closeLoungePanel}
+          hideRoomList
+          rightbarBridge={loungeRightbarBridge}
         />
       </SlotErrorBoundary>
     )
@@ -2536,6 +2732,7 @@ export function apply(ctx: ClientContextLike): void {
         openHomeSessionRef.current = null
       }
       onboardingController.dispose()
+      loungeRightbarBridge.reset()
       liveLoungeAdapter.dispose()
       loungeDeepLink.clear()
       liveMemoryPageAdapter.dispose()

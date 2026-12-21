@@ -1245,6 +1245,19 @@
     width: auto;
   }
 
+  .mainFocusOverlayLayer {
+    position: relative;
+    z-index: var(--apsis-z-room);
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
   .pageShell {
     position: relative;
     z-index: var(--apsis-z-room);

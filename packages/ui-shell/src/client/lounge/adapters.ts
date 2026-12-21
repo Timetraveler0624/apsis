@@ -606,6 +606,51 @@ function normalizeRoomSummary(
       ? group.memoryModeLocked
       : speakerAttributionCount > 0 || relay.activeTurn > 0
 
+  const rawUsage = group.contextUsage
+  const rawEstimated =
+    rawUsage &&
+    typeof rawUsage.estimatedTokens === 'number' &&
+    Number.isFinite(rawUsage.estimatedTokens)
+      ? Math.max(0, Math.round(rawUsage.estimatedTokens))
+      : rawUsage && typeof rawUsage.usedTokens === 'number' && Number.isFinite(rawUsage.usedTokens)
+        ? Math.max(0, Math.round(rawUsage.usedTokens))
+        : null
+  const rawWindow =
+    rawUsage &&
+    typeof rawUsage.contextWindow === 'number' &&
+    Number.isFinite(rawUsage.contextWindow) &&
+    rawUsage.contextWindow > 0
+      ? Math.max(1, Math.round(rawUsage.contextWindow))
+      : null
+  const contextUsage =
+    rawUsage && rawEstimated !== null
+      ? {
+          estimatedTokens: rawEstimated,
+          usedTokens: rawEstimated,
+          contextWindow: rawWindow,
+          percent:
+            rawWindow !== null
+              ? Math.max(0, Math.min(100, Math.round((rawEstimated / rawWindow) * 100)))
+              : typeof rawUsage.percent === 'number' && Number.isFinite(rawUsage.percent)
+                ? Math.max(0, Math.min(100, Math.round(rawUsage.percent)))
+                : null,
+          systemTokens:
+            typeof rawUsage.systemTokens === 'number' && Number.isFinite(rawUsage.systemTokens)
+              ? Math.max(0, Math.round(rawUsage.systemTokens))
+              : 0,
+          messageTokens:
+            typeof rawUsage.messageTokens === 'number' && Number.isFinite(rawUsage.messageTokens)
+              ? Math.max(0, Math.round(rawUsage.messageTokens))
+              : 0,
+          surfaceMessageCount:
+            typeof rawUsage.surfaceMessageCount === 'number' &&
+            Number.isFinite(rawUsage.surfaceMessageCount)
+              ? Math.max(0, Math.round(rawUsage.surfaceMessageCount))
+              : 0,
+          canCompact: Boolean(rawUsage.canCompact),
+        }
+      : undefined
+
   return {
     sessionId: group.sessionId,
     groupId: group.groupId ?? group.sessionId,
@@ -618,6 +663,7 @@ function normalizeRoomSummary(
     routingMode: normalizeRoutingMode(group.routingMode, defaultRoutingMode),
     memoryMode,
     memoryModeLocked,
+    ...(contextUsage ? { contextUsage } : {}),
     hideHumanIdentity: Boolean(group.hideHumanIdentity),
     ...(typeof group.humanBio === 'string' ? { humanBio: group.humanBio } : {}),
     ...(typeof group.userPersonaId === 'string' && group.userPersonaId.trim()
@@ -809,6 +855,7 @@ export function createLiveLoungeAdapter(
     string,
     { readonly view: ApsisGroupSessionViewLike; readonly baseRevision: number | undefined }
   >()
+  const lastAuthoritativeGroupsByNorm = new Map<string, ApsisGroupSessionViewLike>()
   const pendingCreatedRooms = new Map<
     string,
     {
@@ -913,19 +960,37 @@ export function createLiveLoungeAdapter(
     const defaultMaxRelayHops = clampRelayHops(groupSnapshot?.defaultMaxRelayHops, 3)
 
     const hasAuthoritativeGroups = Array.isArray(groupSnapshot?.groups)
-    // R5-B-P1-01: Treat the room list as authoritative only when the backend's initial cold-room
-    // index scan has completed (`indexReady !== false`), preventing draft cleanup mid-scan.
-    const roomsAuthoritative = hasAuthoritativeGroups && groupSnapshot?.indexReady !== false
+    // Treat the room list as authoritative only when both backend index scan completed
+    // (`indexReady !== false`) AND durable persistence is connected (`persistenceConnected !== false`),
+    // preventing false draft pruning or modal dismissal during transient scans/disconnects.
+    const roomsAuthoritative =
+      hasAuthoritativeGroups &&
+      groupSnapshot?.indexReady !== false &&
+      groupSnapshot?.persistenceConnected !== false
     const mergedGroupsByNorm = new Map<string, ApsisGroupSessionViewLike>()
     for (const g of groupSnapshot?.groups ?? []) {
       const norm = normalizeApsisSessionId(g.sessionId)
       if (norm) mergedGroupsByNorm.set(norm, g)
     }
+    if (roomsAuthoritative) {
+      lastAuthoritativeGroupsByNorm.clear()
+      for (const [norm, g] of mergedGroupsByNorm.entries()) {
+        lastAuthoritativeGroupsByNorm.set(norm, g)
+      }
+    } else {
+      // P1-06: Preserve previously authoritative rooms across transient non-authoritative snapshots
+      // so activeRoom & settings state never jump away when an incomplete scan arrives.
+      for (const [norm, prevGroup] of lastAuthoritativeGroupsByNorm.entries()) {
+        if (!mergedGroupsByNorm.has(norm)) {
+          mergedGroupsByNorm.set(norm, prevGroup)
+        }
+      }
+    }
     for (const [norm, override] of roomOverrides.entries()) {
       const fromSnap = mergedGroupsByNorm.get(norm)
       // Never reinstate a room removed from an authoritative upstream snapshot.
       if (!fromSnap) {
-        if (!hasAuthoritativeGroups) {
+        if (!roomsAuthoritative) {
           mergedGroupsByNorm.set(norm, override.view)
         }
       } else {
@@ -1003,6 +1068,10 @@ export function createLiveLoungeAdapter(
         typeof groupSnapshot?.memoryConnected === 'boolean'
           ? groupSnapshot.memoryConnected
           : Boolean(clients.memory),
+      ...(typeof groupSnapshot?.autoCompactionThresholdRatio === 'number' &&
+      Number.isFinite(groupSnapshot.autoCompactionThresholdRatio)
+        ? { autoCompactionThresholdRatio: groupSnapshot.autoCompactionThresholdRatio }
+        : {}),
       defaultRoutingMode,
       defaultMaxRelayHops,
       humanDisplayName: groupSnapshot?.humanDisplayName?.trim() || 'User',
@@ -1516,6 +1585,7 @@ export function createLiveLoungeAdapter(
         timelines.delete(norm)
         relayOverrides.delete(norm)
         roomOverrides.delete(norm)
+        lastAuthoritativeGroupsByNorm.delete(norm)
         pendingCreatedRooms.delete(norm)
         loadedMessageRooms.delete(norm)
         needsBackfillRooms.delete(norm)
@@ -1687,7 +1757,11 @@ export function createLiveLoungeAdapter(
               if (disposed) return
               // Reconcile local overrides against authoritative upstream snapshot updates.
               const upstreamSnap = clients.groupChat?.store.getSnapshot()
-              if (Array.isArray(upstreamSnap?.groups)) {
+              const isAuthoritativeUpstream =
+                Array.isArray(upstreamSnap?.groups) &&
+                upstreamSnap.indexReady !== false &&
+                upstreamSnap.persistenceConnected !== false
+              if (isAuthoritativeUpstream && upstreamSnap?.groups) {
                 const upstreamRev = upstreamSnap.revision
                 const liveNorms = new Set(
                   upstreamSnap.groups
@@ -1798,6 +1872,7 @@ export function createLiveLoungeAdapter(
       disconnectRoomStream()
       relayOverrides.clear()
       roomOverrides.clear()
+      lastAuthoritativeGroupsByNorm.clear()
       pendingCreatedRooms.clear()
       timelines.clear()
       loadedMessageRooms.clear()
@@ -2512,6 +2587,7 @@ export function createLiveLoungeAdapter(
       timelines.delete(norm)
       relayOverrides.delete(norm)
       roomOverrides.delete(norm)
+      lastAuthoritativeGroupsByNorm.delete(norm)
       pendingCreatedRooms.delete(norm)
       loadedMessageRooms.delete(norm)
       needsBackfillRooms.delete(norm)

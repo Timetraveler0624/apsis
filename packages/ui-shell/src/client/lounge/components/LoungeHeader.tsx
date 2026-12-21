@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
 import { ApsisPageCloseButton } from '../../settings/components/SettingsControls.js'
 import type { LoungeRoomSummary } from '../types.js'
-import { cx, MemberAvatarStack } from './LoungeShared.js'
+import { cx } from './LoungeShared.js'
 import css from './LoungeHeader.module.css'
 
 export interface LoungeHeaderProps {
@@ -16,7 +16,7 @@ export interface LoungeHeaderProps {
 
 const MINIMIZE_TO_ATLAS_ICON = (
   <svg
-    className={css.atlasIcon}
+    className={css.actionIcon}
     viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
@@ -29,19 +29,19 @@ const MINIMIZE_TO_ATLAS_ICON = (
   </svg>
 )
 
-const DRAWER_SETTINGS_ICON = (
+const SETTINGS_GEAR_ICON = (
   <svg
-    className={css.settingsIcon}
-    viewBox="0 0 16 16"
+    className={css.actionIcon}
+    viewBox="0 0 24 24"
     fill="none"
     stroke="currentColor"
-    strokeWidth="1.4"
+    strokeWidth="1.75"
     strokeLinecap="round"
     strokeLinejoin="round"
     aria-hidden="true"
   >
-    <circle cx="8" cy="8" r="2.2" />
-    <path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+    <circle cx="12" cy="12" r="3" />
+    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
   </svg>
 )
 
@@ -54,7 +54,6 @@ export function LoungeHeader({
   t,
 }: LoungeHeaderProps): ReactNode {
   const displayTitle = room.title.trim() || t('lounge.common.untitledRoom')
-  const trimmedTopic = room.topic.trim()
 
   const memoryLabel =
     room.memoryMode === 'incognito'
@@ -63,7 +62,7 @@ export function LoungeHeader({
   const memoryTitle = room.memoryModeLocked
     ? `${memoryLabel} · ${t('lounge.header.memoryLocked')}`
     : memoryLabel
-  const membersSettingsTitle = t('lounge.header.membersTrigger', { count: room.members.length })
+  const settingsTitle = t('lounge.header.settingsTooltip')
 
   return (
     <header className={css.header} data-apsis-lounge-header="true">
@@ -71,27 +70,6 @@ export function LoungeHeader({
         <h2 className={css.roomTitle} title={displayTitle} data-testid="lounge-header-title">
           {displayTitle}
         </h2>
-        {trimmedTopic && (
-          <p className={css.roomTopic} title={trimmedTopic} data-testid="lounge-header-topic">
-            {trimmedTopic}
-          </p>
-        )}
-      </div>
-
-      <div className={css.metaCluster}>
-        <button
-          type="button"
-          className={cx(css.membersTrigger, drawerOpen && css.membersTriggerActive)}
-          aria-expanded={drawerOpen}
-          aria-label={membersSettingsTitle}
-          title={membersSettingsTitle}
-          data-testid="lounge-header-members-btn"
-          onClick={onToggleDrawer}
-        >
-          <MemberAvatarStack members={room.members} maxVisible={3} />
-          <span className={css.membersCount}>{room.members.length}</span>
-          {DRAWER_SETTINGS_ICON}
-        </button>
 
         <span
           className={cx(
@@ -119,11 +97,13 @@ export function LoungeHeader({
             </svg>
           )}
         </span>
+      </div>
 
+      <div className={css.metaCluster}>
         {onMinimizeToAtlas && (
           <button
             type="button"
-            className={css.atlasMinimizeBtn}
+            className={css.headerIconBtn}
             aria-label={t('atlas.window.minimizeToAtlas')}
             title={t('atlas.window.minimizeToAtlas')}
             data-apsis-minimize-to-atlas="true"
@@ -133,6 +113,19 @@ export function LoungeHeader({
             {MINIMIZE_TO_ATLAS_ICON}
           </button>
         )}
+
+        <button
+          type="button"
+          className={cx(css.headerIconBtn, drawerOpen && css.headerIconBtnActive)}
+          aria-expanded={drawerOpen}
+          aria-label={settingsTitle}
+          title={settingsTitle}
+          data-apsis-lounge-settings-trigger="true"
+          data-testid="lounge-header-settings-btn"
+          onClick={onToggleDrawer}
+        >
+          {SETTINGS_GEAR_ICON}
+        </button>
 
         {onClose && (
           <>

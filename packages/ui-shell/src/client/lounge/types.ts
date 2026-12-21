@@ -118,6 +118,17 @@ export interface LoungeRelayState {
   readonly pendingRetryMessageIds?: readonly string[]
 }
 
+export interface LoungeContextUsage {
+  readonly estimatedTokens: number
+  readonly usedTokens: number
+  readonly contextWindow: number | null
+  readonly percent: number | null
+  readonly systemTokens: number
+  readonly messageTokens: number
+  readonly surfaceMessageCount: number
+  readonly canCompact: boolean
+}
+
 export interface LoungeRoomSummary {
   readonly sessionId: string
   readonly groupId: string
@@ -140,6 +151,7 @@ export interface LoungeRoomSummary {
   readonly userPersonaMissing?: boolean
   readonly relay: LoungeRelayState
   readonly speakerAttributionCount: number
+  readonly contextUsage?: LoungeContextUsage
   readonly createdAt: string
   readonly updatedAt: string
 }
@@ -320,9 +332,10 @@ export type LoungeCompactResult = ApsisGroupCompactResultLike & {
 
 export interface LoungeSnapshot {
   readonly available: boolean
-  /** True when `rooms` reflects an authoritative room list snapshot (false during hot-disable or pre-init). */
+  /** True when `rooms` reflects an authoritative room list snapshot (false during hot-disable, disconnected persistence, or pre-init). */
   readonly roomsAuthoritative?: boolean
   readonly memoryConnected: boolean
+  readonly autoCompactionThresholdRatio?: number
   readonly defaultRoutingMode: LoungeRoutingMode
   readonly defaultMaxRelayHops: number
   readonly humanDisplayName: string

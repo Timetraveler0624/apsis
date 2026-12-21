@@ -7,8 +7,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HostObservable } from '../src/client/chat/apsis-stores.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { createApsisDraftStore } from '../src/client/navigation/draft-store.js'
+import { ApsisLeftRail } from '../src/client/navigation/ApsisLeftRail.js'
+import { ApsisSessionDrawer } from '../src/client/navigation/ApsisSessionDrawer.js'
+import { ApsisShellView } from '../src/client/shell/ApsisShellFrame.js'
+import { createApsisLayoutStore, resolveShellGeometry } from '../src/client/shell/layout-store.js'
 import {
   ApsisLoungePage,
+  createLoungeRightbarBridge,
   createMockLoungeAdapter,
   getLoungeAvatarInitial,
   LOUNGE_HIDE_HUMAN_DISMISSED_STORAGE_KEY,
@@ -1242,7 +1247,7 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
 
       // UX-5: Open portaled room drawer from the merged single header trigger ([avatar stack · N + settings icon])
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
       const drawerEl = doc.body.querySelector('[data-testid="lounge-room-drawer"]')
@@ -1802,9 +1807,10 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
           }),
         )
       })
-      expect(container.querySelector('[data-testid="lounge-header-members-btn"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-settings-btn"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="lounge-header-memory"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="lounge-header-settings-btn"]')).toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-topic"]')).toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-members-btn"]')).toBeNull()
       expect(container.querySelector('[data-testid="lounge-header-routing"]')).toBeNull()
       expect(container.querySelector('[data-testid="lounge-header-compact-btn"]')).toBeNull()
       expect(container.querySelector('[data-testid="lounge-header-hops"]')).toBeNull()
@@ -2062,7 +2068,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
         await flushMicrotasks()
       })
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
 
       const drawerSelect = doc.body.querySelector(
@@ -2156,7 +2162,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
         await flushMicrotasks()
       })
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
 
       const personaSelect = doc.body.querySelector(
@@ -2308,7 +2314,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
 
       // 1. Open portaled drawer, then open HideHumanIdentity modal inside drawer
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         doc.body.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!.click()
@@ -2332,7 +2338,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
 
       // 2. Open drawer -> open portaled compact confirm modal -> Escape closes modal without closing drawer or Lounge
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
       act(() => {
@@ -2448,13 +2454,10 @@ describe('ApsisLoungePage — Clair Aesthetic Audit Pass', () => {
         expect(el.textContent).toBe(init)
       }
 
-      // Header avatar stack caps at 3 visible circles + "+1" overflow chip for 4-member room
-      const headerStack = container.querySelector(
-        '[data-testid="lounge-header-members-btn"] [data-apsis-lounge-avatar-stack="true"]',
-      )!
-      expect(headerStack.querySelectorAll('[data-apsis-lounge-avatar="true"]').length).toBe(3)
-      const overflowChip = headerStack.querySelector('[data-apsis-lounge-avatar-overflow="1"]')
-      expect(overflowChip?.textContent).toBe('+1')
+      // Header no longer renders duplicate member avatar stacks; MemberAvatarStack itself enforces cap of 3 + "+1"
+      expect(
+        container.querySelector('[data-apsis-lounge-header="true"] [data-apsis-lounge-avatar-stack="true"]'),
+      ).toBeNull()
 
       // Even if a caller passes maxVisible > 3, MemberAvatarStack enforces cap of 3
       await act(async () => {
@@ -2606,7 +2609,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // Open portaled drawer & verify backdrop exists directly in document.body
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
       expect(doc.body.querySelector('[data-testid="lounge-drawer-backdrop"]')).not.toBeNull()
@@ -2670,7 +2673,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       })
       if (!doc.body.querySelector('[data-testid="lounge-room-drawer"]')) {
         act(() => {
-          container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+          container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
         })
       }
       act(() => {
@@ -3072,7 +3075,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // Open drawer and edit ONLY topic
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '未保存的主题草稿')
@@ -3142,7 +3145,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // B-P1-03: Open compact confirm modal on active room, then delete that room externally -> modal auto-closes!
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         doc.body.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
@@ -3451,7 +3454,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // Open drawer and edit ONLY topic
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         changeInputValue(
@@ -3563,7 +3566,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // Open drawer & make dirty while room is idle
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '草稿')
@@ -3710,7 +3713,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // R2-P3-04: compactRoom returning { compacted: false, refreshFailed: true } displays non-misleading notice
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         doc.body.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
@@ -3911,7 +3914,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
       expect(adapter.state.getSnapshot().activeRoomId).toBe('room-doc-polish')
@@ -3955,7 +3958,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // Open active room-arch-review drawer -> open Delete modal -> confirm delete (HTTP pending)
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         doc.body.querySelector('[data-testid="lounge-drawer-delete-btn"]')!.click()
@@ -3980,7 +3983,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // User explicitly opens room-doc-polish's drawer BEFORE delete HTTP returns
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
@@ -4009,7 +4012,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // Open drawer & dirty topic
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
         changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '未保存修改')
@@ -4017,7 +4020,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // R3-B-P2-05: Clicking header members button while dirty triggers discard confirmation instead of closing silently
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
@@ -4363,7 +4366,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // Open clean drawer on room-arch-review
       act(() => {
-        container.querySelector('[data-testid="lounge-header-members-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
@@ -4669,6 +4672,266 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       expect(
         container.querySelector('[data-testid="lounge-retry-speaker-msg-delayed-ack"]')!.disabled,
       ).toBe(false)
+    })
+  })
+})
+
+describe('UX-5 Batch 2 — Single-Chat Shell Unification (Focus Stage, Unified Drawer & Standard Rightbar)', () => {
+  it('supports ApsisSessionDrawer scope="lounge" with fuzzy search, rename, archive, and non-flashing delete while keeping character/all scopes free of groups', async () => {
+    await withMountedDom(async ({ container, root, doc, changeInputValue }) => {
+      const deletedIds: string[] = []
+      const renamedCalls: Array<{ id: string; title: string }> = []
+      const selectedLoungeIds: string[] = []
+      let newLoungeCount = 0
+
+      const loungeSessions = [
+        {
+          id: 'grp-room-1',
+          title: '谁是卧底群聊',
+          isGroup: true,
+          blank: false,
+          archived: false,
+          running: false,
+          updatedAt: Date.now(),
+          loungeTopic: '五个 AI 找卧底',
+          loungeMemberNames: ['大肥鱼', '极其喵', '大小姐', '防御龙'],
+        },
+        {
+          id: 'grp-room-archived',
+          title: '旧的客厅归档',
+          isGroup: true,
+          blank: false,
+          archived: true,
+          running: false,
+          updatedAt: Date.now() - 86_400_000,
+        },
+      ]
+      const singleSessions = [
+        {
+          id: 'single-1',
+          title: '单聊日常',
+          agentId: 'liora',
+          isGroup: false,
+          blank: false,
+          archived: false,
+          running: false,
+          updatedAt: Date.now(),
+        },
+      ]
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisSessionDrawer, {
+            sessions: singleSessions,
+            loungeSessions,
+            activeLoungeRoomId: 'grp-room-1',
+            scope: 'lounge',
+            portalDialog: false,
+            onNewLoungeRoom: () => {
+              newLoungeCount += 1
+            },
+            onSelectLoungeRoom: id => {
+              selectedLoungeIds.push(id)
+            },
+            onRenameLoungeRoom: (id, title) => {
+              renamedCalls.push({ id, title })
+            },
+            onDeleteLoungeRoom: async id => {
+              deletedIds.push(id)
+            },
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // Lounge scope renders group rooms, excludes single chats, and highlights active room
+      expect(container.querySelector('[data-apsis-session-row="grp-room-1"]')).not.toBeNull()
+      expect(
+        container.querySelector('[data-apsis-session-row="grp-room-1"]')?.getAttribute('data-active'),
+      ).toBe('true')
+      expect(container.querySelector('[data-apsis-session-row="single-1"]')).toBeNull()
+
+      // Clicking `+` creates a new Lounge room
+      act(() => {
+        container.querySelector('[data-apsis-drawer-new="true"]')!.click()
+      })
+      expect(newLoungeCount).toBe(1)
+
+      // Clicking row selects the Lounge room
+      act(() => {
+        container
+          .querySelector('[data-apsis-session-row="grp-room-1"] [data-apsis-row-trigger="true"]')!
+          .click()
+      })
+      expect(selectedLoungeIds).toEqual(['grp-room-1'])
+
+      // Fuzzy search matches member names and scenario topic
+      const searchInput = container.querySelector('[data-apsis-drawer-search="true"]')!
+      act(() => {
+        changeInputValue(searchInput, '极其喵')
+      })
+      expect(container.querySelector('[data-apsis-session-row="grp-room-1"]')).not.toBeNull()
+      act(() => {
+        changeInputValue(searchInput, '不存在的关键词')
+      })
+      expect(container.querySelector('[data-apsis-session-row="grp-room-1"]')).toBeNull()
+      act(() => {
+        changeInputValue(searchInput, '')
+      })
+
+      // Row action menu -> Delete opens confirmation modal directly without flashing and confirms delete
+      act(() => {
+        container
+          .querySelector('[data-apsis-session-row="grp-room-1"] [data-apsis-row-menu-trigger="true"]')!
+          .click()
+      })
+      expect(container.querySelector('[data-apsis-row-action="fork"]')).toBeNull()
+      expect(container.querySelector('[data-apsis-row-action="pin"]')).toBeNull()
+      act(() => {
+        container.querySelector('[data-apsis-row-action="delete"]')!.click()
+      })
+      const confirmBtn =
+        container.querySelector('[data-apsis-delete-confirm="true"]') ??
+        doc.body.querySelector('[data-apsis-delete-confirm="true"]')
+      expect(confirmBtn).not.toBeNull()
+      await act(async () => {
+        confirmBtn!.click()
+        await flushMicrotasks()
+      })
+      expect(deletedIds).toEqual(['grp-room-1'])
+
+      // Switching to scope="all" strictly excludes group rooms
+      await act(async () => {
+        root.render(
+          createElement(ApsisSessionDrawer, {
+            sessions: [...singleSessions, ...loungeSessions],
+            loungeSessions,
+            scope: 'all',
+            portalDialog: false,
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-apsis-session-row="single-1"]')).not.toBeNull()
+      expect(container.querySelector('[data-apsis-session-row="grp-room-1"]')).toBeNull()
+    })
+  })
+
+  it('wires ApsisLeftRail Lounge hover/re-click, Focus-stage overlay without unmounting single chat, and standard Rightbar Lounge settings', async () => {
+    await withMountedDom(async ({ container, root, doc }) => {
+      let hoveredLounge = 0
+      let toggledDrawer = 0
+      await act(async () => {
+        root.render(
+          createElement(ApsisLeftRail, {
+            activeId: 'lounge',
+            characters: [],
+            drawerOpen: false,
+            onHoverLounge: () => {
+              hoveredLounge += 1
+            },
+            onRequestOpenLoungeDrawer: () => {
+              toggledDrawer += 1
+            },
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+      const loungeBtn = container.querySelector('[data-apsis-rail-id="lounge"]')!
+      expect(loungeBtn.getAttribute('aria-expanded')).toBe('false')
+      act(() => {
+        loungeBtn.click()
+      })
+      expect(toggledDrawer).toBe(1)
+
+      // Focus overlay keeps single-chat conversation mounted & hidden underneath while suppressing edge outline
+      const layoutStore = createApsisLayoutStore({ initialPosture: 'focus', spatialRailEnabled: true })
+      const geometry = resolveShellGeometry(layoutStore.getState())
+      await act(async () => {
+        root.render(
+          createElement(ApsisShellView, {
+            geometry,
+            posture: 'focus',
+            drawerOpen: false,
+            mainContent: createElement('div', { 'data-testid': 'single-chat-mounted' }, 'single'),
+            focusOverlayContent: createElement('div', { 'data-testid': 'lounge-focus-stage' }, 'lounge'),
+            edgeOutlineContent: createElement('div', { 'data-testid': 'single-edge-outline' }, 'outline'),
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="single-chat-mounted"]')).not.toBeNull()
+      expect(
+        container
+          .querySelector('[data-apsis-main-conversation-layer="true"]')
+          ?.getAttribute('aria-hidden'),
+      ).toBe('true')
+      expect(container.querySelector('[data-testid="lounge-focus-stage"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="single-edge-outline"]')).toBeNull()
+      expect(container.querySelector('[data-apsis-page-shell="true"]')).toBeNull()
+
+      // ApsisLoungePage hideRoomList + rightbarBridge projects settings cleanly into host Rightbar
+      // and never auto-dismisses confirmation modals on transient non-authoritative snapshots
+      const baseAdapter = createMockLoungeAdapter({ scenario: 'active-room', locale: 'zh' })
+      let snap: LoungeSnapshot = { ...baseAdapter.state.getSnapshot(), roomsAuthoritative: true }
+      const listeners = new Set<() => void>()
+      const wrappedAdapter: LoungeAdapter = {
+        ...baseAdapter,
+        state: {
+          getSnapshot: () => snap,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+      }
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarPortalHost = doc.createElement('div')
+      doc.body.appendChild(rightbarPortalHost)
+      rightbarBridge.setPortalHost(rightbarPortalHost as unknown as HTMLElement)
+      let bridgeUpdateCount = 0
+      const unsubBridge = rightbarBridge.state.subscribe(() => {
+        bridgeUpdateCount += 1
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter: wrappedAdapter,
+            hideRoomList: true,
+            rightbarBridge,
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      expect(container.querySelector('[data-apsis-lounge-room-list="true"]')).toBeNull()
+      expect(rightbarBridge.getState().open).toBe(false)
+
+      // Clicking far-right gear icon opens settings via portal into standard Rightbar host (zero update loop)
+      await act(async () => {
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(rightbarBridge.getState().open).toBe(true)
+      expect(rightbarPortalHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(bridgeUpdateCount).toBeLessThanOrEqual(2)
+
+      // Host requestClose() cleanly closes settings
+      await act(async () => {
+        rightbarBridge.requestClose()
+        await flushMicrotasks()
+      })
+      expect(rightbarBridge.getState().open).toBe(false)
+      expect(rightbarPortalHost.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
+      unsubBridge()
+      rightbarPortalHost.remove()
+      expect(hoveredLounge).toBe(0)
     })
   })
 })

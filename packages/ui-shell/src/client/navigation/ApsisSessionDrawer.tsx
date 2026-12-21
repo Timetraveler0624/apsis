@@ -47,18 +47,24 @@ const MENU_ESTIMATED_WIDTH_PX = 184
 const MENU_ESTIMATED_HEIGHT_PX = 240
 const LIVE_TIME_REFRESH_MS = 60_000
 
-export type SessionDrawerScope = 'character' | 'all'
+export type SessionDrawerScope = 'character' | 'lounge' | 'all'
 
 export interface ApsisSessionDrawerProps {
-  /** All available sessions (unfiltered; drawer filters by scope & `[H24]` fuzzy query). */
+  /** All available single-chat sessions (unfiltered; drawer filters by scope & `[H24]` fuzzy query). */
   readonly sessions: readonly NavigationSessionItem[]
+  /** Dedicated Lounge group-chat rooms rendered when `scope === 'lounge'` (kept strictly separate from 1v1 sessions). */
+  readonly loungeSessions?: readonly NavigationSessionItem[]
+  /** Active foreground Lounge room ID when `scope === 'lounge'`. */
+  readonly activeLoungeRoomId?: string | null
+  /** Normalized Lounge room IDs currently holding non-empty unsent drafts. */
+  readonly loungeDraftSessionIds?: ReadonlySet<string>
   /** Active foreground session ID (highlighted & protected against blind deletion). */
   readonly activeSessionId?: string | null
   /** Currently focused character ID (used when `scope === 'character'`). */
   readonly activeCharacterId?: string | null
   /** Display name of the currently focused character (neutral fallback used if omitted). */
   readonly activeCharacterName?: string | null
-  /** Controlled scope (`'character' | 'all'`); uncontrolled if omitted. */
+  /** Controlled scope (`'character' | 'lounge' | 'all'`); uncontrolled if omitted. */
   readonly scope?: SessionDrawerScope
   readonly defaultScope?: SessionDrawerScope
   readonly onScopeChange?: (scope: SessionDrawerScope) => void
@@ -77,6 +83,13 @@ export interface ApsisSessionDrawerProps {
   readonly onRequestDeleteWorkspace?: (workspaceId: string) => void
   readonly onNewSession?: (agentId?: string | null) => void
   readonly onSelectSession?: (sessionId: string) => void
+  readonly onNewLoungeRoom?: () => void
+  readonly onSelectLoungeRoom?: (sessionId: string) => void
+  readonly onRenameLoungeRoom?: (sessionId: string, nextTitle: string) => void | Promise<void>
+  readonly onArchiveLoungeRoom?: (sessionId: string) => void | Promise<void>
+  readonly onUnarchiveLoungeRoom?: (sessionId: string) => void | Promise<void>
+  readonly onRestoreAndOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
+  readonly onDeleteLoungeRoom?: (sessionId: string) => Promise<void>
   /** Optional hover callback for cross-highlighting sessions in Star Atlas 3D view. */
   readonly onHoverSession?: (sessionId: string | null) => void
   readonly onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>
@@ -277,6 +290,9 @@ function clampMenuCoords(
  */
 export function ApsisSessionDrawer({
   sessions,
+  loungeSessions,
+  activeLoungeRoomId = null,
+  loungeDraftSessionIds,
   activeSessionId = null,
   activeCharacterId = null,
   activeCharacterName = null,
@@ -293,6 +309,13 @@ export function ApsisSessionDrawer({
   onRequestDeleteWorkspace,
   onNewSession,
   onSelectSession,
+  onNewLoungeRoom,
+  onSelectLoungeRoom,
+  onRenameLoungeRoom,
+  onArchiveLoungeRoom,
+  onUnarchiveLoungeRoom,
+  onRestoreAndOpenLoungeRoom,
+  onDeleteLoungeRoom,
   onHoverSession,
   onRenameSession,
   onTogglePinSession,
@@ -355,7 +378,27 @@ export function ApsisSessionDrawer({
 
   const effectiveScope: SessionDrawerScope =
     controlledScope ?? (activeCharacterId ? uncontrolledScope : 'all')
-  const effectiveGroupMode: SessionGroupMode = controlledGroupMode ?? defaultGroupMode
+  const isLoungeScope = effectiveScope === 'lounge'
+  const effectiveGroupMode: SessionGroupMode = isLoungeScope
+    ? 'time'
+    : (controlledGroupMode ?? defaultGroupMode)
+  const sourceSessions = isLoungeScope ? (loungeSessions ?? []) : sessions
+  const effectiveDraftIds = isLoungeScope
+    ? (loungeDraftSessionIds ?? draftSessionIds)
+    : draftSessionIds
+  const effectiveSelectSession = isLoungeScope
+    ? (onSelectLoungeRoom ?? onSelectSession)
+    : onSelectSession
+  const effectiveRenameSession = isLoungeScope ? onRenameLoungeRoom : onRenameSession
+  const effectiveArchiveSession = isLoungeScope
+    ? (onArchiveLoungeRoom ?? onArchiveSession)
+    : onArchiveSession
+  const effectiveUnarchiveSession = isLoungeScope
+    ? (onUnarchiveLoungeRoom ?? onUnarchiveSession)
+    : onUnarchiveSession
+  const effectiveRestoreAndOpenSession = isLoungeScope
+    ? (onRestoreAndOpenLoungeRoom ?? onRestoreAndOpenSession)
+    : onRestoreAndOpenSession
 
   const setScope = useCallback(
     (next: SessionDrawerScope) => {
@@ -555,43 +598,70 @@ export function ApsisSessionDrawer({
     }
   }, [rowMenu, closeRowMenu])
 
-  const normalizedActiveId = normalizeApsisSessionId(activeSessionId)
+  const normalizedActiveId = normalizeApsisSessionId(
+    isLoungeScope ? activeLoungeRoomId : activeSessionId,
+  )
 
+  const filterScopeKind: 'character' | 'lounge' | 'all' = isLoungeScope
+    ? 'lounge'
+    : effectiveScope === 'character' && activeCharacterId
+      ? 'character'
+      : 'all'
   const filterScope =
-    effectiveScope === 'character' && activeCharacterId ? activeCharacterId : 'all'
+    filterScopeKind === 'character' && activeCharacterId ? activeCharacterId : 'all'
 
   const filteredSessions = useMemo(
     () =>
-      filterSessions(sessions, {
+      filterSessions(sourceSessions, {
         scope: filterScope,
+        scopeKind: filterScopeKind,
         query,
         archivedMode: 'exclude',
-        excludeBlank: true,
+        excludeBlank: !isLoungeScope,
         memorySnapshot,
         agentsSnapshot,
         btwSnapshot,
       }),
-    [sessions, filterScope, query, memorySnapshot, agentsSnapshot, btwSnapshot],
+    [
+      sourceSessions,
+      filterScope,
+      filterScopeKind,
+      query,
+      isLoungeScope,
+      memorySnapshot,
+      agentsSnapshot,
+      btwSnapshot,
+    ],
   )
 
   const archivedSessions = useMemo(
     () =>
-      filterSessions(sessions, {
+      filterSessions(sourceSessions, {
         scope: filterScope,
+        scopeKind: filterScopeKind,
         query,
         archivedMode: 'only',
-        excludeBlank: true,
+        excludeBlank: !isLoungeScope,
         memorySnapshot,
         agentsSnapshot,
         btwSnapshot,
       }),
-    [sessions, filterScope, query, memorySnapshot, agentsSnapshot, btwSnapshot],
+    [
+      sourceSessions,
+      filterScope,
+      filterScopeKind,
+      query,
+      isLoungeScope,
+      memorySnapshot,
+      agentsSnapshot,
+      btwSnapshot,
+    ],
   )
 
   const menuSession = useMemo(() => {
     if (!rowMenu) return null
-    return sessions.find(s => s.id === rowMenu.sessionId) ?? null
-  }, [sessions, rowMenu])
+    return sourceSessions.find(s => s.id === rowMenu.sessionId) ?? null
+  }, [sourceSessions, rowMenu])
 
   useEffect(() => {
     if (rowMenu !== null && menuSession === null) {
@@ -602,9 +672,9 @@ export function ApsisSessionDrawer({
   const inspectedArchivedSession = useMemo(() => {
     if (!inspectedArchivedId) return null
     return (
-      sessions.find(s => s.id === inspectedArchivedId && Boolean(s.archived)) ?? null
+      sourceSessions.find(s => s.id === inspectedArchivedId && Boolean(s.archived)) ?? null
     )
-  }, [sessions, inspectedArchivedId])
+  }, [sourceSessions, inspectedArchivedId])
 
   useEffect(() => {
     if (inspectedArchivedId !== null && inspectedArchivedSession === null) {
@@ -664,13 +734,21 @@ export function ApsisSessionDrawer({
         const topSession = groups[0]?.sessions[0] ?? filteredSessions[0]
         if (topSession) {
           event.preventDefault()
-          onSelectSession?.(topSession.id)
+          effectiveSelectSession?.(topSession.id)
           return
         }
         const topArchived = archivedSessions[0]
         if (topArchived) {
           event.preventDefault()
-          setInspectedArchivedId(topArchived.id)
+          if (topArchived.isGroup) {
+            if (effectiveRestoreAndOpenSession) {
+              void effectiveRestoreAndOpenSession(topArchived.id)
+            } else {
+              effectiveSelectSession?.(topArchived.id)
+            }
+          } else {
+            setInspectedArchivedId(topArchived.id)
+          }
         }
       }
     },
@@ -681,7 +759,8 @@ export function ApsisSessionDrawer({
       groups,
       filteredSessions,
       archivedSessions,
-      onSelectSession,
+      effectiveSelectSession,
+      effectiveRestoreAndOpenSession,
     ],
   )
 
@@ -712,13 +791,13 @@ export function ApsisSessionDrawer({
 
   const sessionTitleById = useMemo(() => {
     const map = new Map<string, string>()
-    for (const s of sessions) {
+    for (const s of [...sessions, ...(loungeSessions ?? [])]) {
       const label = s.title?.trim() || t('drawer.untitled')
       map.set(s.id, label)
       map.set(normalizeApsisSessionId(s.id), label)
     }
     return map
-  }, [sessions, t])
+  }, [sessions, loungeSessions, t])
 
   const startRename = useCallback((session: NavigationSessionItem) => {
     setBlockedNotice(null)
@@ -734,16 +813,48 @@ export function ApsisSessionDrawer({
   const commitRename = useCallback(
     (sessionId: string) => {
       const trimmed = renameDraft.trim()
+      if (!trimmed) {
+        setRenamingId(null)
+        setRenameDraft('')
+        return
+      }
+      if (!effectiveRenameSession) {
+        setRenamingId(null)
+        setRenameDraft('')
+        return
+      }
+      setBlockedNotice(null)
       setRenamingId(null)
       setRenameDraft('')
-      if (!trimmed) return
-      void onRenameSession?.(sessionId, trimmed)
+      void Promise.resolve(effectiveRenameSession(sessionId, trimmed)).catch(err => {
+        setRenamingId(sessionId)
+        setRenameDraft(trimmed)
+        setBlockedNotice({
+          reason: 'active',
+          message:
+            err instanceof Error && err.message.trim()
+              ? err.message
+              : t('drawer.action.rename'),
+        })
+      })
     },
-    [renameDraft, onRenameSession],
+    [renameDraft, effectiveRenameSession, t],
   )
 
   const handleRenameKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>, sessionId: string) => {
+      // P2-05: Respect IME composition so confirming CJK candidates never submits or cancels rename.
+      const nativeEvt = event.nativeEvent as
+        | { readonly isComposing?: boolean; readonly keyCode?: number }
+        | undefined
+      if (
+        nativeEvt?.isComposing ||
+        nativeEvt?.keyCode === 229 ||
+        event.keyCode === 229 ||
+        event.key === 'Process'
+      ) {
+        return
+      }
       if (event.key === 'Enter') {
         event.preventDefault()
         event.stopPropagation()
@@ -768,9 +879,27 @@ export function ApsisSessionDrawer({
       }
 
       setBlockedNotice(null)
+      const reqSeq = ++deleteRequestSeqRef.current
+
+      if (session.isGroup) {
+        setDeleteModal({
+          session,
+          agentId: undefined,
+          phase: 'ready',
+          preview: {
+            sessionId: session.id,
+            agentId: '',
+            cascadedSessionIds: [],
+            affectedAgentIds: [],
+            isLive: Boolean(session.running),
+          },
+          errorMessage: null,
+        })
+        return
+      }
+
       const ownerAgentId =
         resolveSessionAgentId(session, memorySnapshot, agentsSnapshot) ?? undefined
-      const reqSeq = ++deleteRequestSeqRef.current
 
       if (typeof previewDeleteSession !== 'function') {
         setDeleteModal({
@@ -829,17 +958,82 @@ export function ApsisSessionDrawer({
     [memorySnapshot, agentsSnapshot, previewDeleteSession, t],
   )
 
+  // P1-05: Re-read live running status while delete confirmation modal is open so a room that
+  // became busy mid-confirmation immediately blocks deletion and reflects live state in the modal.
+  const effectiveDeleteModal = useMemo<SessionDeleteModalState | null>(() => {
+    if (!deleteModal) return null
+    const targetNorm = normalizeApsisSessionId(deleteModal.session.id)
+    const liveMatch = [...sessions, ...(loungeSessions ?? [])].find(
+      s => s.id === deleteModal.session.id || normalizeApsisSessionId(s.id) === targetNorm,
+    )
+    if (!liveMatch || !deleteModal.preview) return deleteModal
+    const isNowLive = Boolean(deleteModal.preview.isLive) || Boolean(liveMatch.running)
+    if (isNowLive === Boolean(deleteModal.preview.isLive)) return deleteModal
+    return {
+      ...deleteModal,
+      session: liveMatch,
+      preview: {
+        ...deleteModal.preview,
+        isLive: isNowLive,
+      },
+    }
+  }, [deleteModal, sessions, loungeSessions])
+
   const handleConfirmDelete = useCallback(async () => {
-    if (!deleteModal || deleteModal.phase !== 'ready' || !deleteModal.preview) return
-    if (deleteModal.preview.isLive) return
+    if (!effectiveDeleteModal || effectiveDeleteModal.phase !== 'ready' || !effectiveDeleteModal.preview) {
+      return
+    }
+    if (effectiveDeleteModal.preview.isLive) return
+
+    const reqSeq = ++deleteRequestSeqRef.current
+    const targetSession = effectiveDeleteModal.session
+
+    if (targetSession.isGroup) {
+      const targetNorm = normalizeApsisSessionId(targetSession.id)
+      const latestRoom = (loungeSessions ?? []).find(
+        s => s.id === targetSession.id || normalizeApsisSessionId(s.id) === targetNorm,
+      )
+      if (latestRoom?.running) {
+        setDeleteModal(prev =>
+          prev && prev.preview
+            ? { ...prev, session: latestRoom, preview: { ...prev.preview, isLive: true } }
+            : prev,
+        )
+        return
+      }
+      if (typeof onDeleteLoungeRoom !== 'function') {
+        setDeleteModal(null)
+        return
+      }
+      setDeleteModal(prev => (prev ? { ...prev, phase: 'deleting', errorMessage: null } : null))
+      try {
+        await onDeleteLoungeRoom(targetSession.id)
+        if (deleteRequestSeqRef.current !== reqSeq) return
+        setDeleteModal(null)
+      } catch (err) {
+        if (deleteRequestSeqRef.current !== reqSeq) return
+        setDeleteModal(prev =>
+          prev
+            ? {
+                ...prev,
+                phase: 'ready',
+                errorMessage:
+                  err instanceof Error && err.message.trim()
+                    ? err.message
+                    : t('drawer.delete.failed'),
+              }
+            : null,
+        )
+      }
+      return
+    }
+
     if (typeof deleteSession !== 'function') {
       setDeleteModal(null)
       return
     }
 
-    const reqSeq = ++deleteRequestSeqRef.current
-    const targetSession = deleteModal.session
-    const resolvedAgentId = deleteModal.preview.agentId || deleteModal.agentId
+    const resolvedAgentId = effectiveDeleteModal.preview.agentId || effectiveDeleteModal.agentId
 
     setDeleteModal(prev => (prev ? { ...prev, phase: 'deleting', errorMessage: null } : null))
     try {
@@ -862,7 +1056,7 @@ export function ApsisSessionDrawer({
           : null,
       )
     }
-  }, [deleteModal, deleteSession, activeSessionId, t])
+  }, [effectiveDeleteModal, loungeSessions, onDeleteLoungeRoom, deleteSession, activeSessionId, t])
 
   const closeDeleteModal = useCallback(() => {
     if (deleteModal?.phase === 'deleting') return
@@ -880,27 +1074,35 @@ export function ApsisSessionDrawer({
     )
   }
 
-  const hasDeleteHandler = Boolean(previewDeleteSession || deleteSession)
+  const hasDeleteHandler = isLoungeScope
+    ? Boolean(onDeleteLoungeRoom)
+    : Boolean(previewDeleteSession || deleteSession)
 
   const hasActiveSessionMenuItems = Boolean(
-    onTogglePinSession ||
-      onRenameSession ||
-      onForkSession ||
-      onHandoffToTask ||
-      onArchiveSession ||
+    (!isLoungeScope && onTogglePinSession) ||
+      effectiveRenameSession ||
+      (!isLoungeScope && onForkSession) ||
+      (!isLoungeScope && onHandoffToTask) ||
+      effectiveArchiveSession ||
       hasDeleteHandler,
   )
 
   const hasArchivedSessionMenuItems = Boolean(
-    loadArchivedHistory || onRestoreAndOpenSession || onUnarchiveSession || hasDeleteHandler,
+    loadArchivedHistory ||
+      effectiveRestoreAndOpenSession ||
+      effectiveUnarchiveSession ||
+      hasDeleteHandler,
   )
 
   const renderRowMenu = (): ReactNode => {
     if (!rowMenu || !menuSession) return null
     const session = menuSession
     const isArchived = Boolean(session.archived)
+    const isGroupRow = Boolean(session.isGroup)
     const isTaskLike = session.modeKind === 'task' || session.modeKind === 'creator'
-    const canHandoff = !isArchived && !isTaskLike && Boolean(onHandoffToTask)
+    const canHandoff = !isGroupRow && !isArchived && !isTaskLike && Boolean(onHandoffToTask)
+    const canPin = !isGroupRow && Boolean(onTogglePinSession)
+    const canFork = !isGroupRow && Boolean(onForkSession)
     const posStyle: CSSProperties = menuCoords
       ? { left: `${menuCoords.left}px`, top: `${menuCoords.top}px` }
       : { left: `${rowMenu.anchorX}px`, top: `${rowMenu.anchorY}px` }
@@ -924,17 +1126,19 @@ export function ApsisSessionDrawer({
       >
         {isArchived ? (
           <>
-            <button
-              type="button"
-              role="menuitem"
-              className={css.menuItem}
-              data-apsis-row-action="inspect"
-              onClick={() => runAndClose(() => setInspectedArchivedId(session.id))}
-            >
-              {INSPECT_ICON}
-              <span>{t('drawer.action.inspectArchived')}</span>
-            </button>
-            {(onRestoreAndOpenSession || onUnarchiveSession) && (
+            {!isGroupRow && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="inspect"
+                onClick={() => runAndClose(() => setInspectedArchivedId(session.id))}
+              >
+                {INSPECT_ICON}
+                <span>{t('drawer.action.inspectArchived')}</span>
+              </button>
+            )}
+            {(effectiveRestoreAndOpenSession || effectiveUnarchiveSession) && (
               <button
                 type="button"
                 role="menuitem"
@@ -942,11 +1146,11 @@ export function ApsisSessionDrawer({
                 data-apsis-row-action="restore"
                 onClick={() =>
                   runAndClose(async () => {
-                    if (onRestoreAndOpenSession) {
-                      await onRestoreAndOpenSession(session.id)
-                    } else if (onUnarchiveSession) {
-                      await onUnarchiveSession(session.id)
-                      onSelectSession?.(session.id)
+                    if (effectiveRestoreAndOpenSession) {
+                      await effectiveRestoreAndOpenSession(session.id)
+                    } else if (effectiveUnarchiveSession) {
+                      await effectiveUnarchiveSession(session.id)
+                      effectiveSelectSession?.(session.id)
                     }
                   })
                 }
@@ -955,13 +1159,13 @@ export function ApsisSessionDrawer({
                 <span>{t('drawer.action.restoreAndOpen')}</span>
               </button>
             )}
-            {onUnarchiveSession && (
+            {effectiveUnarchiveSession && (
               <button
                 type="button"
                 role="menuitem"
                 className={css.menuItem}
                 data-apsis-row-action="unarchive"
-                onClick={() => runAndClose(() => onUnarchiveSession(session.id))}
+                onClick={() => runAndClose(() => effectiveUnarchiveSession(session.id))}
               >
                 {UNARCHIVE_ICON}
                 <span>{t('drawer.action.unarchive')}</span>
@@ -985,7 +1189,7 @@ export function ApsisSessionDrawer({
           </>
         ) : (
           <>
-            {onTogglePinSession && (
+            {canPin && onTogglePinSession && (
               <button
                 type="button"
                 role="menuitem"
@@ -997,7 +1201,7 @@ export function ApsisSessionDrawer({
                 <span>{session.pinned ? t('drawer.action.unpin') : t('drawer.action.pin')}</span>
               </button>
             )}
-            {onRenameSession && (
+            {effectiveRenameSession && (
               <button
                 type="button"
                 role="menuitem"
@@ -1009,7 +1213,7 @@ export function ApsisSessionDrawer({
                 <span>{t('drawer.action.rename')}</span>
               </button>
             )}
-            {onForkSession && (
+            {canFork && onForkSession && (
               <button
                 type="button"
                 role="menuitem"
@@ -1033,17 +1237,17 @@ export function ApsisSessionDrawer({
                 <span>{t('drawer.action.handoffTask')}</span>
               </button>
             )}
-            {(onArchiveSession || hasDeleteHandler) &&
-              Boolean(onTogglePinSession || onRenameSession || onForkSession || canHandoff) && (
+            {(effectiveArchiveSession || hasDeleteHandler) &&
+              Boolean(canPin || effectiveRenameSession || canFork || canHandoff) && (
                 <div className={css.menuDivider} role="separator" />
               )}
-            {onArchiveSession && (
+            {effectiveArchiveSession && (
               <button
                 type="button"
                 role="menuitem"
                 className={css.menuItem}
                 data-apsis-row-action="archive"
-                onClick={() => runAndClose(() => onArchiveSession(session.id))}
+                onClick={() => runAndClose(() => effectiveArchiveSession(session.id))}
               >
                 {ARCHIVE_ICON}
                 <span>{t('drawer.action.archive')}</span>
@@ -1083,21 +1287,35 @@ export function ApsisSessionDrawer({
       {/* Header: scope switcher + new session + pin button */}
       <div className={css.header}>
         <div className={css.scopeGroup} role="tablist" aria-label={t('drawer.allOverview')}>
-          {activeCharacterId && (
+          {isLoungeScope ? (
             <button
               type="button"
               role="tab"
-              aria-selected={effectiveScope === 'character'}
-              className={cx(
-                css.scopeBtn,
-                effectiveScope === 'character' && css.scopeBtnActive,
-              )}
-              data-apsis-scope="character"
-              title={t('drawer.characterSessions', { name: characterScopeLabel })}
-              onClick={() => setScope('character')}
+              aria-selected={true}
+              className={cx(css.scopeBtn, css.scopeBtnActive)}
+              data-apsis-scope="lounge"
+              title={t('drawer.loungeScope')}
+              onClick={() => setScope('lounge')}
             >
-              {characterScopeLabel}
+              {t('drawer.loungeScope')}
             </button>
+          ) : (
+            activeCharacterId && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveScope === 'character'}
+                className={cx(
+                  css.scopeBtn,
+                  effectiveScope === 'character' && css.scopeBtnActive,
+                )}
+                data-apsis-scope="character"
+                title={t('drawer.characterSessions', { name: characterScopeLabel })}
+                onClick={() => setScope('character')}
+              >
+                {characterScopeLabel}
+              </button>
+            )
           )}
           <button
             type="button"
@@ -1116,9 +1334,15 @@ export function ApsisSessionDrawer({
             type="button"
             className={css.iconBtn}
             data-apsis-drawer-new="true"
-            aria-label={t('rail.newSession')}
-            title={t('drawer.newChat')}
-            onClick={() => onNewSession?.(activeCharacterId)}
+            aria-label={isLoungeScope ? t('drawer.newLounge') : t('rail.newSession')}
+            title={isLoungeScope ? t('drawer.newLounge') : t('drawer.newChat')}
+            onClick={() => {
+              if (isLoungeScope) {
+                onNewLoungeRoom?.()
+              } else {
+                onNewSession?.(activeCharacterId)
+              }
+            }}
           >
             {PLUS_ICON}
           </button>
@@ -1147,8 +1371,16 @@ export function ApsisSessionDrawer({
             className={css.queryInput}
             data-apsis-drawer-search="true"
             value={query}
-            placeholder={t('drawer.search.placeholder')}
-            aria-label={t('drawer.search.placeholder')}
+            placeholder={
+              isLoungeScope
+                ? t('drawer.loungeSearchPlaceholder')
+                : t('drawer.search.placeholder')
+            }
+            aria-label={
+              isLoungeScope
+                ? t('drawer.loungeSearchPlaceholder')
+                : t('drawer.search.placeholder')
+            }
             onChange={event => setQuery(event.target.value)}
             onKeyDown={handleSearchKeyDown}
           />
@@ -1198,7 +1430,11 @@ export function ApsisSessionDrawer({
       >
         {groups.length === 0 && archivedSessions.length === 0 ? (
           <div className={css.emptyState} data-apsis-drawer-empty="true">
-            {query.trim().length > 0 ? t('drawer.search.empty') : t('drawer.empty')}
+            {query.trim().length > 0
+              ? t('drawer.search.empty')
+              : isLoungeScope
+                ? t('drawer.loungeEmpty')
+                : t('drawer.empty')}
           </div>
         ) : (
           <>
@@ -1253,9 +1489,9 @@ export function ApsisSessionDrawer({
                     const isRenaming = renamingId === session.id
                     const isMenuOpen = rowMenu?.sessionId === session.id
                     const hasDraft = Boolean(
-                      draftSessionIds &&
-                        (draftSessionIds.has(session.id) ||
-                          (sessionNorm.length > 0 && draftSessionIds.has(sessionNorm))),
+                      effectiveDraftIds &&
+                        (effectiveDraftIds.has(session.id) ||
+                          (sessionNorm.length > 0 && effectiveDraftIds.has(sessionNorm))),
                     )
                     const titleText = session.title?.trim() || t('drawer.untitled')
                     const showStatusDot = Boolean(session.running || session.hasUnreadTrigger)
@@ -1325,7 +1561,7 @@ export function ApsisSessionDrawer({
                               className={css.rowTrigger}
                               data-apsis-row-trigger="true"
                               aria-current={isActive ? 'page' : undefined}
-                              onClick={() => onSelectSession?.(session.id)}
+                              onClick={() => effectiveSelectSession?.(session.id)}
                             >
                               {showStatusDot && (
                                 <span
@@ -1490,8 +1726,22 @@ export function ApsisSessionDrawer({
                             type="button"
                             className={css.rowTrigger}
                             data-apsis-row-trigger="true"
-                            title={t('drawer.action.inspectArchived')}
-                            onClick={() => setInspectedArchivedId(session.id)}
+                            title={
+                              session.isGroup
+                                ? t('drawer.action.restoreAndOpen')
+                                : t('drawer.action.inspectArchived')
+                            }
+                            onClick={() => {
+                              if (session.isGroup) {
+                                if (effectiveRestoreAndOpenSession) {
+                                  void effectiveRestoreAndOpenSession(session.id)
+                                } else {
+                                  effectiveSelectSession?.(session.id)
+                                }
+                              } else {
+                                setInspectedArchivedId(session.id)
+                              }
+                            }}
                           >
                             <span className={css.rowMain}>
                               <span className={css.rowTitle}>{titleText}</span>
@@ -1573,7 +1823,7 @@ export function ApsisSessionDrawer({
       )}
 
       <ApsisSessionDeleteModal
-        state={deleteModal}
+        state={effectiveDeleteModal}
         sessionTitleById={sessionTitleById}
         onCancel={closeDeleteModal}
         onConfirm={handleConfirmDelete}

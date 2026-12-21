@@ -2,6 +2,12 @@ export * from './types.js'
 export * from './markdown.js'
 export * from './adapters.js'
 export {
+  createLoungeRightbarBridge,
+  isLoungePanelId,
+  type LoungeRightbarBridge,
+  type LoungeRightbarState,
+} from './lounge-rightbar-bridge.js'
+export {
   ApsisLoungePage,
   type ApsisLoungePageProps,
 } from './components/ApsisLoungePage.js'

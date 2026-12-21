@@ -141,6 +141,10 @@ export interface ApsisLeftRailProps {
   /** Notifies parent shell when pointer-drag sorting starts or stops so hover drawers stay dismissed. */
   readonly onCharacterDragStateChange?: (dragging: boolean) => void
   readonly onSelectLounge?: () => void
+  /** Triggered on mouse hover over the Lounge entry to preview group rooms in the unified session drawer without mutating `activeId`. */
+  readonly onHoverLounge?: () => void
+  /** Triggered on re-clicking the active Lounge entry to toggle/open the unified session drawer. */
+  readonly onRequestOpenLoungeDrawer?: () => void
   /** Clicking the Workshop button opens the last-visited (or default) Workshop panel directly. */
   readonly onSelectWorkshop?: () => void
   /** Clicking a specific entry inside the Workshop hover card opens that panel. */
@@ -267,6 +271,8 @@ export function ApsisLeftRail({
   onReorderCharacters,
   onCharacterDragStateChange,
   onSelectLounge,
+  onHoverLounge,
+  onRequestOpenLoungeDrawer,
   onSelectWorkshop,
   onSelectWorkshopPanel,
   onOpenWorkshopHover,
@@ -1187,6 +1193,7 @@ export function ApsisLeftRail({
                 : t('rail.lounge')
             }
             aria-current={activeId === 'lounge' ? 'page' : undefined}
+            aria-expanded={activeId === 'lounge' ? drawerOpen : undefined}
             title={
               loungeRunning
                 ? `${t('rail.lounge')} · ${t('home.whosHome.status.busy')}`
@@ -1194,7 +1201,24 @@ export function ApsisLeftRail({
             }
             onClick={() => {
               closeWorkshopCardImmediate()
-              onSelectLounge?.()
+              if (activeId === 'lounge' && onRequestOpenLoungeDrawer) {
+                onRequestOpenLoungeDrawer()
+              } else {
+                onSelectLounge?.()
+              }
+            }}
+            onPointerEnter={event => {
+              if (dragSessionRef.current?.active || dragVisual) return
+              if (event.pointerType === 'mouse') {
+                closeWorkshopCardImmediate()
+                const prev = lastPointerPosRef.current
+                const moved =
+                  prev === null || prev.x !== event.clientX || prev.y !== event.clientY
+                lastPointerPosRef.current = { x: event.clientX, y: event.clientY }
+                if (moved) {
+                  onHoverLounge?.()
+                }
+              }
             }}
           >
             {LOUNGE_ICON}

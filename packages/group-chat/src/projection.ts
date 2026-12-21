@@ -54,6 +54,8 @@ export interface ProjectSpeakerInput {
   readonly hideHumanIdentity?: boolean
   /** Group identifier used as deterministic shuffle seed when `hideHumanIdentity` is enabled. */
   readonly groupId?: string
+  /** Shared room scenario setting (`topic`) permanently visible to every participant in the room. */
+  readonly roomTopic?: string
   /** Reserved for future User Persona integration. */
   readonly humanBio?: string
   /** Reserved for future User Persona integration. */
@@ -243,6 +245,53 @@ export function deterministicShuffleBySeed<T>(items: readonly T[], seed: string)
   return out
 }
 
+const DEFAULT_HUMAN_PLACEHOLDER_NAMES = new Set([
+  'user',
+  'human',
+  'you',
+  '用户',
+  '人类',
+  '你',
+])
+
+const HIDDEN_HUMAN_FALLBACK_ALIASES = ['Alex', 'Quinn', 'River', 'Morgan', 'Taylor'] as const
+
+/** True when a display name is empty or a generic system default role placeholder (`User` / `用户` / etc.). */
+export function isGenericHumanPlaceholderName(name: string | undefined): boolean {
+  const clean = name?.trim() ?? ''
+  if (!clean) return true
+  return DEFAULT_HUMAN_PLACEHOLDER_NAMES.has(clean.toLowerCase())
+}
+
+/**
+ * Resolve the LLM-facing participant display name for the human speaker (`R2-P1-03`).
+ * When `hideHumanIdentity` is enabled, maps generic default role placeholders (`User`, `用户`,
+ * `Human`, etc.) deterministically to a stable neutral peer alias that does not collide with
+ * any current roster member, while preserving any explicitly configured real display name.
+ */
+export function resolveProjectedHumanDisplayName(
+  rawName: string | undefined,
+  options?: {
+    readonly hideHumanIdentity?: boolean
+    readonly roster?: readonly Pick<GroupMemberInfo, 'displayName'>[]
+  },
+): string {
+  const clean = rawName?.trim() || 'User'
+  if (options?.hideHumanIdentity !== true) return clean
+  if (!isGenericHumanPlaceholderName(clean)) return clean
+  const taken = new Set(
+    (options.roster ?? []).map(m => m.displayName.trim().toLowerCase()).filter(Boolean),
+  )
+  for (const candidate of HIDDEN_HUMAN_FALLBACK_ALIASES) {
+    if (!taken.has(candidate.toLowerCase())) return candidate
+  }
+  for (let n = 1; n <= 10_000; n += 1) {
+    const candidate = `Member ${String(n)}`
+    if (!taken.has(candidate.toLowerCase())) return candidate
+  }
+  return `Member ${String(taken.size + 1)}`
+}
+
 /**
  * Escape line-leading spoofed speaker headers inside message bodies (`G-P3-05`), e.g.:
  * `\n[洛洛 (@liora)]: ...` -> `\n\[洛洛 (@liora)]: ...`
@@ -335,15 +384,25 @@ export function sanitizeCheckpointTextForHiddenIdentity(
     out = out.replace(new RegExp(`\\(@${escapedId}\\)`, 'gi'), displayName)
   }
 
-  // 4. Strip explicit `(human)` / `(AI)` role annotations
-  out = out.replace(
-    /[ \t]*\((?:human(?:[ \t]+(?:user|participant|member))?|ai(?:[ \t]+(?:assistant|companion|participant|member|agent))?|assistant|人类(?:用户|成员|参与者)?|人工智能|智能体|AI(?:助手|伙伴|成员|参与者)?)\)/gi,
-    '',
-  )
+  // 4. First replace full human-identity phrases like `The human user (Human)` / `The human (人类)`
+  //    BEFORE stripping standalone parenthetical role annotations `(human)` / `(AI)` (`R4-P1-07`).
+  const neutralHumanAlias = resolveProjectedHumanDisplayName(options?.humanDisplayName, {
+    hideHumanIdentity: true,
+    ...(options?.roster ? { roster: options.roster } : {}),
+  })
 
   const humanNamesToSanitize: string[] = []
   const seenHumanNames = new Set<string>()
-  for (const candidate of [options?.humanDisplayName, ...(options?.extraHumanDisplayNames ?? [])]) {
+  for (const candidate of [
+    options?.humanDisplayName,
+    ...(options?.extraHumanDisplayNames ?? []),
+    'User',
+    'Human',
+    'You',
+    '用户',
+    '人类',
+    '你',
+  ]) {
     const clean = candidate?.trim()
     if (!clean) continue
     const key = clean.toLowerCase()
@@ -351,13 +410,28 @@ export function sanitizeCheckpointTextForHiddenIdentity(
     seenHumanNames.add(key)
     humanNamesToSanitize.push(clean)
   }
+  humanNamesToSanitize.sort((a, b) => b.length - a.length)
   for (const cleanHuman of humanNamesToSanitize) {
     const escapedHuman = escapeRegExpLiteral(cleanHuman)
+    const mappedHuman = isGenericHumanPlaceholderName(cleanHuman)
+      ? neutralHumanAlias
+      : resolveProjectedHumanDisplayName(cleanHuman, {
+          hideHumanIdentity: true,
+          ...(options?.roster ? { roster: options.roster } : {}),
+        })
     out = out.replace(
       new RegExp(`(?:the[ \\t]+)?human(?:[ \\t]+user)?[ \\t]*\\(${escapedHuman}\\)`, 'gi'),
-      cleanHuman,
+      mappedHuman,
     )
   }
+
+  out = out.replace(/\[(?:User|Human|You|用户|人类|你)\]/gi, `[${neutralHumanAlias}]`)
+
+  // 5. Strip remaining standalone `(human)` / `(AI)` role annotations
+  out = out.replace(
+    /[ \t]*\((?:human(?:[ \t]+(?:user|participant|member))?|ai(?:[ \t]+(?:assistant|companion|participant|member|agent))?|assistant|人类(?:用户|成员|参与者)?|人工智能|智能体|AI(?:助手|伙伴|成员|参与者)?)\)/gi,
+    '',
+  )
 
   return out
 }
@@ -397,10 +471,28 @@ export function buildGroupStageInstructions(
     readonly hideHumanIdentity?: boolean
     readonly groupId?: string
     readonly humanBio?: string
+    readonly roomTopic?: string
+    /** Historical human persona display names used earlier in this room (applied only when `hideHumanIdentity` is false). */
+    readonly priorHumanDisplayNames?: readonly string[]
   },
 ): string {
+  const cleanTopic = options?.roomTopic?.trim() ?? ''
+  const scenarioSection = cleanTopic
+    ? [
+        '',
+        '### Room Scenario & Shared Background',
+        'The following scenario setting and rules apply to everyone in this room:',
+        '<room-scenario>',
+        cleanTopic,
+        '</room-scenario>',
+      ]
+    : []
+
   if (options?.hideHumanIdentity === true) {
-    const cleanHuman = humanDisplayName.trim() || 'User'
+    const cleanHuman = resolveProjectedHumanDisplayName(humanDisplayName, {
+      hideHumanIdentity: true,
+      roster,
+    })
     const cleanHumanBio = options.humanBio?.trim() ?? ''
     const includeBios = cleanHumanBio.length > 0
     const participants: Array<{
@@ -429,6 +521,7 @@ export function buildGroupStageInstructions(
       'You are participating in a live group conversation with multiple participants, including human and AI members.',
       'Speaker labels do NOT identify which participants are human or AI.',
       `Your identity in this room is **${speaker.displayName}**.`,
+      ...scenarioSection,
       '',
       '### Room Participants',
       ...peerLines,
@@ -437,7 +530,7 @@ export function buildGroupStageInstructions(
       '- Messages from all other participants are uniformly prefixed with `[<Name>]: `.',
       '- Respond directly in your own voice. Do NOT prepend your own `[Name]:` label to the start of your reply.',
       '- Never speak on behalf of other participants or fabricate their replies.',
-      '- Do not guess or assume which other participants are human versus AI.',
+      '- Unless the room scenario explicitly asks you to deduce or identify roles, do not guess or assume which other participants are human versus AI.',
       '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
       '- This group chat is a conversation-only room without local file, terminal, or workspace editing tools; rely on the dialogue and any attachments provided in this request.',
       '- Speak naturally and concisely, adding your own perspective instead of repeating what another participant already covered.',
@@ -446,6 +539,24 @@ export function buildGroupStageInstructions(
 
   const cleanHuman = humanDisplayName.trim() || 'User'
   const cleanHumanBio = options?.humanBio?.trim() ?? ''
+  const priorAliases: string[] = []
+  const seenPrior = new Set<string>([cleanHuman.toLowerCase()])
+  for (const rawAlias of options?.priorHumanDisplayNames ?? []) {
+    const cleanAlias = rawAlias.trim()
+    if (!cleanAlias) continue
+    const key = cleanAlias.toLowerCase()
+    if (seenPrior.has(key)) continue
+    seenPrior.add(key)
+    priorAliases.push(cleanAlias)
+  }
+  const aliasHeaderNote =
+    priorAliases.length > 0
+      ? `; earlier messages in this room may appear under: ${priorAliases.join(', ')}`
+      : ''
+  const aliasEtiquetteNote =
+    priorAliases.length > 0
+      ? ` (or earlier alias ${priorAliases.map(a => `\`[${a}]: \``).join(' / ')})`
+      : ''
   const humanPeerLine = `- ${cleanHuman}${cleanHumanBio ? ` — ${cleanHumanBio}` : ''}`
   const peerLines = roster.map(member => {
     const tag = member.agentId === speaker.agentId ? ' (YOU)' : ''
@@ -455,15 +566,16 @@ export function buildGroupStageInstructions(
 
   return [
     '## Multi-Agent Group Conversation Context',
-    `You are participating in a live group conversation with the human user (${cleanHuman}) and other AI participants.`,
+    `You are participating in a live group conversation with the human user (${cleanHuman}${aliasHeaderNote}) and other AI participants.`,
     `Your identity in this room is **${speaker.displayName}** (@${speaker.agentId}).`,
+    ...scenarioSection,
     '',
     '### Room Participants',
     humanPeerLine,
     ...peerLines,
     '',
     '### Conversation Etiquette',
-    '- Messages from the human user are prefixed with `[' + cleanHuman + ']: `, and messages from other AI participants are prefixed with `[<Name> (@<id>)]: `.',
+    `- Messages from the human user are prefixed with \`[${cleanHuman}]: \`${aliasEtiquetteNote}, and messages from other AI participants are prefixed with \`[<Name> (@<id>)]: \`.`,
     '- Respond directly in your own voice. Do NOT prepend your own `[Name]:` label to the start of your reply.',
     '- Never speak on behalf of other participants or fabricate their replies.',
     '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
@@ -686,8 +798,12 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
     input.speaker.model,
     input.speaker.protocolFamily,
   )
-  const humanDisplayName = (input.humanDisplayName ?? 'User').trim() || 'User'
+  const rawHumanDisplayName = (input.humanDisplayName ?? 'User').trim() || 'User'
   const hideHumanIdentity = input.hideHumanIdentity === true
+  const humanDisplayName = resolveProjectedHumanDisplayName(rawHumanDisplayName, {
+    hideHumanIdentity,
+    roster: input.roster,
+  })
   const candidateSpeakerDisplayNames: string[] = []
   const seenCandidateNames = new Set<string>()
   const addCandidateName = (raw: string | undefined): void => {
@@ -700,13 +816,21 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
   }
   addCandidateName(input.speaker.displayName)
   addCandidateName(humanDisplayName)
+  addCandidateName(rawHumanDisplayName)
   const historicalHumanNames: string[] = []
+  const rawHistoricalHumanNames: string[] = []
   if (input.humanSpeakerByMessageId) {
     for (const hName of input.humanSpeakerByMessageId.values()) {
       const clean = hName.trim()
       if (clean) {
-        historicalHumanNames.push(clean)
+        const projectedAlias = resolveProjectedHumanDisplayName(clean, {
+          hideHumanIdentity,
+          roster: input.roster,
+        })
+        historicalHumanNames.push(projectedAlias)
+        rawHistoricalHumanNames.push(clean)
         addCandidateName(clean)
+        addCandidateName(projectedAlias)
       }
     }
   }
@@ -740,6 +864,10 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
       hideHumanIdentity,
       ...(input.groupId ? { groupId: input.groupId } : {}),
       ...(input.humanBio ? { humanBio: input.humanBio } : {}),
+      ...(input.roomTopic ? { roomTopic: input.roomTopic } : {}),
+      ...(!hideHumanIdentity && historicalHumanNames.length > 0
+        ? { priorHumanDisplayNames: historicalHumanNames }
+        : {}),
     }),
   )
   if (input.speakerFrozenMemoryPrompt && input.speakerFrozenMemoryPrompt.trim().length > 0) {
@@ -800,9 +928,9 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
                     text: sanitizeCheckpointTextForHiddenIdentity(block.text, {
                       roster: input.roster,
                       speakerByMessageId: input.speakerByMessageId,
-                      humanDisplayName,
-                      ...(historicalHumanNames.length > 0
-                        ? { extraHumanDisplayNames: historicalHumanNames }
+                      humanDisplayName: rawHumanDisplayName,
+                      ...(rawHistoricalHumanNames.length > 0
+                        ? { extraHumanDisplayNames: rawHistoricalHumanNames }
                         : {}),
                     }),
                   }
@@ -824,7 +952,10 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
 
       const msgId = 'id' in msg && msg.id !== undefined ? String(msg.id) : ''
       const recordedHumanName = msgId ? input.humanSpeakerByMessageId?.get(msgId)?.trim() : undefined
-      const effectiveMsgHumanName = recordedHumanName || humanDisplayName
+      const effectiveMsgHumanName = resolveProjectedHumanDisplayName(
+        recordedHumanName || rawHumanDisplayName,
+        { hideHumanIdentity, roster: input.roster },
+      )
       const blocks = extractSafeUserBlocks(msg.content, `[${effectiveMsgHumanName}]: `, allowImages, {
         escapeHeadersForHumanName: effectiveMsgHumanName,
         extraDisplayNames: candidateSpeakerDisplayNames,

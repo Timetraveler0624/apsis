@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Lounge Group Chat",
-    "description": "Multi-partner group rooms with @mentions, turn relays, and separate per-member memory."
+    "description": "Multi-partner group rooms with contextual replies, @mentions, and separate per-member memory."
   }
 }

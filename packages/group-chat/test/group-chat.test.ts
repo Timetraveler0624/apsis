@@ -399,28 +399,38 @@ describe('Mention Parser & Fault-Tolerant <think> Judge Router', () => {
     expect(parsedEmpty.speakers).toEqual([])
   })
 
-  it('respects mention_only, round_robin, and mention_and_judge modes cleanly', async () => {
+  it('respects mention_only, round_robin (all members in order), mention_and_judge (contextual), and disables AI relay hops cleanly', async () => {
     const mentionOnlyNone = await selectNextGroupSpeakers({
       routingMode: 'mention_only',
       members,
       latestText: '今天天气真好',
       isAiRelayHop: false,
-      remainingHops: 3,
       recentTranscript: [],
     })
     expect(mentionOnlyNone.speakers).toEqual([])
     expect(mentionOnlyNone.strategyUsed).toBe('silent')
 
-    const rrNext = await selectNextGroupSpeakers({
+    const rrAll = await selectNextGroupSpeakers({
       routingMode: 'round_robin',
       members,
-      latestText: '继续聊',
-      isAiRelayHop: true,
-      lastSpeakerAgentId: 'liora',
-      remainingHops: 2,
+      latestText: '大家一起聊聊',
+      isAiRelayHop: false,
       recentTranscript: [],
     })
-    expect(rrNext.speakers).toEqual(['clair'])
+    expect(rrAll.speakers).toEqual(['liora', 'clair', 'nova'])
+    expect(rrAll.strategyUsed).toBe('round_robin')
+
+    // AI relay hops MUST always fail closed even if AI text contains @mentions
+    const aiHopBlocked = await selectNextGroupSpeakers({
+      routingMode: 'mention_and_judge',
+      members,
+      latestText: '@clair @nova 帮我看看',
+      isAiRelayHop: true,
+      lastSpeakerAgentId: 'liora',
+      recentTranscript: [],
+    })
+    expect(aiHopBlocked.speakers).toEqual([])
+    expect(aiHopBlocked.strategyUsed).toBe('silent')
   })
 })
 
@@ -527,8 +537,8 @@ class ScriptedGroupAdapter extends LlmAdapter {
   }
 }
 
-describe('GroupChatPlugin Live Orchestration: maxRelayHops Cap, Instant Brake & Loose Coupling', () => {
-  it('enforces maxRelayHops=3, supports instant human-interruption braking, records judge ledger usage, and runs without apsisMemory', async () => {
+describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, Instant Brake & Loose Coupling', () => {
+  it('runs single-shot contextual judge without AI relay loops, supports instant human-interruption braking, records judge ledger usage, and runs without apsisMemory', async () => {
     const dshHome = makeTempDir('apsis-group-live-')
     const storageDir = makeTempDir('apsis-group-storage-')
 
@@ -579,10 +589,9 @@ describe('GroupChatPlugin Live Orchestration: maxRelayHops Cap, Instant Brake & 
         // Auxiliary judge model path
         if (options.model === 'judge-mini') {
           judgeCalls += 1
-          const nextPick = judgeCalls % 2 === 1 ? 'liora' : 'clair'
           yield {
             type: 'text-delta',
-            text: `<think>pick ${nextPick}</think>{"speakers":["${nextPick}"],"reason":"continue"}`,
+            text: '<think>both should weigh in</think>{"speakers":["liora","clair"],"reason":"group question"}',
           }
           yield {
             type: 'finish',
@@ -608,7 +617,7 @@ describe('GroupChatPlugin Live Orchestration: maxRelayHops Cap, Instant Brake & 
           }
         }
 
-        yield { type: 'text-delta', text: `Reply #${String(speakerCalls)} from ${options.model}` }
+        yield { type: 'text-delta', text: `Reply #${String(speakerCalls)} from ${options.model} (quoting @clair @liora)` }
         yield {
           type: 'finish',
           reason: { kind: 'stop' },
@@ -635,10 +644,12 @@ describe('GroupChatPlugin Live Orchestration: maxRelayHops Cap, Instant Brake & 
       // Standalone without memory plugin reports `memoryConnected: false` cleanly
       expect(ctx.apsisGroupChat.getSnapshot().memoryConnected).toBe(false)
 
-      // 2) Run a turn where the judge keeps nominating the next peer -> MUST cap strictly at maxRelayHops = 3!
+      // 2) Run a contextual turn -> Judge called strictly ONCE, both selected members reply once,
+      //    and AI replies quoting `@clair @liora` NEVER trigger any recursive relay hops!
       const turn1 = await ctx.apsisGroupChat.sendGroupMessage(group.sessionId, '聊聊今晚看什么电影？')
-      expect(turn1.relayHopsUsed).toBe(3)
-      expect(turn1.spokenAgentIds).toEqual(['liora', 'clair', 'liora'])
+      expect(judgeCalls).toBe(1)
+      expect(turn1.relayHopsUsed).toBe(2)
+      expect(turn1.spokenAgentIds).toEqual(['liora', 'clair'])
       expect(turn1.interrupted).toBe(false)
 
       // Judge router calls were recorded to BackgroundUsageLedger under `group:router`
@@ -647,7 +658,7 @@ describe('GroupChatPlugin Live Orchestration: maxRelayHops Cap, Instant Brake & 
 
       // Verify durable `plugin:apsis-group-chat/turn-speaker` envelopes match committed assistant messages
       const updatedGroup = ctx.apsisGroupChat.getGroup(group.sessionId)!
-      expect(Object.keys(updatedGroup.speakerByMessageId).length).toBe(3)
+      expect(Object.keys(updatedGroup.speakerByMessageId).length).toBe(2)
 
       // 3) Instant human-interruption brake: @all queues both members, interrupt mid-hop-2
       speakerCalls = 0

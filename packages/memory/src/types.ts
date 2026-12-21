@@ -55,6 +55,18 @@ export interface DeleteSessionCascadeOptions {
   readonly expectedOwnerAgentId?: string
   /** When `true`, unconditionally refuses if root or any cascaded session is a Lounge group room. */
   readonly disallowGroup?: boolean
+  /**
+   * Group-chat deletion ownership constraint (`R5-P0-02`):
+   * When `true`, refuses deletion whenever ANY resident `Session` or `Agent` (even `status === 'idle'`)
+   * exists for the root session ID, preventing teardown of a concurrently restored ordinary single chat.
+   */
+  readonly forbidResidentRoot?: boolean
+  /**
+   * Group-chat deletion ownership constraint (`R5-P0-02`):
+   * Verifies under the acquired cold write lease that the persisted root session log still carries a
+   * `plugin:apsis-group-chat/session` envelope matching `expectedGroupId` before mutating state or disk.
+   */
+  readonly expectedGroupId?: string
 }
 
 export interface AgentMemoryDiskSummary {

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -28,7 +28,7 @@ vi.mock('@deepseek-ai/dsh-client-store', () => ({
   },
 }))
 
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import {
   LlmAdapter,
@@ -52,14 +52,19 @@ import AgentProfilePlugin from '@apsis-ai/agent-profile'
 import MemoryPlugin from '@apsis-ai/memory'
 import GroupChatPlugin, {
   GROUP_CHAT_ACTIONS_PATH,
+  GROUP_CHAT_ATTACHMENTS_PATH,
   GROUP_CHAT_SNAPSHOT_PATH,
   GROUP_CHAT_STREAM_PATH,
   MAX_SEND_MESSAGE_BODY_BYTES,
+  buildNeutralGroupTranscript,
   formatCompactionTimelineText,
   formatErrorMessage,
   formatRecallBadgeSummary,
+  projectMessagesForSpeaker,
   type GroupRoomStreamEvent,
+  type ProjectedSpeakerRequest,
 } from '../src/index.js'
+import { sanitizeCheckpointTextForHiddenIdentity } from '../src/projection.js'
 import GroupChatClientPlugin, {
   localeEn,
   localeZh,
@@ -1894,6 +1899,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
 
     let llmCalls = 0
@@ -2573,6 +2579,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
     ctx.provide('webServer' as never, http.webServer)
     ctx.provide('connection' as never, { requestRejection: () => undefined })
@@ -3533,6 +3540,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
     ctx.provide('webServer' as never, http.webServer)
     ctx.provide('connection' as never, { requestRejection: () => undefined })
@@ -4253,6 +4261,3408 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       holdSlowRoom = false
       releaseSlow()
       unsubSlow()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('Batch 1 · P0 indexReady: unwraps Cordis 4 Service proxies so indexReady flips to true and stays true with real Service subclasses and JsonlPersistence', async () => {
+    const root = makeTempDir('apsis-ux5-b1-cordis-svc-')
+
+    // 1) Real Cordis 4 `Service` subclass where `ctx.get('sessionPersistence') === ctx.get('sessionPersistence')` is FALSE!
+    let releaseScan!: () => void
+    const scanGate = new Promise<void>(r => {
+      releaseScan = r
+    })
+    let listCalls = 0
+    class MockCordisPersistenceService extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'sessionPersistence', true)
+      }
+      async list() {
+        listCalls += 1
+        if (listCalls === 1) {
+          await scanGate
+        }
+        return []
+      }
+      async open() {
+        throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' })
+      }
+      async create() {
+        throw new Error('unused')
+      }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    const persistFiber = ctx.plugin(MockCordisPersistenceService)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(60)
+
+    try {
+      // Prove the Cordis 4 proxy trap is genuinely active in this test
+      const p1 = (ctx as unknown as { get(k: string): unknown }).get('sessionPersistence')
+      const p2 = (ctx as unknown as { get(k: string): unknown }).get('sessionPersistence')
+      expect(p1).toBeDefined()
+      expect(p1 === p2).toBe(false)
+
+      // Still scanning -> indexReady MUST be false
+      expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(false)
+
+      // Complete initial scan -> indexReady MUST flip to true and STAY true across repeated calls!
+      releaseScan()
+      await waitUntil(() => ctx.apsisGroupChat.getSnapshot().indexReady === true, 'Cordis Service indexReady === true')
+      expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(true)
+      expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(true)
+
+      // Unmounting sessionPersistence leaves no persistence source -> indexReady stays true cleanly
+      await persistFiber.dispose()
+      await sleep(30)
+      expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(true)
+    } finally {
+      releaseScan()
+      await ctx.fiber.dispose()
+    }
+
+    // 2) Real DSH `JsonlPersistence` plugin -> indexReady MUST converge to true!
+    const ctxReal = new Context()
+    await ctxReal.plugin(LlmRuntime)
+    await ctxReal.plugin(SessionStore)
+    await ctxReal.plugin(JsonlPersistence, { root: join(root, 'real-sessions'), compression: 'none' })
+    ctxReal.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra2') })
+    ctxReal.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh2') })
+    ctxReal.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    try {
+      await waitUntil(
+        () => ctxReal.apsisGroupChat?.getSnapshot().indexReady === true,
+        'Real JsonlPersistence indexReady === true',
+      )
+      expect(ctxReal.apsisGroupChat.getSnapshot().indexReady).toBe(true)
+    } finally {
+      await ctxReal.fiber.dispose()
+    }
+  })
+
+  it('Batch 1 · Routing Redesign: enforces all-members order (round_robin), single-shot contextual judge with scenario, explicit @ override, ignores legacy maxRelayHops, and blocks AI @mentions', async () => {
+    const root = makeTempDir('apsis-ux5-b1-routing-')
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'round_robin', defaultMaxRelayHops: 1 })
+    await sleep(60)
+
+    const capturedSystemByModel = new Map<string, string[]>()
+    class FourGirlsAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({ provider, id: model, name: model })
+      }
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        const list = capturedSystemByModel.get(options.model) ?? []
+        list.push(options.system ?? '')
+        capturedSystemByModel.set(options.model, list)
+        // Deliberately include @mentions of every other member in AI output to verify AI @ NEVER triggers peers!
+        const text = `Reply from ${options.model} quoting @dafeiyu @jiqimiao @daxiaojie @fangyulong @all`
+        yield { type: 'text-delta', text }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new FourGirlsAdapter()))
+
+    try {
+      for (const [id, name] of [
+        ['dafeiyu', '大肥鱼'],
+        ['jiqimiao', '极其喵'],
+        ['daxiaojie', '大小姐'],
+        ['fangyulong', '防御龙'],
+      ] as const) {
+        ctx.apsisAgentProfile.createProfile({
+          agentId: id,
+          displayName: name,
+          bio: `${name} bio`,
+          primaryModel: { provider: 'mock', model: `${id}-m` },
+          initialPersonaContent: `You are ${name}.`,
+        })
+      }
+
+      const longScenario = `你们5位当中有一位是人类假扮的，请结合线索推理并讨论。${'背景补充说明。'.repeat(120)}`
+      expect(longScenario.length).toBeGreaterThan(800)
+
+      // Even with legacy maxRelayHops=1, all 4 members MUST speak once in exact roster order under round_robin (全员回复)
+      const room = ctx.apsisGroupChat.createGroupSession({
+        title: 'AI娘测试局',
+        topic: longScenario,
+        memberAgentIds: ['dafeiyu', 'jiqimiao', 'daxiaojie', 'fangyulong'],
+        routingMode: 'round_robin',
+        maxRelayHops: 1,
+      })
+
+      const t1 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '大家好，自我介绍一下吧')
+      expect(t1.spokenAgentIds).toEqual(['dafeiyu', 'jiqimiao', 'daxiaojie', 'fangyulong'])
+      // Every speaker received the full unlimited scenario setting in their system prompt!
+      for (const id of ['dafeiyu', 'jiqimiao', 'daxiaojie', 'fangyulong']) {
+        const sys = capturedSystemByModel.get(`${id}-m`)?.[0] ?? ''
+        expect(sys).toContain('<room-scenario>')
+        expect(sys).toContain(longScenario)
+      }
+
+      // Reorder members -> 全员回复 follows the updated order!
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, {
+        memberAgentIds: ['fangyulong', 'daxiaojie', 'jiqimiao', 'dafeiyu'],
+      })
+      const t2 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '换个顺序再说一句')
+      expect(t2.spokenAgentIds).toEqual(['fangyulong', 'daxiaojie', 'jiqimiao', 'dafeiyu'])
+
+      // Explicit @mention inside 全员回复 overrides to ONLY the mentioned member (and AI @quotes do NOT wake others!)
+      const t3 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@dafeiyu 只听你说一句')
+      expect(t3.spokenAgentIds).toEqual(['dafeiyu'])
+
+      // Switch to 指定发言 (mention_only): @all wakes all 4 despite legacy maxRelayHops=1, single @ wakes 1, bare text wakes 0
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, { routingMode: 'mention_only' })
+      const t4Silent = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '没人被点名')
+      expect(t4Silent.spokenAgentIds).toEqual([])
+      const t5All = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@全体 报数')
+      expect(t5All.spokenAgentIds).toEqual(['fangyulong', 'daxiaojie', 'jiqimiao', 'dafeiyu'])
+      const t6One = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@极其喵 单独回答')
+      expect(t6One.spokenAgentIds).toEqual(['jiqimiao'])
+
+      // Switch to 情境发言 (mention_and_judge) with hideHumanIdentity=true:
+      // Judge receives Room Scenario + sanitized transcript (zero `(@id)` leaks), is invoked strictly ONCE, and AI @ never wakes peers!
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, {
+        routingMode: 'mention_and_judge',
+        hideHumanIdentity: true,
+      })
+      const judgeInputs: Array<{ system: string; prompt: string }> = []
+      const t7 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '谁觉得刚才谁最可疑？', {
+        customJudgeInvoker: async input => {
+          judgeInputs.push({ system: input.system, prompt: input.prompt })
+          return '{"speakers":["jiqimiao","fangyulong"],"reason":"most relevant"}'
+        },
+      })
+      expect(judgeInputs).toHaveLength(1)
+      expect(t7.spokenAgentIds).toEqual(['jiqimiao', 'fangyulong'])
+      expect(judgeInputs[0]!.prompt).toContain('### Room Scenario')
+      expect(judgeInputs[0]!.prompt).toContain('你们5位当中有一位是人类假扮的')
+      // Under hideHumanIdentity=true, recent conversation passed to judge MUST NOT leak `(@agentId)` tags!
+      const recentSection = judgeInputs[0]!.prompt.split('### Recent Conversation')[1] ?? ''
+      expect(recentSection).not.toContain('(@dafeiyu)')
+      expect(recentSection).not.toContain('(@jiqimiao)')
+      expect(recentSection).not.toContain('[Assistant]')
+      // And hidden-identity stage instructions allow scenario-driven deduction
+      const jiqimiaoLatestSys = capturedSystemByModel.get('jiqimiao-m')?.at(-1) ?? ''
+      expect(jiqimiaoLatestSys).toContain('Unless the room scenario explicitly asks')
+      expect(jiqimiaoLatestSys).toContain('<room-scenario>')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('Batch 1 · ContextUsage & Historical Scenario Replay: reports tightest member contextWindow, updates live across sends/compaction, and replays historical topic on retry', async () => {
+    const root = makeTempDir('apsis-ux5-b1-ctx-')
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(60)
+
+    let failClairOnce = true
+    const clairSystems: string[] = []
+    class ContextAwareAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        const cw = model === 'small-64k' ? 64_000 : 128_000
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          context: { contextWindow: cw },
+        })
+      }
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        if (options.model === 'small-64k') {
+          clairSystems.push(options.system ?? '')
+          if (failClairOnce) {
+            failClairOnce = false
+            throw LlmError.fromFailure({
+              code: 'UPSTREAM_503',
+              message: 'temporary blip',
+              retryable: true,
+            })
+          }
+        }
+        yield { type: 'text-delta', text: '收到，这是一段用来撑开上下文估算的正常中文回复内容。' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new ContextAwareAdapter()))
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'liora',
+        displayName: '洛洛',
+        bio: 'Designer',
+        primaryModel: { provider: 'mock', model: 'big-128k' },
+        initialPersonaContent: 'You are Liora.',
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'clair',
+        displayName: '澄澄',
+        bio: 'Reviewer',
+        primaryModel: { provider: 'mock', model: 'small-64k' },
+        initialPersonaContent: 'You are Clair.',
+      })
+
+      const room = ctx.apsisGroupChat.createGroupSession({
+        title: 'Context Vial Room',
+        topic: '初始情景设定 V1：请务必记住暗号星回一号',
+        memberAgentIds: ['liora', 'clair'],
+        routingMode: 'mention_only',
+      })
+
+      await waitUntil(
+        () => ctx.apsisGroupChat.getGroup(room.sessionId)?.contextUsage?.contextWindow === 64_000,
+        'contextWindow probed to tightest member 64000',
+      )
+
+      const snap0 = ctx.apsisGroupChat.getSnapshot()
+      expect(typeof snap0.autoCompactionThresholdRatio).toBe('number')
+      const usage0 = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!
+      expect(usage0.contextWindow).toBe(64_000)
+      expect(usage0.systemTokens).toBeGreaterThan(200)
+      expect(usage0.canCompact).toBe(false)
+
+      // Trigger a failed reply from Clair under Topic V1, then edit topic to V2 and retry Clair
+      await expect(ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@clair 测试失败重放')).rejects.toThrow()
+      const failedEntry = Object.values(ctx.apsisGroupChat.getGroup(room.sessionId)!.speakerByMessageId).find(
+        s => s.agentId === 'clair' && s.error,
+      )
+      expect(failedEntry).toBeDefined()
+      expect(failedEntry!.error!.code).toBe('UPSTREAM_503')
+      expect(failedEntry!.error!.message).toContain('temporary blip')
+
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, {
+        topic: '后续新情景 V2：不应混入旧失败重放',
+      })
+      await ctx.apsisGroupChat.retryGroupSpeaker(room.sessionId, { messageId: failedEntry!.messageId })
+      expect(clairSystems).toHaveLength(2)
+      expect(clairSystems[1]).toContain('初始情景设定 V1：请务必记住暗号星回一号')
+      expect(clairSystems[1]).not.toContain('后续新情景 V2')
+
+      // Send several turns so surfaceMessageCount > 5 and canCompact flips true, then compact
+      for (let i = 0; i < 4; i += 1) {
+        await ctx.apsisGroupChat.sendGroupMessage(
+          room.sessionId,
+          `@liora 第 ${String(i + 1)} 轮长消息内容：${'重复文本填充上下文水位。'.repeat(12)}`,
+        )
+      }
+      const usageBeforeCompact = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!
+      expect(usageBeforeCompact.canCompact).toBe(true)
+      expect(usageBeforeCompact.messageTokens).toBeGreaterThan(usage0.messageTokens)
+
+      const compactRes = await ctx.apsisGroupChat.compactGroupSession(room.sessionId, {
+        keepRecentMessages: 2,
+        customSummarize: async () => '<summary>\n- 简短纪要\n</summary>',
+      })
+      expect(compactRes.compacted).toBe(true)
+      const usageAfterCompact = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!
+      expect(usageAfterCompact.messageTokens).toBeLessThan(usageBeforeCompact.messageTokens)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('isolates persistence generations across A->B->C swaps, never deletes new source single-chat, and pushes indexReady on failed-source unmount (P0-01/P1-01/P1-02)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-ux5-source-gen-'))
+    tempDirs.push(root)
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin)
+    await sleep(60)
+
+    const sharedId = 'shared-collision-sid' as SessionId
+    const now = Date.now()
+    // Build real DSH plugin-record events using SessionStore + appendPluginRecord so event shapes match runtime 1:1
+    const buildRealSessionEvents = (
+      id: string,
+      populate: (s: ReturnType<typeof ctx.sessions.create>) => void,
+    ) => {
+      const tmpCtx = new Context()
+      const store = new SessionStore(tmpCtx)
+      const s = store.create(id as SessionId)
+      populate(s)
+      const evs = s.snapshotEvents()
+      void tmpCtx.fiber.dispose()
+      return evs
+    }
+    const groupEvents = buildRealSessionEvents(sharedId, s => {
+      appendPluginRecord(s, 'plugin:apsis-group-chat/session', {
+        groupId: 'grp-a',
+        title: 'Source A Group',
+        topic: 'From A',
+        memberAgentIds: ['a1', 'a2'],
+        routingMode: 'mention_and_judge',
+        createdAt: new Date(now).toISOString(),
+      })
+    })
+    const singleChatEvents = buildRealSessionEvents(sharedId, s => {
+      s.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: 'Normal 1v1 chat in Source B' }] }),
+        { surfaceOp: 'append' },
+      )
+    })
+    const cGroupEvents = buildRealSessionEvents('room-c', s => {
+      appendPluginRecord(s, 'plugin:apsis-group-chat/session', {
+        groupId: 'grp-c',
+        title: 'Source C Group',
+        topic: 'From C',
+        memberAgentIds: ['a1'],
+        routingMode: 'mention_only',
+        createdAt: new Date(now).toISOString(),
+      })
+    })
+
+    let releaseARead!: () => void
+    const aReadPaused = new Promise<void>(r => {
+      releaseARead = r
+    })
+    let aOpenStarted!: () => void
+    const aOpenEntered = new Promise<void>(r => {
+      aOpenStarted = r
+    })
+    let bDeleteCalls = 0
+
+    class MockPersistenceService extends Service {
+      constructor(
+        owner: Context,
+        private readonly impl: {
+          list: () => Promise<readonly { header: { id: SessionId; createdAt: number }; revision: string }[]>
+          open: (id: SessionId) => Promise<{
+            id: SessionId
+            header: { id: SessionId; createdAt: number }
+            read: () => Promise<{ events: readonly unknown[] }>
+            close: () => Promise<void>
+          }>
+          delete?: (id: SessionId) => Promise<void>
+        },
+      ) {
+        super(owner, 'sessionPersistence', true)
+      }
+      list() {
+        return this.impl.list()
+      }
+      open(id: SessionId) {
+        return this.impl.open(id)
+      }
+      delete(id: SessionId) {
+        return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
+      }
+    }
+
+    try {
+      ctx.apsisAgentProfile.createProfile({ agentId: 'a1', displayName: 'Alpha' })
+      ctx.apsisAgentProfile.createProfile({ agentId: 'a2', displayName: 'Beta' })
+
+      // 1) P0-01: Mount A (group X paused mid-read), swap to B (same ID is single chat, same revision!)
+      const forkA = ctx.plugin(
+        class SourceA extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId, createdAt: now }, revision: 'rev-1' }],
+              open: async id => {
+                aOpenStarted()
+                await aReadPaused
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: groupEvents }),
+                  close: async () => {},
+                }
+              },
+            })
+          }
+        },
+      )
+      await aOpenEntered
+      await forkA.dispose()
+
+      const forkB = ctx.plugin(
+        class SourceB extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId, createdAt: now }, revision: 'rev-1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: singleChatEvents }),
+                close: async () => {},
+              }),
+              delete: async () => {
+                bDeleteCalls += 1
+                throw new Error('SHOULD_NEVER_DELETE_SOURCE_B_SINGLE_CHAT')
+              },
+            })
+          }
+        },
+      )
+
+      await forkB
+
+      // Release stale A scan while B is active
+      releaseARead()
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+
+      const snapB = ctx.apsisGroupChat.getSnapshot()
+      expect(snapB.indexReady).toBe(true)
+      expect(snapB.persistenceConnected).toBe(true)
+      expect(snapB.groups.find(g => g.sessionId === sharedId)).toBeUndefined()
+      await expect(ctx.apsisGroupChat.deleteGroupSession(sharedId)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+      })
+      expect(bDeleteCalls).toBe(0)
+
+      // 2) P1-02 + R2-P1-04: Unmounting B leaves a zero-source gap where in-flight refresh settles
+      // promptly with `persistenceConnected=false, indexReady=true`, and mounting blocked Source C
+      // keeps early `refreshPersistedGroups()` waiting until C completes.
+      let releaseCList!: () => void
+      const cListGate = new Promise<void>(r => {
+        releaseCList = r
+      })
+      let cListStarted!: () => void
+      const cListEntered = new Promise<void>(r => {
+        cListStarted = r
+      })
+      const refreshBeforeUnmount = ctx.apsisGroupChat.refreshPersistedGroups()
+      await forkB.dispose()
+      await refreshBeforeUnmount
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: true,
+        persistenceConnected: false,
+      })
+
+      const forkC = ctx.plugin(
+        class SourceC extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => {
+                cListStarted()
+                await cListGate
+                return [{ header: { id: 'room-c' as SessionId, createdAt: now }, revision: 'rev-c1' }]
+              },
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: cGroupEvents }),
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await cListEntered
+      const earlyRefresh = ctx.apsisGroupChat.refreshPersistedGroups()
+      let earlyResolved = false
+      void earlyRefresh.then(() => {
+        earlyResolved = true
+      })
+      await sleep(30)
+      expect(earlyResolved).toBe(false)
+      releaseCList()
+      await earlyRefresh
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: true,
+        persistenceConnected: true,
+      })
+      expect(ctx.apsisGroupChat.getSnapshot().groups.map(g => g.sessionId)).toEqual(['room-c'])
+      await forkC.dispose()
+      await sleep(20)
+
+      // 3) P1-01: First scan fails on Source D -> unmount D -> subscriber MUST receive indexReady: true
+      const seenReadyValues: boolean[] = []
+      const unsub = ctx.apsisGroupChat.subscribe(snap => {
+        seenReadyValues.push(snap.indexReady)
+      })
+      try {
+        const forkD = ctx.plugin(
+          class SourceDFailing extends MockPersistenceService {
+            constructor(owner: Context) {
+              super(owner, {
+                list: async () => {
+                  throw new Error('disk offline')
+                },
+                open: async () => {
+                  throw new Error('disk offline')
+                },
+              })
+            }
+          },
+        )
+        await sleep(40)
+        expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(false)
+        expect(seenReadyValues).toContain(false)
+
+        await forkD.dispose()
+        await waitUntil(
+          () => seenReadyValues[seenReadyValues.length - 1] === true,
+          'subscriber received indexReady=true after failed source unmounted',
+        )
+        expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(true)
+      } finally {
+        unsub()
+      }
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('enforces 1..N judge fallback, hidden-identity judge neutrality, full scenario, and attachment-only transcript (P1-03/P1-04/P2-01/P2-04)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-ux5-judge-hardening-'))
+    tempDirs.push(root)
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_and_judge' })
+    await sleep(60)
+
+    class SimpleAdapter extends LlmAdapter {
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'text-delta', text: '收到。' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new SimpleAdapter()))
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        bio: 'Analyst',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        bio: 'Artist',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      const longTailMarker = 'TAIL_RULE_MUST_NOT_BE_CLIPPED_9999'
+      const longScenario = `${'规则前置说明。'.repeat(1300)}\n${longTailMarker}`
+      expect(longScenario.length).toBeGreaterThan(8500)
+
+      const room = ctx.apsisGroupChat.createGroupSession({
+        title: 'Judge Hardening',
+        topic: longScenario,
+        memberAgentIds: ['alpha', 'beta'],
+        routingMode: 'mention_and_judge',
+        hideHumanIdentity: true,
+      })
+
+      // P1-03: Empty array, empty object, and unknown member all deterministically fall back to [alpha]
+      for (const badJudgeReply of ['{"speakers":[]}', '{}', '{"speakers":["nonexistent"]}']) {
+        const res = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '大家好', {
+          customJudgeInvoker: async () => badJudgeReply,
+        })
+        expect(res.spokenAgentIds).toEqual(['alpha'])
+      }
+
+      // P1-04 + P2-01 + P2-04: Attachment-only user message under hideHumanIdentity sees neutral prompt, full >8000-char scenario, and attachment placeholder
+      const clueFilePath = join(root, 'clues.txt')
+      writeFileSync(clueFilePath, 'secret clue inside attachment', 'utf8')
+      ctx.provide('attachments' as never, {
+        saveFile: async (input: { readonly data: Uint8Array; readonly name?: string }) => ({
+          attachmentId: 'sha256:clues-attach-1',
+          name: input.name ?? 'clues.txt',
+          mediaType: 'text/plain',
+          bytes: input.data.byteLength,
+        }),
+        fileHostPath: () => clueFilePath,
+      })
+      const capturedJudge: Array<{ system: string; prompt: string }> = []
+      await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '', {
+        attachments: [
+          {
+            kind: 'file',
+            name: 'clues.txt',
+            mediaType: 'text/plain',
+            dataBase64: Buffer.from('secret clue inside attachment', 'utf8').toString('base64'),
+          },
+        ],
+        customJudgeInvoker: async req => {
+          capturedJudge.push({ system: req.system, prompt: req.prompt })
+          return '{"speakers":["beta"]}'
+        },
+      })
+      expect(capturedJudge).toHaveLength(1)
+      expect(capturedJudge[0]!.system).not.toMatch(/\buser\b|\bhuman\b|\bAI\b/i)
+      expect(capturedJudge[0]!.prompt).toContain('### Candidate Participants')
+      expect(capturedJudge[0]!.prompt).toContain(longTailMarker)
+      expect(capturedJudge[0]!.prompt).toContain('[File: clues.txt]')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('hardens context usage caches, global default switch, stale probes, inline file tokens, and mid-turn prune remaining hops (P2-02/03/05/06/07/08)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-ux5-ctx-hardening-'))
+    tempDirs.push(root)
+
+    let currentDefaultModel = 'default-64k'
+    let slow64kResolve: ((info: LlmResolvedModelInfo) => void) | null = null
+    let slow64kArmed = false
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.provide('agentDefaultModel', {
+      currentSelection: () => ({ provider: 'mock', model: currentDefaultModel }),
+      saveSelection: async () => {},
+    } as never)
+
+    const inlineFilePath = join(root, 'large-notes.txt')
+    const inlineTextBody = '这是一段用于测试文本附件完整展开估算的中文材料。'.repeat(190)
+    writeFileSync(inlineFilePath, inlineTextBody, 'utf8')
+    const inlineBytes = Buffer.byteLength(inlineTextBody, 'utf8')
+    expect(inlineBytes).toBeLessThan(16 * 1024)
+    ctx.provide('attachments' as never, {
+      fileHostPath: () => inlineFilePath,
+    })
+
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'round_robin' })
+    await sleep(60)
+
+    let releaseFirstSpeaker!: () => void
+    const firstSpeakerGate = new Promise<void>(r => {
+      releaseFirstSpeaker = r
+    })
+    let firstSpeakerEntered!: () => void
+    const firstSpeakerStarted = new Promise<void>(r => {
+      firstSpeakerEntered = r
+    })
+    let gateSpeakerA = false
+    let capturedRetrySystem = ''
+
+    class ContextHardeningAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        if (model === 'race-model') {
+          if (slow64kArmed) {
+            slow64kArmed = false
+            return new Promise<LlmResolvedModelInfo>(resolve => {
+              slow64kResolve = resolve
+            })
+          }
+          return Promise.resolve({
+            provider,
+            id: model,
+            name: model,
+            context: { contextWindow: 8_000 },
+          })
+        }
+        const cw =
+          model === 'default-64k' ? 64_000 : model === 'default-8k' ? 8_000 : 128_000
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          context: { contextWindow: cw },
+        })
+      }
+
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        if (gateSpeakerA && options.system?.includes('LONG_PERSONA_MARKER')) {
+          gateSpeakerA = false
+          firstSpeakerEntered()
+          await firstSpeakerGate
+        }
+        if (options.system?.includes('LEGACY_STEP_START_TOPIC')) {
+          capturedRetrySystem = options.system
+        }
+        yield { type: 'text-delta', text: '短回复。' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new ContextHardeningAdapter()))
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'longp',
+        displayName: 'LongPersona',
+        primaryModel: { provider: 'mock', model: 'fixed-128k' },
+        initialPersonaContent: `LONG_PERSONA_MARKER ${'超长人设设定段落内容。'.repeat(700)}`,
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'shortp',
+        displayName: 'ShortPersona',
+        initialPersonaContent: 'Short.',
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'thirdp',
+        displayName: 'ThirdPersona',
+        primaryModel: { provider: 'mock', model: 'fixed-128k' },
+        initialPersonaContent: 'Third.',
+      })
+
+      const room = ctx.apsisGroupChat.createGroupSession({
+        title: 'Context Hardening',
+        topic: '初始场景',
+        memberAgentIds: ['longp', 'shortp', 'thirdp'],
+        routingMode: 'round_robin',
+      })
+
+      // P2-05: Initial global default (64k) probed; switching global default to 8k re-probes immediately
+      await waitUntil(
+        () => ctx.apsisGroupChat.getGroup(room.sessionId)?.contextUsage?.contextWindow === 64_000,
+        'initial global default 64k window',
+      )
+      currentDefaultModel = 'default-8k'
+      ctx.emit('loader/volatile-update' as never)
+      await waitUntil(
+        () => ctx.apsisGroupChat.getGroup(room.sessionId)?.contextUsage?.contextWindow === 8_000,
+        'switched global default 8k window',
+      )
+
+      // P2-03 + P2-07: Mid-turn remove queued member shrinks remainingRelayHops; short speaker after long speaker keeps max systemTokens, and removing long speaker drops it
+      gateSpeakerA = true
+      const turnPromise = ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '全员说一句')
+      await firstSpeakerStarted
+      expect(ctx.apsisGroupChat.getGroup(room.sessionId)!.relay.remainingRelayHops).toBe(2)
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, {
+        memberAgentIds: ['longp', 'shortp'],
+      })
+      expect(ctx.apsisGroupChat.getGroup(room.sessionId)!.relay.remainingRelayHops).toBe(1)
+      releaseFirstSpeaker()
+      await turnPromise
+
+      const usageBothSpoke = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!
+      expect(usageBothSpoke.systemTokens).toBeGreaterThan(3000)
+
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, {
+        memberAgentIds: ['shortp', 'thirdp'],
+      })
+      const usageAfterRemovingLong = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!
+      expect(usageAfterRemovingLong.systemTokens).toBeLessThan(1200)
+
+      // P2-08: Inline UTF-8 text attachment reports realistic expanded tokens (> 2000, not 48)
+      const beforeFileTokens = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!.messageTokens
+      const liveSession = ctx.sessions.get(room.sessionId as SessionId)!
+      liveSession.append(
+        'user/message',
+        createUserMessage({
+          content: [
+            {
+              type: 'file',
+              attachment: {
+                attachmentId: 'sha256:inline-notes-1',
+                name: 'large-notes.txt',
+                mediaType: 'text/plain',
+                bytes: inlineBytes,
+              },
+            },
+          ],
+          source: { kind: 'user' },
+        }),
+        { surfaceOp: 'append' },
+      )
+      const afterFileTokens = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!.messageTokens
+      expect(afterFileTokens - beforeFileTokens).toBeGreaterThan(2000)
+
+      // P2-06: Delayed stale probe (96k) cannot overwrite newer probe (8k)
+      slow64kArmed = true
+      ctx.apsisAgentProfile.updateProfile('thirdp', {
+        primaryModel: { provider: 'mock', model: 'race-model' },
+      })
+      await sleep(20)
+      expect(slow64kResolve).not.toBeNull()
+      // Trigger a second probe for the same room (resolves immediately with 8_000)
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, { title: 'Context Hardening v2' })
+      await waitUntil(
+        () => ctx.apsisGroupChat.getGroup(room.sessionId)?.contextUsage?.contextWindow === 8_000,
+        'newer 8k probe settled',
+      )
+      // Now resolve the delayed stale probe with 96_000 -> must be ignored!
+      slow64kResolve!({
+        provider: 'mock',
+        id: 'race-model',
+        name: 'race-model',
+        context: { contextWindow: 96_000 },
+      })
+      await sleep(30)
+      ctx.apsisGroupChat.updateGroupRoster(room.sessionId, {
+        memberAgentIds: ['thirdp', 'longp'],
+      })
+      expect(ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!.contextWindow).toBe(8_000)
+
+      // P2-02: Legacy failed record (missing effectiveTopic) freezes topic at matching step/start, not post-start edit
+      const legacyRoom = ctx.apsisGroupChat.createGroupSession({
+        title: 'Legacy Retry Room',
+        topic: 'LEGACY_STEP_START_TOPIC',
+        memberAgentIds: ['longp', 'shortp'],
+        routingMode: 'mention_only',
+      })
+      const legacySession = ctx.sessions.get(legacyRoom.sessionId as SessionId)!
+      const userMsg = createUserMessage({ content: [{ type: 'text', text: '@longp 请回答' }], source: { kind: 'user' } })
+      legacySession.append('turn/start', { turn: 1 })
+      legacySession.append('user/message', userMsg, { surfaceOp: 'append' })
+      legacySession.append('step/start', { turn: 1, step: 1 })
+      // User edits topic AFTER step/start and BEFORE failed assistant/message lands
+      appendPluginRecord(legacySession, 'plugin:apsis-group-chat/roster-updated', {
+        topic: 'POST_START_EDITED_TOPIC',
+        updatedAt: new Date().toISOString(),
+      })
+      const failedMsg = createAssistantMessage({ content: [{ type: 'text', text: '' }] })
+      legacySession.append(
+        'assistant/message',
+        { turn: 1, step: 1, message: failedMsg },
+        { surfaceOp: 'append' },
+      )
+      appendPluginRecord(legacySession, 'plugin:apsis-group-chat/turn-speaker', {
+        turn: 1,
+        messageId: String(failedMsg.id),
+        agentId: 'longp',
+        displayName: 'LongPersona',
+        relayHop: 1,
+        triggerMessageId: String(userMsg.id),
+        error: { code: 'LEGACY_ERR', message: 'failed before effectiveTopic existed' },
+      })
+      legacySession.append('turn/end', { turn: 1, reason: { kind: 'error', error: { message: 'err' } } })
+
+      await ctx.apsisGroupChat.retryGroupSpeaker(legacyRoom.sessionId, {
+        messageId: String(failedMsg.id),
+      })
+      expect(capturedRetrySystem).toContain('LEGACY_STEP_START_TOPIC')
+      expect(capturedRetrySystem).not.toContain('POST_START_EDITED_TOPIC')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('R2-P0-01/P0-02/P1-01/P1-02/P1-04: seals openGroupSession, authoritative delete verification, slow same-source scans, close-race reads, and persistenceConnected transitions', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-ux5-r2-isolation-'))
+    tempDirs.push(root)
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(60)
+
+    class R2Adapter extends LlmAdapter {
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'text-delta', text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new R2Adapter()))
+
+    let cascadeDeleteCalls = 0
+    ctx.provide('apsisMemory' as never, {
+      isDisposed: false,
+      isMemoryEnabled: () => false,
+      deleteSessionCascade: async () => {
+        cascadeDeleteCalls += 1
+      },
+    })
+
+    const makeEvents = (
+      id: string,
+      opts: { readonly isGroup: boolean; readonly topic?: string; readonly userText: string },
+    ) => {
+      const tmpCtx = new Context()
+      const tmpStore = new SessionStore(tmpCtx)
+      const store = tmpStore.create(id as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      if (opts.isGroup) {
+        appendPluginRecord(store, 'plugin:apsis-group-chat/session', {
+          groupId: `grp_${id}`,
+          title: `Room ${id}`,
+          topic: opts.topic ?? 'topic-A',
+          memberAgentIds: ['alpha', 'beta'],
+          maxRelayHops: 2,
+          routingMode: 'mention_only',
+          memoryMode: 'readonly',
+          hideHumanIdentity: false,
+        })
+      }
+      store.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: opts.userText }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      const events = store.snapshotEvents()
+      void tmpCtx.fiber.dispose()
+      return events
+    }
+
+    class MockPersistenceService extends Service {
+      constructor(
+        owner: Context,
+        private readonly impl: {
+          list: () => Promise<
+            readonly {
+              readonly header: { readonly id: SessionId; readonly createdAt: number }
+              readonly revision?: string
+            }[]
+          >
+          open: (
+            id: SessionId,
+            mode?: 'read' | 'write',
+          ) => Promise<{
+            readonly id: SessionId
+            readonly header: { readonly id: SessionId; readonly createdAt: number }
+            read: (offset?: number) => Promise<{ readonly events: readonly unknown[] }>
+            append: (events: readonly unknown[]) => Promise<void>
+            flush: () => Promise<void>
+            close: () => Promise<void>
+          }>
+          delete?: (id: SessionId) => Promise<void>
+        },
+      ) {
+        super(owner, 'sessionPersistence', true)
+      }
+      list() {
+        return this.impl.list()
+      }
+      open(id: SessionId, mode?: 'read' | 'write') {
+        return this.impl.open(id, mode)
+      }
+      delete(id: SessionId) {
+        return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
+      }
+    }
+
+    class MockSessionQueryService extends Service {
+      constructor(
+        owner: Context,
+        private readonly impl: {
+          observeSession: (
+            id: SessionId,
+          ) => Promise<{
+            readonly header: { readonly id: SessionId; readonly createdAt: number }
+            readonly events: readonly unknown[]
+            [Symbol.dispose]?: () => void
+          }>
+        },
+      ) {
+        super(owner, 'sessionQuery', true)
+      }
+      observeSession(id: SessionId) {
+        return this.impl.observeSession(id)
+      }
+    }
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        bio: 'Analyst',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        bio: 'Designer',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+
+      const now = Date.now()
+      const sharedId = 'r2-shared-sid'
+      const groupAEvents = makeEvents(sharedId, { isGroup: true, topic: 'topic-A', userText: 'message in A' })
+      const singleBEvents = makeEvents(sharedId, { isGroup: false, userText: 'single chat in B' })
+
+      // 1) R2-P0-01 Part A: openGroupSession paused on A's write handle read() across A -> B (single chat)
+      let aWriteReadEntered!: () => void
+      const aWriteReadHit = new Promise<void>(r => {
+        aWriteReadEntered = r
+      })
+      let releaseAWriteRead!: () => void
+      const aWriteReadGate = new Promise<void>(r => {
+        releaseAWriteRead = r
+      })
+
+      const forkA = ctx.plugin(
+        class SourceA extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: 'a1' }],
+              open: async (id, mode) => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => {
+                  if (mode === 'write') {
+                    aWriteReadEntered()
+                    await aWriteReadGate
+                  }
+                  return { events: groupAEvents }
+                },
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkA
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === sharedId)).toBe(true)
+
+      const staleOpenA = ctx.apsisGroupChat.openGroupSession(sharedId)
+      staleOpenA.catch(() => {})
+      await aWriteReadHit
+
+      // R2-P1-04: Capture subscriber sequence across A unmount -> B mount -> B ready
+      const transitionLog: Array<{ indexReady?: boolean; persistenceConnected?: boolean; count: number }> = []
+      const unsubTransitions = ctx.apsisGroupChat.subscribe(snap => {
+        transitionLog.push({
+          indexReady: snap.indexReady,
+          persistenceConnected: snap.persistenceConnected,
+          count: snap.groups.length,
+        })
+      })
+
+      let bDeleteCalls = 0
+      await forkA.dispose()
+      await sleep(15)
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: true,
+        persistenceConnected: false,
+      })
+
+      const forkB = ctx.plugin(
+        class SourceB extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: 'b1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: singleBEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+              delete: async () => {
+                bDeleteCalls += 1
+              },
+            })
+          }
+        },
+      )
+      await forkB
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      unsubTransitions()
+      expect(transitionLog.some(t => t.indexReady === true && t.persistenceConnected === false)).toBe(true)
+      expect(transitionLog.some(t => t.indexReady === true && t.persistenceConnected === true)).toBe(true)
+
+      // Calling openGroupSession on B MUST NOT coalesce onto A's pending open — rejects 404 immediately!
+      await expect(ctx.apsisGroupChat.openGroupSession(sharedId)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      // Releasing A's paused read MUST reject 503 and NEVER resurrect A or allow deleting B!
+      releaseAWriteRead()
+      await expect(staleOpenA).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      await expect(ctx.apsisGroupChat.deleteGroupSession(sharedId)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      expect(bDeleteCalls).toBe(0)
+      expect(cascadeDeleteCalls).toBe(0)
+      await forkB.dispose()
+      await sleep(15)
+
+      // 2) R2-P0-01 Part B: Delayed A open() NotFound MUST NOT delete B's newly indexed group chat
+      let aNotFoundEntered!: () => void
+      const aNotFoundHit = new Promise<void>(r => {
+        aNotFoundEntered = r
+      })
+      let releaseANotFound!: () => void
+      const aNotFoundGate = new Promise<void>(r => {
+        releaseANotFound = r
+      })
+      const forkANf = ctx.plugin(
+        class SourceANf extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: 'anf1' }],
+              open: async (id, mode) => {
+                if (mode === 'write') {
+                  aNotFoundEntered()
+                  await aNotFoundGate
+                  throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' })
+                }
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: groupAEvents }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+            })
+          }
+        },
+      )
+      await forkANf
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      const pendingNfOpen = ctx.apsisGroupChat.openGroupSession(sharedId)
+      pendingNfOpen.catch(() => {})
+      await aNotFoundHit
+      await forkANf.dispose()
+      await sleep(15)
+
+      const forkBGroup = ctx.plugin(
+        class SourceBGroup extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: 'bg1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: groupAEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkBGroup
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === sharedId)).toBe(true)
+
+      // R3-P2-03: Unmounting Source A aborts pendingNfOpen immediately with 503 (never hanging),
+      // and releasing A's delayed NotFound afterwards STILL leaves B's group intact!
+      await expect(pendingNfOpen).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      releaseANotFound()
+      await sleep(15)
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === sharedId)).toBe(true)
+
+      // 3) R2-P0-02 Scenario 1: Live session from A stays in SessionStore across switch to B (single chat) -> delete MUST refuse without touching B or memory!
+      const liveCollisionSid = 'r2-live-collision-sid'
+      const liveCollisionGroupEvents = makeEvents(liveCollisionSid, {
+        isGroup: true,
+        topic: 'topic-live-A',
+        userText: 'live message in A',
+      })
+      const liveCollisionSingleEvents = makeEvents(liveCollisionSid, {
+        isGroup: false,
+        userText: 'single chat in B',
+      })
+      await forkBGroup.dispose()
+      await sleep(15)
+      const forkLiveA = ctx.plugin(
+        class SourceLiveA extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [
+                { header: { id: liveCollisionSid as SessionId, createdAt: now }, revision: 'la1' },
+              ],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: liveCollisionGroupEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkLiveA
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      await ctx.apsisGroupChat.openGroupSession(liveCollisionSid)
+      // Unmount A while keeping the live session in SessionStore (note: composite lifecycle detaches on fork dispose
+      // when using real persistence, so simulate an external live session in SessionStore matching 汐汐's repro!)
+      await forkLiveA.dispose()
+      await sleep(15)
+      if (!ctx.sessions.get(liveCollisionSid as SessionId)) {
+        const externalLive = ctx.sessions.create(liveCollisionSid as SessionId, {
+          seed: liveCollisionGroupEvents as never,
+          meta: { agentPreset: 'apsis-chat' },
+        })
+        expect(ctx.apsisGroupChat.getGroup(externalLive.id)).toBeDefined()
+      }
+      let bLiveCollisionDeleteCalls = 0
+      const forkBSingle = ctx.plugin(
+        class SourceBSingle extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [
+                { header: { id: liveCollisionSid as SessionId, createdAt: now }, revision: 'bs1' },
+              ],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: liveCollisionSingleEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+              delete: async () => {
+                bLiveCollisionDeleteCalls += 1
+              },
+            })
+          }
+        },
+      )
+      await forkBSingle
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      await expect(ctx.apsisGroupChat.deleteGroupSession(liveCollisionSid)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      expect(bLiveCollisionDeleteCalls).toBe(0)
+      expect(cascadeDeleteCalls).toBe(0)
+      await forkBSingle.dispose()
+      await sleep(15)
+
+      // 4) R2-P0-02 Scenario 2: Stale sessionQuery fallback across query swap MUST NOT cache A as B's group
+      let qObserveEntered!: () => void
+      const qObserveHit = new Promise<void>(r => {
+        qObserveEntered = r
+      })
+      let releaseQObserve!: () => void
+      const qObserveGate = new Promise<void>(r => {
+        releaseQObserve = r
+      })
+      let bQueryFallbackDeletes = 0
+      let failBDirectOpen = true
+      const forkQ1 = ctx.plugin(
+        class QueryA extends MockSessionQueryService {
+          constructor(owner: Context) {
+            super(owner, {
+              observeSession: async id => {
+                qObserveEntered()
+                await qObserveGate
+                return { header: { id, createdAt: now }, events: groupAEvents }
+              },
+            })
+          }
+        },
+      )
+      const forkBQuery = ctx.plugin(
+        class SourceBQuery extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: 'bq1' }],
+              open: async id => {
+                if (failBDirectOpen) throw new Error('EIO temporary')
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: singleBEvents }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+              delete: async () => {
+                bQueryFallbackDeletes += 1
+              },
+            })
+          }
+        },
+      )
+      await qObserveHit
+      await forkQ1.dispose()
+      const forkQ2 = ctx.plugin(
+        class QueryB extends MockSessionQueryService {
+          constructor(owner: Context) {
+            super(owner, {
+              observeSession: async id => ({ header: { id, createdAt: now }, events: singleBEvents }),
+            })
+          }
+        },
+      )
+      await forkQ2
+      releaseQObserve()
+      await sleep(30)
+      failBDirectOpen = false
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === sharedId)).toBe(false)
+      await expect(ctx.apsisGroupChat.deleteGroupSession(sharedId)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      expect(bQueryFallbackDeletes).toBe(0)
+      await forkQ2.dispose()
+      await forkBQuery.dispose()
+      await sleep(15)
+
+      // 5) R2-P0-02 Scenario 3: Same persistence revises SID from group -> single chat with transient read failure
+      let rev3 = 'rev-group-1'
+      let failRev3Read = false
+      let rev3Events = groupAEvents
+      let rev3Deletes = 0
+      const forkRev3 = ctx.plugin(
+        class SourceRev3 extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: rev3 }],
+              open: async id => {
+                if (failRev3Read) throw new Error('transient EIO')
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: rev3Events }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+              delete: async () => {
+                rev3Deletes += 1
+              },
+            })
+          }
+        },
+      )
+      await forkRev3
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(true)
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === sharedId)).toBe(true)
+
+      rev3 = 'rev-single-2'
+      rev3Events = singleBEvents
+      failRev3Read = true
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot().indexReady).toBe(false)
+      await expect(ctx.apsisGroupChat.deleteGroupSession(sharedId)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      expect(rev3Deletes).toBe(0)
+
+      failRev3Read = false
+      await expect(ctx.apsisGroupChat.deleteGroupSession(sharedId)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      expect(rev3Deletes).toBe(0)
+      expect(cascadeDeleteCalls).toBe(0)
+      await forkRev3.dispose()
+      await sleep(15)
+
+      // 6) R2-P1-01: Same-source slow scan paused in handle.close() MUST NOT overwrite live room settings
+      const slowScanSid = 'r2-slow-scan-sid'
+      const slowScanEvents = makeEvents(slowScanSid, {
+        isGroup: true,
+        topic: 'topic-A',
+        userText: 'message in slow scan',
+      })
+      let pauseNextScanClose = true
+      let scanCloseEntered!: () => void
+      const scanCloseHit = new Promise<void>(r => {
+        scanCloseEntered = r
+      })
+      let releaseScanClose!: () => void
+      const scanCloseGate = new Promise<void>(r => {
+        releaseScanClose = r
+      })
+      const capturedSystems: string[] = []
+      const unsubReq = ctx.apsisGroupChat.onSpeakerRequest(info => {
+        capturedSystems.push(info.request.system)
+      })
+      const forkSlowScan = ctx.plugin(
+        class SourceSlowScan extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: slowScanSid as SessionId, createdAt: now }, revision: 's1' }],
+              open: async (id, mode) => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: slowScanEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {
+                  if (mode === 'read' && pauseNextScanClose) {
+                    pauseNextScanClose = false
+                    scanCloseEntered()
+                    await scanCloseGate
+                  }
+                },
+              }),
+            })
+          }
+        },
+      )
+      await scanCloseHit
+      await ctx.apsisGroupChat.openGroupSession(slowScanSid)
+      ctx.apsisGroupChat.updateGroupRoster(slowScanSid, {
+        topic: 'new-live-scenario',
+        hideHumanIdentity: true,
+      })
+      releaseScanClose()
+      await sleep(30)
+      const liveAfterScan = ctx.apsisGroupChat.getGroup(slowScanSid)!
+      expect(liveAfterScan.topic).toBe('new-live-scenario')
+      expect(liveAfterScan.hideHumanIdentity).toBe(true)
+      await ctx.apsisGroupChat.sendGroupMessage(slowScanSid, '@alpha verify settings')
+      unsubReq()
+      expect(capturedSystems[capturedSystems.length - 1]).toContain('new-live-scenario')
+      expect(capturedSystems[capturedSystems.length - 1]).not.toContain('human user')
+      await forkSlowScan.dispose()
+      await sleep(15)
+
+      // 7) R2-P1-02: Cold getGroupMessages paused in handle.close() across A -> B (single chat) MUST NOT return A's messages
+      let pauseMsgClose = false
+      let msgCloseEntered!: () => void
+      const msgCloseHit = new Promise<void>(r => {
+        msgCloseEntered = r
+      })
+      let releaseMsgClose!: () => void
+      const msgCloseGate = new Promise<void>(r => {
+        releaseMsgClose = r
+      })
+      const forkMsgA = ctx.plugin(
+        class SourceMsgA extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: 'ma1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: groupAEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {
+                  if (pauseMsgClose) {
+                    pauseMsgClose = false
+                    msgCloseEntered()
+                    await msgCloseGate
+                  }
+                },
+              }),
+            })
+          }
+        },
+      )
+      await forkMsgA
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      pauseMsgClose = true
+      const pendingGetMsg = ctx.apsisGroupChat.getGroupMessages(sharedId)
+      pendingGetMsg.catch(() => {})
+      await msgCloseHit
+
+      await forkMsgA.dispose()
+      const forkMsgB = ctx.plugin(
+        class SourceMsgB extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: sharedId as SessionId, createdAt: now }, revision: 'mb1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: singleBEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkMsgB
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      releaseMsgClose()
+      await expect(pendingGetMsg).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      await forkMsgB.dispose()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('R2-P1-03/P2-01/P2-02: neutralizes default User placeholder under hideHumanIdentity, guards concurrent speaker resolveModelInfo races, and invalidates systemTokens immediately on bio/hide edits', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-ux5-r2-prompts-ctx-'))
+    tempDirs.push(root)
+
+    let room1ResolveSlow: ((info: LlmResolvedModelInfo) => void) | null = null
+    let armConcurrentRace = false
+    let raceCallIndex = 0
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_and_judge' })
+    await sleep(60)
+
+    class R2PromptCtxAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        if (model === 'concurrent-speaker-race' && armConcurrentRace) {
+          raceCallIndex += 1
+          if (raceCallIndex === 1) {
+            return new Promise<LlmResolvedModelInfo>(resolve => {
+              room1ResolveSlow = resolve
+            })
+          }
+          return Promise.resolve({
+            provider,
+            id: model,
+            name: model,
+            context: { contextWindow: 8_192 },
+          })
+        }
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          context: { contextWindow: 32_000 },
+        })
+      }
+
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'text-delta', text: '收到。' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new R2PromptCtxAdapter()))
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        bio: 'Analyst',
+        primaryModel: { provider: 'mock', model: 'm-steady' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        bio: 'Writer',
+        primaryModel: { provider: 'mock', model: 'm-steady' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'racer',
+        displayName: 'Racer',
+        bio: 'Runner',
+        primaryModel: { provider: 'mock', model: 'concurrent-speaker-race' },
+      })
+
+      // 1) R2-P1-03: Default humanDisplayName ("User") under hideHumanIdentity maps to neutral peer alias across Judge & speaker prompts
+      const hiddenRoom = ctx.apsisGroupChat.createGroupSession({
+        title: 'Hidden Default Alias',
+        memberAgentIds: ['alpha', 'beta'],
+        routingMode: 'mention_and_judge',
+        hideHumanIdentity: true,
+      })
+      const capturedJudgePrompts: string[] = []
+      const capturedSpeakerRequests: ProjectedSpeakerRequest[] = []
+      const unsubSpeaker = ctx.apsisGroupChat.onSpeakerRequest(info => {
+        if (info.sessionId === hiddenRoom.sessionId) {
+          capturedSpeakerRequests.push(info.request)
+        }
+      })
+      await ctx.apsisGroupChat.sendGroupMessage(hiddenRoom.sessionId, 'hello peers', {
+        customJudgeInvoker: async req => {
+          capturedJudgePrompts.push(req.prompt)
+          return '{"speakers":["alpha"]}'
+        },
+      })
+      unsubSpeaker()
+
+      expect(capturedJudgePrompts[0]).toContain('[Alex]: hello peers')
+      expect(capturedJudgePrompts[0]).not.toContain('[User]')
+      expect(capturedSpeakerRequests[0]!.system).toContain('- Alex')
+      expect(capturedSpeakerRequests[0]!.system).not.toContain('- User')
+      const speakerMsgText = capturedSpeakerRequests[0]!.messages
+        .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
+        .join('\n')
+      expect(speakerMsgText).toContain('[Alex]: hello peers')
+      expect(speakerMsgText).not.toContain('[User]')
+
+      // Collision safety: when roster already has a member named "Alex", neutral alias shifts to "Quinn"
+      const collisionProjected = projectMessagesForSpeaker({
+        speaker: { agentId: 'a1', displayName: 'Alex', provider: 'mock', model: 'm1' },
+        roster: [{ agentId: 'a1', displayName: 'Alex', bio: '', accentColor: '#111' }],
+        speakerPersonaPrompt: 'You are Alex.',
+        historyMessages: [
+          createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }),
+        ],
+        speakerByMessageId: new Map(),
+        humanDisplayName: 'User',
+        hideHumanIdentity: true,
+        groupId: 'grp-collision',
+      })
+      expect(collisionProjected.system).toContain('- Quinn')
+      expect(collisionProjected.system).not.toContain('- User')
+
+      // 2) R2-P2-02: Clearing long humanBio + enabling hideHumanIdentity IMMEDIATELY drops systemTokens
+      const bioRoom = ctx.apsisGroupChat.createGroupSession({
+        title: 'Bio Invalidation Room',
+        memberAgentIds: ['alpha', 'beta'],
+        routingMode: 'round_robin',
+        hideHumanIdentity: false,
+        humanBio: '超长个人简介说明文字。'.repeat(220),
+      })
+      await ctx.apsisGroupChat.sendGroupMessage(bioRoom.sessionId, '先聊一轮')
+      const highTokens = ctx.apsisGroupChat.getGroup(bioRoom.sessionId)!.contextUsage!.systemTokens
+      expect(highTokens).toBeGreaterThan(1_500)
+
+      ctx.apsisGroupChat.updateGroupRoster(bioRoom.sessionId, {
+        humanBio: '',
+        hideHumanIdentity: true,
+      })
+      const droppedTokens = ctx.apsisGroupChat.getGroup(bioRoom.sessionId)!.contextUsage!.systemTokens
+      expect(droppedTokens).toBeLessThan(highTokens - 1_000)
+
+      // 3) R2-P2-01: Concurrent 2-room speaker resolveModelInfo race cannot regress 8192 back to 48000
+      const raceRoom1 = ctx.apsisGroupChat.createGroupSession({
+        title: 'Race Room 1',
+        memberAgentIds: ['racer', 'alpha'],
+        routingMode: 'mention_only',
+      })
+      const raceRoom2 = ctx.apsisGroupChat.createGroupSession({
+        title: 'Race Room 2',
+        memberAgentIds: ['racer', 'alpha'],
+        routingMode: 'mention_only',
+      })
+      // Wait for initial creation probes (if any) to settle, then arm speaker-turn race cleanly
+      await sleep(30)
+      armConcurrentRace = true
+      raceCallIndex = 0
+      room1ResolveSlow = null
+
+      const send1 = ctx.apsisGroupChat.sendGroupMessage(raceRoom1.sessionId, '@racer turn 1')
+      await waitUntil(() => room1ResolveSlow !== null, 'room 1 speaker resolveModelInfo paused')
+      await ctx.apsisGroupChat.sendGroupMessage(raceRoom2.sessionId, '@racer turn 2')
+      expect(ctx.apsisGroupChat.getGroup(raceRoom2.sessionId)!.contextUsage!.contextWindow).toBe(
+        8_192,
+      )
+      // Now resolve Room 1's older slow resolveModelInfo with 48_000 -> MUST NOT overwrite 8_192!
+      room1ResolveSlow!({
+        provider: 'mock',
+        id: 'concurrent-speaker-race',
+        name: 'concurrent-speaker-race',
+        context: { contextWindow: 48_000 },
+      })
+      await send1
+      expect(ctx.apsisGroupChat.getGroup(raceRoom1.sessionId)!.contextUsage!.contextWindow).toBe(
+        8_192,
+      )
+      expect(ctx.apsisGroupChat.getGroup(raceRoom2.sessionId)!.contextUsage!.contextWindow).toBe(
+        8_192,
+      )
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('R3-P0-01/P0-02/P0-03/P1-01/P1-02/P1-04/P2-02/P2-03: enforces live-session privacy isolation, groupId delete proof, entry-frozen source, query-engine readiness, query swap wakeup, concurrent delete coalescing, and abortable open', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-ux5-r3-hardening-'))
+    tempDirs.push(root)
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(60)
+
+    const seenLlmPrompts: string[] = []
+    class R3Adapter extends LlmAdapter {
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        seenLlmPrompts.push(JSON.stringify(options.messages))
+        yield { type: 'text-delta', text: 'ok' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new R3Adapter()))
+
+    let cascadeDeleteCalls = 0
+    let cascadeHook: (() => Promise<void>) | null = null
+    ctx.provide('apsisMemory' as never, {
+      isDisposed: false,
+      isMemoryEnabled: () => false,
+      deleteSessionCascade: async () => {
+        cascadeDeleteCalls += 1
+        if (cascadeHook) await cascadeHook()
+      },
+    })
+
+    const makeEvents = (
+      id: string,
+      opts: {
+        readonly isGroup: boolean
+        readonly groupId?: string
+        readonly userText: string
+        readonly fileAttachmentId?: string
+      },
+    ) => {
+      const tmpCtx = new Context()
+      const tmpStore = new SessionStore(tmpCtx)
+      const store = tmpStore.create(id as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      if (opts.isGroup) {
+        appendPluginRecord(store, 'plugin:apsis-group-chat/session', {
+          groupId: opts.groupId ?? `grp_${id}`,
+          title: `Room ${opts.groupId ?? id}`,
+          topic: 'scenario',
+          memberAgentIds: ['alpha', 'beta'],
+          maxRelayHops: 2,
+          routingMode: 'mention_only',
+          memoryMode: 'readonly',
+          hideHumanIdentity: false,
+        })
+      }
+      const blocks: Array<Record<string, unknown>> = [{ type: 'text', text: opts.userText }]
+      if (opts.fileAttachmentId) {
+        blocks.push({
+          type: 'file',
+          attachment: {
+            attachmentId: opts.fileAttachmentId,
+            name: 'secret.txt',
+            mediaType: 'text/plain',
+            bytes: 12,
+          },
+        })
+      }
+      store.append(
+        'user/message',
+        createUserMessage({ content: blocks as never, source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      const events = store.snapshotEvents()
+      void tmpCtx.fiber.dispose()
+      return events
+    }
+
+    class MockPersistenceService extends Service {
+      constructor(
+        owner: Context,
+        private readonly impl: {
+          list: () => Promise<
+            readonly {
+              readonly header: { readonly id: SessionId; readonly createdAt: number }
+              readonly revision?: string
+            }[]
+          >
+          open: (
+            id: SessionId,
+            mode?: 'read' | 'write',
+          ) => Promise<{
+            readonly id: SessionId
+            readonly header: { readonly id: SessionId; readonly createdAt: number }
+            read: (offset?: number) => Promise<{ readonly events: readonly unknown[] }>
+            append: (events: readonly unknown[]) => Promise<void>
+            flush: () => Promise<void>
+            close: () => Promise<void>
+          }>
+          delete?: (id: SessionId) => Promise<void>
+        },
+      ) {
+        super(owner, 'sessionPersistence', true)
+      }
+      list() {
+        return this.impl.list()
+      }
+      open(id: SessionId, mode?: 'read' | 'write') {
+        return this.impl.open(id, mode)
+      }
+      delete(id: SessionId) {
+        return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
+      }
+    }
+
+    class MockSessionQueryService extends Service {
+      constructor(
+        owner: Context,
+        private readonly impl: {
+          listSessions?: () => Promise<
+            readonly { readonly id?: SessionId; readonly header: { readonly id: SessionId; readonly createdAt: number } }[]
+          >
+          observeSession: (
+            id: SessionId,
+          ) => Promise<{
+            readonly header: { readonly id: SessionId; readonly createdAt: number }
+            readonly events: readonly unknown[]
+            [Symbol.dispose]?: () => void
+          }>
+        },
+      ) {
+        super(owner, 'sessionQuery', true)
+      }
+      listSessions() {
+        return this.impl.listSessions ? this.impl.listSessions() : Promise.resolve([])
+      }
+      observeSession(id: SessionId) {
+        return this.impl.observeSession(id)
+      }
+    }
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        bio: 'Analyst',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        bio: 'Designer',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      const now = Date.now()
+
+      // 1) R3-P0-01: Stale cold group cache MUST NEVER hijack a real live ordinary single-chat Session
+      const p01Sid = 'r3-p01-ordinary-sid'
+      const p01GroupEvents = makeEvents(p01Sid, {
+        isGroup: true,
+        groupId: 'grp_old_a',
+        userText: 'old group message',
+      })
+      const p01OrdinaryEvents = makeEvents(p01Sid, {
+        isGroup: false,
+        userText: 'PRIVATE_SINGLE_CHAT_SECRET_42',
+      })
+      let p01Rev = 'rev-group'
+      let p01Events = p01GroupEvents
+      const forkP01 = ctx.plugin(
+        class SourceP01 extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p01Sid as SessionId, createdAt: now }, revision: p01Rev }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p01Events }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkP01
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === p01Sid)).toBe(true)
+
+      // Disk turns into ordinary single chat AND live single-chat Session enters SessionStore
+      p01Rev = 'rev-ordinary'
+      p01Events = p01OrdinaryEvents
+      const liveOrdinary = ctx.sessions.create(p01Sid as SessionId, {
+        seed: p01OrdinaryEvents as never,
+        meta: { agentPreset: 'apsis-chat' },
+      })
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+
+      // Every single group operation MUST reject 404, zero LLM leak, and ordinary live session stays intact!
+      await expect(ctx.apsisGroupChat.getGroupMessages(p01Sid)).rejects.toMatchObject({ statusCode: 404 })
+      await expect(ctx.apsisGroupChat.openGroupSession(p01Sid)).rejects.toMatchObject({ statusCode: 404 })
+      await expect(ctx.apsisGroupChat.sendGroupMessage(p01Sid, '@alpha hi')).rejects.toMatchObject({
+        statusCode: 404,
+      })
+      await expect(ctx.apsisGroupChat.deleteGroupSession(p01Sid)).rejects.toMatchObject({
+        statusCode: 404,
+      })
+      expect(seenLlmPrompts.join('\n')).not.toContain('PRIVATE_SINGLE_CHAT_SECRET_42')
+      expect(ctx.sessions.get(p01Sid as SessionId)).toBe(liveOrdinary)
+      await forkP01.dispose()
+      await sleep(15)
+
+      // 2) R3-P0-02: Delete MUST verify matching `groupId`, never deleting a different group C sharing the same SID!
+      const p02Sid = 'r3-p02-groupid-sid'
+      const p02GroupA = makeEvents(p02Sid, { isGroup: true, groupId: 'grp_A', userText: 'msg A' })
+      const p02GroupC = makeEvents(p02Sid, { isGroup: true, groupId: 'grp_C', userText: 'msg C' })
+      ctx.sessions.create(p02Sid as SessionId, { seed: p02GroupA as never })
+      expect(ctx.apsisGroupChat.getGroup(p02Sid)?.groupId).toBe('grp_A')
+
+      let p02DeleteCalls = 0
+      const forkP02 = ctx.plugin(
+        class SourceP02C extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p02Sid as SessionId, createdAt: now }, revision: 'c1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p02GroupC }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+              delete: async () => {
+                p02DeleteCalls += 1
+              },
+            })
+          }
+        },
+      )
+      await forkP02
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      const cascadeBeforeP02 = cascadeDeleteCalls
+      await expect(ctx.apsisGroupChat.deleteGroupSession(p02Sid)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      expect(p02DeleteCalls).toBe(0)
+      expect(cascadeDeleteCalls).toBe(cascadeBeforeP02)
+      await forkP02.dispose()
+      await sleep(15)
+
+      // 3) R3-P0-03 Path B: Pure in-memory delete (source=undefined) refuses cascade if Source B mounts mid-teardown
+      const p03Room = ctx.apsisGroupChat.createGroupSession({
+        title: 'Pure Mem P03',
+        memberAgentIds: ['alpha', 'beta'],
+        routingMode: 'mention_only',
+      })
+      const p03Sid = p03Room.sessionId
+      const p03SingleOnB = makeEvents(p03Sid, { isGroup: false, userText: 'single on B' })
+      let forkP03B: ReturnType<typeof ctx.plugin> | null = null
+      let p03BDeletes = 0
+      const cascadeBeforeP03 = cascadeDeleteCalls
+      // Mount Source B synchronously right as session/disposed fires during teardown
+      const unsubDisposedHook = ctx.on('session/disposed', s => {
+        if (String(s.id).replace(/^s_/, '') === p03Sid && !forkP03B) {
+          forkP03B = ctx.plugin(
+            class SourceP03B extends MockPersistenceService {
+              constructor(owner: Context) {
+                super(owner, {
+                  list: async () => [{ header: { id: p03Sid as SessionId, createdAt: now }, revision: 'b1' }],
+                  open: async id => ({
+                    id,
+                    header: { id, createdAt: now },
+                    read: async () => ({ events: p03SingleOnB }),
+                    append: async () => {},
+                    flush: async () => {},
+                    close: async () => {},
+                  }),
+                  delete: async () => {
+                    p03BDeletes += 1
+                  },
+                })
+              }
+            },
+          )
+        }
+      })
+      await expect(ctx.apsisGroupChat.deleteGroupSession(p03Sid)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      unsubDisposedHook()
+      expect(cascadeDeleteCalls).toBe(cascadeBeforeP03)
+      expect(p03BDeletes).toBe(0)
+      if (forkP03B) {
+        await (forkP03B as { dispose(): Promise<void> }).dispose()
+        await sleep(15)
+      }
+
+      // 4) R3-P1-01 + R3-P2-02: QueryEngine (`header.id` without top-level `item.id`) alive during persistence
+      // unmount MUST keep `persistenceConnected=false`, AND first cold read failure MUST keep `indexReady=false`!
+      const p11Sid = 'r3-p11-query-sid'
+      const p11GroupEvents = makeEvents(p11Sid, { isGroup: true, groupId: 'grp_p11', userText: 'hi p11' })
+      let queryReturnsRooms = true
+      const forkLiveQuery = ctx.plugin(
+        class RealShapeQuery extends MockSessionQueryService {
+          constructor(owner: Context) {
+            super(owner, {
+              // R3-P2-02: Real DSH SessionRecord shape (`header.id` only, NO top-level `id`)!
+              listSessions: async () =>
+                queryReturnsRooms ? [{ header: { id: p11Sid as SessionId, createdAt: now } }] : [],
+              observeSession: async id => ({
+                header: { id, createdAt: now },
+                events: p11GroupEvents,
+              }),
+            })
+          }
+        },
+      )
+      await forkLiveQuery
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      // Query-only finds room via `header.id`, AND reports `persistenceConnected: false`!
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: true,
+        persistenceConnected: false,
+      })
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === p11Sid)).toBe(true)
+
+      // Now mount persistence, verify `persistenceConnected: true`, then unmount persistence while QueryEngine returns []!
+      queryReturnsRooms = false
+      let failP11FirstRead = false
+      const forkP11Persist = ctx.plugin(
+        class PersistP11 extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p11Sid as SessionId, createdAt: now }, revision: 'p1' }],
+              open: async id => {
+                if (failP11FirstRead) throw new Error('transient EIO on fresh mount')
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: p11GroupEvents }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+            })
+          }
+        },
+      )
+      await forkP11Persist
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: true,
+        persistenceConnected: true,
+      })
+
+      const gapSnaps: Array<{ indexReady?: boolean; persistenceConnected?: boolean; count: number }> = []
+      const unsubGap = ctx.apsisGroupChat.subscribe(s => {
+        gapSnaps.push({
+          indexReady: s.indexReady,
+          persistenceConnected: s.persistenceConnected,
+          count: s.groups.length,
+        })
+      })
+      await forkP11Persist.dispose()
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      unsubGap()
+      // MUST NEVER emit `{ indexReady: true, persistenceConnected: true, count: 0 }` during persistence unmount!
+      expect(
+        gapSnaps.some(s => s.indexReady === true && s.persistenceConnected === true && s.count === 0),
+      ).toBe(false)
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: true,
+        persistenceConnected: false,
+      })
+
+      // Fresh mount where cold read fails transiently MUST keep `indexReady: false`!
+      failP11FirstRead = true
+      const forkP11Fail = ctx.plugin(
+        class PersistP11Fail extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p11Sid as SessionId, createdAt: now }, revision: 'p2' }],
+              open: async () => {
+                throw new Error('transient read error')
+              },
+            })
+          }
+        },
+      )
+      await forkP11Fail
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: false,
+        persistenceConnected: true,
+      })
+      await forkP11Fail.dispose()
+      await forkLiveQuery.dispose()
+      await sleep(15)
+
+      // 5) R3-P1-02: Query swap wakes scan waiting on stalled Q1 fallback!
+      const p12Sid = 'r3-p12-qswap-sid'
+      const p12Events = makeEvents(p12Sid, { isGroup: true, groupId: 'grp_p12', userText: 'qswap' })
+      let failP12Primary = true
+      let q1Entered!: () => void
+      const q1Hit = new Promise<void>(r => {
+        q1Entered = r
+      })
+      let releaseQ1!: () => void
+      const q1Gate = new Promise<void>(r => {
+        releaseQ1 = r
+      })
+      const forkQ1 = ctx.plugin(
+        class Q1Stalled extends MockSessionQueryService {
+          constructor(owner: Context) {
+            super(owner, {
+              observeSession: async id => {
+                q1Entered()
+                await q1Gate
+                return { header: { id, createdAt: now }, events: p12Events }
+              },
+            })
+          }
+        },
+      )
+      await forkQ1
+      const forkP12 = ctx.plugin(
+        class P12Primary extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p12Sid as SessionId, createdAt: now }, revision: 'q1' }],
+              open: async id => {
+                if (failP12Primary) throw new Error('primary transient EIO')
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: p12Events }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+            })
+          }
+        },
+      )
+      await q1Hit
+      // Swap Q1 -> Q2 and recover primary persistence WITHOUT ever releasing Q1!
+      failP12Primary = false
+      await forkQ1.dispose()
+      const forkQ2 = ctx.plugin(
+        class Q2Fresh extends MockSessionQueryService {
+          constructor(owner: Context) {
+            super(owner, {
+              observeSession: async id => ({ header: { id, createdAt: now }, events: p12Events }),
+            })
+          }
+        },
+      )
+      await forkQ2
+      // Must resolve promptly without waiting for Q1!
+      await Promise.race([
+        ctx.apsisGroupChat.refreshPersistedGroups(),
+        sleep(500).then(() => {
+          throw new Error('refreshPersistedGroups hung waiting on superseded Q1 fallback')
+        }),
+      ])
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === p12Sid)).toBe(true)
+      releaseQ1()
+      await forkQ2.dispose()
+      await forkP12.dispose()
+      await sleep(15)
+
+      // 6) R3-P1-04: Concurrent deleteGroupSession coalesces cleanly (1 cascade, 1 persistence delete, no ghost resurrection)
+      const p14Sid = 'r3-p14-concurrent-del'
+      const p14Events = makeEvents(p14Sid, { isGroup: true, groupId: 'grp_p14', userText: 'del me' })
+      let p14Deletes = 0
+      let p14Deleted = false
+      const forkP14 = ctx.plugin(
+        class P14Delete extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () =>
+                p14Deleted ? [] : [{ header: { id: p14Sid as SessionId, createdAt: now }, revision: 'd1' }],
+              open: async id => {
+                if (p14Deleted) {
+                  throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' })
+                }
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: p14Events }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+              delete: async () => {
+                p14Deletes += 1
+                p14Deleted = true
+              },
+            })
+          }
+        },
+      )
+      await forkP14
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      const cascadeBeforeP14 = cascadeDeleteCalls
+      cascadeHook = () => sleep(25)
+      const [delA, delB] = await Promise.all([
+        ctx.apsisGroupChat.deleteGroupSession(p14Sid),
+        ctx.apsisGroupChat.deleteGroupSession(p14Sid),
+      ])
+      cascadeHook = null
+      expect(delA).toEqual({ deleted: true, sessionId: p14Sid })
+      expect(delB).toEqual({ deleted: true, sessionId: p14Sid })
+      expect(cascadeDeleteCalls - cascadeBeforeP14).toBe(1)
+      expect(p14Deletes).toBe(1)
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === p14Sid)).toBe(false)
+      await forkP14.dispose()
+      await sleep(15)
+
+      // 7) R3-P0-03 Path A: Delete entering while Source A scan is paused rejects 503 if Source A swaps to Source B
+      const p03aSid = 'r3-p03-patha-sid'
+      const p03aEventsA = makeEvents(p03aSid, { isGroup: true, groupId: 'grp_p03a', userText: 'from A' })
+      const p03aEventsB = makeEvents(p03aSid, { isGroup: true, groupId: 'grp_p03a', userText: 'from B' })
+      let p03aListHit!: () => void
+      const p03aListStarted = new Promise<void>(r => {
+        p03aListHit = r
+      })
+      let releaseP03aList!: () => void
+      const p03aListGate = new Promise<void>(r => {
+        releaseP03aList = r
+      })
+      const forkP03aA = ctx.plugin(
+        class SourceP03aA extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => {
+                p03aListHit()
+                await p03aListGate
+                return [{ header: { id: p03aSid as SessionId, createdAt: now }, revision: 'a1' }]
+              },
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p03aEventsA }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await p03aListStarted
+      const delPathAPromise = ctx.apsisGroupChat.deleteGroupSession(p03aSid)
+      delPathAPromise.catch(() => {})
+      await sleep(10)
+      let p03aBDeletes = 0
+      const cascadeBeforeP03a = cascadeDeleteCalls
+      await forkP03aA.dispose()
+      const forkP03aB = ctx.plugin(
+        class SourceP03aB extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p03aSid as SessionId, createdAt: now }, revision: 'b1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p03aEventsB }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+              delete: async () => {
+                p03aBDeletes += 1
+              },
+            })
+          }
+        },
+      )
+      await forkP03aB
+      releaseP03aList()
+      await expect(delPathAPromise).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      expect(p03aBDeletes).toBe(0)
+      expect(cascadeDeleteCalls).toBe(cascadeBeforeP03a)
+      await forkP03aB.dispose()
+      await sleep(15)
+
+      // 8) R3-P2-03: Aborted openGroupSession auto-closes late-resolving persistence.open handle (0 handle leaks)
+      const p23Sid = 'r3-p23-open-leak-sid'
+      const p23Events = makeEvents(p23Sid, { isGroup: true, groupId: 'grp_p23', userText: 'hi p23' })
+      let p23OpenWriteHit!: () => void
+      const p23OpenWriteStarted = new Promise<void>(r => {
+        p23OpenWriteHit = r
+      })
+      let releaseP23OpenWrite!: () => void
+      const p23OpenWriteGate = new Promise<void>(r => {
+        releaseP23OpenWrite = r
+      })
+      let p23LateHandleClosed = 0
+      const forkP23 = ctx.plugin(
+        class PersistP23 extends MockPersistenceService {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p23Sid as SessionId, createdAt: now }, revision: 'p23' }],
+              open: async (id, mode) => {
+                if (mode === 'write') {
+                  p23OpenWriteHit()
+                  await p23OpenWriteGate
+                  return {
+                    id,
+                    header: { id, createdAt: now },
+                    read: async () => ({ events: p23Events }),
+                    append: async () => {},
+                    flush: async () => {},
+                    close: async () => {
+                      p23LateHandleClosed += 1
+                    },
+                  }
+                }
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: p23Events }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+            })
+          }
+        },
+      )
+      await forkP23
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      const p23OpenPromise = ctx.apsisGroupChat.openGroupSession(p23Sid)
+      p23OpenPromise.catch(() => {})
+      await p23OpenWriteStarted
+      await forkP23.dispose()
+      await expect(p23OpenPromise).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      releaseP23OpenWrite()
+      await sleep(25)
+      expect(p23LateHandleClosed).toBe(1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('R3-P1-03 & R3-P2-01: sanitizes legacy human user (User) & [You] checkpoints uniformly across Judge, Speaker, and Re-compaction, and generates collision-free neutral aliases beyond 6 names', () => {
+    const checkpointMsg = createUserMessage({
+      content: [
+        {
+          type: 'text',
+          text: [
+            'The human user (User) recorded a note.',
+            '[User]: Initial clue.',
+            '[You]: Follow-up note.',
+            '[你]: 中文补充。',
+          ].join('\n'),
+        },
+      ],
+      source: { kind: 'compact-checkpoint', compactionId: 'cmp_r3_p103' } as never,
+    })
+    const roster = [
+      { agentId: 'a', displayName: 'Alpha', bio: '', accentColor: '#111' },
+      { agentId: 'b', displayName: 'Beta', bio: '', accentColor: '#222' },
+    ]
+    const speakerProjected = projectMessagesForSpeaker({
+      speaker: { agentId: 'a', displayName: 'Alpha', provider: 'mock', model: 'm1' },
+      roster,
+      speakerPersonaPrompt: 'You are Alpha.',
+      historyMessages: [checkpointMsg],
+      speakerByMessageId: new Map(),
+      humanDisplayName: 'User',
+      hideHumanIdentity: true,
+      groupId: 'grp_r3_p103',
+    })
+    const speakerText = speakerProjected.messages
+      .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
+      .join('\n')
+    expect(speakerText).toContain('Alex recorded a note.')
+    expect(speakerText).toContain('[Alex]: Initial clue.')
+    expect(speakerText).toContain('[Alex]: Follow-up note.')
+    expect(speakerText).toContain('[Alex]: 中文补充。')
+    expect(speakerText).not.toMatch(/human user|\(User\)|\[User\]|\[You\]|\[你\]/i)
+
+    const recompacted = buildNeutralGroupTranscript([checkpointMsg], new Map(), 'User', {
+      hideHumanIdentity: true,
+      roster,
+    })
+    expect(recompacted.text).toContain('Alex recorded a note.')
+    expect(recompacted.text).toContain('[Alex]: Initial clue.')
+    expect(recompacted.text).toContain('[Alex]: Follow-up note.')
+    expect(recompacted.text).not.toMatch(/human user|\(User\)|\[User\]|\[You\]|\[你\]/i)
+
+    // R3-P2-01: When Alex, Quinn, River, Morgan, Taylor, Member are ALL occupied by roster members,
+    // neutral alias shifts cleanly to `Member 1` with zero duplicate names!
+    const crowdedRoster = ['Alex', 'Quinn', 'River', 'Morgan', 'Taylor', 'Member'].map((name, i) => ({
+      agentId: `m${String(i)}`,
+      displayName: name,
+      bio: '',
+      accentColor: '#111',
+    }))
+    const crowdedProjected = projectMessagesForSpeaker({
+      speaker: { agentId: 'm0', displayName: 'Alex', provider: 'mock', model: 'm1' },
+      roster: crowdedRoster,
+      speakerPersonaPrompt: 'You are Alex.',
+      historyMessages: [
+        createUserMessage({ content: [{ type: 'text', text: 'ping' }], source: { kind: 'user' } }),
+      ],
+      speakerByMessageId: new Map(),
+      humanDisplayName: 'User',
+      hideHumanIdentity: true,
+      groupId: 'grp_crowded',
+    })
+    expect(crowdedProjected.system).toContain('- Member 1')
+    const memberLineMatches = crowdedProjected.system.match(/^- Member$/gm) ?? []
+    expect(memberLineMatches).toHaveLength(1)
+
+    // R4-P1-07: Full identity phrases with `Human` / `人类` placeholders MUST be replaced BEFORE
+    // stripping standalone `(human)` / `(人类)` annotations across Speaker, Judge sanitizer, and Re-compaction!
+    const humanPlaceholderCheckpoint = createUserMessage({
+      content: [
+        {
+          type: 'text',
+          text: [
+            'The human user (Human) recorded a note.',
+            'The human (人类) voted.',
+            'Alpha (AI) agreed with Bob (human).',
+          ].join('\n'),
+        },
+      ],
+      source: { kind: 'compact-checkpoint', compactionId: 'cmp_r4_p107' } as never,
+    })
+    const speakerHumanProjected = projectMessagesForSpeaker({
+      speaker: { agentId: 'a', displayName: 'Alpha', provider: 'mock', model: 'm1' },
+      roster,
+      speakerPersonaPrompt: 'You are Alpha.',
+      historyMessages: [humanPlaceholderCheckpoint],
+      speakerByMessageId: new Map(),
+      humanDisplayName: 'Human',
+      hideHumanIdentity: true,
+      groupId: 'grp_r4_p107',
+    })
+    const speakerHumanText = speakerHumanProjected.messages
+      .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
+      .join('\n')
+    expect(speakerHumanText).toContain('Alex recorded a note.')
+    expect(speakerHumanText).toContain('Alex voted.')
+    expect(speakerHumanText).toContain('Alpha agreed with Bob.')
+    expect(speakerHumanText).not.toMatch(/The human/i)
+
+    const recompactHuman = buildNeutralGroupTranscript([humanPlaceholderCheckpoint], new Map(), 'Human', {
+      hideHumanIdentity: true,
+      roster,
+    })
+    expect(recompactHuman.text).toContain('Alex recorded a note.')
+    expect(recompactHuman.text).toContain('Alex voted.')
+    expect(recompactHuman.text).not.toMatch(/The human/i)
+
+    const directSanitized = sanitizeCheckpointTextForHiddenIdentity(
+      'The human user (Human) recorded a note.\nThe human (人类) voted.',
+      { humanDisplayName: 'Human', roster },
+    )
+    expect(directSanitized).toBe('Alex recorded a note.\nAlex voted.')
+  })
+
+  it('R4-P0-01/P0-02/P0-03, R4-P1-01..P1-06 & R4-P2-01/P2-02: seals stale Session handles, mid-delete ordinary takeover, cross-groupId fallback, post-delete swap, waiter wakeup, revision invalidation, fast-open re-verify, atomic rescan, and microtask handle close', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-group-r4-'))
+    tempDirs.push(root)
+
+    let modelInfoHook: (() => Promise<void>) | null = null
+    class R4MockLlmAdapter extends LlmAdapter {
+      readonly provider = 'mock'
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'ok' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+      override async resolveModel(provider: string, modelId: string): Promise<LlmResolvedModelInfo> {
+        if (modelInfoHook) await modelInfoHook()
+        return {
+          id: modelId,
+          provider,
+          name: modelId,
+          contextWindow: 64_000,
+          inputModalities: ['text'],
+        } as LlmResolvedModelInfo
+      }
+    }
+
+    interface MockPersistImpl {
+      list: () => Promise<readonly { header: { id: SessionId; createdAt: number; origin?: string }; revision?: string }[]>
+      open: (
+        id: SessionId,
+        mode?: 'read' | 'write',
+      ) => Promise<{
+        id: SessionId
+        header: { id: SessionId; createdAt: number; origin?: string }
+        read: (offset?: number) => Promise<{ events: readonly unknown[] }>
+        append: (event: unknown) => Promise<void>
+        flush: () => Promise<void>
+        close: () => Promise<void>
+      }>
+      delete?: (id: SessionId) => Promise<void>
+    }
+    class MockPersistSvc extends Service {
+      private readonly impl: MockPersistImpl
+      constructor(owner: Context, impl: MockPersistImpl) {
+        super(owner, 'sessionPersistence', true)
+        this.impl = impl
+      }
+      list() {
+        return this.impl.list()
+      }
+      open(id: SessionId, mode?: 'read' | 'write') {
+        return this.impl.open(id, mode)
+      }
+      delete(id: SessionId) {
+        return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
+      }
+    }
+    class MockQuerySvc extends Service {
+      private readonly impl: {
+        listSessions?: () => Promise<readonly { header: { id: SessionId; createdAt: number; origin?: string } }[]>
+        observeSession?: (
+          id: SessionId,
+        ) => Promise<{
+          header: { id: SessionId; createdAt: number; origin?: string }
+          events: readonly unknown[]
+          [Symbol.dispose]?: () => void
+        }>
+        searchSessions?: () => Promise<unknown>
+      }
+      constructor(
+        owner: Context,
+        impl: {
+          listSessions?: () => Promise<readonly { header: { id: SessionId; createdAt: number; origin?: string } }[]>
+          observeSession?: (
+            id: SessionId,
+          ) => Promise<{
+            header: { id: SessionId; createdAt: number; origin?: string }
+            events: readonly unknown[]
+            [Symbol.dispose]?: () => void
+          }>
+          searchSessions?: () => Promise<unknown>
+        },
+      ) {
+        super(owner, 'sessionQuery', true)
+        this.impl = impl
+      }
+      listSessions() {
+        return this.impl.listSessions ? this.impl.listSessions() : Promise.resolve([])
+      }
+      observeSession(id: SessionId) {
+        if (!this.impl.observeSession) return Promise.reject(new Error('not supported'))
+        return this.impl.observeSession(id)
+      }
+      searchSessions() {
+        return this.impl.searchSessions ? this.impl.searchSessions() : Promise.resolve([])
+      }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(Projections)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(LlmRuntime)
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new R4MockLlmAdapter()))
+    await ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+
+    let cascadeCalls = 0
+    let lastCascadeForbidLive: boolean | undefined
+    ctx.provide('apsisMemory' as never, {
+      isDisposed: false,
+      deleteSessionCascade: async (_sid: string, opts?: { readonly forbidLive?: boolean }) => {
+        cascadeCalls += 1
+        lastCascadeForbidLive = opts?.forbidLive
+        if (opts?.forbidLive === true && ctx.sessions.get(_sid as SessionId)) {
+          throw new Error('live session cannot be cascade-deleted')
+        }
+        return { deleted: true }
+      },
+    } as never)
+
+    const attBytes = Buffer.from(VALID_1X1_PNG_BASE64, 'base64')
+    ctx.provide('attachments' as never, {
+      readImage: async () => ({ data: new Uint8Array(attBytes), mediaType: 'image/png' }),
+    } as never)
+
+    const http = createMockWebServer()
+    ctx.provide('webServer' as never, http.webServer)
+    ctx.provide('connection' as never, { requestRejection: () => undefined })
+
+    await ctx.plugin(GroupChatPlugin, {
+      enableWebRoutes: true,
+      enableRealtimeStream: true,
+      autoStartPersistedScan: false,
+    })
+
+    const invokeAttachmentHttp = async (sessionId: string, attachmentId: string): Promise<number> => {
+      const res = await http.invoke({
+        method: 'GET',
+        url: `${GROUP_CHAT_ATTACHMENTS_PATH}/${encodeURIComponent(sessionId)}/${encodeURIComponent(attachmentId)}`,
+      })
+      return res.status
+    }
+
+    const now = Date.now()
+    const makeGroupEvents = (
+      sid: string,
+      groupId: string,
+      userText: string,
+      attachmentId?: string,
+    ): readonly unknown[] => {
+      const tmpCtx = new Context()
+      const tmpStore = new SessionStore(tmpCtx)
+      const store = tmpStore.create(sid as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      appendPluginRecord(store, 'plugin:apsis-group-chat/session', {
+        groupId,
+        title: `Group ${groupId}`,
+        topic: '',
+        memberAgentIds: ['alpha', 'beta'],
+        routingMode: 'mention_only',
+        maxRelayHops: 3,
+        memoryMode: 'readonly',
+        hideHumanIdentity: false,
+      })
+      const content: unknown[] = [{ type: 'text', text: userText }]
+      if (attachmentId) {
+        content.push({
+          type: 'image',
+          attachment: {
+            attachmentId,
+            mediaType: 'image/png',
+            bytes: attBytes.byteLength,
+            name: 'secret.png',
+          },
+        })
+      }
+      store.append(
+        'user/message',
+        createUserMessage({ content: content as never, source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      const events = store.snapshotEvents()
+      void tmpCtx.fiber.dispose()
+      return events
+    }
+    const makeOrdinaryEvents = (text: string, sid = 'ordinary-tmp'): readonly unknown[] => {
+      const tmpCtx = new Context()
+      const tmpStore = new SessionStore(tmpCtx)
+      const store = tmpStore.create(sid as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      store.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      const events = store.snapshotEvents()
+      void tmpCtx.fiber.dispose()
+      return events
+    }
+
+    const removeLiveSession = (id: string): void => {
+      const s = ctx.sessions.get(id as SessionId)
+      if (!s) return
+      const storeAny = ctx.sessions as unknown as {
+        liveEntryFor?: (session: unknown) => unknown
+        detachEntered?: (entry: unknown) => void
+      }
+      if (storeAny.liveEntryFor && storeAny.detachEntered) {
+        storeAny.detachEntered(storeAny.liveEntryFor(s))
+      }
+    }
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+
+      // 1) R4-P0-01: Stale `Session` object `old` from Source A CANNOT read, open, retry, stop, or delete C!
+      const p01Sid = 'r4-p01-shared-sid'
+      const eventsA = makeGroupEvents(p01Sid, 'grp_A', 'secret from A')
+      const eventsC = makeGroupEvents(p01Sid, 'grp_C', 'secret from C')
+      const forkP01A = ctx.plugin(
+        class P01A extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p01Sid as SessionId, createdAt: now }, revision: 'a1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: eventsA }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkP01A
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      await ctx.apsisGroupChat.openGroupSession(p01Sid)
+      const oldSessionHandle = ctx.sessions.get(p01Sid as SessionId)!
+      expect(oldSessionHandle).toBeDefined()
+      // Detach A & unmount Source A, then mount Source C with the same SID
+      removeLiveSession(p01Sid)
+      await forkP01A.dispose()
+      let p01CDeletes = 0
+      const forkP01C = ctx.plugin(
+        class P01C extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p01Sid as SessionId, createdAt: now }, revision: 'c1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: eventsC }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+              delete: async () => {
+                p01CDeletes += 1
+              },
+            })
+          }
+        },
+      )
+      await forkP01C
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      const cascadeBeforeP01 = cascadeCalls
+      expect(ctx.apsisGroupChat.getGroup(oldSessionHandle)).toBeUndefined()
+      await expect(ctx.apsisGroupChat.getGroupMessages(oldSessionHandle)).rejects.toMatchObject({ statusCode: 404 })
+      await expect(ctx.apsisGroupChat.openGroupSession(oldSessionHandle)).rejects.toMatchObject({ statusCode: 404 })
+      await expect(ctx.apsisGroupChat.deleteGroupSession(oldSessionHandle)).rejects.toMatchObject({ statusCode: 404 })
+      await expect(ctx.apsisGroupChat.retryGroupSpeaker(oldSessionHandle)).rejects.toMatchObject({ statusCode: 404 })
+      expect(ctx.apsisGroupChat.stopGroupRelay(oldSessionHandle)).toBe(false)
+      expect(ctx.apsisGroupChat.getRelayState(oldSessionHandle).phase).toBe('idle')
+      expect(p01CDeletes).toBe(0)
+      expect(cascadeCalls).toBe(cascadeBeforeP01)
+      await forkP01C.dispose()
+      await sleep(10)
+
+      // 2) R4-P0-02: Ordinary single chat restored during `preVerify` OR `postVerify` `handle.close()` is NEVER torn down or deleted!
+      for (const phase of ['pre', 'post'] as const) {
+        const p02Sid = `r4-p02-${phase}-sid`
+        let diskEvents: readonly unknown[] = makeGroupEvents(p02Sid, `grp_${phase}`, 'group msg')
+        let openReadCount = 0
+        let closeHit!: () => void
+        const closeStarted = new Promise<void>(r => {
+          closeHit = r
+        })
+        let releaseClose!: () => void
+        const closeGate = new Promise<void>(r => {
+          releaseClose = r
+        })
+        let p02Deletes = 0
+        const forkP02 = ctx.plugin(
+          class P02Src extends MockPersistSvc {
+            constructor(owner: Context) {
+              super(owner, {
+                list: async () => [{ header: { id: p02Sid as SessionId, createdAt: now }, revision: 'v1' }],
+                open: async (id, mode) => {
+                  const snapshotEvents = diskEvents
+                  const isTargetVerify =
+                    mode === 'read' &&
+                    ((phase === 'pre' && openReadCount === 1) || (phase === 'post' && openReadCount === 2))
+                  if (mode === 'read') openReadCount += 1
+                  return {
+                    id,
+                    header: { id, createdAt: now },
+                    read: async () => ({ events: snapshotEvents }),
+                    append: async () => {},
+                    flush: async () => {},
+                    close: async () => {
+                      if (isTargetVerify) {
+                        closeHit()
+                        await closeGate
+                      }
+                    },
+                  }
+                },
+                delete: async () => {
+                  p02Deletes += 1
+                },
+              })
+            }
+          },
+        )
+        await forkP02
+        await ctx.apsisGroupChat.refreshPersistedGroups() // openReadCount becomes 1
+        const cascadeBefore = cascadeCalls
+        const delPromise = ctx.apsisGroupChat.deleteGroupSession(p02Sid)
+        delPromise.catch(() => {})
+        await closeStarted
+        // Swap disk to ordinary single chat AND enter live ordinary Session + mock Agent while `handle.close()` is paused!
+        diskEvents = makeOrdinaryEvents('PRIVATE_ORDINARY_CHAT')
+        const ordinarySession = ctx.sessions.create(p02Sid as SessionId, {
+          seed: diskEvents as never,
+          meta: { agentPreset: 'apsis-chat' },
+        })
+        let ordinaryAgentCancelled = 0
+        let ordinaryAgentDisposed = 0
+        const ordinaryAgent = {
+          id: p02Sid as SessionId,
+          session: ordinarySession,
+          status: 'idle',
+          inbox: { nextTurn: [], nextStep: [], clear: () => {} },
+          cancel: () => {
+            ordinaryAgentCancelled += 1
+          },
+          whenIdle: async () => {},
+          dispose: async () => {
+            ordinaryAgentDisposed += 1
+          },
+        }
+        const detachAgent = (
+          ctx.agents as unknown as { enter: (a: unknown) => () => void }
+        ).enter(ordinaryAgent)
+        releaseClose()
+        await expect(delPromise).rejects.toMatchObject({ statusCode: 404 })
+        expect(ordinaryAgentCancelled).toBe(0)
+        expect(ordinaryAgentDisposed).toBe(0)
+        expect(ctx.sessions.get(p02Sid as SessionId)).toBe(ordinarySession)
+        expect(ctx.agents.get(p02Sid as SessionId)).toBe(ordinaryAgent as never)
+        expect(p02Deletes).toBe(0)
+        expect(cascadeCalls).toBe(cascadeBefore)
+        detachAgent()
+        removeLiveSession(p02Sid)
+        await forkP02.dispose()
+        await sleep(10)
+      }
+
+      // 3) R4-P0-03: Cross-groupId query fallback MUST reject messages AND fail-closed HTTP 404 attachments!
+      const p03Sid = 'r4-p03-cross-gid'
+      const p03PrimaryC = makeGroupEvents(p03Sid, 'grp_C', 'primary C text')
+      const p03QueryA = makeGroupEvents(p03Sid, 'grp_A', 'query A text', 'att_only_in_A')
+      let failP03Primary = false
+      const forkP03Query = ctx.plugin(
+        class P03Query extends MockQuerySvc {
+          constructor(owner: Context) {
+            super(owner, {
+              observeSession: async id => ({
+                header: { id, createdAt: now },
+                events: p03QueryA,
+              }),
+            })
+          }
+        },
+      )
+      await forkP03Query
+      const forkP03Primary = ctx.plugin(
+        class P03Primary extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p03Sid as SessionId, createdAt: now }, revision: 'c1' }],
+              open: async id => {
+                if (failP03Primary) throw new Error('EIO primary down')
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: p03PrimaryC }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+            })
+          }
+        },
+      )
+      await forkP03Primary
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getGroup(p03Sid)?.groupId).toBe('grp_C')
+      expect(await invokeAttachmentHttp(p03Sid, 'att_only_in_A')).toBe(404)
+      failP03Primary = true
+      await expect(ctx.apsisGroupChat.getGroupMessages(p03Sid)).rejects.toMatchObject({ statusCode: 404 })
+      expect(await invokeAttachmentHttp(p03Sid, 'att_only_in_A')).toBe(404)
+      expect(ctx.apsisGroupChat.getGroup(p03Sid)?.groupId).toBe('grp_C')
+      await forkP03Primary.dispose()
+      await forkP03Query.dispose()
+      await sleep(10)
+
+      // 4) R4-P1-01: Old source delete finishing AFTER swap to Source C MUST NOT clobber C's live write handle!
+      const p11Sid = 'r4-p11-post-delete-swap'
+      const p11EventsA = makeGroupEvents(p11Sid, 'grp_A', 'A')
+      const p11EventsC = makeGroupEvents(p11Sid, 'grp_C', 'C')
+      let delAHit!: () => void
+      const delAStarted = new Promise<void>(r => {
+        delAHit = r
+      })
+      let releaseDelA!: () => void
+      const delAGate = new Promise<void>(r => {
+        releaseDelA = r
+      })
+      const forkP11A = ctx.plugin(
+        class P11A extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p11Sid as SessionId, createdAt: now }, revision: 'a1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p11EventsA }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+              delete: async () => {
+                delAHit()
+                await delAGate
+              },
+            })
+          }
+        },
+      )
+      await forkP11A
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      const delP11APromise = ctx.apsisGroupChat.deleteGroupSession(p11Sid)
+      await delAStarted
+      expect(lastCascadeForbidLive).toBe(true)
+      await forkP11A.dispose()
+      let cWriteHandleClosed = 0
+      const forkP11C = ctx.plugin(
+        class P11C extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p11Sid as SessionId, createdAt: now }, revision: 'c1' }],
+              open: async (id, mode) => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p11EventsC }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {
+                  if (mode === 'write') cWriteHandleClosed += 1
+                },
+              }),
+            })
+          }
+        },
+      )
+      await forkP11C
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      await ctx.apsisGroupChat.openGroupSession(p11Sid)
+      releaseDelA()
+      await expect(delP11APromise).resolves.toEqual({ deleted: true, sessionId: p11Sid })
+      // C MUST still be loaded and its write handle MUST still be tracked and closed on delete!
+      expect(ctx.apsisGroupChat.getGroup(p11Sid)?.groupId).toBe('grp_C')
+      await ctx.apsisGroupChat.deleteGroupSession(p11Sid)
+      expect(cWriteHandleClosed).toBe(1)
+      await forkP11C.dispose()
+      await sleep(10)
+
+      // 5) R4-P1-02: Mounting an independent query while A's `list()` is hung MUST NOT drop A's scan waiter on A -> C swap!
+      const p12Sid = 'r4-p12-waiter-wakeup'
+      const p12EventsC = makeGroupEvents(p12Sid, 'grp_C', 'C')
+      let p12ListHit!: () => void
+      const p12ListStarted = new Promise<void>(r => {
+        p12ListHit = r
+      })
+      let releaseP12List!: () => void
+      const p12ListGate = new Promise<void>(r => {
+        releaseP12List = r
+      })
+      const forkP12A = ctx.plugin(
+        class P12A extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => {
+                p12ListHit()
+                await p12ListGate
+                return []
+              },
+              open: async () => {
+                throw new Error('unused')
+              },
+            })
+          }
+        },
+      )
+      await forkP12A
+      const delP12A = ctx.apsisGroupChat.deleteGroupSession(p12Sid)
+      delP12A.catch(() => {})
+      await p12ListStarted
+      // Mount independent query BEFORE swapping A -> C (previously cleared `sourceChangedWaiters`!)
+      const forkP12Q = ctx.plugin(
+        class P12Q extends MockQuerySvc {
+          constructor(owner: Context) {
+            super(owner, {})
+          }
+        },
+      )
+      await forkP12Q
+      await forkP12A.dispose()
+      const forkP12C = ctx.plugin(
+        class P12C extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p12Sid as SessionId, createdAt: now }, revision: 'c1' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p12EventsC }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkP12C
+      // Old delete MUST reject promptly with 503 WITHOUT releasing `p12ListGate`!
+      await Promise.race([
+        expect(delP12A).rejects.toMatchObject({ statusCode: 503 }),
+        sleep(400).then(() => {
+          throw new Error('R4-P1-02: old delete hung after independent query mount!')
+        }),
+      ])
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      await expect(ctx.apsisGroupChat.deleteGroupSession(p12Sid)).resolves.toEqual({
+        deleted: true,
+        sessionId: p12Sid,
+      })
+      releaseP12List()
+      await forkP12C.dispose()
+      await forkP12Q.dispose()
+      await sleep(10)
+
+      // 6) R4-P1-03: Same-source revision change invalidates live room verification & never resurrects `A:indexed` on `not_group`!
+      const p13Sid = 'r4-p13-rev-swap'
+      let p13Rev = 'rev-1'
+      let p13DiskEvents: readonly unknown[] = makeGroupEvents(p13Sid, 'grp_A', 'A')
+      const forkP13 = ctx.plugin(
+        class P13Src extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p13Sid as SessionId, createdAt: now }, revision: p13Rev }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p13DiskEvents }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+            })
+          }
+        },
+      )
+      await forkP13
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      await ctx.apsisGroupChat.openGroupSession(p13Sid)
+      // Replace disk with C and bump revision while A is live
+      p13Rev = 'rev-2'
+      p13DiskEvents = makeGroupEvents(p13Sid, 'grp_C', 'C')
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      await expect(ctx.apsisGroupChat.deleteGroupSession(p13Sid)).rejects.toMatchObject({ statusCode: 404 })
+      // Live A was NOT closed before preVerify rejected it!
+      expect(ctx.sessions.get(p13Sid as SessionId)).toBeDefined()
+      removeLiveSession(p13Sid)
+      await forkP13.dispose()
+      await sleep(10)
+
+      // 7) R4-P1-04: Live fast-path `openGroupSession` re-verifies identity after async `modelInfo` probe!
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'gamma',
+        displayName: 'Gamma',
+        primaryModel: { provider: 'mock', model: 'm-fast-open-uncached' },
+      })
+      let probeHit!: () => void
+      const probeStarted = new Promise<void>(r => {
+        probeHit = r
+      })
+      let releaseProbe!: () => void
+      const probeGate = new Promise<void>(r => {
+        releaseProbe = r
+      })
+      const p14Room = ctx.apsisGroupChat.createGroupSession({
+        title: 'Fast Open Room',
+        memberAgentIds: ['alpha', 'beta'],
+        routingMode: 'mention_only',
+      })
+      const p14Sid = p14Room.sessionId
+      modelInfoHook = async () => {
+        probeHit()
+        await probeGate
+      }
+      ctx.apsisGroupChat.updateGroupRoster(p14Sid, { memberAgentIds: ['alpha', 'gamma'] })
+      const fastOpenPromise = ctx.apsisGroupChat.openGroupSession(p14Sid)
+      fastOpenPromise.catch(() => {})
+      await probeStarted
+      // Replace live group session with an ordinary 4200-char single chat during probe!
+      removeLiveSession(p14Sid)
+      const longOrdinary = ctx.sessions.create(p14Sid as SessionId, {
+        seed: makeOrdinaryEvents('X'.repeat(4200)) as never,
+      })
+      modelInfoHook = null
+      releaseProbe()
+      await expect(fastOpenPromise).rejects.toMatchObject({ statusCode: 404 })
+      expect(ctx.sessions.get(p14Sid as SessionId)).toBe(longOrdinary)
+      removeLiveSession(p14Sid)
+
+      // 8) R4-P1-05 + R4-P1-06 + R4-P2-01:
+      // 8a) Primary EIO + query fallback claiming `subagent` MUST keep `indexReady: false`!
+      const p15Sid = 'r4-p15-subagent-fallback'
+      const forkP15Q = ctx.plugin(
+        class P15SubQ extends MockQuerySvc {
+          constructor(owner: Context) {
+            super(owner, {
+              observeSession: async id => ({
+                header: { id, createdAt: now, origin: 'subagent' },
+                events: [],
+              }),
+            })
+          }
+        },
+      )
+      await forkP15Q
+      const forkP15P = ctx.plugin(
+        class P15FailP extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p15Sid as SessionId, createdAt: now }, revision: 'r1' }],
+              open: async () => {
+                throw new Error('EIO primary')
+              },
+            })
+          }
+        },
+      )
+      await forkP15P
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: false,
+        persistenceConnected: true,
+      })
+      await forkP15P.dispose()
+      await forkP15Q.dispose()
+      await sleep(10)
+
+      // 8a-2) R4-P1-05 Path 1: Same-source rescan where A hits primary EIO while D hangs MUST NOT
+      // emit `{ indexReady: true, persistenceConnected: true }` missing A while D is pending!
+      const p15aSid = 'r4-p15a-room'
+      const p15dSid = 'r4-p15d-hang'
+      const p15aEvents = makeGroupEvents(p15aSid, 'grp_p15a', 'room A')
+      const p15dEvents = makeGroupEvents(p15dSid, 'grp_p15d', 'room D')
+      let failP15a = false
+      let hangP15d = false
+      let p15dHit!: () => void
+      const p15dStarted = new Promise<void>(r => {
+        p15dHit = r
+      })
+      let releaseP15d!: () => void
+      const p15dGate = new Promise<void>(r => {
+        releaseP15d = r
+      })
+      let p15aRev = 'v1'
+      let p15dRev = 'v1'
+      const forkP15Rescan = ctx.plugin(
+        class P15Rescan extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [
+                { header: { id: p15aSid as SessionId, createdAt: now }, revision: p15aRev },
+                { header: { id: p15dSid as SessionId, createdAt: now }, revision: p15dRev },
+              ],
+              open: async id => {
+                const norm = String(id).replace(/^s_/, '')
+                if (norm === p15aSid) {
+                  if (failP15a) throw new Error('EIO on rescan A')
+                  return {
+                    id,
+                    header: { id, createdAt: now },
+                    read: async () => ({ events: p15aEvents }),
+                    append: async () => {},
+                    flush: async () => {},
+                    close: async () => {},
+                  }
+                }
+                if (hangP15d) {
+                  p15dHit()
+                  await p15dGate
+                }
+                return {
+                  id,
+                  header: { id, createdAt: now },
+                  read: async () => ({ events: p15dEvents }),
+                  append: async () => {},
+                  flush: async () => {},
+                  close: async () => {},
+                }
+              },
+            })
+          }
+        },
+      )
+      await forkP15Rescan
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: true,
+        persistenceConnected: true,
+      })
+      // Rescan: A fails primary read (rev bumped) and D hangs -> snapshot MUST immediately flip `indexReady: false`!
+      p15aRev = 'v2'
+      p15dRev = 'v2'
+      failP15a = true
+      hangP15d = true
+      const rescanPromise = ctx.apsisGroupChat.refreshPersistedGroups()
+      await p15dStarted
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: false,
+        persistenceConnected: true,
+      })
+      releaseP15d()
+      await rescanPromise
+      expect(ctx.apsisGroupChat.getSnapshot()).toMatchObject({
+        indexReady: false,
+        persistenceConnected: true,
+      })
+      await forkP15Rescan.dispose()
+      await sleep(10)
+
+      // 8b) R4-P1-06: Failed physical delete with concurrent scan MUST NEVER emit `{ indexReady: true, persistenceConnected: true, groups: [] }`!
+      const p16Sid = 'r4-p16-uncommitted-del'
+      const p16Events = makeGroupEvents(p16Sid, 'grp_p16', 'keep my draft')
+      let p16DelHit!: () => void
+      const p16DelStarted = new Promise<void>(r => {
+        p16DelHit = r
+      })
+      let releaseP16Del!: () => void
+      const p16DelGate = new Promise<void>(r => {
+        releaseP16Del = r
+      })
+      const forkP16 = ctx.plugin(
+        class P16Src extends MockPersistSvc {
+          constructor(owner: Context) {
+            super(owner, {
+              list: async () => [{ header: { id: p16Sid as SessionId, createdAt: now }, revision: 'p16' }],
+              open: async id => ({
+                id,
+                header: { id, createdAt: now },
+                read: async () => ({ events: p16Events }),
+                append: async () => {},
+                flush: async () => {},
+                close: async () => {},
+              }),
+              delete: async () => {
+                p16DelHit()
+                await p16DelGate
+                throw new Error('EBUSY delete failed')
+              },
+            })
+          }
+        },
+      )
+      await forkP16
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      const observedP16Snaps: Array<{ indexReady?: boolean; persistenceConnected?: boolean; hasRoom: boolean }> = []
+      const unsubP16 = ctx.apsisGroupChat.subscribe(s => {
+        observedP16Snaps.push({
+          indexReady: s.indexReady,
+          persistenceConnected: s.persistenceConnected,
+          hasRoom: s.groups.some(g => g.sessionId === p16Sid),
+        })
+      })
+      const failDelP16 = ctx.apsisGroupChat.deleteGroupSession(p16Sid)
+      failDelP16.catch(() => {})
+      await p16DelStarted
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      releaseP16Del()
+      await expect(failDelP16).rejects.toThrow(/EBUSY/)
+      unsubP16()
+      expect(
+        observedP16Snaps.some(
+          s => s.indexReady === true && s.persistenceConnected === true && !s.hasRoom,
+        ),
+      ).toBe(false)
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === p16Sid)).toBe(true)
+
+      // 8c) R4-P2-01: Ordinary live Session shadowing cold room A invalidates revision so A re-indexes after ordinary exits!
+      const shadowOrdinary = ctx.sessions.create(p16Sid as SessionId, {
+        seed: makeOrdinaryEvents('ordinary shadow') as never,
+      })
+      expect(ctx.apsisGroupChat.getGroup(p16Sid)).toBeUndefined()
+      removeLiveSession(String(shadowOrdinary.id))
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === p16Sid)).toBe(true)
+      await forkP16.dispose()
+      await sleep(10)
+
+      // 9) R4-P2-02: Aborted `openGroupSession` closes late write handle delivered on microtasks 0, 1, 2, 3, 4, 5!
+      for (let microtaskDelay = 0; microtaskDelay <= 5; microtaskDelay += 1) {
+        const p22Sid = `r4-p22-mt-${String(microtaskDelay)}`
+        const p22Events = makeGroupEvents(p22Sid, `grp_mt_${String(microtaskDelay)}`, 'mt')
+        let openWriteHit!: () => void
+        const openWriteStarted = new Promise<void>(r => {
+          openWriteHit = r
+        })
+        let resolveWriteHandle!: (h: {
+          id: SessionId
+          header: { id: SessionId; createdAt: number }
+          read: () => Promise<{ events: readonly unknown[] }>
+          append: () => Promise<void>
+          flush: () => Promise<void>
+          close: () => Promise<void>
+        }) => void
+        let closedCount = 0
+        const forkP22 = ctx.plugin(
+          class P22Src extends MockPersistSvc {
+            constructor(owner: Context) {
+              super(owner, {
+                list: async () => [{ header: { id: p22Sid as SessionId, createdAt: now }, revision: 'm1' }],
+                open: async (id, mode) => {
+                  if (mode === 'write') {
+                    openWriteHit()
+                    return await new Promise(res => {
+                      resolveWriteHandle = res
+                    })
+                  }
+                  return {
+                    id,
+                    header: { id, createdAt: now },
+                    read: async () => ({ events: p22Events }),
+                    append: async () => {},
+                    flush: async () => {},
+                    close: async () => {},
+                  }
+                },
+              })
+            }
+          },
+        )
+        await forkP22
+        await ctx.apsisGroupChat.refreshPersistedGroups()
+        const openP = ctx.apsisGroupChat.openGroupSession(p22Sid)
+        openP.catch(() => {})
+        await openWriteStarted
+        // Trigger unmount abort and resolve the write handle after `microtaskDelay` chained microtasks!
+        const disposeP = forkP22.dispose()
+        let chain = Promise.resolve()
+        for (let i = 0; i < microtaskDelay; i += 1) {
+          chain = chain.then(() => {})
+        }
+        void chain.then(() => {
+          resolveWriteHandle({
+            id: p22Sid as SessionId,
+            header: { id: p22Sid as SessionId, createdAt: now },
+            read: async () => ({ events: p22Events }),
+            append: async () => {},
+            flush: async () => {},
+            close: async () => {
+              closedCount += 1
+            },
+          })
+        })
+        await disposeP
+        await expect(openP).rejects.toMatchObject({ statusCode: 503 })
+        await sleep(15)
+        expect(closedCount).toBe(1)
+      }
+    } finally {
+      modelInfoHook = null
       await ctx.fiber.dispose()
     }
   })

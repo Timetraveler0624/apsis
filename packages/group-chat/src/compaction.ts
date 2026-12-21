@@ -15,6 +15,7 @@ import { stripReasoningAndCodeFences } from './router.js'
 import {
   deterministicShuffleBySeed,
   escapeSpoofedSpeakerHeaders,
+  resolveProjectedHumanDisplayName,
   sanitizeCheckpointTextForHiddenIdentity,
   type HistoricalSpeakerAttribution,
 } from './projection.js'
@@ -129,8 +130,12 @@ export function buildNeutralGroupTranscript(
     readonly humanSpeakerByMessageId?: ReadonlyMap<string, string>
   },
 ): NeutralGroupTranscriptResult {
-  const cleanHuman = humanDisplayName.trim() || 'User'
   const hideHumanIdentity = options?.hideHumanIdentity === true
+  const rawCleanHuman = humanDisplayName.trim() || 'User'
+  const cleanHuman = resolveProjectedHumanDisplayName(rawCleanHuman, {
+    hideHumanIdentity,
+    ...(options?.roster ? { roster: options.roster } : {}),
+  })
   const extraDisplayNames: string[] = []
   const seenExtraNames = new Set<string>()
   const addExtraName = (raw: string | undefined): void => {
@@ -142,13 +147,19 @@ export function buildNeutralGroupTranscript(
     extraDisplayNames.push(clean)
   }
   addExtraName(cleanHuman)
-  const historicalHumanNames: string[] = []
+  addExtraName(rawCleanHuman)
+  const rawHistoricalHumanNames: string[] = []
   if (options?.humanSpeakerByMessageId) {
     for (const hName of options.humanSpeakerByMessageId.values()) {
       const clean = hName.trim()
       if (clean) {
-        historicalHumanNames.push(clean)
+        const mapped = resolveProjectedHumanDisplayName(clean, {
+          hideHumanIdentity,
+          ...(options?.roster ? { roster: options.roster } : {}),
+        })
+        rawHistoricalHumanNames.push(clean)
         addExtraName(clean)
+        addExtraName(mapped)
       }
     }
   }
@@ -215,7 +226,13 @@ export function buildNeutralGroupTranscript(
       const recordedHumanName = msgId
         ? options?.humanSpeakerByMessageId?.get(msgId)?.trim()
         : undefined
-      const effectiveMsgHumanName = recordedHumanName || cleanHuman
+      const effectiveMsgHumanName = resolveProjectedHumanDisplayName(
+        recordedHumanName || rawCleanHuman,
+        {
+          hideHumanIdentity,
+          ...(options?.roster ? { roster: options.roster } : {}),
+        },
+      )
       if (!isPriorCheckpoint) {
         const key = effectiveMsgHumanName.toLowerCase()
         if (!seenSpokenHumanNames.has(key)) {
@@ -228,9 +245,9 @@ export function buildNeutralGroupTranscript(
           ? sanitizeCheckpointTextForHiddenIdentity(body, {
               speakerByMessageId,
               ...(options?.roster ? { roster: options.roster } : {}),
-              humanDisplayName: cleanHuman,
-              ...(historicalHumanNames.length > 0
-                ? { extraHumanDisplayNames: historicalHumanNames }
+              humanDisplayName: rawCleanHuman,
+              ...(rawHistoricalHumanNames.length > 0
+                ? { extraHumanDisplayNames: rawHistoricalHumanNames }
                 : {}),
             })
           : body

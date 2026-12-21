@@ -28,7 +28,8 @@ export interface GroupSessionEnvelope {
   readonly title?: string
   readonly topic?: string
   readonly memberAgentIds: readonly string[]
-  readonly maxRelayHops: number
+  /** Legacy/deprecated relay-hop setting retained only for historical JSONL compatibility (inactive). */
+  readonly maxRelayHops?: number
   readonly routingMode: GroupRoutingMode
   readonly memoryMode?: GroupMemoryMode
   readonly hideHumanIdentity?: boolean
@@ -45,7 +46,8 @@ export interface GroupRosterUpdatedEnvelope {
   readonly title?: string
   readonly topic?: string
   readonly memberAgentIds: readonly string[]
-  readonly maxRelayHops: number
+  /** Legacy/deprecated relay-hop setting retained only for historical JSONL compatibility (inactive). */
+  readonly maxRelayHops?: number
   readonly routingMode: GroupRoutingMode
   readonly hideHumanIdentity?: boolean
   readonly humanBio?: string
@@ -82,6 +84,8 @@ export interface GroupTurnSpeakerEnvelope {
   readonly triggerMessageId?: string
   /** Frozen human identity snapshot used when building this speaker's request (`R3-P1-01`). */
   readonly effectiveHumanIdentity?: GroupEffectiveHumanIdentitySnapshot
+  /** Frozen room scenario setting (`topic`) injected when building this speaker's request. */
+  readonly effectiveTopic?: string
 }
 
 /** Durable human speaker attribution event (`ignorable: true`) preserving historical human author identity across persona switches (`P1-14`). */
@@ -265,6 +269,16 @@ export type GroupRoomStreamEvent =
       readonly retryOfMessageId?: string
     }
 
+/** Lightweight estimated context usage & window budget for a loaded group chat room. */
+export interface GroupContextUsageView {
+  readonly estimatedTokens: number
+  readonly contextWindow: number | null
+  readonly systemTokens: number
+  readonly messageTokens: number
+  readonly surfaceMessageCount: number
+  readonly canCompact: boolean
+}
+
 /** Complete read-only view of one group chat session in the SSE snapshot. */
 export interface GroupSessionView {
   readonly sessionId: string
@@ -274,6 +288,7 @@ export interface GroupSessionView {
   readonly state: GroupSessionLoadState
   readonly memberAgentIds: readonly string[]
   readonly members: readonly GroupMemberInfo[]
+  /** Legacy/deprecated field retained for wire compatibility (no longer enforced during routing). */
   readonly maxRelayHops: number
   readonly routingMode: GroupRoutingMode
   readonly presetId: 'apsis-chat'
@@ -295,6 +310,8 @@ export interface GroupSessionView {
   /** True when the room explicitly references a `userPersonaId` that no longer exists (gracefully fallen back). */
   readonly userPersonaMissing?: boolean
   readonly relay: GroupRelayLiveState
+  /** Estimated context usage & smallest member context window for `loaded` rooms. */
+  readonly contextUsage?: GroupContextUsageView
   readonly speakerByMessageId: Readonly<Record<string, GroupSpeakerAttributionView>>
   /** Total known speaker attribution rows for this session (may exceed bounded SSE snapshot map). */
   readonly speakerAttributionCount: number
@@ -342,11 +359,22 @@ export interface ApsisGroupChatSnapshot {
   readonly enablePerTurnMemoryRecall: boolean
   readonly sharePublicFactsInGroup: boolean
   readonly memoryConnected: boolean
+  /** Auto-compaction threshold ratio configured on core-infra (used by composer context gauge). */
+  readonly autoCompactionThresholdRatio?: number
   /**
-   * True when persisted cold-room indexing has completed cleanly (or no durable persistence/query
-   * backend is mounted). False while an initial persistence scan is still running or failed (`R5-B-P1-01`).
+   * True when persisted cold-room indexing has completed cleanly with zero unreadable sessions (or
+   * no persistence/query backend is mounted). False while a scan is running, failed, or encountered
+   * unreadable persisted sessions (`R5-B-P1-01`, `R3-P1-01`).
    */
   readonly indexReady?: boolean
+  /**
+   * True strictly when a durable `sessionPersistence` service is currently mounted (`R2-P1-04`, `R3-P1-01`).
+   * A read-only `sessionQuery` fallback alone does NOT set this to `true`. Clients performing
+   * destructive local-state pruning (such as clearing unsent room drafts for vanished rooms) MUST
+   * require BOTH `indexReady === true` AND `persistenceConnected === true` so transient persistence
+   * unmount/remount gaps (even while `sessionQuery` remains mounted) never wipe user drafts.
+   */
+  readonly persistenceConnected?: boolean
   readonly groups: readonly GroupSessionView[]
   readonly lastError: ApsisLastError | null
 }

@@ -7,8 +7,6 @@ export type GroupChatLocaleKey =
   | 'routingMentionAndJudge'
   | 'routingMentionOnly'
   | 'routingRoundRobin'
-  | 'maxRelayHopsLabel'
-  | 'maxRelayHopsHint'
   | 'humanDisplayNameLabel'
   | 'interruptOnUserLabel'
   | 'interruptOnUserHint'
@@ -28,8 +26,6 @@ export type GroupChatLocaleKey =
   | 'lastErrorPrefix'
   | 'fields.defaultRoutingMode'
   | 'fields.defaultRoutingMode.hint'
-  | 'fields.defaultMaxRelayHops'
-  | 'fields.defaultMaxRelayHops.hint'
   | 'fields.humanDisplayName'
   | 'fields.humanDisplayName.hint'
   | 'fields.interruptActiveStreamOnUserMessage'
@@ -41,13 +37,11 @@ export type GroupChatLocaleKey =
 
 export const zh: Record<GroupChatLocaleKey, string> = {
   title: '客厅群聊',
-  subtitle: '设置群聊默认的发言顺序、单轮接力次数、插话中断行为与记忆使用方式。',
+  subtitle: '设置群聊默认的发言方式、插话中断行为与记忆使用方式。',
   routingModeLabel: '默认发言方式',
-  routingMentionAndJudge: '@点名与自动选人（推荐）',
-  routingMentionOnly: '仅在被 @点名时回复',
-  routingRoundRobin: '按成员顺序轮流发言',
-  maxRelayHopsLabel: '单轮最多连续回复次数',
-  maxRelayHopsHint: '限制你发言后伙伴之间连续接话的次数（默认 3，范围 1–10），避免刷屏。',
+  routingMentionAndJudge: '情境发言',
+  routingMentionOnly: '指定发言',
+  routingRoundRobin: '全员回复',
   humanDisplayNameLabel: '默认称呼',
   interruptOnUserLabel: '发新消息时立即中止当前正在生成的回复',
   interruptOnUserHint: '未开始的排队回复都会立即清空；关闭后仅让当前正在输出的一条自然说完。',
@@ -66,9 +60,7 @@ export const zh: Record<GroupChatLocaleKey, string> = {
   memoryStatusStandalone: '当前未启用长期记忆，仅使用本房间对话历史',
   lastErrorPrefix: '最近提示',
   'fields.defaultRoutingMode': '默认发言方式',
-  'fields.defaultRoutingMode.hint': '新建房间时的默认选人方式：@点名与自动选人、仅 @点名，或按顺序轮流发言。',
-  'fields.defaultMaxRelayHops': '默认单轮最多连续回复次数',
-  'fields.defaultMaxRelayHops.hint': '每次发言后成员之间连续接话的次数上限（1–10，默认 3）。',
+  'fields.defaultRoutingMode.hint': '新建房间时的默认发言方式：情境发言、全员回复或指定发言。',
   'fields.humanDisplayName': '默认称呼',
   'fields.humanDisplayName.hint': '未选择身份卡时，群聊记录与摘要中显示的名称（默认 User）。',
   'fields.interruptActiveStreamOnUserMessage': '发新消息时立即中止当前回复',
@@ -83,14 +75,11 @@ export const zh: Record<GroupChatLocaleKey, string> = {
 export const en: Record<GroupChatLocaleKey, string> = {
   title: 'Lounge Group Chat',
   subtitle:
-    'Configure default speaker selection, turn relay limits, interruption behavior, and per-member memory access.',
-  routingModeLabel: 'Default Speaker Selection',
-  routingMentionAndJudge: '@mention + Automatic Selection (Recommended)',
-  routingMentionOnly: 'Only Reply When @mentioned',
-  routingRoundRobin: 'Take Turns in Member Order',
-  maxRelayHopsLabel: 'Max Consecutive Replies per Turn',
-  maxRelayHopsHint:
-    'Cap how many times members can reply in a row after your message (default 3, range 1–10).',
+    'Configure default reply mode, interruption behavior, and per-member memory access.',
+  routingModeLabel: 'Default Reply Mode',
+  routingMentionAndJudge: 'Contextual Reply',
+  routingMentionOnly: 'Mention Only',
+  routingRoundRobin: 'All Members Reply',
   humanDisplayNameLabel: 'Default Display Name',
   interruptOnUserLabel: 'Stop the current reply immediately when you send a new message',
   interruptOnUserHint:
@@ -109,12 +98,9 @@ export const en: Record<GroupChatLocaleKey, string> = {
   memoryStatusConnected: 'Long-term memory connected; each member accesses only their own memory',
   memoryStatusStandalone: 'Memory is unavailable; rooms will use only the current conversation history',
   lastErrorPrefix: 'Latest Notice',
-  'fields.defaultRoutingMode': 'Default Speaker Selection',
+  'fields.defaultRoutingMode': 'Default Reply Mode',
   'fields.defaultRoutingMode.hint':
-    'Default speaker selection for new rooms: @mention + auto-select, @mention only, or round-robin.',
-  'fields.defaultMaxRelayHops': 'Default Max Consecutive Replies',
-  'fields.defaultMaxRelayHops.hint':
-    'Maximum consecutive member replies after one message (1–10, default 3).',
+    'Default reply mode for new rooms: contextual reply, all members reply, or mention only.',
   'fields.humanDisplayName': 'Default Display Name',
   'fields.humanDisplayName.hint':
     'Fallback name shown in group transcripts and summaries when no persona is selected (default: User).',

@@ -29,14 +29,21 @@ export interface SelectSpeakersInput {
   readonly routingMode: GroupRoutingMode
   readonly members: readonly GroupMemberInfo[]
   readonly latestText: string
-  /** True when the trigger message came from an AI member (relay hop > 0). */
-  readonly isAiRelayHop: boolean
-  /** The agentId of the AI member who just spoke (forbidden on AI relay hops to prevent self-chatter). */
+  /** Room scenario setting (`topic`) injected as shared context for contextual judge routing. */
+  readonly roomTopic?: string
+  /** When true, judge prompt uses strictly neutral participant framing without human/AI labels. */
+  readonly hideHumanIdentity?: boolean
+  /**
+   * Legacy flag: when `true`, fail-closed immediately returns silent (`[]`) because AI replies
+   * and AI `@mentions` never trigger other speakers.
+   */
+  readonly isAiRelayHop?: boolean
+  /** Legacy unused field retained for signature compatibility. */
   readonly lastSpeakerAgentId?: string | null
-  /** Index/anchor for deterministic `round_robin` rotation. */
+  /** Legacy unused field retained for signature compatibility. */
   readonly roundRobinAnchorAgentId?: string | null
-  /** Maximum speakers allowed to be queued from this routing step. */
-  readonly remainingHops: number
+  /** Legacy unused field retained for signature compatibility (no longer enforces a speaker cap). */
+  readonly remainingHops?: number
   readonly recentTranscript: readonly RecentGroupUtterance[]
   readonly judgeInvoker?: JudgeRouterInvoker
   readonly signal?: AbortSignal
@@ -263,72 +270,86 @@ export function parseJudgeDecision(
   }
 }
 
-/** Build the compact, vendor-neutral prompt for the group chat router judge model. */
+/** Build the compact, vendor-neutral prompt for the group chat contextual router judge model. */
 export function buildJudgeRoutingPrompt(input: {
   readonly members: readonly GroupMemberInfo[]
   readonly recentTranscript: readonly RecentGroupUtterance[]
-  readonly isAiRelayHop: boolean
+  readonly roomTopic?: string
+  readonly hideHumanIdentity?: boolean
+  readonly isAiRelayHop?: boolean
   readonly lastSpeakerAgentId?: string | null
-  readonly remainingHops: number
+  readonly remainingHops?: number
 }): { readonly system: string; readonly prompt: string } {
+  const hideHuman = input.hideHumanIdentity === true
   const memberLines = input.members.map(m => {
     const bio = m.bio.trim() ? ` — ${m.bio.trim()}` : ''
-    const forbiddenTag =
-      input.isAiRelayHop && input.lastSpeakerAgentId === m.agentId
-        ? ' [JUST SPOKE - DO NOT PICK]'
-        : ''
-    return `- "${m.agentId}" (${m.displayName})${bio}${forbiddenTag}`
+    return `- "${m.agentId}" (${m.displayName})${bio}`
   })
 
-  const transcriptLines = input.recentTranscript.slice(-8).map(row => {
+  const rawTopic = input.roomTopic?.trim() ?? ''
+
+  const transcriptLines = input.recentTranscript.slice(-10).map(row => {
     const clipped = row.text.length > 360 ? `${row.text.slice(0, 359)}…` : row.text
     return `${row.speakerLabel}: ${clipped}`
   })
 
-  const system = [
-    'You are a neutral conversation router for a multi-agent living-room group chat.',
-    'Decide which AI member(s), if any, should naturally respond next based on their profiles and recent messages.',
-    'Rules:',
-    '- Return JSON ONLY in the shape: {"speakers": ["agentId"], "reason": "short note"}.',
-    '- Return {"speakers": []} when the conversation has reached a natural pause and nobody needs to force a reply.',
-    input.isAiRelayHop
-      ? `- An AI member (${input.lastSpeakerAgentId ?? 'unknown'}) just spoke. Do NOT pick the same member twice in a row. Pick another member ONLY if they have something genuinely complementary to add; otherwise return {"speakers": []}.`
-      : '- The human user just spoke. Pick the 1 (or at most 2) most natural responder(s).',
-    `- Never select more than ${String(Math.max(1, input.remainingHops))} speaker(s).`,
-    '- Use ONLY exact agentId strings from the roster.',
-  ].join('\n')
+  const system = hideHuman
+    ? [
+        'You are a neutral conversation router for a multi-participant group chat.',
+        'A participant just spoke. Based on the room scenario setting, candidate participant profiles, and recent messages, decide which candidate participant(s) should naturally reply next.',
+        'Rules:',
+        '- Return JSON ONLY in the shape: {"speakers": ["candidateId", ...], "reason": "short note"}.',
+        '- Always select at least 1 valid candidate from the candidate list, in the order they should reply (each candidate at most once). Pick a single candidate when the message is aimed at one participant or specialty; pick multiple or all candidates when the message invites group discussion, game rounds, or everyone\'s input.',
+        '- Use ONLY exact candidate id strings from the candidate list.',
+      ].join('\n')
+    : [
+        'You are a neutral conversation router for a multi-agent living-room group chat.',
+        'The user just spoke. Based on the room scenario setting, participant profiles, and recent messages, decide which AI member(s) should naturally reply now.',
+        'Rules:',
+        '- Return JSON ONLY in the shape: {"speakers": ["agentId", ...], "reason": "short note"}.',
+        '- Always select at least 1 valid member from the roster, in the order they should reply (each member at most once). Pick a single member when a message is aimed at one persona or specialty; pick multiple or all members when the message invites group discussion, game rounds, or everyone\'s input.',
+        '- Use ONLY exact agentId strings from the roster.',
+      ].join('\n')
 
-  const prompt = [
-    '### Roster',
+  const promptParts = [
+    ...(rawTopic ? ['### Room Scenario', rawTopic, ''] : []),
+    hideHuman ? '### Candidate Participants' : '### Roster',
     ...memberLines,
     '',
     '### Recent Conversation',
     ...(transcriptLines.length > 0 ? transcriptLines : ['(empty)']),
     '',
     'Respond with JSON: {"speakers": [...], "reason": "..."}',
-  ].join('\n')
+  ]
 
-  return { system, prompt }
+  return { system, prompt: promptParts.join('\n') }
 }
 
 /**
- * Determine which group member(s) should speak next given the routing mode, mentions,
- * relay hop context, and optional judge auxiliary model.
+ * Determine which group member(s) should reply to a user message given the routing mode,
+ * explicit `@mentions`, room scenario setting, and optional contextual judge model.
+ *
+ * Guarantees:
+ * - AI replies / AI `@mentions` (`isAiRelayHop: true`) NEVER trigger any additional speakers.
+ * - Explicit user `@mentions` always take priority across all three modes without artificial caps.
+ * - `mention_only` (指定发言): silent unless the user explicitly `@mentions` member(s).
+ * - `round_robin` (全员回复): every roster member replies once in roster order.
+ * - `mention_and_judge` (情境发言): single-shot contextual judge selects 1..N members once each.
  */
 export async function selectNextGroupSpeakers(
   input: SelectSpeakersInput,
 ): Promise<SelectSpeakersResult> {
-  const maxPick = Math.max(0, input.remainingHops)
-  if (maxPick === 0 || input.members.length === 0) {
-    return { speakers: [], strategyUsed: 'silent', reason: 'relay_cap_reached' }
+  if (input.members.length === 0) {
+    return { speakers: [], strategyUsed: 'silent', reason: 'empty_roster' }
   }
 
-  const forbidden = input.isAiRelayHop ? (input.lastSpeakerAgentId ?? null) : null
+  // Hard rule: AI replies and AI `@mentions` NEVER trigger other speakers.
+  if (input.isAiRelayHop === true) {
+    return { speakers: [], strategyUsed: 'silent', reason: 'ai_relay_disabled' }
+  }
 
-  // 1. Explicit `@mention` ALWAYS wins across all modes
+  // 1. Explicit user `@mention` ALWAYS wins across all modes (no relay-hop cap)
   const mentioned = parseGroupMentions(input.latestText, input.members)
-    .filter(id => !forbidden || id !== forbidden)
-    .slice(0, maxPick)
   if (mentioned.length > 0) {
     return {
       speakers: mentioned,
@@ -337,7 +358,7 @@ export async function selectNextGroupSpeakers(
     }
   }
 
-  // 2. `mention_only`: never auto-speak without explicit @mention
+  // 2. `mention_only` (指定发言): never auto-speak without explicit @mention
   if (input.routingMode === 'mention_only') {
     return {
       speakers: [],
@@ -346,42 +367,22 @@ export async function selectNextGroupSpeakers(
     }
   }
 
-  // 3. `round_robin`: deterministic rotation skipping the speaker who just spoke on AI hops
+  // 3. `round_robin` (全员回复): every member speaks once in roster order
   if (input.routingMode === 'round_robin') {
-    const anchor = input.lastSpeakerAgentId ?? input.roundRobinAnchorAgentId ?? null
-    const ids = input.members.map(m => m.agentId)
-    if (!anchor) {
-      return {
-        speakers: ids.slice(0, 1),
-        strategyUsed: 'round_robin',
-        reason: 'round_robin_first',
-      }
+    return {
+      speakers: input.members.map(m => m.agentId),
+      strategyUsed: 'round_robin',
+      reason: 'all_members_in_order',
     }
-    const idx = ids.indexOf(anchor)
-    const ordered =
-      idx === -1 ? ids : [...ids.slice(idx + 1), ...ids.slice(0, idx + 1)]
-    const nextCandidate = ordered.find(id => !forbidden || id !== forbidden)
-    return nextCandidate
-      ? {
-          speakers: [nextCandidate],
-          strategyUsed: 'round_robin',
-          reason: 'round_robin_next',
-        }
-      : {
-          speakers: [],
-          strategyUsed: 'silent',
-          reason: 'round_robin_no_eligible_peer',
-        }
   }
 
-  // 4. `mention_and_judge`: ask auxiliary judge model, falling back gracefully on human turns
+  // 4. `mention_and_judge` (情境发言): single-shot contextual judge deciding 1..N speakers
   if (input.judgeInvoker) {
     const promptPayload = buildJudgeRoutingPrompt({
       members: input.members,
       recentTranscript: input.recentTranscript,
-      isAiRelayHop: input.isAiRelayHop,
-      lastSpeakerAgentId: input.lastSpeakerAgentId,
-      remainingHops: maxPick,
+      ...(input.roomTopic ? { roomTopic: input.roomTopic } : {}),
+      ...(input.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
     })
     try {
       const raw = await input.judgeInvoker({
@@ -391,31 +392,22 @@ export async function selectNextGroupSpeakers(
       })
       const parsed = parseJudgeDecision(raw, {
         memberAgentIds: input.members.map(m => m.agentId),
-        forbiddenAgentId: forbidden,
-        maxPick,
+        maxPick: input.members.length,
       })
-      if (parsed.parsedValidJson) {
+      if (parsed.parsedValidJson && parsed.speakers.length > 0) {
         return {
           speakers: parsed.speakers,
-          strategyUsed: parsed.speakers.length > 0 ? 'judge' : 'silent',
+          strategyUsed: 'judge',
           ...(parsed.reason ? { reason: parsed.reason } : {}),
         }
       }
     } catch {
-      // Fall through to deterministic fallback below on human turns; stay quiet on AI relay hops
+      // Fall through to deterministic fallback below on human turns
     }
   }
 
   // Deterministic fallback when no judge model is available or JSON failed:
-  // On human turns, pick the next eligible member so the user never gets dead silence;
-  // On AI relay hops, stop cleanly instead of looping blindly.
-  if (input.isAiRelayHop) {
-    return {
-      speakers: [],
-      strategyUsed: 'silent',
-      reason: 'judge_unavailable_stop_relay',
-    }
-  }
+  // Pick the first member so the user never gets dead silence.
   const fallback = input.members[0]?.agentId
   return fallback
     ? {

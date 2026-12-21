@@ -482,7 +482,6 @@ export function apply(ctx: Context): void {
     const values: Partial<GroupChatEditableSettings> = formSnap.value ?? {}
     const routingMode: GroupRoutingMode =
       values.defaultRoutingMode ?? snap?.defaultRoutingMode ?? 'mention_and_judge'
-    const maxRelayHops = values.defaultMaxRelayHops ?? snap?.defaultMaxRelayHops ?? 3
     const humanDisplayName = values.humanDisplayName ?? snap?.humanDisplayName ?? 'User'
     const interruptOnUser =
       values.interruptActiveStreamOnUserMessage ?? snap?.interruptActiveStreamOnUserMessage ?? true
@@ -559,29 +558,9 @@ export function apply(ctx: Context): void {
               style={inputStyle}
             >
               <option value="mention_and_judge">{t('routingMentionAndJudge')}</option>
-              <option value="mention_only">{t('routingMentionOnly')}</option>
               <option value="round_robin">{t('routingRoundRobin')}</option>
+              <option value="mention_only">{t('routingMentionOnly')}</option>
             </select>
-          </div>
-
-          <div style={{ marginBottom: '12px' }}>
-            <label style={{ display: 'block', fontSize: '13px', fontWeight: 500, marginBottom: '6px' }}>
-              {t('maxRelayHopsLabel')}
-            </label>
-            <input
-              type="number"
-              min={1}
-              max={10}
-              value={maxRelayHops}
-              onChange={e => {
-                const next = Math.max(1, Math.min(10, Number(e.target.value) || 3))
-                form.set('defaultMaxRelayHops', next)
-              }}
-              style={inputStyle}
-            />
-            <div style={{ fontSize: '12px', opacity: 0.7, marginTop: '4px' }}>
-              {t('maxRelayHopsHint')}
-            </div>
           </div>
 
           <div style={{ marginBottom: '12px' }}>

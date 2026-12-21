@@ -269,10 +269,10 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
       // Send a message -> judge router AND speaker projection see Tuanzi + bio in regular (non-hidden) group room!
       const judgePrompts: string[] = []
-      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@liora Hi team!', {
+      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, 'Hi team!', {
         customJudgeInvoker: async input => {
           judgePrompts.push(input.prompt)
-          return '{"speakers":[]}'
+          return '{"speakers":["liora"]}'
         },
       })
 
@@ -284,8 +284,8 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       const joinedUserText = req.messages
         .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
         .join('\n')
-      expect(joinedUserText).toContain('[Tuanzi]: @liora Hi team!')
-      expect(judgePrompts.some(p => p.includes('[Tuanzi]: @liora Hi team!'))).toBe(true)
+      expect(joinedUserText).toContain('[Tuanzi]: Hi team!')
+      expect(judgePrompts.some(p => p.includes('[Tuanzi]: Hi team!'))).toBe(true)
     } finally {
       await h.close()
     }
@@ -589,10 +589,10 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
       // Turn 1 sent as Persona A
       const judgePrompts: string[] = []
-      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@liora Turn one from Alice.', {
+      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, 'Turn one from Alice.', {
         customJudgeInvoker: async input => {
           judgePrompts.push(input.prompt)
-          return '{"speakers":[]}'
+          return '{"speakers":["liora"]}'
         },
       })
 
@@ -601,10 +601,10 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       h.ctx.apsisGroupChat.updateGroupRoster(room.sessionId, { userPersonaId: 'persona-b' })
 
       // Turn 2 sent as Persona B
-      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@clair Turn two from Bob.', {
+      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, 'Turn two from Bob.', {
         customJudgeInvoker: async input => {
           judgePrompts.push(input.prompt)
-          return '{"speakers":[]}'
+          return '{"speakers":["clair"]}'
         },
       })
 
@@ -627,17 +627,18 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       // 2) Turn 2 projection MUST attribute Turn 1 to Alice (Day) and Turn 2 to Bob (Night)
       expect(h.capturedSpeakerRequests.length).toBe(2)
       const turn2Req = h.capturedSpeakerRequests[1]!.request
+      expect(turn2Req.system).toContain('Alice (Day)')
       const turn2ProjectedText = turn2Req.messages
         .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
         .join('\n')
-      expect(turn2ProjectedText).toContain('[Alice (Day)]: @liora Turn one from Alice.')
-      expect(turn2ProjectedText).toContain('[Bob (Night)]: @clair Turn two from Bob.')
-      expect(turn2ProjectedText).not.toContain('[Bob (Night)]: @liora Turn one from Alice.')
+      expect(turn2ProjectedText).toContain('[Alice (Day)]: Turn one from Alice.')
+      expect(turn2ProjectedText).toContain('[Bob (Night)]: Turn two from Bob.')
+      expect(turn2ProjectedText).not.toContain('[Bob (Night)]: Turn one from Alice.')
 
       // Judge router transcript on Turn 2 ALSO preserves historical attribution
       const lastJudgePrompt = judgePrompts.at(-1) ?? ''
-      expect(lastJudgePrompt).toContain('[Alice (Day)]: @liora Turn one from Alice.')
-      expect(lastJudgePrompt).toContain('[Bob (Night)]: @clair Turn two from Bob.')
+      expect(lastJudgePrompt).toContain('[Alice (Day)]: Turn one from Alice.')
+      expect(lastJudgePrompt).toContain('[Bob (Night)]: Turn two from Bob.')
 
       // 3) Timeline `getGroupMessages` exposes per-message `senderDisplayName`
       const page = await h.ctx.apsisGroupChat.getGroupMessages(room.sessionId)
@@ -667,8 +668,8 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       const sideChannelPrompt = sideChannelOpts.messages
         .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
         .join('\n')
-      expect(sideChannelPrompt).toContain('[Alice (Day)]: @liora Turn one from Alice.')
-      expect(sideChannelPrompt).toContain('[Bob (Night)]: @clair Turn two from Bob.')
+      expect(sideChannelPrompt).toContain('[Alice (Day)]: Turn one from Alice.')
+      expect(sideChannelPrompt).toContain('[Bob (Night)]: Turn two from Bob.')
       // Legacy message without recorded human-speaker falls back to current active persona
       expect(sideChannelPrompt).toContain('[Bob (Night)]: Legacy message without human-speaker event')
 
@@ -686,9 +687,9 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       expect(compactRes.compacted).toBe(true)
       expect(capturedCompactSystem).toContain('Alice (Day)')
       expect(capturedCompactSystem).toContain('Bob (Night)')
-      expect(capturedCompactPrompt).toContain('[Alice (Day)]: @liora Turn one from Alice.')
-      expect(capturedCompactPrompt).toContain('[Bob (Night)]: @clair Turn two from Bob.')
-      expect(capturedCompactPrompt).not.toContain('[Bob (Night)]: @liora Turn one from Alice.')
+      expect(capturedCompactPrompt).toContain('[Alice (Day)]: Turn one from Alice.')
+      expect(capturedCompactPrompt).toContain('[Bob (Night)]: Turn two from Bob.')
+      expect(capturedCompactPrompt).not.toContain('[Bob (Night)]: Turn one from Alice.')
 
       // 6) Cold reload rehydration from persisted events preserves per-message humanSpeakerByMessageId
       const snapshotEvents = structuredClone(liveSession.snapshotEvents())

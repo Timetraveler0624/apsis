@@ -9354,6 +9354,25 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
+    const rootHostSid = hostCascadedSessionIds[0] ?? cleanSid
+    const assertNoResidentRoot = (): void => {
+      if (opts?.forbidResidentRoot !== true) return
+      if (
+        inFlightSessionCreates.has(cleanSid) ||
+        inFlightSessionCreates.has(rootHostSid) ||
+        agentsSvc?.get(cleanSid as SessionId) !== undefined ||
+        agentsSvc?.get(rootHostSid as SessionId) !== undefined ||
+        sessionsSvc?.get(cleanSid as SessionId) !== undefined ||
+        sessionsSvc?.get(rootHostSid as SessionId) !== undefined
+      ) {
+        throw new ActiveSessionDeleteForbiddenError(
+          cleanSid,
+          `[apsis-memory] Refusing group delete for "${cleanSid}": a resident session or agent is currently loaded for this session ID.`,
+        )
+      }
+    }
+    assertNoResidentRoot()
+
     // Pre-flight teardown capability & in-flight check BEFORE mutating generations, `pendingDelete`, or disk:
     // If any resident session in the cascade is mid-bootstrap or lacks a real `AgentHandle` disposer
     // (or session detacher for session-only entries), fail cleanly up front without partial mutations.
@@ -9477,16 +9496,34 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      // Codex #4: Verify cross-process JSONL write ownership for cold sessions BEFORE mutating memory!
+      // Codex #4 & R5-P0-02: Verify cross-process JSONL write ownership for cold sessions BEFORE mutating memory!
+      let rootWriteHandle:
+        | {
+            readonly header?: { readonly origin?: string }
+            read?(offset?: number): Promise<{ readonly events: readonly SessionEvent[] }>
+            close(): Promise<void>
+          }
+        | undefined
       if (typeof persistenceSvc?.open === 'function') {
         for (const hostSid of hostCascadedSessionIds) {
+          const isRootHost = hostSid === rootHostSid || hostSid === cleanSid
+          if (isRootHost) {
+            assertNoResidentRoot()
+          }
           const residentHere =
             agentsSvc?.get(hostSid as SessionId) !== undefined ||
             sessionsSvc?.get(hostSid as SessionId) !== undefined
           if (residentHere) continue
           try {
-            const handle = await persistenceSvc.open(hostSid as SessionId, 'write')
+            const handle = (await persistenceSvc.open(hostSid as SessionId, 'write')) as {
+              readonly header?: { readonly origin?: string }
+              read?(offset?: number): Promise<{ readonly events: readonly SessionEvent[] }>
+              close(): Promise<void>
+            }
             acquiredWriteHandles.push(handle)
+            if (isRootHost) {
+              rootWriteHandle = handle
+            }
           } catch (err) {
             const errName = err instanceof Error ? err.name : ''
             const errMsg = err instanceof Error ? err.message : String(err)
@@ -9499,8 +9536,50 @@ export function apply(ctx: Context, config: Config = {}): void {
                 `[apsis-memory] Refusing to delete session "${hostSid}": JSONL write lease is currently held by another process or owner.`,
               )
             }
+            const isNotFound =
+              errName === 'SessionPersistenceNotFoundError' ||
+              /not[-_ ]?found|ENOENT/i.test(errMsg)
+            if (isRootHost && opts?.expectedGroupId && !isNotFound) {
+              throw conflictError(
+                `[apsis-memory] Refusing group delete for "${cleanSid}": unable to verify persisted group ownership under write lease.`,
+              )
+            }
             // Session not found on disk or corrupted cold log: safe to proceed with cleanup
           }
+        }
+      }
+
+      // R5-P0-02: Under the held cold write lease, re-confirm no resident root entered AND verify
+      // the persisted root log still carries the expected Lounge `groupId` before touching memory or disk!
+      assertNoResidentRoot()
+      const expectedGroupId = opts?.expectedGroupId?.trim() || null
+      if (expectedGroupId !== null && rootWriteHandle) {
+        if (rootWriteHandle.header?.origin === 'subagent') {
+          throw conflictError(
+            `[apsis-memory] Refusing group delete for "${cleanSid}": persisted log is a subagent session.`,
+          )
+        }
+        if (typeof rootWriteHandle.read !== 'function') {
+          throw conflictError(
+            `[apsis-memory] Refusing group delete for "${cleanSid}": persistence write handle does not support ownership verification reads.`,
+          )
+        }
+        const readRes = await rootWriteHandle.read(0)
+        assertNoResidentRoot()
+        let matchedGroupId: string | null = null
+        for (const ev of readRes.events) {
+          const rec = pluginRecordOf(ev)
+          if (rec?.type === 'plugin:apsis-group-chat/session' && rec.data) {
+            const rawGid = (rec.data as { readonly groupId?: unknown }).groupId
+            if (typeof rawGid === 'string' && rawGid.trim().length > 0) {
+              matchedGroupId = rawGid.trim()
+            }
+          }
+        }
+        if (matchedGroupId !== expectedGroupId) {
+          throw conflictError(
+            `[apsis-memory] Refusing group delete for "${cleanSid}": persisted groupId "${matchedGroupId ?? 'none'}" does not match expected "${expectedGroupId}".`,
+          )
         }
       }
 
@@ -9647,6 +9726,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
+      assertNoResidentRoot()
+
       // STEP 1B (`CR-P1-3` + `P1-04`): Persist `pendingDelete` intent (including `preserveMemory`) BEFORE running the cascade!
       upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
         agentId: resolvedPrimaryAgentId,
@@ -9675,8 +9756,13 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
+      const teardownTargetSessionIds =
+        opts?.forbidResidentRoot === true
+          ? hostCascadedSessionIds.filter(id => id !== rootHostSid && id !== cleanSid)
+          : hostCascadedSessionIds
+      assertNoResidentRoot()
       await teardownLiveHostSessionsAsync({
-        sessionIds: hostCascadedSessionIds,
+        sessionIds: teardownTargetSessionIds,
         ...(sessionsSvc ? { sessionsSvc } : {}),
         ...(agentsSvc ? { agentsSvc } : {}),
         disposeLiveSession: disposeLiveCallback,
@@ -9734,6 +9820,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       // Release our own cold write handles right before disk purge so Windows file descriptors are closed.
       await closeAcquiredWriteHandles()
+      assertNoResidentRoot()
 
       // STEP 4: Only AFTER plain-text cascade succeeds across all Agent partitions, purge host JSONL logs & lineage ledger!
       const purgedPersistedSessionLogs = await purgeHostSessionArtifactsAsync({

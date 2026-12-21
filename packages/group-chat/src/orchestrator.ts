@@ -32,6 +32,8 @@ import {
 import { estimateProjectedRequestTokens } from './compaction.js'
 import {
   projectMessagesForSpeaker,
+  resolveProjectedHumanDisplayName,
+  sanitizeCheckpointTextForHiddenIdentity,
   type HistoricalSpeakerAttribution,
   type ProjectedSpeakerRequest,
 } from './projection.js'
@@ -65,6 +67,8 @@ export interface OptionalGroupMemoryProvider {
     options?: {
       readonly agentId?: string
       readonly forbidLive?: boolean
+      readonly forbidResidentRoot?: boolean
+      readonly expectedGroupId?: string
       readonly activeSessionId?: string
     },
   ): Promise<unknown>
@@ -164,7 +168,17 @@ export interface GroupOrchestratorDeps {
     readonly speaker: GroupMemberInfo
     readonly relayHop: number
     readonly request: ProjectedSpeakerRequest
+    readonly isHistoricalRetry?: boolean
   }) => void
+  readonly beginModelInfoLookup?: (route: {
+    readonly provider: string
+    readonly model: string
+  }) => number
+  readonly onModelInfoResolved?: (
+    route: { readonly provider: string; readonly model: string },
+    info: LlmResolvedModelInfo,
+    lookupRevision?: number,
+  ) => void
   readonly consumePendingHumanSpeaker?: (messageId: string) =>
     | { readonly displayName: string; readonly personaId: string | null }
     | undefined
@@ -174,10 +188,14 @@ export interface GroupOrchestratorDeps {
 export interface GroupSessionRunContext {
   readonly session: Session
   readonly groupId: string
+  readonly topic?: string
+  readonly getLiveTopic?: () => string
   readonly memberAgentIds: readonly string[]
   readonly getLiveMemberAgentIds?: () => readonly string[]
-  readonly maxRelayHops: number
+  /** Legacy/deprecated relay-hop setting (no longer enforced during routing). */
+  readonly maxRelayHops?: number
   readonly routingMode: GroupRoutingMode
+  readonly getLiveRoutingMode?: () => GroupRoutingMode
   readonly memoryMode?: GroupMemoryMode
   readonly hideHumanIdentity?: boolean
   readonly getLiveHideHumanIdentity?: () => boolean
@@ -512,12 +530,65 @@ export function computeNextTurnNumber(session: Session): number {
   return maxTurn + 1
 }
 
+function describeNonTextAttachmentBlocks(msg: Message): string {
+  let imageCount = 0
+  const fileNames: string[] = []
+  let otherAttachmentCount = 0
+  for (const block of msg.content) {
+    if (block.type === 'image') {
+      imageCount += 1
+    } else if (block.type === 'file') {
+      const name = (block.attachment as { readonly name?: unknown } | undefined)?.name
+      if (typeof name === 'string' && name.trim().length > 0) {
+        fileNames.push(name.trim())
+      } else {
+        otherAttachmentCount += 1
+      }
+    }
+  }
+  const parts: string[] = []
+  if (imageCount === 1) {
+    parts.push('[Image attachment]')
+  } else if (imageCount > 1) {
+    parts.push(`[${String(imageCount)} image attachments]`)
+  }
+  for (const name of fileNames.slice(0, 3)) {
+    parts.push(`[File: ${name}]`)
+  }
+  if (fileNames.length > 3) {
+    parts.push(`[+${String(fileNames.length - 3)} more files]`)
+  }
+  if (otherAttachmentCount === 1) {
+    parts.push('[File attachment]')
+  } else if (otherAttachmentCount > 1) {
+    parts.push(`[${String(otherAttachmentCount)} file attachments]`)
+  }
+  return parts.join(' ')
+}
+
 function buildRecentTranscript(
   session: Session,
   speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>,
   humanDisplayName: string,
   humanSpeakerByMessageId?: ReadonlyMap<string, string>,
+  options?: {
+    readonly hideHumanIdentity?: boolean
+    readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
+  },
 ): RecentGroupUtterance[] {
+  const hideHumanIdentity = options?.hideHumanIdentity === true
+  const extraHumanDisplayNames: string[] = []
+  if (hideHumanIdentity && humanSpeakerByMessageId) {
+    const seen = new Set<string>()
+    for (const raw of humanSpeakerByMessageId.values()) {
+      const clean = raw.trim()
+      if (!clean) continue
+      const key = clean.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      extraHumanDisplayNames.push(clean)
+    }
+  }
   const out: RecentGroupUtterance[] = []
   for (const msg of session.deriveMessages()) {
     if (msg.role === 'user') {
@@ -532,13 +603,28 @@ function buildRecentTranscript(
       ) {
         continue
       }
-      const text = extractPlainText(msg)
-      if (!text) continue
+      const rawText = extractPlainText(msg) || describeNonTextAttachmentBlocks(msg)
+      if (!rawText) continue
+      const isCheckpoint = kind === 'compact-checkpoint'
+      const text =
+        isCheckpoint && hideHumanIdentity
+          ? sanitizeCheckpointTextForHiddenIdentity(rawText, {
+              ...(options?.roster ? { roster: options.roster } : {}),
+              speakerByMessageId,
+              humanDisplayName,
+              ...(extraHumanDisplayNames.length > 0 ? { extraHumanDisplayNames } : {}),
+            })
+          : rawText
       const msgId = 'id' in msg && msg.id !== undefined ? String(msg.id) : ''
-      const effectiveHumanName =
-        (msgId ? humanSpeakerByMessageId?.get(msgId)?.trim() : undefined) || humanDisplayName
+      const effectiveHumanName = resolveProjectedHumanDisplayName(
+        (msgId ? humanSpeakerByMessageId?.get(msgId)?.trim() : undefined) || humanDisplayName,
+        {
+          hideHumanIdentity,
+          ...(options?.roster ? { roster: options.roster } : {}),
+        },
+      )
       out.push({
-        speakerLabel: kind === 'compact-checkpoint' ? '[Summary]' : `[${effectiveHumanName}]`,
+        speakerLabel: isCheckpoint ? '[Summary]' : `[${effectiveHumanName}]`,
         agentId: null,
         text,
       })
@@ -548,7 +634,13 @@ function buildRecentTranscript(
       const text = extractPlainText(msg)
       if (!text) continue
       out.push({
-        speakerLabel: author ? `[${author.displayName} (@${author.agentId})]` : '[Assistant]',
+        speakerLabel: author
+          ? hideHumanIdentity
+            ? `[${author.displayName}]`
+            : `[${author.displayName} (@${author.agentId})]`
+          : hideHumanIdentity
+            ? '[Participant]'
+            : '[Assistant]',
         agentId: author?.agentId ?? null,
         text,
       })
@@ -663,7 +755,7 @@ export class GroupOrchestrator {
       activeAttemptId: ctrl.activeAttemptId,
       queuedAgentIds: [...ctrl.queuedAgentIds],
       pendingRetryMessageIds: [...ctrl.pendingRetryMessageIds],
-      remainingRelayHops: ctrl.remainingRelayHops,
+      remainingRelayHops: ctrl.queuedAgentIds.length,
       interruptedByUser: ctrl.interruptedByUser,
       activeTurn: ctrl.activeTurn,
       currentRelayHop: ctrl.currentRelayHop,
@@ -737,6 +829,7 @@ export class GroupOrchestrator {
     const next = ctrl.queuedAgentIds.filter(id => allowed.has(id))
     if (next.length === beforeLen) return false
     ctrl.queuedAgentIds.splice(0, ctrl.queuedAgentIds.length, ...next)
+    ctrl.remainingRelayHops = ctrl.queuedAgentIds.length
     this.emitRelayPhase(cleanId)
     return true
   }
@@ -1083,7 +1176,6 @@ export class GroupOrchestrator {
     const upstreamSignal = externalTurn?.signal ?? options.turnSignal
     const myRunId = this.nextRunId++
     const abortController = new AbortController()
-    const maxHops = Math.max(1, Math.min(10, Math.floor(runCtx.maxRelayHops)))
 
     const onExternalAbort = (): void => {
       ctrl.queuedAgentIds = []
@@ -1109,7 +1201,7 @@ export class GroupOrchestrator {
     ctrl.cancelQueuedOnly = upstreamSignal?.aborted ?? false
     ctrl.interruptedByUser = upstreamSignal?.aborted ?? false
     ctrl.queuedAgentIds = []
-    ctrl.remainingRelayHops = abortController.signal.aborted ? 0 : maxHops
+    ctrl.remainingRelayHops = 0
     ctrl.currentRelayHop = 0
     ctrl.phase = 'idle'
     ctrl.thinkingAgentId = null
@@ -1237,19 +1329,28 @@ export class GroupOrchestrator {
 
         const judgeInvoker = effectiveCustomJudgeInvoker ?? this.deps.getJudgeInvoker()
         const initialRoster = resolveCurrentRoster().roster
+        const liveHideHuman = Boolean(
+          runCtx.getLiveHideHumanIdentity
+            ? runCtx.getLiveHideHumanIdentity()
+            : runCtx.hideHumanIdentity,
+        )
+        const liveTopic = (runCtx.getLiveTopic ? runCtx.getLiveTopic() : runCtx.topic)?.trim() || ''
+        const liveRoutingMode = runCtx.getLiveRoutingMode
+          ? runCtx.getLiveRoutingMode()
+          : runCtx.routingMode
         const initialSelection = await selectNextGroupSpeakers({
-          routingMode: runCtx.routingMode,
+          routingMode: liveRoutingMode,
           members: initialRoster,
           latestText: effectiveHumanText,
+          ...(liveTopic ? { roomTopic: liveTopic } : {}),
+          ...(liveHideHuman ? { hideHumanIdentity: true } : {}),
           isAiRelayHop: false,
-          lastSpeakerAgentId: ctrl.lastSpeakerAgentId,
-          roundRobinAnchorAgentId: ctrl.lastSpeakerAgentId,
-          remainingHops: maxHops,
           recentTranscript: buildRecentTranscript(
             runCtx.session,
             runCtx.speakerByMessageId,
             resolveHumanDisplayName(),
             runCtx.humanSpeakerByMessageId,
+            { hideHumanIdentity: liveHideHuman, roster: initialRoster },
           ),
           ...(judgeInvoker ? { judgeInvoker } : {}),
           signal: abortController.signal,
@@ -1263,10 +1364,11 @@ export class GroupOrchestrator {
         // Bind live queue directly onto `ctrl.queuedAgentIds` so mid-turn `pruneQueuedSpeakers()`
         // immediately removes agents dropped by `update_roster`.
         ctrl.queuedAgentIds = [...initialSelection.speakers]
+        ctrl.remainingRelayHops = ctrl.queuedAgentIds.length
         this.emitRelayPhase(sid)
 
         let step = (externalTurn?.startStep ?? 1) - 1
-        while (ctrl.queuedAgentIds.length > 0 && relayHopsUsed < maxHops) {
+        while (ctrl.queuedAgentIds.length > 0) {
           if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
             turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
             break
@@ -1276,6 +1378,7 @@ export class GroupOrchestrator {
           const { roster, memberMap } = resolveCurrentRoster()
           const speaker = memberMap.get(nextAgentId)
           if (!speaker) {
+            ctrl.remainingRelayHops = ctrl.queuedAgentIds.length
             this.emitRelayPhase(sid)
             continue
           }
@@ -1287,7 +1390,7 @@ export class GroupOrchestrator {
           ctrl.activeSpeakerName = speaker.displayName
           ctrl.phase = 'thinking'
           ctrl.activeAttemptId = null
-          ctrl.remainingRelayHops = Math.max(0, maxHops - relayHopsUsed)
+          ctrl.remainingRelayHops = ctrl.queuedAgentIds.length
           this.emitRelayPhase(sid)
 
           const route = this.deps.resolveModelForMember(speaker)
@@ -1307,6 +1410,7 @@ export class GroupOrchestrator {
               message: failureInfo.message,
               agentId: speaker.agentId,
             })
+            const stepTopic = (runCtx.getLiveTopic ? runCtx.getLiveTopic() : runCtx.topic)?.trim() ?? ''
             const failedResult = this.appendVisibleSpeakerFailure({
               runCtx,
               speaker,
@@ -1319,6 +1423,7 @@ export class GroupOrchestrator {
                 runCtx,
                 resolveHumanDisplayName(),
               ),
+              effectiveTopic: stepTopic,
             })
             failedSpeakersCount += 1
             lastSpeakerFailure = missingRouteErr
@@ -1369,57 +1474,11 @@ export class GroupOrchestrator {
 
           this.emitRelayPhase(sid)
 
-          // Re-check brake immediately after finishing a hop
+          // Re-check brake immediately after finishing a speaker; AI replies & AI `@mentions`
+          // NEVER trigger follow-up routing or wake additional speakers.
           if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
             turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
             break
-          }
-
-          // If queue is empty and we still have remaining relay budget, ask router whether another member should chime in
-          if (
-            ctrl.queuedAgentIds.length === 0 &&
-            relayHopsUsed < maxHops &&
-            outcome.status === 'spoken' &&
-            outcome.replyText.length > 0
-          ) {
-            const remaining = maxHops - relayHopsUsed
-            const liveRosterForFollowUp = resolveCurrentRoster().roster
-            const followUp = await selectNextGroupSpeakers({
-              routingMode: runCtx.routingMode,
-              members: liveRosterForFollowUp,
-              latestText: outcome.replyText,
-              isAiRelayHop: true,
-              lastSpeakerAgentId: speaker.agentId,
-              roundRobinAnchorAgentId: speaker.agentId,
-              remainingHops: remaining,
-              recentTranscript: buildRecentTranscript(
-                runCtx.session,
-                runCtx.speakerByMessageId,
-                resolveHumanDisplayName(),
-                runCtx.humanSpeakerByMessageId,
-              ),
-              ...(judgeInvoker ? { judgeInvoker } : {}),
-              signal: abortController.signal,
-            })
-
-            if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
-              turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
-              break
-            }
-
-            if (followUp.speakers.length > 0) {
-              const latestAllowed = new Set(resolveCurrentRoster().roster.map(m => m.agentId))
-              for (const nextId of followUp.speakers) {
-                if (
-                  nextId !== speaker.agentId &&
-                  latestAllowed.has(nextId) &&
-                  !ctrl.queuedAgentIds.includes(nextId)
-                ) {
-                  ctrl.queuedAgentIds.push(nextId)
-                }
-              }
-              this.emitRelayPhase(sid)
-            }
           }
         }
 
@@ -1520,6 +1579,7 @@ export class GroupOrchestrator {
       readonly hideHumanIdentityOverride?: boolean
       readonly humanBioOverride?: string | null
       readonly userPersonaIdOverride?: string | null
+      readonly topicOverride?: string
       readonly validateSpeakerBeforeRun?: () => void
       readonly beforeStart?: (signal?: AbortSignal) => Promise<void>
       readonly onSettled?: () => void
@@ -1606,6 +1666,7 @@ export class GroupOrchestrator {
       readonly hideHumanIdentityOverride?: boolean
       readonly humanBioOverride?: string | null
       readonly userPersonaIdOverride?: string | null
+      readonly topicOverride?: string
       readonly validateSpeakerBeforeRun?: () => void
       readonly onRetryMessageCommitted?: () => void
       readonly onRetryErrorEmitted?: () => void
@@ -1737,6 +1798,10 @@ export class GroupOrchestrator {
               options.humanDisplayNameOverride ?? resolveHumanDisplayName(),
               options,
             ),
+            effectiveTopic:
+              options.topicOverride !== undefined
+                ? options.topicOverride.trim()
+                : ((runCtx.getLiveTopic ? runCtx.getLiveTopic() : runCtx.topic)?.trim() ?? ''),
           })
           ctrl.thinkingAgentId = null
           ctrl.activeSpeakerName = null
@@ -1781,6 +1846,7 @@ export class GroupOrchestrator {
           ...(options.userPersonaIdOverride !== undefined
             ? { userPersonaIdOverride: options.userPersonaIdOverride }
             : {}),
+          ...(options.topicOverride !== undefined ? { topicOverride: options.topicOverride } : {}),
           ...(options.onRetryErrorEmitted
             ? { onErrorEventEmitted: options.onRetryErrorEmitted }
             : {}),
@@ -1924,6 +1990,7 @@ export class GroupOrchestrator {
     readonly retryOfMessageId?: string
     readonly triggerMessageId?: string
     readonly effectiveHumanIdentity?: GroupEffectiveHumanIdentitySnapshot
+    readonly effectiveTopic?: string
     readonly live?: GroupAssistantStreamAttempt
   }): { readonly speakerRecord: GroupTurnSpeakerEnvelope; readonly meta: CommittedSpeakerMessageMeta } {
     const {
@@ -1938,6 +2005,7 @@ export class GroupOrchestrator {
       retryOfMessageId,
       triggerMessageId,
       effectiveHumanIdentity,
+      effectiveTopic,
       live,
     } = input
     // Store an empty-content assistant settlement paired with structured `speaker.error` metadata
@@ -1988,6 +2056,7 @@ export class GroupOrchestrator {
       ...(retryOfMessageId ? { retryOfMessageId } : {}),
       ...(triggerMessageId ? { triggerMessageId } : {}),
       ...(effectiveHumanIdentity ? { effectiveHumanIdentity } : {}),
+      ...(effectiveTopic !== undefined ? { effectiveTopic } : {}),
     }
     appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
     runCtx.speakerByMessageId.set(String(assistantMsg.id), {
@@ -2046,6 +2115,7 @@ export class GroupOrchestrator {
     readonly hideHumanIdentityOverride?: boolean
     readonly humanBioOverride?: string | null
     readonly userPersonaIdOverride?: string | null
+    readonly topicOverride?: string
     readonly onErrorEventEmitted?: () => void
     readonly liveAgent?: Agent
   }): Promise<SpeakerStepOutcome> {
@@ -2204,8 +2274,12 @@ export class GroupOrchestrator {
     if (signal.aborted) return { status: 'aborted' }
 
     // Resolve member model capabilities (inputModalities for G-P2-02, contextWindow for G-P1-03)
+    const modelLookupRevision = this.deps.beginModelInfoLookup?.(route)
     const modelInfo = await this.resolveModelInfoSafe(route.provider, route.model, signal)
     if (signal.aborted) return { status: 'aborted' }
+    if (modelInfo) {
+      this.deps.onModelInfoResolved?.(route, modelInfo, modelLookupRevision)
+    }
 
     // Final eligibility revalidation right before speaker projection in case settings toggled during `resolveModelInfoSafe` (`P1-03`)!
     applyLiveGroupMemoryPolicy()
@@ -2215,6 +2289,10 @@ export class GroupOrchestrator {
       input.humanDisplayName,
       input,
     )
+    let frozenTopic =
+      input.topicOverride !== undefined
+        ? input.topicOverride.trim()
+        : ((runCtx.getLiveTopic ? runCtx.getLiveTopic() : runCtx.topic)?.trim() ?? '')
 
     const buildProjected = (): ProjectedSpeakerRequest => {
       frozenHumanIdentity = this.resolveEffectiveHumanIdentitySnapshot(
@@ -2222,6 +2300,10 @@ export class GroupOrchestrator {
         input.humanDisplayName,
         input,
       )
+      frozenTopic =
+        input.topicOverride !== undefined
+          ? input.topicOverride.trim()
+          : ((runCtx.getLiveTopic ? runCtx.getLiveTopic() : runCtx.topic)?.trim() ?? '')
       const effectiveHumanSpeakers =
         input.humanSpeakerByMessageIdOverride ?? runCtx.humanSpeakerByMessageId
       return projectMessagesForSpeaker({
@@ -2244,6 +2326,7 @@ export class GroupOrchestrator {
         humanDisplayName: frozenHumanIdentity.displayName,
         ...(frozenHumanIdentity.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
         groupId: runCtx.groupId,
+        ...(frozenTopic ? { roomTopic: frozenTopic } : {}),
         ...(frozenHumanIdentity.bio ? { humanBio: frozenHumanIdentity.bio } : {}),
         ...(frozenHumanIdentity.personaId ? { userPersonaId: frozenHumanIdentity.personaId } : {}),
         ...(this.deps.resolveFileBlock ? { resolveFileBlock: this.deps.resolveFileBlock } : {}),
@@ -2328,6 +2411,7 @@ export class GroupOrchestrator {
       speaker,
       relayHop,
       request: projected,
+      ...(input.historyMessagesOverride !== undefined ? { isHistoricalRetry: true } : {}),
     })
 
     runCtx.session.append('step/start', { turn, step })
@@ -2485,6 +2569,7 @@ export class GroupOrchestrator {
               ...(retryOfMessageId ? { retryOfMessageId } : {}),
               ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
               effectiveHumanIdentity: frozenHumanIdentity,
+              effectiveTopic: frozenTopic,
             }
             appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
             runCtx.speakerByMessageId.set(String(assistantMsg.id), {
@@ -2567,6 +2652,9 @@ export class GroupOrchestrator {
                   speaker,
                   relayHop,
                   request: projected,
+                  ...(input.historyMessagesOverride !== undefined
+                    ? { isHistoricalRetry: true }
+                    : {}),
                 })
                 continue
               }
@@ -2606,6 +2694,7 @@ export class GroupOrchestrator {
             ...(retryOfMessageId ? { retryOfMessageId } : {}),
             ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
             effectiveHumanIdentity: frozenHumanIdentity,
+            effectiveTopic: frozenTopic,
             live,
           })
           return {
@@ -2653,6 +2742,7 @@ export class GroupOrchestrator {
             ...(retryOfMessageId ? { retryOfMessageId } : {}),
             ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
             effectiveHumanIdentity: frozenHumanIdentity,
+            effectiveTopic: frozenTopic,
             live,
           })
           return {
@@ -2706,6 +2796,7 @@ export class GroupOrchestrator {
           ...(retryOfMessageId ? { retryOfMessageId } : {}),
           ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
           effectiveHumanIdentity: frozenHumanIdentity,
+          effectiveTopic: frozenTopic,
         }
 
         appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)

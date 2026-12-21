@@ -807,8 +807,8 @@ describe('Phase 4 Batch 6 · Cold open_group, get_messages pagination, and lifec
         expect(sse.events[0]!.relay.phase).toBe('idle')
       }
 
-      // Run a 2-hop relay (`clair` -> hands off to `@liora`)
-      await ctx.apsisGroupChat.sendGroupMessage(sid, '@clair start rapid relay')
+      // Run a 2-speaker turn (`@clair @liora`)
+      await ctx.apsisGroupChat.sendGroupMessage(sid, '@clair @liora start rapid multi-speaker turn')
 
       const phases = sse.events
         .filter((e): e is Extract<GroupRoomStreamEvent, { type: 'relay_phase' }> => e.type === 'relay_phase')
@@ -1367,7 +1367,21 @@ describe('Phase 4 Batch 6 · delete_group, profile sync, mid-turn pruning, memor
         managedPersonaContent: 'You are Liora.',
       })
 
-      // Topic > 200 chars rejected with 400
+      // Long scenario setting (>200 chars) is allowed; non-string topic is rejected with 400
+      const longTopicRes = await b1.http.invoke({
+        method: 'POST',
+        url: GROUP_CHAT_ACTIONS_PATH,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create_group',
+          memberAgentIds: ['clair', 'liora'],
+          topic: 'a'.repeat(500),
+        }),
+      })
+      expect(longTopicRes.status).toBe(200)
+      const longTopicSid = (longTopicRes.body as { result: { sessionId: string } }).result.sessionId
+      await b1.ctx.apsisGroupChat.deleteGroupSession(longTopicSid)
+
       const badTopic = await b1.http.invoke({
         method: 'POST',
         url: GROUP_CHAT_ACTIONS_PATH,
@@ -1375,7 +1389,7 @@ describe('Phase 4 Batch 6 · delete_group, profile sync, mid-turn pruning, memor
         body: JSON.stringify({
           action: 'create_group',
           memberAgentIds: ['clair', 'liora'],
-          topic: 'a'.repeat(201),
+          topic: 12345,
         }),
       })
       expect(badTopic.status).toBe(400)
@@ -2708,6 +2722,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
 
     try {
       const openPromise = ctx.apsisGroupChat.openGroupSession(coldSid)
+      openPromise.catch(() => {})
       await openEnteredPromise
 
       // Hot-disable GroupChatPlugin while `persistence.open(sid, 'write')` is still pending

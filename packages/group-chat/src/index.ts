@@ -47,6 +47,7 @@ import {
 import {
   buildRewrittenCompactionStreamFieldsForGroup,
   compactGroupSession,
+  estimateTextTokens,
   formatCompactionTimelineText,
   rewriteCompactionStreamOptionsForGroup,
   type CompactGroupSessionResult,
@@ -66,6 +67,7 @@ import {
 } from './orchestrator.js'
 import {
   deterministicShuffleBySeed,
+  resolveProjectedHumanDisplayName,
   type HistoricalSpeakerAttribution,
   type ProjectedSpeakerRequest,
 } from './projection.js'
@@ -86,6 +88,7 @@ import {
   type EnqueuedGroupRetryResult,
   type EnqueuedGroupTurnResult,
   type GroupChatClientActionRequest,
+  type GroupContextUsageView,
   type GroupHumanSpeakerEnvelope,
   type GroupMemberInfo,
   type GroupMemoryMode,
@@ -303,15 +306,7 @@ export const Config = z.object({
     .min(1)
     .max(10)
     .default(3)
-    .volatile()
-    .extra(
-      'apsisUi',
-      uiMeta({
-        group: 'group_chat',
-        order: 20,
-        i18nKey: 'apsis.groupChat.fields.defaultMaxRelayHops',
-      }),
-    ),
+    .volatile(),
   humanDisplayName: z
     .string()
     .default('User')
@@ -418,7 +413,9 @@ interface OptionalSessionPersistence {
 }
 
 interface OptionalSessionQuery {
-  listSessions?(): Promise<readonly { readonly id: SessionId; readonly header: Session['header'] }[]>
+  listSessions?(): Promise<
+    readonly { readonly id?: SessionId; readonly header: Session['header'] }[]
+  >
   observeSession?(id: SessionId): Promise<{
     readonly header: Session['header']
     readonly events: readonly SessionEvent[]
@@ -455,6 +452,25 @@ interface InternalGroupRecord {
   readonly groupId: string
   state: GroupSessionLoadState
   persisted: boolean
+  /** Monotonic persistence source generation that produced this cold `indexed` record. */
+  indexedSourceGeneration?: number
+  /**
+   * Monotonic persistence source generation at which the primary `sessionPersistence` service
+   * directly verified this session as a group chat (never set from `list()` alone or `sessionQuery` fallback).
+   */
+  persistedVerifiedAtGeneration?: number
+  /**
+   * True when this cold/live record originated from durable primary `sessionPersistence` (or local creation),
+   * distinct from `persistedVerifiedAtGeneration` so revoking verification on a revision bump never
+   * misclassifies a primary room as a query-only fallback (`R5-P1-02`).
+   */
+  indexedFromPrimary?: boolean
+  /**
+   * True when primary persistence explicitly proved (`not_group`) that disk no longer owns this `groupId`
+   * (e.g., same-source log replaced with a different group), preventing `session/disposed` from reviving
+   * a stale `indexed` ghost (`R5-P1-02`).
+   */
+  diskOwnershipRevoked?: boolean
   title: string
   topic: string
   memberAgentIds: string[]
@@ -472,7 +488,6 @@ interface InternalGroupRecord {
   readonly humanSpeakerByMessageId: Map<string, string>
 }
 
-const MAX_TOPIC_LENGTH = 200
 const DEFAULT_MESSAGES_LIMIT = 50
 const MAX_MESSAGES_LIMIT = 200
 const VALID_MEMORY_MODES = new Set<GroupMemoryMode>(['readonly', 'incognito'])
@@ -485,15 +500,7 @@ function assertValidTopic(raw: unknown): string {
       400,
     )
   }
-  const trimmed = raw.trim()
-  if (trimmed.length > MAX_TOPIC_LENGTH) {
-    throw new GroupChatError(
-      `Invalid "topic": must be at most ${String(MAX_TOPIC_LENGTH)} characters.`,
-      'APSIS_GROUP_BAD_REQUEST',
-      400,
-    )
-  }
-  return trimmed
+  return raw.trim()
 }
 
 function assertOptionalBoolean(raw: unknown, fieldName: string): boolean | undefined {
@@ -783,11 +790,28 @@ export function apply(ctx: Context, config: Config = {}): void {
   const nonGroupSessionIds = new Set<string>()
   /** Persisted revision cache to avoid re-reading unchanged cold JSONL logs. */
   const persistedScannedRevisions = new Map<string, string>()
+  /** Revisions explicitly confirmed by primary `sessionPersistence` to be non-group sessions (`R5-P1-05`). */
+  const primaryVerifiedNonGroupRevisions = new Map<string, string>()
   /** Sessions created via `createGroupSession()` whose write handles belong to this plugin. */
   const ownedPersistenceSessions = new Set<string>()
-  /** Owned persistence handles for standalone `createGroupSession()` sessions without a `ReactLoopAgent`. */
-  const ownedPersistenceHandles = new Map<string, OptionalSessionHandle>()
-  const pendingPersistenceInit = new Map<string, Promise<void>>()
+  interface OwnedPersistenceHandleEntry {
+    readonly handle: OptionalSessionHandle
+    readonly sourceGen: number
+    readonly session?: Session
+  }
+  interface PendingPersistenceInitEntry {
+    readonly promise: Promise<void>
+    readonly sourceGen: number
+    readonly session?: Session
+  }
+  interface RoomLifecycleDisposerEntry {
+    readonly dispose: () => Promise<void> | void
+    readonly sourceGen: number
+    readonly session?: Session
+  }
+  /** Owned persistence handles bound to sourceGen & exact `Session` (`R5-P0-01`). */
+  const ownedPersistenceHandles = new Map<string, OwnedPersistenceHandleEntry>()
+  const pendingPersistenceInit = new Map<string, PendingPersistenceInitEntry>()
   /** Initial persistence creation error awaiting consumption by the first turn attempt (`P3R3-P1-01`). */
   const unreportedPersistenceError = new Map<string, unknown>()
   /** First-class DSH `Agent` instances registered for `createGroupSession()` rooms (`P3R2-P1-01`). */
@@ -838,6 +862,21 @@ export function apply(ctx: Context, config: Config = {}): void {
   const failedInitGroupErrors = new Map<string, unknown>()
   /** Cached image-modality support per `provider\0model` for mixed-roster admission (`P3R3-P2-03`). */
   const modelVisionSupportCache = new Map<string, boolean>()
+  /** Cached model context window (tokens, or `null` if model metadata omitted it) per `provider\0model`. */
+  const modelContextWindowCache = new Map<string, number | null>()
+  /** Per-route monotonic revision preventing slow/stale `resolveModelInfo` probes from overwriting fresher cache entries. */
+  const modelInfoCacheRevision = new Map<string, number>()
+  /** Routes whose `resolveModelInfo` recently threw, preventing infinite lazy re-probe loops until config/profile updates. */
+  const failedModelProbeRoutes = new Set<string>()
+  /** Cached token estimate of each member's `SOUL.md` / persona prompt (invalidated on profile updates). */
+  const personaTokensCacheByAgentId = new Map<string, number>()
+  /** Bounded cache of expanded `FileBlock` token estimates so snapshots avoid repeated filesystem reads. */
+  const fileBlockTokenCache = new Map<string, number>()
+  /** Last observed per-room, per-member projected system prompt token count (used for composer context gauge). */
+  const lastObservedSystemTokensBySessionId = new Map<
+    string,
+    Map<string, { readonly tokens: number; readonly topicSnapshot: string }>
+  >()
   /** In-flight vision capability probe & monotonic revision per group session (`P3R4-P2-03`). */
   const pendingVisionProbes = new Map<string, Promise<void>>()
   const visionProbeRevision = new Map<string, number>()
@@ -845,10 +884,16 @@ export function apply(ctx: Context, config: Config = {}): void {
   const pendingWakeOnIdle = new Set<string>()
   const groupPreStepWakeCandidates = new Set<string>()
   const resumingInboxSessions = new Set<string>()
-  /** In-flight cold room activations (`open_group`) deduplicated by session ID. */
-  const pendingRoomOpens = new Map<string, Promise<GroupSessionView>>()
-  /** Abort controllers for in-flight cold room activations so `delete_group` / shutdown breaks waits immediately (`R2-P2-01`). */
-  const pendingRoomOpenAborts = new Map<string, AbortController>()
+  interface PendingRoomOpenEntry {
+    readonly source: unknown
+    readonly generation: number
+    readonly promise: Promise<GroupSessionView>
+    readonly abortController: AbortController
+  }
+  /** Latest in-flight cold room activation (`open_group`) per session ID, source- & generation-scoped (`R2-P0-01`). */
+  const pendingRoomOpens = new Map<string, PendingRoomOpenEntry>()
+  /** All currently in-flight cold room activations per session ID (including superseded stale-source attempts). */
+  const activeRoomOpensBySession = new Map<string, Set<PendingRoomOpenEntry>>()
   /** Last observed `agent/error` on external `ReactLoopAgent` rooms so pre-claim retry failures propagate real errors (`R2-P2-04`). */
   const lastExternalAgentErrors = new Map<string, unknown>()
   const getShutdownDrainTimeoutMs = (): number => {
@@ -904,18 +949,91 @@ export function apply(ctx: Context, config: Config = {}): void {
       return false
     }
   }
-  /** Per-room composite Cordis lifecycle disposers for clean single-room teardown on `delete_group`. */
-  const roomLifecycleDisposers = new Map<string, () => Promise<void> | void>()
-  /** Captured teardown disposers for natively created/resumed external agents (e.g., DSH `ReactLoopAgent`, `P1-01`). */
-  const capturedExternalAgentDisposers = new Map<string, () => Promise<void> | void>()
-  /** Captured `agents.enter` detachers for externally entered agents (`P1-01`). */
-  const capturedExternalAgentDetachers = new Map<string, () => void>()
-  /** Captured `sessions.enter` detachers for externally entered sessions (`P1-01`). */
-  const capturedExternalSessionDetachers = new Map<string, () => void>()
+  /** Per-room composite Cordis lifecycle disposers bound to sourceGen & exact `Session` (`R5-P0-01`). */
+  const roomLifecycleDisposers = new Map<string, RoomLifecycleDisposerEntry>()
+  /** Captured teardown disposers bound to exact external agent objects (`P1-01`, `R4-P0-02`). */
+  const capturedExternalAgentDisposers = new Map<
+    string,
+    { readonly agent: object; readonly dispose: () => Promise<void> | void }
+  >()
+  /** Captured `agents.enter` detachers bound to exact external agent objects (`P1-01`, `R4-P0-02`). */
+  const capturedExternalAgentDetachers = new Map<
+    string,
+    { readonly agent: object; readonly detach: () => void }
+  >()
+  /** Captured `sessions.enter` detachers bound to exact external session objects (`P1-01`, `R4-P0-02`). */
+  const capturedExternalSessionDetachers = new Map<
+    string,
+    { readonly session: object; readonly detach: () => void }
+  >()
+  /**
+   * Ref-counted per-SID lifecycle observers (`R5-P0-04`, `R5-P1-01`, `R5-P2-03`):
+   * Tracks `sessionCreatedSeq` and `recordVersion` ONLY while at least one async read, scan,
+   * attachment fetch, or delete is actively observing `sid`, guaranteeing zero unbounded growth
+   * when ordinary/subagent sessions come and go!
+   */
+  interface SessionLifecycleWatchEntry {
+    refs: number
+    sessionCreatedSeq: number
+    recordVersion: number
+  }
+  const watchedSessionLifecycles = new Map<string, SessionLifecycleWatchEntry>()
+  const watchSessionLifecycle = (
+    sid: string,
+  ): {
+    readonly getSessionCreatedSeq: () => number
+    readonly getRecordVersion: () => number
+    readonly release: () => void
+  } => {
+    let entry = watchedSessionLifecycles.get(sid)
+    if (!entry) {
+      entry = { refs: 0, sessionCreatedSeq: 0, recordVersion: 0 }
+      watchedSessionLifecycles.set(sid, entry)
+    }
+    entry.refs += 1
+    let released = false
+    const captured = entry
+    return {
+      getSessionCreatedSeq: () => captured.sessionCreatedSeq,
+      getRecordVersion: () => captured.recordVersion,
+      release: () => {
+        if (released) return
+        released = true
+        captured.refs -= 1
+        if (captured.refs <= 0 && watchedSessionLifecycles.get(sid) === captured) {
+          watchedSessionLifecycles.delete(sid)
+        }
+      },
+    }
+  }
+  const bumpSessionCreatedSeq = (sid: string): void => {
+    const entry = watchedSessionLifecycles.get(sid)
+    if (entry) {
+      entry.sessionCreatedSeq += 1
+    }
+  }
+  const bumpRoomRecordVersion = (sid: string): void => {
+    const entry = watchedSessionLifecycles.get(sid)
+    if (entry) {
+      entry.recordVersion += 1
+    }
+  }
   /** Optional `@apsis-ai/memory` session disposer registrations for owned rooms. */
   const memorySessionDisposers = new Map<string, () => void>()
-  /** Rooms currently undergoing `delete_group` so `session/disposed` & index scans never leave stale `indexed` ghosts. */
-  const deletingSessionIds = new Set<string>()
+  /** Exact live `Session` object instances verified to contain a `plugin:apsis-group-chat/session` envelope -> `groupId` (`R3-P0-01`). */
+  const verifiedGroupSessionObjects = new WeakMap<Session, string>()
+  /** Exact live `Session` object instances already verified to lack a group envelope (O(1) negative cache, `G-P2-03` + `R3-P0-01`). */
+  const verifiedNonGroupSessionObjects = new WeakSet<Session>()
+  /** Maps `sid -> persistenceSourceGeneration` currently executing `delete_group` so cross-source switches never block new-source scans (`R3-P1-01`). */
+  const deletingSessionSourceGen = new Map<string, number>()
+  interface PendingRoomDeleteEntry {
+    readonly sourceIdentity: unknown
+    readonly sourceGen: number
+    readonly targetSession?: Session
+    readonly promise: Promise<DeleteGroupSessionResult>
+  }
+  /** Per-SID mutual exclusion / same-source coalescing for concurrent `deleteGroupSession` calls (`R3-P1-04`). */
+  const pendingRoomDeletes = new Map<string, PendingRoomDeleteEntry>()
   /** Monotonic per-session deletion generation guard so outstanding async cold reads/sends never resurrect or target deleted rooms (`P1-03`). */
   const sessionDeleteGeneration = new Map<string, number>()
   /** Rooms currently running manual `compact_group` (mutual exclusion with concurrent compactions & turns). */
@@ -932,8 +1050,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionDeleteGeneration.set(sid, next)
     return next
   }
-  const isDeletedOrDeleting = (sid: string, expectedGen: number): boolean =>
-    disposed || deletingSessionIds.has(sid) || getDeleteGeneration(sid) !== expectedGen
+  const isDeletingInActiveSource = (
+    sid: string,
+    sourceGen: number = persistenceSourceGeneration,
+  ): boolean => deletingSessionSourceGen.get(sid) === sourceGen
+  const isDeletedOrDeleting = (
+    sid: string,
+    expectedGen: number,
+    expectedSourceGen: number = persistenceSourceGeneration,
+  ): boolean =>
+    disposed ||
+    isDeletingInActiveSource(sid, expectedSourceGen) ||
+    getDeleteGeneration(sid) !== expectedGen
 
   // Capture real `AgentHandle.dispose()` & `sessions.enter()` teardown closures for natively resumed/created
   // rooms so `delete_group` can cleanly release `agent.scope`, close JSONL write handles, and vacate BOTH
@@ -964,7 +1092,10 @@ export function apply(ctx: Context, config: Config = {}): void {
               if (hookActive && handle?.agent?.id && typeof handle.dispose === 'function') {
                 const sid = String(handle.agent.id).trim().replace(/^s_/, '')
                 if (sid) {
-                  capturedExternalAgentDisposers.set(sid, () => handle.dispose!())
+                  capturedExternalAgentDisposers.set(sid, {
+                    agent: handle.agent,
+                    dispose: () => handle.dispose!(),
+                  })
                 }
               }
               return handle
@@ -979,7 +1110,10 @@ export function apply(ctx: Context, config: Config = {}): void {
               if (hookActive && handle?.agent?.id && typeof handle.dispose === 'function') {
                 const sid = String(handle.agent.id).trim().replace(/^s_/, '')
                 if (sid) {
-                  capturedExternalAgentDisposers.set(sid, () => handle.dispose!())
+                  capturedExternalAgentDisposers.set(sid, {
+                    agent: handle.agent,
+                    dispose: () => handle.dispose!(),
+                  })
                 }
               }
               return handle
@@ -995,8 +1129,9 @@ export function apply(ctx: Context, config: Config = {}): void {
                 | undefined
               if (hookActive && agent?.id && typeof disposer === 'function') {
                 const sid = String(agent.id).trim().replace(/^s_/, '')
-                if (sid && !capturedExternalAgentDisposers.has(sid)) {
-                  capturedExternalAgentDisposers.set(sid, disposer)
+                const existing = sid ? capturedExternalAgentDisposers.get(sid) : undefined
+                if (sid && (!existing || existing.agent !== agent)) {
+                  capturedExternalAgentDisposers.set(sid, { agent, dispose: disposer })
                 }
               }
               return disposer!
@@ -1011,7 +1146,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               if (hookActive && agent?.id && typeof detach === 'function') {
                 const sid = String(agent.id).trim().replace(/^s_/, '')
                 if (sid) {
-                  capturedExternalAgentDetachers.set(sid, detach)
+                  capturedExternalAgentDetachers.set(sid, { agent, detach })
                 }
               }
               return detach
@@ -1044,7 +1179,8 @@ export function apply(ctx: Context, config: Config = {}): void {
               if (hookActive && session?.id && typeof detach === 'function') {
                 const sid = String(session.id).trim().replace(/^s_/, '')
                 if (sid) {
-                  capturedExternalSessionDetachers.set(sid, detach)
+                  bumpSessionCreatedSeq(sid)
+                  capturedExternalSessionDetachers.set(sid, { session, detach })
                 }
               }
               return detach
@@ -1073,10 +1209,66 @@ export function apply(ctx: Context, config: Config = {}): void {
   let webBridge: GroupChatWebBridgeHandle | undefined
   let unregisterStreamTopic: (() => void) | undefined
   let unsubscribeProfiles: (() => void) | undefined
-  let activeIndexScan: Promise<void> | null = null
-  let rescanPersistedRequested = false
+  interface ActivePersistedIndexScan {
+    readonly scanId: number
+    readonly generation: number
+    readonly source: unknown
+    readonly queryGeneration: number
+    usedQueryFallback: boolean
+    readonly promise: Promise<void>
+  }
+  let activeIndexScan: ActivePersistedIndexScan | null = null
+  let nextScanId = 1
+  let rescanRequestedGeneration = -1
+  let activePersistenceSourceIdentity: unknown = undefined
+  let persistenceSourceGeneration = 0
+  let activeSessionQueryIdentity: unknown = undefined
+  let sessionQueryGeneration = 0
   let persistedIndexReady = false
   let indexedPersistenceSource: unknown = undefined
+  let indexedPersistenceGeneration = -1
+  let lastEmittedIndexReady: boolean | undefined = undefined
+  let lastEmittedPersistenceConnected: boolean | undefined = undefined
+  const sourceChangedWaiters = new Set<() => void>()
+
+  // R4-P1-02: Never clear `sourceChangedWaiters` wholesale before checking each waiter's
+  // `isSuperseded()` predicate; each settled waiter removes itself inside `done()`.
+  const notifySourceChanged = (): void => {
+    if (sourceChangedWaiters.size === 0) return
+    const waiters = [...sourceChangedWaiters]
+    for (const wake of waiters) {
+      wake()
+    }
+  }
+
+  const waitScanOrSourceChange = (
+    scan: ActivePersistedIndexScan,
+    expectedGen: number,
+  ): Promise<void> => {
+    const isSuperseded = (): boolean =>
+      disposed ||
+      persistenceSourceGeneration !== expectedGen ||
+      (scan.usedQueryFallback && sessionQueryGeneration !== scan.queryGeneration)
+    if (isSuperseded()) {
+      return Promise.resolve()
+    }
+    return new Promise<void>(resolveWait => {
+      let settled = false
+      const done = (): void => {
+        if (settled) return
+        settled = true
+        sourceChangedWaiters.delete(onSourceWake)
+        resolveWait()
+      }
+      const onSourceWake = (): void => {
+        if (isSuperseded()) {
+          done()
+        }
+      }
+      sourceChangedWaiters.add(onSourceWake)
+      void scan.promise.then(done, done)
+    })
+  }
 
   const emitRoomEvent = (sid: string, event: GroupRoomStreamEvent): void => {
     if (disposed) return
@@ -1234,12 +1426,144 @@ export function apply(ctx: Context, config: Config = {}): void {
     return String(sessionOrId.id).trim().replace(/^s_/, '')
   }
 
+  /**
+   * Unwrap Cordis 4 `Service` bound proxies to their stable underlying service instance identity.
+   * Cordis returns a fresh Proxy wrapper on every `ctx.get(...)` call for `Service` subclasses, so
+   * raw `===` on returned proxies is always `false` and would pin `indexReady` to `false` forever.
+   */
+  const unwrapServiceIdentity = (svc: unknown): unknown => {
+    if (svc !== null && (typeof svc === 'object' || typeof svc === 'function')) {
+      return (svc as Record<PropertyKey, unknown>)[cordisSymbols.original] ?? svc
+    }
+    return svc
+  }
+
   const getPersistedIndexSource = (): unknown => {
     const persistence = getSessionPersistenceSvc()
-    if (persistence) return persistence
+    if (persistence) return unwrapServiceIdentity(persistence)
     const sessionQuery = getSessionQuerySvc()
-    if (sessionQuery?.listSessions && sessionQuery?.observeSession) return sessionQuery
+    if (sessionQuery?.listSessions && sessionQuery?.observeSession) {
+      return unwrapServiceIdentity(sessionQuery)
+    }
     return undefined
+  }
+
+  const computeVisibleIndexReady = (source: unknown): boolean =>
+    source === undefined
+      ? true
+      : persistedIndexReady &&
+        indexedPersistenceSource === source &&
+        indexedPersistenceGeneration === persistenceSourceGeneration
+
+  /**
+   * Synchronize active persistence source identity and monotonic generation.
+   * Whenever the underlying persistence/query source mounts, swaps, or unmounts:
+   * - Bumps `persistenceSourceGeneration` and wakes any in-flight scan waiters immediately.
+   * - Clears source-scoped revision caches and purges stale cold `indexed` records (keeping live sessions).
+   * - Flags `changed` whenever either the source switched OR externally visible `indexReady` diverged
+   *   from `lastEmittedIndexReady` (so unmounting a failed source still pushes `indexReady: true`).
+   */
+  const syncPersistenceSourceState = (): {
+    readonly source: unknown
+    readonly generation: number
+    readonly queryIdentity: unknown
+    readonly queryGeneration: number
+    readonly changed: boolean
+    readonly visibleIndexReady: boolean
+    readonly persistenceConnected: boolean
+  } => {
+    const currentSource = getPersistedIndexSource()
+    const hasDurablePersistence = getSessionPersistenceSvc() !== undefined
+    const rawQuery = getSessionQuerySvc()
+    const currentQueryIdentity = rawQuery ? unwrapServiceIdentity(rawQuery) : undefined
+    let changed = false
+    let shouldWakeWaiters = false
+    if (currentQueryIdentity !== activeSessionQueryIdentity) {
+      activeSessionQueryIdentity = currentQueryIdentity
+      sessionQueryGeneration += 1
+      shouldWakeWaiters = true
+      // R3-P1-02 & R5-P1-02: Evict ONLY cold `indexed` records that came purely from `sessionQuery`
+      // fallback (`indexedFromPrimary !== true`), NEVER primary-owned rooms whose verification was
+      // temporarily cleared on a revision bump! If any record is evicted, also clear `persistedIndexReady`
+      // so the next scan rebuilds an authoritative catalog instead of publishing a partial dual-true list.
+      let evictedAnyQueryFallback = false
+      for (const [sid, rec] of [...groupsBySessionId.entries()]) {
+        if (rec.state !== 'indexed') continue
+        if (rec.indexedFromPrimary === true || rec.persistedVerifiedAtGeneration !== undefined) {
+          continue
+        }
+        if (getSessionsSvc().get(sid as SessionId)) continue
+        groupsBySessionId.delete(sid)
+        persistedScannedRevisions.delete(sid)
+        nonGroupSessionIds.delete(sid)
+        bumpRoomRecordVersion(sid)
+        evictedAnyQueryFallback = true
+        changed = true
+      }
+      if (evictedAnyQueryFallback || (hasDurablePersistence && activeIndexScan?.usedQueryFallback)) {
+        persistedIndexReady = false
+        indexedPersistenceSource = undefined
+        indexedPersistenceGeneration = -1
+        changed = true
+      }
+    }
+    if (currentSource !== activePersistenceSourceIdentity) {
+      activePersistenceSourceIdentity = currentSource
+      persistenceSourceGeneration += 1
+      persistedIndexReady = false
+      indexedPersistenceSource = undefined
+      indexedPersistenceGeneration = -1
+      persistedScannedRevisions.clear()
+      primaryVerifiedNonGroupRevisions.clear()
+      for (const [sid, rec] of [...groupsBySessionId.entries()]) {
+        if (rec.state !== 'indexed') continue
+        if (getSessionsSvc().get(sid as SessionId)) continue
+        groupsBySessionId.delete(sid)
+        nonGroupSessionIds.delete(sid)
+        bumpRoomRecordVersion(sid)
+      }
+      for (const sid of [...nonGroupSessionIds]) {
+        if (!getSessionsSvc().get(sid as SessionId)) {
+          nonGroupSessionIds.delete(sid)
+        }
+      }
+      // R2-P0-01: Abort superseded in-flight cold room opens from previous persistence sources immediately
+      for (const entries of activeRoomOpensBySession.values()) {
+        for (const entry of entries) {
+          if (entry.generation !== persistenceSourceGeneration && !entry.abortController.signal.aborted) {
+            entry.abortController.abort(
+              toAbortError({ kind: 'disposed' }, 'Session persistence source changed during open'),
+            )
+          }
+        }
+      }
+      changed = true
+      shouldWakeWaiters = true
+    }
+    if (shouldWakeWaiters) {
+      notifySourceChanged()
+    }
+    const visibleIndexReady = computeVisibleIndexReady(currentSource)
+    // R3-P1-01: `persistenceConnected` reflects durable `sessionPersistence` ONLY (never query-only fallback).
+    const persistenceConnected = hasDurablePersistence
+    if (lastEmittedIndexReady !== undefined && lastEmittedIndexReady !== visibleIndexReady) {
+      changed = true
+    }
+    if (
+      lastEmittedPersistenceConnected !== undefined &&
+      lastEmittedPersistenceConnected !== persistenceConnected
+    ) {
+      changed = true
+    }
+    return {
+      source: currentSource,
+      generation: persistenceSourceGeneration,
+      queryIdentity: activeSessionQueryIdentity,
+      queryGeneration: sessionQueryGeneration,
+      changed,
+      visibleIndexReady,
+      persistenceConnected,
+    }
   }
 
   const lookupLiveSession = (sessionOrId: Session | string): Session | undefined => {
@@ -1262,6 +1586,35 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!agents) return undefined
     const clean = sessionId.replace(/^s_/, '')
     return agents.get(clean as SessionId)
+  }
+
+  /**
+   * R4-P0-01: Any public API accepting `Session | string` must preserve exact `Session` object
+   * identity before normalizing to a string SID so a stale/detached `Session` from an unmounted
+   * source can never read, open, retry, stop, or delete a different room sharing the same SID.
+   */
+  const assertLiveSessionHandleMatches = (
+    sessionOrId: Session | string,
+    sid: string,
+  ): { readonly session: Session; readonly rec: InternalGroupRecord } | undefined => {
+    if (typeof sessionOrId === 'string') return undefined
+    const live = lookupLiveSession(sessionOrId)
+    if (live !== sessionOrId) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    const rec = ensureGroupRecord(sessionOrId)
+    if (!rec) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    return { session: sessionOrId, rec }
   }
 
   /**
@@ -1339,21 +1692,35 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!persistence) return Promise.resolve()
     const sid = normalizeSessionId(session)
     const currentRec = groupsBySessionId.get(sid)
-    if (ownedPersistenceHandles.has(sid) && (currentRec === undefined || currentRec.persisted)) {
+    const existingHandleEntry = ownedPersistenceHandles.get(sid)
+    if (
+      existingHandleEntry &&
+      existingHandleEntry.session === session &&
+      (currentRec === undefined || currentRec.persisted)
+    ) {
       return Promise.resolve()
     }
     const existingPending = pendingPersistenceInit.get(sid)
-    if (existingPending) return existingPending
+    if (existingPending && existingPending.session === session) return existingPending.promise
 
     unreportedPersistenceError.delete(sid)
+    const attachSourceSync = syncPersistenceSourceState()
+    const attachSource = attachSourceSync.source
+    const attachSourceGen = attachSourceSync.generation
+    const isAttachSourceStillActive = (): boolean =>
+      !disposed &&
+      persistenceSourceGeneration === attachSourceGen &&
+      getPersistedIndexSource() === attachSource &&
+      lookupLiveSession(session) === session
     let initPromise!: Promise<void>
+    let initEntry!: PendingPersistenceInitEntry
     initPromise = (async () => {
       let handle: OptionalSessionHandle | null = null
       let materialized = false
       try {
-        const existingHandle = ownedPersistenceHandles.get(sid)
-        if (existingHandle) {
-          handle = existingHandle
+        const curHandleEntry = ownedPersistenceHandles.get(sid)
+        if (curHandleEntry && curHandleEntry.session === session && curHandleEntry.sourceGen === attachSourceGen) {
+          handle = curHandleEntry.handle
           materialized = true
           await handle.flush()
         } else {
@@ -1368,13 +1735,23 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           await handle.flush()
           materialized = true
-          ownedPersistenceHandles.set(sid, handle)
+          if (!isAttachSourceStillActive()) {
+            await handle.close().catch(() => {})
+            handle = null
+            return
+          }
+          ownedPersistenceHandles.set(sid, { handle, sourceGen: attachSourceGen, session })
         }
         // Only mark the room persisted AFTER initial seed history & flush commit durably (`P3R4-P1-01`).
         unreportedPersistenceError.delete(sid)
-        const existingRec = groupsBySessionId.get(sid)
-        if (existingRec) {
-          existingRec.persisted = true
+        if (isAttachSourceStillActive()) {
+          const existingRec = groupsBySessionId.get(sid)
+          if (existingRec && verifiedGroupSessionObjects.get(session) === existingRec.groupId) {
+            existingRec.persisted = true
+            existingRec.indexedFromPrimary = true
+            existingRec.indexedSourceGeneration = attachSourceGen
+            existingRec.persistedVerifiedAtGeneration = attachSourceGen
+          }
         }
       } catch (err) {
         const nameStr = err instanceof Error ? err.name : ''
@@ -1384,22 +1761,35 @@ export function apply(ctx: Context, config: Config = {}): void {
           nameStr === 'SessionAlreadyOwnedError'
         ) {
           unreportedPersistenceError.delete(sid)
-          const existingRec = groupsBySessionId.get(sid)
-          if (existingRec) existingRec.persisted = true
+          if (isAttachSourceStillActive()) {
+            const existingRec = groupsBySessionId.get(sid)
+            if (existingRec && verifiedGroupSessionObjects.get(session) === existingRec.groupId) {
+              existingRec.persisted = true
+              existingRec.indexedFromPrimary = true
+              existingRec.indexedSourceGeneration = attachSourceGen
+            }
+          }
           return
         }
         if (handle !== null && !materialized) {
           // Release unmaterialized writer claim so subsequent retry creates cleanly from seq 0
           // instead of stranding a cursor=0 writer that fails contiguity on later events (`P3R4-P1-01`).
           await handle.close().catch(() => {})
-        } else if (handle !== null && materialized && !ownedPersistenceHandles.has(sid)) {
-          ownedPersistenceHandles.set(sid, handle)
+        } else if (
+          handle !== null &&
+          materialized &&
+          isAttachSourceStillActive() &&
+          !ownedPersistenceHandles.has(sid)
+        ) {
+          ownedPersistenceHandles.set(sid, { handle, sourceGen: attachSourceGen, session })
+        } else if (handle !== null && !isAttachSourceStillActive()) {
+          await handle.close().catch(() => {})
         }
         unreportedPersistenceError.set(sid, err)
         reportError('group-chat:persistence-create', err)
         throw err
       } finally {
-        if (pendingPersistenceInit.get(sid) === initPromise) {
+        if (pendingPersistenceInit.get(sid) === initEntry) {
           pendingPersistenceInit.delete(sid)
         }
       }
@@ -1407,7 +1797,8 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     // Prevent unhandled rejections when callers trigger persistence creation in the background
     initPromise.catch(() => {})
-    pendingPersistenceInit.set(sid, initPromise)
+    initEntry = { promise: initPromise, sourceGen: attachSourceGen, session }
+    pendingPersistenceInit.set(sid, initEntry)
     return initPromise
   }
 
@@ -1421,7 +1812,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const pendingInit = pendingPersistenceInit.get(sid)
     if (pendingInit) {
       try {
-        await waitWithAbort(pendingInit, signal)
+        await waitWithAbort(pendingInit.promise, signal)
       } catch (err) {
         if (!signal?.aborted) {
           unreportedPersistenceError.delete(sid)
@@ -1460,8 +1851,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (disposed) return
     const sid = normalizeSessionId(session)
     const pendingInit = pendingPersistenceInit.get(sid)
-    if (pendingInit) {
-      await pendingInit.catch(() => {})
+    if (pendingInit && pendingInit.session === session) {
+      await pendingInit.promise.catch(() => {})
     }
     if (disposed) return
     const store = (
@@ -1476,6 +1867,9 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const emitChange = (): void => {
     if (disposed) return
+    syncPersistenceSourceState()
+    lastEmittedIndexReady = computeVisibleIndexReady(activePersistenceSourceIdentity)
+    lastEmittedPersistenceConnected = getSessionPersistenceSvc() !== undefined
     revision += 1
     getCoreInfra()?.publishStreamTopic('groups')
     if (listeners.size > 0) {
@@ -1847,13 +2241,18 @@ export function apply(ctx: Context, config: Config = {}): void {
   const hydrateGroupFromSession = (session: Session): InternalGroupRecord | undefined => {
     if (disposed) return undefined
     const sid = normalizeSessionId(session)
-    if (!sid || deletingSessionIds.has(sid)) return undefined
+    if (!sid || isDeletingInActiveSource(sid)) return undefined
     // R5-A-P2-01: Refuse hydrating a stale/detached `Session` reference no longer live in `SessionStore`.
     if (lookupLiveSession(session) !== session) {
       return undefined
     }
     if (session.header.origin === 'subagent') {
       nonGroupSessionIds.add(sid)
+      verifiedGroupSessionObjects.delete(session)
+      verifiedNonGroupSessionObjects.add(session)
+      groupsBySessionId.delete(sid)
+      persistedScannedRevisions.delete(sid)
+      bumpRoomRecordVersion(sid)
       return undefined
     }
     const events = readSessionEventsSafe(session)
@@ -1863,14 +2262,45 @@ export function apply(ctx: Context, config: Config = {}): void {
       session.header.createdAt,
       events,
       'loaded',
-      Boolean(prev?.persisted || ownedPersistenceHandles.has(sid)),
+      Boolean(prev?.persisted || ownedPersistenceHandles.get(sid)?.session === session),
     )
     if (!built) {
+      // R3-P0-01 & R4-P2-01: A live non-group `Session` MUST immediately evict any stale cold/cached
+      // group record sharing the same SID AND unconditionally invalidate its cached scan revision so
+      // once the ordinary session exits, a persisted cold group sharing that SID re-indexes cleanly!
       nonGroupSessionIds.add(sid)
+      verifiedGroupSessionObjects.delete(session)
+      verifiedNonGroupSessionObjects.add(session)
+      groupsBySessionId.delete(sid)
+      persistedScannedRevisions.delete(sid)
+      bumpRoomRecordVersion(sid)
       return undefined
     }
+    if (prev && prev.groupId === built.groupId) {
+      if (prev.indexedSourceGeneration !== undefined) {
+        built.indexedSourceGeneration = prev.indexedSourceGeneration
+      } else if (built.persisted) {
+        built.indexedSourceGeneration = syncPersistenceSourceState().generation
+      }
+      if (prev.persistedVerifiedAtGeneration !== undefined) {
+        built.persistedVerifiedAtGeneration = prev.persistedVerifiedAtGeneration
+      }
+      if (prev.indexedFromPrimary === true) {
+        built.indexedFromPrimary = true
+      }
+      if (prev.diskOwnershipRevoked === true) {
+        built.diskOwnershipRevoked = true
+      }
+    } else if (built.persisted) {
+      built.indexedSourceGeneration = syncPersistenceSourceState().generation
+      built.indexedFromPrimary = true
+    }
+    verifiedNonGroupSessionObjects.delete(session)
+    verifiedGroupSessionObjects.set(session, built.groupId)
     nonGroupSessionIds.delete(sid)
+    primaryVerifiedNonGroupRevisions.delete(sid)
     groupsBySessionId.set(sid, built)
+    bumpRoomRecordVersion(sid)
     return built
   }
 
@@ -1881,111 +2311,274 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (typeof sessionOrId !== 'string') {
       // R5-A-P2-01: A caller passing a `Session` handle must still hold the live `SessionStore`
       // instance and not target a room currently being deleted.
-      if (deletingSessionIds.has(sid) || lookupLiveSession(sessionOrId) !== sessionOrId) {
+      if (isDeletingInActiveSource(sid) || lookupLiveSession(sessionOrId) !== sessionOrId) {
         return undefined
       }
     }
+    // R3-P0-01: Whenever a live `Session` exists in `SessionStore`, it is authoritative over any
+    // stale cold `indexed` cache! Never fall back to `?? cached` if the live session lacks a group envelope.
+    const live = lookupLiveSession(sessionOrId)
+    if (live) {
+      const cached = groupsBySessionId.get(sid)
+      if (!cached && verifiedNonGroupSessionObjects.has(live)) {
+        return undefined
+      }
+      const verifiedGroupId = verifiedGroupSessionObjects.get(live)
+      if (
+        cached &&
+        cached.state === 'loaded' &&
+        verifiedGroupId !== undefined &&
+        verifiedGroupId === cached.groupId
+      ) {
+        return cached
+      }
+      return hydrateGroupFromSession(live)
+    }
     const cached = groupsBySessionId.get(sid)
     if (cached) {
-      // Upgrade indexed -> loaded if the live session is now open in memory
-      if (cached.state === 'indexed') {
-        const live = lookupLiveSession(sessionOrId)
-        if (live) {
-          return hydrateGroupFromSession(live) ?? cached
-        }
-      }
       return cached
     }
-    if (deletingSessionIds.has(sid) || nonGroupSessionIds.has(sid)) {
+    if (isDeletingInActiveSource(sid) || nonGroupSessionIds.has(sid)) {
       return undefined
     }
-    const session = lookupLiveSession(sessionOrId)
-    if (!session) return undefined
-    return hydrateGroupFromSession(session)
+    return undefined
   }
 
   /**
    * Scan durable persistence / sessionQuery for persisted group sessions so restarting the Host
    * immediately restores the sidebar group list with `state: 'indexed'` (`G-P1-04`), and prune
    * stale `indexed` entries whose persisted session logs have been deleted (`P3R2-P2-01`).
+   * Strictly generation-isolated per persistence source so stale/swapped sources can never
+   * write, cache, or prune across a source switch.
    */
-  const refreshPersistedGroupIndex = async (): Promise<void> => {
-    if (disposed) return
-    if (activeIndexScan) {
-      rescanPersistedRequested = true
-      await activeIndexScan
-      if (!disposed && rescanPersistedRequested) {
-        rescanPersistedRequested = false
-        await refreshPersistedGroupIndex()
-      }
-      return
-    }
+  const startPersistedIndexScan = (
+    scanGen: number,
+    scanSource: unknown,
+  ): ActivePersistedIndexScan => {
+    const scanId = nextScanId++
+    const scanQueryGen = syncPersistenceSourceState().queryGeneration
+    let scanEntry!: ActivePersistedIndexScan
+    const isStaleScan = (): boolean =>
+      disposed ||
+      persistenceSourceGeneration !== scanGen ||
+      getPersistedIndexSource() !== scanSource ||
+      (scanEntry?.usedQueryFallback === true && sessionQueryGeneration !== scanQueryGen)
 
-    const scan = (async () => {
+    const promise = (async () => {
       const persistence = getSessionPersistenceSvc()
       const sessionQuery = getSessionQuerySvc()
-      const scanSource = getPersistedIndexSource()
-      if (!scanSource) return
+      if (isStaleScan()) return
 
       let changed = false
       let listCompleted = false
+      let hadAnyUnverifiedReadFailure = false
+      let needsFollowupRescan = false
       const seenPersistedIds = new Set<string>()
+      // R4-P1-05 & R5-P1-01: Stage cold indexed updates with per-SID `(deleteGen, liveEpoch, recordVer)`
+      // snapshots captured BEFORE each async read so committing a finished scan NEVER resurrects a
+      // deleted room, overwrites a live title edit, or writes back a revision invalidated by a live shadow!
+      interface StagedScanProof {
+        readonly genBefore: number
+        readonly liveEpochBefore: number
+        readonly recordVerBefore: number
+      }
+      const scanWatchers = new Map<string, ReturnType<typeof watchSessionLifecycle>>()
+      const ensureScanWatcher = (sid: string): ReturnType<typeof watchSessionLifecycle> => {
+        let w = scanWatchers.get(sid)
+        if (!w) {
+          w = watchSessionLifecycle(sid)
+          scanWatchers.set(sid, w)
+        }
+        return w
+      }
+      const isProofUnchanged = (sid: string, proof: StagedScanProof): boolean => {
+        const w = scanWatchers.get(sid)
+        if (!w) return false
+        return (
+          getDeleteGeneration(sid) === proof.genBefore &&
+          w.getSessionCreatedSeq() === proof.liveEpochBefore &&
+          w.getRecordVersion() === proof.recordVerBefore
+        )
+      }
+      const stagedIndexedUpserts = new Map<
+        string,
+        { readonly rec: InternalGroupRecord; readonly proof: StagedScanProof }
+      >()
+      const stagedIndexedDeletes = new Map<string, StagedScanProof>()
+      const stagedRevisionSets = new Map<
+        string,
+        { readonly rev: string; readonly proof: StagedScanProof }
+      >()
+      const stagedRevisionDeletes = new Set<string>()
+      const stagedPrimaryNonGroupRevs = new Map<
+        string,
+        { readonly rev: string; readonly proof: StagedScanProof }
+      >()
+      const stagedPrimaryNonGroupClears = new Set<string>()
+      const markUnverifiedReadFailure = (): void => {
+        hadAnyUnverifiedReadFailure = true
+        if (
+          !isStaleScan() &&
+          (persistedIndexReady ||
+            indexedPersistenceSource !== undefined ||
+            indexedPersistenceGeneration !== -1)
+        ) {
+          persistedIndexReady = false
+          indexedPersistenceSource = undefined
+          indexedPersistenceGeneration = -1
+          changed = true
+          if (!disposed) {
+            emitChange()
+          }
+        }
+      }
       try {
-        if (persistence) {
+        if (persistence && unwrapServiceIdentity(persistence) === scanSource) {
           const snaps = await persistence.list()
+          if (isStaleScan()) return
           listCompleted = true
           for (const snap of snaps) {
-            if (disposed) return
+            if (isStaleScan()) return
             const sid = String(snap.header.id).trim().replace(/^s_/, '')
-            if (!sid || deletingSessionIds.has(sid)) continue
+            if (!sid) continue
+            // R4-P1-06: Never treat an uncommitted in-flight delete as already purged during a concurrent scan;
+            // keep it in `seenPersistedIds` so snapshots stay consistent until delete actually commits.
+            if (isDeletingInActiveSource(sid, scanGen)) {
+              seenPersistedIds.add(sid)
+              continue
+            }
             seenPersistedIds.add(sid)
-            if (snap.header.origin === 'subagent') continue
-
-            const live = getSessionsSvc().get(snap.header.id)
-            const existing = groupsBySessionId.get(sid)
-            if (live && existing?.state === 'loaded') {
-              existing.persisted = true
+            if (snap.header.origin === 'subagent') {
+              const w = ensureScanWatcher(sid)
+              const proof: StagedScanProof = {
+                genBefore: getDeleteGeneration(sid),
+                liveEpochBefore: w.getSessionCreatedSeq(),
+                recordVerBefore: w.getRecordVersion(),
+              }
+              stagedPrimaryNonGroupRevs.set(sid, {
+                rev: snap.revision === undefined ? '' : String(snap.revision),
+                proof,
+              })
+              stagedPrimaryNonGroupClears.delete(sid)
+              const existingSub = groupsBySessionId.get(sid)
+              if (existingSub?.state === 'indexed' && !getSessionsSvc().get(snap.header.id)) {
+                stagedIndexedDeletes.set(sid, proof)
+                stagedIndexedUpserts.delete(sid)
+                stagedRevisionDeletes.add(sid)
+                stagedRevisionSets.delete(sid)
+              }
               continue
             }
 
             const revKey = snap.revision === undefined ? '' : String(snap.revision)
+            const live = getSessionsSvc().get(snap.header.id)
+            if (live) {
+              // R3-P0-01 & R5-P1-02: Live session is authoritative! If it's a non-group single chat, evict any
+              // stale cold group record immediately; if it's a live group, invalidate its previous
+              // persisted verification whenever the disk revision changed (WITHOUT clearing `indexedFromPrimary`!).
+              const hadCached = groupsBySessionId.has(sid)
+              const liveRec = ensureGroupRecord(live)
+              if (!liveRec) {
+                if (hadCached) changed = true
+                continue
+              }
+              if (revKey && persistedScannedRevisions.get(sid) === revKey) {
+                if (liveRec.persistedVerifiedAtGeneration === scanGen) {
+                  liveRec.persisted = true
+                  liveRec.indexedFromPrimary = true
+                }
+              } else {
+                liveRec.persistedVerifiedAtGeneration = undefined
+                persistedScannedRevisions.delete(sid)
+              }
+              continue
+            }
+
             if (revKey && persistedScannedRevisions.get(sid) === revKey) {
               continue
             }
 
+            const w = ensureScanWatcher(sid)
             const genBefore = getDeleteGeneration(sid)
+            const proof: StagedScanProof = {
+              genBefore,
+              liveEpochBefore: w.getSessionCreatedSeq(),
+              recordVerBefore: w.getRecordVersion(),
+            }
             let events: readonly SessionEvent[] = []
-            let readOk = false
+            let readSource: 'persistence' | 'query_fallback' | 'none' = 'none'
             let isSubagent = false
+            let primaryReadFailed = false
             try {
               const handle = await persistence.open(snap.header.id, 'read')
               try {
+                if (isStaleScan()) return
                 if (handle.header.origin === 'subagent') {
                   isSubagent = true
-                  nonGroupSessionIds.add(sid)
                 } else {
                   const res = await handle.read(0)
+                  if (isStaleScan()) return
                   events = res.events
-                  readOk = true
+                  readSource = 'persistence'
                 }
               } finally {
                 await handle.close().catch(() => {})
               }
             } catch {
-              // Fallback to sessionQuery observation if direct persistence read failed
-              if (sessionQuery?.observeSession) {
+              if (isStaleScan()) return
+              // R4-P1-05: Record primary read failure BEFORE consulting any query fallback so a
+              // fallback `subagent` classification or subsequent hanging read can NEVER preserve a
+              // stale `indexReady: true` or emit an authoritative empty/partial catalog!
+              primaryReadFailed = true
+              if (!isDeletedOrDeleting(sid, genBefore, scanGen)) {
+                markUnverifiedReadFailure()
+              }
+              // R5-P1-05: If primary persistence already confirmed this SID as non-group, NEVER let
+              // unverified `sessionQuery` fallback resurrect an old group!
+              const primaryAlreadyNonGroup =
+                primaryVerifiedNonGroupRevisions.has(sid) || nonGroupSessionIds.has(sid)
+              const fallbackQuery = getSessionQuerySvc()
+              const fallbackQueryId = fallbackQuery
+                ? unwrapServiceIdentity(fallbackQuery)
+                : undefined
+              const fallbackQueryGen = syncPersistenceSourceState().queryGeneration
+              if (
+                !primaryAlreadyNonGroup &&
+                fallbackQuery?.observeSession &&
+                fallbackQueryId !== undefined &&
+                fallbackQueryGen === scanQueryGen
+              ) {
+                if (scanEntry) scanEntry.usedQueryFallback = true
                 try {
-                  const obs = await sessionQuery.observeSession(snap.header.id)
+                  const obs = await fallbackQuery.observeSession(snap.header.id)
+                  let obsSubagent = false
+                  let obsEvents: readonly SessionEvent[] | null = null
                   try {
-                    if (obs.header.origin === 'subagent') {
-                      isSubagent = true
-                      nonGroupSessionIds.add(sid)
-                    } else {
-                      events = obs.events
-                      readOk = true
+                    if (
+                      !isStaleScan() &&
+                      sessionQueryGeneration === fallbackQueryGen &&
+                      unwrapServiceIdentity(getSessionQuerySvc()) === fallbackQueryId
+                    ) {
+                      if (obs.header.origin === 'subagent') {
+                        obsSubagent = true
+                      } else {
+                        obsEvents = obs.events
+                      }
                     }
                   } finally {
                     obs[Symbol.dispose]?.()
+                  }
+                  if (
+                    !isStaleScan() &&
+                    sessionQueryGeneration === fallbackQueryGen &&
+                    unwrapServiceIdentity(getSessionQuerySvc()) === fallbackQueryId
+                  ) {
+                    if (obsSubagent) {
+                      readSource = 'none'
+                    } else if (obsEvents !== null) {
+                      events = obsEvents
+                      readSource = 'query_fallback'
+                    }
                   }
                 } catch {
                   // Ignore unreadable/corrupt individual session
@@ -1993,54 +2586,168 @@ export function apply(ctx: Context, config: Config = {}): void {
               }
             }
 
-            if (isSubagent || !readOk || isDeletedOrDeleting(sid, genBefore)) continue
-            if (revKey) persistedScannedRevisions.set(sid, revKey)
+            if (isStaleScan()) return
+            if (isSubagent && !primaryReadFailed) {
+              nonGroupSessionIds.add(sid)
+              stagedPrimaryNonGroupRevs.set(sid, { rev: revKey, proof })
+              stagedPrimaryNonGroupClears.delete(sid)
+              stagedRevisionDeletes.add(sid)
+              stagedRevisionSets.delete(sid)
+              const curRec = groupsBySessionId.get(sid)
+              if (curRec?.state === 'indexed' && !getSessionsSvc().get(snap.header.id)) {
+                stagedIndexedDeletes.set(sid, proof)
+                stagedIndexedUpserts.delete(sid)
+              }
+              continue
+            }
+            if (readSource === 'none' || isDeletedOrDeleting(sid, genBefore, scanGen)) {
+              if (readSource === 'none' && !isDeletedOrDeleting(sid, genBefore, scanGen)) {
+                stagedRevisionDeletes.add(sid)
+                stagedRevisionSets.delete(sid)
+                const curRec = groupsBySessionId.get(sid)
+                if (curRec) {
+                  curRec.persistedVerifiedAtGeneration = undefined
+                }
+                markUnverifiedReadFailure()
+              }
+              continue
+            }
+            if (revKey && readSource === 'persistence') {
+              stagedRevisionSets.set(sid, { rev: revKey, proof })
+              stagedRevisionDeletes.delete(sid)
+            } else {
+              stagedRevisionDeletes.add(sid)
+              stagedRevisionSets.delete(sid)
+              if (readSource !== 'persistence') {
+                markUnverifiedReadFailure()
+              }
+            }
+
+            // R2-P1-01 & R3-P0-01: Re-check live session AFTER async open/read/close completes!
+            const liveAfter = getSessionsSvc().get(snap.header.id)
+            if (liveAfter) {
+              const hadCached = groupsBySessionId.has(sid)
+              const liveRec = ensureGroupRecord(liveAfter)
+              if (!liveRec) {
+                stagedRevisionSets.delete(sid)
+                stagedRevisionDeletes.add(sid)
+                if (hadCached) changed = true
+                continue
+              }
+              const diskBuilt =
+                readSource === 'persistence'
+                  ? buildGroupRecordFromEvents(sid, snap.header.createdAt, events, 'indexed', true)
+                  : undefined
+              if (diskBuilt && diskBuilt.groupId === liveRec.groupId) {
+                liveRec.persisted = true
+                liveRec.indexedFromPrimary = true
+                liveRec.indexedSourceGeneration = scanGen
+                liveRec.persistedVerifiedAtGeneration = scanGen
+              } else if (readSource === 'persistence') {
+                liveRec.persistedVerifiedAtGeneration = undefined
+                stagedRevisionDeletes.add(sid)
+                stagedRevisionSets.delete(sid)
+              }
+              nonGroupSessionIds.delete(sid)
+              continue
+            }
 
             const built = buildGroupRecordFromEvents(
               sid,
               snap.header.createdAt,
               events,
-              live ? 'loaded' : 'indexed',
+              'indexed',
               true,
             )
             if (built) {
-              nonGroupSessionIds.delete(sid)
-              groupsBySessionId.set(sid, built)
-              changed = true
+              const existingIndexed = groupsBySessionId.get(sid)
+              if (
+                readSource === 'query_fallback' &&
+                existingIndexed &&
+                existingIndexed.indexedSourceGeneration === scanGen &&
+                existingIndexed.groupId !== built.groupId
+              ) {
+                continue
+              }
+              built.indexedSourceGeneration = scanGen
+              built.indexedFromPrimary = readSource === 'persistence'
+              built.persistedVerifiedAtGeneration =
+                readSource === 'persistence' ? scanGen : undefined
+              stagedIndexedUpserts.set(sid, { rec: built, proof })
+              stagedIndexedDeletes.delete(sid)
+              if (readSource === 'persistence') {
+                stagedPrimaryNonGroupClears.add(sid)
+                stagedPrimaryNonGroupRevs.delete(sid)
+              }
+            } else if (readSource === 'persistence') {
+              stagedPrimaryNonGroupRevs.set(sid, { rev: revKey, proof })
+              stagedPrimaryNonGroupClears.delete(sid)
+              const curRec = groupsBySessionId.get(sid)
+              if (curRec?.state === 'indexed') {
+                stagedIndexedDeletes.set(sid, proof)
+                stagedIndexedUpserts.delete(sid)
+              }
             }
           }
-        } else if (sessionQuery?.listSessions && sessionQuery.observeSession) {
+        } else if (
+          sessionQuery?.listSessions &&
+          sessionQuery.observeSession &&
+          unwrapServiceIdentity(sessionQuery) === scanSource
+        ) {
           const listed = await sessionQuery.listSessions()
+          if (isStaleScan()) return
           listCompleted = true
           for (const item of listed) {
-            if (disposed) return
-            const sid = String(item.id).trim().replace(/^s_/, '')
-            if (!sid || deletingSessionIds.has(sid)) continue
+            if (isStaleScan()) return
+            const rawSessionId = item.id ?? item.header?.id
+            if (!rawSessionId) continue
+            const sid = String(rawSessionId).trim().replace(/^s_/, '')
+            if (!sid) continue
+            if (isDeletingInActiveSource(sid, scanGen)) {
+              seenPersistedIds.add(sid)
+              continue
+            }
             seenPersistedIds.add(sid)
-            if (item.header.origin === 'subagent') continue
-            const existing = groupsBySessionId.get(sid)
-            if (existing?.state === 'loaded') continue
+            if (item.header.origin === 'subagent') {
+              const w = ensureScanWatcher(sid)
+              const proof: StagedScanProof = {
+                genBefore: getDeleteGeneration(sid),
+                liveEpochBefore: w.getSessionCreatedSeq(),
+                recordVerBefore: w.getRecordVersion(),
+              }
+              const existingSub = groupsBySessionId.get(sid)
+              if (existingSub?.state === 'indexed' && !getSessionsSvc().get(rawSessionId)) {
+                stagedIndexedDeletes.set(sid, proof)
+                stagedIndexedUpserts.delete(sid)
+              }
+              continue
+            }
+            const liveBefore = getSessionsSvc().get(rawSessionId)
+            if (liveBefore) {
+              const hadCached = groupsBySessionId.has(sid)
+              const liveRec = ensureGroupRecord(liveBefore)
+              if (!liveRec && hadCached) changed = true
+              continue
+            }
+            const w = ensureScanWatcher(sid)
             const genBefore = getDeleteGeneration(sid)
+            const proof: StagedScanProof = {
+              genBefore,
+              liveEpochBefore: w.getSessionCreatedSeq(),
+              recordVerBefore: w.getRecordVersion(),
+            }
+            let obsEvents: readonly SessionEvent[] | null = null
+            let obsCreatedAt = 0
+            let obsSubagent = false
             try {
-              const obs = await sessionQuery.observeSession(item.id)
+              const obs = await sessionQuery.observeSession(rawSessionId)
               try {
+                if (isStaleScan()) return
                 if (obs.header.origin === 'subagent') {
-                  nonGroupSessionIds.add(sid)
-                  continue
-                }
-                if (isDeletedOrDeleting(sid, genBefore)) continue
-                const live = getSessionsSvc().get(item.id)
-                const built = buildGroupRecordFromEvents(
-                  sid,
-                  obs.header.createdAt,
-                  obs.events,
-                  live ? 'loaded' : 'indexed',
-                  true,
-                )
-                if (built) {
-                  nonGroupSessionIds.delete(sid)
-                  groupsBySessionId.set(sid, built)
-                  changed = true
+                  obsSubagent = true
+                } else {
+                  obsEvents = obs.events
+                  obsCreatedAt = obs.header.createdAt
                 }
               } finally {
                 obs[Symbol.dispose]?.()
@@ -2048,19 +2755,119 @@ export function apply(ctx: Context, config: Config = {}): void {
             } catch {
               // Ignore unreadable individual session
             }
+            if (isStaleScan()) return
+            if (obsSubagent) {
+              nonGroupSessionIds.add(sid)
+              const curRec = groupsBySessionId.get(sid)
+              if (curRec?.state === 'indexed' && !getSessionsSvc().get(rawSessionId)) {
+                stagedIndexedDeletes.set(sid, proof)
+                stagedIndexedUpserts.delete(sid)
+              }
+              continue
+            }
+            if (obsEvents === null || isDeletedOrDeleting(sid, genBefore, scanGen)) {
+              if (obsEvents === null && !isDeletedOrDeleting(sid, genBefore, scanGen)) {
+                markUnverifiedReadFailure()
+              }
+              continue
+            }
+            const live = getSessionsSvc().get(rawSessionId)
+            if (live) {
+              const hadCached = groupsBySessionId.has(sid)
+              const liveRec = ensureGroupRecord(live)
+              if (!liveRec && hadCached) changed = true
+              continue
+            }
+            const built = buildGroupRecordFromEvents(sid, obsCreatedAt, obsEvents, 'indexed', true)
+            if (built) {
+              built.indexedSourceGeneration = scanGen
+              built.indexedFromPrimary = false
+              stagedIndexedUpserts.set(sid, { rec: built, proof })
+              stagedIndexedDeletes.delete(sid)
+            } else {
+              const curRec = groupsBySessionId.get(sid)
+              if (curRec?.state === 'indexed') {
+                stagedIndexedDeletes.set(sid, proof)
+                stagedIndexedUpserts.delete(sid)
+              }
+            }
           }
         }
 
-        // P3R2-P2-01: Prune stale cold `indexed` groups once a full persistence list succeeds,
-        // while preserving live sessions and unreadable sessions that still exist on disk.
-        if (listCompleted && !disposed) {
+        // P3R2-P2-01, R4-P1-05, R4-P1-06 & R5-P1-01: Commit staged cold updates ONLY when each SID's
+        // `(deleteGen, liveEpoch, recordVer)` proof is STILL unchanged, keeping record + revision atomic!
+        if (listCompleted && !isStaleScan()) {
+          for (const sid of stagedRevisionDeletes) {
+            persistedScannedRevisions.delete(sid)
+          }
+          for (const [sid, item] of stagedPrimaryNonGroupRevs) {
+            if (!isDeletingInActiveSource(sid, scanGen) && isProofUnchanged(sid, item.proof)) {
+              primaryVerifiedNonGroupRevisions.set(sid, item.rev)
+            }
+          }
+          for (const sid of stagedPrimaryNonGroupClears) {
+            primaryVerifiedNonGroupRevisions.delete(sid)
+          }
+          for (const [sid, item] of stagedIndexedUpserts) {
+            if (isDeletingInActiveSource(sid, scanGen)) continue
+            if (getSessionsSvc().get(sid as SessionId)) {
+              persistedScannedRevisions.delete(sid)
+              continue
+            }
+            if (!isProofUnchanged(sid, item.proof)) {
+              persistedScannedRevisions.delete(sid)
+              needsFollowupRescan = true
+              continue
+            }
+            nonGroupSessionIds.delete(sid)
+            const stagedRev = stagedRevisionSets.get(sid)
+            const revStillMatches = Boolean(stagedRev && isProofUnchanged(sid, stagedRev.proof))
+            groupsBySessionId.set(sid, item.rec)
+            bumpRoomRecordVersion(sid)
+            if (revStillMatches && stagedRev) {
+              persistedScannedRevisions.set(sid, stagedRev.rev)
+            }
+            changed = true
+          }
+          for (const [sid, item] of stagedRevisionSets) {
+            if (stagedIndexedUpserts.has(sid)) continue
+            if (isDeletingInActiveSource(sid, scanGen)) continue
+            if (getSessionsSvc().get(sid as SessionId)) {
+              persistedScannedRevisions.delete(sid)
+              continue
+            }
+            if (!isProofUnchanged(sid, item.proof)) {
+              persistedScannedRevisions.delete(sid)
+              needsFollowupRescan = true
+              continue
+            }
+            persistedScannedRevisions.set(sid, item.rev)
+          }
+          for (const [sid, proof] of stagedIndexedDeletes) {
+            if (isDeletingInActiveSource(sid, scanGen)) continue
+            if (getSessionsSvc().get(sid as SessionId)) continue
+            if (!isProofUnchanged(sid, proof)) {
+              persistedScannedRevisions.delete(sid)
+              needsFollowupRescan = true
+              continue
+            }
+            const cur = groupsBySessionId.get(sid)
+            if (cur?.state === 'indexed') {
+              groupsBySessionId.delete(sid)
+              persistedScannedRevisions.delete(sid)
+              bumpRoomRecordVersion(sid)
+              changed = true
+            }
+          }
           for (const [sid, rec] of [...groupsBySessionId.entries()]) {
             if (rec.state !== 'indexed') continue
-            if (seenPersistedIds.has(sid)) continue
+            if (isDeletingInActiveSource(sid, scanGen)) continue
+            if (seenPersistedIds.has(sid) && rec.indexedSourceGeneration === scanGen) continue
             if (getSessionsSvc().get(sid as SessionId)) continue
             groupsBySessionId.delete(sid)
             persistedScannedRevisions.delete(sid)
             nonGroupSessionIds.delete(sid)
+            bumpRoomRecordVersion(sid)
             changed = true
           }
           for (const sid of [...persistedScannedRevisions.keys()]) {
@@ -2068,32 +2875,154 @@ export function apply(ctx: Context, config: Config = {}): void {
               persistedScannedRevisions.delete(sid)
             }
           }
-          // R5-B-P1-01: Mark persisted index ready ONLY after a full scan completes cleanly,
-          // always triggering a snapshot push on the `false -> true` transition even when 0 cold rooms exist.
-          if (!persistedIndexReady || indexedPersistenceSource !== scanSource) {
+          for (const sid of [...primaryVerifiedNonGroupRevisions.keys()]) {
+            if (!seenPersistedIds.has(sid)) {
+              primaryVerifiedNonGroupRevisions.delete(sid)
+            }
+          }
+          if (hadAnyUnverifiedReadFailure || needsFollowupRescan) {
+            if (
+              persistedIndexReady ||
+              indexedPersistenceSource !== undefined ||
+              indexedPersistenceGeneration !== -1
+            ) {
+              persistedIndexReady = false
+              indexedPersistenceSource = undefined
+              indexedPersistenceGeneration = -1
+              changed = true
+            }
+            if (needsFollowupRescan && !hadAnyUnverifiedReadFailure) {
+              rescanRequestedGeneration = scanGen
+            }
+          } else if (
+            !persistedIndexReady ||
+            indexedPersistenceSource !== scanSource ||
+            indexedPersistenceGeneration !== scanGen
+          ) {
             persistedIndexReady = true
             indexedPersistenceSource = scanSource
+            indexedPersistenceGeneration = scanGen
             changed = true
           }
         }
       } catch (err) {
         logger.warn(`Failed to scan persisted group sessions: ${String(err)}`)
-        if (!disposed && (persistedIndexReady || indexedPersistenceSource !== undefined)) {
+        if (
+          !isStaleScan() &&
+          (persistedIndexReady ||
+            indexedPersistenceSource !== undefined ||
+            indexedPersistenceGeneration !== -1)
+        ) {
           persistedIndexReady = false
           indexedPersistenceSource = undefined
+          indexedPersistenceGeneration = -1
           changed = true
         }
+      } finally {
+        for (const w of scanWatchers.values()) {
+          w.release()
+        }
+        scanWatchers.clear()
       }
 
       if (changed && !disposed) {
         emitChange()
       }
     })().finally(() => {
-      activeIndexScan = null
+      if (activeIndexScan?.scanId === scanId) {
+        activeIndexScan = null
+      }
     })
 
-    activeIndexScan = scan
-    await scan
+    scanEntry = {
+      scanId,
+      generation: scanGen,
+      source: scanSource,
+      queryGeneration: scanQueryGen,
+      usedQueryFallback: false,
+      promise,
+    }
+    activeIndexScan = scanEntry
+    return scanEntry
+  }
+
+  const refreshPersistedGroupIndex = async (): Promise<void> => {
+    if (disposed) return
+    let requiredByGen: { gen: number; queryGen: number; minScanId: number } | null = null
+    const isScanActiveForGen = (
+      scan: ActivePersistedIndexScan | null,
+      targetGen: number,
+    ): scan is ActivePersistedIndexScan =>
+      Boolean(
+        scan &&
+          scan.generation === targetGen &&
+          (!scan.usedQueryFallback || scan.queryGeneration === sessionQueryGeneration),
+      )
+
+    while (!disposed) {
+      const sync = syncPersistenceSourceState()
+      if (sync.changed && !disposed) {
+        emitChange()
+      }
+      const targetGen = sync.generation
+      const targetSource = sync.source
+      const targetQueryGen = sync.queryGeneration
+      if (targetSource === undefined) return
+
+      if (
+        !requiredByGen ||
+        requiredByGen.gen !== targetGen ||
+        (activeIndexScan?.usedQueryFallback && requiredByGen.queryGen !== targetQueryGen)
+      ) {
+        const currentActive: ActivePersistedIndexScan | null = activeIndexScan
+        const runningSameGen: ActivePersistedIndexScan | null = isScanActiveForGen(
+          currentActive,
+          targetGen,
+        )
+          ? currentActive
+          : null
+        requiredByGen = {
+          gen: targetGen,
+          queryGen: targetQueryGen,
+          minScanId: runningSameGen ? runningSameGen.scanId + 1 : nextScanId,
+        }
+      }
+
+      const running: ActivePersistedIndexScan | null = activeIndexScan
+      if (isScanActiveForGen(running, targetGen)) {
+        if (running.scanId < requiredByGen.minScanId) {
+          rescanRequestedGeneration = targetGen
+        }
+        await waitScanOrSourceChange(running, targetGen)
+        if (disposed) return
+        if (
+          persistenceSourceGeneration === targetGen &&
+          getPersistedIndexSource() === targetSource &&
+          (!running.usedQueryFallback || running.queryGeneration === sessionQueryGeneration) &&
+          running.scanId >= requiredByGen.minScanId &&
+          rescanRequestedGeneration !== targetGen
+        ) {
+          return
+        }
+        continue
+      }
+
+      if (rescanRequestedGeneration === targetGen) {
+        rescanRequestedGeneration = -1
+      }
+      const started = startPersistedIndexScan(targetGen, targetSource)
+      await waitScanOrSourceChange(started, targetGen)
+      if (disposed) return
+      if (
+        persistenceSourceGeneration === targetGen &&
+        getPersistedIndexSource() === targetSource &&
+        (!started.usedQueryFallback || started.queryGeneration === sessionQueryGeneration) &&
+        started.scanId >= requiredByGen.minScanId &&
+        rescanRequestedGeneration !== targetGen
+      ) {
+        return
+      }
+    }
   }
 
   const validateMemberAgentIds = (rawIds: unknown): string[] => {
@@ -2157,6 +3086,33 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const cacheFileBlockTokens = (cacheKey: string | undefined, text: string): number => {
+    const tokens = estimateTextTokens(text)
+    if (cacheKey) {
+      if (fileBlockTokenCache.size >= 512 && !fileBlockTokenCache.has(cacheKey)) {
+        const oldestKey = fileBlockTokenCache.keys().next().value
+        if (oldestKey !== undefined) {
+          fileBlockTokenCache.delete(oldestKey)
+        }
+      }
+      fileBlockTokenCache.set(cacheKey, tokens)
+    }
+    return tokens
+  }
+
+  const getFileBlockCacheKey = (block: FileBlock): string | undefined => {
+    const att = block.attachment as FileBlock['attachment'] & { id?: string }
+    const id = typeof att?.attachmentId === 'string' && att.attachmentId.length > 0
+      ? att.attachmentId
+      : typeof att?.id === 'string' && att.id.length > 0
+        ? att.id
+        : undefined
+    if (!id) return undefined
+    const bytes = typeof att?.bytes === 'number' ? String(att.bytes) : ''
+    const name = typeof att?.name === 'string' ? att.name : ''
+    return `${id}\0${bytes}\0${name}`
+  }
+
   const resolveFileBlockForGroup = (block: FileBlock): string => {
     const att = block.attachment as FileBlock['attachment'] & { id?: string }
     let hostPath: string | undefined
@@ -2179,13 +3135,24 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     // Group speakers run without file tools in v1 (`G-P3-03`), so safely inline small UTF-8 text files
     // alongside DSH's canonical handle so members can actually read uploaded text attachments (`G-P2-02`).
+    let rendered = handleLine
     if (hostPath) {
       const inlineText = readSmallUtf8TextFileSafe(hostPath)
       if (inlineText !== null) {
-        return `${handleLine}\n<file-content name=${JSON.stringify(att.name)}>\n${inlineText}\n</file-content>`
+        rendered = `${handleLine}\n<file-content name=${JSON.stringify(att.name)}>\n${inlineText}\n</file-content>`
       }
     }
-    return handleLine
+    cacheFileBlockTokens(getFileBlockCacheKey(block), rendered)
+    return rendered
+  }
+
+  const estimateFileBlockTokensForGroup = (block: FileBlock): number => {
+    const cacheKey = getFileBlockCacheKey(block)
+    if (cacheKey) {
+      const cached = fileBlockTokenCache.get(cacheKey)
+      if (cached !== undefined) return cached
+    }
+    return estimateTextTokens(resolveFileBlockForGroup(block))
   }
 
   const createCompactionModelSummarizer = (
@@ -2236,7 +3203,10 @@ export function apply(ctx: Context, config: Config = {}): void {
   } => {
     const members = resolveRosterMembers(memberAgentIds)
     const memberDisplayNames = members.map(m => m.displayName.trim()).filter(Boolean)
-    const cleanHumanName = humanDisplayName.trim() || getHumanDisplayName()
+    const cleanHumanName = resolveProjectedHumanDisplayName(
+      humanDisplayName.trim() || getHumanDisplayName(),
+      { hideHumanIdentity, roster: members },
+    )
     if (hideHumanIdentity) {
       const names = deterministicShuffleBySeed(
         [cleanHumanName, ...members.map(m => m.displayName)],
@@ -2447,93 +3417,285 @@ export function apply(ctx: Context, config: Config = {}): void {
     return out
   }
 
+  const readPersistedRevisionSafe = async (
+    targetPersistence: OptionalSessionPersistence,
+    sid: string,
+  ): Promise<string | undefined> => {
+    try {
+      if (typeof targetPersistence.stat === 'function') {
+        const st = (await targetPersistence.stat(sid as SessionId)) as
+          | { readonly revision?: unknown }
+          | undefined
+        if (st && st.revision !== undefined && st.revision !== null) {
+          return String(st.revision)
+        }
+      }
+    } catch {
+      // Ignore stat errors and fall back to list() revision lookup
+    }
+    try {
+      if (typeof targetPersistence.list === 'function') {
+        const list = await targetPersistence.list()
+        for (const item of list) {
+          const norm = String(item.header.id).trim().replace(/^s_/, '')
+          if (norm === sid) {
+            return item.revision === undefined ? undefined : String(item.revision)
+          }
+        }
+      }
+    } catch {
+      // Ignore optional revision probe errors
+    }
+    return undefined
+  }
+
   const readGroupSessionEvents = async (
     sid: string,
     options?: { readonly cacheIndexed?: boolean },
-  ): Promise<{ readonly events: readonly SessionEvent[]; readonly rec: InternalGroupRecord } | null> => {
-    if (disposed || deletingSessionIds.has(sid)) return null
+  ): Promise<{
+    readonly events: readonly SessionEvent[]
+    readonly rec: InternalGroupRecord
+    readonly usedQueryFallback?: boolean
+    readonly queryIdentity?: unknown
+    readonly queryGeneration?: number
+  } | null> => {
+    if (disposed || isDeletingInActiveSource(sid)) return null
     const live = lookupLiveSession(sid)
     if (live) {
       if (live.header.origin === 'subagent') {
         nonGroupSessionIds.add(sid)
+        verifiedGroupSessionObjects.delete(live)
+        groupsBySessionId.delete(sid)
+        persistedScannedRevisions.delete(sid)
+        bumpRoomRecordVersion(sid)
         return null
       }
       const rec = ensureGroupRecord(live)
       if (!rec) return null
-      return { events: readSessionEventsSafe(live), rec }
+      return { events: readSessionEventsSafe(live), rec, usedQueryFallback: false }
     }
 
-    const genBefore = getDeleteGeneration(sid)
-    const shouldCache = options?.cacheIndexed !== false
+    const watch = watchSessionLifecycle(sid)
+    try {
+      const genBefore = getDeleteGeneration(sid)
+      const recordVerBefore = watch.getRecordVersion()
+      const liveEpochBefore = watch.getSessionCreatedSeq()
+      const shouldCache = options?.cacheIndexed !== false
+      const sourceSync = syncPersistenceSourceState()
+      const sourceBefore = sourceSync.source
+      const sourceGenBefore = sourceSync.generation
+      const isSourceUnchanged = (): boolean =>
+        !disposed &&
+        persistenceSourceGeneration === sourceGenBefore &&
+        getPersistedIndexSource() === sourceBefore
 
-    const persistence = getSessionPersistenceSvc()
-    if (persistence) {
-      try {
-        const handle = await persistence.open(sid as SessionId, 'read')
+      const persistence = getSessionPersistenceSvc()
+      if (persistence && unwrapServiceIdentity(persistence) === sourceBefore) {
+        let readEvents: readonly SessionEvent[] | null = null
+        let readCreatedAt = 0
+        let isSubagent = false
+        let notFound = false
+        const revBefore = await readPersistedRevisionSafe(persistence, sid)
+        if (!isSourceUnchanged() || isDeletedOrDeleting(sid, genBefore, sourceGenBefore)) return null
         try {
-          // P1-04: Reject DSH subagent child logs from header BEFORE reading or caching
-          if (handle.header.origin === 'subagent') {
-            nonGroupSessionIds.add(sid)
-            return null
+          const handle = await persistence.open(sid as SessionId, 'read')
+          try {
+            if (isSourceUnchanged()) {
+              // P1-04: Reject DSH subagent child logs from header BEFORE reading or caching
+              if (handle.header.origin === 'subagent') {
+                isSubagent = true
+              } else {
+                const readRes = await handle.read(0)
+                if (isSourceUnchanged() && !isDeletedOrDeleting(sid, genBefore, sourceGenBefore)) {
+                  readEvents = readRes.events
+                  readCreatedAt = handle.header.createdAt
+                }
+              }
+            }
+          } finally {
+            await handle.close().catch(() => {})
           }
-          const readRes = await handle.read(0)
-          // P1-03: Re-check deletion/lifecycle state AFTER await before caching or returning
-          if (isDeletedOrDeleting(sid, genBefore)) return null
-          const built = buildGroupRecordFromEvents(
-            sid,
-            handle.header.createdAt,
-            readRes.events,
-            'indexed',
-            true,
-          )
-          if (!built) return null
-          if (shouldCache && !groupsBySessionId.has(sid) && !isDeletedOrDeleting(sid, genBefore)) {
-            groupsBySessionId.set(sid, built)
+        } catch (err) {
+          if (!isSourceUnchanged()) return null
+          if (isSessionNotFoundError(err)) {
+            notFound = true
           }
-          return { events: readRes.events, rec: groupsBySessionId.get(sid) ?? built }
-        } finally {
-          await handle.close().catch(() => {})
+          // Otherwise fall through to sessionQuery fallback if present
         }
-      } catch (err) {
-        if (!isSessionNotFoundError(err)) {
-          // Fall through to sessionQuery fallback if present
-        } else {
+
+        // R2-P1-02 & R5-P0-04: Re-verify source, delete generation, recordVersion, AND revision AFTER `handle.close()`!
+        if (!isSourceUnchanged() || isDeletedOrDeleting(sid, genBefore, sourceGenBefore)) return null
+        if (isSubagent) {
+          nonGroupSessionIds.add(sid)
+          primaryVerifiedNonGroupRevisions.set(sid, revBefore ?? '')
           return null
         }
-      }
-    }
-
-    const sessionQuery = getSessionQuerySvc()
-    if (sessionQuery?.observeSession) {
-      try {
-        const obs = await sessionQuery.observeSession(sid as SessionId)
-        try {
-          if (obs.header.origin === 'subagent') {
-            nonGroupSessionIds.add(sid)
+        if (notFound) return null
+        if (readEvents !== null) {
+          const revAfter =
+            revBefore !== undefined ? await readPersistedRevisionSafe(persistence, sid) : undefined
+          if (!isSourceUnchanged() || isDeletedOrDeleting(sid, genBefore, sourceGenBefore)) return null
+          const liveAfterRead = lookupLiveSession(sid)
+          if (liveAfterRead) {
+            const liveRec = ensureGroupRecord(liveAfterRead)
+            if (!liveRec) return null
+            return { events: readSessionEventsSafe(liveAfterRead), rec: liveRec, usedQueryFallback: false }
+          }
+          const built = buildGroupRecordFromEvents(sid, readCreatedAt, readEvents, 'indexed', true)
+          if (!built) {
+            if (watch.getRecordVersion() === recordVerBefore && watch.getSessionCreatedSeq() === liveEpochBefore) {
+              primaryVerifiedNonGroupRevisions.set(sid, revAfter ?? revBefore ?? '')
+            }
             return null
           }
-          if (isDeletedOrDeleting(sid, genBefore)) return null
-          const built = buildGroupRecordFromEvents(
-            sid,
-            obs.header.createdAt,
-            obs.events,
-            'indexed',
-            true,
-          )
-          if (!built) return null
-          if (shouldCache && !groupsBySessionId.has(sid) && !isDeletedOrDeleting(sid, genBefore)) {
-            groupsBySessionId.set(sid, built)
+          built.indexedSourceGeneration = sourceGenBefore
+          built.indexedFromPrimary = true
+          built.persistedVerifiedAtGeneration = sourceGenBefore
+
+          // R5-P0-04: Reject stale reads whenever a newer authoritative update happened while this read was in flight!
+          const revisionChangedDuringRead = revBefore !== undefined && revAfter !== revBefore
+          const recordDriftedDuringRead =
+            watch.getRecordVersion() !== recordVerBefore ||
+            watch.getSessionCreatedSeq() !== liveEpochBefore
+          const existingRec = groupsBySessionId.get(sid)
+          if (revisionChangedDuringRead || recordDriftedDuringRead) {
+            if (existingRec && existingRec.groupId !== built.groupId) {
+              return null
+            }
+            if (revisionChangedDuringRead) {
+              return null
+            }
+            return {
+              events: readEvents,
+              rec: existingRec && existingRec.groupId === built.groupId ? existingRec : built,
+              usedQueryFallback: false,
+            }
           }
-          return { events: obs.events, rec: groupsBySessionId.get(sid) ?? built }
-        } finally {
-          obs[Symbol.dispose]?.()
+
+          if (
+            shouldCache &&
+            !getSessionsSvc().get(sid as SessionId) &&
+            isSourceUnchanged() &&
+            !isDeletedOrDeleting(sid, genBefore, sourceGenBefore)
+          ) {
+            if (!existingRec || existingRec.groupId !== built.groupId) {
+              groupsBySessionId.set(sid, built)
+              primaryVerifiedNonGroupRevisions.delete(sid)
+              bumpRoomRecordVersion(sid)
+              if (existingRec && existingRec.groupId !== built.groupId) {
+                persistedScannedRevisions.delete(sid)
+                emitChange()
+              }
+            }
+          }
+          const matchedRec = groupsBySessionId.get(sid)
+          return {
+            events: readEvents,
+            rec: matchedRec && matchedRec.groupId === built.groupId ? matchedRec : built,
+            usedQueryFallback: false,
+          }
         }
-      } catch {
+      }
+
+      // R5-P1-05: If primary persistence is mounted and already verified this SID as a non-group
+      // (ordinary single chat or subagent), NEVER accept an unverified `sessionQuery` fallback!
+      if (persistence && (primaryVerifiedNonGroupRevisions.has(sid) || nonGroupSessionIds.has(sid))) {
         return null
       }
-    }
 
-    return null
+      const sessionQuery = getSessionQuerySvc()
+      const queryIdBefore = sessionQuery ? unwrapServiceIdentity(sessionQuery) : undefined
+      const queryGenBefore = syncPersistenceSourceState().queryGeneration
+      const isQuerySourceUnchanged = (): boolean =>
+        isSourceUnchanged() &&
+        queryIdBefore !== undefined &&
+        sessionQueryGeneration === queryGenBefore &&
+        unwrapServiceIdentity(getSessionQuerySvc()) === queryIdBefore
+
+      if (sessionQuery?.observeSession && isQuerySourceUnchanged()) {
+        let obsEvents: readonly SessionEvent[] | null = null
+        let obsCreatedAt = 0
+        let isSubagent = false
+        try {
+          const obs = await sessionQuery.observeSession(sid as SessionId)
+          try {
+            if (isQuerySourceUnchanged()) {
+              if (obs.header.origin === 'subagent') {
+                isSubagent = true
+              } else if (!isDeletedOrDeleting(sid, genBefore, sourceGenBefore)) {
+                obsEvents = obs.events
+                obsCreatedAt = obs.header.createdAt
+              }
+            }
+          } finally {
+            obs[Symbol.dispose]?.()
+          }
+        } catch {
+          return null
+        }
+
+        // R2-P1-02 & R2-P0-02: Re-verify BOTH persistence & sessionQuery generations AFTER dispose!
+        if (!isQuerySourceUnchanged() || isDeletedOrDeleting(sid, genBefore, sourceGenBefore)) {
+          return null
+        }
+        if (persistence && (primaryVerifiedNonGroupRevisions.has(sid) || nonGroupSessionIds.has(sid))) {
+          return null
+        }
+        if (isSubagent) {
+          if (!persistence) {
+            nonGroupSessionIds.add(sid)
+          }
+          return null
+        }
+        if (obsEvents !== null) {
+          const liveAfterObs = lookupLiveSession(sid)
+          if (liveAfterObs) {
+            const liveRec = ensureGroupRecord(liveAfterObs)
+            if (!liveRec) return null
+            return { events: readSessionEventsSafe(liveAfterObs), rec: liveRec, usedQueryFallback: false }
+          }
+          const built = buildGroupRecordFromEvents(sid, obsCreatedAt, obsEvents, 'indexed', true)
+          if (!built) return null
+          built.indexedSourceGeneration = sourceGenBefore
+          built.indexedFromPrimary = false
+          // R4-P0-03 & R5-P1-05: Never mix events from `sessionQuery` fallback with a cached record of a
+          // DIFFERENT `groupId`, and when durable `persistence` is mounted, never pollute `groupsBySessionId`
+          // with an unverified query-fallback entry!
+          const existingRec = groupsBySessionId.get(sid)
+          if (
+            existingRec &&
+            existingRec.indexedSourceGeneration === sourceGenBefore &&
+            existingRec.groupId !== built.groupId
+          ) {
+            return null
+          }
+          if (
+            !persistence &&
+            shouldCache &&
+            !existingRec &&
+            !getSessionsSvc().get(sid as SessionId) &&
+            isQuerySourceUnchanged() &&
+            !isDeletedOrDeleting(sid, genBefore, sourceGenBefore)
+          ) {
+            groupsBySessionId.set(sid, built)
+            bumpRoomRecordVersion(sid)
+          }
+          const matchedRec = groupsBySessionId.get(sid)
+          const resolvedRec = matchedRec && matchedRec.groupId === built.groupId ? matchedRec : built
+          return {
+            events: obsEvents,
+            rec: resolvedRec,
+            usedQueryFallback: true,
+            queryIdentity: queryIdBefore,
+            queryGeneration: queryGenBefore,
+          }
+        }
+      }
+
+      return null
+    } finally {
+      watch.release()
+    }
   }
 
   const getGroupMessages = async (
@@ -2541,11 +3703,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     options?: GetGroupMessagesOptions,
   ): Promise<GroupMessagesPageResult> => {
     const sid = normalizeSessionId(sessionOrId)
+    // R4-P0-01: Preserve exact `Session` object identity before normalizing to string SID.
+    const requiredHandle = assertLiveSessionHandleMatches(sessionOrId, sid)
     const beforeSeq = assertOptionalBeforeSeq(options?.beforeSeq)
     const limit = assertMessagesLimit(options?.limit)
 
     const loaded = await readGroupSessionEvents(sid)
-    if (!loaded) {
+    if (
+      !loaded ||
+      (requiredHandle &&
+        (lookupLiveSession(requiredHandle.session) !== requiredHandle.session ||
+          loaded.rec.groupId !== requiredHandle.rec.groupId))
+    ) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -2616,137 +3785,134 @@ export function apply(ctx: Context, config: Config = {}): void {
   ): Promise<RoomAttachmentReadResult | null> => {
     if (disposed) return null
     const sid = normalizeSessionId(rawSessionId)
-    if (!sid || deletingSessionIds.has(sid)) return null
+    if (!sid || isDeletingInActiveSource(sid)) return null
 
-    const genBefore = getDeleteGeneration(sid)
-    const loaded = await readGroupSessionEvents(sid)
-    if (!loaded || isDeletedOrDeleting(sid, genBefore)) return null
-
-    let matchedImage: ImageBlock['attachment'] | undefined
-    let matchedFile: FileBlock['attachment'] | undefined
-
-    for (const ev of loaded.events) {
-      const blocks =
-        ev.type === 'user/message'
-          ? isPublicGroupUserMessage(ev.data)
-            ? ev.data.content
-            : null
-          : ev.type === 'assistant/message'
-            ? ev.data.message.content
-            : null
-      if (!blocks) continue
-      for (const block of blocks) {
-        if (block.type === 'image' && String(block.attachment.attachmentId) === attachmentId) {
-          matchedImage = block.attachment
-          break
+    const watch = watchSessionLifecycle(sid)
+    try {
+      const genBefore = getDeleteGeneration(sid)
+      const sourceBeforeSync = syncPersistenceSourceState()
+      const loaded = await readGroupSessionEvents(sid)
+      const loadedGroupId = loaded?.rec.groupId
+      const loadedRecordVer = watch.getRecordVersion()
+      const loadedLiveEpoch = watch.getSessionCreatedSeq()
+      const isAttachmentSourceUnchanged = (): boolean => {
+        if (
+          disposed ||
+          persistenceSourceGeneration !== sourceBeforeSync.generation ||
+          getPersistedIndexSource() !== sourceBeforeSync.source
+        ) {
+          return false
         }
-        if (block.type === 'file' && String(block.attachment.attachmentId) === attachmentId) {
-          matchedFile = block.attachment
-          break
+        // R5-P0-04: Re-verify current room identity on BOTH primary direct AND fallback attachment paths
+        // before delivering bytes so a same-source A -> C swap mid-read always returns 404!
+        if (
+          watch.getRecordVersion() !== loadedRecordVer ||
+          watch.getSessionCreatedSeq() !== loadedLiveEpoch
+        ) {
+          return false
         }
-      }
-      if (matchedImage || matchedFile) break
-    }
-
-    if (!matchedImage && !matchedFile) {
-      return null
-    }
-
-    const attachmentsSvc = getAttachmentsSvc()
-    if (!attachmentsSvc) return null
-
-    if (matchedImage) {
-      let rawBytes: Buffer | null = null
-      // P1-08: When the attachment store exposes verified `readImage`, NEVER catch & fall back to
-      // unverified raw host-path reading on integrity/digest verification failure.
-      if (typeof attachmentsSvc.readImage === 'function') {
-        try {
-          const res = await attachmentsSvc.readImage(matchedImage)
-          rawBytes = Buffer.from(res.data)
-        } catch (err) {
-          if (isAttachmentNotFoundError(err)) {
-            return null
+        const currentRec = groupsBySessionId.get(sid)
+        if (loadedGroupId !== undefined && currentRec && currentRec.groupId !== loadedGroupId) {
+          return false
+        }
+        const currentLive = lookupLiveSession(sid)
+        if (
+          loadedGroupId !== undefined &&
+          currentLive &&
+          verifiedGroupSessionObjects.get(currentLive) !== loadedGroupId
+        ) {
+          return false
+        }
+        if (loaded?.usedQueryFallback) {
+          if (
+            loaded.queryIdentity === undefined ||
+            sessionQueryGeneration !== loaded.queryGeneration ||
+            unwrapServiceIdentity(getSessionQuerySvc()) !== loaded.queryIdentity
+          ) {
+            return false
           }
-          throw new GroupChatError(
-            'Attachment failed integrity verification.',
-            'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
-            500,
-          )
-        }
-      } else if (typeof attachmentsSvc.imageHostPath === 'function') {
-        try {
-          const hostPath = attachmentsSvc.imageHostPath(matchedImage)
-          if (hostPath && existsSync(hostPath)) {
-            const candidate = readFileSync(hostPath)
+          if (getSessionPersistenceSvc() !== undefined) {
+            const primaryRec = groupsBySessionId.get(sid)
             if (
-              !verifyHostPathAttachmentIntegrity(
-                String(matchedImage.attachmentId),
-                candidate,
-                matchedImage.bytes,
-              )
+              !primaryRec ||
+              primaryRec.persistedVerifiedAtGeneration !== sourceBeforeSync.generation ||
+              primaryRec.groupId !== loaded.rec.groupId
             ) {
-              throw new GroupChatError(
-                'Attachment failed integrity verification.',
-                'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
-                500,
-              )
+              return false
             }
-            rawBytes = candidate
           }
-        } catch (err) {
-          if (err instanceof GroupChatError) throw err
-          rawBytes = null
         }
+        return true
       }
-      if (isDeletedOrDeleting(sid, genBefore)) return null
-      if (!rawBytes || rawBytes.byteLength === 0) return null
-      const verifiedMime = detectAllowedImageMagicBytes(rawBytes)
-      if (!verifiedMime) return null
-      return {
-        kind: 'image',
-        name: matchedImage.name ?? 'image',
-        mimeType: verifiedMime,
-        bytes: rawBytes,
+      if (
+        !loaded ||
+        !isAttachmentSourceUnchanged() ||
+        isDeletedOrDeleting(sid, genBefore, sourceBeforeSync.generation)
+      ) {
+        return null
       }
-    }
 
-    if (matchedFile) {
-      let rawBytes: Buffer | null = null
-      // P1-08: When the attachment store exposes verified `readFileStream`, NEVER fall back to
-      // unverified raw host-path reading on integrity/digest failure.
-      if (typeof attachmentsSvc.readFileStream === 'function') {
-        try {
-          const chunks: Buffer[] = []
-          let total = 0
-          for await (const chunk of attachmentsSvc.readFileStream(matchedFile)) {
-            const buf = Buffer.from(chunk)
-            total += buf.byteLength
-            if (total > MAX_FILE_ATTACHMENT_BYTES) return null
-            chunks.push(buf)
+      let matchedImage: ImageBlock['attachment'] | undefined
+      let matchedFile: FileBlock['attachment'] | undefined
+
+      for (const ev of loaded.events) {
+        const blocks =
+          ev.type === 'user/message'
+            ? isPublicGroupUserMessage(ev.data)
+              ? ev.data.content
+              : null
+            : ev.type === 'assistant/message'
+              ? ev.data.message.content
+              : null
+        if (!blocks) continue
+        for (const block of blocks) {
+          if (block.type === 'image' && String(block.attachment.attachmentId) === attachmentId) {
+            matchedImage = block.attachment
+            break
           }
-          rawBytes = Buffer.concat(chunks)
-        } catch (err) {
-          if (isAttachmentNotFoundError(err)) {
-            return null
+          if (block.type === 'file' && String(block.attachment.attachmentId) === attachmentId) {
+            matchedFile = block.attachment
+            break
           }
-          throw new GroupChatError(
-            'Attachment failed integrity verification.',
-            'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
-            500,
-          )
         }
-      } else if (typeof attachmentsSvc.fileHostPath === 'function') {
-        try {
-          const hostPath = attachmentsSvc.fileHostPath(matchedFile)
-          if (hostPath && existsSync(hostPath)) {
-            const st = statSync(hostPath)
-            if (st.isFile() && st.size <= MAX_FILE_ATTACHMENT_BYTES) {
+        if (matchedImage || matchedFile) break
+      }
+
+      if (!matchedImage && !matchedFile) {
+        return null
+      }
+
+      const attachmentsSvc = getAttachmentsSvc()
+      if (!attachmentsSvc) return null
+
+      if (matchedImage) {
+        let rawBytes: Buffer | null = null
+        // P1-08: When the attachment store exposes verified `readImage`, NEVER catch & fall back to
+        // unverified raw host-path reading on integrity/digest verification failure.
+        if (typeof attachmentsSvc.readImage === 'function') {
+          try {
+            const res = await attachmentsSvc.readImage(matchedImage)
+            rawBytes = Buffer.from(res.data)
+          } catch (err) {
+            if (isAttachmentNotFoundError(err)) {
+              return null
+            }
+            throw new GroupChatError(
+              'Attachment failed integrity verification.',
+              'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
+              500,
+            )
+          }
+        } else if (typeof attachmentsSvc.imageHostPath === 'function') {
+          try {
+            const hostPath = attachmentsSvc.imageHostPath(matchedImage)
+            if (hostPath && existsSync(hostPath)) {
               const candidate = readFileSync(hostPath)
               if (
                 !verifyHostPathAttachmentIntegrity(
-                  String(matchedFile.attachmentId),
+                  String(matchedImage.attachmentId),
                   candidate,
-                  matchedFile.bytes,
+                  matchedImage.bytes,
                 )
               ) {
                 throw new GroupChatError(
@@ -2757,23 +3923,90 @@ export function apply(ctx: Context, config: Config = {}): void {
               }
               rawBytes = candidate
             }
+          } catch (err) {
+            if (err instanceof GroupChatError) throw err
+            rawBytes = null
           }
-        } catch (err) {
-          if (err instanceof GroupChatError) throw err
-          rawBytes = null
+        }
+        if (!isAttachmentSourceUnchanged() || isDeletedOrDeleting(sid, genBefore, sourceBeforeSync.generation)) return null
+        if (!rawBytes || rawBytes.byteLength === 0) return null
+        const verifiedMime = detectAllowedImageMagicBytes(rawBytes)
+        if (!verifiedMime) return null
+        return {
+          kind: 'image',
+          name: matchedImage.name ?? 'image',
+          mimeType: verifiedMime,
+          bytes: rawBytes,
         }
       }
-      if (isDeletedOrDeleting(sid, genBefore)) return null
-      if (!rawBytes) return null
-      return {
-        kind: 'file',
-        name: matchedFile.name,
-        mimeType: 'text/plain; charset=utf-8',
-        bytes: rawBytes,
-      }
-    }
 
-    return null
+      if (matchedFile) {
+        let rawBytes: Buffer | null = null
+        // P1-08: When the attachment store exposes verified `readFileStream`, NEVER fall back to
+        // unverified raw host-path reading on integrity/digest failure.
+        if (typeof attachmentsSvc.readFileStream === 'function') {
+          try {
+            const chunks: Buffer[] = []
+            let total = 0
+            for await (const chunk of attachmentsSvc.readFileStream(matchedFile)) {
+              const buf = Buffer.from(chunk)
+              total += buf.byteLength
+              if (total > MAX_FILE_ATTACHMENT_BYTES) return null
+              chunks.push(buf)
+            }
+            rawBytes = Buffer.concat(chunks)
+          } catch (err) {
+            if (isAttachmentNotFoundError(err)) {
+              return null
+            }
+            throw new GroupChatError(
+              'Attachment failed integrity verification.',
+              'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
+              500,
+            )
+          }
+        } else if (typeof attachmentsSvc.fileHostPath === 'function') {
+          try {
+            const hostPath = attachmentsSvc.fileHostPath(matchedFile)
+            if (hostPath && existsSync(hostPath)) {
+              const st = statSync(hostPath)
+              if (st.isFile() && st.size <= MAX_FILE_ATTACHMENT_BYTES) {
+                const candidate = readFileSync(hostPath)
+                if (
+                  !verifyHostPathAttachmentIntegrity(
+                    String(matchedFile.attachmentId),
+                    candidate,
+                    matchedFile.bytes,
+                  )
+                ) {
+                  throw new GroupChatError(
+                    'Attachment failed integrity verification.',
+                    'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
+                    500,
+                  )
+                }
+                rawBytes = candidate
+              }
+            }
+          } catch (err) {
+            if (err instanceof GroupChatError) throw err
+            rawBytes = null
+          }
+        }
+        if (!isAttachmentSourceUnchanged() || isDeletedOrDeleting(sid, genBefore, sourceBeforeSync.generation)) return null
+        if (!rawBytes) return null
+        return {
+          kind: 'file',
+          name: matchedFile.name,
+          mimeType: 'text/plain; charset=utf-8',
+          bytes: rawBytes,
+        }
+      }
+
+      return null
+    } finally {
+      watch.release()
+    }
   }
 
   const buildUserMessageWithAttachments = async (input: {
@@ -3085,12 +4318,52 @@ export function apply(ctx: Context, config: Config = {}): void {
       emitChange()
     },
     onSpeakerRequestBuilt: info => {
+      const rec = groupsBySessionId.get(info.sessionId)
+      if (rec && !info.isHistoricalRetry) {
+        let perMember = lastObservedSystemTokensBySessionId.get(info.sessionId)
+        if (!perMember) {
+          perMember = new Map()
+          lastObservedSystemTokensBySessionId.set(info.sessionId, perMember)
+        }
+        perMember.set(info.speaker.agentId, {
+          tokens: estimateTextTokens(info.request.system) + 16,
+          topicSnapshot: rec.topic,
+        })
+      }
       for (const observer of requestObservers) {
         try {
           observer(info)
         } catch {
           // Observer isolation
         }
+      }
+    },
+    beginModelInfoLookup: route => {
+      const key = modelCacheKey(route)
+      const nextRev = (modelInfoCacheRevision.get(key) ?? 0) + 1
+      modelInfoCacheRevision.set(key, nextRev)
+      return nextRev
+    },
+    onModelInfoResolved: (route, info, lookupRevision) => {
+      const key = modelCacheKey(route)
+      if (lookupRevision !== undefined) {
+        if (modelInfoCacheRevision.get(key) !== lookupRevision) {
+          return
+        }
+      } else {
+        modelInfoCacheRevision.set(key, (modelInfoCacheRevision.get(key) ?? 0) + 1)
+      }
+      failedModelProbeRoutes.delete(key)
+      if (info.inputModalities !== undefined) {
+        modelVisionSupportCache.set(key, info.inputModalities.includes('image'))
+      }
+      const rawCw = info.context?.contextWindow
+      const nextCw =
+        typeof rawCw === 'number' && Number.isFinite(rawCw) && rawCw > 0 ? Math.floor(rawCw) : null
+      const prevCw = modelContextWindowCache.get(key)
+      modelContextWindowCache.set(key, nextCw)
+      if (nextCw !== null && prevCw !== nextCw) {
+        emitChange()
       }
     },
     consumePendingHumanSpeaker,
@@ -3110,6 +4383,158 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     return rec.memoryMode === 'incognito' ? 'incognito' : 'readonly'
+  }
+
+  const resolveGlobalFallbackModelRoute = ():
+    | { readonly provider: string; readonly model: string }
+    | undefined => {
+    const defSvc = getDefaultModelSvc()
+    if (defSvc) {
+      try {
+        const sel = defSvc.currentSelection()
+        if (sel.provider && sel.model) {
+          return { provider: sel.provider, model: sel.model }
+        }
+      } catch {
+        // Ignore unset default model
+      }
+    }
+    const coreRoute = getCoreInfra()?.resolveModelSlot('organizer')
+    if (coreRoute) {
+      return { provider: coreRoute.provider, model: coreRoute.model }
+    }
+    return undefined
+  }
+
+  const estimateMemberPersonaTokens = (agentId: string): number => {
+    const cached = personaTokensCacheByAgentId.get(agentId)
+    if (cached !== undefined) return cached
+    let content = ''
+    try {
+      const profileSvc = getProfileSvc()
+      if (typeof profileSvc.readPersonaPromptExact === 'function') {
+        content = profileSvc.readPersonaPromptExact(agentId)?.content ?? ''
+      } else {
+        content = profileSvc.readPersonaPrompt(agentId).content ?? ''
+      }
+    } catch {
+      content = ''
+    }
+    const tokens = estimateTextTokens(content)
+    personaTokensCacheByAgentId.set(agentId, tokens)
+    return tokens
+  }
+
+  const computeRoomContextUsage = (
+    rec: InternalGroupRecord,
+    members: readonly GroupMemberInfo[],
+    liveSession: Session,
+  ): GroupContextUsageView => {
+    let messageTokens = 0
+    for (const msg of liveSession.deriveMessages()) {
+      if (msg.role === 'system' || msg.role === 'developer' || msg.role === 'tool') {
+        continue
+      }
+      if (msg.role === 'user') {
+        const kind = (msg.source as { kind?: string } | undefined)?.kind
+        if (
+          kind === 'apsis:memory-recall' ||
+          kind === 'runtime-context' ||
+          kind === 'tool-registry' ||
+          kind === 'skill-catalog' ||
+          kind === 'apsis:btw-context' ||
+          kind === 'apsis:btw-promoted'
+        ) {
+          continue
+        }
+      } else if (msg.role === 'assistant') {
+        const author = rec.speakerByMessageId.get(String(msg.id))
+        if (author?.failed) continue
+      }
+      messageTokens += 6
+      for (const block of msg.content) {
+        if (block.type === 'text') {
+          messageTokens += estimateTextTokens(block.text)
+        } else if (block.type === 'image' && block.offloaded !== true) {
+          messageTokens += 1000
+        } else if (block.type === 'file') {
+          messageTokens += estimateFileBlockTokensForGroup(block)
+        }
+      }
+    }
+
+    const perMemberCached = lastObservedSystemTokensBySessionId.get(rec.sessionId)
+    const topicTokens = estimateTextTokens(rec.topic)
+    let systemTokens = 0
+    for (const m of members) {
+      const observed = perMemberCached?.get(m.agentId)
+      const memberSysTokens = observed
+        ? observed.topicSnapshot === rec.topic
+          ? observed.tokens
+          : Math.max(
+              64,
+              observed.tokens - estimateTextTokens(observed.topicSnapshot) + topicTokens,
+            )
+        : topicTokens + 280 + estimateTextTokens(m.bio) + estimateMemberPersonaTokens(m.agentId)
+      if (memberSysTokens > systemTokens) {
+        systemTokens = memberSysTokens
+      }
+    }
+    if (systemTokens === 0) {
+      systemTokens = topicTokens + 280
+    }
+
+    const fallbackRoute = resolveGlobalFallbackModelRoute()
+    let minWindow: number | null = null
+    let needsContextWindowProbe = false
+    for (const m of members) {
+      const route =
+        m.primaryModel?.provider && m.primaryModel?.model ? m.primaryModel : fallbackRoute
+      if (!route) continue
+      const rKey = modelCacheKey(route)
+      if (!modelContextWindowCache.has(rKey)) {
+        if (!failedModelProbeRoutes.has(rKey)) {
+          needsContextWindowProbe = true
+        }
+        continue
+      }
+      const cw = modelContextWindowCache.get(rKey)
+      if (typeof cw === 'number' && Number.isFinite(cw) && cw > 0) {
+        minWindow = minWindow === null ? cw : Math.min(minWindow, cw)
+      }
+    }
+    if (needsContextWindowProbe && !disposed && !pendingVisionProbes.has(rec.sessionId)) {
+      queueMicrotask(() => {
+        if (disposed || pendingVisionProbes.has(rec.sessionId)) return
+        const currentRec = groupsBySessionId.get(rec.sessionId)
+        if (!currentRec || currentRec.state !== 'loaded') return
+        void probeGroupVisionModels(
+          currentRec,
+          ownedGroupAgents.get(currentRec.sessionId)?.agent ??
+            lookupLiveAgent(currentRec.sessionId),
+        ).catch(() => {})
+      })
+    }
+
+    const surfaceNodes = liveSession.surface.nodes
+    const keepRecentDefault = 4
+    const hasLeadingSystem =
+      surfaceNodes.length > 0 && liveSession.eventAt(surfaceNodes[0]!)?.type === 'system/message'
+    const surfaceMessageCount = hasLeadingSystem
+      ? Math.max(0, surfaceNodes.length - 1)
+      : surfaceNodes.length
+    const startIdx = hasLeadingSystem ? 1 : 0
+    const endIdx = surfaceNodes.length - keepRecentDefault - 1
+    const canCompact = surfaceNodes.length > keepRecentDefault + 1 && endIdx >= startIdx
+
+    return {
+      estimatedTokens: systemTokens + messageTokens,
+      contextWindow: minWindow,
+      systemTokens,
+      messageTokens,
+      surfaceMessageCount,
+      canCompact,
+    }
   }
 
   const toGroupView = (
@@ -3132,11 +4557,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     const memoryMode = resolveEffectiveMemoryMode(rec)
     const effectiveHuman = resolveEffectiveHumanIdentity(rec)
-    const liveSession = lookupLiveSession(rec.sessionId)
+    const rawLiveSession = lookupLiveSession(rec.sessionId)
+    // R5-P1-03: Only attach live session metrics (`contextUsage`, `memoryModeLocked`) when the live
+    // `Session` in `SessionStore` is verified to belong to THIS exact `rec.groupId` (never an ordinary chat!).
+    const liveSession =
+      rawLiveSession && verifiedGroupSessionObjects.get(rawLiveSession) === rec.groupId
+        ? rawLiveSession
+        : undefined
     const memoryModeLocked =
       rec.hasTurnStarted ||
       rec.speakerAttributions.size > 0 ||
       (liveSession ? readSessionEventsSafe(liveSession).some(e => e.type === 'turn/start') : false)
+    const contextUsage = liveSession ? computeRoomContextUsage(rec, members, liveSession) : undefined
     return {
       sessionId: rec.sessionId,
       groupId: rec.groupId,
@@ -3161,6 +4593,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       resolvedUserPersonaId: effectiveHuman.resolvedUserPersonaId,
       userPersonaMissing: effectiveHuman.userPersonaMissing,
       relay: orchestrator.getRelayState(rec.sessionId),
+      ...(contextUsage ? { contextUsage } : {}),
       speakerByMessageId: speakerRecord,
       speakerAttributionCount: totalCount,
       ...(truncated ? { speakersTruncated: true } : {}),
@@ -3172,10 +4605,18 @@ export function apply(ctx: Context, config: Config = {}): void {
   const buildSnapshot = (options?: {
     readonly fullSpeakersForSessionId?: string
   }): ApsisGroupChatSnapshot => {
-    // Only inspect live sessions that are neither known groups nor in the O(1) negative cache (`G-P2-03`)
+    const sourceSync = syncPersistenceSourceState()
+    // Only inspect live sessions that are neither known groups nor in the O(1) negative cache (`G-P2-03`),
+    // AND validate any live session shadowing an unverified cached group entry (`R3-P0-01`).
     for (const session of getSessionsSvc().list()) {
       const sid = normalizeSessionId(session)
-      if (!groupsBySessionId.has(sid) && !nonGroupSessionIds.has(sid)) {
+      if (groupsBySessionId.has(sid)) {
+        const cached = groupsBySessionId.get(sid)
+        const verifiedId = verifiedGroupSessionObjects.get(session)
+        if (!cached || verifiedId === undefined || verifiedId !== cached.groupId) {
+          hydrateGroupFromSession(session)
+        }
+      } else if (!nonGroupSessionIds.has(sid)) {
         hydrateGroupFromSession(session)
       }
     }
@@ -3188,11 +4629,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         }),
       )
 
-    const activeIndexSource = getPersistedIndexSource()
-    const indexReady =
-      activeIndexSource === undefined
-        ? true
-        : persistedIndexReady && indexedPersistenceSource === activeIndexSource
+    const indexReady = sourceSync.visibleIndexReady
+    const persistenceConnected = sourceSync.persistenceConnected
 
     return {
       revision,
@@ -3203,7 +4641,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       enablePerTurnMemoryRecall: getEnablePerTurnRecall(),
       sharePublicFactsInGroup: getSharePublicFacts(),
       memoryConnected: Boolean(getMemorySvc() && !getMemorySvc()?.isDisposed),
+      autoCompactionThresholdRatio: getCoreInfra()?.getAutoCompactionThresholdRatio?.() ?? 0.3,
       indexReady,
+      persistenceConnected,
       groups,
       lastError,
     }
@@ -3312,7 +4752,10 @@ export function apply(ctx: Context, config: Config = {}): void {
                 provider: string,
                 model: string,
                 signal?: AbortSignal,
-              ) => Promise<{ readonly inputModalities?: readonly string[] }>
+              ) => Promise<{
+                readonly inputModalities?: readonly string[]
+                readonly context?: { readonly contextWindow?: number }
+              }>
             })
           | undefined
       }
@@ -3321,12 +4764,25 @@ export function apply(ctx: Context, config: Config = {}): void {
     const members = resolveRosterMembers(rec.memberAgentIds)
     const routes: Array<{ readonly provider: string; readonly model: string }> = []
     const routeKeys = new Set<string>()
+    let hasMemberWithoutPrimaryModel = false
     for (const m of members) {
       if (m.primaryModel?.provider && m.primaryModel?.model) {
         const key = modelCacheKey(m.primaryModel)
         if (!routeKeys.has(key)) {
           routeKeys.add(key)
           routes.push(m.primaryModel)
+        }
+      } else {
+        hasMemberWithoutPrimaryModel = true
+      }
+    }
+    if (hasMemberWithoutPrimaryModel) {
+      const globalFallback = resolveGlobalFallbackModelRoute()
+      if (globalFallback) {
+        const key = modelCacheKey(globalFallback)
+        if (!routeKeys.has(key)) {
+          routeKeys.add(key)
+          routes.push(globalFallback)
         }
       }
     }
@@ -3386,9 +4842,15 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const extraCurRoute = externalAgent?.model.current()
     const extraCurNeedsLookup =
-      extraCurRoute !== undefined && !modelVisionSupportCache.has(modelCacheKey(extraCurRoute))
+      extraCurRoute !== undefined &&
+      (!modelVisionSupportCache.has(modelCacheKey(extraCurRoute)) ||
+        !modelContextWindowCache.has(modelCacheKey(extraCurRoute)))
     const allRoutesCached =
-      routes.every(r => modelVisionSupportCache.has(modelCacheKey(r))) && !extraCurNeedsLookup
+      routes.every(
+        r =>
+          modelVisionSupportCache.has(modelCacheKey(r)) &&
+          modelContextWindowCache.has(modelCacheKey(r)),
+      ) && !extraCurNeedsLookup
 
     if (allRoutesCached) {
       const cachedResults = routes.map(route => ({
@@ -3410,15 +4872,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       owned.agent.setModelProbePending(true)
     }
 
+    let discoveredContextWindow = false
     const lookupOne = async (route: { readonly provider: string; readonly model: string }) => {
       if (signal?.aborted) {
         throw toAbortError(signal.reason, 'Vision model probe aborted')
       }
       const key = modelCacheKey(route)
       const cached = modelVisionSupportCache.get(key)
-      if (cached !== undefined) {
+      if (cached !== undefined && modelContextWindowCache.has(key)) {
         return { route, supportsImage: cached }
       }
+      const routeRev = (modelInfoCacheRevision.get(key) ?? 0) + 1
+      modelInfoCacheRevision.set(key, routeRev)
       try {
         const info = await waitWithAbort(
           llm.resolveModelInfo!(route.provider, route.model, signal),
@@ -3429,11 +4894,36 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         const supportsImage =
           info.inputModalities !== undefined && info.inputModalities.includes('image')
-        modelVisionSupportCache.set(key, supportsImage)
+        // Guard cache writes against both superseded room probes and fresher per-route updates
+        if (
+          !disposed &&
+          visionProbeRevision.get(sid) === nextRev &&
+          modelInfoCacheRevision.get(key) === routeRev
+        ) {
+          failedModelProbeRoutes.delete(key)
+          modelVisionSupportCache.set(key, supportsImage)
+          const rawCw = info.context?.contextWindow
+          const nextCw =
+            typeof rawCw === 'number' && Number.isFinite(rawCw) && rawCw > 0
+              ? Math.floor(rawCw)
+              : null
+          const prevCw = modelContextWindowCache.get(key)
+          modelContextWindowCache.set(key, nextCw)
+          if (nextCw !== null && prevCw !== nextCw) {
+            discoveredContextWindow = true
+          }
+        }
         return { route, supportsImage }
       } catch (err) {
         if (signal?.aborted || isAbortLikeError(err)) {
           throw err
+        }
+        if (
+          !disposed &&
+          visionProbeRevision.get(sid) === nextRev &&
+          modelInfoCacheRevision.get(key) === routeRev
+        ) {
+          failedModelProbeRoutes.add(key)
         }
         return { route, supportsImage: false }
       }
@@ -3451,6 +4941,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         )
         if (!signal?.aborted) {
           applyResults(results)
+          if (discoveredContextWindow && !disposed && visionProbeRevision.get(sid) === nextRev) {
+            emitChange()
+          }
         }
       } catch {
         // Best-effort or aborted probe; fallback still applies on next resolution
@@ -3585,7 +5078,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         failedInitGroupErrors.delete(sid)
       },
       onInitFailed: err => {
-        if (!disposed && !deletingSessionIds.has(sid) && !isAbortLikeError(err)) {
+        if (!disposed && !isDeletingInActiveSource(sid) && !isAbortLikeError(err)) {
           failedInitGroupErrors.set(sid, err)
           logger.warn(`Failed to announce group agent "${sid}": ${formatErrorMessage(err)}`)
         }
@@ -3638,49 +5131,68 @@ export function apply(ctx: Context, config: Config = {}): void {
     getDetachSession: () => (() => void) | undefined,
     clearDetachSession: () => void,
     getFallbackOwnedAgent: () => GroupSessionAgent | undefined,
+    lifecycleMeta?: { readonly sourceGen: number; readonly session?: Session },
   ): (() => Promise<void>) => {
     const ownerCtx = getRoomOwnerCtx()
-    // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`, `A-P2-01`):
+    const lifecycleSourceGen = lifecycleMeta?.sourceGen ?? syncPersistenceSourceState().generation
+    const lifecycleSession = lifecycleMeta?.session
+    const matchesLifecycleOwnership = (entry: {
+      readonly sourceGen: number
+      readonly session?: Session
+    }): boolean => {
+      if (entry.sourceGen !== lifecycleSourceGen) return false
+      if (lifecycleSession !== undefined && entry.session !== undefined) {
+        return entry.session === lifecycleSession
+      }
+      return true
+    }
+    let lifecycleEntry!: RoomLifecycleDisposerEntry
+    // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`, `A-P2-01`, `R5-P0-01`):
     // 1. Abort active init/turn & wait for `whenIdle()` + `turn/end (aborted)` while session & writer stay live
     // 2. Dispose & detach GroupSessionAgent and its scope
-    // 3. Flush & close owned JSONL write handle
+    // 3. Flush & close owned JSONL write handle (strictly matching this lifecycle's sourceGen & Session!)
     // 4. Detach session from SessionStore last
     const disposeEffect = ownerCtx.effect(function* () {
       yield () => {
-        const unregMem = memorySessionDisposers.get(sid)
-        if (unregMem) {
-          memorySessionDisposers.delete(sid)
-          try {
-            unregMem()
-          } catch {
-            // Ignore memory disposer unlink errors
+        if (roomLifecycleDisposers.get(sid) === lifecycleEntry) {
+          roomLifecycleDisposers.delete(sid)
+          const unregMem = memorySessionDisposers.get(sid)
+          if (unregMem) {
+            memorySessionDisposers.delete(sid)
+            try {
+              unregMem()
+            } catch {
+              // Ignore memory disposer unlink errors
+            }
           }
         }
-        roomLifecycleDisposers.delete(sid)
         const detach = getDetachSession()
         clearDetachSession()
         detach?.()
       }
       yield async () => {
         const pendingInit = pendingPersistenceInit.get(sid)
-        if (pendingInit) {
-          await pendingInit.catch(() => {})
+        if (pendingInit && matchesLifecycleOwnership(pendingInit)) {
+          await pendingInit.promise.catch(() => {})
         }
-        const handle = ownedPersistenceHandles.get(sid)
-        if (handle) {
+        const handleEntry = ownedPersistenceHandles.get(sid)
+        if (handleEntry && matchesLifecycleOwnership(handleEntry)) {
           ownedPersistenceHandles.delete(sid)
           try {
-            await handle.flush()
+            await handleEntry.handle.flush()
           } catch {
             // Ignore flush errors on teardown; close() also drains buffered events
           } finally {
-            await handle.close().catch(() => {})
+            await handleEntry.handle.close().catch(() => {})
           }
         }
       }
       yield async () => {
         const ownedEntry = ownedGroupAgents.get(sid)
-        if (ownedEntry) {
+        if (
+          ownedEntry &&
+          (lifecycleSession === undefined || ownedEntry.agent.session === lifecycleSession)
+        ) {
           await ownedEntry.dispose({ skipDrain: true }).catch(() => {})
         } else {
           const fallbackAgent = getFallbackOwnedAgent()
@@ -3694,12 +5206,22 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       yield async () => {
         const ownedEntry = ownedGroupAgents.get(sid)
-        const activeAgent = ownedEntry?.agent ?? getFallbackOwnedAgent()
+        const activeAgent =
+          (ownedEntry &&
+          (lifecycleSession === undefined || ownedEntry.agent.session === lifecycleSession)
+            ? ownedEntry.agent
+            : undefined) ?? getFallbackOwnedAgent()
         activeAgent?.prepareShutdown()
-        orchestrator.interruptRelay(sid, {
-          abortActiveStream: true,
-          cancelPendingQueue: true,
-        })
+        if (
+          lifecycleSession === undefined ||
+          lookupLiveSession(sid) === undefined ||
+          lookupLiveSession(sid) === lifecycleSession
+        ) {
+          orchestrator.interruptRelay(sid, {
+            abortActiveStream: true,
+            cancelPendingQueue: true,
+          })
+        }
         const drainTimeoutMs = getShutdownDrainTimeoutMs()
         let timer: ReturnType<typeof setTimeout> | undefined
         let timedOut = false
@@ -3719,8 +5241,6 @@ export function apply(ctx: Context, config: Config = {}): void {
         try {
           await Promise.race([drain, timeout])
           if (timedOut) {
-            // Bounded shutdown cap (`P3R4-P2-04`, `R2-P2-02`): return promptly while leaving scope
-            // disposal gated behind `announceSettled` and open turn recovery to DSH startup replay.
             logger.warn(
               `Group chat room "${sid}" exceeded ${String(drainTimeoutMs)}ms shutdown drain budget; open turn will be finalized by DSH recovery on next open.`,
             )
@@ -3736,7 +5256,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     const disposeRoom = async (): Promise<void> => {
       await disposeEffect()
     }
-    roomLifecycleDisposers.set(sid, disposeRoom)
+    lifecycleEntry = {
+      dispose: disposeRoom,
+      sourceGen: lifecycleSourceGen,
+      ...(lifecycleSession ? { session: lifecycleSession } : {}),
+    }
+    roomLifecycleDisposers.set(sid, lifecycleEntry)
     const memorySvc = getMemorySvc()
     if (memorySvc && !memorySvc.isDisposed && typeof memorySvc.registerSessionDisposer === 'function') {
       try {
@@ -3822,6 +5347,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           detachSession = undefined
         },
         () => ownedAgent,
+        { sourceGen: syncPersistenceSourceState().generation, session },
       )
 
       detachSession = sessionsStore.enter!(session)
@@ -3903,38 +5429,112 @@ export function apply(ctx: Context, config: Config = {}): void {
         400,
       )
     }
-    if (deletingSessionIds.has(sid)) {
+    // R4-P0-01: Preserve exact `Session` object identity before normalizing to string SID.
+    const requiredHandle = assertLiveSessionHandleMatches(sessionOrId, sid)
+    const openSourceSync = syncPersistenceSourceState()
+    if (openSourceSync.changed) {
+      emitChange()
+    }
+    const openSource = openSourceSync.source
+    const openSourceGen = openSourceSync.generation
+    if (isDeletingInActiveSource(sid, openSourceGen)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
         404,
       )
     }
+    const isOpenSourceStillActive = (): boolean =>
+      !disposed &&
+      persistenceSourceGeneration === openSourceGen &&
+      getPersistedIndexSource() === openSource
 
     const existingPending = pendingRoomOpens.get(sid)
-    if (existingPending) {
-      return await existingPending
+    if (existingPending && !requiredHandle) {
+      if (existingPending.generation === openSourceGen && existingPending.source === openSource) {
+        return await existingPending.promise
+      }
+      // R2-P0-01: Never coalesce a new-source open onto a superseded stale-source open attempt.
+      if (!existingPending.abortController.signal.aborted) {
+        existingPending.abortController.abort(
+          toAbortError(
+            { kind: 'disposed' },
+            `Group chat session "${sid}" open superseded by persistence source change`,
+          ),
+        )
+      }
     }
 
     // R4-A-P1-01: Refuse reopening while a retiring agent from a timed-out delete is still in DSH's registry.
-    assertNoTearingDownOrStaleAgent(sid)
+    assertNoTearingDownOrStaleAgent(sid, requiredHandle?.session)
 
     const openAbort = new AbortController()
-    pendingRoomOpenAborts.set(sid, openAbort)
+    let pendingEntry!: PendingRoomOpenEntry
 
     const activationPromise = (async (): Promise<GroupSessionView> => {
       // 1. Idempotent fast-path when already loaded in memory
-      const liveExisting = lookupLiveSession(sid)
+      const liveExisting = requiredHandle
+        ? lookupLiveSession(requiredHandle.session)
+        : lookupLiveSession(sid)
+      if (requiredHandle && liveExisting !== requiredHandle.session) {
+        throw new GroupChatError(
+          `Group chat session "${sid}" was not found.`,
+          'APSIS_GROUP_NOT_FOUND',
+          404,
+        )
+      }
       if (liveExisting) {
         assertNoTearingDownOrStaleAgent(sid, liveExisting)
         const rec = ensureGroupRecord(liveExisting)
-        if (!rec) {
+        if (!rec || (requiredHandle && rec.groupId !== requiredHandle.rec.groupId)) {
           throw new GroupChatError(
             `Group chat session "${sid}" was not found.`,
             'APSIS_GROUP_NOT_FOUND',
             404,
           )
         }
+        const liveGroupId = rec.groupId
+        const fastGenBefore = getDeleteGeneration(sid)
+        const assertFastOpenStillValid = (): InternalGroupRecord => {
+          if (disposed || !isContextFiberActive(ctx)) {
+            throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+          }
+          if (
+            isDeletingInActiveSource(sid, openSourceGen) ||
+            getDeleteGeneration(sid) !== fastGenBefore
+          ) {
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+          if (!isOpenSourceStillActive()) {
+            throw new GroupChatError(
+              `Cannot open group chat session "${sid}": session persistence source changed during open.`,
+              'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+              503,
+            )
+          }
+          const liveNow = lookupLiveSession(liveExisting)
+          if (liveNow !== liveExisting) {
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+          const recNow = ensureGroupRecord(liveNow)
+          if (!recNow || recNow.groupId !== liveGroupId) {
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+          return recNow
+        }
+
         rec.state = 'loaded'
         if (!ownedGroupAgents.has(sid) && !lookupLiveAgent(sid)) {
           const registered = registerOwnedGroupAgent(liveExisting, rec)
@@ -3954,18 +5554,23 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
           }
         }
+        // R4-P1-04: Re-verify exact live Session identity, delete gen, and source after every async step!
+        const recAfterReady = assertFastOpenStillValid()
         await probeGroupVisionModels(
-          rec,
+          recAfterReady,
           ownedGroupAgents.get(sid)?.agent ?? lookupLiveAgent(sid),
           openAbort.signal,
         ).catch(() => {})
-        return toGroupView(rec, { includeAllSpeakers: true })
+        const recAfterProbe = assertFastOpenStillValid()
+        return toGroupView(recAfterProbe, { includeAllSpeakers: true })
       }
 
       // 2. Cold room hydration from durable `sessionPersistence`
       //    P2-01: Never promote a query-only room without durable write capability.
       const persistence = getSessionPersistenceSvc()
       const sessionQuery = getSessionQuerySvc()
+      const queryIdentityAtStart = sessionQuery ? unwrapServiceIdentity(sessionQuery) : undefined
+      const queryGenAtStart = openSourceSync.queryGeneration
       const sessionsStore = getSessionsSvc() as SessionStore & {
         prepare?: SessionStore['prepare']
         enter?: SessionStore['enter']
@@ -3981,11 +5586,18 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (disposed || !isContextFiberActive(ctx)) {
           throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
         }
-        if (deletingSessionIds.has(sid) || getDeleteGeneration(sid) !== genBefore) {
+        if (isDeletingInActiveSource(sid, openSourceGen) || getDeleteGeneration(sid) !== genBefore) {
           throw new GroupChatError(
             `Group chat session "${sid}" was not found.`,
             'APSIS_GROUP_NOT_FOUND',
             404,
+          )
+        }
+        if (!isOpenSourceStillActive()) {
+          throw new GroupChatError(
+            `Cannot open group chat session "${sid}": session persistence source changed during open.`,
+            'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+            503,
           )
         }
       }
@@ -3995,14 +5607,46 @@ export function apply(ctx: Context, config: Config = {}): void {
       let ownedAgent: GroupSessionAgent | undefined
       let disposeLifecycle: (() => Promise<void>) | undefined
       let openedHandle: OptionalSessionHandle | undefined
+      let transferredHandle: OptionalSessionHandle | undefined
+      let addedOwnedPersistenceSession = false
 
       try {
-        if (persistence) {
+        if (persistence && unwrapServiceIdentity(persistence) === openSource) {
           try {
-            openedHandle = await persistence.open(sid as SessionId, 'write')
+            // R3-P2-03 & R4-P2-02: Observe `openAbort.signal` while opening so stalled dead sources
+            // cannot pin pending open entries indefinitely. Attach late-handle `.close()` directly
+            // in the rejection path (never via a mutable boolean checked in a racing callback) so
+            // handle delivery on ANY microtask (0, 1, 2, ...) ALWAYS closes cleanly with 0 leaks!
+            const rawOpenPromise = persistence.open(sid as SessionId, 'write')
+            rawOpenPromise.catch(() => {})
+            let handleAdopted = false
+            try {
+              openedHandle = await waitWithAbort(rawOpenPromise, openAbort.signal)
+              handleAdopted = true
+            } catch (openWaitErr) {
+              if (!handleAdopted) {
+                void rawOpenPromise.then(
+                  lateHandle => {
+                    void lateHandle.close().catch(() => {})
+                  },
+                  () => {},
+                )
+              }
+              if (openAbort.signal.aborted) {
+                assertOpenStillValid()
+              }
+              throw openWaitErr
+            }
           } catch (err) {
             if (isSessionNotFoundError(err)) {
-              groupsBySessionId.delete(sid)
+              // R2-P0-01: Never let a delayed A `NotFound` delete B's newly indexed room!
+              if (isOpenSourceStillActive() && !lookupLiveSession(sid)) {
+                const existingRec = groupsBySessionId.get(sid)
+                if (existingRec && existingRec.indexedSourceGeneration === openSourceGen) {
+                  groupsBySessionId.delete(sid)
+                  persistedScannedRevisions.delete(sid)
+                }
+              }
               throw new GroupChatError(
                 `Group chat session "${sid}" was not found.`,
                 'APSIS_GROUP_NOT_FOUND',
@@ -4016,7 +5660,9 @@ export function apply(ctx: Context, config: Config = {}): void {
 
           // P1-04: Reject DSH subagent child logs from header BEFORE reading or appending recovery events
           if (openedHandle.header.origin === 'subagent') {
-            nonGroupSessionIds.add(sid)
+            if (isOpenSourceStillActive()) {
+              nonGroupSessionIds.add(sid)
+            }
             await openedHandle.close().catch(() => {})
             openedHandle = undefined
             throw new GroupChatError(
@@ -4026,7 +5672,15 @@ export function apply(ctx: Context, config: Config = {}): void {
             )
           }
 
-          const coldRead = await openedHandle.read(0)
+          let coldRead: Awaited<ReturnType<OptionalSessionHandle['read']>>
+          try {
+            coldRead = await waitWithAbort(openedHandle.read(0), openAbort.signal)
+          } catch (readWaitErr) {
+            if (openAbort.signal.aborted) {
+              assertOpenStillValid()
+            }
+            throw readWaitErr
+          }
           assertOpenStillValid()
           const verifiedGroup = buildGroupRecordFromEvents(
             sid,
@@ -4096,9 +5750,9 @@ export function apply(ctx: Context, config: Config = {}): void {
               throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
             }
 
-            // P1-05: Register lifecycle + enter/announce session BEFORE transferring writer ownership
-            // to `ownedPersistenceHandles`, so any inactive-context or registration failure closes
-            // `openedHandle` immediately in `catch`.
+            // P1-05 & R5-P0-01: Register lifecycle bound to `(openSourceGen, session)` BEFORE transferring
+            // writer ownership to `ownedPersistenceHandles`, so any inactive-context or registration failure
+            // closes `openedHandle` immediately in `catch`, and stale teardowns never touch another source!
             disposeLifecycle = registerOwnedRoomCompositeLifecycle(
               sid,
               () => detachSession,
@@ -4106,10 +5760,12 @@ export function apply(ctx: Context, config: Config = {}): void {
                 detachSession = undefined
               },
               () => ownedAgent,
+              { sourceGen: openSourceGen, session },
             )
             if (disposed || !roomLifecycleDisposers.has(sid) || !isContextFiberActive(ownerCtx)) {
               throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
             }
+            assertOpenStillValid()
             detachSession = sessionsStore.enter!(session)
             sessionsStore.announce!(session)
             assertOpenStillValid()
@@ -4117,8 +5773,14 @@ export function apply(ctx: Context, config: Config = {}): void {
               throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
             }
 
-            ownedPersistenceHandles.set(sid, openedHandle)
+            transferredHandle = openedHandle
+            ownedPersistenceHandles.set(sid, {
+              handle: openedHandle,
+              sourceGen: openSourceGen,
+              session,
+            })
             ownedPersistenceSessions.add(sid)
+            addedOwnedPersistenceSession = true
             openedHandle = undefined // Ownership transferred ONLY after lifecycle & session registration succeeded
           } else {
             assertOpenStillValid()
@@ -4139,33 +5801,63 @@ export function apply(ctx: Context, config: Config = {}): void {
               await openedHandle.append(unstoredSuffix)
               assertOpenStillValid()
             }
-            ownedPersistenceHandles.set(sid, openedHandle)
+            transferredHandle = openedHandle
+            ownedPersistenceHandles.set(sid, {
+              handle: openedHandle,
+              sourceGen: openSourceGen,
+              session,
+            })
             ownedPersistenceSessions.add(sid)
+            addedOwnedPersistenceSession = true
             openedHandle = undefined
           }
         } else if (sessionQuery?.observeSession || groupsBySessionId.has(sid)) {
           // P2-01: Query-only fallback cannot persist writes — verify whether the room actually exists
           // (so unknown/subagent IDs still return 404), then fail closed with 503!
-          let existsAsGroup = groupsBySessionId.has(sid)
+          const cachedRec = groupsBySessionId.get(sid)
+          let existsAsGroup = Boolean(
+            cachedRec && cachedRec.indexedSourceGeneration === openSourceGen,
+          )
           if (!existsAsGroup && sessionQuery?.observeSession) {
             try {
               const obs = await sessionQuery.observeSession(sid as SessionId)
+              let obsSubagent = false
+              let obsIsGroup = false
               try {
-                if (obs.header.origin === 'subagent') {
-                  nonGroupSessionIds.add(sid)
-                  existsAsGroup = false
-                } else {
-                  existsAsGroup =
-                    buildGroupRecordFromEvents(
-                      sid,
-                      obs.header.createdAt,
-                      obs.events,
-                      'indexed',
-                      true,
-                    ) !== undefined
+                if (
+                  isOpenSourceStillActive() &&
+                  queryIdentityAtStart !== undefined &&
+                  sessionQueryGeneration === queryGenAtStart &&
+                  unwrapServiceIdentity(getSessionQuerySvc()) === queryIdentityAtStart
+                ) {
+                  if (obs.header.origin === 'subagent') {
+                    obsSubagent = true
+                  } else {
+                    obsIsGroup =
+                      buildGroupRecordFromEvents(
+                        sid,
+                        obs.header.createdAt,
+                        obs.events,
+                        'indexed',
+                        true,
+                      ) !== undefined
+                  }
                 }
               } finally {
                 obs[Symbol.dispose]?.()
+              }
+              if (
+                isOpenSourceStillActive() &&
+                queryIdentityAtStart !== undefined &&
+                sessionQueryGeneration === queryGenAtStart &&
+                unwrapServiceIdentity(getSessionQuerySvc()) === queryIdentityAtStart
+              ) {
+                if (obsSubagent) {
+                  nonGroupSessionIds.add(sid)
+                  existsAsGroup = false
+                } else {
+                  existsAsGroup = obsIsGroup
+                }
               }
             } catch {
               existsAsGroup = false
@@ -4192,6 +5884,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           )
         }
 
+        assertOpenStillValid()
         if (!session) {
           throw new GroupChatError(
             `Group chat session "${sid}" could not be loaded.`,
@@ -4209,7 +5902,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           )
         }
         hydrated.persisted = true
+        hydrated.indexedFromPrimary = true
+        hydrated.diskOwnershipRevoked = false
+        hydrated.indexedSourceGeneration = openSourceGen
+        hydrated.persistedVerifiedAtGeneration = openSourceGen
         hydrated.state = 'loaded'
+        assertOpenStillValid()
         assertNoTearingDownOrStaleAgent(sid, session)
         ownedAgent = registerOwnedGroupAgent(session, hydrated)
         if (ownedAgent) {
@@ -4256,36 +5954,65 @@ export function apply(ctx: Context, config: Config = {}): void {
               await ownedAgent.disposeScopeSafe()
             }
           }
-          const transferred = ownedPersistenceHandles.get(sid)
-          if (transferred) {
-            ownedPersistenceHandles.delete(sid)
-            ownedPersistenceSessions.delete(sid)
-            await transferred.close().catch(() => {})
+          if (transferredHandle) {
+            const toClose = transferredHandle
+            transferredHandle = undefined
+            if (ownedPersistenceHandles.get(sid)?.handle === toClose) {
+              ownedPersistenceHandles.delete(sid)
+            }
+            await toClose.close().catch(() => {})
           }
           if (detachSession) {
             detachSession()
             detachSession = undefined
           }
         }
-        ownedPersistenceSessions.delete(sid)
-        failedInitGroupErrors.delete(sid)
-        const rolledBackRec = groupsBySessionId.get(sid)
-        if (rolledBackRec && !lookupLiveSession(sid)) {
-          rolledBackRec.state = 'indexed'
-          emitChange()
+        if (addedOwnedPersistenceSession && !ownedPersistenceHandles.has(sid)) {
+          ownedPersistenceSessions.delete(sid)
+        }
+        if (isOpenSourceStillActive()) {
+          failedInitGroupErrors.delete(sid)
+          const rolledBackRec = groupsBySessionId.get(sid)
+          if (
+            rolledBackRec &&
+            !lookupLiveSession(sid) &&
+            rolledBackRec.indexedSourceGeneration === openSourceGen
+          ) {
+            rolledBackRec.state = 'indexed'
+            emitChange()
+          }
+        }
+        if (openAbort.signal.aborted) {
+          assertOpenStillValid()
         }
         throw err
       }
     })().finally(() => {
-      if (pendingRoomOpens.get(sid) === activationPromise) {
+      if (pendingRoomOpens.get(sid) === pendingEntry) {
         pendingRoomOpens.delete(sid)
       }
-      if (pendingRoomOpenAborts.get(sid) === openAbort) {
-        pendingRoomOpenAborts.delete(sid)
+      const activeSet = activeRoomOpensBySession.get(sid)
+      if (activeSet) {
+        activeSet.delete(pendingEntry)
+        if (activeSet.size === 0) {
+          activeRoomOpensBySession.delete(sid)
+        }
       }
     })
 
-    pendingRoomOpens.set(sid, activationPromise)
+    pendingEntry = {
+      source: openSource,
+      generation: openSourceGen,
+      promise: activationPromise,
+      abortController: openAbort,
+    }
+    pendingRoomOpens.set(sid, pendingEntry)
+    let activeSet = activeRoomOpensBySession.get(sid)
+    if (!activeSet) {
+      activeSet = new Set()
+      activeRoomOpensBySession.set(sid, activeSet)
+    }
+    activeSet.add(pendingEntry)
     return await activationPromise
   }
 
@@ -4356,6 +6083,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           ? ''
           : rawUserPersonaId.trim()
     const titleChanged = nextTitle !== rec.title
+    const normalizedNextHumanBio =
+      nextHumanBio && nextHumanBio.length > 0 ? nextHumanBio : undefined
+    const normalizedNextUserPersonaId =
+      nextUserPersonaId && nextUserPersonaId.length > 0 ? nextUserPersonaId : undefined
+    // R2-P2-02: Compute change diff BEFORE `appendPluginRecord` synchronously mutates `rec` via `session/event`!
+    const rosterOrIdentityChanged =
+      rec.hideHumanIdentity !== nextHideHumanIdentity ||
+      rec.humanBio !== normalizedNextHumanBio ||
+      rec.userPersonaId !== normalizedNextUserPersonaId ||
+      rec.memberAgentIds.length !== nextMembers.length ||
+      rec.memberAgentIds.some((id, idx) => id !== nextMembers[idx])
     const updatedAt = new Date().toISOString()
 
     // G-P2-01: Strictly persist durable event BEFORE mutating in-memory state so a failed write
@@ -4389,10 +6127,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     rec.updatedAt = updatedAt
 
+    if (rosterOrIdentityChanged) {
+      lastObservedSystemTokensBySessionId.delete(rec.sessionId)
+    }
+
     if (titleChanged && nextTitle.length > 0) {
       appendSessionTitleSafe(session, nextTitle)
     }
 
+    bumpRoomRecordVersion(rec.sessionId)
     // Immediately prune any removed agents from active queued relay hops
     orchestrator.pruneQueuedSpeakers(rec.sessionId, rec.memberAgentIds)
     probeGroupVisionModels(rec, lookupLiveAgent(rec.sessionId))
@@ -4453,324 +6196,1008 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
-    // P1-04: Reject live subagent child immediately as non-group (404)
-    const liveBeforeDelete = lookupLiveSession(sid)
-    if (liveBeforeDelete && liveBeforeDelete.header.origin === 'subagent') {
-      nonGroupSessionIds.add(sid)
-      throw new GroupChatError(
-        `Group chat session "${sid}" was not found.`,
-        'APSIS_GROUP_NOT_FOUND',
-        404,
-      )
+    // R3-P0-03: Freeze source identity, persistence identity, and monotonic generation AT ENTRY
+    // (including `undefined` pure in-memory mode!) BEFORE any async lookup/index wait or teardown.
+    const startSync = syncPersistenceSourceState()
+    if (startSync.changed) {
+      emitChange()
     }
-
-    let rec = ensureGroupRecord(sid)
-    if (!rec) {
-      await refreshPersistedGroupIndex()
-      rec = ensureGroupRecord(sid)
-    }
-    if (!rec) {
-      // Last-chance direct check against persistence (rejects subagents via header check first)
-      const probed = await readGroupSessionEvents(sid, { cacheIndexed: false })
-      rec = probed?.rec
-    }
-    if (!rec) {
-      throw new GroupChatError(
-        `Group chat session "${sid}" was not found.`,
-        'APSIS_GROUP_NOT_FOUND',
-        404,
-      )
-    }
-
-    // P2-01 & R4-A-P3-01: Fail closed when durable delete capability is unavailable for a truly persisted room
+    const deleteSourceIdentity = startSync.source
+    const deleteSourceGen = startSync.generation
     const persistence = getSessionPersistenceSvc()
-    const canDeleteDurably = Boolean(
-      persistence &&
-        (typeof persistence.delete === 'function' || typeof persistence.stat === 'function'),
-    )
-    const needsDurableDelete =
-      rec.persisted || (rec.state === 'indexed' && !pendingInMemoryDeleteIds.has(sid))
-    if (needsDurableDelete && !canDeleteDurably) {
-      throw new GroupChatError(
-        `Cannot delete persisted group chat session "${sid}": durable session persistence delete capability is unavailable.`,
-        'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
-        503,
-      )
-    }
+    const deletePersistenceIdentity = persistence ? unwrapServiceIdentity(persistence) : undefined
 
-    // P1-03: Bump deletion generation immediately so any in-flight cold read / send fails closed
-    bumpDeleteGeneration(sid)
-    deletingSessionIds.add(sid)
-    try {
-      // R2-P2-01: Proactively abort any in-flight `open_group` activation & agent init BEFORE
-      // awaiting `pendingOpen`, eliminating wait cycles and releasing the persistence write handle immediately.
-      const pendingOpenAbort = pendingRoomOpenAborts.get(sid)
-      if (pendingOpenAbort && !pendingOpenAbort.signal.aborted) {
-        pendingOpenAbort.abort(
-          toAbortError({ kind: 'disposed' }, `Group chat session "${sid}" deleted during open`),
+    const existingDelete = pendingRoomDeletes.get(sid)
+    // R4-P0-01 & R5-P2-02: Preserve exact `Session` handle identity AND unify `pendingRoomDeletes`
+    // coalescing into a single deterministic gate so a valid handle for a new same-source room C
+    // NEVER coalesces onto an older delete attempt for A!
+    let requiredLiveSession: Session | undefined
+    let requiredHandleRec: InternalGroupRecord | undefined
+    if (typeof sessionOrId !== 'string') {
+      if (existingDelete) {
+        if (
+          existingDelete.sourceGen === deleteSourceGen &&
+          existingDelete.sourceIdentity === deleteSourceIdentity &&
+          existingDelete.targetSession === sessionOrId
+        ) {
+          return await existingDelete.promise
+        }
+        // Check if caller passed a stale/detached handle (404) vs a valid different live room (409 BUSY)
+        assertLiveSessionHandleMatches(sessionOrId, sid)
+        throw new GroupChatError(
+          `Cannot delete group chat session "${sid}": a previous deletion for this session is still finishing.`,
+          'APSIS_GROUP_BUSY',
+          409,
         )
       }
-      ownedGroupAgents.get(sid)?.agent.prepareShutdown()
-      const pendingOpen = pendingRoomOpens.get(sid)
-      if (pendingOpen) {
-        await pendingOpen.catch(() => {})
+      const handleMatch = assertLiveSessionHandleMatches(sessionOrId, sid)
+      requiredLiveSession = handleMatch?.session
+      requiredHandleRec = handleMatch?.rec
+    } else if (existingDelete) {
+      if (
+        existingDelete.sourceGen === deleteSourceGen &&
+        existingDelete.sourceIdentity === deleteSourceIdentity &&
+        existingDelete.targetSession === undefined
+      ) {
+        return await existingDelete.promise
       }
+      throw new GroupChatError(
+        `Cannot delete group chat session "${sid}": a previous deletion for this session is still finishing.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
 
-      // 1. Stop active relay immediately
-      stopGroupRelay(sid, { abortActiveStream: true })
-
-      // 2. Tear down live GroupSessionAgent, native ReactLoopAgent (+ agent.scope & owned writer),
-      //    owned persistence handle, and live Session BEFORE deleting durable files.
-      const unregMem = memorySessionDisposers.get(sid)
-      if (unregMem) {
-        memorySessionDisposers.delete(sid)
-        try {
-          unregMem()
-        } catch {
-          // Ignore
-        }
+    // P1-04: Reject live subagent child immediately as non-group (404)
+    const liveBeforeDelete = requiredLiveSession ?? lookupLiveSession(sid)
+    if (liveBeforeDelete && liveBeforeDelete.header.origin === 'subagent') {
+      nonGroupSessionIds.add(sid)
+      verifiedGroupSessionObjects.delete(liveBeforeDelete)
+      if (groupsBySessionId.delete(sid)) {
+        persistedScannedRevisions.delete(sid)
+        bumpRoomRecordVersion(sid)
       }
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
 
-      const disposeRoom = roomLifecycleDisposers.get(sid)
-      if (disposeRoom) {
-        roomLifecycleDisposers.delete(sid)
-        await Promise.resolve(disposeRoom()).catch(() => {})
-      } else {
-        const ownedEntry = ownedGroupAgents.get(sid)
-        if (ownedEntry) {
-          await ownedEntry.dispose().catch(() => {})
-        } else {
-          // P1-01: First run captured native `AgentHandle.dispose()` (cancels agent, awaits idle,
-          // disposes `agent.scope`, closes JSONL write handle, and detaches both agent & session).
-          const capturedAgentDispose = capturedExternalAgentDisposers.get(sid)
-          if (capturedAgentDispose) {
-            capturedExternalAgentDisposers.delete(sid)
-            await Promise.resolve(capturedAgentDispose()).catch(() => {})
+    const assertDeletePersistenceSourceUnchanged = (): void => {
+      if (disposed) {
+        throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+      }
+      const currentPersistence = getSessionPersistenceSvc()
+      const currentPersistenceId = currentPersistence
+        ? unwrapServiceIdentity(currentPersistence)
+        : undefined
+      if (
+        persistenceSourceGeneration !== deleteSourceGen ||
+        getPersistedIndexSource() !== deleteSourceIdentity ||
+        currentPersistenceId !== deletePersistenceIdentity
+      ) {
+        throw new GroupChatError(
+          `Cannot delete group chat session "${sid}": session persistence source changed during deletion.`,
+          'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          503,
+        )
+      }
+    }
+
+    let shouldReconcileSearchAfterMutex = false
+    let deleteEntry!: PendingRoomDeleteEntry
+    const deletePromise = (async (): Promise<DeleteGroupSessionResult> => {
+      const deleteWatch = watchSessionLifecycle(sid)
+      try {
+        let rec = requiredHandleRec ?? ensureGroupRecord(sessionOrId)
+        if (!requiredLiveSession) {
+          if (
+            rec &&
+            rec.state === 'indexed' &&
+            !lookupLiveSession(sid) &&
+            rec.indexedSourceGeneration !== deleteSourceGen
+          ) {
+            groupsBySessionId.delete(sid)
+            bumpRoomRecordVersion(sid)
+            rec = undefined
           }
-          const extAgent = lookupLiveAgent(sid)
-          if (extAgent) {
-            if (tearingDownOwnedAgents.has(extAgent) || extAgent instanceof GroupSessionAgent) {
-              // R3-P2-01: An owned `GroupSessionAgent` already tearing down can remain in DSH's
-              // `agents` registry while `entry.announcing === true` defers detach. Never treat it
-              // as an external agent or block unboundedly in `whenIdle()` / raw `scope.dispose()`;
-              // let the registry check below return retryable `409 APSIS_GROUP_BUSY`.
-              if (extAgent instanceof GroupSessionAgent) {
-                const alreadyTearingDown = tearingDownOwnedAgents.has(extAgent)
-                tearingDownOwnedAgents.add(extAgent)
-                extAgent.prepareShutdown()
-                if (!alreadyTearingDown || !extAgent.isAnnouncementInFlight()) {
-                  await waitBoundedDrain([extAgent.whenIdle()], getShutdownDrainTimeoutMs())
-                }
-                extAgent.dispose()
-                await extAgent.disposeScopeSafe()
-              }
-            } else {
+          if (!rec && !lookupLiveSession(sid)) {
+            await refreshPersistedGroupIndex()
+            assertDeletePersistenceSourceUnchanged()
+            rec = ensureGroupRecord(sid)
+          }
+          if (
+            rec &&
+            rec.state === 'indexed' &&
+            !lookupLiveSession(sid) &&
+            rec.indexedSourceGeneration !== deleteSourceGen
+          ) {
+            groupsBySessionId.delete(sid)
+            bumpRoomRecordVersion(sid)
+            rec = undefined
+          }
+          if (!rec && !lookupLiveSession(sid)) {
+            // Last-chance direct check against persistence (rejects subagents via header check first)
+            const probed = await readGroupSessionEvents(sid, { cacheIndexed: false })
+            assertDeletePersistenceSourceUnchanged()
+            rec = probed?.rec
+          }
+        }
+        if (!rec) {
+          throw new GroupChatError(
+            `Group chat session "${sid}" was not found.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+
+        assertDeletePersistenceSourceUnchanged()
+        if (
+          rec.state === 'indexed' &&
+          !lookupLiveSession(sid) &&
+          rec.indexedSourceGeneration !== deleteSourceGen
+        ) {
+          groupsBySessionId.delete(sid)
+          bumpRoomRecordVersion(sid)
+          throw new GroupChatError(
+            `Group chat session "${sid}" was not found in the active persistence source.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+
+        // R3-P0-02: Freeze the exact target `groupId` so verification proves the persisted session is
+        // THIS exact group chat, never a different group chat that happens to reuse the same SID!
+        const targetGroupId = rec.groupId
+
+        // P2-01 & R4-A-P3-01: Fail closed when durable delete capability is unavailable for a truly persisted room
+        const canDeleteDurably = Boolean(
+          persistence &&
+            (typeof persistence.delete === 'function' || typeof persistence.stat === 'function'),
+        )
+        const needsDurableDelete =
+          rec.persisted || (rec.state === 'indexed' && !pendingInMemoryDeleteIds.has(sid))
+        if (needsDurableDelete && !canDeleteDurably) {
+          throw new GroupChatError(
+            `Cannot delete persisted group chat session "${sid}": durable session persistence delete capability is unavailable.`,
+            'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+            503,
+          )
+        }
+
+        type PersistedGroupVerificationResult =
+          | 'verified_group'
+          | 'not_found'
+          | 'not_group'
+          | 'live_conflict'
+          | 'source_changed'
+          | 'unreadable'
+          | 'unsupported'
+
+        // R5-P0-03: Compare persisted revision BEFORE open AND AFTER `handle.close()` so a cold
+        // log replacement during `handle.close()` is immediately detected and re-verified!
+        const verifyPersistedSessionIsGroup = async (
+          targetPersistence: OptionalSessionPersistence,
+          expectedGroupId: string,
+          verifyOpts?: { readonly forbidLive?: boolean },
+        ): Promise<PersistedGroupVerificationResult> => {
+          const isStillExpectedSource = (): boolean =>
+            !disposed &&
+            persistenceSourceGeneration === deleteSourceGen &&
+            getPersistedIndexSource() === deleteSourceIdentity &&
+            unwrapServiceIdentity(getSessionPersistenceSvc()) ===
+              unwrapServiceIdentity(targetPersistence)
+          const hasForbiddenLive = (): boolean =>
+            Boolean(
+              verifyOpts?.forbidLive &&
+                (lookupLiveSession(sid) !== undefined || lookupLiveAgent(sid) !== undefined),
+            )
+
+          if (!isStillExpectedSource()) return 'source_changed'
+          if (hasForbiddenLive()) return 'live_conflict'
+          if (typeof targetPersistence.open !== 'function') return 'unsupported'
+
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const revBefore = await readPersistedRevisionSafe(targetPersistence, sid)
+            if (!isStillExpectedSource()) return 'source_changed'
+            if (hasForbiddenLive()) return 'live_conflict'
+
+            let result: PersistedGroupVerificationResult = 'unreadable'
+            try {
+              const handle = await targetPersistence.open(sid as SessionId, 'read')
               try {
-                extAgent.cancel({ kind: 'disposed' })
+                if (!isStillExpectedSource()) {
+                  result = 'source_changed'
+                } else if (hasForbiddenLive()) {
+                  result = 'live_conflict'
+                } else if (handle.header.origin === 'subagent') {
+                  result = 'not_group'
+                } else {
+                  const readRes = await handle.read(0)
+                  if (!isStillExpectedSource()) {
+                    result = 'source_changed'
+                  } else if (hasForbiddenLive()) {
+                    result = 'live_conflict'
+                  } else {
+                    const built = buildGroupRecordFromEvents(
+                      sid,
+                      handle.header.createdAt,
+                      readRes.events,
+                      'indexed',
+                      true,
+                    )
+                    result =
+                      built && built.groupId === expectedGroupId ? 'verified_group' : 'not_group'
+                  }
+                }
+              } finally {
+                await handle.close().catch(() => {})
+              }
+            } catch (err) {
+              if (!isStillExpectedSource()) return 'source_changed'
+              if (hasForbiddenLive()) return 'live_conflict'
+              if (isSessionNotFoundError(err)) return 'not_found'
+              return 'unreadable'
+            }
+
+            if (!isStillExpectedSource()) return 'source_changed'
+            if (hasForbiddenLive()) return 'live_conflict'
+            if (result !== 'verified_group') return result
+
+            if (revBefore !== undefined) {
+              const revAfter = await readPersistedRevisionSafe(targetPersistence, sid)
+              if (!isStillExpectedSource()) return 'source_changed'
+              if (hasForbiddenLive()) return 'live_conflict'
+              if (revAfter !== revBefore) {
+                if (attempt === 0) continue
+                return 'unreadable'
+              }
+            }
+            return result
+          }
+          return 'unreadable'
+        }
+
+        const resolveLiveSessionGroupIdForDelete = (liveSession: Session): string | undefined => {
+          if (lookupLiveSession(liveSession) !== liveSession) return undefined
+          if (liveSession.header.origin === 'subagent') return undefined
+          const verifiedId = verifiedGroupSessionObjects.get(liveSession)
+          if (verifiedId !== undefined) return verifiedId
+          if (verifiedNonGroupSessionObjects.has(liveSession)) return undefined
+          const inspected = buildGroupRecordFromEvents(
+            sid,
+            liveSession.header.createdAt,
+            readSessionEventsSafe(liveSession),
+            'loaded',
+            false,
+          )
+          return inspected?.groupId
+        }
+
+        const throwOnForeignOrChangedLive = (intrudingLive: Session | undefined): never => {
+          if (intrudingLive) {
+            const intrudingGroupId = resolveLiveSessionGroupIdForDelete(intrudingLive)
+            if (
+              !intrudingGroupId ||
+              intrudingGroupId !== targetGroupId ||
+              (requiredLiveSession !== undefined && intrudingLive !== requiredLiveSession)
+            ) {
+              throw new GroupChatError(
+                `Group chat session "${sid}" was not found.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
+              )
+            }
+          }
+          throw new GroupChatError(
+            `Cannot delete group chat session "${sid}": a new live session became active during deletion.`,
+            'APSIS_GROUP_BUSY',
+            409,
+          )
+        }
+
+        let sawExplicitNotGroup = false
+        const liveEpochAtPreVerifyStart = deleteWatch.getSessionCreatedSeq()
+
+        // R2-P0-02, R3-P0-02 & R4-P1-03: Authoritative pre-delete ownership verification (SID + `groupId` + source)
+        // BEFORE tearing down live state or touching `deleteSessionCascade` / `persistence.delete`.
+        if (persistence) {
+          const inFlightInitEntry = pendingPersistenceInit.get(sid)
+          if (inFlightInitEntry && inFlightInitEntry.sourceGen === deleteSourceGen) {
+            await inFlightInitEntry.promise.catch(() => {})
+            assertDeletePersistenceSourceUnchanged()
+          }
+          const liveAtStart = lookupLiveSession(sid)
+          if (requiredLiveSession !== undefined && liveAtStart !== requiredLiveSession) {
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+          if (liveAtStart) {
+            const verifiedLiveRec = ensureGroupRecord(liveAtStart)
+            if (!verifiedLiveRec || verifiedLiveRec.groupId !== targetGroupId) {
+              throw new GroupChatError(
+                `Group chat session "${sid}" was not found.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
+              )
+            }
+          }
+          const preVerify = await verifyPersistedSessionIsGroup(persistence, targetGroupId)
+          if (preVerify === 'source_changed' || preVerify === 'unreadable') {
+            throw new GroupChatError(
+              `Cannot delete group chat session "${sid}": unable to verify session ownership in the active persistence source.`,
+              'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+              503,
+            )
+          }
+          if (preVerify === 'not_group') {
+            sawExplicitNotGroup = true
+            rec.persistedVerifiedAtGeneration = undefined
+            rec.diskOwnershipRevoked = true
+            persistedScannedRevisions.delete(sid)
+            if (!lookupLiveSession(sid) && persistenceSourceGeneration === deleteSourceGen) {
+              const cur = groupsBySessionId.get(sid)
+              if (cur && cur.groupId === targetGroupId) {
+                groupsBySessionId.delete(sid)
+                bumpRoomRecordVersion(sid)
+                emitChange()
+              }
+            }
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found in the active persistence source.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+          if (preVerify === 'not_found') {
+            if (!lookupLiveSession(sid) && persistenceSourceGeneration === deleteSourceGen) {
+              const cur = groupsBySessionId.get(sid)
+              if (cur && cur.groupId === targetGroupId) {
+                groupsBySessionId.delete(sid)
+                persistedScannedRevisions.delete(sid)
+                bumpRoomRecordVersion(sid)
+                emitChange()
+              }
+              throw new GroupChatError(
+                `Group chat session "${sid}" was not found in the active persistence source.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
+              )
+            }
+            if (
+              rec.persisted &&
+              rec.indexedSourceGeneration !== undefined &&
+              rec.indexedSourceGeneration !== deleteSourceGen
+            ) {
+              throw new GroupChatError(
+                `Cannot delete group chat session "${sid}": owning persistence source is no longer mounted.`,
+                'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+                503,
+              )
+            }
+          } else if (preVerify === 'verified_group') {
+            rec.persisted = true
+            rec.indexedFromPrimary = true
+            rec.diskOwnershipRevoked = false
+            rec.indexedSourceGeneration = deleteSourceGen
+            rec.persistedVerifiedAtGeneration = deleteSourceGen
+          } else if (
+            preVerify === 'unsupported' &&
+            rec.indexedSourceGeneration !== undefined &&
+            rec.indexedSourceGeneration !== deleteSourceGen
+          ) {
+            throw new GroupChatError(
+              `Cannot delete group chat session "${sid}": owning persistence source is no longer mounted.`,
+              'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+              503,
+            )
+          }
+        }
+
+        assertDeletePersistenceSourceUnchanged()
+        // R4-P0-02: Re-verify live Session/Agent identity AFTER `preVerify` (and its `handle.close()`)
+        // BEFORE entering teardown so a newly restored ordinary single chat is NEVER cancelled or closed!
+        const assertLiveIdentityBeforeTeardown = (): {
+          readonly targetSession: Session | undefined
+          readonly targetAgent: Agent | undefined
+        } => {
+          const curLive = lookupLiveSession(sid)
+          if (requiredLiveSession !== undefined && curLive !== requiredLiveSession) {
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+          if (curLive) {
+            const curLiveGroupId = resolveLiveSessionGroupIdForDelete(curLive)
+            if (!curLiveGroupId || curLiveGroupId !== targetGroupId) {
+              throw new GroupChatError(
+                `Group chat session "${sid}" was not found.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
+              )
+            }
+          } else if (deleteWatch.getSessionCreatedSeq() !== liveEpochAtPreVerifyStart) {
+            throwOnForeignOrChangedLive(undefined)
+          }
+          const curAgent = lookupLiveAgent(sid)
+          if (!curLive && curAgent) {
+            const isOwnedOrGroupAgent =
+              ownedGroupAgents.get(sid)?.agent === curAgent ||
+              tearingDownOwnedAgents.has(curAgent) ||
+              curAgent instanceof GroupSessionAgent
+            if (!isOwnedOrGroupAgent) {
+              throwOnForeignOrChangedLive(undefined)
+            }
+          }
+          return { targetSession: curLive, targetAgent: curAgent }
+        }
+        assertLiveIdentityBeforeTeardown()
+
+        // P1-03 & R3-P1-01/P1-04: Bump deletion generation and record generation-scoped delete lock
+        // so same-source cold reads/sends fail closed while cross-source scans are never blocked.
+        const myDeleteGen = bumpDeleteGeneration(sid)
+        deletingSessionSourceGen.set(sid, deleteSourceGen)
+        const releaseDeleteLock = (): void => {
+          if (deletingSessionSourceGen.get(sid) === deleteSourceGen) {
+            deletingSessionSourceGen.delete(sid)
+          }
+        }
+        try {
+          // R2-P2-01 & R2-P0-01: Proactively abort ALL in-flight `open_group` activations for `sid`,
+          // and await those bound to the active persistence generation so writers release cleanly
+          // without ever blocking on a dead previous source's hung read.
+          const activeOpens = activeRoomOpensBySession.get(sid)
+          const sameSourceOpens: Promise<unknown>[] = []
+          if (activeOpens) {
+            for (const entry of activeOpens) {
+              if (!entry.abortController.signal.aborted) {
+                entry.abortController.abort(
+                  toAbortError({ kind: 'disposed' }, `Group chat session "${sid}" deleted during open`),
+                )
+              }
+              if (entry.generation === deleteSourceGen && entry.source === deleteSourceIdentity) {
+                sameSourceOpens.push(entry.promise)
+              }
+            }
+          }
+          const preShutdownOwned = ownedGroupAgents.get(sid)
+          if (
+            preShutdownOwned &&
+            (requiredLiveSession === undefined ||
+              preShutdownOwned.agent.session === requiredLiveSession)
+          ) {
+            preShutdownOwned.agent.prepareShutdown()
+          }
+          if (sameSourceOpens.length > 0) {
+            await Promise.allSettled(sameSourceOpens)
+          }
+          assertDeletePersistenceSourceUnchanged()
+          const { targetSession: teardownTargetSession, targetAgent: teardownTargetAgent } =
+            assertLiveIdentityBeforeTeardown()
+
+          // R5-P0-01: Freeze ALL teardown-owned resources (lifecycle, ownedAgent, pendingInit,
+          // writeHandle, memoryDisposer) synchronously BEFORE any teardown `await`! Never re-claim
+          // a newer source's writer or handle by bare SID after an async teardown step completes!
+          const matchesFrozenOwnership = (entry: {
+            readonly sourceGen: number
+            readonly session?: Session
+          }): boolean => {
+            if (entry.sourceGen !== deleteSourceGen) return false
+            if (teardownTargetSession !== undefined && entry.session !== undefined) {
+              return entry.session === teardownTargetSession
+            }
+            return true
+          }
+          const rawLifecycleEntry = roomLifecycleDisposers.get(sid)
+          const frozenLifecycleEntry =
+            rawLifecycleEntry && matchesFrozenOwnership(rawLifecycleEntry)
+              ? rawLifecycleEntry
+              : undefined
+          const rawOwnedEntry = ownedGroupAgents.get(sid)
+          const frozenOwnedEntry =
+            rawOwnedEntry &&
+            (teardownTargetSession === undefined ||
+              rawOwnedEntry.agent.session === teardownTargetSession)
+              ? rawOwnedEntry
+              : undefined
+          const rawPendingInitEntry = pendingPersistenceInit.get(sid)
+          const frozenPendingInitEntry =
+            rawPendingInitEntry && matchesFrozenOwnership(rawPendingInitEntry)
+              ? rawPendingInitEntry
+              : undefined
+          const rawOwnedHandleEntry = ownedPersistenceHandles.get(sid)
+          const frozenOwnedHandleEntry =
+            rawOwnedHandleEntry && matchesFrozenOwnership(rawOwnedHandleEntry)
+              ? rawOwnedHandleEntry
+              : undefined
+          const frozenUnregMem =
+            frozenLifecycleEntry !== undefined || teardownTargetSession !== undefined
+              ? memorySessionDisposers.get(sid)
+              : undefined
+
+          // 1. Stop active relay immediately (using verified internal helper, `R5-P1-04`)
+          stopGroupRelayInternal(sid, { abortActiveStream: true })
+
+          // 2. Tear down ONLY frozen, ownership-verified live resources BEFORE deleting durable files!
+          if (frozenUnregMem && memorySessionDisposers.get(sid) === frozenUnregMem) {
+            memorySessionDisposers.delete(sid)
+            try {
+              frozenUnregMem()
+            } catch {
+              // Ignore
+            }
+          }
+
+          if (frozenLifecycleEntry) {
+            if (roomLifecycleDisposers.get(sid) === frozenLifecycleEntry) {
+              roomLifecycleDisposers.delete(sid)
+            }
+            await Promise.resolve(frozenLifecycleEntry.dispose()).catch(() => {})
+          } else {
+            if (frozenOwnedEntry) {
+              await frozenOwnedEntry.dispose().catch(() => {})
+            } else if (teardownTargetAgent) {
+              // P1-01 & R4-P0-02: Only dispose the verified `teardownTargetAgent` object!
+              const capturedEntry = capturedExternalAgentDisposers.get(sid)
+              if (capturedEntry && capturedEntry.agent === teardownTargetAgent) {
+                capturedExternalAgentDisposers.delete(sid)
+                await Promise.resolve(capturedEntry.dispose()).catch(() => {})
+              }
+              const extAgent = lookupLiveAgent(sid)
+              if (extAgent && extAgent === teardownTargetAgent) {
+                if (tearingDownOwnedAgents.has(extAgent) || extAgent instanceof GroupSessionAgent) {
+                  if (extAgent instanceof GroupSessionAgent) {
+                    const alreadyTearingDown = tearingDownOwnedAgents.has(extAgent)
+                    tearingDownOwnedAgents.add(extAgent)
+                    extAgent.prepareShutdown()
+                    if (!alreadyTearingDown || !extAgent.isAnnouncementInFlight()) {
+                      await waitBoundedDrain([extAgent.whenIdle()], getShutdownDrainTimeoutMs())
+                    }
+                    extAgent.dispose()
+                    await extAgent.disposeScopeSafe()
+                  }
+                } else {
+                  try {
+                    extAgent.cancel({ kind: 'disposed' })
+                  } catch {
+                    // Ignore
+                  }
+                  await extAgent.whenIdle().catch(() => {})
+                  const maybeDispose = extAgent as unknown as {
+                    dispose?: () => Promise<void> | void
+                    scope?: { dispose?: () => Promise<void> | void }
+                  }
+                  if (typeof maybeDispose.dispose === 'function') {
+                    await Promise.resolve(maybeDispose.dispose()).catch(() => {})
+                  }
+                  if (typeof maybeDispose.scope?.dispose === 'function') {
+                    await Promise.resolve(maybeDispose.scope.dispose()).catch(() => {})
+                  }
+                  const extAgentDetachEntry = capturedExternalAgentDetachers.get(sid)
+                  if (extAgentDetachEntry && extAgentDetachEntry.agent === teardownTargetAgent) {
+                    capturedExternalAgentDetachers.delete(sid)
+                    try {
+                      extAgentDetachEntry.detach()
+                    } catch {
+                      // Ignore
+                    }
+                  }
+                }
+              }
+            }
+            await waitBoundedDrain([orchestrator.waitSessionIdle(sid)], getShutdownDrainTimeoutMs())
+
+            // R5-P0-01: ONLY await the frozen `pendingInit` and close the frozen/matching-sourceGen
+            // `ownedHandle` — NEVER close a newly opened room's writer handle after a mid-teardown source swap!
+            if (frozenPendingInitEntry) {
+              await frozenPendingInitEntry.promise.catch(() => {})
+            }
+            const currentHandleEntry = ownedPersistenceHandles.get(sid)
+            const handleEntryToClose =
+              frozenOwnedHandleEntry ??
+              (currentHandleEntry && matchesFrozenOwnership(currentHandleEntry)
+                ? currentHandleEntry
+                : undefined)
+            if (
+              handleEntryToClose &&
+              ownedPersistenceHandles.get(sid) === handleEntryToClose
+            ) {
+              ownedPersistenceHandles.delete(sid)
+              try {
+                await handleEntryToClose.handle.flush()
               } catch {
                 // Ignore
+              } finally {
+                await handleEntryToClose.handle.close().catch(() => {})
               }
-              await extAgent.whenIdle().catch(() => {})
-              const maybeDispose = extAgent as unknown as {
-                dispose?: () => Promise<void> | void
-                scope?: { dispose?: () => Promise<void> | void }
-              }
-              if (typeof maybeDispose.dispose === 'function') {
-                await Promise.resolve(maybeDispose.dispose()).catch(() => {})
-              }
-              if (typeof maybeDispose.scope?.dispose === 'function') {
-                await Promise.resolve(maybeDispose.scope.dispose()).catch(() => {})
-              }
-              const extAgentDetach = capturedExternalAgentDetachers.get(sid)
-              if (extAgentDetach) {
-                capturedExternalAgentDetachers.delete(sid)
+            }
+
+            if (teardownTargetSession) {
+              const extSessionDetachEntry = capturedExternalSessionDetachers.get(sid)
+              if (extSessionDetachEntry && extSessionDetachEntry.session === teardownTargetSession) {
+                capturedExternalSessionDetachers.delete(sid)
                 try {
-                  extAgentDetach()
+                  extSessionDetachEntry.detach()
+                } catch {
+                  // Ignore
+                }
+              }
+              const sessionsSvc = getSessionsSvc() as SessionStore & {
+                detach?(id: SessionId): boolean
+              }
+              if (
+                typeof sessionsSvc.detach === 'function' &&
+                lookupLiveSession(sid) === teardownTargetSession
+              ) {
+                try {
+                  sessionsSvc.detach(sid as SessionId)
                 } catch {
                   // Ignore
                 }
               }
             }
           }
-        }
-        await waitBoundedDrain([orchestrator.waitSessionIdle(sid)], getShutdownDrainTimeoutMs())
 
-        const pendingInit = pendingPersistenceInit.get(sid)
-        if (pendingInit) {
-          await pendingInit.catch(() => {})
-        }
-        const ownedHandle = ownedPersistenceHandles.get(sid)
-        if (ownedHandle) {
-          ownedPersistenceHandles.delete(sid)
-          try {
-            await ownedHandle.flush()
-          } catch {
-            // Ignore
-          } finally {
-            await ownedHandle.close().catch(() => {})
+          // Re-verify source unchanged right after teardown BEFORE inspecting registries or disk!
+          assertDeletePersistenceSourceUnchanged()
+
+          // P1-01 & R4-P0-02: Verify BOTH `agents` and `sessions` registries are empty of the room BEFORE any file deletion.
+          if (
+            lookupLiveAgent(sid) !== undefined ||
+            getSessionsSvc().get(sid as SessionId) !== undefined
+          ) {
+            const remainingLive = lookupLiveSession(sid)
+            if (remainingLive && remainingLive !== teardownTargetSession) {
+              throwOnForeignOrChangedLive(remainingLive)
+            }
+            throw new GroupChatError(
+              `Cannot delete group chat session "${sid}": live agent or session remains registered after teardown.`,
+              'APSIS_GROUP_BUSY',
+              409,
+            )
           }
-        }
 
-        const extSessionDetach = capturedExternalSessionDetachers.get(sid)
-        if (extSessionDetach) {
-          capturedExternalSessionDetachers.delete(sid)
-          try {
-            extSessionDetach()
-          } catch {
-            // Ignore
+          // P1-01: Never unlink JSONL from a bare `stat` while an active persistence writer still owns it.
+          if (persistence && typeof persistence.delete !== 'function') {
+            await ensureNoActivePersistenceWriter(persistence, sid)
           }
-        }
 
-        const sessionsSvc = getSessionsSvc() as SessionStore & {
-          detach?(id: SessionId): boolean
-        }
-        if (typeof sessionsSvc.detach === 'function') {
-          try {
-            sessionsSvc.detach(sid as SessionId)
-          } catch {
-            // Ignore
-          }
-        }
-      }
-
-      // P1-01: Verify BOTH `agents` and `sessions` registries are empty of the room BEFORE any file deletion.
-      if (
-        lookupLiveAgent(sid) !== undefined ||
-        getSessionsSvc().get(sid as SessionId) !== undefined
-      ) {
-        throw new GroupChatError(
-          `Cannot delete group chat session "${sid}": live agent or session remains registered after teardown.`,
-          'APSIS_GROUP_BUSY',
-          409,
-        )
-      }
-
-      // P1-01: Never unlink JSONL from a bare `stat` while an active persistence writer still owns it.
-      if (persistence && typeof persistence.delete !== 'function') {
-        await ensureNoActivePersistenceWriter(persistence, sid)
-      }
-
-      // 3. Remove durable session via `apsisMemory.deleteSessionCascade` if connected.
-      //    P1-02: NEVER swallow non-NotFound errors from `deleteSessionCascade` — propagate them so
-      //    memory's `pendingDelete` contract remains intact and the session log stays retryable!
-      const memorySvc = getMemorySvc()
-      if (
-        memorySvc &&
-        !memorySvc.isDisposed &&
-        typeof memorySvc.deleteSessionCascade === 'function'
-      ) {
-        await memorySvc.deleteSessionCascade(sid, { forbidLive: false })
-      }
-
-      // 4. Ensure persisted session artifact is physically purged even when `@apsis-ai/memory` is disabled
-      if (persistence) {
-        if (typeof persistence.delete === 'function') {
-          try {
-            await persistence.delete(sid as SessionId)
-          } catch (err) {
-            if (!isSessionNotFoundError(err)) {
-              throw err
+          // 3. Authoritative post-teardown verification BEFORE `deleteSessionCascade` or `persistence.delete`
+          //    (`R2-P0-02`, `R3-P0-02`, `R3-P0-03`, `R4-P0-02`, `R5-P0-03`)
+          assertDeletePersistenceSourceUnchanged()
+          const liveEpochBeforePostVerify = deleteWatch.getSessionCreatedSeq()
+          const assertNoLiveEnteredAfterTeardown = (): void => {
+            const intrudingLive = lookupLiveSession(sid)
+            if (
+              intrudingLive !== undefined ||
+              lookupLiveAgent(sid) !== undefined ||
+              deleteWatch.getSessionCreatedSeq() !== liveEpochBeforePostVerify
+            ) {
+              throwOnForeignOrChangedLive(intrudingLive)
             }
           }
-        } else if (typeof persistence.stat === 'function') {
-          await ensureNoActivePersistenceWriter(persistence, sid)
-          let snap:
-            | { readonly location?: { readonly kind: string; readonly path: string } }
-            | undefined
-          try {
-            snap = await persistence.stat(sid as SessionId)
-          } catch (err) {
-            if (!isSessionNotFoundError(err)) {
-              throw err
+          assertNoLiveEnteredAfterTeardown()
+
+          let allowDurablePersistenceDelete = Boolean(persistence)
+          let allowMemoryCascadeDelete = true
+          if (persistence) {
+            const postVerify = await verifyPersistedSessionIsGroup(persistence, targetGroupId, {
+              forbidLive: true,
+            })
+            if (postVerify === 'source_changed' || postVerify === 'unreadable') {
+              throw new GroupChatError(
+                `Cannot delete group chat session "${sid}": unable to verify session ownership in the active persistence source.`,
+                'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+                503,
+              )
+            }
+            if (postVerify === 'live_conflict') {
+              throwOnForeignOrChangedLive(lookupLiveSession(sid))
+            }
+            if (postVerify === 'not_group') {
+              sawExplicitNotGroup = true
+              rec.persistedVerifiedAtGeneration = undefined
+              rec.diskOwnershipRevoked = true
+              persistedScannedRevisions.delete(sid)
+              throw new GroupChatError(
+                `Group chat session "${sid}" was not found in the active persistence source.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
+              )
+            }
+            if (postVerify === 'not_found') {
+              allowDurablePersistenceDelete = false
+              if (rec.persisted && rec.persistedVerifiedAtGeneration !== deleteSourceGen) {
+                allowMemoryCascadeDelete = false
+                throw new GroupChatError(
+                  `Cannot delete group chat session "${sid}": owning persistence source is no longer mounted.`,
+                  'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+                  503,
+                )
+              }
+            } else if (postVerify === 'verified_group') {
+              rec.persisted = true
+              rec.indexedFromPrimary = true
+              rec.diskOwnershipRevoked = false
+              rec.indexedSourceGeneration = deleteSourceGen
+              rec.persistedVerifiedAtGeneration = deleteSourceGen
             }
           }
-          const locPath = snap?.location?.path
-          if (locPath && existsSync(locPath)) {
-            const absLoc = resolve(locPath)
-            const parentDir = dirname(absLoc)
-            const parentName = basename(parentDir)
-            const targetToRemove = matchesDedicatedSessionDirName(parentName, sid)
-              ? parentDir
-              : absLoc
-            rmSync(targetToRemove, {
-              recursive: targetToRemove === parentDir,
-              force: true,
-              maxRetries: 3,
-              retryDelay: 60,
+
+          // 3b. Remove durable session via `apsisMemory.deleteSessionCascade` if connected.
+          //     R5-P0-02: Pass `forbidResidentRoot: true` + `expectedGroupId: targetGroupId` so memory
+          //     refuses even `status === 'idle'` newly restored ordinary single chats and verifies
+          //     groupId under its held cold write lease before touching teardown or disk!
+          assertDeletePersistenceSourceUnchanged()
+          assertNoLiveEnteredAfterTeardown()
+          const memorySvc = getMemorySvc()
+          let ranMemoryCascade = false
+          if (
+            allowMemoryCascadeDelete &&
+            memorySvc &&
+            !memorySvc.isDisposed &&
+            typeof memorySvc.deleteSessionCascade === 'function'
+          ) {
+            ranMemoryCascade = true
+            await memorySvc.deleteSessionCascade(sid, {
+              forbidLive: true,
+              forbidResidentRoot: true,
+              expectedGroupId: targetGroupId,
             })
           }
-        }
-      }
 
+          // 4. Ensure persisted session artifact is physically purged even when `@apsis-ai/memory` is disabled
+          //    R5-P0-03: If `memory.deleteSessionCascade` ran, re-verify disk ownership BEFORE calling
+          //    fallback `persistence.delete` (skips cleanly on `not_found`, aborts 404 if log was replaced!).
+          if (persistence && allowDurablePersistenceDelete) {
+            assertDeletePersistenceSourceUnchanged()
+            assertNoLiveEnteredAfterTeardown()
+            if (ranMemoryCascade) {
+              const postCascadeVerify = await verifyPersistedSessionIsGroup(
+                persistence,
+                targetGroupId,
+                { forbidLive: true },
+              )
+              if (postCascadeVerify === 'not_found') {
+                allowDurablePersistenceDelete = false
+              } else if (postCascadeVerify === 'not_group') {
+                sawExplicitNotGroup = true
+                rec.persistedVerifiedAtGeneration = undefined
+                rec.diskOwnershipRevoked = true
+                persistedScannedRevisions.delete(sid)
+                throw new GroupChatError(
+                  `Group chat session "${sid}" was not found in the active persistence source.`,
+                  'APSIS_GROUP_NOT_FOUND',
+                  404,
+                )
+              } else if (postCascadeVerify === 'live_conflict') {
+                throwOnForeignOrChangedLive(lookupLiveSession(sid))
+              } else if (
+                postCascadeVerify === 'source_changed' ||
+                postCascadeVerify === 'unreadable'
+              ) {
+                throw new GroupChatError(
+                  `Cannot delete group chat session "${sid}": unable to verify session ownership in the active persistence source.`,
+                  'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+                  503,
+                )
+              }
+            }
+          }
+          if (persistence && allowDurablePersistenceDelete) {
+            assertDeletePersistenceSourceUnchanged()
+            assertNoLiveEnteredAfterTeardown()
+            if (typeof persistence.delete === 'function') {
+              try {
+                await persistence.delete(sid as SessionId)
+              } catch (err) {
+                if (!isSessionNotFoundError(err)) {
+                  throw err
+                }
+              }
+            } else if (typeof persistence.stat === 'function') {
+              await ensureNoActivePersistenceWriter(persistence, sid)
+              let snap:
+                | { readonly location?: { readonly kind: string; readonly path: string } }
+                | undefined
+              try {
+                snap = await persistence.stat(sid as SessionId)
+              } catch (err) {
+                if (!isSessionNotFoundError(err)) {
+                  throw err
+                }
+              }
+              const locPath = snap?.location?.path
+              assertDeletePersistenceSourceUnchanged()
+              assertNoLiveEnteredAfterTeardown()
+              if (locPath && existsSync(locPath)) {
+                const absLoc = resolve(locPath)
+                const parentDir = dirname(absLoc)
+                const parentName = basename(parentDir)
+                const targetToRemove = matchesDedicatedSessionDirName(parentName, sid)
+                  ? parentDir
+                  : absLoc
+                rmSync(targetToRemove, {
+                  recursive: targetToRemove === parentDir,
+                  force: true,
+                  maxRetries: 3,
+                  retryDelay: 60,
+                })
+              }
+            }
+          }
+
+          // 5 & 6. R4-P1-01 & R5-P0-01: Execute ALL shared SID-keyed cleanup strictly when the persistence
+          //        source generation & identity are STILL unchanged!
+          const currentPersistenceAfter = getSessionPersistenceSvc()
+          const currentPersistenceIdAfter = currentPersistenceAfter
+            ? unwrapServiceIdentity(currentPersistenceAfter)
+            : undefined
+          const sameSourceAfterDelete =
+            !disposed &&
+            persistenceSourceGeneration === deleteSourceGen &&
+            getPersistedIndexSource() === deleteSourceIdentity &&
+            currentPersistenceIdAfter === deletePersistenceIdentity
+
+          if (sameSourceAfterDelete) {
+            bumpDeleteGeneration(sid)
+            bumpRoomRecordVersion(sid)
+            pendingInMemoryDeleteIds.delete(sid)
+            clearPendingHumanSpeakersForSession(sid)
+            orchestrator.cleanupSession(sid)
+            groupsBySessionId.delete(sid)
+            persistedScannedRevisions.delete(sid)
+            nonGroupSessionIds.delete(sid)
+            ownedPersistenceSessions.delete(sid)
+            if (ownedPersistenceHandles.get(sid)?.sourceGen === deleteSourceGen) {
+              ownedPersistenceHandles.delete(sid)
+            }
+            if (pendingPersistenceInit.get(sid)?.sourceGen === deleteSourceGen) {
+              pendingPersistenceInit.delete(sid)
+            }
+            unreportedPersistenceError.delete(sid)
+            failedInitGroupErrors.delete(sid)
+            pendingVisionProbes.delete(sid)
+            visionProbeRevision.delete(sid)
+            lastObservedSystemTokensBySessionId.delete(sid)
+            pendingWakeOnIdle.delete(sid)
+            groupPreStepWakeCandidates.delete(sid)
+            activeCompactions.delete(sid)
+            pendingRetryAdmissions.delete(sid)
+            activeRetries.delete(sid)
+            lastExternalAgentErrors.delete(sid)
+            if (
+              teardownTargetAgent &&
+              capturedExternalAgentDisposers.get(sid)?.agent === teardownTargetAgent
+            ) {
+              capturedExternalAgentDisposers.delete(sid)
+            }
+            if (
+              teardownTargetAgent &&
+              capturedExternalAgentDetachers.get(sid)?.agent === teardownTargetAgent
+            ) {
+              capturedExternalAgentDetachers.delete(sid)
+            }
+            if (
+              teardownTargetSession &&
+              capturedExternalSessionDetachers.get(sid)?.session === teardownTargetSession
+            ) {
+              capturedExternalSessionDetachers.delete(sid)
+            }
+            emitRoomEvent(sid, { type: 'room_deleted', sessionId: sid })
+            webBridge?.closeRoomSubscribers(sid)
+            emitChange()
+            shouldReconcileSearchAfterMutex = true
+          }
+
+          return { deleted: true, sessionId: sid }
+        } catch (err) {
+          // R5-P1-03: Release our delete lock FIRST so re-verifying/hydrating a newly restored live
+          // session (e.g. an ordinary single chat) evicts stale group cache BEFORE `emitChange()` runs!
+          releaseDeleteLock()
+          if (
+            !disposed &&
+            getDeleteGeneration(sid) === myDeleteGen &&
+            persistenceSourceGeneration === deleteSourceGen
+          ) {
+            const stillLive = lookupLiveSession(sid)
+            if (stillLive) {
+              const verifiedLive = ensureGroupRecord(stillLive)
+              if (verifiedLive && verifiedLive.groupId === targetGroupId) {
+                verifiedLive.state = 'loaded'
+                groupsBySessionId.set(sid, verifiedLive)
+              }
+            } else if (
+              !sawExplicitNotGroup &&
+              (rec.persisted || persistence !== undefined) &&
+              rec.persistedVerifiedAtGeneration === deleteSourceGen &&
+              rec.groupId === targetGroupId
+            ) {
+              rec.state = 'indexed'
+              rec.indexedSourceGeneration = deleteSourceGen
+              groupsBySessionId.set(sid, rec)
+            } else if (lookupLiveAgent(sid) !== undefined) {
+              if (
+                ownedGroupAgents.get(sid)?.agent === lookupLiveAgent(sid) ||
+                tearingDownOwnedAgents.has(lookupLiveAgent(sid)!) ||
+                lookupLiveAgent(sid) instanceof GroupSessionAgent
+              ) {
+                pendingInMemoryDeleteIds.add(sid)
+              }
+            } else {
+              pendingInMemoryDeleteIds.delete(sid)
+              const cur = groupsBySessionId.get(sid)
+              if (!cur || cur.groupId === targetGroupId) {
+                groupsBySessionId.delete(sid)
+                bumpRoomRecordVersion(sid)
+                emitRoomEvent(sid, { type: 'room_deleted', sessionId: sid })
+                webBridge?.closeRoomSubscribers(sid)
+              }
+            }
+            emitChange()
+          }
+          throw err
+        } finally {
+          releaseDeleteLock()
+        }
+      } finally {
+        deleteWatch.release()
+      }
+    })().finally(() => {
+      if (pendingRoomDeletes.get(sid) === deleteEntry) {
+        pendingRoomDeletes.delete(sid)
+      }
+    })
+
+    deleteEntry = {
+      sourceIdentity: deleteSourceIdentity,
+      sourceGen: deleteSourceGen,
+      ...(requiredLiveSession ? { targetSession: requiredLiveSession } : {}),
+      promise: deletePromise,
+    }
+    pendingRoomDeletes.set(sid, deleteEntry)
+    const result = await deletePromise
+
+    // R5-P2-01: Run optional search index reconciliation OUTSIDE `pendingRoomDeletes` mutex with a
+    // bounded timeout so a hung `sessionQuery.searchSessions` can NEVER block subsequent deletes on a new source!
+    if (
+      shouldReconcileSearchAfterMutex &&
+      !disposed &&
+      persistenceSourceGeneration === deleteSourceGen
+    ) {
       const sessionQuery = getSessionQuerySvc()
       if (sessionQuery?.searchSessions) {
+        let reconcileTimer: ReturnType<typeof setTimeout> | undefined
         try {
-          await sessionQuery.searchSessions({
-            query: 'apsis_group_delete_reconcile_probe',
-            limit: 1,
-          })
-        } catch {
-          // Ignore optional search index reconciliation errors
+          await Promise.race([
+            sessionQuery
+              .searchSessions({
+                query: 'apsis_group_delete_reconcile_probe',
+                limit: 1,
+              })
+              .catch(() => undefined),
+            new Promise<void>(resolveTimeout => {
+              reconcileTimer = setTimeout(resolveTimeout, 200)
+              if (typeof reconcileTimer === 'object' && typeof reconcileTimer.unref === 'function') {
+                reconcileTimer.unref()
+              }
+            }),
+          ])
+        } finally {
+          if (reconcileTimer !== undefined) {
+            clearTimeout(reconcileTimer)
+          }
         }
       }
-
-      // 5. Immediately purge ALL in-memory tracking maps (ZERO stale `indexed` ghosts)
-      bumpDeleteGeneration(sid)
-      pendingInMemoryDeleteIds.delete(sid)
-      clearPendingHumanSpeakersForSession(sid)
-      orchestrator.cleanupSession(sid)
-      groupsBySessionId.delete(sid)
-      persistedScannedRevisions.delete(sid)
-      nonGroupSessionIds.delete(sid)
-      ownedPersistenceSessions.delete(sid)
-      ownedPersistenceHandles.delete(sid)
-      pendingPersistenceInit.delete(sid)
-      unreportedPersistenceError.delete(sid)
-      failedInitGroupErrors.delete(sid)
-      pendingVisionProbes.delete(sid)
-      visionProbeRevision.delete(sid)
-      pendingWakeOnIdle.delete(sid)
-      groupPreStepWakeCandidates.delete(sid)
-      activeCompactions.delete(sid)
-      pendingRetryAdmissions.delete(sid)
-      activeRetries.delete(sid)
-      lastExternalAgentErrors.delete(sid)
-      capturedExternalAgentDisposers.delete(sid)
-      capturedExternalAgentDetachers.delete(sid)
-      capturedExternalSessionDetachers.delete(sid)
-
-      // 6. Broadcast `room_deleted` to room SSE subscribers, close their streams, and update global `groups` SSE
-      emitRoomEvent(sid, { type: 'room_deleted', sessionId: sid })
-      webBridge?.closeRoomSubscribers(sid)
-      emitChange()
-
-      return { deleted: true, sessionId: sid }
-    } catch (err) {
-      // P1-02 & R4-A-P3-01: Preserve retryability if deletion aborted/failed while durable storage
-      // still exists; for pure in-memory rooms without persistence whose retiring agent is still
-      // detaching, track for immediate cleanup on `agent/disposed` without falsely marking `indexed`.
-      if (!disposed) {
-        const stillLive = lookupLiveSession(sid)
-        if (stillLive) {
-          rec.state = 'loaded'
-          groupsBySessionId.set(sid, rec)
-        } else if (rec.persisted || persistence !== undefined) {
-          rec.state = 'indexed'
-          groupsBySessionId.set(sid, rec)
-        } else if (lookupLiveAgent(sid) !== undefined) {
-          pendingInMemoryDeleteIds.add(sid)
-        } else {
-          pendingInMemoryDeleteIds.delete(sid)
-          groupsBySessionId.delete(sid)
-          emitRoomEvent(sid, { type: 'room_deleted', sessionId: sid })
-          webBridge?.closeRoomSubscribers(sid)
-        }
-        emitChange()
-      }
-      throw err
-    } finally {
-      deletingSessionIds.delete(sid)
     }
+
+    return result
   }
 
   const buildRunContextForRecord = (
@@ -4779,10 +7206,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   ): {
     readonly session: Session
     readonly groupId: string
+    readonly topic: string
+    readonly getLiveTopic: () => string
     readonly memberAgentIds: readonly string[]
     readonly getLiveMemberAgentIds: () => readonly string[]
     readonly maxRelayHops: number
     readonly routingMode: GroupRoutingMode
+    readonly getLiveRoutingMode: () => GroupRoutingMode
     readonly memoryMode: GroupMemoryMode
     readonly hideHumanIdentity: boolean
     readonly getLiveHideHumanIdentity: () => boolean
@@ -4798,10 +7228,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     return {
       session,
       groupId: rec.groupId,
+      topic: rec.topic,
+      getLiveTopic: () => (groupsBySessionId.get(rec.sessionId) ?? rec).topic,
       memberAgentIds: rec.memberAgentIds,
       getLiveMemberAgentIds: () => (groupsBySessionId.get(rec.sessionId) ?? rec).memberAgentIds,
       maxRelayHops: rec.maxRelayHops,
       routingMode: rec.routingMode,
+      getLiveRoutingMode: () => (groupsBySessionId.get(rec.sessionId) ?? rec).routingMode,
       memoryMode: resolveEffectiveMemoryMode(rec),
       hideHumanIdentity: rec.hideHumanIdentity,
       getLiveHideHumanIdentity: () =>
@@ -4833,7 +7266,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const currentRec = groupsBySessionId.get(sid)
     const currentSession = lookupLiveSession(sid)
     if (
-      deletingSessionIds.has(sid) ||
+      isDeletingInActiveSource(sid) ||
       getDeleteGeneration(sid) !== expectedGen ||
       !currentRec ||
       !currentSession ||
@@ -4860,7 +7293,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
     }
     const sid = normalizeSessionId(sessionOrId)
-    if (!sid || deletingSessionIds.has(sid)) {
+    if (!sid || isDeletingInActiveSource(sid)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -4869,7 +7302,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     assertNoTearingDownOrStaleAgent(sid)
     const rec = ensureGroupRecord(sessionOrId)
-    if (!rec || deletingSessionIds.has(rec.sessionId)) {
+    if (!rec || isDeletingInActiveSource(rec.sessionId)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -4977,7 +7410,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (disposed) {
       throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
     }
-    if (deletingSessionIds.has(rec.sessionId) || lookupLiveSession(session) !== session) {
+    if (isDeletingInActiveSource(rec.sessionId) || lookupLiveSession(session) !== session) {
       throw new GroupChatError(
         `Group chat session "${rec.sessionId}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -5065,7 +7498,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     const cleanText = assertNonEmptyString(text, 'text')
     const sid = normalizeSessionId(sessionOrId)
-    if (!sid || deletingSessionIds.has(sid)) {
+    if (!sid || isDeletingInActiveSource(sid)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -5074,7 +7507,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     assertNoTearingDownOrStaleAgent(sid)
     const rec = ensureGroupRecord(sessionOrId)
-    if (!rec || deletingSessionIds.has(rec.sessionId)) {
+    if (!rec || isDeletingInActiveSource(rec.sessionId)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -5109,7 +7542,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
     }
     const sid = normalizeSessionId(sessionOrId)
-    if (!sid || deletingSessionIds.has(sid)) {
+    if (!sid || isDeletingInActiveSource(sid)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -5118,7 +7551,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     assertNoTearingDownOrStaleAgent(sid)
     const rec = ensureGroupRecord(sessionOrId)
-    if (!rec || deletingSessionIds.has(rec.sessionId)) {
+    if (!rec || isDeletingInActiveSource(rec.sessionId)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -5162,6 +7595,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly hideHumanIdentity?: boolean
     readonly humanBio?: string | null
     readonly userPersonaId?: string | null
+    readonly topic?: string
   }
 
   const extractUserMessagePlainTrigger = (msg: UserMessage): string => {
@@ -5243,6 +7677,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       const rootFailedSeq = Number(rootFailedEvent.seq)
       const rootFailedTurn =
         typeof rootFailedEvent.data.turn === 'number' ? rootFailedEvent.data.turn : undefined
+      const rootFailedStep =
+        typeof (rootFailedEvent.data as { readonly step?: unknown }).step === 'number'
+          ? (rootFailedEvent.data as { readonly step?: number }).step
+          : undefined
 
       // Locate the persisted `turn-speaker` envelope for `rootFailedMessageId` (written right after
       // `assistant/message` at `seq > rootFailedSeq`) to read its frozen `effectiveHumanIdentity`
@@ -5286,6 +7724,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       let historicalHideHumanIdentity = false
       let historicalRoomHumanBio: string | undefined
       let historicalRoomUserPersonaId: string | undefined
+      let historicalRoomTopic = ''
+      let topicAtFailedStepStart: string | undefined
 
       for (const ev of events) {
         const evSeq = Number(ev.seq)
@@ -5296,12 +7736,22 @@ export function apply(ctx: Context, config: Config = {}): void {
           currentTurn = ev.data.turn
         } else if (ev.type === 'turn/end') {
           currentTurn = null
+        } else if (ev.type === 'step/start') {
+          const stepTurn = (ev.data as { readonly turn?: unknown }).turn
+          const stepNum = (ev.data as { readonly step?: unknown }).step
+          if (
+            (rootFailedTurn === undefined || stepTurn === rootFailedTurn) &&
+            (rootFailedStep === undefined || stepNum === rootFailedStep)
+          ) {
+            topicAtFailedStepStart = historicalRoomTopic
+          }
         }
 
         const pluginRec = pluginRecordOf(ev)
         if (pluginRec && pluginRec.type === 'plugin:apsis-group-chat/session' && pluginRec.data) {
           const env = pluginRec.data as GroupSessionEnvelope
           historicalHideHumanIdentity = Boolean(env.hideHumanIdentity)
+          historicalRoomTopic = typeof env.topic === 'string' ? env.topic.trim() : ''
           historicalRoomHumanBio =
             typeof env.humanBio === 'string' && env.humanBio.trim()
               ? env.humanBio.trim()
@@ -5318,6 +7768,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           const upd = pluginRec.data as GroupRosterUpdatedEnvelope
           if (typeof upd.hideHumanIdentity === 'boolean') {
             historicalHideHumanIdentity = upd.hideHumanIdentity
+          }
+          if (typeof upd.topic === 'string') {
+            historicalRoomTopic = upd.topic.trim()
           }
           if (typeof upd.humanBio === 'string') {
             historicalRoomHumanBio = upd.humanBio.trim() || undefined
@@ -5432,6 +7885,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         )
       }
 
+      const resolvedHistoricalTopic =
+        typeof rootSpeakerEnvelope?.effectiveTopic === 'string'
+          ? rootSpeakerEnvelope.effectiveTopic.trim()
+          : (topicAtFailedStepStart ?? historicalRoomTopic)
+
       // R3-P1-01: Prefer the frozen `effectiveHumanIdentity` snapshot persisted when the original
       // speaker request was actually built (never querying mutable live `getUserPersona(...)` or
       // post-request `roster-updated` events).
@@ -5456,6 +7914,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             typeof frozenIdentity.personaId === 'string' && frozenIdentity.personaId.trim().length > 0
               ? frozenIdentity.personaId.trim()
               : null,
+          topic: resolvedHistoricalTopic,
         }
       }
 
@@ -5484,6 +7943,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         hideHumanIdentity: historicalHideHumanIdentityAtTrigger,
         humanBio: historicalHumanBio,
         userPersonaId: historicalUserPersonaId,
+        topic: resolvedHistoricalTopic,
       }
     }
 
@@ -5530,6 +7990,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         400,
       )
     }
+    // R4-P0-01: Preserve exact `Session` handle identity before string lookup or cold auto-wake.
+    const requiredHandle = assertLiveSessionHandleMatches(sessionOrId, sid)
     const requestedMessageId =
       options?.messageId === undefined
         ? undefined
@@ -5537,7 +7999,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const requestedAgentId =
       options?.agentId === undefined ? undefined : assertNonEmptyString(options.agentId, 'agentId')
 
-    if (deletingSessionIds.has(sid)) {
+    if (isDeletingInActiveSource(sid)) {
       throw new GroupChatError(
         `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -5551,12 +8013,21 @@ export function apply(ctx: Context, config: Config = {}): void {
         409,
       )
     }
-    assertNoTearingDownOrStaleAgent(sid)
+    assertNoTearingDownOrStaleAgent(sid, requiredHandle?.session)
 
     pendingRetryAdmissions.add(sid)
     try {
-      let liveSession = lookupLiveSession(sid)
+      let liveSession = requiredHandle
+        ? lookupLiveSession(requiredHandle.session)
+        : lookupLiveSession(sid)
       if (!liveSession) {
+        if (requiredHandle) {
+          throw new GroupChatError(
+            `Group chat session "${sid}" was not found.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
         // Auto-wake cold indexed rooms so retrying from history works seamlessly without a prior open_group.
         await openGroupSession(sid)
         liveSession = lookupLiveSession(sid)
@@ -5564,8 +8035,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (disposed) {
         throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
       }
-      const rec = ensureGroupRecord(sid)
-      if (!rec || !liveSession || deletingSessionIds.has(sid)) {
+      const rec = requiredHandle ? ensureGroupRecord(requiredHandle.session) : ensureGroupRecord(sid)
+      if (
+        !rec ||
+        !liveSession ||
+        isDeletingInActiveSource(sid) ||
+        (requiredHandle &&
+          (liveSession !== requiredHandle.session || rec.groupId !== requiredHandle.rec.groupId))
+      ) {
         throw new GroupChatError(
           `Group chat session "${sid}" was not found.`,
           'APSIS_GROUP_NOT_FOUND',
@@ -5741,6 +8218,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         ...(retryContext.userPersonaId !== undefined
           ? { userPersonaIdOverride: retryContext.userPersonaId }
           : {}),
+        ...(retryContext.topic !== undefined ? { topicOverride: retryContext.topic } : {}),
         validateSpeakerBeforeRun: assertTargetSpeakerEligible,
         onRetryMessageCommitted: () => {
           retryMessageCommitted = true
@@ -5965,11 +8443,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     return await started.promise
   }
 
-  const stopGroupRelay = (
-    sessionOrId: Session | string,
+  const stopGroupRelayInternal = (
+    sid: string,
     options?: { readonly abortActiveStream?: boolean },
   ): boolean => {
-    const sid = normalizeSessionId(sessionOrId)
     const shouldAbort = options?.abortActiveStream ?? getInterruptActiveStream()
 
     const owned = ownedGroupAgents.get(sid)
@@ -6010,6 +8487,21 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     return stoppedOrchestrator
+  }
+
+  // R5-P1-04: Public `stopGroupRelay` (and HTTP `stop_relay`) MUST verify group ownership for BOTH
+  // `Session` handles and string SIDs so an ordinary single chat's `ReactLoopAgent` inbox can never
+  // be cleared or cancelled by passing its SID to `stop_relay`!
+  const stopGroupRelay = (
+    sessionOrId: Session | string,
+    options?: { readonly abortActiveStream?: boolean },
+  ): boolean => {
+    const sid = normalizeSessionId(sessionOrId)
+    if (!sid) return false
+    if (ensureGroupRecord(sessionOrId) === undefined) {
+      return false
+    }
+    return stopGroupRelayInternal(sid, options)
   }
 
   const runCompactGroupSession = async (
@@ -6068,8 +8560,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       orchestrator.setCompactingPhase(sid, true)
       try {
         const pendingInit = pendingPersistenceInit.get(sid)
-        if (pendingInit) {
-          await pendingInit.catch(() => {})
+        if (pendingInit && pendingInit.session === session) {
+          await pendingInit.promise.catch(() => {})
         }
 
         const effectiveHumanName = resolveEffectiveHumanIdentity(rec).displayName
@@ -6110,6 +8602,9 @@ export function apply(ctx: Context, config: Config = {}): void {
               createdAt: result.checkpointCreatedAt ?? Date.now(),
             },
           })
+        }
+        if (result.compacted) {
+          emitChange()
         }
         return result
       } finally {
@@ -6187,6 +8682,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     for (const [id, sig] of currentProfiles) {
       profileModelSigByAgentId.set(id, sig)
     }
+    failedModelProbeRoutes.clear()
+    personaTokensCacheByAgentId.clear()
+    lastObservedSystemTokensBySessionId.clear()
 
     if (groupsBySessionId.size === 0) return
 
@@ -6217,43 +8715,91 @@ export function apply(ctx: Context, config: Config = {}): void {
     hydrateGroupFromSession(session)
   }
 
-  // Trigger durable persisted group index scan on startup and whenever persistence/query mounts (`G-P1-04`)
+  // Trigger durable persisted group index scan on startup and whenever persistence/query mounts or unmounts (`G-P1-04`)
+  const reprobeRoomsUsingGlobalFallbackModel = (): void => {
+    if (disposed || groupsBySessionId.size === 0) return
+    for (const rec of groupsBySessionId.values()) {
+      if (rec.state !== 'loaded') continue
+      const members = resolveRosterMembers(rec.memberAgentIds)
+      if (!members.some(m => !m.primaryModel?.provider || !m.primaryModel?.model)) continue
+      void probeGroupVisionModels(
+        rec,
+        ownedGroupAgents.get(rec.sessionId)?.agent ?? lookupLiveAgent(rec.sessionId),
+      ).catch(() => {})
+    }
+  }
+
+  const reconcilePersistedIndexAfterUnmount = (): void => {
+    queueMicrotask(() => {
+      if (disposed) return
+      const sync = syncPersistenceSourceState()
+      if (sync.changed) {
+        emitChange()
+      }
+      if (sync.source !== undefined && !sync.visibleIndexReady) {
+        void refreshPersistedGroupIndex()
+      }
+    })
+  }
   void refreshPersistedGroupIndex()
   ctx.inject(['sessionPersistence' as never], child => {
     child.effect(() => {
-      const currentSource = getPersistedIndexSource()
-      if (currentSource !== undefined && indexedPersistenceSource !== currentSource) {
-        persistedIndexReady = false
+      const sync = syncPersistenceSourceState()
+      if (sync.changed) {
         emitChange()
       }
       void refreshPersistedGroupIndex()
-      return () => {}
+      return reconcilePersistedIndexAfterUnmount
     })
   })
   ctx.inject(['sessionQuery' as never], child => {
     child.effect(() => {
-      const currentSource = getPersistedIndexSource()
-      if (currentSource !== undefined && indexedPersistenceSource !== currentSource) {
-        persistedIndexReady = false
+      const sync = syncPersistenceSourceState()
+      if (sync.changed) {
         emitChange()
       }
       void refreshPersistedGroupIndex()
-      return () => {}
+      return reconcilePersistedIndexAfterUnmount
+    })
+  })
+  ctx.inject(['agentDefaultModel' as never], child => {
+    child.effect(() => {
+      failedModelProbeRoutes.clear()
+      reprobeRoomsUsingGlobalFallbackModel()
+      emitChange()
+      return () => {
+        queueMicrotask(() => {
+          if (disposed) return
+          failedModelProbeRoutes.clear()
+          reprobeRoomsUsingGlobalFallbackModel()
+          emitChange()
+        })
+      }
     })
   })
 
-  // Refresh snapshot when volatile settings change
+  // Refresh snapshot & re-probe rooms inheriting global default model when volatile settings change
   ctx.on('loader/volatile-update' as never, () => {
+    failedModelProbeRoutes.clear()
+    reprobeRoomsUsingGlobalFallbackModel()
     emitChange()
   })
 
   ctx.on('session/created', session => {
     const sid = normalizeSessionId(session)
+    bumpSessionCreatedSeq(sid)
+    const hadCached = groupsBySessionId.has(sid)
     if (session.header.origin === 'subagent') {
       nonGroupSessionIds.add(sid)
+      verifiedGroupSessionObjects.delete(session)
+      if (hadCached) {
+        groupsBySessionId.delete(sid)
+        persistedScannedRevisions.delete(sid)
+        emitChange()
+      }
       return
     }
-    if (hydrateGroupFromSession(session)) {
+    if (hydrateGroupFromSession(session) || hadCached !== groupsBySessionId.has(sid)) {
       emitChange()
     }
   })
@@ -6266,7 +8812,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sid = normalizeSessionId(session)
     if (event.type === 'turn/start') {
       const existing = groupsBySessionId.get(sid)
-      if (existing && !existing.hasTurnStarted) {
+      if (
+        existing &&
+        verifiedGroupSessionObjects.get(session) === existing.groupId &&
+        !existing.hasTurnStarted
+      ) {
         existing.hasTurnStarted = true
         emitChange()
       }
@@ -6321,11 +8871,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     if ((event.type as string) === 'session/title') {
       const existing = groupsBySessionId.get(sid)
       const rawT = (event.data as { title?: unknown } | undefined)?.title
-      if (existing && typeof rawT === 'string') {
+      if (
+        existing &&
+        verifiedGroupSessionObjects.get(session) === existing.groupId &&
+        typeof rawT === 'string'
+      ) {
         const nextTitle = rawT.trim()
         if (nextTitle.length > 0 && existing.title !== nextTitle) {
           existing.title = nextTitle
           existing.updatedAt = new Date().toISOString()
+          bumpRoomRecordVersion(sid)
           emitRoomEvent(sid, {
             type: 'roster_updated',
             sessionId: sid,
@@ -6338,7 +8893,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     if (event.type === 'user/message') {
       const existing = groupsBySessionId.get(sid)
-      if (existing && isPublicGroupUserMessage(event.data)) {
+      if (
+        existing &&
+        verifiedGroupSessionObjects.get(session) === existing.groupId &&
+        isPublicGroupUserMessage(event.data)
+      ) {
         existing.updatedAt = new Date().toISOString()
         const senderDisplayName = existing.humanSpeakerByMessageId.get(String(event.data.id))
         const timelineMsg = buildTimelineMessageFromMessage({
@@ -6356,6 +8915,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             relay: orchestrator.getRelayState(sid),
           })
         }
+        emitChange()
       }
       return
     }
@@ -6363,8 +8923,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!rec) return
     if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
       nonGroupSessionIds.delete(sid)
-      if (!groupsBySessionId.has(sid) && !deletingSessionIds.has(sid)) {
-        const env = rec.data as GroupSessionEnvelope
+      verifiedNonGroupSessionObjects.delete(session)
+      const env = rec.data as GroupSessionEnvelope
+      verifiedGroupSessionObjects.set(session, env.groupId)
+      if (!groupsBySessionId.has(sid) && !isDeletingInActiveSource(sid)) {
         const createdAt = env.createdAt ?? new Date(session.header.createdAt).toISOString()
         const rawHops = env.maxRelayHops ?? getDefaultMaxRelayHops()
         const safeHops =
@@ -6375,7 +8937,8 @@ export function apply(ctx: Context, config: Config = {}): void {
           sessionId: sid,
           groupId: env.groupId,
           state: 'loaded',
-          persisted: ownedPersistenceHandles.has(sid),
+          persisted: ownedPersistenceHandles.get(sid)?.session === session,
+          indexedFromPrimary: ownedPersistenceHandles.get(sid)?.session === session,
           title: env.title ?? `Group (${env.memberAgentIds.join(', ')})`,
           topic: env.topic ?? '',
           memberAgentIds: [...env.memberAgentIds],
@@ -6398,12 +8961,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           speakerByMessageId: new Map(),
           humanSpeakerByMessageId: new Map(),
         })
+        bumpRoomRecordVersion(sid)
         emitChange()
       }
     } else if (rec.type === 'plugin:apsis-group-chat/roster-updated' && rec.data) {
       const existing = groupsBySessionId.get(sid)
-      if (existing) {
+      if (existing && verifiedGroupSessionObjects.get(session) === existing.groupId) {
         const upd = rec.data as GroupRosterUpdatedEnvelope
+        const prevHide = existing.hideHumanIdentity
+        const prevBio = existing.humanBio
+        const prevPersona = existing.userPersonaId
+        const prevMembers = existing.memberAgentIds
         if (Array.isArray(upd.memberAgentIds)) existing.memberAgentIds = [...upd.memberAgentIds]
         if (typeof upd.title === 'string') existing.title = upd.title.trim()
         if (typeof upd.topic === 'string') existing.topic = upd.topic.trim()
@@ -6424,13 +8992,28 @@ export function apply(ctx: Context, config: Config = {}): void {
           if (cleanPersona) existing.userPersonaId = cleanPersona
           else delete existing.userPersonaId
         }
+        if (
+          prevHide !== existing.hideHumanIdentity ||
+          prevBio !== existing.humanBio ||
+          prevPersona !== existing.userPersonaId ||
+          prevMembers.length !== existing.memberAgentIds.length ||
+          prevMembers.some((id, idx) => id !== existing.memberAgentIds[idx])
+        ) {
+          lastObservedSystemTokensBySessionId.delete(sid)
+        }
         if (typeof upd.updatedAt === 'string') existing.updatedAt = upd.updatedAt
+        bumpRoomRecordVersion(sid)
         emitChange()
       }
     } else if (rec.type === 'plugin:apsis-group-chat/turn-speaker' && rec.data) {
       const existing = groupsBySessionId.get(sid)
       const sp = rec.data as GroupTurnSpeakerEnvelope
-      if (existing && sp.messageId && sp.agentId) {
+      if (
+        existing &&
+        verifiedGroupSessionObjects.get(session) === existing.groupId &&
+        sp.messageId &&
+        sp.agentId
+      ) {
         existing.speakerAttributions.set(sp.messageId, toAttributionView(sp))
         existing.speakerByMessageId.set(sp.messageId, {
           agentId: sp.agentId,
@@ -6443,6 +9026,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const hs = rec.data as GroupHumanSpeakerEnvelope
       if (
         existing &&
+        verifiedGroupSessionObjects.get(session) === existing.groupId &&
         hs.messageId &&
         typeof hs.displayName === 'string' &&
         hs.displayName.trim().length > 0
@@ -6452,8 +9036,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     } else if (rec.type === 'plugin:apsis-memory/session-mode' && rec.data) {
       const existing = groupsBySessionId.get(sid)
       const mode = (rec.data as { mode?: unknown }).mode
-      if (existing && (mode === 'incognito' || mode === 'readonly')) {
+      if (
+        existing &&
+        verifiedGroupSessionObjects.get(session) === existing.groupId &&
+        (mode === 'incognito' || mode === 'readonly')
+      ) {
         existing.memoryMode = mode
+        bumpRoomRecordVersion(sid)
         emitChange()
       }
     }
@@ -6462,23 +9051,46 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('session/flush', async session => {
     const sid = normalizeSessionId(session)
     const pendingInit = pendingPersistenceInit.get(sid)
-    if (pendingInit) {
-      await pendingInit.catch(() => {})
-      const ownedHandle = ownedPersistenceHandles.get(sid)
-      if (ownedHandle) {
-        await ownedHandle.flush().catch(() => {})
+    if (pendingInit && pendingInit.session === session) {
+      await pendingInit.promise.catch(() => {})
+      const ownedHandleEntry = ownedPersistenceHandles.get(sid)
+      if (ownedHandleEntry && ownedHandleEntry.session === session) {
+        await ownedHandleEntry.handle.flush().catch(() => {})
       }
     }
   })
 
   ctx.on('session/disposed', session => {
     const sid = normalizeSessionId(session)
+    const disposedGroupId = verifiedGroupSessionObjects.get(session)
+    verifiedGroupSessionObjects.delete(session)
+    verifiedNonGroupSessionObjects.delete(session)
+    if (capturedExternalSessionDetachers.get(sid)?.session === session) {
+      capturedExternalSessionDetachers.delete(sid)
+    }
+    const ownedHandleEntry = ownedPersistenceHandles.get(sid)
+    if (ownedHandleEntry && ownedHandleEntry.session === session) {
+      ownedPersistenceHandles.delete(sid)
+      void ownedHandleEntry.handle.close().catch(() => {})
+    }
+    const ownedAgent = ownedGroupAgents.get(sid)
+    if (ownedAgent && ownedAgent.agent.session === session) {
+      void ownedAgent.dispose().catch(() => {})
+    }
+    // R5-P0-01: If a newer live `Session` already replaced `session` under the same SID, NEVER wipe
+    // shared per-SID state or clobber the newer room!
+    const liveCurrent = lookupLiveSession(sid)
+    if (liveCurrent && liveCurrent !== session) {
+      return
+    }
     clearPendingHumanSpeakersForSession(sid)
     orchestrator.cleanupSession(sid)
     nonGroupSessionIds.delete(sid)
     pendingWakeOnIdle.delete(sid)
     groupPreStepWakeCandidates.delete(sid)
-    ownedPersistenceSessions.delete(sid)
+    if (!ownedPersistenceHandles.has(sid)) {
+      ownedPersistenceSessions.delete(sid)
+    }
     unreportedPersistenceError.delete(sid)
     failedInitGroupErrors.delete(sid)
     pendingRetryAdmissions.delete(sid)
@@ -6486,7 +9098,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     lastExternalAgentErrors.delete(sid)
     pendingVisionProbes.delete(sid)
     visionProbeRevision.delete(sid)
-    capturedExternalSessionDetachers.delete(sid)
+    lastObservedSystemTokensBySessionId.delete(sid)
     for (const [msgId, waiter] of [...pendingExternalTurnResults.entries()]) {
       if (waiter.sessionId === sid) {
         pendingExternalTurnResults.delete(msgId)
@@ -6511,30 +9123,45 @@ export function apply(ctx: Context, config: Config = {}): void {
         })
       }
     }
-    const ownedAgent = ownedGroupAgents.get(sid)
-    if (ownedAgent) {
-      void ownedAgent.dispose().catch(() => {})
-    }
-    const ownedHandle = ownedPersistenceHandles.get(sid)
-    if (ownedHandle) {
-      ownedPersistenceHandles.delete(sid)
-      void ownedHandle.close().catch(() => {})
-    }
     const existing = groupsBySessionId.get(sid)
-    if (existing) {
-      if (deletingSessionIds.has(sid)) {
+    if (existing && (disposedGroupId === undefined || existing.groupId === disposedGroupId)) {
+      const disposeSync = syncPersistenceSourceState()
+      if (isDeletingInActiveSource(sid, disposeSync.generation)) {
         // Keep record intact until `deleteGroupSession` either commits Step 5 (removes it)
         // or fails in Step 3/4 (retains persisted rooms as retryable `indexed`, `P1-02`);
         // never mislabel pure in-memory rooms without persistence as `indexed` (`R4-A-P3-01`).
-        if (existing.persisted || getSessionPersistenceSvc() !== undefined) {
+        if (
+          !existing.diskOwnershipRevoked &&
+          (existing.persisted || getSessionPersistenceSvc() !== undefined)
+        ) {
           existing.state = 'indexed'
         }
       } else if (existing.persisted || getSessionPersistenceSvc() !== undefined) {
-        // Keep persisted groups visible as `indexed` after session disposal (`G-P1-04`)
-        existing.state = 'indexed'
-        emitChange()
+        // R5-P1-02: If primary persistence already proved (`not_group`) that disk no longer owns
+        // this `groupId`, do NOT restore a stale `indexed` ghost — purge it and refresh!
+        const belongsToActiveSource =
+          !existing.diskOwnershipRevoked &&
+          disposeSync.source !== undefined &&
+          existing.persisted &&
+          existing.indexedSourceGeneration === disposeSync.generation
+        if (belongsToActiveSource) {
+          // Keep persisted groups visible as `indexed` after session disposal (`G-P1-04`)
+          existing.state = 'indexed'
+          existing.indexedSourceGeneration = disposeSync.generation
+          bumpRoomRecordVersion(sid)
+          emitChange()
+        } else {
+          groupsBySessionId.delete(sid)
+          persistedScannedRevisions.delete(sid)
+          bumpRoomRecordVersion(sid)
+          emitChange()
+          if (disposeSync.source !== undefined) {
+            void refreshPersistedGroupIndex()
+          }
+        }
       } else {
         groupsBySessionId.delete(sid)
+        bumpRoomRecordVersion(sid)
         emitChange()
       }
     }
@@ -6542,14 +9169,18 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.on('agent/disposed', ({ agent }) => {
     const sid = normalizeSessionId(agent.id)
-    capturedExternalAgentDisposers.delete(sid)
-    capturedExternalAgentDetachers.delete(sid)
+    if (capturedExternalAgentDisposers.get(sid)?.agent === agent) {
+      capturedExternalAgentDisposers.delete(sid)
+    }
+    if (capturedExternalAgentDetachers.get(sid)?.agent === agent) {
+      capturedExternalAgentDetachers.delete(sid)
+    }
     // R4-A-P3-01: Once a retiring agent from a timed-out in-memory delete finishes deferred detach,
     // immediately purge the never-persisted room record so no zombie ghost lingers in snapshots.
     if (
       !disposed &&
       pendingInMemoryDeleteIds.has(sid) &&
-      !deletingSessionIds.has(sid) &&
+      !isDeletingInActiveSource(sid) &&
       lookupLiveSession(sid) === undefined &&
       lookupLiveAgent(sid) === undefined
     ) {
@@ -7086,7 +9717,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         {
           getInitialRoomRelay(rawSid) {
             const sid = normalizeSessionId(rawSid)
-            if (!sid || deletingSessionIds.has(sid)) return null
+            if (!sid || isDeletingInActiveSource(sid)) return null
             const rec = ensureGroupRecord(sid)
             if (!rec) return null
             return orchestrator.getRelayState(sid)
@@ -7126,7 +9757,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           const lines = all.map(
             g =>
-              `- ${g.title} [${g.state}] (session: ${g.sessionId}, mode: ${g.routingMode}, maxHops: ${String(g.maxRelayHops)}, members: ${g.memberAgentIds.join(', ')})`,
+              `- ${g.title} [${g.state}] (session: ${g.sessionId}, mode: ${g.routingMode}, members: ${g.memberAgentIds.join(', ')})`,
           )
           return { kind: 'success', text: `Group Chats:\n${lines.join('\n')}` }
         }
@@ -7245,7 +9876,29 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     getGroupSpeakers,
     getGroupMessages,
-    getRelayState: sessionOrId => orchestrator.getRelayState(normalizeSessionId(sessionOrId)),
+    getRelayState: sessionOrId => {
+      if (typeof sessionOrId !== 'string') {
+        if (
+          lookupLiveSession(sessionOrId) !== sessionOrId ||
+          ensureGroupRecord(sessionOrId) === undefined
+        ) {
+          return {
+            phase: 'idle',
+            thinkingAgentId: null,
+            activeSpeakerName: null,
+            queuedAgentIds: [],
+            remainingRelayHops: 0,
+            interruptedByUser: false,
+            activeTurn: 0,
+            currentRelayHop: 0,
+            lastSpeakerAgentId: null,
+            activeAttemptId: null,
+            pendingRetryMessageIds: [],
+          }
+        }
+      }
+      return orchestrator.getRelayState(normalizeSessionId(sessionOrId))
+    },
     refreshPersistedGroups: refreshPersistedGroupIndex,
     createGroupSession,
     openGroupSession,
@@ -7283,9 +9936,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     // Phase 1 (`P3R3-P1-02`, `R2-P2-01`): Signal all active group agents, cold opens, and turns
     // to abort without tearing down persistence handles or controllers yet, so in-flight turns can
     // emit their paired `turn/end (aborted)` events cleanly.
-    for (const openAbort of pendingRoomOpenAborts.values()) {
-      if (!openAbort.signal.aborted) {
-        openAbort.abort(toAbortError({ kind: 'disposed' }, 'Group chat service disposed'))
+    for (const entries of activeRoomOpensBySession.values()) {
+      for (const entry of entries) {
+        if (!entry.abortController.signal.aborted) {
+          entry.abortController.abort(
+            toAbortError({ kind: 'disposed' }, 'Group chat service disposed'),
+          )
+        }
       }
     }
     const activeEntries = [...ownedGroupAgents.values()]
@@ -7318,7 +9975,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     // Phase 3: Drain in-flight cold room activations (`pendingRoomOpens`, `P1-05`) and pending
     // persistence initializations BEFORE sweeping & closing owned persistence handles so no
     // hot-disabled cold-room writer can ever be stranded.
-    const inFlightRoomOpens = [...pendingRoomOpens.values()]
+    const inFlightRoomOpens: Promise<unknown>[] = []
+    for (const entries of activeRoomOpensBySession.values()) {
+      for (const entry of entries) {
+        inFlightRoomOpens.push(entry.promise)
+      }
+    }
     if (inFlightRoomOpens.length > 0) {
       let openDrainTimer: ReturnType<typeof setTimeout> | undefined
       const openDrainTimeout = new Promise<void>(resolveTimeout => {
@@ -7335,11 +9997,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
     }
-    const pendingInits = [...pendingPersistenceInit.values()]
+    const pendingInits = [...pendingPersistenceInit.values()].map(entry => entry.promise)
     if (pendingInits.length > 0) {
       await Promise.allSettled(pendingInits)
     }
-    const openHandles = [...ownedPersistenceHandles.values()]
+    const openHandles = [...ownedPersistenceHandles.values()].map(entry => entry.handle)
     ownedPersistenceHandles.clear()
     if (openHandles.length > 0) {
       await Promise.allSettled(
@@ -7395,12 +10057,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     memorySessionDisposers.clear()
     roomLifecycleDisposers.clear()
     pendingRoomOpens.clear()
-    pendingRoomOpenAborts.clear()
+    activeRoomOpensBySession.clear()
     lastExternalAgentErrors.clear()
     capturedExternalAgentDisposers.clear()
     capturedExternalAgentDetachers.clear()
     capturedExternalSessionDetachers.clear()
-    deletingSessionIds.clear()
+    watchedSessionLifecycles.clear()
+    primaryVerifiedNonGroupRevisions.clear()
+    deletingSessionSourceGen.clear()
+    pendingRoomDeletes.clear()
     pendingInMemoryDeleteIds.clear()
     sessionDeleteGeneration.clear()
     activeCompactions.clear()
@@ -7414,13 +10079,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     webBridge?.dispose()
     webBridge = undefined
     groupsBySessionId.clear()
+    activePersistenceSourceIdentity = undefined
+    persistenceSourceGeneration += 1
+    activeSessionQueryIdentity = undefined
+    sessionQueryGeneration += 1
     persistedIndexReady = false
     indexedPersistenceSource = undefined
+    indexedPersistenceGeneration = -1
+    lastEmittedIndexReady = undefined
+    lastEmittedPersistenceConnected = undefined
+    notifySourceChanged()
     nonGroupSessionIds.clear()
     persistedScannedRevisions.clear()
     ownedPersistenceSessions.clear()
     unreportedPersistenceError.clear()
     modelVisionSupportCache.clear()
+    modelContextWindowCache.clear()
+    modelInfoCacheRevision.clear()
+    failedModelProbeRoutes.clear()
+    personaTokensCacheByAgentId.clear()
+    fileBlockTokenCache.clear()
+    lastObservedSystemTokensBySessionId.clear()
     pendingWakeOnIdle.clear()
     groupPreStepWakeCandidates.clear()
     resumingInboxSessions.clear()

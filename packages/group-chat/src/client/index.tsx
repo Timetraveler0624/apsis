@@ -9,6 +9,7 @@ import type { CompactGroupSessionResult } from '../compaction.js'
 import type {
   ApsisGroupChatSnapshot,
   DeleteGroupSessionResult,
+  EnqueuedGroupRetryResult,
   EnqueuedGroupTurnResult,
   GroupChatClientActionRequest,
   GroupChatEditableSettings,
@@ -30,6 +31,7 @@ import {
 } from './locales.js'
 
 export { en as localeEn, LOCALE_DICTS, LOCALE_NS, zh as localeZh, type GroupChatLocaleKey }
+export type { GroupRoomStreamEvent }
 
 interface OptionalCoreInfraStreamClient {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
@@ -63,6 +65,23 @@ export interface GroupClientSendMessageInput {
   readonly sessionId: string
   readonly text?: string
   readonly attachments?: readonly GroupSendAttachmentInput[]
+}
+
+export interface GroupClientRetrySpeakerInput {
+  readonly sessionId: string
+  readonly messageId?: string
+  readonly agentId?: string
+}
+
+export type GroupRoomStreamErrorCode =
+  | 'APSIS_GROUP_STREAM_DISCONNECTED'
+  | 'APSIS_GROUP_STREAM_CLOSED'
+
+export interface GroupRoomStreamError extends Error {
+  readonly code: GroupRoomStreamErrorCode
+  readonly sessionId: string
+  readonly readyState?: number
+  readonly cause?: unknown
 }
 
 export interface ApsisGroupChatClientService {
@@ -106,6 +125,14 @@ export interface ApsisGroupChatClientService {
           readonly attachments?: readonly GroupSendAttachmentInput[]
         },
   ): Promise<EnqueuedGroupTurnResult>
+  retrySpeaker(input: GroupClientRetrySpeakerInput): Promise<EnqueuedGroupRetryResult>
+  retrySpeaker(
+    sessionId: string,
+    options?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<EnqueuedGroupRetryResult>
   stopRelay(
     sessionId: string,
     abortActiveStream?: boolean,
@@ -128,7 +155,7 @@ export interface ApsisGroupChatClientService {
   subscribeRoomStream(
     sessionId: string,
     onEvent: (event: GroupRoomStreamEvent) => void,
-    options?: { readonly onError?: (err: unknown) => void },
+    options?: { readonly onError?: (err: GroupRoomStreamError) => void },
   ): () => void
 }
 
@@ -287,6 +314,29 @@ export function apply(ctx: Context): void {
     })
   }
 
+  const retrySpeaker: ApsisGroupChatClientService['retrySpeaker'] = (
+    sessionOrInput: string | GroupClientRetrySpeakerInput,
+    maybeOptions?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<EnqueuedGroupRetryResult> => {
+    const normalized: GroupClientRetrySpeakerInput =
+      typeof sessionOrInput === 'string'
+        ? {
+            sessionId: sessionOrInput,
+            ...(maybeOptions?.messageId === undefined ? {} : { messageId: maybeOptions.messageId }),
+            ...(maybeOptions?.agentId === undefined ? {} : { agentId: maybeOptions.agentId }),
+          }
+        : sessionOrInput
+    return invokeAction<EnqueuedGroupRetryResult>({
+      action: 'retry_speaker',
+      sessionId: normalized.sessionId,
+      ...(normalized.messageId === undefined ? {} : { messageId: normalized.messageId }),
+      ...(normalized.agentId === undefined ? {} : { agentId: normalized.agentId }),
+    })
+  }
+
   const subscribeRoomStream: ApsisGroupChatClientService['subscribeRoomStream'] = (
     sessionId,
     onEvent,
@@ -309,9 +359,36 @@ export function apply(ctx: Context): void {
         // Ignore malformed frames
       }
     }
-    es.onerror = err => {
+    es.onerror = rawErr => {
       if (closed || disposed) return
-      options?.onError?.(err)
+      const readyState = typeof es.readyState === 'number' ? es.readyState : undefined
+      const isClosed = readyState === 2
+      const code: GroupRoomStreamErrorCode = isClosed
+        ? 'APSIS_GROUP_STREAM_CLOSED'
+        : 'APSIS_GROUP_STREAM_DISCONNECTED'
+      const fallbackMessage = isClosed
+        ? 'Room live stream closed'
+        : 'Room live stream disconnected'
+      const message =
+        rawErr instanceof Error && rawErr.message.trim().length > 0
+          ? rawErr.message
+          : fallbackMessage
+      const streamErr = new Error(message) as Error & {
+        code: GroupRoomStreamErrorCode
+        sessionId: string
+        readyState?: number
+        cause?: unknown
+      }
+      streamErr.name = 'GroupRoomStreamError'
+      streamErr.code = code
+      streamErr.sessionId = sessionId
+      if (readyState !== undefined) {
+        streamErr.readyState = readyState
+      }
+      if (rawErr !== undefined) {
+        streamErr.cause = rawErr
+      }
+      options?.onError?.(streamErr)
     }
 
     return () => {
@@ -352,6 +429,7 @@ export function apply(ctx: Context): void {
       ),
     updateRoster,
     sendMessage,
+    retrySpeaker,
     stopRelay: (sessionId, abortActiveStream) =>
       invokeAction<{ readonly stopped: boolean }>({
         action: 'stop_relay',

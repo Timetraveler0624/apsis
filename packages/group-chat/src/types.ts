@@ -53,6 +53,18 @@ export interface GroupRosterUpdatedEnvelope {
   readonly updatedAt: string
 }
 
+/**
+ * Frozen effective human identity snapshot actually injected into a speaker's outbound model
+ * request (including failed settlements), persisted on `turn-speaker` so retries replay the exact
+ * historical identity rather than live mutable user personas or later roster changes (`R3-P1-01`).
+ */
+export interface GroupEffectiveHumanIdentitySnapshot {
+  readonly displayName: string
+  readonly bio?: string | null
+  readonly personaId?: string | null
+  readonly hideHumanIdentity: boolean
+}
+
 /** Durable speaker attribution event (`ignorable: true`) structurally binding each assistant message to its real author. */
 export interface GroupTurnSpeakerEnvelope {
   readonly turn: number
@@ -64,6 +76,12 @@ export interface GroupTurnSpeakerEnvelope {
   readonly model?: string
   readonly recallSummary?: readonly GroupRecallSummaryBadge[]
   readonly error?: { readonly code: string; readonly message: string }
+  /** When produced by `retry_speaker`, identifies the failed assistant message being retried. */
+  readonly retryOfMessageId?: string
+  /** Public user message ID that triggered this speaker step or targeted retry (`R3-P2-03`). */
+  readonly triggerMessageId?: string
+  /** Frozen human identity snapshot used when building this speaker's request (`R3-P1-01`). */
+  readonly effectiveHumanIdentity?: GroupEffectiveHumanIdentitySnapshot
 }
 
 /** Durable human speaker attribution event (`ignorable: true`) preserving historical human author identity across persona switches (`P1-14`). */
@@ -80,6 +98,7 @@ export type GroupSessionLoadState = 'loaded' | 'indexed'
 /** Safe, non-secret metadata describing a speaker's private recall hit for UI attribution badges. */
 export interface GroupRecallSummaryBadge {
   readonly itemId: string
+  readonly summary?: string
   readonly sinceDate?: string
   readonly sourceKind: string
 }
@@ -107,6 +126,8 @@ export interface GroupRelayLiveState {
   readonly lastSpeakerAgentId: string | null
   /** Active `agent/assistant-stream` attempt ID while a speaker is streaming, or `null` when idle. */
   readonly activeAttemptId?: string | null
+  /** Authoritative list of retry target `messageId`s currently queued or executing (`[]` when idle, `R3-P2-05`). */
+  readonly pendingRetryMessageIds?: readonly string[]
 }
 
 /** Projected speaker attribution row exposed to clients for bubble rendering. */
@@ -122,6 +143,7 @@ export interface GroupSpeakerAttributionView {
   readonly avatar?: string
   readonly recallSummary?: readonly GroupRecallSummaryBadge[]
   readonly error?: { readonly code: string; readonly message: string }
+  readonly retryOfMessageId?: string
 }
 
 /** Wire attachment upload payload accepted by `send_message`. */
@@ -239,6 +261,8 @@ export type GroupRoomStreamEvent =
       readonly sessionId: string
       readonly code: string
       readonly message: string
+      readonly agentId?: string
+      readonly retryOfMessageId?: string
     }
 
 /** Complete read-only view of one group chat session in the SSE snapshot. */
@@ -288,6 +312,16 @@ export interface EnqueuedGroupTurnResult {
   readonly mode: 'agent' | 'direct'
 }
 
+/** Immediate acknowledgement returned by non-blocking HTTP `retry_speaker` action. */
+export interface EnqueuedGroupRetryResult {
+  readonly accepted: true
+  readonly sessionId: string
+  readonly turn: number
+  readonly agentId: string
+  readonly retryOfMessageId?: string
+  readonly mode: 'agent' | 'direct'
+}
+
 /** Editable plugin configuration mirrored by Settings Form UI. */
 export interface GroupChatEditableSettings {
   readonly defaultRoutingMode: GroupRoutingMode
@@ -308,6 +342,11 @@ export interface ApsisGroupChatSnapshot {
   readonly enablePerTurnMemoryRecall: boolean
   readonly sharePublicFactsInGroup: boolean
   readonly memoryConnected: boolean
+  /**
+   * True when persisted cold-room indexing has completed cleanly (or no durable persistence/query
+   * backend is mounted). False while an initial persistence scan is still running or failed (`R5-B-P1-01`).
+   */
+  readonly indexReady?: boolean
   readonly groups: readonly GroupSessionView[]
   readonly lastError: ApsisLastError | null
 }
@@ -354,6 +393,12 @@ export type GroupChatClientActionRequest =
       readonly sessionId: string
       readonly text?: string
       readonly attachments?: readonly GroupSendAttachmentInput[]
+    }
+  | {
+      readonly action: 'retry_speaker'
+      readonly sessionId: string
+      readonly messageId?: string
+      readonly agentId?: string
     }
   | {
       readonly action: 'stop_relay'

@@ -23,6 +23,7 @@ import {
   type ImageBlock,
   type LlmRuntime,
   type Message,
+  type MessageId,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import {
@@ -46,6 +47,7 @@ import {
 import {
   buildRewrittenCompactionStreamFieldsForGroup,
   compactGroupSession,
+  formatCompactionTimelineText,
   rewriteCompactionStreamOptionsForGroup,
   type CompactGroupSessionResult,
 } from './compaction.js'
@@ -53,7 +55,12 @@ import { GroupSessionAgent } from './group-agent.js'
 import {
   GroupOrchestrator,
   computeNextTurnNumber,
+  formatErrorMessage,
+  formatRecallBadgeSummary,
+  isAbortLikeError,
+  toAbortError,
   type CommittedSpeakerMessageMeta,
+  type ExternalTurnOwnership,
   type OptionalGroupMemoryProvider,
   type RunGroupTurnResult,
 } from './orchestrator.js'
@@ -76,12 +83,14 @@ import {
   GroupChatError,
   type ApsisGroupChatSnapshot,
   type DeleteGroupSessionResult,
+  type EnqueuedGroupRetryResult,
   type EnqueuedGroupTurnResult,
   type GroupChatClientActionRequest,
   type GroupHumanSpeakerEnvelope,
   type GroupMemberInfo,
   type GroupMemoryMode,
   type GroupMessagesPageResult,
+  type GroupRecallSummaryBadge,
   type GroupRelayLiveState,
   type GroupRoomStreamEvent,
   type GroupRosterUpdatedEnvelope,
@@ -199,6 +208,24 @@ export interface ApsisGroupChatService {
       readonly customJudgeInvoker?: JudgeRouterInvoker
     },
   ): Promise<EnqueuedGroupTurnResult>
+
+  /** Retry a failed speaker reply (or targeted member) and await full completion; auto-wakes cold rooms. */
+  retryGroupSpeaker(
+    sessionOrId: Session | string,
+    options?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<RunGroupTurnResult>
+
+  /** Enqueue a single-speaker retry non-blockingly for HTTP `retry_speaker`; auto-wakes cold rooms. */
+  enqueueRetryGroupSpeaker(
+    sessionOrId: Session | string,
+    options?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<EnqueuedGroupRetryResult>
 
   stopGroupRelay(
     sessionOrId: Session | string,
@@ -720,9 +747,18 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   // Track the tightest optional Cordis scope so per-room composite lifecycle effects
-  // unwind BEFORE `sessionPersistence` and `agents` tear down (`P3R3-P1-02`).
+  // unwind BEFORE `sessionPersistence` and `agents` tear down (`P3R3-P1-02`, `A-P2-01`).
+  let agentsScopeCtx: Context | undefined
   let persistenceScopeCtx: Context | undefined
   let persistenceAndAgentsScopeCtx: Context | undefined
+  ctx.inject(['agents'], child => {
+    agentsScopeCtx = child
+    child.effect(() => () => {
+      if (agentsScopeCtx === child) {
+        agentsScopeCtx = undefined
+      }
+    })
+  })
   ctx.inject(['sessionPersistence'], child => {
     persistenceScopeCtx = child
     child.effect(() => () => {
@@ -739,6 +775,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
     })
   })
+  const getRoomOwnerCtx = (): Context =>
+    persistenceAndAgentsScopeCtx ?? persistenceScopeCtx ?? agentsScopeCtx ?? ctx
 
   const groupsBySessionId = new Map<string, InternalGroupRecord>()
   /** Negative cache for live non-group sessions so pre-step / inbox / snapshots stay O(1) (`G-P2-03`). */
@@ -755,8 +793,16 @@ export function apply(ctx: Context, config: Config = {}): void {
   /** First-class DSH `Agent` instances registered for `createGroupSession()` rooms (`P3R2-P1-01`). */
   const ownedGroupAgents = new Map<
     string,
-    { readonly agent: GroupSessionAgent; readonly detach: () => void }
+    {
+      readonly agent: GroupSessionAgent
+      readonly detach: () => void
+      readonly dispose: (options?: { readonly skipDrain?: boolean }) => Promise<void>
+    }
   >()
+  /** Owned `GroupSessionAgent` instances currently tearing down (prevents DSH deferred announce-detach from misclassifying them as external agents, `R3-P2-01`). */
+  const tearingDownOwnedAgents = new WeakSet<Agent>()
+  /** Pure in-memory rooms (never persisted, no `sessionPersistence`) awaiting final record cleanup once their retiring agent finishes deferred detach (`R4-A-P3-01`). */
+  const pendingInMemoryDeleteIds = new Set<string>()
   /** Waiters & custom judge hooks attached to messages routed through an external `ReactLoopAgent` (`P3R3-P0-01`, `P3R4-P1-04`). */
   const pendingExternalTurnResults = new Map<
     string,
@@ -765,6 +811,17 @@ export function apply(ctx: Context, config: Config = {}): void {
       readonly resolve: (result: RunGroupTurnResult) => void
       readonly reject: (err: unknown) => void
       readonly customJudgeInvoker?: JudgeRouterInvoker
+      claimedTurn?: number
+    }
+  >()
+  /** Pending single-speaker retries routed through an external native `ReactLoopAgent` (`A-P1-02`). */
+  const pendingExternalRetries = new Map<
+    string,
+    {
+      readonly sessionId: string
+      readonly run: (externalTurn: ExternalTurnOwnership) => Promise<RunGroupTurnResult>
+      readonly resolve: (result: RunGroupTurnResult) => void
+      readonly reject: (err: unknown) => void
       claimedTurn?: number
     }
   >()
@@ -790,6 +847,63 @@ export function apply(ctx: Context, config: Config = {}): void {
   const resumingInboxSessions = new Set<string>()
   /** In-flight cold room activations (`open_group`) deduplicated by session ID. */
   const pendingRoomOpens = new Map<string, Promise<GroupSessionView>>()
+  /** Abort controllers for in-flight cold room activations so `delete_group` / shutdown breaks waits immediately (`R2-P2-01`). */
+  const pendingRoomOpenAborts = new Map<string, AbortController>()
+  /** Last observed `agent/error` on external `ReactLoopAgent` rooms so pre-claim retry failures propagate real errors (`R2-P2-04`). */
+  const lastExternalAgentErrors = new Map<string, unknown>()
+  const getShutdownDrainTimeoutMs = (): number => {
+    const raw = (config as { readonly shutdownDrainTimeoutMs?: unknown }).shutdownDrainTimeoutMs
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 20 ? Math.floor(raw) : 4000
+  }
+
+  /** Race drain promises against the configured bounded timeout, always clearing the timer. */
+  const waitBoundedDrain = async (
+    promises: readonly Promise<unknown>[],
+    timeoutMs: number,
+  ): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let timedOut = false
+    const drain = Promise.allSettled(promises).then(() => undefined)
+    const timeout = new Promise<void>(resolveTimeout => {
+      timer = setTimeout(() => {
+        timedOut = true
+        resolveTimeout()
+      }, timeoutMs)
+      if (typeof timer === 'object' && typeof timer.unref === 'function') {
+        timer.unref()
+      }
+    })
+    try {
+      await Promise.race([drain, timeout])
+      return timedOut
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+      }
+    }
+  }
+
+  /**
+   * Unlink `scope.rawDispose` from `ownerCtx.fiber._disposables` so `ownerCtx.effect` can gate
+   * scope disposal behind `agent.waitAnnounceSettled()` even on plugin/root Context unmount (`R3-P2-02`).
+   */
+  const detachRawScopeDisposer = (
+    ownerCtx: Context,
+    rawDispose: (() => Promise<void> | void) | undefined,
+  ): boolean => {
+    if (!rawDispose) return false
+    const fiber = (
+      ownerCtx as unknown as {
+        readonly fiber?: { readonly _disposables?: { delete?: (fn: unknown) => boolean } }
+      }
+    ).fiber
+    if (typeof fiber?._disposables?.delete !== 'function') return false
+    try {
+      return fiber._disposables.delete(rawDispose)
+    } catch {
+      return false
+    }
+  }
   /** Per-room composite Cordis lifecycle disposers for clean single-room teardown on `delete_group`. */
   const roomLifecycleDisposers = new Map<string, () => Promise<void> | void>()
   /** Captured teardown disposers for natively created/resumed external agents (e.g., DSH `ReactLoopAgent`, `P1-01`). */
@@ -806,6 +920,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   const sessionDeleteGeneration = new Map<string, number>()
   /** Rooms currently running manual `compact_group` (mutual exclusion with concurrent compactions & turns). */
   const activeCompactions = new Set<string>()
+  /** Rooms currently admitting or running a `retry_speaker` turn (re-entrancy guard across cold-room wake). */
+  const pendingRetryAdmissions = new Set<string>()
+  const activeRetries = new Set<string>()
   /** Last observed `provider\0model` per agent profile to trigger vision re-probing on profile edits. */
   const profileModelSigByAgentId = new Map<string, string>()
 
@@ -958,6 +1075,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   let unsubscribeProfiles: (() => void) | undefined
   let activeIndexScan: Promise<void> | null = null
   let rescanPersistedRequested = false
+  let persistedIndexReady = false
+  let indexedPersistenceSource: unknown = undefined
 
   const emitRoomEvent = (sid: string, event: GroupRoomStreamEvent): void => {
     if (disposed) return
@@ -1115,10 +1234,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     return String(sessionOrId.id).trim().replace(/^s_/, '')
   }
 
+  const getPersistedIndexSource = (): unknown => {
+    const persistence = getSessionPersistenceSvc()
+    if (persistence) return persistence
+    const sessionQuery = getSessionQuerySvc()
+    if (sessionQuery?.listSessions && sessionQuery?.observeSession) return sessionQuery
+    return undefined
+  }
+
   const lookupLiveSession = (sessionOrId: Session | string): Session | undefined => {
-    if (typeof sessionOrId !== 'string') return sessionOrId
-    const clean = normalizeSessionId(sessionOrId)
-    return getSessionsSvc().get(clean as SessionId)
+    if (typeof sessionOrId !== 'string') {
+      const live =
+        getSessionsSvc().get(sessionOrId.id) ??
+        getSessionsSvc().get(normalizeSessionId(sessionOrId) as SessionId)
+      // R5-A-P2-01: Verify a passed `Session` handle is still the exact live instance registered
+      // in `SessionStore` (never treat detached/deleted stale `Session` objects as live).
+      return live === sessionOrId ? live : undefined
+    }
+    const trimmed = sessionOrId.trim()
+    if (!trimmed) return undefined
+    const clean = trimmed.replace(/^s_/, '')
+    return getSessionsSvc().get(clean as SessionId) ?? getSessionsSvc().get(trimmed as SessionId)
   }
 
   const lookupLiveAgent = (sessionId: string): Agent | undefined => {
@@ -1126,6 +1262,41 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!agents) return undefined
     const clean = sessionId.replace(/^s_/, '')
     return agents.get(clean as SessionId)
+  }
+
+  /**
+   * Fail closed with retryable `409 APSIS_GROUP_BUSY` whenever a room still has a tearing-down
+   * `GroupSessionAgent` awaiting DSH deferred announce-detach or an agent bound to a stale session
+   * instance, preventing `open_group` / `send_message` / `retry_speaker` from succeeding with 200
+   * and routing into a retiring agent that drops messages (`R4-A-P1-01`).
+   */
+  const assertNoTearingDownOrStaleAgent = (sid: string, currentSession?: Session): void => {
+    const existingAgent = lookupLiveAgent(sid)
+    if (!existingAgent) return
+    if (tearingDownOwnedAgents.has(existingAgent)) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" is still finishing shutdown; retry shortly.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
+    if (
+      existingAgent instanceof GroupSessionAgent &&
+      ownedGroupAgents.get(sid)?.agent !== existingAgent
+    ) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" has a retiring agent still detaching; retry shortly.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
+    if (currentSession !== undefined && existingAgent.session !== currentSession) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" has a mismatched agent still detaching; retry shortly.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
   }
 
   const readSessionEventsSafe = (session: Session): readonly SessionEvent[] => {
@@ -1143,11 +1314,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   const waitWithAbort = async <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
     if (!signal) return await promise
     if (signal.aborted) {
-      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+      throw toAbortError(signal.reason, 'Operation aborted')
     }
     return await new Promise<T>((resolvePromise, rejectPromise) => {
       const onAbort = (): void => {
-        rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        rejectPromise(toAbortError(signal.reason, 'Operation aborted'))
       }
       signal.addEventListener('abort', onAbort, { once: true })
       promise.then(
@@ -1268,7 +1439,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     if (disposed) return
     if (signal?.aborted) {
-      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+      throw toAbortError(signal.reason, 'Operation aborted')
     }
 
     const session = lookupLiveSession(sid)
@@ -1320,7 +1491,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const reportError = (where: string, err: unknown): ApsisLastError => {
-    const message = err instanceof Error ? err.message : String(err)
+    const message = formatErrorMessage(err)
     logger.warn(`[${where}] ${message}`)
     const entry: ApsisLastError = {
       at: Date.now(),
@@ -1371,8 +1542,143 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  /** Strip any persisted `summary` text from recall badges so logs/snapshots hold ONLY attribution metadata (`A-P1-01`). */
+  const stripRecallBadgeSummaries = (
+    badges: readonly GroupRecallSummaryBadge[] | undefined,
+  ): readonly GroupRecallSummaryBadge[] | undefined => {
+    if (!badges || badges.length === 0) return undefined
+    return badges.map(b => ({
+      itemId: b.itemId,
+      ...(b.sinceDate ? { sinceDate: b.sinceDate } : {}),
+      sourceKind: b.sourceKind,
+    }))
+  }
+
+  /**
+   * Build a targeted per-request live hydrator that enriches ONLY the requested `(agentId, itemId)`
+   * recall badges with redacted `summary` excerpts strictly from `@apsis-ai/memory`, terminating
+   * pagination as soon as every target `itemId` is found (`A-P1-01`, `R2-P2-06`).
+   */
+  const createTargetedRecallSummaryHydrator = (
+    rec: InternalGroupRecord | undefined,
+    targetsByAgent: ReadonlyMap<string, ReadonlySet<string>>,
+  ): ((agentId: string, badges: readonly GroupRecallSummaryBadge[]) => readonly GroupRecallSummaryBadge[]) => {
+    if (targetsByAgent.size === 0) {
+      return (_agentId, badges) => stripRecallBadgeSummaries(badges) ?? badges
+    }
+    const memorySvc = getMemorySvc()
+    const effectiveMode = rec ? resolveEffectiveMemoryMode(rec) : 'readonly'
+    if (
+      !memorySvc ||
+      memorySvc.isDisposed ||
+      memorySvc.isMemoryEnabled?.() === false ||
+      effectiveMode === 'incognito' ||
+      typeof memorySvc.listMemoryItems !== 'function'
+    ) {
+      return (_agentId, badges) => stripRecallBadgeSummaries(badges) ?? badges
+    }
+
+    const allowShared =
+      getSharePublicFacts() &&
+      (memorySvc.isSharePublicFactsEnabled ? memorySvc.isSharePublicFactsEnabled() : true)
+    const pageSize = 200
+    const maxPages = 10
+
+    const agentSummaries = new Map<string, Map<string, string>>()
+    const sharedSummaries = new Map<string, string>()
+    let sharedNextPage = 0
+    let sharedExhausted = !allowShared
+
+    const scanSharedForRemaining = (remaining: Set<string>): void => {
+      if (remaining.size === 0) return
+      for (const id of [...remaining]) {
+        if (sharedSummaries.has(id)) {
+          remaining.delete(id)
+        }
+      }
+      if (remaining.size === 0 || sharedExhausted) return
+      try {
+        while (sharedNextPage < maxPages && !sharedExhausted && remaining.size > 0) {
+          const res = memorySvc.listMemoryItems!({
+            scope: 'shared',
+            includeInvalidated: false,
+            includeArchived: false,
+            offset: sharedNextPage * pageSize,
+            limit: pageSize,
+          })
+          sharedNextPage += 1
+          for (const item of res.items) {
+            if (!item.itemId || item.invalidAt) continue
+            const formatted = formatRecallBadgeSummary(item.text)
+            if (formatted) {
+              sharedSummaries.set(item.itemId, formatted)
+              remaining.delete(item.itemId)
+            }
+          }
+          if (!res.hasMore || res.items.length === 0) {
+            sharedExhausted = true
+            break
+          }
+        }
+      } catch {
+        sharedExhausted = true
+      }
+    }
+
+    for (const [agentId, targetIds] of targetsByAgent) {
+      if (targetIds.size === 0) continue
+      const remaining = new Set<string>(targetIds)
+      const found = new Map<string, string>()
+      try {
+        for (let page = 0; page < maxPages && remaining.size > 0; page += 1) {
+          const res = memorySvc.listMemoryItems({
+            agentId,
+            scope: 'agent',
+            includeInvalidated: false,
+            includeArchived: false,
+            offset: page * pageSize,
+            limit: pageSize,
+          })
+          for (const item of res.items) {
+            if (!item.itemId || item.invalidAt || !remaining.has(item.itemId)) continue
+            const formatted = formatRecallBadgeSummary(item.text)
+            if (formatted) {
+              found.set(item.itemId, formatted)
+            }
+            remaining.delete(item.itemId)
+            if (remaining.size === 0) break
+          }
+          if (!res.hasMore || res.items.length === 0) break
+        }
+      } catch {
+        // Memory unavailable or unauthorized: degrade silently to itemId fallback
+      }
+      agentSummaries.set(agentId, found)
+      if (remaining.size > 0 && allowShared) {
+        scanSharedForRemaining(remaining)
+      }
+    }
+
+    return (agentId, badges) => {
+      const agentMap = agentSummaries.get(agentId)
+      return badges.map(b => {
+        let summary = agentMap?.get(b.itemId)
+        if (!summary && allowShared) {
+          summary = sharedSummaries.get(b.itemId)
+        }
+        return {
+          itemId: b.itemId,
+          ...(summary ? { summary } : {}),
+          ...(b.sinceDate ? { sinceDate: b.sinceDate } : {}),
+          sourceKind: b.sourceKind,
+        }
+      })
+    }
+  }
+
   const toAttributionView = (sp: GroupTurnSpeakerEnvelope): GroupSpeakerAttributionView => {
     const profile = getProfileSvc().getProfile(sp.agentId)
+    const strippedRecall = stripRecallBadgeSummaries(sp.recallSummary)
     return {
       messageId: sp.messageId,
       turn: sp.turn,
@@ -1383,10 +1689,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       ...(sp.model ? { model: sp.model } : {}),
       ...(profile?.accentColor ? { accentColor: profile.accentColor } : {}),
       ...(profile?.avatar ? { avatar: profile.avatar } : {}),
-      ...(sp.recallSummary && sp.recallSummary.length > 0
-        ? { recallSummary: sp.recallSummary }
-        : {}),
+      ...(strippedRecall && strippedRecall.length > 0 ? { recallSummary: strippedRecall } : {}),
       ...(sp.error ? { error: sp.error } : {}),
+      ...(sp.retryOfMessageId ? { retryOfMessageId: sp.retryOfMessageId } : {}),
     }
   }
 
@@ -1540,7 +1845,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const hydrateGroupFromSession = (session: Session): InternalGroupRecord | undefined => {
+    if (disposed) return undefined
     const sid = normalizeSessionId(session)
+    if (!sid || deletingSessionIds.has(sid)) return undefined
+    // R5-A-P2-01: Refuse hydrating a stale/detached `Session` reference no longer live in `SessionStore`.
+    if (lookupLiveSession(session) !== session) {
+      return undefined
+    }
     if (session.header.origin === 'subagent') {
       nonGroupSessionIds.add(sid)
       return undefined
@@ -1564,7 +1875,16 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const ensureGroupRecord = (sessionOrId: Session | string): InternalGroupRecord | undefined => {
+    if (disposed) return undefined
     const sid = normalizeSessionId(sessionOrId)
+    if (!sid) return undefined
+    if (typeof sessionOrId !== 'string') {
+      // R5-A-P2-01: A caller passing a `Session` handle must still hold the live `SessionStore`
+      // instance and not target a room currently being deleted.
+      if (deletingSessionIds.has(sid) || lookupLiveSession(sessionOrId) !== sessionOrId) {
+        return undefined
+      }
+    }
     const cached = groupsBySessionId.get(sid)
     if (cached) {
       // Upgrade indexed -> loaded if the live session is now open in memory
@@ -1576,7 +1896,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       return cached
     }
-    if (nonGroupSessionIds.has(sid)) {
+    if (deletingSessionIds.has(sid) || nonGroupSessionIds.has(sid)) {
       return undefined
     }
     const session = lookupLiveSession(sessionOrId)
@@ -1604,7 +1924,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     const scan = (async () => {
       const persistence = getSessionPersistenceSvc()
       const sessionQuery = getSessionQuerySvc()
-      if (!persistence && !sessionQuery?.listSessions) return
+      const scanSource = getPersistedIndexSource()
+      if (!scanSource) return
 
       let changed = false
       let listCompleted = false
@@ -1747,9 +2068,21 @@ export function apply(ctx: Context, config: Config = {}): void {
               persistedScannedRevisions.delete(sid)
             }
           }
+          // R5-B-P1-01: Mark persisted index ready ONLY after a full scan completes cleanly,
+          // always triggering a snapshot push on the `false -> true` transition even when 0 cold rooms exist.
+          if (!persistedIndexReady || indexedPersistenceSource !== scanSource) {
+            persistedIndexReady = true
+            indexedPersistenceSource = scanSource
+            changed = true
+          }
         }
       } catch (err) {
         logger.warn(`Failed to scan persisted group sessions: ${String(err)}`)
+        if (!disposed && (persistedIndexReady || indexedPersistenceSource !== undefined)) {
+          persistedIndexReady = false
+          indexedPersistenceSource = undefined
+          changed = true
+        }
       }
 
       if (changed && !disposed) {
@@ -1959,6 +2292,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     return out
   }
 
+  const LEGACY_FAILED_SPEAKER_PLACEHOLDER_RE =
+    /^\[[^\]\r\n]+ failed to reply \([^)\r\n]+\): [\s\S]*\]$/
+
   const buildTimelineMessageFromMessage = (input: {
     readonly sid: string
     readonly seq: number
@@ -1967,18 +2303,32 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly interrupted?: boolean
     readonly senderDisplayName?: string
     readonly speaker?: GroupSpeakerAttributionView
+    readonly hydrateRecallSummary?: (
+      agentId: string,
+      badges: readonly GroupRecallSummaryBadge[],
+    ) => readonly GroupRecallSummaryBadge[]
   }): GroupTimelineMessageView | null => {
-    const { sid, seq, createdAt, message, interrupted, senderDisplayName, speaker } = input
+    const {
+      sid,
+      seq,
+      createdAt,
+      message,
+      interrupted,
+      senderDisplayName,
+      speaker,
+      hydrateRecallSummary,
+    } = input
     if (message.role === 'user') {
       const isCompaction = isCompactCheckpointSource(message.source)
       if (!isCompaction && !isPublicGroupUserMessage(message)) {
         return null
       }
       const role = isCompaction ? 'compaction' : 'user'
-      const text = message.content
+      const rawText = message.content
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
         .map(b => b.text)
         .join('\n')
+      const text = isCompaction ? formatCompactionTimelineText(rawText) : rawText
       const attachments = buildTimelineAttachments(sid, message.content)
       return {
         id: String(message.id),
@@ -1991,15 +2341,30 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     if (message.role === 'assistant') {
-      const text = message.content
+      const rawText = message.content
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
         .map(b => b.text)
         .join('\n')
+      const hasSpeakerError = Boolean(speaker?.error)
+      const text =
+        hasSpeakerError && LEGACY_FAILED_SPEAKER_PLACEHOLDER_RE.test(rawText.trim()) ? '' : rawText
       const reasoning = message.content
         .filter((b): b is Extract<ContentBlock, { type: 'reasoning' }> => b.type === 'reasoning')
         .map(b => b.text)
         .join('\n')
       const attachments = buildTimelineAttachments(sid, message.content)
+      let enrichedSpeaker = speaker ? enrichSpeakerAttribution(speaker) : undefined
+      if (
+        enrichedSpeaker &&
+        hydrateRecallSummary &&
+        enrichedSpeaker.recallSummary &&
+        enrichedSpeaker.recallSummary.length > 0
+      ) {
+        enrichedSpeaker = {
+          ...enrichedSpeaker,
+          recallSummary: hydrateRecallSummary(enrichedSpeaker.agentId, enrichedSpeaker.recallSummary),
+        }
+      }
       return {
         id: String(message.id),
         seq,
@@ -2008,8 +2373,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         ...(reasoning.length > 0 ? { reasoning } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
         createdAt,
-        ...(interrupted ? { interrupted: true } : {}),
-        ...(speaker ? { speaker: enrichSpeakerAttribution(speaker) } : {}),
+        ...(!hasSpeakerError && interrupted ? { interrupted: true } : {}),
+        ...(enrichedSpeaker ? { speaker: enrichedSpeaker } : {}),
       }
     }
     return null
@@ -2020,6 +2385,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     events: readonly SessionEvent[],
     extraSpeakers?: ReadonlyMap<string, GroupSpeakerAttributionView>,
     extraHumanSpeakers?: ReadonlyMap<string, string>,
+    hydrateRecallSummary?: (
+      agentId: string,
+      badges: readonly GroupRecallSummaryBadge[],
+    ) => readonly GroupRecallSummaryBadge[],
   ): GroupTimelineMessageView[] => {
     const speakerByMsgId = new Map<string, GroupSpeakerAttributionView>()
     if (extraSpeakers) {
@@ -2069,6 +2438,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           message: ev.data.message,
           ...(ev.data.interrupted ? { interrupted: true } : {}),
           ...(speaker ? { speaker } : {}),
+          ...(hydrateRecallSummary ? { hydrateRecallSummary } : {}),
         })
         if (view) out.push(view)
       }
@@ -2183,6 +2553,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
+    // R2-P2-06: Slice the requested page FIRST, then hydrate recall summaries strictly for
+    // the `(agentId, itemId)` targets actually visible on this page (0 disk scans if none).
     const allMessages = extractTimelineMessagesFromEvents(
       sid,
       loaded.events,
@@ -2192,8 +2564,43 @@ export function apply(ctx: Context, config: Config = {}): void {
     const eligible =
       beforeSeq !== undefined ? allMessages.filter(m => m.seq < beforeSeq) : allMessages
     const hasMore = eligible.length > limit
-    const page = hasMore ? eligible.slice(eligible.length - limit) : eligible
-    const nextBeforeSeq = hasMore && page.length > 0 ? page[0]!.seq : null
+    const rawPage = hasMore ? eligible.slice(eligible.length - limit) : eligible
+    const nextBeforeSeq = hasMore && rawPage.length > 0 ? rawPage[0]!.seq : null
+
+    const targetsByAgent = new Map<string, Set<string>>()
+    for (const msg of rawPage) {
+      const sp = msg.speaker
+      if (!sp?.recallSummary || sp.recallSummary.length === 0) continue
+      let set = targetsByAgent.get(sp.agentId)
+      if (!set) {
+        set = new Set<string>()
+        targetsByAgent.set(sp.agentId, set)
+      }
+      for (const badge of sp.recallSummary) {
+        if (badge.itemId) set.add(badge.itemId)
+      }
+    }
+
+    const page =
+      targetsByAgent.size > 0
+        ? (() => {
+            const hydrateRecallSummary = createTargetedRecallSummaryHydrator(
+              loaded.rec,
+              targetsByAgent,
+            )
+            return rawPage.map(msg => {
+              const sp = msg.speaker
+              if (!sp?.recallSummary || sp.recallSummary.length === 0) return msg
+              return {
+                ...msg,
+                speaker: {
+                  ...sp,
+                  recallSummary: hydrateRecallSummary(sp.agentId, sp.recallSummary),
+                },
+              }
+            })
+          })()
+        : rawPage
 
     return {
       sessionId: sid,
@@ -2575,7 +2982,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               id: res.checkpointMessageId,
               seq: res.checkpointSeq,
               role: 'compaction',
-              text: `Neutral third-party summary of earlier group conversation:\n\n${res.summaryText}`,
+              text: formatCompactionTimelineText(res.summaryText),
               createdAt: res.checkpointCreatedAt ?? Date.now(),
             },
           })
@@ -2644,7 +3051,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         group.hasTurnStarted = true
         group.updatedAt = new Date().toISOString()
       }
-      if (meta) {
+      // R2-P2-06: Hydrate & push SSE `message_committed` ONLY when this room has active subscribers
+      if (meta && webBridge?.hasRoomSubscribers(sid)) {
+        const targetsByAgent = new Map<string, Set<string>>()
+        if (attrView.recallSummary && attrView.recallSummary.length > 0) {
+          targetsByAgent.set(
+            attrView.agentId,
+            new Set(attrView.recallSummary.map(b => b.itemId).filter(Boolean)),
+          )
+        }
+        const hydrateRecallSummary =
+          targetsByAgent.size > 0
+            ? createTargetedRecallSummaryHydrator(group, targetsByAgent)
+            : undefined
         const timelineMsg = buildTimelineMessageFromMessage({
           sid,
           seq: meta.seq,
@@ -2652,6 +3071,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           message: meta.message,
           ...(meta.interrupted ? { interrupted: true } : {}),
           speaker: attrView,
+          ...(hydrateRecallSummary ? { hydrateRecallSummary } : {}),
         })
         if (timelineMsg) {
           emitRoomEvent(sid, {
@@ -2768,6 +3188,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         }),
       )
 
+    const activeIndexSource = getPersistedIndexSource()
+    const indexReady =
+      activeIndexSource === undefined
+        ? true
+        : persistedIndexReady && indexedPersistenceSource === activeIndexSource
+
     return {
       revision,
       defaultRoutingMode: getDefaultRoutingMode(),
@@ -2777,6 +3203,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       enablePerTurnMemoryRecall: getEnablePerTurnRecall(),
       sharePublicFactsInGroup: getSharePublicFacts(),
       memoryConnected: Boolean(getMemorySvc() && !getMemorySvc()?.isDisposed),
+      indexReady,
       groups,
       lastError,
     }
@@ -2865,8 +3292,15 @@ export function apply(ctx: Context, config: Config = {}): void {
    * while each individual speaker still projects inputs through its own modality limits
    * (`P3R3-P2-03`, `P3R4-P2-03`).
    */
-  const probeGroupVisionModels = (rec: InternalGroupRecord, liveAgent?: Agent): Promise<void> => {
+  const probeGroupVisionModels = (
+    rec: InternalGroupRecord,
+    liveAgent?: Agent,
+    signal?: AbortSignal,
+  ): Promise<void> => {
     const sid = rec.sessionId
+    if (signal?.aborted) {
+      return Promise.resolve()
+    }
     const nextRev = (visionProbeRevision.get(sid) ?? 0) + 1
     visionProbeRevision.set(sid, nextRev)
 
@@ -2877,6 +3311,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               resolveModelInfo?: (
                 provider: string,
                 model: string,
+                signal?: AbortSignal,
               ) => Promise<{ readonly inputModalities?: readonly string[] }>
             })
           | undefined
@@ -2914,7 +3349,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         readonly supportsImage: boolean
       }[],
     ): void => {
-      if (disposed) return
+      if (disposed || signal?.aborted) return
       if (visionProbeRevision.get(sid) !== nextRev) return
       const vision = results.find(r => r.supportsImage)
       const effectiveRoute =
@@ -2976,18 +3411,30 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     const lookupOne = async (route: { readonly provider: string; readonly model: string }) => {
+      if (signal?.aborted) {
+        throw toAbortError(signal.reason, 'Vision model probe aborted')
+      }
       const key = modelCacheKey(route)
       const cached = modelVisionSupportCache.get(key)
       if (cached !== undefined) {
         return { route, supportsImage: cached }
       }
       try {
-        const info = await llm.resolveModelInfo!(route.provider, route.model)
+        const info = await waitWithAbort(
+          llm.resolveModelInfo!(route.provider, route.model, signal),
+          signal,
+        )
+        if (signal?.aborted) {
+          throw toAbortError(signal.reason, 'Vision model probe aborted')
+        }
         const supportsImage =
           info.inputModalities !== undefined && info.inputModalities.includes('image')
         modelVisionSupportCache.set(key, supportsImage)
         return { route, supportsImage }
-      } catch {
+      } catch (err) {
+        if (signal?.aborted || isAbortLikeError(err)) {
+          throw err
+        }
         return { route, supportsImage: false }
       }
     }
@@ -2995,13 +3442,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     let probePromise!: Promise<void>
     probePromise = (async () => {
       try {
-        const [results] = await Promise.all([
-          Promise.all(routes.map(lookupOne)),
-          extraCurNeedsLookup && extraCurRoute ? lookupOne(extraCurRoute) : Promise.resolve(null),
-        ])
-        applyResults(results)
+        const [results] = await waitWithAbort(
+          Promise.all([
+            Promise.all(routes.map(lookupOne)),
+            extraCurNeedsLookup && extraCurRoute ? lookupOne(extraCurRoute) : Promise.resolve(null),
+          ]),
+          signal,
+        )
+        if (!signal?.aborted) {
+          applyResults(results)
+        }
       } catch {
-        // Best-effort probe; fallback still applies on next resolution
+        // Best-effort or aborted probe; fallback still applies on next resolution
       } finally {
         if (pendingVisionProbes.get(sid) === probePromise) {
           pendingVisionProbes.delete(sid)
@@ -3025,8 +3477,74 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sid = rec.sessionId
     if (ownedGroupAgents.has(sid) || agents.get(session.id)) return undefined
 
+    const ownerCtx = getRoomOwnerCtx()
     let groupAgent!: GroupSessionAgent
-    groupAgent = new GroupSessionAgent(ctx, session, {
+    let detachAgent: (() => void) | undefined
+    let unfollowScope: (() => Promise<void> | void) | undefined
+    let teardownPromise: Promise<void> | null = null
+
+    const teardownOwnedAgent = (options?: { readonly skipDrain?: boolean }): Promise<void> => {
+      if (teardownPromise) return teardownPromise
+      teardownPromise = (async () => {
+        tearingDownOwnedAgents.add(groupAgent)
+        groupAgent.prepareShutdown()
+        orchestrator.interruptRelay(sid, {
+          abortActiveStream: true,
+          cancelPendingQueue: true,
+        })
+        if (!options?.skipDrain) {
+          await waitBoundedDrain(
+            [groupAgent.whenIdle(), orchestrator.waitSessionIdle(sid)],
+            getShutdownDrainTimeoutMs(),
+          )
+        }
+        groupAgent.dispose()
+        // R2-P2-02: Never bypass `announceSettled` on drain timeout; defer actual scope disposal
+        // until the in-flight `agent/created` listener finishes cleanly.
+        await groupAgent.disposeScopeSafe()
+        const entry = ownedGroupAgents.get(sid)
+        if (entry && entry.agent === groupAgent) {
+          ownedGroupAgents.delete(sid)
+        }
+        const detachFn = detachAgent
+        detachAgent = undefined
+        detachFn?.()
+      })()
+      return teardownPromise
+    }
+
+    const disposeScopeGuarded = async (): Promise<void> => {
+      if (groupAgent.isAnnouncementInFlight()) {
+        // R3-P2-02: Preserve bounded teardown on BOTH `delete_group` and plugin/root Context
+        // unmount while deferring actual scope disposal strictly until `announceSettled` resolves.
+        void groupAgent.waitAnnounceSettled().finally(async () => {
+          await groupAgent.disposeScope()
+        })
+        return
+      }
+      await groupAgent.disposeScope()
+    }
+
+    const disposeOwnedAgent = async (options?: { readonly skipDrain?: boolean }): Promise<void> => {
+      try {
+        await teardownOwnedAgent(options)
+      } finally {
+        const unfollow = unfollowScope
+        unfollowScope = undefined
+        if (groupAgent.isAnnouncementInFlight()) {
+          // R2-P2-02: Preserve bounded teardown return while deferring `scope.rawDispose`
+          // strictly until `announceSettled` resolves so slow listeners never hit inactive context.
+          void groupAgent.waitAnnounceSettled().finally(async () => {
+            await groupAgent.disposeScope()
+            await Promise.resolve(unfollow?.()).catch(() => {})
+          })
+        } else {
+          await Promise.resolve(unfollow?.()).catch(() => {})
+        }
+      }
+    }
+
+    groupAgent = new GroupSessionAgent(ownerCtx, session, {
       beforeTurnStart: async signal => {
         await waitForVisionProbe(sid, signal)
         await ensurePersistenceReady(sid, signal)
@@ -3063,22 +3581,54 @@ export function apply(ctx: Context, config: Config = {}): void {
       onError: (where, err) => {
         reportError(where, err)
       },
+      onInitSucceeded: () => {
+        failedInitGroupErrors.delete(sid)
+      },
       onInitFailed: err => {
-        failedInitGroupErrors.set(sid, err)
-        if (!disposed) {
-          logger.warn(`Failed to announce group agent "${sid}": ${String(err)}`)
+        if (!disposed && !deletingSessionIds.has(sid) && !isAbortLikeError(err)) {
+          failedInitGroupErrors.set(sid, err)
+          logger.warn(`Failed to announce group agent "${sid}": ${formatErrorMessage(err)}`)
         }
+        tearingDownOwnedAgents.add(groupAgent)
+        groupAgent.dispose()
         const entry = ownedGroupAgents.get(sid)
         if (entry && entry.agent === groupAgent) {
           ownedGroupAgents.delete(sid)
-          entry.detach()
         }
+        const detachFn = detachAgent
+        detachAgent = undefined
+        detachFn?.()
+        void disposeOwnedAgent().catch(() => {})
       },
     })
 
-    const detach = agents.enter(groupAgent)
-    ownedGroupAgents.set(sid, { agent: groupAgent, detach })
-    const announcePromise = agents.announce(groupAgent, 'startup')
+    // A-P2-01 & R3-P2-02: Unlink `scope.rawDispose` from `ownerCtx.fiber._disposables` and
+    // replace it with an `announceSettled`-guarded LIFO composite effect so BOTH `delete_group`
+    // AND plugin/root Context unmount drain active turns before unwinding the scope fiber AND
+    // never dispose the scope under a still-running `agent/created` listener on timeout.
+    const detachedRawScope = detachRawScopeDisposer(ownerCtx, groupAgent.scope.rawDispose)
+    if (isContextFiberActive(ownerCtx)) {
+      unfollowScope = ownerCtx.effect(function* () {
+        if (detachedRawScope) {
+          yield () => disposeScopeGuarded()
+        } else {
+          yield groupAgent.scope.rawDispose
+        }
+        yield () => teardownOwnedAgent()
+      }, `apsisGroupChat.agentScope(${sid})`)
+    }
+
+    detachAgent = agents.enter(groupAgent)
+    ownedGroupAgents.set(sid, {
+      agent: groupAgent,
+      detach: () => {
+        const fn = detachAgent
+        detachAgent = undefined
+        fn?.()
+      },
+      dispose: disposeOwnedAgent,
+    })
+    const announcePromise = agents.announce(groupAgent, 'startup', groupAgent.initAbort.signal)
     groupAgent.attachReadyGate(announcePromise)
     return groupAgent
   }
@@ -3089,10 +3639,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     clearDetachSession: () => void,
     getFallbackOwnedAgent: () => GroupSessionAgent | undefined,
   ): (() => Promise<void>) => {
-    const ownerCtx = persistenceAndAgentsScopeCtx ?? persistenceScopeCtx ?? ctx
-    // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`):
-    // 1. Abort active turn & wait for `turn/end (aborted)` to emit while session & writer stay live
-    // 2. Dispose & detach GroupSessionAgent
+    const ownerCtx = getRoomOwnerCtx()
+    // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`, `A-P2-01`):
+    // 1. Abort active init/turn & wait for `whenIdle()` + `turn/end (aborted)` while session & writer stay live
+    // 2. Dispose & detach GroupSessionAgent and its scope
     // 3. Flush & close owned JSONL write handle
     // 4. Detach session from SessionStore last
     const disposeEffect = ownerCtx.effect(function* () {
@@ -3128,14 +3678,18 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         }
       }
-      yield () => {
+      yield async () => {
         const ownedEntry = ownedGroupAgents.get(sid)
         if (ownedEntry) {
-          ownedGroupAgents.delete(sid)
-          ownedEntry.agent.dispose()
-          ownedEntry.detach()
+          await ownedEntry.dispose({ skipDrain: true }).catch(() => {})
         } else {
-          getFallbackOwnedAgent()?.dispose()
+          const fallbackAgent = getFallbackOwnedAgent()
+          if (fallbackAgent) {
+            tearingDownOwnedAgents.add(fallbackAgent)
+            fallbackAgent.prepareShutdown()
+            fallbackAgent.dispose()
+            await fallbackAgent.disposeScopeSafe()
+          }
         }
       }
       yield async () => {
@@ -3146,6 +3700,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           abortActiveStream: true,
           cancelPendingQueue: true,
         })
+        const drainTimeoutMs = getShutdownDrainTimeoutMs()
         let timer: ReturnType<typeof setTimeout> | undefined
         let timedOut = false
         const drain = Promise.allSettled([
@@ -3156,7 +3711,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           timer = setTimeout(() => {
             timedOut = true
             resolveTimeout()
-          }, 4000)
+          }, drainTimeoutMs)
           if (typeof timer === 'object' && typeof timer.unref === 'function') {
             timer.unref()
           }
@@ -3164,10 +3719,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         try {
           await Promise.race([drain, timeout])
           if (timedOut) {
-            // Bounded 4s shutdown cap (`P3R4-P2-04`): leave open turn recovery to DSH startup replay
-            // rather than blocking host exit indefinitely or forging a concurrent `turn/end`.
+            // Bounded shutdown cap (`P3R4-P2-04`, `R2-P2-02`): return promptly while leaving scope
+            // disposal gated behind `announceSettled` and open turn recovery to DSH startup replay.
             logger.warn(
-              `Group chat room "${sid}" exceeded 4000ms shutdown drain budget; open turn will be finalized by DSH recovery on next open.`,
+              `Group chat room "${sid}" exceeded ${String(drainTimeoutMs)}ms shutdown drain budget; open turn will be finalized by DSH recovery on next open.`,
             )
           }
         } finally {
@@ -3361,10 +3916,17 @@ export function apply(ctx: Context, config: Config = {}): void {
       return await existingPending
     }
 
+    // R4-A-P1-01: Refuse reopening while a retiring agent from a timed-out delete is still in DSH's registry.
+    assertNoTearingDownOrStaleAgent(sid)
+
+    const openAbort = new AbortController()
+    pendingRoomOpenAborts.set(sid, openAbort)
+
     const activationPromise = (async (): Promise<GroupSessionView> => {
       // 1. Idempotent fast-path when already loaded in memory
       const liveExisting = lookupLiveSession(sid)
       if (liveExisting) {
+        assertNoTearingDownOrStaleAgent(sid, liveExisting)
         const rec = ensureGroupRecord(liveExisting)
         if (!rec) {
           throw new GroupChatError(
@@ -3375,11 +3937,27 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         rec.state = 'loaded'
         if (!ownedGroupAgents.has(sid) && !lookupLiveAgent(sid)) {
-          registerOwnedGroupAgent(liveExisting, rec)
+          const registered = registerOwnedGroupAgent(liveExisting, rec)
+          if (registered) {
+            const onFastAbort = (): void => {
+              registered.prepareShutdown()
+            }
+            if (openAbort.signal.aborted) {
+              onFastAbort()
+            } else {
+              openAbort.signal.addEventListener('abort', onFastAbort, { once: true })
+            }
+            try {
+              await registered.waitReady(openAbort.signal)
+            } finally {
+              openAbort.signal.removeEventListener('abort', onFastAbort)
+            }
+          }
         }
         await probeGroupVisionModels(
           rec,
           ownedGroupAgents.get(sid)?.agent ?? lookupLiveAgent(sid),
+          openAbort.signal,
         ).catch(() => {})
         return toGroupView(rec, { includeAllSpeakers: true })
       }
@@ -3632,8 +4210,28 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         hydrated.persisted = true
         hydrated.state = 'loaded'
+        assertNoTearingDownOrStaleAgent(sid, session)
         ownedAgent = registerOwnedGroupAgent(session, hydrated)
-        await probeGroupVisionModels(hydrated, ownedAgent).catch(() => {})
+        if (ownedAgent) {
+          // A-P2-02 & R2-P2-01: Await `agent/created` completion BEFORE returning `loaded` while
+          // forwarding `openAbort.signal` into `prepareShutdown()` so concurrent `delete_group`
+          // cancels initialization immediately instead of forming a wait cycle.
+          const currentOwnedAgent = ownedAgent
+          const onColdOpenAbort = (): void => {
+            currentOwnedAgent.prepareShutdown()
+          }
+          if (openAbort.signal.aborted) {
+            onColdOpenAbort()
+          } else {
+            openAbort.signal.addEventListener('abort', onColdOpenAbort, { once: true })
+          }
+          try {
+            await currentOwnedAgent.waitReady(openAbort.signal)
+          } finally {
+            openAbort.signal.removeEventListener('abort', onColdOpenAbort)
+          }
+        }
+        await probeGroupVisionModels(hydrated, ownedAgent, openAbort.signal).catch(() => {})
         assertOpenStillValid()
         emitChange()
         return toGroupView(hydrated, { includeAllSpeakers: true })
@@ -3646,6 +4244,18 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (disposeLifecycle) {
           await disposeLifecycle().catch(() => {})
         } else {
+          if (ownedAgent) {
+            const entry = ownedGroupAgents.get(sid)
+            if (entry && entry.agent === ownedAgent) {
+              await entry.dispose().catch(() => {})
+            } else {
+              tearingDownOwnedAgents.add(ownedAgent)
+              ownedAgent.prepareShutdown()
+              await waitBoundedDrain([ownedAgent.whenIdle()], getShutdownDrainTimeoutMs())
+              ownedAgent.dispose()
+              await ownedAgent.disposeScopeSafe()
+            }
+          }
           const transferred = ownedPersistenceHandles.get(sid)
           if (transferred) {
             ownedPersistenceHandles.delete(sid)
@@ -3657,11 +4267,21 @@ export function apply(ctx: Context, config: Config = {}): void {
             detachSession = undefined
           }
         }
+        ownedPersistenceSessions.delete(sid)
+        failedInitGroupErrors.delete(sid)
+        const rolledBackRec = groupsBySessionId.get(sid)
+        if (rolledBackRec && !lookupLiveSession(sid)) {
+          rolledBackRec.state = 'indexed'
+          emitChange()
+        }
         throw err
       }
     })().finally(() => {
       if (pendingRoomOpens.get(sid) === activationPromise) {
         pendingRoomOpens.delete(sid)
+      }
+      if (pendingRoomOpenAborts.get(sid) === openAbort) {
+        pendingRoomOpenAborts.delete(sid)
       }
     })
 
@@ -3862,13 +4482,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
-    // P2-01: Fail closed when durable delete capability is unavailable for a persisted/query-only room
+    // P2-01 & R4-A-P3-01: Fail closed when durable delete capability is unavailable for a truly persisted room
     const persistence = getSessionPersistenceSvc()
     const canDeleteDurably = Boolean(
       persistence &&
         (typeof persistence.delete === 'function' || typeof persistence.stat === 'function'),
     )
-    const needsDurableDelete = rec.persisted || rec.state === 'indexed'
+    const needsDurableDelete =
+      rec.persisted || (rec.state === 'indexed' && !pendingInMemoryDeleteIds.has(sid))
     if (needsDurableDelete && !canDeleteDurably) {
       throw new GroupChatError(
         `Cannot delete persisted group chat session "${sid}": durable session persistence delete capability is unavailable.`,
@@ -3881,7 +4502,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     bumpDeleteGeneration(sid)
     deletingSessionIds.add(sid)
     try {
-      // Wait for any concurrent open_group activation on the same room to finish or fail
+      // R2-P2-01: Proactively abort any in-flight `open_group` activation & agent init BEFORE
+      // awaiting `pendingOpen`, eliminating wait cycles and releasing the persistence write handle immediately.
+      const pendingOpenAbort = pendingRoomOpenAborts.get(sid)
+      if (pendingOpenAbort && !pendingOpenAbort.signal.aborted) {
+        pendingOpenAbort.abort(
+          toAbortError({ kind: 'disposed' }, `Group chat session "${sid}" deleted during open`),
+        )
+      }
+      ownedGroupAgents.get(sid)?.agent.prepareShutdown()
       const pendingOpen = pendingRoomOpens.get(sid)
       if (pendingOpen) {
         await pendingOpen.catch(() => {})
@@ -3909,11 +4538,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       } else {
         const ownedEntry = ownedGroupAgents.get(sid)
         if (ownedEntry) {
-          ownedGroupAgents.delete(sid)
-          ownedEntry.agent.prepareShutdown()
-          await ownedEntry.agent.whenIdle().catch(() => {})
-          ownedEntry.agent.dispose()
-          ownedEntry.detach()
+          await ownedEntry.dispose().catch(() => {})
         } else {
           // P1-01: First run captured native `AgentHandle.dispose()` (cancels agent, awaits idle,
           // disposes `agent.scope`, closes JSONL write handle, and detaches both agent & session).
@@ -3924,34 +4549,51 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           const extAgent = lookupLiveAgent(sid)
           if (extAgent) {
-            try {
-              extAgent.cancel({ kind: 'disposed' })
-            } catch {
-              // Ignore
-            }
-            await extAgent.whenIdle().catch(() => {})
-            const maybeDispose = extAgent as unknown as {
-              dispose?: () => Promise<void> | void
-              scope?: { dispose?: () => Promise<void> | void }
-            }
-            if (typeof maybeDispose.dispose === 'function') {
-              await Promise.resolve(maybeDispose.dispose()).catch(() => {})
-            }
-            if (typeof maybeDispose.scope?.dispose === 'function') {
-              await Promise.resolve(maybeDispose.scope.dispose()).catch(() => {})
-            }
-            const extAgentDetach = capturedExternalAgentDetachers.get(sid)
-            if (extAgentDetach) {
-              capturedExternalAgentDetachers.delete(sid)
+            if (tearingDownOwnedAgents.has(extAgent) || extAgent instanceof GroupSessionAgent) {
+              // R3-P2-01: An owned `GroupSessionAgent` already tearing down can remain in DSH's
+              // `agents` registry while `entry.announcing === true` defers detach. Never treat it
+              // as an external agent or block unboundedly in `whenIdle()` / raw `scope.dispose()`;
+              // let the registry check below return retryable `409 APSIS_GROUP_BUSY`.
+              if (extAgent instanceof GroupSessionAgent) {
+                const alreadyTearingDown = tearingDownOwnedAgents.has(extAgent)
+                tearingDownOwnedAgents.add(extAgent)
+                extAgent.prepareShutdown()
+                if (!alreadyTearingDown || !extAgent.isAnnouncementInFlight()) {
+                  await waitBoundedDrain([extAgent.whenIdle()], getShutdownDrainTimeoutMs())
+                }
+                extAgent.dispose()
+                await extAgent.disposeScopeSafe()
+              }
+            } else {
               try {
-                extAgentDetach()
+                extAgent.cancel({ kind: 'disposed' })
               } catch {
                 // Ignore
+              }
+              await extAgent.whenIdle().catch(() => {})
+              const maybeDispose = extAgent as unknown as {
+                dispose?: () => Promise<void> | void
+                scope?: { dispose?: () => Promise<void> | void }
+              }
+              if (typeof maybeDispose.dispose === 'function') {
+                await Promise.resolve(maybeDispose.dispose()).catch(() => {})
+              }
+              if (typeof maybeDispose.scope?.dispose === 'function') {
+                await Promise.resolve(maybeDispose.scope.dispose()).catch(() => {})
+              }
+              const extAgentDetach = capturedExternalAgentDetachers.get(sid)
+              if (extAgentDetach) {
+                capturedExternalAgentDetachers.delete(sid)
+                try {
+                  extAgentDetach()
+                } catch {
+                  // Ignore
+                }
               }
             }
           }
         }
-        await orchestrator.waitSessionIdle(sid).catch(() => {})
+        await waitBoundedDrain([orchestrator.waitSessionIdle(sid)], getShutdownDrainTimeoutMs())
 
         const pendingInit = pendingPersistenceInit.get(sid)
         if (pendingInit) {
@@ -4074,6 +4716,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       // 5. Immediately purge ALL in-memory tracking maps (ZERO stale `indexed` ghosts)
       bumpDeleteGeneration(sid)
+      pendingInMemoryDeleteIds.delete(sid)
       clearPendingHumanSpeakersForSession(sid)
       orchestrator.cleanupSession(sid)
       groupsBySessionId.delete(sid)
@@ -4089,6 +4732,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       pendingWakeOnIdle.delete(sid)
       groupPreStepWakeCandidates.delete(sid)
       activeCompactions.delete(sid)
+      pendingRetryAdmissions.delete(sid)
+      activeRetries.delete(sid)
+      lastExternalAgentErrors.delete(sid)
       capturedExternalAgentDisposers.delete(sid)
       capturedExternalAgentDetachers.delete(sid)
       capturedExternalSessionDetachers.delete(sid)
@@ -4100,7 +4746,9 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       return { deleted: true, sessionId: sid }
     } catch (err) {
-      // P1-02: Preserve retryability if deletion aborted/failed while durable storage still exists
+      // P1-02 & R4-A-P3-01: Preserve retryability if deletion aborted/failed while durable storage
+      // still exists; for pure in-memory rooms without persistence whose retiring agent is still
+      // detaching, track for immediate cleanup on `agent/disposed` without falsely marking `indexed`.
       if (!disposed) {
         const stillLive = lookupLiveSession(sid)
         if (stillLive) {
@@ -4109,6 +4757,13 @@ export function apply(ctx: Context, config: Config = {}): void {
         } else if (rec.persisted || persistence !== undefined) {
           rec.state = 'indexed'
           groupsBySessionId.set(sid, rec)
+        } else if (lookupLiveAgent(sid) !== undefined) {
+          pendingInMemoryDeleteIds.add(sid)
+        } else {
+          pendingInMemoryDeleteIds.delete(sid)
+          groupsBySessionId.delete(sid)
+          emitRoomEvent(sid, { type: 'room_deleted', sessionId: sid })
+          webBridge?.closeRoomSubscribers(sid)
         }
         emitChange()
       }
@@ -4204,15 +4859,25 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (disposed) {
       throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
     }
+    const sid = normalizeSessionId(sessionOrId)
+    if (!sid || deletingSessionIds.has(sid)) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    assertNoTearingDownOrStaleAgent(sid)
     const rec = ensureGroupRecord(sessionOrId)
     if (!rec || deletingSessionIds.has(rec.sessionId)) {
       throw new GroupChatError(
-        `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
+        `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
         404,
       )
     }
     const session = lookupLiveSession(sessionOrId)
+    assertNoTearingDownOrStaleAgent(rec.sessionId, session)
     if (!session) {
       throw new GroupChatError(
         `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it first.`,
@@ -4244,6 +4909,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (failedInitGroupErrors.has(liveRec.sessionId)) {
       throw failedInitGroupErrors.get(liveRec.sessionId)
     }
+    assertNoTearingDownOrStaleAgent(liveRec.sessionId, session)
 
     // P1-14: Capture effective human persona at the exact moment this message is sent
     capturePendingHumanSpeaker(liveRec, prepared.userMessage)
@@ -4251,6 +4917,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     const owned = ownedGroupAgents.get(liveRec.sessionId)
     let result: RunGroupTurnResult
     if (owned) {
+      if (tearingDownOwnedAgents.has(owned.agent) || owned.agent.session !== session) {
+        throw new GroupChatError(
+          `Group chat session "${liveRec.sessionId}" is still finishing shutdown; retry shortly.`,
+          'APSIS_GROUP_BUSY',
+          409,
+        )
+      }
       result = await owned.agent.sendUserMessage(prepared.userMessage, options)
     } else {
       const liveAgent = lookupLiveAgent(liveRec.sessionId)
@@ -4301,15 +4974,33 @@ export function apply(ctx: Context, config: Config = {}): void {
       readonly customJudgeInvoker?: JudgeRouterInvoker
     },
   ): EnqueuedGroupTurnResult => {
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
+    if (deletingSessionIds.has(rec.sessionId) || lookupLiveSession(session) !== session) {
+      throw new GroupChatError(
+        `Group chat session "${rec.sessionId}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
     if (failedInitGroupErrors.has(rec.sessionId)) {
       throw failedInitGroupErrors.get(rec.sessionId)
     }
+    assertNoTearingDownOrStaleAgent(rec.sessionId, session)
 
     // P1-14: Capture effective human persona at enqueue time before any queued persona switch
     capturePendingHumanSpeaker(rec, userMessage)
 
     const owned = ownedGroupAgents.get(rec.sessionId)
     if (owned) {
+      if (tearingDownOwnedAgents.has(owned.agent) || owned.agent.session !== session) {
+        throw new GroupChatError(
+          `Group chat session "${rec.sessionId}" is still finishing shutdown; retry shortly.`,
+          'APSIS_GROUP_BUSY',
+          409,
+        )
+      }
       const started = owned.agent.enqueueUserMessage(userMessage, options)
       return {
         accepted: true,
@@ -4369,16 +5060,29 @@ export function apply(ctx: Context, config: Config = {}): void {
       readonly customJudgeInvoker?: JudgeRouterInvoker
     },
   ): EnqueuedGroupTurnResult => {
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
     const cleanText = assertNonEmptyString(text, 'text')
-    const rec = ensureGroupRecord(sessionOrId)
-    if (!rec) {
+    const sid = normalizeSessionId(sessionOrId)
+    if (!sid || deletingSessionIds.has(sid)) {
       throw new GroupChatError(
-        `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    assertNoTearingDownOrStaleAgent(sid)
+    const rec = ensureGroupRecord(sessionOrId)
+    if (!rec || deletingSessionIds.has(rec.sessionId)) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
         404,
       )
     }
     const session = lookupLiveSession(sessionOrId)
+    assertNoTearingDownOrStaleAgent(rec.sessionId, session)
     if (!session) {
       throw new GroupChatError(
         `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it first.`,
@@ -4404,15 +5108,25 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (disposed) {
       throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
     }
+    const sid = normalizeSessionId(sessionOrId)
+    if (!sid || deletingSessionIds.has(sid)) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    assertNoTearingDownOrStaleAgent(sid)
     const rec = ensureGroupRecord(sessionOrId)
     if (!rec || deletingSessionIds.has(rec.sessionId)) {
       throw new GroupChatError(
-        `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
+        `Group chat session "${sid}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
         404,
       )
     }
     const session = lookupLiveSession(sessionOrId)
+    assertNoTearingDownOrStaleAgent(rec.sessionId, session)
     if (!session) {
       throw new GroupChatError(
         `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it first.`,
@@ -4437,6 +5151,818 @@ export function apply(ctx: Context, config: Config = {}): void {
       prepared.triggerText,
       input.customJudgeInvoker ? { customJudgeInvoker: input.customJudgeInvoker } : undefined,
     )
+  }
+
+  interface ReconstructedRetryContext {
+    readonly triggerText: string
+    readonly triggerMessageId?: string
+    readonly historyMessages?: readonly Message[]
+    readonly humanDisplayName?: string
+    readonly humanSpeakerByMessageId?: ReadonlyMap<string, string>
+    readonly hideHumanIdentity?: boolean
+    readonly humanBio?: string | null
+    readonly userPersonaId?: string | null
+  }
+
+  const extractUserMessagePlainTrigger = (msg: UserMessage): string => {
+    const parts: string[] = []
+    let hasNonText = false
+    for (const block of msg.content) {
+      if (block.type === 'text' && block.text.trim().length > 0) {
+        parts.push(block.text.trim())
+      } else if (block.type === 'image' || block.type === 'file') {
+        hasNonText = true
+      }
+    }
+    return parts.join('\n').trim() || (hasNonText ? '[attachment]' : '')
+  }
+
+  /**
+   * Reconstruct the exact historical model context boundary for `retry_speaker` (`A-P1-04`, `R2-P1-01`, `R2-P2-03`):
+   * - Walks `retryOfMessageId` chains strictly back to the initial failed reply, failing closed
+   *   with `409 APSIS_GROUP_RETRY_UNAVAILABLE` on any missing parent or cycle.
+   * - Replays DSH surface `append` / `replace` transitions strictly over `seq < rootFailedSeq`,
+   *   preserving the original prompt, attachments, and historical human identity (`displayName`,
+   *   `humanBio`, `userPersonaId`, `hideHumanIdentity`) without mixing in later-switched identities.
+   * - Fails closed with `409 APSIS_GROUP_RETRY_UNAVAILABLE` if the original message or turn
+   *   prompt was truncated/compacted out and can no longer be faithfully reconstructed.
+   */
+  const reconstructRetryContext = (
+    session: Session,
+    rec: InternalGroupRecord,
+    retryOfMessageId: string | undefined,
+  ): ReconstructedRetryContext => {
+    const events = readSessionEventsSafe(session)
+
+    if (retryOfMessageId !== undefined) {
+      // R2-P2-03: Walk `retryOfMessageId` strictly; reject cycles or missing parent links with 409!
+      let rootFailedMessageId = retryOfMessageId
+      const visited = new Set<string>()
+      while (true) {
+        if (visited.has(rootFailedMessageId)) {
+          throw new GroupChatError(
+            `Retry attribution chain for message "${retryOfMessageId}" contains a cycle and cannot be reconstructed.`,
+            'APSIS_GROUP_RETRY_UNAVAILABLE',
+            409,
+          )
+        }
+        visited.add(rootFailedMessageId)
+        const attr = rec.speakerAttributions.get(rootFailedMessageId)
+        if (!attr) {
+          throw new GroupChatError(
+            `Original failed message "${rootFailedMessageId}" is missing from attribution history and cannot be retried.`,
+            'APSIS_GROUP_RETRY_UNAVAILABLE',
+            409,
+          )
+        }
+        const parentId = attr.retryOfMessageId?.trim()
+        if (!parentId) {
+          break
+        }
+        if (!rec.speakerAttributions.has(parentId)) {
+          throw new GroupChatError(
+            `Original failed message "${parentId}" referenced by "${rootFailedMessageId}" is missing and cannot be retried.`,
+            'APSIS_GROUP_RETRY_UNAVAILABLE',
+            409,
+          )
+        }
+        rootFailedMessageId = parentId
+      }
+
+      const rootFailedEvent = events.find(
+        ev => ev.type === 'assistant/message' && String(ev.data.message.id) === rootFailedMessageId,
+      )
+      if (!rootFailedEvent || rootFailedEvent.type !== 'assistant/message') {
+        throw new GroupChatError(
+          `Original failed message "${rootFailedMessageId}" is no longer available in session history and cannot be retried.`,
+          'APSIS_GROUP_RETRY_UNAVAILABLE',
+          409,
+        )
+      }
+
+      const rootFailedSeq = Number(rootFailedEvent.seq)
+      const rootFailedTurn =
+        typeof rootFailedEvent.data.turn === 'number' ? rootFailedEvent.data.turn : undefined
+
+      // Locate the persisted `turn-speaker` envelope for `rootFailedMessageId` (written right after
+      // `assistant/message` at `seq > rootFailedSeq`) to read its frozen `effectiveHumanIdentity`
+      // (`R3-P1-01`) and targeted `triggerMessageId` (`R3-P2-03`).
+      let rootSpeakerEnvelope: GroupTurnSpeakerEnvelope | undefined
+      for (const ev of events) {
+        const pluginRec = pluginRecordOf(ev)
+        if (pluginRec && pluginRec.type === 'plugin:apsis-group-chat/turn-speaker' && pluginRec.data) {
+          const sp = pluginRec.data as GroupTurnSpeakerEnvelope
+          if (sp.messageId === rootFailedMessageId) {
+            rootSpeakerEnvelope = sp
+          }
+        }
+      }
+      const recordedTriggerMessageId =
+        typeof rootSpeakerEnvelope?.triggerMessageId === 'string' &&
+        rootSpeakerEnvelope.triggerMessageId.trim().length > 0
+          ? rootSpeakerEnvelope.triggerMessageId.trim()
+          : undefined
+
+      // Replay DSH surface ops strictly up to `< rootFailedSeq` so later turns and later compactions
+      // are completely excluded while any earlier compactions before `rootFailedSeq` still apply.
+      const surfaceSeqs: number[] = []
+      const eventBySeq = new Map<number, SessionEvent>()
+      const prefixHumanSpeakerByMessageId = new Map<string, string>()
+      const prefixHumanSpeakerMeta = new Map<
+        string,
+        { readonly displayName: string; readonly personaId: string | null }
+      >()
+      const roomConfigAtUserSeq = new Map<
+        number,
+        {
+          readonly hideHumanIdentity: boolean
+          readonly roomHumanBio?: string
+          readonly roomUserPersonaId?: string
+        }
+      >()
+      let currentTurn: number | null = null
+      let exactTurnUserSeq: number | undefined
+      let recordedTriggerSeq: number | undefined
+      let historicalHideHumanIdentity = false
+      let historicalRoomHumanBio: string | undefined
+      let historicalRoomUserPersonaId: string | undefined
+
+      for (const ev of events) {
+        const evSeq = Number(ev.seq)
+        if (evSeq >= rootFailedSeq) break
+        eventBySeq.set(evSeq, ev)
+
+        if (ev.type === 'turn/start' && typeof ev.data.turn === 'number') {
+          currentTurn = ev.data.turn
+        } else if (ev.type === 'turn/end') {
+          currentTurn = null
+        }
+
+        const pluginRec = pluginRecordOf(ev)
+        if (pluginRec && pluginRec.type === 'plugin:apsis-group-chat/session' && pluginRec.data) {
+          const env = pluginRec.data as GroupSessionEnvelope
+          historicalHideHumanIdentity = Boolean(env.hideHumanIdentity)
+          historicalRoomHumanBio =
+            typeof env.humanBio === 'string' && env.humanBio.trim()
+              ? env.humanBio.trim()
+              : undefined
+          historicalRoomUserPersonaId =
+            typeof env.userPersonaId === 'string' && env.userPersonaId.trim()
+              ? env.userPersonaId.trim()
+              : undefined
+        } else if (
+          pluginRec &&
+          pluginRec.type === 'plugin:apsis-group-chat/roster-updated' &&
+          pluginRec.data
+        ) {
+          const upd = pluginRec.data as GroupRosterUpdatedEnvelope
+          if (typeof upd.hideHumanIdentity === 'boolean') {
+            historicalHideHumanIdentity = upd.hideHumanIdentity
+          }
+          if (typeof upd.humanBio === 'string') {
+            historicalRoomHumanBio = upd.humanBio.trim() || undefined
+          }
+          if (typeof upd.userPersonaId === 'string') {
+            historicalRoomUserPersonaId = upd.userPersonaId.trim() || undefined
+          }
+        } else if (
+          pluginRec &&
+          pluginRec.type === 'plugin:apsis-group-chat/human-speaker' &&
+          pluginRec.data
+        ) {
+          const hs = pluginRec.data as GroupHumanSpeakerEnvelope
+          if (hs.messageId && typeof hs.displayName === 'string' && hs.displayName.trim().length > 0) {
+            const cleanName = hs.displayName.trim()
+            prefixHumanSpeakerByMessageId.set(hs.messageId, cleanName)
+            prefixHumanSpeakerMeta.set(hs.messageId, {
+              displayName: cleanName,
+              personaId:
+                typeof hs.personaId === 'string' && hs.personaId.trim().length > 0
+                  ? hs.personaId.trim()
+                  : null,
+            })
+          }
+        }
+
+        const surfaceOp = (
+          ev as {
+            readonly surfaceOp?:
+              | 'append'
+              | { readonly op: 'replace'; readonly startSeq: number; readonly endSeq: number }
+          }
+        ).surfaceOp
+        if (surfaceOp === 'append') {
+          surfaceSeqs.push(evSeq)
+        } else if (surfaceOp && typeof surfaceOp === 'object' && surfaceOp.op === 'replace') {
+          const startIdx = surfaceSeqs.indexOf(Number(surfaceOp.startSeq))
+          const endIdx = surfaceSeqs.indexOf(Number(surfaceOp.endSeq))
+          if (startIdx !== -1 && endIdx !== -1 && startIdx <= endIdx) {
+            surfaceSeqs.splice(startIdx, endIdx - startIdx + 1, evSeq)
+          } else {
+            surfaceSeqs.push(evSeq)
+          }
+        }
+
+        if (ev.type === 'user/message' && isPublicGroupUserMessage(ev.data)) {
+          roomConfigAtUserSeq.set(evSeq, {
+            hideHumanIdentity: historicalHideHumanIdentity,
+            ...(historicalRoomHumanBio !== undefined
+              ? { roomHumanBio: historicalRoomHumanBio }
+              : {}),
+            ...(historicalRoomUserPersonaId !== undefined
+              ? { roomUserPersonaId: historicalRoomUserPersonaId }
+              : {}),
+          })
+          if (rootFailedTurn !== undefined && currentTurn === rootFailedTurn) {
+            exactTurnUserSeq = evSeq
+          }
+          if (recordedTriggerMessageId !== undefined && String(ev.data.id) === recordedTriggerMessageId) {
+            recordedTriggerSeq = evSeq
+          }
+        }
+      }
+
+      // R3-P2-03: Require EITHER the exact same-turn user prompt OR an explicitly recorded
+      // `triggerMessageId` from a legitimate targeted retry, strictly surviving in `surfaceSeqs`.
+      // Corrupted histories (missing `turn/start` and missing `triggerMessageId`) or compacted
+      // original prompts MUST fail closed with `409 APSIS_GROUP_RETRY_UNAVAILABLE`.
+      const surfaceSeqSet = new Set(surfaceSeqs)
+      const resolvedTriggerSeq =
+        exactTurnUserSeq !== undefined ? exactTurnUserSeq : recordedTriggerSeq
+      if (resolvedTriggerSeq === undefined || !surfaceSeqSet.has(resolvedTriggerSeq)) {
+        throw new GroupChatError(
+          'Original turn prompt was compacted away or is missing from session history and cannot be reconstructed.',
+          'APSIS_GROUP_RETRY_UNAVAILABLE',
+          409,
+        )
+      }
+
+      const historyMessages: Message[] = []
+      let resolvedTriggerText = ''
+      let resolvedTriggerMsgId: string | undefined
+      let publicUserCount = 0
+
+      for (const seq of surfaceSeqs) {
+        const ev = eventBySeq.get(seq)
+        if (!ev) continue
+        if (ev.type === 'user/message') {
+          historyMessages.push(ev.data)
+          if (isPublicGroupUserMessage(ev.data)) {
+            publicUserCount += 1
+            if (seq === resolvedTriggerSeq) {
+              const extracted = extractUserMessagePlainTrigger(ev.data)
+              if (extracted) {
+                resolvedTriggerText = extracted
+                resolvedTriggerMsgId = String(ev.data.id)
+              }
+            }
+          }
+        } else if (ev.type === 'assistant/message') {
+          historyMessages.push(ev.data.message)
+        } else if (ev.type === 'tool/result') {
+          historyMessages.push(ev.data.message)
+        }
+      }
+
+      if (publicUserCount === 0 || !resolvedTriggerText || !resolvedTriggerMsgId) {
+        throw new GroupChatError(
+          'Original turn context is no longer available after compaction and cannot be retried.',
+          'APSIS_GROUP_RETRY_UNAVAILABLE',
+          409,
+        )
+      }
+
+      // R3-P1-01: Prefer the frozen `effectiveHumanIdentity` snapshot persisted when the original
+      // speaker request was actually built (never querying mutable live `getUserPersona(...)` or
+      // post-request `roster-updated` events).
+      const frozenIdentity = rootSpeakerEnvelope?.effectiveHumanIdentity
+      if (
+        frozenIdentity &&
+        typeof frozenIdentity.displayName === 'string' &&
+        typeof frozenIdentity.hideHumanIdentity === 'boolean'
+      ) {
+        return {
+          triggerText: resolvedTriggerText,
+          triggerMessageId: resolvedTriggerMsgId,
+          historyMessages,
+          humanDisplayName: frozenIdentity.displayName.trim() || getHumanDisplayName(),
+          humanSpeakerByMessageId: prefixHumanSpeakerByMessageId,
+          hideHumanIdentity: frozenIdentity.hideHumanIdentity,
+          humanBio:
+            typeof frozenIdentity.bio === 'string' && frozenIdentity.bio.trim().length > 0
+              ? frozenIdentity.bio.trim()
+              : null,
+          userPersonaId:
+            typeof frozenIdentity.personaId === 'string' && frozenIdentity.personaId.trim().length > 0
+              ? frozenIdentity.personaId.trim()
+              : null,
+        }
+      }
+
+      // Legacy fallback (pre-R3 records without `effectiveHumanIdentity`): reconstruct strictly
+      // from `<= resolvedTriggerSeq` room settings & immutable `human-speaker` metadata; never
+      // read live mutable `getUserPersona(...)` so untrusted/missing `bio` is explicitly `null`.
+      const cfgAtTrigger = roomConfigAtUserSeq.get(resolvedTriggerSeq)
+      const triggerHumanMeta = prefixHumanSpeakerMeta.get(resolvedTriggerMsgId)
+      const historicalUserPersonaId =
+        triggerHumanMeta !== undefined
+          ? triggerHumanMeta.personaId
+          : (cfgAtTrigger?.roomUserPersonaId ?? null)
+      const historicalHumanDisplayName =
+        triggerHumanMeta?.displayName ||
+        prefixHumanSpeakerByMessageId.get(resolvedTriggerMsgId) ||
+        getHumanDisplayName()
+      const historicalHumanBio: string | null = cfgAtTrigger?.roomHumanBio ?? null
+      const historicalHideHumanIdentityAtTrigger = cfgAtTrigger?.hideHumanIdentity ?? false
+
+      return {
+        triggerText: resolvedTriggerText,
+        triggerMessageId: resolvedTriggerMsgId,
+        historyMessages,
+        humanDisplayName: historicalHumanDisplayName,
+        humanSpeakerByMessageId: prefixHumanSpeakerByMessageId,
+        hideHumanIdentity: historicalHideHumanIdentityAtTrigger,
+        humanBio: historicalHumanBio,
+        userPersonaId: historicalUserPersonaId,
+      }
+    }
+
+    // Targeted retry without a specific failed message: retry against latest live surface
+    let latestText = ''
+    let latestTriggerMessageId: string | undefined
+    for (const msg of session.deriveMessages()) {
+      if (msg.role === 'user' && isPublicGroupUserMessage(msg)) {
+        const extracted = extractUserMessagePlainTrigger(msg)
+        if (extracted) {
+          latestText = extracted
+          latestTriggerMessageId = String(msg.id)
+        }
+      }
+    }
+    if (!latestText || !latestTriggerMessageId) {
+      throw new GroupChatError(
+        'No public user message is available to retry against in this group session.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
+    return { triggerText: latestText, triggerMessageId: latestTriggerMessageId }
+  }
+
+  const startRetryGroupSpeaker = async (
+    sessionOrId: Session | string,
+    options?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<{
+    readonly receipt: EnqueuedGroupRetryResult
+    readonly promise: Promise<RunGroupTurnResult>
+  }> => {
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
+    const sid = normalizeSessionId(sessionOrId)
+    if (!sid) {
+      throw new GroupChatError(
+        'Invalid "sessionId": expected a non-empty string.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
+    const requestedMessageId =
+      options?.messageId === undefined
+        ? undefined
+        : assertNonEmptyString(options.messageId, 'messageId')
+    const requestedAgentId =
+      options?.agentId === undefined ? undefined : assertNonEmptyString(options.agentId, 'agentId')
+
+    if (deletingSessionIds.has(sid)) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    if (pendingRetryAdmissions.has(sid) || activeRetries.has(sid)) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" is currently busy; wait for the active turn to finish or stop the relay before retrying.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
+    assertNoTearingDownOrStaleAgent(sid)
+
+    pendingRetryAdmissions.add(sid)
+    try {
+      let liveSession = lookupLiveSession(sid)
+      if (!liveSession) {
+        // Auto-wake cold indexed rooms so retrying from history works seamlessly without a prior open_group.
+        await openGroupSession(sid)
+        liveSession = lookupLiveSession(sid)
+      }
+      if (disposed) {
+        throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+      }
+      const rec = ensureGroupRecord(sid)
+      if (!rec || !liveSession || deletingSessionIds.has(sid)) {
+        throw new GroupChatError(
+          `Group chat session "${sid}" was not found.`,
+          'APSIS_GROUP_NOT_FOUND',
+          404,
+        )
+      }
+      if (failedInitGroupErrors.has(sid)) {
+        throw failedInitGroupErrors.get(sid)
+      }
+      assertNoTearingDownOrStaleAgent(sid, liveSession)
+
+      const relayState = orchestrator.getRelayState(sid)
+      const owned = ownedGroupAgents.get(sid)
+      const liveAgent = owned ? undefined : lookupLiveAgent(sid)
+      if (
+        activeCompactions.has(sid) ||
+        activeRetries.has(sid) ||
+        relayState.thinkingAgentId !== null ||
+        relayState.queuedAgentIds.length > 0 ||
+        relayState.phase !== 'idle' ||
+        orchestrator.isSessionBusy(sid) ||
+        owned?.agent.hasActiveOrPendingWork() ||
+        liveAgent?.status === 'running' ||
+        (liveAgent !== undefined &&
+          (liveAgent.inbox.nextTurn.length > 0 || liveAgent.inbox.nextStep.length > 0))
+      ) {
+        throw new GroupChatError(
+          `Group chat session "${sid}" is currently busy; wait for the active turn to finish or stop the relay before retrying.`,
+          'APSIS_GROUP_BUSY',
+          409,
+        )
+      }
+
+      let targetAgentId: string
+      let retryOfMessageId: string | undefined
+
+      if (requestedMessageId !== undefined) {
+        const attr = rec.speakerAttributions.get(requestedMessageId)
+        if (!attr) {
+          throw new GroupChatError(
+            `Message "${requestedMessageId}" was not found in group session "${sid}".`,
+            'APSIS_GROUP_BAD_REQUEST',
+            400,
+          )
+        }
+        if (!attr.error) {
+          throw new GroupChatError(
+            `Message "${requestedMessageId}" did not fail and cannot be retried as a failed reply.`,
+            'APSIS_GROUP_BAD_REQUEST',
+            400,
+          )
+        }
+        if (requestedAgentId !== undefined && requestedAgentId !== attr.agentId) {
+          throw new GroupChatError(
+            `Provided agentId "${requestedAgentId}" does not match failed message speaker "${attr.agentId}".`,
+            'APSIS_GROUP_BAD_REQUEST',
+            400,
+          )
+        }
+        targetAgentId = attr.agentId
+        retryOfMessageId = attr.messageId
+      } else if (requestedAgentId !== undefined) {
+        targetAgentId = requestedAgentId
+        const failedForAgent = [...rec.speakerAttributions.values()]
+          .reverse()
+          .find(a => a.agentId === requestedAgentId && a.error)
+        if (failedForAgent) {
+          retryOfMessageId = failedForAgent.messageId
+        }
+      } else {
+        const latestFailed = [...rec.speakerAttributions.values()].reverse().find(a => a.error)
+        if (!latestFailed) {
+          throw new GroupChatError(
+            'No failed speaker reply found to retry in this group session.',
+            'APSIS_GROUP_BAD_REQUEST',
+            400,
+          )
+        }
+        targetAgentId = latestFailed.agentId
+        retryOfMessageId = latestFailed.messageId
+      }
+
+      // A-P1-06: Verify both roster membership AND real partner profile existence at admission
+      // AND again right before execution (never fall back to placeholder member / default model).
+      const assertTargetSpeakerEligible = (): void => {
+        const liveRec = groupsBySessionId.get(sid) ?? rec
+        if (!liveRec.memberAgentIds.includes(targetAgentId)) {
+          throw new GroupChatError(
+            `Agent "${targetAgentId}" is no longer a member of group session "${sid}".`,
+            'APSIS_GROUP_BAD_REQUEST',
+            400,
+          )
+        }
+        if (!getProfileSvc().getProfile(targetAgentId)) {
+          throw new GroupChatError(
+            `Agent profile "${targetAgentId}" no longer exists and cannot be retried.`,
+            'APSIS_GROUP_BAD_REQUEST',
+            400,
+          )
+        }
+      }
+      assertTargetSpeakerEligible()
+
+      // A-P1-04: Reconstruct exact original-turn model context boundary up front
+      const retryContext = reconstructRetryContext(liveSession, rec, retryOfMessageId)
+      const predictedTurn = computeNextTurnNumber(liveSession)
+
+      activeRetries.add(sid)
+      const setRetryPending = (): void => {
+        if (retryOfMessageId) {
+          orchestrator.setPendingRetryMessageIds(sid, [retryOfMessageId])
+        }
+      }
+      const clearRetryPending = (): void => {
+        if (retryOfMessageId) {
+          orchestrator.setPendingRetryMessageIds(sid, [])
+        }
+      }
+      // R3-P2-05: Record authoritative `pendingRetryMessageIds` upon admission BEFORE returning `{ accepted: true }`.
+      setRetryPending()
+      let retryMessageCommitted = false
+      let retryErrorEmitted = false
+      let terminalSignalSent = false
+
+      const notifyPreCommitRetryTermination = (err?: unknown): void => {
+        if (terminalSignalSent || retryMessageCommitted || retryErrorEmitted || disposed) return
+        terminalSignalSent = true
+        const cancelled = err === undefined || isAbortLikeError(err)
+        const rawCode =
+          err instanceof GroupChatError
+            ? err.code
+            : (err as { readonly code?: unknown } | undefined)?.code
+        const code = cancelled
+          ? 'APSIS_GROUP_RETRY_CANCELLED'
+          : typeof rawCode === 'string' && rawCode.trim().length > 0
+            ? rawCode.trim()
+            : 'GROUP_RETRY_ERROR'
+        const message = cancelled
+          ? err === undefined
+            ? 'Retry was cancelled before a reply was produced.'
+            : formatErrorMessage(err)
+          : formatErrorMessage(err)
+        emitRoomEvent(sid, {
+          type: 'error',
+          sessionId: sid,
+          code,
+          message,
+          agentId: targetAgentId,
+          ...(retryOfMessageId ? { retryOfMessageId } : {}),
+        })
+      }
+
+      const buildRetryOrchestratorOptions = () => ({
+        targetAgentId,
+        triggerText: retryContext.triggerText,
+        ...(retryContext.triggerMessageId ? { triggerMessageId: retryContext.triggerMessageId } : {}),
+        ...(retryOfMessageId ? { retryOfMessageId } : {}),
+        ...(retryContext.historyMessages !== undefined
+          ? { historyMessagesOverride: retryContext.historyMessages }
+          : {}),
+        ...(retryContext.humanDisplayName !== undefined
+          ? { humanDisplayNameOverride: retryContext.humanDisplayName }
+          : {}),
+        ...(retryContext.humanSpeakerByMessageId !== undefined
+          ? { humanSpeakerByMessageIdOverride: retryContext.humanSpeakerByMessageId }
+          : {}),
+        ...(retryContext.hideHumanIdentity !== undefined
+          ? { hideHumanIdentityOverride: retryContext.hideHumanIdentity }
+          : {}),
+        ...(retryContext.humanBio !== undefined
+          ? { humanBioOverride: retryContext.humanBio }
+          : {}),
+        ...(retryContext.userPersonaId !== undefined
+          ? { userPersonaIdOverride: retryContext.userPersonaId }
+          : {}),
+        validateSpeakerBeforeRun: assertTargetSpeakerEligible,
+        onRetryMessageCommitted: () => {
+          retryMessageCommitted = true
+        },
+        onRetryErrorEmitted: () => {
+          retryErrorEmitted = true
+        },
+      })
+
+      const executeOrchestratorRetry = async (
+        signal?: AbortSignal,
+        externalTurn?: ExternalTurnOwnership,
+      ): Promise<RunGroupTurnResult> => {
+        if (owned) {
+          await owned.agent.waitReady(signal)
+        }
+        await waitForVisionProbe(sid, signal)
+        await ensurePersistenceReady(sid, signal)
+        assertTargetSpeakerEligible()
+        const currentRec = groupsBySessionId.get(sid) ?? rec
+        return await orchestrator.runSpeakerRetry(buildRunContextForRecord(liveSession, currentRec), {
+          ...buildRetryOrchestratorOptions(),
+          ...(owned?.agent ?? liveAgent ? { liveAgent: owned?.agent ?? liveAgent } : {}),
+          ...(signal ? { signal } : {}),
+          ...(externalTurn ? { externalTurn } : {}),
+        })
+      }
+
+      let runPromise: Promise<RunGroupTurnResult>
+      let executionMode: 'agent' | 'direct'
+
+      if (owned) {
+        // A-P2-03: Run retry through `GroupSessionAgent.runRetryTurn()` so `status === 'running'`
+        // and incoming human messages honor `interruptActiveStreamOnUserMessage`.
+        executionMode = 'agent'
+        try {
+          runPromise = owned.agent.runRetryTurn(async signal => {
+            const res = await executeOrchestratorRetry(signal)
+            await flushSessionSafe(liveSession)
+            return res
+          })
+        } catch (err) {
+          activeRetries.delete(sid)
+          clearRetryPending()
+          if (err instanceof Error && /already has active work/i.test(err.message)) {
+            throw new GroupChatError(
+              `Group chat session "${sid}" is currently busy; wait for the active turn to finish or stop the relay before retrying.`,
+              'APSIS_GROUP_BUSY',
+              409,
+            )
+          }
+          throw err
+        }
+      } else if (liveAgent) {
+        // A-P1-02: Route retries on a native `ReactLoopAgent` through `liveAgent.followup(...)` +
+        // `agent/pre-step` so the live agent retains sole ownership of `turn/start`, `turn/end`,
+        // and its internal `phase.lastTurn` counter (strictly monotonic turns, zero collisions).
+        executionMode = 'agent'
+        if (!liveAgent.model.current()) {
+          const fallbackModel = resolveFallbackModelForGroup(rec.memberAgentIds)
+          if (fallbackModel) {
+            try {
+              liveAgent.model.select(fallbackModel)
+            } catch {
+              // Best-effort model selection sync for pre-step admission
+            }
+          }
+        }
+        const retryMarkerMsg = createUserMessage({
+          content: [{ type: 'text', text: `[retry:${targetAgentId}]` }],
+          source: {
+            kind: 'apsis:group-retry',
+            agentId: targetAgentId,
+            ...(retryOfMessageId ? { retryOfMessageId } : {}),
+          } as unknown as UserMessage['source'],
+        })
+        const retryMsgId = String(retryMarkerMsg.id)
+        lastExternalAgentErrors.delete(sid)
+        const innerPromise = new Promise<RunGroupTurnResult>((resolveRetry, rejectRetry) => {
+          pendingExternalRetries.set(retryMsgId, {
+            sessionId: sid,
+            run: externalTurn => executeOrchestratorRetry(externalTurn.signal, externalTurn),
+            resolve: resolveRetry,
+            reject: rejectRetry,
+          })
+        })
+        try {
+          liveAgent.followup(retryMarkerMsg)
+        } catch (err) {
+          pendingExternalRetries.delete(retryMsgId)
+          activeRetries.delete(sid)
+          clearRetryPending()
+          throw err
+        }
+        // R2-P2-04: If `liveAgent` did not enter `'running'` (e.g. lifetime already aborted),
+        // synchronously reclaim the unclaimed marker & busy lock instead of stranding forever.
+        if (liveAgent.status === 'idle' && pendingExternalRetries.has(retryMsgId)) {
+          pendingExternalRetries.delete(retryMsgId)
+          resumingInboxSessions.add(sid)
+          try {
+            liveAgent.inbox.remove(retryMarkerMsg.id)
+          } catch {
+            // Best-effort inbox cleanup
+          } finally {
+            resumingInboxSessions.delete(sid)
+          }
+          activeRetries.delete(sid)
+          clearRetryPending()
+          const agentErr = lastExternalAgentErrors.get(sid)
+          lastExternalAgentErrors.delete(sid)
+          throw (
+            agentErr ??
+            new GroupChatError(
+              `Group chat agent "${sid}" could not start retry turn.`,
+              'APSIS_GROUP_DISPOSED',
+              503,
+            )
+          )
+        }
+        runPromise = (async () => {
+          try {
+            const res = await innerPromise
+            await liveAgent.whenIdle().catch(() => {})
+            await flushSessionSafe(liveSession)
+            return res
+          } catch (err) {
+            await liveAgent.whenIdle().catch(() => {})
+            await flushSessionSafe(liveSession)
+            throw err
+          } finally {
+            pendingExternalRetries.delete(retryMsgId)
+            lastExternalAgentErrors.delete(sid)
+          }
+        })()
+      } else {
+        // A-P1-03: Direct agentless mode shares `orchestrator`'s `turnQueueTail` FIFO serialization
+        // queue with normal sends so concurrent retry + send_message can never interleave turns.
+        executionMode = 'direct'
+        try {
+          const currentRec = groupsBySessionId.get(sid) ?? rec
+          runPromise = orchestrator.runSpeakerRetry(buildRunContextForRecord(liveSession, currentRec), {
+            ...buildRetryOrchestratorOptions(),
+            beforeStart: async signal => {
+              await waitForVisionProbe(sid, signal)
+              await ensurePersistenceReady(sid, signal)
+            },
+            onSettled: () => {
+              void flushSessionSafe(liveSession)
+            },
+            serializeOnTurnQueue: true,
+          })
+        } catch (err) {
+          activeRetries.delete(sid)
+          clearRetryPending()
+          throw err
+        }
+      }
+
+      // R2-B-P2-05 & R3-P2-05: Release retry admission lock, emit correlated SSE `error` on
+      // pre-commit failure/cancel, and clear `pendingRetryMessageIds` with an authoritative
+      // `relay_phase` + snapshot push once the retry reaches any terminal state.
+      const observedRunPromise = runPromise.then(
+        res => {
+          activeRetries.delete(sid)
+          if (!retryMessageCommitted && !retryErrorEmitted) {
+            notifyPreCommitRetryTermination(undefined)
+          }
+          clearRetryPending()
+          return res
+        },
+        err => {
+          activeRetries.delete(sid)
+          notifyPreCommitRetryTermination(err)
+          clearRetryPending()
+          throw err
+        },
+      )
+
+      const receipt: EnqueuedGroupRetryResult = {
+        accepted: true,
+        sessionId: sid,
+        turn: predictedTurn,
+        agentId: targetAgentId,
+        ...(retryOfMessageId ? { retryOfMessageId } : {}),
+        mode: executionMode,
+      }
+      return { receipt, promise: observedRunPromise }
+    } finally {
+      pendingRetryAdmissions.delete(sid)
+    }
+  }
+
+  const enqueueRetryGroupSpeaker = async (
+    sessionOrId: Session | string,
+    options?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<EnqueuedGroupRetryResult> => {
+    const started = await startRetryGroupSpeaker(sessionOrId, options)
+    // Suppress unhandled rejection for non-blocking HTTP callers; report unexpected failures
+    // without overwriting `lastError` with cancel-cause objects (`A-P2-02`).
+    started.promise.catch(err => {
+      if (!disposed && !isAbortLikeError(err)) {
+        const msg = formatErrorMessage(err)
+        if (lastError?.message !== msg) {
+          reportError('group-chat:retry-speaker', err)
+        }
+      }
+    })
+    return started.receipt
+  }
+
+  const retryGroupSpeaker = async (
+    sessionOrId: Session | string,
+    options?: {
+      readonly messageId?: string
+      readonly agentId?: string
+    },
+  ): Promise<RunGroupTurnResult> => {
+    const started = await startRetryGroupSpeaker(sessionOrId, options)
+    return await started.promise
   }
 
   const stopGroupRelay = (
@@ -4521,6 +6047,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     const liveAgent = owned ? undefined : lookupLiveAgent(sid)
     if (
       activeCompactions.has(sid) ||
+      activeRetries.has(sid) ||
+      pendingRetryAdmissions.has(sid) ||
       relayState.thinkingAgentId !== null ||
       relayState.queuedAgentIds.length > 0 ||
       relayState.phase === 'compacting' ||
@@ -4578,7 +6106,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               id: result.checkpointMessageId,
               seq: result.checkpointSeq,
               role: 'compaction',
-              text: `Neutral third-party summary of earlier group conversation:\n\n${result.summaryText}`,
+              text: formatCompactionTimelineText(result.summaryText),
               createdAt: result.checkpointCreatedAt ?? Date.now(),
             },
           })
@@ -4693,12 +6221,22 @@ export function apply(ctx: Context, config: Config = {}): void {
   void refreshPersistedGroupIndex()
   ctx.inject(['sessionPersistence' as never], child => {
     child.effect(() => {
+      const currentSource = getPersistedIndexSource()
+      if (currentSource !== undefined && indexedPersistenceSource !== currentSource) {
+        persistedIndexReady = false
+        emitChange()
+      }
       void refreshPersistedGroupIndex()
       return () => {}
     })
   })
   ctx.inject(['sessionQuery' as never], child => {
     child.effect(() => {
+      const currentSource = getPersistedIndexSource()
+      if (currentSource !== undefined && indexedPersistenceSource !== currentSource) {
+        persistedIndexReady = false
+        emitChange()
+      }
       void refreshPersistedGroupIndex()
       return () => {}
     })
@@ -4747,6 +6285,34 @@ export function apply(ctx: Context, config: Config = {}): void {
               interrupted: true,
               relayHopsUsed: 0,
             })
+          }
+        }
+        const endReason = (
+          event.data as
+            | {
+                readonly reason?: {
+                  readonly kind?: string
+                  readonly error?: { readonly message?: string }
+                }
+              }
+            | undefined
+        )?.reason
+        for (const [msgId, retryWaiter] of [...pendingExternalRetries.entries()]) {
+          if (retryWaiter.sessionId === sid && retryWaiter.claimedTurn === endedTurn) {
+            pendingExternalRetries.delete(msgId)
+            if (endReason?.kind === 'error') {
+              retryWaiter.reject(
+                new Error(endReason.error?.message || 'Retry turn failed before step execution'),
+              )
+            } else {
+              retryWaiter.resolve({
+                turn: endedTurn,
+                spokenAgentIds: [],
+                messageIds: [],
+                interrupted: true,
+                relayHopsUsed: 0,
+              })
+            }
           }
         }
       }
@@ -4915,6 +6481,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     ownedPersistenceSessions.delete(sid)
     unreportedPersistenceError.delete(sid)
     failedInitGroupErrors.delete(sid)
+    pendingRetryAdmissions.delete(sid)
+    activeRetries.delete(sid)
+    lastExternalAgentErrors.delete(sid)
     pendingVisionProbes.delete(sid)
     visionProbeRevision.delete(sid)
     capturedExternalSessionDetachers.delete(sid)
@@ -4930,11 +6499,21 @@ export function apply(ctx: Context, config: Config = {}): void {
         })
       }
     }
+    for (const [msgId, retryWaiter] of [...pendingExternalRetries.entries()]) {
+      if (retryWaiter.sessionId === sid) {
+        pendingExternalRetries.delete(msgId)
+        retryWaiter.resolve({
+          turn: 0,
+          spokenAgentIds: [],
+          messageIds: [],
+          interrupted: true,
+          relayHopsUsed: 0,
+        })
+      }
+    }
     const ownedAgent = ownedGroupAgents.get(sid)
     if (ownedAgent) {
-      ownedGroupAgents.delete(sid)
-      ownedAgent.agent.dispose()
-      ownedAgent.detach()
+      void ownedAgent.dispose().catch(() => {})
     }
     const ownedHandle = ownedPersistenceHandles.get(sid)
     if (ownedHandle) {
@@ -4945,8 +6524,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (existing) {
       if (deletingSessionIds.has(sid)) {
         // Keep record intact until `deleteGroupSession` either commits Step 5 (removes it)
-        // or fails in Step 3/4 (retains it as retryable `indexed`, `P1-02`).
-        existing.state = 'indexed'
+        // or fails in Step 3/4 (retains persisted rooms as retryable `indexed`, `P1-02`);
+        // never mislabel pure in-memory rooms without persistence as `indexed` (`R4-A-P3-01`).
+        if (existing.persisted || getSessionPersistenceSvc() !== undefined) {
+          existing.state = 'indexed'
+        }
       } else if (existing.persisted || getSessionPersistenceSvc() !== undefined) {
         // Keep persisted groups visible as `indexed` after session disposal (`G-P1-04`)
         existing.state = 'indexed'
@@ -4962,6 +6544,34 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sid = normalizeSessionId(agent.id)
     capturedExternalAgentDisposers.delete(sid)
     capturedExternalAgentDetachers.delete(sid)
+    // R4-A-P3-01: Once a retiring agent from a timed-out in-memory delete finishes deferred detach,
+    // immediately purge the never-persisted room record so no zombie ghost lingers in snapshots.
+    if (
+      !disposed &&
+      pendingInMemoryDeleteIds.has(sid) &&
+      !deletingSessionIds.has(sid) &&
+      lookupLiveSession(sid) === undefined &&
+      lookupLiveAgent(sid) === undefined
+    ) {
+      const existing = groupsBySessionId.get(sid)
+      const persistence = getSessionPersistenceSvc()
+      if (!existing || (!existing.persisted && persistence === undefined)) {
+        pendingInMemoryDeleteIds.delete(sid)
+        if (existing) {
+          bumpDeleteGeneration(sid)
+          clearPendingHumanSpeakersForSession(sid)
+          orchestrator.cleanupSession(sid)
+          groupsBySessionId.delete(sid)
+          nonGroupSessionIds.delete(sid)
+          failedInitGroupErrors.delete(sid)
+          pendingVisionProbes.delete(sid)
+          visionProbeRevision.delete(sid)
+          emitRoomEvent(sid, { type: 'room_deleted', sessionId: sid })
+          webBridge?.closeRoomSubscribers(sid)
+          emitChange()
+        }
+      }
+    }
   })
 
   // 0. Keep mixed-roster vision admission synced before cold-resumed ReactLoopAgent publication completes (`P3R4-P2-03`)
@@ -4992,13 +6602,25 @@ export function apply(ctx: Context, config: Config = {}): void {
         abortActiveStream: getInterruptActiveStream(),
         cancelPendingQueue: false,
       })
-      if (interrupted) {
-        // ReactLoopAgent exits `kick()` without re-checking inbox when `pre-step` returns `messages: []`
-        // at `step === 0` (`agent.ts:362`), so schedule an exact wake once this turn returns to `idle`.
+      // R2-P1-02: Always schedule idle wakeup whenever the native agent is currently running or
+      // has an active retry so queued human messages never strand if the current turn errors out.
+      if (interrupted || agent.status === 'running' || activeRetries.has(sid)) {
         pendingWakeOnIdle.add(sid)
       }
     } catch (err) {
       reportError('group-chat:inbox-brake', err)
+    }
+  })
+
+  // R2-P2-04: Capture native `ReactLoopAgent` driver errors (e.g. `turn/start` failure before inbox claim)
+  ctx.on('agent/error', ({ agent, error }) => {
+    const sid = normalizeSessionId(agent.session)
+    if (ownedGroupAgents.get(sid)?.agent === agent) return
+    for (const entry of pendingExternalRetries.values()) {
+      if (entry.sessionId === sid) {
+        lastExternalAgentErrors.set(sid, error)
+        break
+      }
     }
   })
 
@@ -5007,14 +6629,19 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
     const sid = normalizeSessionId(agent.session)
     if (ownedGroupAgents.get(sid)?.agent === agent) return
-    const waiter = pendingExternalTurnResults.get(String(message.id))
+    const msgId = String(message.id)
+    const waiter = pendingExternalTurnResults.get(msgId)
     if (waiter && waiter.sessionId === sid) {
       waiter.claimedTurn = turn
     }
+    const retryWaiter = pendingExternalRetries.get(msgId)
+    if (retryWaiter && retryWaiter.sessionId === sid) {
+      retryWaiter.claimedTurn = turn
+    }
   })
 
-  // 1a. Resolve pending external `sendGroupMessage` waiters if their queued message is genuinely removed/canceled
-  //     (ignoring same-ID in-place edits via `updateQueue`, `P3R4-P2-01`).
+  // 1a. Resolve pending external `sendGroupMessage` / `retryGroupSpeaker` waiters if their queued
+  //     message is genuinely removed/canceled (ignoring same-ID in-place edits via `updateQueue`, `P3R4-P2-01`).
   ctx.on('agent/inbox/discarded', ({ agent, message }) => {
     const sid = normalizeSessionId(agent.session)
     if (resumingInboxSessions.has(sid)) return
@@ -5035,13 +6662,70 @@ export function apply(ctx: Context, config: Config = {}): void {
         relayHopsUsed: 0,
       })
     }
+    const retryWaiter = pendingExternalRetries.get(msgId)
+    if (retryWaiter) {
+      pendingExternalRetries.delete(msgId)
+      retryWaiter.resolve({
+        turn: 0,
+        spokenAgentIds: [],
+        messageIds: [],
+        interrupted: true,
+        relayHopsUsed: 0,
+      })
+    }
   })
 
-  // 1b. Resume queued human messages immediately when a ReactLoopAgent group turn settles to `idle` (`G-P1-01`, `P3R2-P1-02`)
+  // 1b. Reclaim unclaimed native retry markers on pre-claim failure (`R2-P2-04`) and resume queued
+  //     human messages immediately when a ReactLoopAgent group turn settles to `idle` (`G-P1-01`, `P3R2-P1-02`, `R2-P1-02`).
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle') return
     const sid = normalizeSessionId(agent.session)
     if (ownedGroupAgents.get(sid)?.agent === agent) return
+
+    // R2-P2-04: If the native agent returned to `idle` while a retry marker is still in
+    // `pendingExternalRetries` (e.g. `turn/start` threw before `inbox.claim()`), remove the
+    // dead marker from inbox and settle the retry promise so `activeRetries` never leaks!
+    const strandedRetries: Array<
+      readonly [
+        string,
+        {
+          readonly sessionId: string
+          readonly run: (externalTurn: ExternalTurnOwnership) => Promise<RunGroupTurnResult>
+          readonly resolve: (result: RunGroupTurnResult) => void
+          readonly reject: (err: unknown) => void
+          claimedTurn?: number
+        },
+      ]
+    > = []
+    for (const [msgId, retryEntry] of pendingExternalRetries.entries()) {
+      if (retryEntry.sessionId === sid) {
+        strandedRetries.push([msgId, retryEntry] as const)
+      }
+    }
+    if (strandedRetries.length > 0) {
+      const agentErr = lastExternalAgentErrors.get(sid)
+      lastExternalAgentErrors.delete(sid)
+      resumingInboxSessions.add(sid)
+      try {
+        for (const [msgId] of strandedRetries) {
+          pendingExternalRetries.delete(msgId)
+          try {
+            agent.inbox.remove(msgId as MessageId)
+          } catch {
+            // Ignore if already claimed or removed
+          }
+        }
+      } finally {
+        resumingInboxSessions.delete(sid)
+      }
+      const failure =
+        agentErr ??
+        new Error(`Native agent "${sid}" returned to idle before claiming retry turn`)
+      for (const [, retryEntry] of strandedRetries) {
+        retryEntry.reject(failure)
+      }
+    }
+
     const shouldWake = pendingWakeOnIdle.delete(sid) || groupPreStepWakeCandidates.delete(sid)
     if (!shouldWake) return
     if (disposed || resumingInboxSessions.has(sid)) return
@@ -5075,6 +6759,42 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!rec) {
         return next()
       }
+
+      // A-P1-02: Intercept single-speaker retries routed through a live `ReactLoopAgent` so the
+      // outer agent owns `turn/start`, `turn/end`, and `phase.lastTurn` monotonically.
+      const retryMarker = payload.messages.find(m => pendingExternalRetries.has(String(m.id)))
+      if (retryMarker) {
+        const retryEntry = pendingExternalRetries.get(String(retryMarker.id))!
+        pendingExternalRetries.delete(String(retryMarker.id))
+        const concurrentUserMsgs = payload.messages.filter(m => m.source.kind === 'user')
+        if (concurrentUserMsgs.length > 0) {
+          resumingInboxSessions.add(rec.sessionId)
+          try {
+            for (const extraUserMsg of concurrentUserMsgs) {
+              payload.agent.inbox.append('next-turn', extraUserMsg)
+            }
+          } finally {
+            resumingInboxSessions.delete(rec.sessionId)
+          }
+        }
+        try {
+          const retryResult = await retryEntry.run({
+            turn: payload.turn,
+            startStep: payload.step,
+            agent: payload.agent,
+            signal: payload.signal,
+          })
+          retryEntry.resolve(retryResult)
+        } catch (err) {
+          retryEntry.reject(err)
+          throw err
+        } finally {
+          // R2-P1-02: Always schedule idle wakeup even when retry throws so queued human messages never strand
+          groupPreStepWakeCandidates.add(rec.sessionId)
+        }
+        return { kind: 'enter', messages: [] }
+      }
+
       const userMsgs = payload.messages.filter(m => m.source.kind === 'user')
       if (userMsgs.length === 0) {
         return { kind: 'enter', messages: [] }
@@ -5131,6 +6851,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             w.reject(err)
           }
           throw err
+        } finally {
+          groupPreStepWakeCandidates.add(rec.sessionId)
         }
       } else {
         for (const w of waiters) {
@@ -5142,8 +6864,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             relayHopsUsed: 0,
           })
         }
+        groupPreStepWakeCandidates.add(rec.sessionId)
       }
-      groupPreStepWakeCandidates.add(rec.sessionId)
       return { kind: 'enter', messages: [] }
     },
     { prepend: true },
@@ -5320,6 +7042,11 @@ export function apply(ctx: Context, config: Config = {}): void {
               return enqueueGroupMessageAsync(payload.sessionId, {
                 ...(payload.text === undefined ? {} : { text: payload.text }),
                 ...(payload.attachments === undefined ? {} : { attachments: payload.attachments }),
+              })
+            case 'retry_speaker':
+              return enqueueRetryGroupSpeaker(payload.sessionId, {
+                ...(payload.messageId === undefined ? {} : { messageId: payload.messageId }),
+                ...(payload.agentId === undefined ? {} : { agentId: payload.agentId }),
               })
             case 'stop_relay':
               return {
@@ -5527,6 +7254,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     sendGroupMessage,
     enqueueGroupMessage,
     enqueueGroupMessageAsync,
+    retryGroupSpeaker,
+    enqueueRetryGroupSpeaker,
     stopGroupRelay,
     compactGroupSession: runCompactGroupSession,
     onSpeakerRequest(listener) {
@@ -5551,9 +7280,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     unsubscribeProfiles?.()
     unsubscribeProfiles = undefined
 
-    // Phase 1 (`P3R3-P1-02`): Signal all active group agents and turns to abort without
-    // tearing down persistence handles or controllers yet, so in-flight turns can emit
-    // their paired `turn/end (aborted)` events cleanly.
+    // Phase 1 (`P3R3-P1-02`, `R2-P2-01`): Signal all active group agents, cold opens, and turns
+    // to abort without tearing down persistence handles or controllers yet, so in-flight turns can
+    // emit their paired `turn/end (aborted)` events cleanly.
+    for (const openAbort of pendingRoomOpenAborts.values()) {
+      if (!openAbort.signal.aborted) {
+        openAbort.abort(toAbortError({ kind: 'disposed' }, 'Group chat service disposed'))
+      }
+    }
     const activeEntries = [...ownedGroupAgents.values()]
     for (const entry of activeEntries) {
       entry.agent.prepareShutdown()
@@ -5561,13 +7295,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     orchestrator.abortAllForShutdown()
 
     // Phase 2: Wait for in-flight turns to finish writing terminal events (bounded safety cap)
+    const drainBudgetMs = getShutdownDrainTimeoutMs()
     let drainTimer: ReturnType<typeof setTimeout> | undefined
     const drainWork = Promise.allSettled([
       ...activeEntries.map(entry => entry.agent.whenIdle()),
       orchestrator.waitAllIdle(),
     ])
     const drainTimeout = new Promise<void>(resolveTimeout => {
-      drainTimer = setTimeout(resolveTimeout, 4000)
+      drainTimer = setTimeout(resolveTimeout, drainBudgetMs)
       if (typeof drainTimer === 'object' && typeof drainTimer.unref === 'function') {
         drainTimer.unref()
       }
@@ -5587,7 +7322,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (inFlightRoomOpens.length > 0) {
       let openDrainTimer: ReturnType<typeof setTimeout> | undefined
       const openDrainTimeout = new Promise<void>(resolveTimeout => {
-        openDrainTimer = setTimeout(resolveTimeout, 4000)
+        openDrainTimer = setTimeout(resolveTimeout, drainBudgetMs)
         if (typeof openDrainTimer === 'object' && typeof openDrainTimer.unref === 'function') {
           openDrainTimer.unref()
         }
@@ -5618,13 +7353,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
-    // Phase 4: Detach agents, dispose orchestrator, and clear remaining state
+    // Phase 4: Detach agents, dispose scopes & orchestrator, and clear remaining state
     const agentsToDetach = [...ownedGroupAgents.values()]
+    await Promise.allSettled(
+      agentsToDetach.map(async entry => {
+        await entry.dispose()
+      }),
+    )
     ownedGroupAgents.clear()
-    for (const entry of agentsToDetach) {
-      entry.agent.dispose()
-      entry.detach()
-    }
     orchestrator.disposeAll()
 
     for (const waiter of pendingExternalTurnResults.values()) {
@@ -5637,6 +7373,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
     }
     pendingExternalTurnResults.clear()
+    for (const retryWaiter of pendingExternalRetries.values()) {
+      retryWaiter.resolve({
+        turn: 0,
+        spokenAgentIds: [],
+        messageIds: [],
+        interrupted: true,
+        relayHopsUsed: 0,
+      })
+    }
+    pendingExternalRetries.clear()
     pendingHumanSpeakerByMessageId.clear()
 
     for (const unreg of memorySessionDisposers.values()) {
@@ -5649,12 +7395,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     memorySessionDisposers.clear()
     roomLifecycleDisposers.clear()
     pendingRoomOpens.clear()
+    pendingRoomOpenAborts.clear()
+    lastExternalAgentErrors.clear()
     capturedExternalAgentDisposers.clear()
     capturedExternalAgentDetachers.clear()
     capturedExternalSessionDetachers.clear()
     deletingSessionIds.clear()
+    pendingInMemoryDeleteIds.clear()
     sessionDeleteGeneration.clear()
     activeCompactions.clear()
+    pendingRetryAdmissions.clear()
+    activeRetries.clear()
+    failedInitGroupErrors.clear()
     profileModelSigByAgentId.clear()
 
     unregisterStreamTopic?.()
@@ -5662,6 +7414,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     webBridge?.dispose()
     webBridge = undefined
     groupsBySessionId.clear()
+    persistedIndexReady = false
+    indexedPersistenceSource = undefined
     nonGroupSessionIds.clear()
     persistedScannedRevisions.clear()
     ownedPersistenceSessions.clear()

@@ -41,6 +41,7 @@ import {
   type RecentGroupUtterance,
 } from './router.js'
 import type {
+  GroupEffectiveHumanIdentitySnapshot,
   GroupHumanSpeakerEnvelope,
   GroupMemberInfo,
   GroupMemoryMode,
@@ -100,6 +101,23 @@ export interface OptionalGroupMemoryProvider {
     }[]
     readonly timedOut?: boolean
   }>
+  listMemoryItems?(options?: {
+    readonly agentId?: string
+    readonly scope?: 'agent' | 'shared'
+    readonly includeInvalidated?: boolean
+    readonly includeArchived?: boolean
+    readonly offset?: number
+    readonly limit?: number
+  }): {
+    readonly items: readonly {
+      readonly itemId: string
+      readonly text: string
+      readonly scope?: 'agent' | 'shared'
+      readonly invalidAt?: string
+    }[]
+    readonly total: number
+    readonly hasMore: boolean
+  }
 }
 
 export interface CommittedSpeakerMessageMeta {
@@ -205,6 +223,7 @@ interface ActiveRelayController {
   activeSpeakerName: string | null
   activeAttemptId: string | null
   queuedAgentIds: string[]
+  pendingRetryMessageIds: string[]
   remainingRelayHops: number
   interruptedByUser: boolean
   activeTurn: number
@@ -355,6 +374,7 @@ function defaultRelayState(): GroupRelayLiveState {
     activeSpeakerName: null,
     activeAttemptId: null,
     queuedAgentIds: [],
+    pendingRetryMessageIds: [],
     remainingRelayHops: 0,
     interruptedByUser: false,
     activeTurn: 0,
@@ -369,6 +389,74 @@ function extractPlainText(msg: Message): string {
     .map(b => b.text)
     .join('\n')
     .trim()
+}
+
+const RECALL_BADGE_MAX_CHARS = 80
+const RECALL_SECRET_TOKEN_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{10,}|Bearer\s+[A-Za-z0-9._~+/-]{16,}=*)\b/gi
+
+/** Produce a concise, single-line, redacted summary excerpt safe for UI recall attribution badges. */
+export function formatRecallBadgeSummary(rawSnippet: string): string | undefined {
+  let cleaned = rawSnippet
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/?[a-z][a-z0-9_-]*(?:\s+[^>]*)?>/gi, ' ')
+    .replace(RECALL_SECRET_TOKEN_RE, '[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return undefined
+  const chars = Array.from(cleaned)
+  if (chars.length > RECALL_BADGE_MAX_CHARS) {
+    cleaned = `${chars.slice(0, RECALL_BADGE_MAX_CHARS - 1).join('').trimEnd()}…`
+  }
+  return cleaned
+}
+
+const ABORT_CANCEL_KINDS = new Set(['user', 'disposed', 'parent', 'hook'])
+
+/** Safely format unknown errors or DSH cancel-cause objects (`{ kind: 'user' | 'disposed' }`) without `[object Object]`. */
+export function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message || err.name
+  }
+  if (typeof err === 'string') {
+    return err
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { readonly message?: unknown; readonly kind?: unknown }
+    if (typeof rec.message === 'string' && rec.message.trim().length > 0) {
+      return rec.message.trim()
+    }
+    if (typeof rec.kind === 'string' && rec.kind.trim().length > 0) {
+      return `Operation cancelled (${rec.kind.trim()})`
+    }
+  }
+  return String(err)
+}
+
+/** Whether an error or signal reason represents an intentional cancellation/abort rather than an unexpected failure. */
+export function isAbortLikeError(err: unknown): boolean {
+  if (err instanceof Error) {
+    if (err.name === 'AbortError') return true
+    const cause = (err as { readonly cause?: unknown }).cause
+    if (cause !== undefined && cause !== err && isAbortLikeError(cause)) return true
+    return false
+  }
+  if (err && typeof err === 'object') {
+    const kind = (err as { readonly kind?: unknown }).kind
+    return typeof kind === 'string' && ABORT_CANCEL_KINDS.has(kind)
+  }
+  return false
+}
+
+/** Convert an `AbortSignal.reason` (which may be a plain `{ kind }` cancel cause) into a real `AbortError`. */
+export function toAbortError(reason: unknown, fallbackMessage = 'Operation aborted'): Error {
+  if (reason instanceof Error) {
+    return reason
+  }
+  const msg = reason === undefined ? fallbackMessage : formatErrorMessage(reason)
+  const err = new Error(msg, reason === undefined ? undefined : { cause: reason })
+  err.name = 'AbortError'
+  return err
 }
 
 function buildSpeakerPrivateRecallMessage(
@@ -391,6 +479,9 @@ function buildSpeakerPrivateRecallMessage(
     const datePart = h.sinceDate ? ` [${h.sinceDate}]` : ''
     lines.push(`- (${h.itemId}${datePart}) ${snippet}`)
     itemIds.push(h.itemId)
+    // A-P1-01: Persist ONLY attribution metadata (`itemId` / `sinceDate` / `sourceKind`) in
+    // shared session logs & snapshots; readable `summary` excerpts are hydrated live from
+    // `@apsis-ai/memory` exclusively on authenticated human UI reads (`get_messages` & SSE).
     badges.push({
       itemId: h.itemId,
       ...(h.sinceDate ? { sinceDate: h.sinceDate } : {}),
@@ -470,7 +561,7 @@ function normalizeFailure(err: unknown): { readonly error: Error; readonly failu
   if (err instanceof LlmError) {
     return { error: err, failure: err.failure }
   }
-  const message = err instanceof Error ? err.message : String(err)
+  const message = formatErrorMessage(err)
   const rawCode = (err as { code?: unknown } | undefined)?.code
   const code = typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : 'GROUP_SPEAKER_ERROR'
   const error = err instanceof Error ? err : new Error(message)
@@ -532,6 +623,7 @@ export class GroupOrchestrator {
         activeSpeakerName: null,
         activeAttemptId: null,
         queuedAgentIds: [],
+        pendingRetryMessageIds: [],
         remainingRelayHops: 0,
         interruptedByUser: false,
         activeTurn: 0,
@@ -570,6 +662,7 @@ export class GroupOrchestrator {
       activeSpeakerName: ctrl.activeSpeakerName,
       activeAttemptId: ctrl.activeAttemptId,
       queuedAgentIds: [...ctrl.queuedAgentIds],
+      pendingRetryMessageIds: [...ctrl.pendingRetryMessageIds],
       remainingRelayHops: ctrl.remainingRelayHops,
       interruptedByUser: ctrl.interruptedByUser,
       activeTurn: ctrl.activeTurn,
@@ -602,6 +695,32 @@ export class GroupOrchestrator {
     } else if (ctrl.thinkingAgentId === null) {
       ctrl.phase = 'idle'
     }
+    this.emitRelayPhase(cleanId)
+  }
+
+  /**
+   * Update the authoritative list of queued/executing retry target `messageId`s for a room
+   * and immediately emit a `relay_phase` + snapshot notification when changed (`R3-P2-05`).
+   */
+  setPendingRetryMessageIds(sessionId: string, messageIds: readonly string[]): void {
+    const cleanId = sessionId.replace(/^s_/, '')
+    const normalized: string[] = []
+    const seen = new Set<string>()
+    for (const raw of messageIds) {
+      const trimmed = typeof raw === 'string' ? raw.trim() : ''
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        normalized.push(trimmed)
+      }
+    }
+    const existing = this.controllers.get(cleanId)
+    if (!existing && normalized.length === 0) return
+    const ctrl = existing ?? this.getOrCreateController(cleanId)
+    const unchanged =
+      ctrl.pendingRetryMessageIds.length === normalized.length &&
+      ctrl.pendingRetryMessageIds.every((id, idx) => id === normalized[idx])
+    if (unchanged) return
+    ctrl.pendingRetryMessageIds = normalized
     this.emitRelayPhase(cleanId)
   }
 
@@ -722,6 +841,7 @@ export class GroupOrchestrator {
         entry.canceled = true
       }
       ctrl.pendingQueue.clear()
+      ctrl.pendingRetryMessageIds = []
       if (ctrl.abortController && !ctrl.abortController.signal.aborted) {
         ctrl.abortController.abort({ kind: 'disposed' })
       }
@@ -1016,22 +1136,17 @@ export class GroupOrchestrator {
     }
 
     const runWork = async (): Promise<void> => {
-      const initialRosterSnap = resolveCurrentRoster()
-      if (initialRosterSnap.roster.length === 0) return
-
-      const resolveHumanDisplayName = (): string =>
-        runCtx.getLiveHumanDisplayName?.().trim() || this.deps.getHumanDisplayName()
-
-      if (!externalTurn) {
-        runCtx.session.append('turn/start', { turn })
-      }
-
+      let turnStarted = false
       let effectiveHumanText = humanText
+      let turnTriggerMessageId: string | undefined
       let effectiveCustomJudgeInvoker = options.customJudgeInvoker
       let turnEndedReason:
         | { kind: 'completed' }
         | { kind: 'aborted'; reason: { kind: 'user' } }
         | { kind: 'error'; error: { message: string; code: string } } = { kind: 'completed' }
+
+      const resolveHumanDisplayName = (): string =>
+        runCtx.getLiveHumanDisplayName?.().trim() || this.deps.getHumanDisplayName()
 
       const appendHumanMessageWithAttribution = (userMsg: UserMessage): void => {
         const msgId = String(userMsg.id)
@@ -1066,14 +1181,22 @@ export class GroupOrchestrator {
       }
 
       try {
+        const initialRosterSnap = resolveCurrentRoster()
+        if (initialRosterSnap.roster.length === 0) return
+
+        if (!externalTurn) {
+          runCtx.session.append('turn/start', { turn })
+          turnStarted = true
+        }
         if (options.onTurnOpened) {
           const claimed = options.onTurnOpened(turn)
           effectiveHumanText = claimed.triggerText
           if (claimed.customJudgeInvoker) {
             effectiveCustomJudgeInvoker = claimed.customJudgeInvoker
           }
-          if (options.appendHumanMessage !== false) {
-            for (const userMsg of claimed.userMessages) {
+          for (const userMsg of claimed.userMessages) {
+            turnTriggerMessageId = String(userMsg.id)
+            if (options.appendHumanMessage !== false) {
               appendHumanMessageWithAttribution(userMsg)
             }
           }
@@ -1090,7 +1213,21 @@ export class GroupOrchestrator {
               content: [{ type: 'text', text: effectiveHumanText.trim() }],
               source: { kind: 'user' },
             })
+          turnTriggerMessageId = String(userMsg.id)
           appendHumanMessageWithAttribution(userMsg)
+        } else {
+          // External native `ReactLoopAgent` already appended the triggering `user/message` before `agent/pre-step`.
+          const derived = runCtx.session.deriveMessages()
+          for (let i = derived.length - 1; i >= 0; i -= 1) {
+            const msg = derived[i]
+            if (!msg || msg.role !== 'user') continue
+            const kind = (msg.source as { readonly kind?: string } | undefined)?.kind
+            if (kind === 'compact' || kind === 'apsis:group-recall' || kind === 'apsis:group-retry') {
+              continue
+            }
+            turnTriggerMessageId = String(msg.id)
+            break
+          }
         }
 
         if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
@@ -1168,6 +1305,7 @@ export class GroupOrchestrator {
               sessionId: sid,
               code: failureInfo.code,
               message: failureInfo.message,
+              agentId: speaker.agentId,
             })
             const failedResult = this.appendVisibleSpeakerFailure({
               runCtx,
@@ -1176,6 +1314,11 @@ export class GroupOrchestrator {
               step,
               relayHop: relayHopsUsed,
               failure: failureInfo,
+              ...(turnTriggerMessageId ? { triggerMessageId: turnTriggerMessageId } : {}),
+              effectiveHumanIdentity: this.resolveEffectiveHumanIdentitySnapshot(
+                runCtx,
+                resolveHumanDisplayName(),
+              ),
             })
             failedSpeakersCount += 1
             lastSpeakerFailure = missingRouteErr
@@ -1198,6 +1341,7 @@ export class GroupOrchestrator {
             step,
             relayHop: relayHopsUsed,
             latestTriggerText: effectiveHumanText,
+            ...(turnTriggerMessageId ? { triggerMessageId: turnTriggerMessageId } : {}),
             humanDisplayName: resolveHumanDisplayName(),
             signal: abortController.signal,
             ...(liveAgent ? { liveAgent } : {}),
@@ -1315,7 +1459,7 @@ export class GroupOrchestrator {
         if (upstreamSignal) {
           upstreamSignal.removeEventListener('abort', onExternalAbort)
         }
-        if (!externalTurn) {
+        if (!externalTurn && turnStarted) {
           try {
             runCtx.session.append('turn/end', { turn, reason: turnEndedReason })
           } catch {
@@ -1338,7 +1482,13 @@ export class GroupOrchestrator {
 
     const active = runWork()
     ctrl.activePromise = active
-    await active
+    try {
+      await active
+    } finally {
+      if (ctrl.activePromise === active) {
+        ctrl.activePromise = null
+      }
+    }
 
     return {
       turn,
@@ -1346,6 +1496,419 @@ export class GroupOrchestrator {
       messageIds,
       interrupted: ctrl.interruptedByUser || abortController.signal.aborted,
       relayHopsUsed,
+    }
+  }
+
+  /**
+   * Retry a single target member's reply without duplicating any human user message.
+   *
+   * Supports all three execution modes cleanly:
+   * - External `ReactLoopAgent` (`externalTurn`): reuses outer turn ownership (`A-P1-02`)
+   * - Owned `GroupSessionAgent` (`serializeOnTurnQueue: false`): serialized by agent retry runner (`A-P2-03`)
+   * - Direct agentless mode (`serializeOnTurnQueue: true`): shares `ctrl.turnQueueTail` FIFO queue (`A-P1-03`)
+   */
+  runSpeakerRetry(
+    runCtx: GroupSessionRunContext,
+    options: {
+      readonly targetAgentId: string
+      readonly triggerText: string
+      readonly triggerMessageId?: string
+      readonly retryOfMessageId?: string
+      readonly historyMessagesOverride?: readonly Message[]
+      readonly humanDisplayNameOverride?: string
+      readonly humanSpeakerByMessageIdOverride?: ReadonlyMap<string, string>
+      readonly hideHumanIdentityOverride?: boolean
+      readonly humanBioOverride?: string | null
+      readonly userPersonaIdOverride?: string | null
+      readonly validateSpeakerBeforeRun?: () => void
+      readonly beforeStart?: (signal?: AbortSignal) => Promise<void>
+      readonly onSettled?: () => void
+      readonly onRetryMessageCommitted?: () => void
+      readonly onRetryErrorEmitted?: () => void
+      readonly liveAgent?: Agent
+      readonly signal?: AbortSignal
+      readonly externalTurn?: ExternalTurnOwnership
+      readonly serializeOnTurnQueue?: boolean
+    },
+  ): Promise<RunGroupTurnResult> {
+    const sid = String(runCtx.session.id).replace(/^s_/, '')
+    const ctrl = this.getOrCreateController(sid)
+
+    if (options.serializeOnTurnQueue && !options.externalTurn) {
+      const predictedTurn = computeNextTurnNumber(runCtx.session) + ctrl.pendingQueue.size
+      const queueEntry: QueuedTurnEntry = { predictedTurn, canceled: false }
+      ctrl.pendingQueue.add(queueEntry)
+
+      const prevTail = ctrl.turnQueueTail
+      let releaseSelf!: () => void
+      const myGate = new Promise<void>(resolve => {
+        releaseSelf = resolve
+      })
+      ctrl.turnQueueTail = myGate
+
+      return (async (): Promise<RunGroupTurnResult> => {
+        try {
+          await prevTail
+          if (
+            this.controllers.get(sid) !== ctrl ||
+            queueEntry.canceled ||
+            options.signal?.aborted
+          ) {
+            return {
+              turn: predictedTurn,
+              spokenAgentIds: [],
+              messageIds: [],
+              interrupted: true,
+              relayHopsUsed: 0,
+            }
+          }
+          if (options.beforeStart) {
+            await options.beforeStart(options.signal)
+          }
+          ctrl.pendingQueue.delete(queueEntry)
+          if (
+            this.controllers.get(sid) !== ctrl ||
+            queueEntry.canceled ||
+            options.signal?.aborted
+          ) {
+            return {
+              turn: predictedTurn,
+              spokenAgentIds: [],
+              messageIds: [],
+              interrupted: true,
+              relayHopsUsed: 0,
+            }
+          }
+          return await this.executeSpeakerRetryExclusive(ctrl, sid, runCtx, options)
+        } finally {
+          ctrl.pendingQueue.delete(queueEntry)
+          releaseSelf()
+          options.onSettled?.()
+        }
+      })()
+    }
+
+    return this.executeSpeakerRetryExclusive(ctrl, sid, runCtx, options)
+  }
+
+  private async executeSpeakerRetryExclusive(
+    ctrl: ActiveRelayController,
+    sid: string,
+    runCtx: GroupSessionRunContext,
+    options: {
+      readonly targetAgentId: string
+      readonly triggerText: string
+      readonly triggerMessageId?: string
+      readonly retryOfMessageId?: string
+      readonly historyMessagesOverride?: readonly Message[]
+      readonly humanDisplayNameOverride?: string
+      readonly humanSpeakerByMessageIdOverride?: ReadonlyMap<string, string>
+      readonly hideHumanIdentityOverride?: boolean
+      readonly humanBioOverride?: string | null
+      readonly userPersonaIdOverride?: string | null
+      readonly validateSpeakerBeforeRun?: () => void
+      readonly onRetryMessageCommitted?: () => void
+      readonly onRetryErrorEmitted?: () => void
+      readonly liveAgent?: Agent
+      readonly signal?: AbortSignal
+      readonly externalTurn?: ExternalTurnOwnership
+    },
+  ): Promise<RunGroupTurnResult> {
+    const externalTurn = options.externalTurn
+    const upstreamSignal = externalTurn?.signal ?? options.signal
+    const myRunId = this.nextRunId++
+    const abortController = new AbortController()
+
+    const onExternalAbort = (): void => {
+      ctrl.queuedAgentIds = []
+      ctrl.remainingRelayHops = 0
+      ctrl.interruptedByUser = true
+      ctrl.cancelQueuedOnly = true
+      if (!abortController.signal.aborted) {
+        abortController.abort(upstreamSignal?.reason ?? { kind: 'user' })
+      }
+      this.emitRelayPhase(sid)
+    }
+
+    if (upstreamSignal) {
+      if (upstreamSignal.aborted) {
+        onExternalAbort()
+      } else {
+        upstreamSignal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+    }
+
+    const turn = externalTurn ? externalTurn.turn : computeNextTurnNumber(runCtx.session)
+    ctrl.runId = myRunId
+    ctrl.abortController = abortController
+    ctrl.cancelQueuedOnly = upstreamSignal?.aborted ?? false
+    ctrl.interruptedByUser = upstreamSignal?.aborted ?? false
+    ctrl.queuedAgentIds = []
+    ctrl.remainingRelayHops = 0
+    ctrl.currentRelayHop = 0
+    ctrl.phase = 'idle'
+    ctrl.thinkingAgentId = null
+    ctrl.activeSpeakerName = null
+    ctrl.activeAttemptId = null
+    ctrl.activeTurn = turn
+
+    const liveAgent = options.liveAgent ?? externalTurn?.agent ?? this.deps.resolveLiveAgent?.(sid)
+    const spokenAgentIds: string[] = []
+    const messageIds: string[] = []
+    let relayHopsUsed = 0
+
+    const runWork = async (): Promise<void> => {
+      let turnStarted = false
+      let turnEndedReason:
+        | { kind: 'completed' }
+        | { kind: 'aborted'; reason: { kind: 'user' } }
+        | { kind: 'error'; error: { message: string; code: string } } = { kind: 'completed' }
+
+      try {
+        if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
+          turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
+          return
+        }
+
+        // A-P1-06 / A-P1-05: Validate real partner profile & membership inside the guarded `try/finally`
+        // BEFORE opening a turn, resolving a fallback model, or touching private memory.
+        options.validateSpeakerBeforeRun?.()
+
+        const liveIds = runCtx.getLiveMemberAgentIds?.() ?? runCtx.memberAgentIds
+        const roster = this.deps.getRosterMembers(liveIds)
+        const speaker = roster.find(m => m.agentId === options.targetAgentId)
+        if (!speaker) {
+          throw new Error(`Target member "${options.targetAgentId}" is not in the group roster`)
+        }
+
+        const resolveHumanDisplayName = (): string =>
+          runCtx.getLiveHumanDisplayName?.().trim() || this.deps.getHumanDisplayName()
+
+        if (!externalTurn) {
+          runCtx.session.append('turn/start', { turn })
+          turnStarted = true
+        }
+
+        if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
+          turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
+          return
+        }
+
+        relayHopsUsed = 1
+        const step = externalTurn?.startStep ?? 1
+        ctrl.currentRelayHop = 1
+        ctrl.thinkingAgentId = speaker.agentId
+        ctrl.activeSpeakerName = speaker.displayName
+        ctrl.phase = 'thinking'
+        ctrl.activeAttemptId = null
+        ctrl.remainingRelayHops = 0
+        this.emitRelayPhase(sid)
+
+        const route = this.deps.resolveModelForMember(speaker)
+        if (!route) {
+          const missingRouteErr = new Error(
+            `No provider/model available for group member "${speaker.agentId}"`,
+          )
+          this.deps.onError('group-chat:resolve-model', missingRouteErr)
+          const failureInfo = {
+            code: 'APSIS_GROUP_NO_MODEL',
+            message: missingRouteErr.message,
+          }
+          this.deps.onRoomStreamEvent?.(sid, {
+            type: 'error',
+            sessionId: sid,
+            code: failureInfo.code,
+            message: failureInfo.message,
+            agentId: speaker.agentId,
+            ...(options.retryOfMessageId ? { retryOfMessageId: options.retryOfMessageId } : {}),
+          })
+          options.onRetryErrorEmitted?.()
+          const failedResult = this.appendVisibleSpeakerFailure({
+            runCtx,
+            speaker,
+            turn,
+            step,
+            relayHop: 1,
+            failure: failureInfo,
+            ...(options.retryOfMessageId ? { retryOfMessageId: options.retryOfMessageId } : {}),
+            ...(options.triggerMessageId ? { triggerMessageId: options.triggerMessageId } : {}),
+            effectiveHumanIdentity: this.resolveEffectiveHumanIdentitySnapshot(
+              runCtx,
+              options.humanDisplayNameOverride ?? resolveHumanDisplayName(),
+              options,
+            ),
+          })
+          ctrl.thinkingAgentId = null
+          ctrl.activeSpeakerName = null
+          ctrl.activeAttemptId = null
+          ctrl.phase = 'idle'
+          options.onRetryMessageCommitted?.()
+          this.deps.onSpeakerMessageCommitted(sid, failedResult.speakerRecord, failedResult.meta)
+          this.emitRelayPhase(sid)
+          throw missingRouteErr
+        }
+
+        const outcome = await this.executeSpeakerStep({
+          ctrl,
+          runCtx,
+          speaker,
+          roster,
+          route,
+          turn,
+          step,
+          relayHop: 1,
+          latestTriggerText: options.triggerText,
+          ...(options.triggerMessageId ? { triggerMessageId: options.triggerMessageId } : {}),
+          preferTriggerTextForRecall: true,
+          humanDisplayName: options.humanDisplayNameOverride ?? resolveHumanDisplayName(),
+          signal: abortController.signal,
+          ...(options.retryOfMessageId ? { retryOfMessageId: options.retryOfMessageId } : {}),
+          ...(options.historyMessagesOverride !== undefined
+            ? { historyMessagesOverride: options.historyMessagesOverride }
+            : {}),
+          ...(options.humanDisplayNameOverride !== undefined
+            ? { humanDisplayNameOverride: options.humanDisplayNameOverride }
+            : {}),
+          ...(options.humanSpeakerByMessageIdOverride !== undefined
+            ? { humanSpeakerByMessageIdOverride: options.humanSpeakerByMessageIdOverride }
+            : {}),
+          ...(options.hideHumanIdentityOverride !== undefined
+            ? { hideHumanIdentityOverride: options.hideHumanIdentityOverride }
+            : {}),
+          ...(options.humanBioOverride !== undefined
+            ? { humanBioOverride: options.humanBioOverride }
+            : {}),
+          ...(options.userPersonaIdOverride !== undefined
+            ? { userPersonaIdOverride: options.userPersonaIdOverride }
+            : {}),
+          ...(options.onRetryErrorEmitted
+            ? { onErrorEventEmitted: options.onRetryErrorEmitted }
+            : {}),
+          ...(liveAgent ? { liveAgent } : {}),
+        })
+
+        ctrl.thinkingAgentId = null
+        ctrl.activeSpeakerName = null
+        ctrl.activeAttemptId = null
+        ctrl.phase = 'idle'
+
+        if (outcome.status === 'spoken') {
+          spokenAgentIds.push(speaker.agentId)
+          messageIds.push(outcome.messageId)
+          ctrl.lastSpeakerAgentId = speaker.agentId
+          options.onRetryMessageCommitted?.()
+          this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord, outcome.meta)
+        } else if (outcome.status === 'aborted') {
+          if (outcome.speakerRecord) {
+            options.onRetryMessageCommitted?.()
+            this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord, outcome.meta)
+          }
+          turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
+        } else if (outcome.status === 'failed') {
+          options.onRetryMessageCommitted?.()
+          this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord, outcome.meta)
+          throw outcome.error
+        }
+
+        this.emitRelayPhase(sid)
+      } catch (err) {
+        if (abortController.signal.aborted || isAbortLikeError(err)) {
+          turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
+        } else {
+          const { failure } = normalizeFailure(err)
+          this.deps.onError('group-chat:retry-speaker', err)
+          turnEndedReason = {
+            kind: 'error',
+            error: {
+              message: failure.message,
+              code: failure.code,
+            },
+          }
+          throw err
+        }
+      } finally {
+        if (upstreamSignal) {
+          upstreamSignal.removeEventListener('abort', onExternalAbort)
+        }
+        if (!externalTurn && turnStarted) {
+          try {
+            runCtx.session.append('turn/end', { turn, reason: turnEndedReason })
+          } catch {
+            // Best-effort durable close
+          }
+        }
+        if (ctrl.runId === myRunId) {
+          ctrl.phase = ctrl.compactingManually ? 'compacting' : 'idle'
+          ctrl.thinkingAgentId = null
+          ctrl.activeSpeakerName = null
+          ctrl.activeAttemptId = null
+          ctrl.queuedAgentIds = []
+          ctrl.remainingRelayHops = 0
+          ctrl.abortController = null
+          ctrl.activePromise = null
+          this.emitRelayPhase(sid)
+        }
+      }
+    }
+
+    const active = runWork()
+    ctrl.activePromise = active
+    try {
+      await active
+    } finally {
+      if (ctrl.activePromise === active) {
+        ctrl.activePromise = null
+      }
+    }
+
+    return {
+      turn,
+      spokenAgentIds,
+      messageIds,
+      interrupted: ctrl.interruptedByUser || abortController.signal.aborted,
+      relayHopsUsed,
+    }
+  }
+
+  private resolveEffectiveHumanIdentitySnapshot(
+    runCtx: GroupSessionRunContext,
+    fallbackDisplayName: string,
+    overrides?: {
+      readonly humanDisplayNameOverride?: string
+      readonly hideHumanIdentityOverride?: boolean
+      readonly humanBioOverride?: string | null
+      readonly userPersonaIdOverride?: string | null
+    },
+  ): GroupEffectiveHumanIdentitySnapshot {
+    const hideHumanIdentity =
+      overrides?.hideHumanIdentityOverride !== undefined
+        ? overrides.hideHumanIdentityOverride
+        : Boolean(
+            runCtx.getLiveHideHumanIdentity
+              ? runCtx.getLiveHideHumanIdentity()
+              : runCtx.hideHumanIdentity,
+          )
+    const displayName =
+      overrides?.humanDisplayNameOverride !== undefined
+        ? overrides.humanDisplayNameOverride.trim() || 'User'
+        : runCtx.getLiveHumanDisplayName?.().trim() || fallbackDisplayName.trim() || 'User'
+    const rawBio =
+      overrides?.humanBioOverride !== undefined
+        ? overrides.humanBioOverride
+        : runCtx.getLiveHumanBio
+          ? runCtx.getLiveHumanBio()
+          : runCtx.humanBio
+    const rawPersonaId =
+      overrides?.userPersonaIdOverride !== undefined
+        ? overrides.userPersonaIdOverride
+        : runCtx.getLiveUserPersonaId
+          ? runCtx.getLiveUserPersonaId()
+          : runCtx.userPersonaId
+    return {
+      displayName,
+      bio: rawBio?.trim() || null,
+      personaId: rawPersonaId?.trim() || null,
+      hideHumanIdentity,
     }
   }
 
@@ -1358,18 +1921,30 @@ export class GroupOrchestrator {
     readonly provider?: string
     readonly model?: string
     readonly failure: { readonly code: string; readonly message: string }
+    readonly retryOfMessageId?: string
+    readonly triggerMessageId?: string
+    readonly effectiveHumanIdentity?: GroupEffectiveHumanIdentitySnapshot
     readonly live?: GroupAssistantStreamAttempt
   }): { readonly speakerRecord: GroupTurnSpeakerEnvelope; readonly meta: CommittedSpeakerMessageMeta } {
-    const { runCtx, speaker, turn, step, relayHop, provider, model, failure, live } = input
-    const hideHumanIdentity = Boolean(
-      runCtx.getLiveHideHumanIdentity ? runCtx.getLiveHideHumanIdentity() : runCtx.hideHumanIdentity,
-    )
-    const speakerTag = hideHumanIdentity
-      ? speaker.displayName
-      : `${speaker.displayName} (@${speaker.agentId})`
-    const noticeText = `[${speakerTag} failed to reply (${failure.code}): ${failure.message}]`
+    const {
+      runCtx,
+      speaker,
+      turn,
+      step,
+      relayHop,
+      provider,
+      model,
+      failure,
+      retryOfMessageId,
+      triggerMessageId,
+      effectiveHumanIdentity,
+      live,
+    } = input
+    // Store an empty-content assistant settlement paired with structured `speaker.error` metadata
+    // instead of injecting an internal English placeholder string into normal prose or falsely
+    // marking execution failures as user-aborted (`interrupted: true`).
     const assistantMsg = createAssistantMessage({
-      content: [{ type: 'text', text: noticeText }],
+      content: [],
       source: {
         provider: provider ?? 'group-chat',
         model: model ?? 'unavailable',
@@ -1385,7 +1960,6 @@ export class GroupOrchestrator {
           turn,
           step,
           message: assistantMsg,
-          interrupted: true as const,
           stream: live ? live.stream : [],
           ...(live?.usage === undefined ? {} : { usage: live.usage }),
         },
@@ -1411,6 +1985,9 @@ export class GroupOrchestrator {
       ...(provider ? { provider } : {}),
       ...(model ? { model } : {}),
       error: failure,
+      ...(retryOfMessageId ? { retryOfMessageId } : {}),
+      ...(triggerMessageId ? { triggerMessageId } : {}),
+      ...(effectiveHumanIdentity ? { effectiveHumanIdentity } : {}),
     }
     appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
     runCtx.speakerByMessageId.set(String(assistantMsg.id), {
@@ -1424,7 +2001,6 @@ export class GroupOrchestrator {
         seq: committedSeq,
         createdAt: committedTime,
         message: assistantMsg,
-        interrupted: true,
       },
     }
   }
@@ -1459,11 +2035,33 @@ export class GroupOrchestrator {
     readonly step: number
     readonly relayHop: number
     readonly latestTriggerText: string
+    readonly triggerMessageId?: string
+    readonly preferTriggerTextForRecall?: boolean
     readonly humanDisplayName: string
     readonly signal: AbortSignal
+    readonly retryOfMessageId?: string
+    readonly historyMessagesOverride?: readonly Message[]
+    readonly humanDisplayNameOverride?: string
+    readonly humanSpeakerByMessageIdOverride?: ReadonlyMap<string, string>
+    readonly hideHumanIdentityOverride?: boolean
+    readonly humanBioOverride?: string | null
+    readonly userPersonaIdOverride?: string | null
+    readonly onErrorEventEmitted?: () => void
     readonly liveAgent?: Agent
   }): Promise<SpeakerStepOutcome> {
-    const { ctrl, runCtx, speaker, roster, route, turn, step, relayHop, signal, liveAgent } = input
+    const {
+      ctrl,
+      runCtx,
+      speaker,
+      roster,
+      route,
+      turn,
+      step,
+      relayHop,
+      signal,
+      retryOfMessageId,
+      liveAgent,
+    } = input
     const sid = String(runCtx.session.id).replace(/^s_/, '')
 
     const personaPrompt = this.deps.readPersonaPrompt(speaker.agentId)
@@ -1555,7 +2153,10 @@ export class GroupOrchestrator {
             input.humanDisplayName,
             runCtx.humanSpeakerByMessageId,
           )
-          const rawQuery = recent.at(-1)?.text ?? input.latestTriggerText
+          const rawQuery =
+            input.preferTriggerTextForRecall && input.latestTriggerText.trim().length > 0
+              ? input.latestTriggerText
+              : (recent.at(-1)?.text ?? input.latestTriggerText)
           // Strip `@agentId` / `@displayName` / `@all` routing prefixes so mention tokens
           // never dilute FTS5 recall coverage inside `@apsis-ai/memory`.
           let cleanedQuery = rawQuery.replace(/@(?:all|everyone|全体成员|全体)/gi, ' ')
@@ -1609,18 +2210,20 @@ export class GroupOrchestrator {
     // Final eligibility revalidation right before speaker projection in case settings toggled during `resolveModelInfoSafe` (`P1-03`)!
     applyLiveGroupMemoryPolicy()
 
+    let frozenHumanIdentity = this.resolveEffectiveHumanIdentitySnapshot(
+      runCtx,
+      input.humanDisplayName,
+      input,
+    )
+
     const buildProjected = (): ProjectedSpeakerRequest => {
-      const liveHideHumanIdentity = Boolean(
-        runCtx.getLiveHideHumanIdentity
-          ? runCtx.getLiveHideHumanIdentity()
-          : runCtx.hideHumanIdentity,
+      frozenHumanIdentity = this.resolveEffectiveHumanIdentitySnapshot(
+        runCtx,
+        input.humanDisplayName,
+        input,
       )
-      const liveHumanDisplayName =
-        runCtx.getLiveHumanDisplayName?.().trim() || input.humanDisplayName
-      const liveHumanBio = runCtx.getLiveHumanBio ? runCtx.getLiveHumanBio() : runCtx.humanBio
-      const liveUserPersonaId = runCtx.getLiveUserPersonaId
-        ? runCtx.getLiveUserPersonaId()
-        : runCtx.userPersonaId
+      const effectiveHumanSpeakers =
+        input.humanSpeakerByMessageIdOverride ?? runCtx.humanSpeakerByMessageId
       return projectMessagesForSpeaker({
         speaker: {
           agentId: speaker.agentId,
@@ -1634,17 +2237,15 @@ export class GroupOrchestrator {
         roster,
         speakerPersonaPrompt: personaPrompt,
         speakerFrozenMemoryPrompt: frozenMemoryPrompt,
-        historyMessages: runCtx.session.deriveMessages(),
+        historyMessages: input.historyMessagesOverride ?? runCtx.session.deriveMessages(),
         speakerByMessageId: runCtx.speakerByMessageId,
-        ...(runCtx.humanSpeakerByMessageId
-          ? { humanSpeakerByMessageId: runCtx.humanSpeakerByMessageId }
-          : {}),
+        ...(effectiveHumanSpeakers ? { humanSpeakerByMessageId: effectiveHumanSpeakers } : {}),
         speakerTurnRecallMessage: turnRecallMsg,
-        humanDisplayName: liveHumanDisplayName,
-        ...(liveHideHumanIdentity ? { hideHumanIdentity: true } : {}),
+        humanDisplayName: frozenHumanIdentity.displayName,
+        ...(frozenHumanIdentity.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
         groupId: runCtx.groupId,
-        ...(liveHumanBio ? { humanBio: liveHumanBio } : {}),
-        ...(liveUserPersonaId ? { userPersonaId: liveUserPersonaId } : {}),
+        ...(frozenHumanIdentity.bio ? { humanBio: frozenHumanIdentity.bio } : {}),
+        ...(frozenHumanIdentity.personaId ? { userPersonaId: frozenHumanIdentity.personaId } : {}),
         ...(this.deps.resolveFileBlock ? { resolveFileBlock: this.deps.resolveFileBlock } : {}),
       })
     }
@@ -1678,6 +2279,7 @@ export class GroupOrchestrator {
     }
 
     if (
+      input.historyMessagesOverride === undefined &&
       typeof contextWindow === 'number' &&
       Number.isFinite(contextWindow) &&
       contextWindow > 0 &&
@@ -1880,6 +2482,9 @@ export class GroupOrchestrator {
               provider: projected.provider,
               model: projected.model,
               ...(recallBadges.length > 0 ? { recallSummary: recallBadges } : {}),
+              ...(retryOfMessageId ? { retryOfMessageId } : {}),
+              ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
+              effectiveHumanIdentity: frozenHumanIdentity,
             }
             appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
             runCtx.speakerByMessageId.set(String(assistantMsg.id), {
@@ -1918,8 +2523,8 @@ export class GroupOrchestrator {
                 : null
 
         if (terminalFailure !== null) {
-          emitRoomStreamEnd(true)
           if (finish.kind === 'aborted' && signal.aborted) {
+            emitRoomStreamEnd(true)
             if (live.hasStarted && !live.ended) {
               live.settle('assistant/attempt', () =>
                 runCtx.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
@@ -1927,9 +2532,12 @@ export class GroupOrchestrator {
             }
             return { status: 'aborted' }
           }
+          emitRoomStreamEnd(false)
 
           // Reactive context-overflow recovery: run emergency neutral compaction once and retry
+          // (skip mutating live room surface when retrying a frozen historical turn boundary).
           if (
+            input.historyMessagesOverride === undefined &&
             !overflowRetried &&
             isOverflowFailure(terminalFailure) &&
             this.deps.autoCompactSession
@@ -1982,7 +2590,10 @@ export class GroupOrchestrator {
             sessionId: sid,
             code: terminalFailure.code,
             message: terminalFailure.message,
+            agentId: speaker.agentId,
+            ...(retryOfMessageId ? { retryOfMessageId } : {}),
           })
+          input.onErrorEventEmitted?.()
           const failedResult = this.appendVisibleSpeakerFailure({
             runCtx,
             speaker,
@@ -1992,6 +2603,9 @@ export class GroupOrchestrator {
             provider: projected.provider,
             model: projected.model,
             failure: { code: terminalFailure.code, message: terminalFailure.message },
+            ...(retryOfMessageId ? { retryOfMessageId } : {}),
+            ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
+            effectiveHumanIdentity: frozenHumanIdentity,
             live,
           })
           return {
@@ -2013,7 +2627,7 @@ export class GroupOrchestrator {
           .trim()
 
         if (blocks.length === 0) {
-          emitRoomStreamEnd(true)
+          emitRoomStreamEnd(false)
           const emptyErr = new Error(
             `Model "${projected.provider}/${projected.model}" returned an empty response`,
           )
@@ -2023,7 +2637,10 @@ export class GroupOrchestrator {
             sessionId: sid,
             code: 'EMPTY_RESPONSE',
             message: emptyErr.message,
+            agentId: speaker.agentId,
+            ...(retryOfMessageId ? { retryOfMessageId } : {}),
           })
+          input.onErrorEventEmitted?.()
           const failedResult = this.appendVisibleSpeakerFailure({
             runCtx,
             speaker,
@@ -2033,6 +2650,9 @@ export class GroupOrchestrator {
             provider: projected.provider,
             model: projected.model,
             failure: { code: 'EMPTY_RESPONSE', message: emptyErr.message },
+            ...(retryOfMessageId ? { retryOfMessageId } : {}),
+            ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
+            effectiveHumanIdentity: frozenHumanIdentity,
             live,
           })
           return {
@@ -2083,6 +2703,9 @@ export class GroupOrchestrator {
           provider: projected.provider,
           model: projected.model,
           ...(recallBadges.length > 0 ? { recallSummary: recallBadges } : {}),
+          ...(retryOfMessageId ? { retryOfMessageId } : {}),
+          ...(input.triggerMessageId ? { triggerMessageId: input.triggerMessageId } : {}),
+          effectiveHumanIdentity: frozenHumanIdentity,
         }
 
         appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)

@@ -345,6 +345,27 @@ export function buildNeutralCompactionPrompt(
   return { system, prompt }
 }
 
+const LEGACY_COMPACTION_PREFIX_RE =
+  /^Neutral third-party summary of earlier group conversation:\s*/i
+
+/**
+ * Normalize stored or freshly generated group compaction summary text for timeline presentation:
+ * removes legacy English header prefixes and unwraps outer `<summary>` / `<compacted-summary>` tags
+ * while preserving the underlying Markdown minutes verbatim.
+ */
+export function formatCompactionTimelineText(rawText: string): string {
+  const withoutPrefix = rawText.trim().replace(LEGACY_COMPACTION_PREFIX_RE, '').trim()
+  const summaryMatch = withoutPrefix.match(/^<summary>([\s\S]*?)<\/summary>$/i)
+  if (summaryMatch) {
+    return summaryMatch[1]!.trim()
+  }
+  const compactedMatch = withoutPrefix.match(/^<compacted-summary>([\s\S]*?)<\/compacted-summary>$/i)
+  if (compactedMatch) {
+    return compactedMatch[1]!.trim()
+  }
+  return withoutPrefix
+}
+
 /** Normalize model output into clean `<summary>...</summary>` neutral checkpoint text. */
 export function sanitizeNeutralCompactionSummary(rawOutput: string): string {
   const stripped = stripReasoningAndCodeFences(rawOutput).trim()
@@ -501,7 +522,7 @@ export async function compactGroupSession(
     content: [
       {
         type: 'text',
-        text: `Neutral third-party summary of earlier group conversation:\n\n${summaryText}`,
+        text: summaryText,
       },
     ],
     source: compactCheckpointSource(compactionId),

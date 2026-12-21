@@ -25,7 +25,8 @@ export const GROUP_CHAT_STREAM_PATH = '/api/apsis/groups/stream'
 export const GROUP_CHAT_ATTACHMENTS_PATH = '/api/apsis/groups/attachments'
 
 const MAX_ACTION_BODY_BYTES = 256 * 1024
-const MAX_SEND_MESSAGE_BODY_BYTES = 6 * 1024 * 1024
+/** Accommodates up to 4 × 4 MiB Base64-encoded image attachments (~21.3 MiB) plus text & JSON overhead. */
+export const MAX_SEND_MESSAGE_BODY_BYTES = 24 * 1024 * 1024
 export const MAX_SSE_SUBSCRIBER_BUFFERED_BYTES = 256 * 1024
 export const MAX_SSE_BACKPRESSURE_WRITES = 8
 
@@ -85,6 +86,7 @@ export interface GroupChatWebExtraHandlers {
 
 export interface GroupChatWebBridgeHandle {
   emitRoomEvent(sessionId: string, event: GroupRoomStreamEvent): void
+  hasRoomSubscribers(sessionId: string): boolean
   closeRoomSubscribers(sessionId: string): void
   dispose(): void
 }
@@ -161,6 +163,14 @@ const GROUP_CHAT_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEntry>
       sessionId: z.string().required(),
       text: z.string(),
       attachments: z.array(attachmentInputSchema),
+    }),
+  },
+  retry_speaker: {
+    schema: z.object({
+      action: z.const('retry_speaker').required(),
+      sessionId: z.string().required(),
+      messageId: z.string(),
+      agentId: z.string(),
     }),
   },
   stop_relay: {
@@ -395,7 +405,7 @@ export function mountGroupChatWebRoutes(
         return
       }
 
-      // Keep strict 256 KiB ceiling for every action except `send_message` (6 MiB for attachments).
+      // Keep strict 256 KiB ceiling for every action except `send_message` (24 MiB for 4×4 MiB Base64 attachments).
       if (rawAction !== 'send_message' && totalBytes > MAX_ACTION_BODY_BYTES) {
         sendApsisJson(res, 413, {
           ok: false,
@@ -823,8 +833,15 @@ export function mountGroupChatWebRoutes(
     },
   })
 
+  const hasRoomSubscribers = (sessionId: string): boolean => {
+    const clean = sessionId.replace(/^s_/, '')
+    const set = roomSubscribers.get(clean)
+    return Boolean(set && set.size > 0)
+  }
+
   return {
     emitRoomEvent,
+    hasRoomSubscribers,
     closeRoomSubscribers,
     dispose(): void {
       if (disposed) return

@@ -13,12 +13,16 @@ import {
   type ModelSelection,
 } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type MessageId, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import {
   computeNextTurnNumber,
+  isAbortLikeError,
+  toAbortError,
   type OwnedTurnClaimBatch,
   type RunGroupTurnResult,
 } from './orchestrator.js'
+import { GroupChatError } from './types.js'
 import type { JudgeRouterInvoker } from './router.js'
 
 export interface GroupSessionAgentCallbacks {
@@ -35,6 +39,7 @@ export interface GroupSessionAgentCallbacks {
   readonly onTurnSettled: () => void
   readonly resolveFallbackModel: () => ModelSelection | undefined
   readonly onError: (where: string, err: unknown) => void
+  readonly onInitSucceeded?: () => void
   readonly onInitFailed?: (err: unknown) => void
 }
 
@@ -292,10 +297,15 @@ class GroupAgentInbox implements Inbox {
 export class GroupSessionAgent implements Agent {
   readonly id: SessionId
   readonly session: Session
+  /** Isolated DSH agent scope preventing global prompt/tool registry collisions across rooms. */
+  readonly scope: Scope
   readonly ctx: Context
   readonly options: AgentOptions
   readonly model: Model
   readonly inbox: Inbox
+
+  /** Abort controller passed to `agents.announce(this, 'startup', initAbort.signal)` for orderly teardown (`A-P2-01`). */
+  readonly initAbort = new AbortController()
 
   private readonly modelImpl: GroupAgentModel
   private readonly inboxImpl: GroupAgentInbox
@@ -305,12 +315,16 @@ export class GroupSessionAgent implements Agent {
 
   private ready = true
   private readyPromise: Promise<void> | null = null
+  private announceSettled: Promise<void> | null = null
   private initFailure: unknown | null = null
   private running = false
   private pumpPromise: Promise<void> | null = null
+  private retryPromise: Promise<void> | null = null
+  private retryExpectedTurn: number | null = null
   private activeTurnAbort: AbortController | null = null
   private maintenanceAbort: AbortController | null = null
   private maintenancePromise: Promise<void> | null = null
+  private scopeDisposePromise: Promise<void> | null = null
   private shuttingDown = false
   private disposed = false
 
@@ -321,7 +335,8 @@ export class GroupSessionAgent implements Agent {
   ) {
     this.id = session.id
     this.session = session
-    this.ctx = rootCtx.extend()
+    this.scope = createScope(rootCtx, this)
+    this.ctx = this.scope.ctx
     const fallback = callbacks.resolveFallbackModel()
     this.options = fallback ? { provider: fallback.provider, model: fallback.model } : {}
     this.dispatch = agentEvents(rootCtx, this)
@@ -349,9 +364,14 @@ export class GroupSessionAgent implements Agent {
     return this.running ? 'running' : 'idle'
   }
 
-  /** Whether a turn, persistence wait, maintenance task, or queued message is currently active. */
+  /** Whether a turn, retry, persistence wait, maintenance task, or queued message is currently active. */
   hasActiveOrPendingWork(): boolean {
-    return this.running || this.inboxImpl.hasPending || this.maintenanceAbort !== null
+    return (
+      this.running ||
+      this.inboxImpl.hasPending ||
+      this.maintenanceAbort !== null ||
+      this.retryPromise !== null
+    )
   }
 
   /** Mark whether initial/roster model capability probing is in flight (`P3R4-P2-03`). */
@@ -403,34 +423,63 @@ export class GroupSessionAgent implements Agent {
   attachReadyGate(announcePromise: Promise<unknown>): void {
     if (this.disposed || this.shuttingDown) return
     this.ready = false
+    let resolveAnnounceSettled!: () => void
+    const announceBarrier = new Promise<void>(resolve => {
+      resolveAnnounceSettled = resolve
+    })
+    this.announceSettled = announceBarrier
+
     let gate!: Promise<void>
     gate = announcePromise.then(
       () => {
+        if (this.announceSettled === announceBarrier) {
+          this.announceSettled = null
+        }
+        resolveAnnounceSettled()
         if (this.readyPromise === gate) {
           this.readyPromise = null
         }
         if (!this.disposed && !this.shuttingDown && this.initFailure === null) {
           this.ready = true
+          this.callbacks.onInitSucceeded?.()
           this.kick()
         }
       },
-      err => {
+      async err => {
+        if (this.announceSettled === announceBarrier) {
+          this.announceSettled = null
+        }
+        resolveAnnounceSettled()
         if (this.readyPromise === gate) {
           this.readyPromise = null
         }
-        if (!this.disposed && !this.shuttingDown) {
-          this.initFailure = err
-          this.failAllPendingOnInitError(err)
-          this.callbacks.onError('group-chat:agent-created', err)
-          this.callbacks.onInitFailed?.(err)
+        if (this.disposed || this.shuttingDown || this.initAbort.signal.aborted) {
+          // Orderly shutdown/deletion cancelled initialization; drain without recording a false failure.
+          this.failAllPendingOnInitError(toAbortError(err, `Group agent "${this.id}" disposed`))
+          return
         }
+        this.initFailure = err
+        await this.disposeScope()
+        this.failAllPendingOnInitError(err)
+        if (!isAbortLikeError(err)) {
+          this.callbacks.onError('group-chat:agent-created', err)
+        }
+        this.callbacks.onInitFailed?.(err)
       },
     )
     this.readyPromise = gate
   }
 
   private predictNextTurnNumber(): number {
-    return computeNextTurnNumber(this.session) + this.inboxImpl.nextTurn.length
+    const nextFromLog = computeNextTurnNumber(this.session)
+    // R2-P2-05: Reserve one turn slot while an in-flight retry has not yet appended `turn/start`
+    const retryOffset =
+      this.retryPromise !== null &&
+      this.retryExpectedTurn !== null &&
+      nextFromLog <= this.retryExpectedTurn
+        ? 1
+        : 0
+    return nextFromLog + retryOffset + this.inboxImpl.nextTurn.length
   }
 
   /** Enqueue a prebuilt user message (text and/or attachments) asynchronously. */
@@ -514,18 +563,28 @@ export class GroupSessionAgent implements Agent {
       throw this.initFailure
     }
     if (this.disposed || this.shuttingDown) {
+      const busyErr = new GroupChatError(
+        `Group chat session "${String(this.id).replace(/^s_/, '')}" is shutting down; retry shortly.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
       const cb = this.pendingCallbacks.get(msgId)
       if (cb) {
         this.pendingCallbacks.delete(msgId)
-        cb.resolve({
-          turn: 0,
-          spokenAgentIds: [],
-          messageIds: [],
-          interrupted: true,
-          relayHopsUsed: 0,
-        })
+        if (cb.suppressErrors) {
+          cb.resolve({
+            turn: 0,
+            spokenAgentIds: [],
+            messageIds: [],
+            interrupted: true,
+            relayHopsUsed: 0,
+          })
+          throw busyErr
+        }
+        cb.reject(busyErr)
+        return
       }
-      return
+      throw busyErr
     }
     if (wakeup) {
       this.wakeupMessageIds.add(msgId)
@@ -553,6 +612,7 @@ export class GroupSessionAgent implements Agent {
       this.initFailure !== null ||
       !this.ready ||
       this.maintenanceAbort !== null ||
+      this.retryPromise !== null ||
       this.pumpPromise !== null ||
       !this.hasWakeupPending()
     ) {
@@ -796,19 +856,32 @@ export class GroupSessionAgent implements Agent {
   }
 
   /**
-   * Begin orderly shutdown: reject new work and abort any in-flight turn so callers can
-   * `await agent.whenIdle()` to let `turn/end (aborted)` flush cleanly before closing handles (`P3R3-P1-02`).
+   * Begin orderly shutdown: reject new work and abort any in-flight initialization or turn so
+   * callers can `await agent.whenIdle()` before disposing the agent's scope and closing handles (`P3R3-P1-02`, `A-P2-01`).
    */
   prepareShutdown(): void {
     if (this.shuttingDown || this.disposed) return
     this.shuttingDown = true
+    if (!this.initAbort.signal.aborted) {
+      this.initAbort.abort(toAbortError({ kind: 'disposed' }, `Group agent "${this.id}" disposed`))
+    }
     this.cancel({ kind: 'disposed' })
   }
 
   async whenIdle(): Promise<void> {
     while (true) {
+      // A-P2-01: Always await active `agent/created` initialization barrier even during shutdown
+      // so listeners never resume onto a prematurely disposed scope.
+      if (this.announceSettled) {
+        await this.announceSettled
+        continue
+      }
       if (!this.ready && this.readyPromise && !this.disposed && !this.shuttingDown) {
         await this.readyPromise
+        continue
+      }
+      if (this.retryPromise) {
+        await this.retryPromise
         continue
       }
       if (this.maintenancePromise) {
@@ -823,11 +896,72 @@ export class GroupSessionAgent implements Agent {
     }
   }
 
+  /**
+   * Execute an exclusive single-speaker retry turn while marking the agent `'running'` so new human
+   * inputs immediately trigger `onNewHumanInputWhileRunning()` and honor `interruptActiveStreamOnUserMessage` (`A-P2-03`).
+   */
+  runRetryTurn<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.initFailure !== null) {
+      return Promise.reject(this.initFailure)
+    }
+    if (this.disposed || this.shuttingDown) {
+      return Promise.reject(toAbortError({ kind: 'disposed' }, `Group agent "${this.id}" disposed`))
+    }
+    if (
+      this.running ||
+      this.pumpPromise !== null ||
+      this.retryPromise !== null ||
+      this.maintenanceAbort !== null ||
+      this.inboxImpl.hasPending
+    ) {
+      throw new Error(`agent "${this.id}" already has active work`)
+    }
+    const abort = new AbortController()
+    this.activeTurnAbort = abort
+    this.running = true
+    this.retryExpectedTurn = computeNextTurnNumber(this.session)
+    this.dispatch.emit('agent/status', { status: 'running' })
+
+    let resolveSettled!: () => void
+    const settledPromise = new Promise<void>(resolve => {
+      resolveSettled = resolve
+    })
+    this.retryPromise = settledPromise
+
+    return (async () => {
+      try {
+        return await task(abort.signal)
+      } finally {
+        if (this.activeTurnAbort === abort) {
+          this.activeTurnAbort = null
+        }
+        if (this.retryPromise === settledPromise) {
+          this.retryPromise = null
+          this.retryExpectedTurn = null
+        }
+        if (this.running) {
+          this.running = false
+          this.dispatch.emit('agent/status', { status: 'idle' })
+        }
+        resolveSettled()
+        if (!this.disposed && !this.shuttingDown) {
+          this.callbacks.onTurnSettled()
+          this.kick()
+        }
+      }
+    })()
+  }
+
   runMaintenance<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
     if (this.initFailure !== null) {
       return Promise.reject(this.initFailure)
     }
-    if (this.running || this.pumpPromise !== null || this.maintenanceAbort !== null) {
+    if (
+      this.running ||
+      this.pumpPromise !== null ||
+      this.retryPromise !== null ||
+      this.maintenanceAbort !== null
+    ) {
       throw new Error(`agent "${this.id}" already has active work`)
     }
     const abort = new AbortController()
@@ -855,10 +989,91 @@ export class GroupSessionAgent implements Agent {
     })()
   }
 
+  /** Wait until `agent/created` announcement completes (or propagate terminal init failure). */
+  async waitReady(signal?: AbortSignal): Promise<void> {
+    if (this.initFailure !== null) {
+      throw this.initFailure
+    }
+    if (this.ready || !this.readyPromise) return
+    if (!signal) {
+      await this.readyPromise
+    } else if (signal.aborted) {
+      throw toAbortError(signal.reason, 'Wait for agent initialization aborted')
+    } else {
+      await new Promise<void>((resolveWait, rejectWait) => {
+        const onAbort = (): void => {
+          rejectWait(toAbortError(signal.reason, 'Wait for agent initialization aborted'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        this.readyPromise!.then(
+          () => {
+            signal.removeEventListener('abort', onAbort)
+            resolveWait()
+          },
+          err => {
+            signal.removeEventListener('abort', onAbort)
+            rejectWait(err)
+          },
+        )
+      })
+    }
+    if (this.initFailure !== null) {
+      throw this.initFailure
+    }
+  }
+
+  /** Whether `agent/created` announcement is still executing on this agent's scope (`R2-P2-02`). */
+  isAnnouncementInFlight(): boolean {
+    return this.announceSettled !== null
+  }
+
+  /** Resolves once the current `agent/created` announcement settles (or immediately if already settled). */
+  waitAnnounceSettled(): Promise<void> {
+    return this.announceSettled ?? Promise.resolve()
+  }
+
+  /** Idempotently dispose this agent's DSH scope fiber and all scoped registrations. */
+  disposeScope(): Promise<void> {
+    if (!this.scopeDisposePromise) {
+      this.scopeDisposePromise = Promise.resolve()
+        .then(() => this.scope.dispose())
+        .catch(() => {})
+    }
+    return this.scopeDisposePromise
+  }
+
+  /**
+   * Dispose scope immediately when `agent/created` has settled, or defer actual disposal
+   * strictly until `announceSettled` resolves so timeout paths never kill a live scope under
+   * an in-flight listener (`R2-P2-02`).
+   */
+  disposeScopeSafe(): Promise<void> {
+    const barrier = this.announceSettled
+    if (barrier) {
+      void barrier.finally(() => {
+        void this.disposeScope()
+      })
+      return Promise.resolve()
+    }
+    return this.disposeScope()
+  }
+
   dispose(): void {
-    if (this.disposed) return
+    if (this.disposed) {
+      if (this.announceSettled) {
+        void this.announceSettled.finally(() => {
+          void this.disposeScope()
+        })
+      } else {
+        void this.disposeScope()
+      }
+      return
+    }
     this.shuttingDown = true
     this.disposed = true
+    if (!this.initAbort.signal.aborted) {
+      this.initAbort.abort(toAbortError({ kind: 'disposed' }, `Group agent "${this.id}" disposed`))
+    }
     this.cancel({ kind: 'disposed' })
     for (const cb of this.pendingCallbacks.values()) {
       cb.resolve({
@@ -871,5 +1086,12 @@ export class GroupSessionAgent implements Agent {
     }
     this.pendingCallbacks.clear()
     this.wakeupMessageIds.clear()
+    if (this.announceSettled) {
+      void this.announceSettled.finally(() => {
+        void this.disposeScope()
+      })
+    } else {
+      void this.disposeScope()
+    }
   }
 }

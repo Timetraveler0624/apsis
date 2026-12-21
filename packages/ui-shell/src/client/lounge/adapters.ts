@@ -32,7 +32,6 @@ import {
   LOUNGE_MAX_FILE_BYTES,
   LOUNGE_MAX_IMAGE_BYTES,
   LOUNGE_MAX_RELAY_HOPS,
-  LOUNGE_MAX_TOPIC_LENGTH,
   LOUNGE_MIN_MEMBERS,
   LOUNGE_MIN_RELAY_HOPS,
   type LiveLoungeAdapterOptions,
@@ -875,6 +874,7 @@ export function createLiveLoungeAdapter(
   )
   const inFlightOpens = new Map<string, Promise<LoungeRoomSummary>>()
   const updateQueues = new Map<string, Promise<unknown>>()
+  const pendingUpdatesByRoom = new Map<string, Set<Promise<unknown>>>()
   const updateSeqByRoom = new Map<string, number>()
   const appliedUpdateSeqByRoom = new Map<string, number>()
   const roomDeleteGenByRoom = new Map<string, number>()
@@ -1592,6 +1592,7 @@ export function createLiveLoungeAdapter(
         pendingHandshakeBackfillRooms.delete(norm)
         handshakeCompletedRooms.delete(norm)
         updateQueues.delete(norm)
+        pendingUpdatesByRoom.delete(norm)
         updateSeqByRoom.delete(norm)
         appliedUpdateSeqByRoom.delete(norm)
         roomDeleteGenByRoom.set(norm, (roomDeleteGenByRoom.get(norm) ?? 0) + 1)
@@ -1816,6 +1817,7 @@ export function createLiveLoungeAdapter(
                     pendingHandshakeBackfillRooms.delete(prevNorm)
                     handshakeCompletedRooms.delete(prevNorm)
                     updateQueues.delete(prevNorm)
+                    pendingUpdatesByRoom.delete(prevNorm)
                     updateSeqByRoom.delete(prevNorm)
                     appliedUpdateSeqByRoom.delete(prevNorm)
                     roomDeleteGenByRoom.set(prevNorm, (roomDeleteGenByRoom.get(prevNorm) ?? 0) + 1)
@@ -1881,6 +1883,7 @@ export function createLiveLoungeAdapter(
       handshakeCompletedRooms.clear()
       lastKnownUpstreamNorms.clear()
       updateQueues.clear()
+      pendingUpdatesByRoom.clear()
       updateSeqByRoom.clear()
       appliedUpdateSeqByRoom.clear()
       roomDeleteGenByRoom.clear()
@@ -2081,7 +2084,7 @@ export function createLiveLoungeAdapter(
       typeof input.userPersonaId === 'string' ? input.userPersonaId.trim() : ''
     const payload = {
       ...(input.title !== undefined ? { title: input.title } : {}),
-      ...(input.topic !== undefined ? { topic: input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) } : {}),
+      ...(input.topic !== undefined ? { topic: input.topic.trim() } : {}),
       memberAgentIds: [...input.memberAgentIds],
       ...(input.maxRelayHops !== undefined ? { maxRelayHops: input.maxRelayHops } : {}),
       ...(input.routingMode !== undefined ? { routingMode: input.routingMode } : {}),
@@ -2199,7 +2202,7 @@ export function createLiveLoungeAdapter(
         const patch = {
           ...(input.title !== undefined ? { title: input.title } : {}),
           ...(input.topic !== undefined
-            ? { topic: input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) }
+            ? { topic: input.topic.trim() }
             : {}),
           ...(input.memberAgentIds !== undefined
             ? { memberAgentIds: [...input.memberAgentIds] }
@@ -2275,9 +2278,19 @@ export function createLiveLoungeAdapter(
       })
 
     updateQueues.set(inputNorm, run)
+    let pendingSet = pendingUpdatesByRoom.get(inputNorm)
+    if (!pendingSet) {
+      pendingSet = new Set()
+      pendingUpdatesByRoom.set(inputNorm, pendingSet)
+    }
+    pendingSet.add(run)
     try {
       return await run
     } finally {
+      pendingSet.delete(run)
+      if (pendingSet.size === 0 && pendingUpdatesByRoom.get(inputNorm) === pendingSet) {
+        pendingUpdatesByRoom.delete(inputNorm)
+      }
       if (updateQueues.get(inputNorm) === run) {
         updateQueues.delete(inputNorm)
       }
@@ -2295,6 +2308,13 @@ export function createLiveLoungeAdapter(
 
     const norm = normalizeApsisSessionId(input.sessionId)
     const startDeleteGen = roomDeleteGenByRoom.get(norm) ?? 0
+    // B3-P1-03: Wait for any in-flight instant-save updates on this room before dispatching the message.
+    while (true) {
+      const pending = pendingUpdatesByRoom.get(norm)
+      if (!pending || pending.size === 0) break
+      await Promise.all(Array.from(pending))
+      if (disposed || (roomDeleteGenByRoom.get(norm) ?? 0) !== startDeleteGen) return
+    }
     let currentRoom = stateBox
       .get()
       .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
@@ -2594,6 +2614,7 @@ export function createLiveLoungeAdapter(
       pendingHandshakeBackfillRooms.delete(norm)
       handshakeCompletedRooms.delete(norm)
       updateQueues.delete(norm)
+      pendingUpdatesByRoom.delete(norm)
       updateSeqByRoom.delete(norm)
       appliedUpdateSeqByRoom.delete(norm)
       roomDeleteGenByRoom.set(norm, (roomDeleteGenByRoom.get(norm) ?? 0) + 1)
@@ -2686,6 +2707,7 @@ export function createLiveLoungeAdapter(
       pendingHandshakeBackfillRooms.clear()
       handshakeCompletedRooms.clear()
       updateQueues.clear()
+      pendingUpdatesByRoom.clear()
       updateSeqByRoom.clear()
       appliedUpdateSeqByRoom.clear()
       roomDeleteGenByRoom.clear()
@@ -3410,7 +3432,7 @@ export function createMockLoungeAdapter(
       sessionId: id,
       groupId: `grp_mock${String(nextRoomSeq)}`,
       title: input.title?.trim() ?? '',
-      topic: input.topic?.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) ?? '',
+      topic: input.topic?.trim() ?? '',
       state: 'loaded',
       memberAgentIds: distinctIds,
       members: pickMembers(distinctIds),
@@ -3503,7 +3525,7 @@ export function createMockLoungeAdapter(
           title: input.title !== undefined ? input.title.trim() : room.title,
           topic:
             input.topic !== undefined
-              ? input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH)
+              ? input.topic.trim()
               : room.topic,
           memberAgentIds: nextMemberIds,
           members: pickMembers(nextMemberIds),

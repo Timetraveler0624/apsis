@@ -122,8 +122,8 @@ export function LoungeRelayBar({
         </span>
       </div>
 
-      <div className={css.trailingGroup}>
-        {queuedMembers.length > 0 && (
+      {queuedMembers.length > 0 && (
+        <div className={css.trailingGroup}>
           <div
             className={css.queueGroup}
             aria-label={t('lounge.status.queued', { names: queuedNamesLabel })}
@@ -144,22 +144,8 @@ export function LoungeRelayBar({
               )
             })}
           </div>
-        )}
-
-        <span
-          className={css.hopsBadge}
-          data-testid="lounge-relay-hops"
-          title={t('lounge.header.hopsTooltip', {
-            remaining: relay.remainingRelayHops,
-            max: room.maxRelayHops,
-          })}
-        >
-          {t('lounge.header.hopsBadge', {
-            remaining: relay.remainingRelayHops,
-            max: room.maxRelayHops,
-          })}
-        </span>
-      </div>
+        </div>
+      )}
     </div>
   )
 }

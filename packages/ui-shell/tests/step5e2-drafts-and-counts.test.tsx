@@ -1108,20 +1108,18 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
         dom.container.querySelector(`[data-testid="lounge-room-draft-${roomB.sessionId}"]`),
       ).not.toBeNull()
 
-      // Switch to Room B, open drawer, confirm delete -> Room B's persisted draft is cleaned up
+      // Switch to Room B, delete via room list action menu -> Room B's persisted draft is cleaned up
       await act(async () => {
         dom.container.querySelector(`[data-testid="lounge-room-item-${roomB.sessionId}"]`)!.click()
         await Promise.resolve()
       })
-      const settingsBtn =
-        dom.container.querySelector('[data-testid="lounge-header-members-btn"]') ??
-        dom.container.querySelector('[data-testid="lounge-header-settings-btn"]')
-      expect(settingsBtn).not.toBeNull()
+      const moreBtn = dom.container.querySelector(`[data-testid="lounge-room-more-${roomB.sessionId}"]`)
+      expect(moreBtn).not.toBeNull()
       await act(async () => {
-        settingsBtn!.click()
+        moreBtn!.click()
         await Promise.resolve()
       })
-      const deleteBtn = dom.doc.body.querySelector('[data-testid="lounge-drawer-delete-btn"]')
+      const deleteBtn = dom.doc.body.querySelector('[data-testid="lounge-room-action-delete"]')
       expect(deleteBtn).not.toBeNull()
       await act(async () => {
         deleteBtn!.click()

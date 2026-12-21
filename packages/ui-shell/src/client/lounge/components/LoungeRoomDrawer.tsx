@@ -7,6 +7,9 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MutableRefObject,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from 'react'
@@ -14,18 +17,11 @@ import { createPortal } from 'react-dom'
 import type { ShellTranslate } from '../../i18n.js'
 import { MemoryTextarea } from '../../memory-page/components/MemoryPageShared.js'
 import {
-  SettingsBadge,
-  SettingsButton,
   SettingsInput,
   SettingsSelect,
-  SettingsSlider,
 } from '../../settings/components/SettingsControls.js'
 import {
-  isRoomRelayActive,
-  LOUNGE_MAX_RELAY_HOPS,
-  LOUNGE_MAX_TOPIC_LENGTH,
   LOUNGE_MIN_MEMBERS,
-  LOUNGE_MIN_RELAY_HOPS,
   type ApsisUserPersonaRecordLike,
   type LoungeMember,
   type LoungeRoomSummary,
@@ -33,6 +29,7 @@ import {
   type LoungeRoutingMode,
 } from '../types.js'
 import {
+  cx,
   HideHumanIdentityField,
   isDefaultHumanPlaceholder,
   LoungeAvatarBadge,
@@ -47,40 +44,36 @@ export interface LoungeRoomDrawerProps {
   readonly open: boolean
   /** When true, renders flush inside the standard shell Rightbar without creating a body Portal or separate backdrop. */
   readonly embeddedInRightbar?: boolean
-  /** Incrementing signal from the host Rightbar (Esc / outside click) requesting close through dirty-state checks. */
-  readonly closeRequestSeq?: number
   readonly room: LoungeRoomSummary
   readonly availableProfiles: readonly LoungeMember[]
   readonly anchorRef?: RefObject<HTMLElement | null>
+  /** Optional ref populated with a synchronous flush callback so composer send can enqueue pending text edits first. */
+  readonly flushEditsRef?: MutableRefObject<(() => void) | null>
   readonly userPersonas?: readonly ApsisUserPersonaRecordLike[]
   readonly defaultUserPersonaId?: string | null
   readonly humanDisplayName?: string
   readonly saving?: boolean
   readonly savingHideHuman?: boolean
-  readonly compacting?: boolean
   readonly hasTopModalOpen?: boolean
   readonly initialHideIdentityModalOpen?: boolean
-  /** External prompt triggered when the user tries to switch rooms / start creating with unsaved changes. */
-  readonly externalDiscardPrompt?: boolean
-  readonly onDirtyChange?: (dirty: boolean) => void
-  readonly onConfirmExternalDiscard?: () => void
-  readonly onCancelExternalDiscard?: () => void
   readonly onClose: () => void
   readonly onSave: (input: LoungeRosterUpdateInput) => Promise<void>
   readonly onToggleHideHumanIdentity?: (nextChecked: boolean) => Promise<void>
-  readonly onRequestCompact: () => void
-  readonly onRequestDelete: () => void
+  readonly onMentionMember?: (member: LoungeMember) => void
   readonly onOpenUserPersonas?: () => void
   readonly t: ShellTranslate
 }
 
 const ROUTING_MODES: readonly LoungeRoutingMode[] = [
   'mention_and_judge',
-  'mention_only',
   'round_robin',
+  'mention_only',
 ]
 
 const MISSING_PERSONA_SENTINEL = '__apsis_missing_persona__'
+const TOPIC_AUTOSAVE_DEBOUNCE_MS = 650
+const SAVED_BADGE_DURATION_MS = 1600
+const DRAG_THRESHOLD_PX = 6
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 interface DrawerAnchorRect {
@@ -91,30 +84,97 @@ interface DrawerAnchorRect {
   readonly height: number
 }
 
+interface RosterDragState {
+  readonly agentId: string
+  readonly pointerId: number
+  readonly startY: number
+  readonly currentY: number
+  readonly active: boolean
+  readonly initialOrder: readonly string[]
+}
+
+interface FieldTracker<T> {
+  rev: number
+  inFlight: number
+  lastQueued: T | null
+}
+
+function createFieldTracker<T>(): FieldTracker<T> {
+  return { rev: 0, inFlight: 0, lastQueued: null }
+}
+
+function renderRoutingModeIcon(mode: LoungeRoutingMode): ReactNode {
+  switch (mode) {
+    case 'mention_and_judge':
+      return (
+        <svg
+          className={css.actionIconSvg}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 15a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h7" />
+          <path d="M18 3v4" />
+          <path d="M16 5h4" />
+        </svg>
+      )
+    case 'round_robin':
+      return (
+        <svg
+          className={css.actionIconSvg}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M7 8h10a2 2 0 0 1 2 2v7l-3-2H7a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2Z" />
+          <path d="M15 4H5a2 2 0 0 0-2 2v6" />
+        </svg>
+      )
+    case 'mention_only':
+      return (
+        <svg
+          className={css.actionIconSvg}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2Z" />
+          <path d="m9 10 2 2 4-4" />
+        </svg>
+      )
+  }
+}
+
 export function LoungeRoomDrawer({
   open,
   embeddedInRightbar = false,
-  closeRequestSeq = 0,
   room,
   availableProfiles,
   anchorRef,
+  flushEditsRef,
   userPersonas = [],
   defaultUserPersonaId = null,
   humanDisplayName,
   saving = false,
   savingHideHuman = false,
-  compacting = false,
   hasTopModalOpen = false,
   initialHideIdentityModalOpen = false,
-  externalDiscardPrompt = false,
-  onDirtyChange,
-  onConfirmExternalDiscard,
-  onCancelExternalDiscard,
   onClose,
   onSave,
   onToggleHideHumanIdentity,
-  onRequestCompact,
-  onRequestDelete,
+  onMentionMember,
   onOpenUserPersonas,
   t,
 }: LoungeRoomDrawerProps): ReactNode {
@@ -134,25 +194,232 @@ export function LoungeRoomDrawer({
 
   const [title, setTitle] = useState(room.title)
   const [topic, setTopic] = useState(room.topic)
+  const [scenarioExpanded, setScenarioExpanded] = useState(false)
   const [memberIds, setMemberIds] = useState<readonly string[]>(() => [...room.memberAgentIds])
   const [routingMode, setRoutingMode] = useState<LoungeRoutingMode>(room.routingMode)
-  const [maxRelayHops, setMaxRelayHops] = useState<number>(room.maxRelayHops)
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>(initialPersonaValue)
-  const [addCandidateId, setAddCandidateId] = useState('')
-  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false)
+  const [justSaved, setJustSaved] = useState(false)
+  const [dragState, setDragState] = useState<RosterDragState | null>(null)
   const [anchorRect, setAnchorRect] = useState<DrawerAnchorRect | null>(null)
   const [portalTheme, setPortalTheme] = useState<string>(() => resolveActiveApsisTheme(null))
 
   const panelRef = useRef<HTMLElement | null>(null)
+  const rosterRowRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const routingBtnRefs = useRef<Map<LoungeRoutingMode, HTMLButtonElement>>(new Map())
+  const mountedRef = useRef(true)
+  const topicDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const savedBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const titleRef = useRef(title)
+  titleRef.current = title
+  const topicRef = useRef(topic)
+  topicRef.current = topic
+  const memberIdsRef = useRef(memberIds)
+  memberIdsRef.current = memberIds
+  const routingModeRef = useRef(routingMode)
+  routingModeRef.current = routingMode
+  const selectedPersonaIdRef = useRef(selectedPersonaId)
+  selectedPersonaIdRef.current = selectedPersonaId
+  const roomRef = useRef(room)
+  roomRef.current = room
+  const initialPersonaValueRef = useRef(initialPersonaValue)
+  initialPersonaValueRef.current = initialPersonaValue
+
+  // Synchronous drag tracking refs (B3-P2-01) so first-crossing + immediate pointerup in the same tick still commits.
+  const dragStateRef = useRef<RosterDragState | null>(dragState)
+  const dragActiveRef = useRef(false)
+  const dragCaptureElRef = useRef<HTMLDivElement | null>(null)
+
+  // Per-field monotonic revision + in-flight trackers (B3-P1-01 & B3-P1-02):
+  // - Intermediate server receipts NEVER clobber newer optimistic local state while a field has in-flight writes.
+  // - Reverting a field back to the server value while an earlier edit is in flight STILL queues the revert.
+  // - Failed writes roll back ONLY if no newer edit has superseded them.
+  const fieldTrackersRef = useRef({
+    title: createFieldTracker<string>(),
+    topic: createFieldTracker<string>(),
+    members: createFieldTracker<string>(),
+    routing: createFieldTracker<LoungeRoutingMode>(),
+    persona: createFieldTracker<string>(),
+  })
+
   const prevServerRef = useRef({
     sessionId: room.sessionId,
     title: room.title,
     topic: room.topic,
     memberKey: room.memberAgentIds.join(','),
     routingMode: room.routingMode,
-    maxRelayHops: room.maxRelayHops,
     initialPersonaValue,
   })
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (topicDebounceRef.current !== null) {
+        clearTimeout(topicDebounceRef.current)
+        topicDebounceRef.current = null
+      }
+      if (savedBadgeTimerRef.current !== null) {
+        clearTimeout(savedBadgeTimerRef.current)
+        savedBadgeTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const flashSavedBadge = useCallback(() => {
+    if (!mountedRef.current) return
+    setJustSaved(true)
+    if (savedBadgeTimerRef.current !== null) {
+      clearTimeout(savedBadgeTimerRef.current)
+    }
+    savedBadgeTimerRef.current = setTimeout(() => {
+      savedBadgeTimerRef.current = null
+      if (mountedRef.current) {
+        setJustSaved(false)
+      }
+    }, SAVED_BADGE_DURATION_MS)
+  }, [])
+
+  const persistTrackedField = useCallback(
+    <T,>(
+      tracker: FieldTracker<T>,
+      nextCanonical: T,
+      serverCanonical: T,
+      patch: Omit<LoungeRosterUpdateInput, 'sessionId'>,
+      onRollback: () => void,
+      onSettledSuccess?: () => void,
+    ): void => {
+      const baseline =
+        tracker.inFlight > 0 && tracker.lastQueued !== null ? tracker.lastQueued : serverCanonical
+      if (nextCanonical === baseline) return
+
+      const targetSessionId = roomRef.current.sessionId
+      const myRev = ++tracker.rev
+      tracker.inFlight += 1
+      tracker.lastQueued = nextCanonical
+
+      void onSave({
+        sessionId: targetSessionId,
+        ...patch,
+      })
+        .then(() => {
+          tracker.inFlight = Math.max(0, tracker.inFlight - 1)
+          if (tracker.inFlight === 0) {
+            tracker.lastQueued = null
+          }
+          if (!mountedRef.current || roomRef.current.sessionId !== targetSessionId) return
+          flashSavedBadge()
+          if (tracker.inFlight === 0 && tracker.rev === myRev) {
+            onSettledSuccess?.()
+          }
+        })
+        .catch(() => {
+          tracker.inFlight = Math.max(0, tracker.inFlight - 1)
+          if (tracker.inFlight === 0) {
+            tracker.lastQueued = null
+          }
+          if (!mountedRef.current || roomRef.current.sessionId !== targetSessionId) return
+          if (tracker.rev === myRev) {
+            onRollback()
+          }
+        })
+    },
+    [onSave, flashSavedBadge],
+  )
+
+  const commitTitleIfChanged = useCallback(
+    (rawTitle?: string) => {
+      const next = (rawTitle ?? titleRef.current).trim()
+      persistTrackedField(
+        fieldTrackersRef.current.title,
+        next,
+        roomRef.current.title.trim(),
+        { title: next },
+        () => {
+          titleRef.current = roomRef.current.title
+          setTitle(roomRef.current.title)
+        },
+        () => {
+          if (titleRef.current.trim() === next && roomRef.current.title !== titleRef.current) {
+            titleRef.current = roomRef.current.title
+            setTitle(roomRef.current.title)
+          }
+        },
+      )
+    },
+    [persistTrackedField],
+  )
+
+  const clearTopicDebounce = useCallback(() => {
+    if (topicDebounceRef.current !== null) {
+      clearTimeout(topicDebounceRef.current)
+      topicDebounceRef.current = null
+    }
+  }, [])
+
+  const commitTopicIfChanged = useCallback(
+    (rawTopic?: string) => {
+      clearTopicDebounce()
+      const next = (rawTopic ?? topicRef.current).trim()
+      persistTrackedField(
+        fieldTrackersRef.current.topic,
+        next,
+        roomRef.current.topic.trim(),
+        { topic: next },
+        () => {
+          topicRef.current = roomRef.current.topic
+          setTopic(roomRef.current.topic)
+        },
+        () => {
+          if (topicRef.current.trim() === next && roomRef.current.topic !== topicRef.current) {
+            topicRef.current = roomRef.current.topic
+            setTopic(roomRef.current.topic)
+          }
+        },
+      )
+    },
+    [clearTopicDebounce, persistTrackedField],
+  )
+
+  const flushPendingTextEdits = useCallback(() => {
+    commitTitleIfChanged()
+    commitTopicIfChanged()
+  }, [commitTitleIfChanged, commitTopicIfChanged])
+
+  const flushPendingTextEditsRef = useRef(flushPendingTextEdits)
+  flushPendingTextEditsRef.current = flushPendingTextEdits
+
+  // Expose synchronous flush handle to ApsisLoungePage so sending a message flushes pending text edits first (B3-P1-03).
+  useEffect(() => {
+    if (!flushEditsRef) return
+    if (!open) {
+      flushEditsRef.current = null
+      return
+    }
+    const flush = (): void => {
+      flushPendingTextEditsRef.current()
+    }
+    flushEditsRef.current = flush
+    return () => {
+      if (flushEditsRef.current === flush) {
+        flushEditsRef.current = null
+      }
+    }
+  }, [flushEditsRef, open])
+
+  // Flush any unblurred title / debounced scenario text cleanly if the drawer closes or unmounts.
+  const prevOpenRef = useRef(open)
+  useEffect(() => {
+    if (prevOpenRef.current && !open) {
+      flushPendingTextEditsRef.current()
+    }
+    prevOpenRef.current = open
+  }, [open])
+
+  useEffect(() => {
+    return () => {
+      flushPendingTextEditsRef.current()
+    }
+  }, [])
 
   const computeAnchorRect = useCallback((): DrawerAnchorRect => {
     const vw =
@@ -205,44 +472,72 @@ export function LoungeRoomDrawer({
   const titleId = useId()
   const nameInputId = useId()
   const topicInputId = useId()
-  const routingId = useId()
-  const hopsId = useId()
+  const routingGroupId = useId()
   const userPersonaSelectId = useId()
   const addSelectId = useId()
 
-  // B-P1-02: Field-level merge on same-room server updates — only sync fields the user has NOT dirtied locally,
-  // so external updates (e.g. sidebar rename, SSE roster_updated, late userPersonas) never clobber unsaved edits.
-  // Full room switches reset all fields cleanly (and ApsisLoungePage also keys this drawer by room.sessionId).
+  // Sync incoming server updates field-by-field while preserving active local text edits and in-flight optimistic states.
   const nextMemberKey = room.memberAgentIds.join(',')
   useEffect(() => {
     const prev = prevServerRef.current
+    const trackers = fieldTrackersRef.current
     if (prev.sessionId !== room.sessionId) {
+      clearTopicDebounce()
+      trackers.title = createFieldTracker<string>()
+      trackers.topic = createFieldTracker<string>()
+      trackers.members = createFieldTracker<string>()
+      trackers.routing = createFieldTracker<LoungeRoutingMode>()
+      trackers.persona = createFieldTracker<string>()
+      dragStateRef.current = null
+      dragActiveRef.current = false
+      dragCaptureElRef.current = null
       setTitle(room.title)
+      titleRef.current = room.title
       setTopic(room.topic)
-      setMemberIds([...room.memberAgentIds])
+      topicRef.current = room.topic
+      setScenarioExpanded(false)
+      const nextIds = [...room.memberAgentIds]
+      memberIdsRef.current = nextIds
+      setMemberIds(nextIds)
+      routingModeRef.current = room.routingMode
       setRoutingMode(room.routingMode)
-      setMaxRelayHops(room.maxRelayHops)
+      selectedPersonaIdRef.current = initialPersonaValue
       setSelectedPersonaId(initialPersonaValue)
-      setAddCandidateId('')
-      setConfirmDiscardOpen(false)
+      setDragState(null)
     } else {
-      if (prev.title !== room.title) {
-        setTitle(curr => (curr.trim() === prev.title.trim() ? room.title : curr))
+      if (prev.title !== room.title && trackers.title.inFlight === 0) {
+        setTitle(curr => {
+          const next = curr.trim() === prev.title.trim() ? room.title : curr
+          titleRef.current = next
+          return next
+        })
       }
-      if (prev.topic !== room.topic) {
-        setTopic(curr => (curr.trim() === prev.topic.trim() ? room.topic : curr))
+      if (prev.topic !== room.topic && trackers.topic.inFlight === 0) {
+        setTopic(curr => {
+          const next = curr.trim() === prev.topic.trim() ? room.topic : curr
+          topicRef.current = next
+          return next
+        })
       }
-      if (prev.memberKey !== nextMemberKey) {
-        setMemberIds(curr => (curr.join(',') === prev.memberKey ? [...room.memberAgentIds] : curr))
+      if (prev.memberKey !== nextMemberKey && trackers.members.inFlight === 0) {
+        // External roster change arrived: cancel any active drag so stale initialOrder can never overwrite it.
+        if (dragStateRef.current) {
+          dragStateRef.current = null
+          dragActiveRef.current = false
+          dragCaptureElRef.current = null
+          setDragState(null)
+        }
+        const nextIds = [...room.memberAgentIds]
+        memberIdsRef.current = nextIds
+        setMemberIds(nextIds)
       }
-      if (prev.routingMode !== room.routingMode) {
-        setRoutingMode(curr => (curr === prev.routingMode ? room.routingMode : curr))
+      if (prev.routingMode !== room.routingMode && trackers.routing.inFlight === 0) {
+        routingModeRef.current = room.routingMode
+        setRoutingMode(room.routingMode)
       }
-      if (prev.maxRelayHops !== room.maxRelayHops) {
-        setMaxRelayHops(curr => (curr === prev.maxRelayHops ? room.maxRelayHops : curr))
-      }
-      if (prev.initialPersonaValue !== initialPersonaValue) {
-        setSelectedPersonaId(curr => (curr === prev.initialPersonaValue ? initialPersonaValue : curr))
+      if (prev.initialPersonaValue !== initialPersonaValue && trackers.persona.inFlight === 0) {
+        selectedPersonaIdRef.current = initialPersonaValue
+        setSelectedPersonaId(initialPersonaValue)
       }
     }
     prevServerRef.current = {
@@ -251,7 +546,6 @@ export function LoungeRoomDrawer({
       topic: room.topic,
       memberKey: nextMemberKey,
       routingMode: room.routingMode,
-      maxRelayHops: room.maxRelayHops,
       initialPersonaValue,
     }
   }, [
@@ -261,92 +555,23 @@ export function LoungeRoomDrawer({
     nextMemberKey,
     room.memberAgentIds,
     room.routingMode,
-    room.maxRelayHops,
     initialPersonaValue,
+    clearTopicDebounce,
   ])
 
-  const userPersonaChanged = selectedPersonaId !== initialPersonaValue
-
-  const isDirty = useMemo(() => {
-    if (title.trim() !== room.title.trim()) return true
-    if (topic.trim() !== room.topic.trim()) return true
-    if (routingMode !== room.routingMode) return true
-    if (maxRelayHops !== room.maxRelayHops) return true
-    if (userPersonaChanged) return true
-    if (memberIds.length !== room.memberAgentIds.length) return true
-    return memberIds.some((id, idx) => id !== room.memberAgentIds[idx])
-  }, [title, topic, routingMode, maxRelayHops, userPersonaChanged, memberIds, room])
-
-  useEffect(() => {
-    onDirtyChange?.(open && isDirty)
-  }, [open, isDirty, onDirtyChange])
-
-  useEffect(() => {
-    if (!isDirty) {
-      setConfirmDiscardOpen(false)
-      // B-P3-02: Returning to clean (via Save or Reset) also clears any pending external discard prompt.
-      if (externalDiscardPrompt) {
-        onCancelExternalDiscard?.()
-      }
-    }
-  }, [isDirty, externalDiscardPrompt, onCancelExternalDiscard])
-
-  const resetDraft = useCallback(() => {
-    setTitle(room.title)
-    setTopic(room.topic)
-    setMemberIds([...room.memberAgentIds])
-    setRoutingMode(room.routingMode)
-    setMaxRelayHops(room.maxRelayHops)
-    setSelectedPersonaId(initialPersonaValue)
-    setAddCandidateId('')
-    setConfirmDiscardOpen(false)
-    if (externalDiscardPrompt) {
-      onCancelExternalDiscard?.()
-    }
-  }, [room, initialPersonaValue, externalDiscardPrompt, onCancelExternalDiscard])
-
   const requestClose = useCallback(() => {
-    if (isDirty) {
-      setConfirmDiscardOpen(true)
-      return
-    }
-    setConfirmDiscardOpen(false)
+    flushPendingTextEditsRef.current()
     onClose()
-  }, [isDirty, onClose])
+  }, [onClose])
 
   const requestCloseRef = useRef(requestClose)
   requestCloseRef.current = requestClose
-  const discardPromptVisible = confirmDiscardOpen || externalDiscardPrompt
-  const discardPromptVisibleRef = useRef(discardPromptVisible)
-  discardPromptVisibleRef.current = discardPromptVisible
 
-  const cancelDiscardPrompt = useCallback(() => {
-    setConfirmDiscardOpen(false)
-    onCancelExternalDiscard?.()
-  }, [onCancelExternalDiscard])
-
-  const cancelDiscardPromptRef = useRef(cancelDiscardPrompt)
-  cancelDiscardPromptRef.current = cancelDiscardPrompt
-
-  // Sync external close requests (from standard shell Rightbar outside-click / Esc).
-  const lastCloseReqSeqRef = useRef(closeRequestSeq)
-  useEffect(() => {
-    if (closeRequestSeq <= 0 || closeRequestSeq === lastCloseReqSeqRef.current) return
-    lastCloseReqSeqRef.current = closeRequestSeq
-    if (!open || hasTopModalOpen) return
-    if (discardPromptVisibleRef.current) {
-      cancelDiscardPromptRef.current()
-    } else {
-      requestCloseRef.current()
-    }
-  }, [closeRequestSeq, open, hasTopModalOpen])
-
-  // Escape key closes inline discard prompt first, otherwise requests drawer close cleanly unless a modal/tooltip sits above.
-  // When `embeddedInRightbar` is true, the shell host owns the single global Escape listener (P2-02) so Escape never fires twice.
+  // Standalone (non-Rightbar) Escape listener.
+  // When `embeddedInRightbar` is true, the shell host owns the single global Escape listener.
   useEffect(() => {
     if (!open || embeddedInRightbar || hasTopModalOpen) return
     const handleKeyDown = (event: KeyboardEvent): void => {
-      // R2-P3-01: Respect CJK IME composition state before intercepting Escape.
       const kev = event as KeyboardEvent & { readonly keyCode?: number }
       if (kev.isComposing || kev.keyCode === 229) return
       if (event.key === 'Escape') {
@@ -358,11 +583,7 @@ export function LoungeRoomDrawer({
           if (activeOverlay) return
         }
         event.stopPropagation()
-        if (discardPromptVisibleRef.current) {
-          cancelDiscardPromptRef.current()
-        } else {
-          requestCloseRef.current()
-        }
+        requestCloseRef.current()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -371,8 +592,7 @@ export function LoungeRoomDrawer({
     }
   }, [open, embeddedInRightbar, hasTopModalOpen])
 
-  // Standalone (non-Rightbar) click-outside-anywhere dismissal: clicking ANY region outside the settings panel
-  // (other than the gear toggle button or open modals/tooltips/menus) closes the drawer.
+  // Standalone (non-Rightbar) click-outside-anywhere dismissal.
   useEffect(() => {
     if (!open || embeddedInRightbar || hasTopModalOpen || typeof document === 'undefined') return
     const onPointerDown = (event: PointerEvent): void => {
@@ -407,31 +627,368 @@ export function LoungeRoomDrawer({
     [availableProfiles, memberIds],
   )
 
-  const handleMoveMember = useCallback((index: number, delta: -1 | 1) => {
-    setMemberIds(prev => {
+  const commitRosterOrder = useCallback(
+    (nextOrder: readonly string[]) => {
+      const nextKey = nextOrder.join(',')
+      memberIdsRef.current = [...nextOrder]
+      setMemberIds([...nextOrder])
+      persistTrackedField(
+        fieldTrackersRef.current.members,
+        nextKey,
+        roomRef.current.memberAgentIds.join(','),
+        { memberAgentIds: [...nextOrder] },
+        () => {
+          const rollback = [...roomRef.current.memberAgentIds]
+          memberIdsRef.current = rollback
+          setMemberIds(rollback)
+        },
+        () => {
+          const synced = [...roomRef.current.memberAgentIds]
+          memberIdsRef.current = synced
+          setMemberIds(synced)
+        },
+      )
+    },
+    [persistTrackedField],
+  )
+
+  const handleRemoveMember = useCallback(
+    (agentId: string) => {
+      const prev = memberIdsRef.current
+      if (prev.length <= LOUNGE_MIN_MEMBERS) return
+      const next = prev.filter(id => id !== agentId)
+      if (next.length === prev.length) return
+      commitRosterOrder(next)
+    },
+    [commitRosterOrder],
+  )
+
+  const handleAddMemberImmediate = useCallback(
+    (agentId: string) => {
+      const target = agentId.trim()
+      if (!target) return
+      const prev = memberIdsRef.current
+      if (prev.includes(target)) return
+      commitRosterOrder([...prev, target])
+    },
+    [commitRosterOrder],
+  )
+
+  const handleKeyboardReorderMember = useCallback(
+    (index: number, delta: -1 | 1) => {
+      const prev = memberIdsRef.current
       const target = index + delta
-      if (target < 0 || target >= prev.length) return prev
+      if (target < 0 || target >= prev.length) return
       const next = [...prev]
       const temp = next[index]!
       next[index] = next[target]!
       next[target] = temp
+      commitRosterOrder(next)
+    },
+    [commitRosterOrder],
+  )
+
+  const computeReorderedListForPointerY = useCallback(
+    (agentId: string, clientY: number): readonly string[] | null => {
+      const order = memberIdsRef.current
+      const dragIdx = order.indexOf(agentId)
+      if (dragIdx < 0) return null
+      let targetIdx = dragIdx
+      for (let i = 0; i < order.length; i += 1) {
+        if (i === dragIdx) continue
+        const rowEl = rosterRowRefs.current.get(order[i]!)
+        if (!rowEl || typeof rowEl.getBoundingClientRect !== 'function') continue
+        const rect = rowEl.getBoundingClientRect()
+        const midY = rect.top + rect.height / 2
+        if (i < dragIdx && clientY < midY) {
+          targetIdx = Math.min(targetIdx, i)
+        } else if (i > dragIdx && clientY > midY) {
+          targetIdx = Math.max(targetIdx, i)
+        }
+      }
+      if (targetIdx === dragIdx) return null
+      const next = [...order]
+      const [moved] = next.splice(dragIdx, 1)
+      next.splice(targetIdx, 0, moved!)
       return next
-    })
+    },
+    [],
+  )
+
+  const handleRosterPointerDown = useCallback(
+    (agentId: string, event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0 || memberIdsRef.current.length < 2) return
+      const target = event.target as HTMLElement | null
+      if (target && typeof target.closest === 'function' && target.closest('button')) {
+        return
+      }
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      dragCaptureElRef.current = event.currentTarget
+      dragActiveRef.current = false
+      const initial: RosterDragState = {
+        agentId,
+        pointerId: event.pointerId,
+        startY: event.clientY,
+        currentY: event.clientY,
+        active: false,
+        initialOrder: [...memberIdsRef.current],
+      }
+      dragStateRef.current = initial
+      setDragState(initial)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (!dragState) return
+
+    const clearDrag = (): void => {
+      const captureEl = dragCaptureElRef.current
+      const current = dragStateRef.current
+      if (captureEl && current) {
+        try {
+          if (captureEl.hasPointerCapture?.(current.pointerId)) {
+            captureEl.releasePointerCapture?.(current.pointerId)
+          }
+        } catch {
+          // Ignore release failures on detached nodes.
+        }
+      }
+      dragCaptureElRef.current = null
+      dragStateRef.current = null
+      dragActiveRef.current = false
+      setDragState(null)
+    }
+
+    const cancelDrag = (): void => {
+      const current = dragStateRef.current
+      if (!current) return
+      const wasActive = dragActiveRef.current
+      const initialOrder = current.initialOrder
+      clearDrag()
+      if (wasActive) {
+        memberIdsRef.current = [...initialOrder]
+        setMemberIds([...initialOrder])
+      }
+    }
+
+    const handlePointerMove = (event: PointerEvent): void => {
+      const current = dragStateRef.current
+      if (!current || event.pointerId !== current.pointerId) return
+      // Cancel cleanly if primary mouse button was released outside window.
+      if (typeof event.buttons === 'number' && event.buttons === 0 && event.pointerType === 'mouse') {
+        cancelDrag()
+        return
+      }
+      const deltaY = event.clientY - current.startY
+      const isNowActive = dragActiveRef.current || Math.abs(deltaY) >= DRAG_THRESHOLD_PX
+      if (!isNowActive) return
+      dragActiveRef.current = true
+
+      const reordered = computeReorderedListForPointerY(current.agentId, event.clientY)
+      if (reordered) {
+        memberIdsRef.current = reordered
+        setMemberIds(reordered)
+        const nextDrag: RosterDragState = {
+          ...current,
+          active: true,
+          startY: event.clientY,
+          currentY: event.clientY,
+        }
+        dragStateRef.current = nextDrag
+        setDragState(nextDrag)
+        return
+      }
+
+      const nextDrag: RosterDragState = {
+        ...current,
+        active: true,
+        currentY: event.clientY,
+      }
+      dragStateRef.current = nextDrag
+      setDragState(nextDrag)
+    }
+
+    const handlePointerUp = (event: PointerEvent): void => {
+      const current = dragStateRef.current
+      if (!current || event.pointerId !== current.pointerId) return
+      const wasActive = dragActiveRef.current
+      if (wasActive && typeof event.clientY === 'number') {
+        const finalMove = computeReorderedListForPointerY(current.agentId, event.clientY)
+        if (finalMove) {
+          memberIdsRef.current = finalMove
+          setMemberIds(finalMove)
+        }
+      }
+      const finalOrder = [...memberIdsRef.current]
+      const initialKey = current.initialOrder.join(',')
+      clearDrag()
+      if (wasActive && finalOrder.join(',') !== initialKey) {
+        commitRosterOrder(finalOrder)
+      }
+    }
+
+    const handlePointerCancel = (event: PointerEvent): void => {
+      const current = dragStateRef.current
+      if (!current || event.pointerId !== current.pointerId) return
+      cancelDrag()
+    }
+
+    const handleLostPointerCapture = (event: PointerEvent): void => {
+      const current = dragStateRef.current
+      if (!current || event.pointerId !== current.pointerId) return
+      cancelDrag()
+    }
+
+    const captureEl = dragCaptureElRef.current
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', handlePointerUp)
+    window.addEventListener('pointercancel', handlePointerCancel)
+    window.addEventListener('blur', cancelDrag)
+    captureEl?.addEventListener('lostpointercapture', handleLostPointerCapture)
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', handlePointerUp)
+      window.removeEventListener('pointercancel', handlePointerCancel)
+      window.removeEventListener('blur', cancelDrag)
+      captureEl?.removeEventListener('lostpointercapture', handleLostPointerCapture)
+    }
+  }, [Boolean(dragState), computeReorderedListForPointerY, commitRosterOrder])
+
+  const handleSelectRoutingMode = useCallback(
+    (nextMode: LoungeRoutingMode) => {
+      if (nextMode === routingModeRef.current) return
+      routingModeRef.current = nextMode
+      setRoutingMode(nextMode)
+      persistTrackedField(
+        fieldTrackersRef.current.routing,
+        nextMode,
+        roomRef.current.routingMode,
+        { routingMode: nextMode },
+        () => {
+          routingModeRef.current = roomRef.current.routingMode
+          setRoutingMode(roomRef.current.routingMode)
+        },
+        () => {
+          routingModeRef.current = roomRef.current.routingMode
+          setRoutingMode(roomRef.current.routingMode)
+        },
+      )
+    },
+    [persistTrackedField],
+  )
+
+  const handleRoutingKeyDown = useCallback(
+    (currentIndex: number, event: ReactKeyboardEvent<HTMLButtonElement>) => {
+      let nextIdx = currentIndex
+      if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+        nextIdx = (currentIndex + 1) % ROUTING_MODES.length
+      } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+        nextIdx = (currentIndex - 1 + ROUTING_MODES.length) % ROUTING_MODES.length
+      } else {
+        return
+      }
+      event.preventDefault()
+      const nextMode = ROUTING_MODES[nextIdx]!
+      handleSelectRoutingMode(nextMode)
+      routingBtnRefs.current.get(nextMode)?.focus()
+    },
+    [handleSelectRoutingMode],
+  )
+
+  const handleSelectUserPersona = useCallback(
+    (nextPersonaId: string) => {
+      if (
+        nextPersonaId === selectedPersonaIdRef.current ||
+        nextPersonaId === MISSING_PERSONA_SENTINEL
+      ) {
+        return
+      }
+      selectedPersonaIdRef.current = nextPersonaId
+      setSelectedPersonaId(nextPersonaId)
+      persistTrackedField(
+        fieldTrackersRef.current.persona,
+        nextPersonaId,
+        initialPersonaValueRef.current,
+        { userPersonaId: nextPersonaId || null },
+        () => {
+          selectedPersonaIdRef.current = initialPersonaValueRef.current
+          setSelectedPersonaId(initialPersonaValueRef.current)
+        },
+        () => {
+          selectedPersonaIdRef.current = initialPersonaValueRef.current
+          setSelectedPersonaId(initialPersonaValueRef.current)
+        },
+      )
+    },
+    [persistTrackedField],
+  )
+
+  const handleTopicChange = useCallback(
+    (nextValue: string) => {
+      topicRef.current = nextValue
+      setTopic(nextValue)
+      clearTopicDebounce()
+      topicDebounceRef.current = setTimeout(() => {
+        topicDebounceRef.current = null
+        commitTopicIfChanged(nextValue)
+      }, TOPIC_AUTOSAVE_DEBOUNCE_MS)
+    },
+    [clearTopicDebounce, commitTopicIfChanged],
+  )
+
+  const handleExpandScenario = useCallback(() => {
+    setScenarioExpanded(true)
+    const focusTextarea = () => {
+      const el = panelRef.current?.querySelector<HTMLTextAreaElement>(
+        '[data-testid="lounge-drawer-topic-input"]',
+      )
+      if (!el) return
+      el.focus()
+      if (typeof el.setSelectionRange === 'function') {
+        const len = el.value.length
+        el.setSelectionRange(len, len)
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(focusTextarea)
+    } else {
+      focusTextarea()
+    }
   }, [])
 
-  const handleRemoveMember = useCallback((agentId: string) => {
-    setMemberIds(prev => {
-      if (prev.length <= LOUNGE_MIN_MEMBERS) return prev
-      return prev.filter(id => id !== agentId)
-    })
-  }, [])
+  const handleCollapseScenario = useCallback(() => {
+    commitTopicIfChanged()
+    setScenarioExpanded(false)
+  }, [commitTopicIfChanged])
 
-  const handleAddMember = useCallback(() => {
-    const target = addCandidateId.trim()
-    if (!target) return
-    setMemberIds(prev => (prev.includes(target) ? prev : [...prev, target]))
-    setAddCandidateId('')
-  }, [addCandidateId])
+  const handleTitleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLInputElement>) => {
+      const nativeEv = event.nativeEvent as KeyboardEvent & { readonly keyCode?: number }
+      if (nativeEv.isComposing || nativeEv.keyCode === 229) return
+      if (event.key === 'Enter') {
+        event.preventDefault()
+        commitTitleIfChanged(event.currentTarget.value)
+        event.currentTarget.blur()
+      }
+    },
+    [commitTitleIfChanged],
+  )
+
+  const handleToggleHideHuman = useCallback(
+    (nextChecked: boolean) => {
+      if (savingHideHuman) return
+      if (onToggleHideHumanIdentity) {
+        void onToggleHideHumanIdentity(nextChecked)
+        return
+      }
+      void onSave({
+        sessionId: roomRef.current.sessionId,
+        hideHumanIdentity: nextChecked,
+      })
+    },
+    [savingHideHuman, onToggleHideHumanIdentity, onSave],
+  )
 
   const defaultPersona = useMemo(
     () =>
@@ -448,88 +1005,6 @@ export function LoungeRoomDrawer({
     : !isDefaultHumanPlaceholder(humanDisplayName)
       ? humanDisplayName!.trim()
       : t('lounge.stream.youLabel')
-
-  // B-P1-01: Keep footer Save and instant hideHumanIdentity mutually exclusive while either request is in flight.
-  const savingAny = saving || savingHideHuman
-  const canSave = isDirty && memberIds.length >= LOUNGE_MIN_MEMBERS && !savingAny
-  const relayActive = isRoomRelayActive(room.relay)
-
-  // R2-P1-01: Send a minimal diff patch containing ONLY fields that actually changed relative to `room`,
-  // so saving e.g. `topic` never overwrites an untouched field concurrently updated elsewhere (such as sidebar rename).
-  const handleSave = useCallback(async () => {
-    if (!canSave) return
-    const trimmedTitle = title.trim()
-    const trimmedTopic = topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH)
-    const titleChanged = trimmedTitle !== room.title.trim()
-    const topicChanged = trimmedTopic !== room.topic.trim()
-    const membersChanged =
-      memberIds.length !== room.memberAgentIds.length ||
-      memberIds.some((id, idx) => id !== room.memberAgentIds[idx])
-    const routingChanged = routingMode !== room.routingMode
-    const maxRelayHopsChanged = maxRelayHops !== room.maxRelayHops
-    const personaPatchNeeded = userPersonaChanged && selectedPersonaId !== MISSING_PERSONA_SENTINEL
-
-    if (
-      !titleChanged &&
-      !topicChanged &&
-      !membersChanged &&
-      !routingChanged &&
-      !maxRelayHopsChanged &&
-      !personaPatchNeeded
-    ) {
-      return
-    }
-
-    await onSave({
-      sessionId: room.sessionId,
-      ...(titleChanged ? { title: trimmedTitle } : {}),
-      ...(topicChanged ? { topic: trimmedTopic } : {}),
-      ...(membersChanged ? { memberAgentIds: [...memberIds] } : {}),
-      ...(routingChanged ? { routingMode } : {}),
-      ...(maxRelayHopsChanged ? { maxRelayHops } : {}),
-      ...(personaPatchNeeded ? { userPersonaId: selectedPersonaId || null } : {}),
-    })
-  }, [
-    canSave,
-    onSave,
-    room.sessionId,
-    room.title,
-    room.topic,
-    room.memberAgentIds,
-    room.routingMode,
-    room.maxRelayHops,
-    title,
-    topic,
-    memberIds,
-    routingMode,
-    maxRelayHops,
-    userPersonaChanged,
-    selectedPersonaId,
-  ])
-
-  const handleToggleHideHuman = useCallback(
-    (nextChecked: boolean) => {
-      if (savingAny) return
-      if (onToggleHideHumanIdentity) {
-        void onToggleHideHumanIdentity(nextChecked)
-        return
-      }
-      void onSave({
-        sessionId: room.sessionId,
-        hideHumanIdentity: nextChecked,
-      })
-    },
-    [savingAny, onToggleHideHumanIdentity, onSave, room.sessionId],
-  )
-
-  const handleConfirmDiscard = useCallback(() => {
-    resetDraft()
-    if (externalDiscardPrompt && onConfirmExternalDiscard) {
-      onConfirmExternalDiscard()
-    } else {
-      onClose()
-    }
-  }, [resetDraft, externalDiscardPrompt, onConfirmExternalDiscard, onClose])
 
   const resolvedPortalTheme = open
     ? resolveActiveApsisTheme(anchorRef?.current ?? null) || portalTheme
@@ -560,6 +1035,14 @@ export function LoungeRoomDrawer({
 
   if (!open) return null
 
+  const trimmedTopic = topic.trim()
+  const statusText =
+    saving || savingHideHuman
+      ? t('lounge.common.saving')
+      : justSaved
+        ? t('lounge.drawer.savedNotice')
+        : null
+
   const drawerPanel = (
     <aside
       ref={panelRef}
@@ -571,374 +1054,356 @@ export function LoungeRoomDrawer({
       data-apsis-lounge-portal={!embeddedInRightbar && canPortal ? 'true' : undefined}
       data-apsis-rightbar-content={embeddedInRightbar ? 'true' : undefined}
       data-apsis-lounge-drawer="true"
-      data-dirty={isDirty ? 'true' : 'false'}
       data-testid="lounge-room-drawer"
     >
       <header className={css.drawerHeader}>
         <h3 id={titleId} className={css.drawerTitle}>
           {t('lounge.drawer.title')}
         </h3>
+        {statusText && (
+          <span className={css.saveStatus} role="status" data-testid="lounge-drawer-save-status">
+            {statusText}
+          </span>
+        )}
       </header>
 
-        <div className={css.drawerBody}>
-          {/* 1. Basic Info */}
-          <section className={css.section}>
-            <h4 className={css.sectionTitle}>{t('lounge.drawer.detailsSection')}</h4>
+      <div className={css.drawerBody}>
+        {/* 1. Basic Info */}
+        <section className={css.section}>
+          <h4 className={css.sectionTitle}>{t('lounge.drawer.detailsSection')}</h4>
 
-            <div className={css.field}>
-              <label htmlFor={nameInputId} className={css.fieldLabel}>
-                {t('lounge.drawer.nameLabel')}
+          <div className={css.field}>
+            <label htmlFor={nameInputId} className={css.fieldLabel}>
+              {t('lounge.drawer.nameLabel')}
+            </label>
+            <SettingsInput
+              id={nameInputId}
+              value={title}
+              placeholder={t('lounge.common.untitledRoom')}
+              data-testid="lounge-drawer-title-input"
+              onChange={event => {
+                titleRef.current = event.target.value
+                setTitle(event.target.value)
+              }}
+              onBlur={() => commitTitleIfChanged()}
+              onKeyDown={handleTitleKeyDown}
+            />
+          </div>
+
+          <div className={css.field}>
+            <div className={css.fieldLabelRow}>
+              <label htmlFor={topicInputId} className={css.fieldLabel}>
+                {t('lounge.drawer.topicLabel')}
               </label>
-              <SettingsInput
-                id={nameInputId}
-                value={title}
-                disabled={saving}
-                placeholder={t('lounge.common.untitledRoom')}
-                data-testid="lounge-drawer-title-input"
-                onChange={event => setTitle(event.target.value)}
-              />
-            </div>
-
-            <div className={css.field}>
-              <div className={css.fieldLabelRow}>
-                <label htmlFor={topicInputId} className={css.fieldLabel}>
-                  {t('lounge.drawer.topicLabel')}
-                </label>
-                <span className={css.charCount}>
-                  {topic.length}/{LOUNGE_MAX_TOPIC_LENGTH}
-                </span>
-              </div>
-              <MemoryTextarea
-                id={topicInputId}
-                rows={2}
-                maxLength={LOUNGE_MAX_TOPIC_LENGTH}
-                value={topic}
-                disabled={saving}
-                placeholder={t('lounge.drawer.topicEmpty')}
-                data-testid="lounge-drawer-topic-input"
-                onChange={event => setTopic(event.target.value)}
-              />
-            </div>
-          </section>
-
-          {/* 2. Member Roster */}
-          <section className={css.section}>
-            <div className={css.sectionHeaderRow}>
-              <h4 className={css.sectionTitle}>{t('lounge.drawer.rosterSection')}</h4>
-              <LoungeHelpTip text={t('lounge.drawer.rosterHint')} />
-            </div>
-
-            <div className={css.rosterList} data-testid="lounge-drawer-roster-list">
-              {memberIds.map((agentId, idx) => {
-                const member = profileById.get(agentId)
-                const displayName = member?.displayName ?? agentId
-                const atMin = memberIds.length <= LOUNGE_MIN_MEMBERS
-
-                return (
-                  <div
-                    key={agentId}
-                    className={css.rosterRow}
-                    data-testid={`lounge-drawer-member-${agentId}`}
-                  >
-                    <LoungeAvatarBadge
-                      displayName={displayName}
-                      avatar={member?.avatar}
-                      accentColor={member?.accentColor}
-                    />
-                    <div className={css.rosterMeta}>
-                      <span className={css.rosterName}>{displayName}</span>
-                      <span className={css.rosterSlug}>@{agentId}</span>
-                    </div>
-                    <div className={css.rosterActions}>
-                      <button
-                        type="button"
-                        className={css.iconActionBtn}
-                        disabled={saving || idx === 0}
-                        aria-label={t('lounge.drawer.rosterMoveUp')}
-                        title={t('lounge.drawer.rosterMoveUp')}
-                        onClick={() => handleMoveMember(idx, -1)}
-                      >
-                        ↑
-                      </button>
-                      <button
-                        type="button"
-                        className={css.iconActionBtn}
-                        disabled={saving || idx === memberIds.length - 1}
-                        aria-label={t('lounge.drawer.rosterMoveDown')}
-                        title={t('lounge.drawer.rosterMoveDown')}
-                        onClick={() => handleMoveMember(idx, 1)}
-                      >
-                        ↓
-                      </button>
-                      <button
-                        type="button"
-                        className={css.iconActionBtn}
-                        disabled={saving || atMin}
-                        aria-label={t('lounge.drawer.rosterRemove')}
-                        title={
-                          atMin
-                            ? t('lounge.drawer.rosterMinGuard')
-                            : t('lounge.drawer.rosterRemove')
-                        }
-                        data-testid={`lounge-drawer-remove-${agentId}`}
-                        onClick={() => handleRemoveMember(agentId)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-
-            {addableProfiles.length > 0 ? (
-              <div className={css.addMemberRow}>
-                <SettingsSelect
-                  id={addSelectId}
-                  value={addCandidateId}
-                  disabled={saving}
-                  aria-label={t('lounge.drawer.rosterAdd')}
-                  data-testid="lounge-drawer-add-select"
-                  onChange={event => setAddCandidateId(event.target.value)}
+              {scenarioExpanded && (
+                <button
+                  type="button"
+                  className={css.scenarioCollapseBtn}
+                  data-testid="lounge-drawer-scenario-collapse"
+                  onClick={handleCollapseScenario}
                 >
-                  <option value="">{t('lounge.drawer.rosterAddPlaceholder')}</option>
-                  {addableProfiles.map(profile => (
-                    <option key={profile.agentId} value={profile.agentId}>
-                      {profile.displayName} (@{profile.agentId})
-                    </option>
-                  ))}
-                </SettingsSelect>
-                <SettingsButton
-                  size="sm"
-                  variant="default"
-                  disabled={saving || !addCandidateId}
-                  data-testid="lounge-drawer-add-btn"
-                  onClick={handleAddMember}
-                >
-                  {t('lounge.drawer.rosterAdd')}
-                </SettingsButton>
-              </div>
-            ) : (
-              <p className={css.sectionHint}>{t('lounge.drawer.rosterAllAdded')}</p>
-            )}
-          </section>
-
-          {/* 3. Orchestration, Memory & Identity */}
-          <section className={css.section}>
-            <h4 className={css.sectionTitle}>{t('lounge.drawer.orchestrationSection')}</h4>
-
-            <div className={css.field}>
-              <div className={css.labelWithHelp}>
-                <label htmlFor={routingId} className={css.fieldLabel}>
-                  {t('lounge.create.routingLabel')}
-                </label>
-                <LoungeHelpTip text={t(routingModeDescKey(routingMode))} />
-              </div>
-              <SettingsSelect
-                id={routingId}
-                value={routingMode}
-                disabled={saving}
-                data-testid="lounge-drawer-routing-select"
-                onChange={event => setRoutingMode(event.target.value as LoungeRoutingMode)}
-              >
-                {ROUTING_MODES.map(mode => (
-                  <option key={mode} value={mode}>
-                    {t(routingModeLabelKey(mode))}
-                  </option>
-                ))}
-              </SettingsSelect>
-            </div>
-
-            <div className={css.field}>
-              <div className={css.labelWithHelp}>
-                <label htmlFor={hopsId} className={css.fieldLabel}>
-                  {t('lounge.create.maxHopsLabel')}
-                </label>
-                <LoungeHelpTip text={t('lounge.create.maxHopsHint')} />
-              </div>
-              <SettingsSlider
-                id={hopsId}
-                min={LOUNGE_MIN_RELAY_HOPS}
-                max={LOUNGE_MAX_RELAY_HOPS}
-                step={1}
-                value={maxRelayHops}
-                displayValue={String(maxRelayHops)}
-                disabled={saving}
-                ariaLabel={t('lounge.create.maxHopsLabel')}
-                onChange={setMaxRelayHops}
-              />
-            </div>
-
-            <div className={css.memoryStatusRow}>
-              <span className={css.fieldLabel}>{t('lounge.create.memoryModeLabel')}</span>
-              <div className={css.memoryBadges}>
-                <SettingsBadge tone="neutral">
-                  {room.memoryMode === 'incognito'
-                    ? t('lounge.create.memoryMode.incognito')
-                    : t('lounge.create.memoryMode.readonly')}
-                </SettingsBadge>
-                {room.memoryModeLocked && (
-                  <SettingsBadge tone="neutral">{t('lounge.header.memoryLocked')}</SettingsBadge>
-                )}
-              </div>
-            </div>
-
-            <div className={css.field}>
-              <div className={css.fieldLabelRow}>
-                <div className={css.labelWithHelp}>
-                  <label htmlFor={userPersonaSelectId} className={css.fieldLabel}>
-                    {t('lounge.userPersona.label')}
-                  </label>
-                  <LoungeHelpTip
-                    text={
-                      userPersonas.length > 0
-                        ? t('lounge.userPersona.desc')
-                        : t('lounge.userPersona.emptyHint', { name: fallbackDisplayName })
-                    }
-                  />
-                </div>
-                {onOpenUserPersonas && (
-                  <button
-                    type="button"
-                    className={css.manageLinkBtn}
-                    disabled={saving}
-                    data-testid="lounge-manage-identities-btn"
-                    onClick={onOpenUserPersonas}
-                  >
-                    {t('lounge.userPersona.manageLink')}
-                  </button>
-                )}
-              </div>
-              <SettingsSelect
-                id={userPersonaSelectId}
-                value={selectedPersonaId}
-                disabled={saving}
-                data-testid="lounge-drawer-user-persona-select"
-                onChange={event => setSelectedPersonaId(event.target.value)}
-              >
-                {isPersonaMissing && (
-                  <option value={MISSING_PERSONA_SENTINEL}>
-                    {t('lounge.userPersona.missingOption', { name: fallbackDisplayName })}
-                  </option>
-                )}
-                <option value="">{followGlobalLabel}</option>
-                {userPersonas.map(persona => (
-                  <option key={persona.personaId} value={persona.personaId}>
-                    {persona.displayName}
-                  </option>
-                ))}
-              </SettingsSelect>
-              {isPersonaMissing && (
-                <p
-                  className={css.personaMissingNotice}
-                  role="status"
-                  data-testid="lounge-drawer-user-persona-missing"
-                >
-                  {t('lounge.userPersona.missingNotice', { name: fallbackDisplayName })}
-                </p>
+                  {t('lounge.drawer.topicCollapse')}
+                </button>
               )}
             </div>
 
-            {/* Instant-save toggle: persists immediately upon confirmation without dirtying the form footer */}
-            <HideHumanIdentityField
-              key={room.sessionId}
-              scopeKey={room.sessionId}
-              checked={room.hideHumanIdentity}
-              disabled={savingAny}
-              initialModalOpen={initialHideIdentityModalOpen}
-              testIdPrefix="lounge-drawer-hide-human"
-              t={t}
-              onChange={handleToggleHideHuman}
-            />
-          </section>
-
-          {/* 4. Maintenance & Room Lifecycle */}
-          <section className={css.maintenanceSection}>
-            <div className={css.sectionHeaderRow}>
-              <h4 className={css.sectionTitle}>{t('lounge.drawer.maintenanceSection')}</h4>
-              <LoungeHelpTip text={t('lounge.drawer.compactDesc')} />
-            </div>
-            <div className={css.maintenanceActions}>
-              <SettingsButton
-                size="sm"
-                variant="default"
-                disabled={relayActive || compacting}
-                title={
-                  relayActive
-                    ? t('lounge.header.compactBusyHint')
-                    : t('lounge.header.compactAction')
-                }
-                data-testid="lounge-drawer-compact-btn"
-                onClick={onRequestCompact}
+            {scenarioExpanded ? (
+              <MemoryTextarea
+                id={topicInputId}
+                rows={5}
+                value={topic}
+                placeholder={t('lounge.drawer.topicEmpty')}
+                data-testid="lounge-drawer-topic-input"
+                onChange={event => handleTopicChange(event.target.value)}
+                onBlur={() => commitTopicIfChanged()}
+              />
+            ) : (
+              <button
+                type="button"
+                id={topicInputId}
+                className={css.scenarioSummaryBtn}
+                aria-expanded={false}
+                title={t('lounge.drawer.topicExpand')}
+                data-testid="lounge-drawer-scenario-toggle"
+                onClick={handleExpandScenario}
               >
-                {compacting ? t('lounge.header.compacting') : t('lounge.header.compactAction')}
-              </SettingsButton>
-
-              <SettingsButton
-                size="sm"
-                variant="danger"
-                data-testid="lounge-drawer-delete-btn"
-                onClick={onRequestDelete}
-              >
-                {t('lounge.drawer.deleteRoom')}
-              </SettingsButton>
-            </div>
-          </section>
-        </div>
-
-        {/* Sticky Footer: Single Save Bar + Unsaved Discard Light Confirmation */}
-        <footer className={css.drawerFooter} data-testid="lounge-drawer-footer">
-          {discardPromptVisible && (
-            <div
-              className={css.discardBar}
-              role="alert"
-              data-testid="lounge-drawer-discard-prompt"
-            >
-              <span className={css.discardText}>{t('lounge.drawer.unsavedPrompt')}</span>
-              <div className={css.discardActions}>
-                <SettingsButton
-                  size="sm"
-                  variant="ghost"
-                  data-testid="lounge-drawer-discard-cancel"
-                  onClick={cancelDiscardPrompt}
+                <span
+                  className={cx(
+                    css.scenarioSummaryText,
+                    !trimmedTopic && css.scenarioSummaryEmpty,
+                  )}
                 >
-                  {t('lounge.drawer.keepEditing')}
-                </SettingsButton>
-                <SettingsButton
-                  size="sm"
-                  variant="danger"
-                  data-testid="lounge-drawer-discard-confirm"
-                  onClick={handleConfirmDiscard}
+                  {trimmedTopic || t('lounge.drawer.topicEmpty')}
+                </span>
+                <svg
+                  className={css.scenarioChevron}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
                 >
-                  {t('lounge.drawer.discardChanges')}
-                </SettingsButton>
-              </div>
-            </div>
-          )}
-
-          <div className={css.footerBar}>
-            <SettingsButton
-              size="sm"
-              variant="ghost"
-              disabled={!isDirty || saving}
-              data-testid="lounge-drawer-reset-btn"
-              onClick={resetDraft}
-            >
-              {t('lounge.drawer.resetChanges')}
-            </SettingsButton>
-
-            <SettingsButton
-              size="sm"
-              variant="primary"
-              disabled={!canSave}
-              data-testid="lounge-drawer-save-btn"
-              onClick={() => void handleSave()}
-            >
-              {saving ? t('lounge.common.saving') : t('lounge.drawer.saveChanges')}
-            </SettingsButton>
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
+            )}
           </div>
-        </footer>
-      </aside>
+        </section>
+
+        {/* 2. Members (User Identity first, then drag-to-reorder AI members) */}
+        <section className={css.section}>
+          <div className={css.sectionHeaderRow}>
+            <h4 className={css.sectionTitle}>{t('lounge.drawer.rosterSection')}</h4>
+            <LoungeHelpTip text={t('lounge.drawer.rosterHint')} />
+          </div>
+
+          <div className={css.field}>
+            <div className={css.fieldLabelRow}>
+              <div className={css.labelWithHelp}>
+                <label htmlFor={userPersonaSelectId} className={css.fieldLabel}>
+                  {t('lounge.userPersona.label')}
+                </label>
+                <LoungeHelpTip
+                  text={
+                    userPersonas.length > 0
+                      ? t('lounge.userPersona.desc')
+                      : t('lounge.userPersona.emptyHint', { name: fallbackDisplayName })
+                  }
+                />
+              </div>
+              {onOpenUserPersonas && (
+                <button
+                  type="button"
+                  className={css.manageLinkBtn}
+                  data-testid="lounge-manage-identities-btn"
+                  onClick={onOpenUserPersonas}
+                >
+                  {t('lounge.userPersona.manageLink')}
+                </button>
+              )}
+            </div>
+            <SettingsSelect
+              id={userPersonaSelectId}
+              value={selectedPersonaId}
+              data-testid="lounge-drawer-user-persona-select"
+              onChange={event => handleSelectUserPersona(event.target.value)}
+            >
+              {isPersonaMissing && (
+                <option value={MISSING_PERSONA_SENTINEL}>
+                  {t('lounge.userPersona.missingOption', { name: fallbackDisplayName })}
+                </option>
+              )}
+              <option value="">{followGlobalLabel}</option>
+              {userPersonas.map(persona => (
+                <option key={persona.personaId} value={persona.personaId}>
+                  {persona.displayName}
+                </option>
+              ))}
+            </SettingsSelect>
+            {isPersonaMissing && (
+              <p
+                className={css.personaMissingNotice}
+                role="status"
+                data-testid="lounge-drawer-user-persona-missing"
+              >
+                {t('lounge.userPersona.missingNotice', { name: fallbackDisplayName })}
+              </p>
+            )}
+          </div>
+
+          <div className={css.rosterList} data-testid="lounge-drawer-roster-list">
+            {memberIds.map((agentId, idx) => {
+              const member = profileById.get(agentId)
+              const displayName = member?.displayName ?? agentId
+              const resolvedMember: LoungeMember = member ?? {
+                agentId,
+                displayName,
+                bio: '',
+                accentColor: '',
+              }
+              const atMin = memberIds.length <= LOUNGE_MIN_MEMBERS
+              const isDragging = Boolean(dragState?.active && dragState.agentId === agentId)
+              const dragOffsetY = isDragging && dragState ? dragState.currentY - dragState.startY : 0
+              const rowStyle: CSSProperties | undefined = isDragging
+                ? { transform: `translate3d(0, ${String(Math.round(dragOffsetY))}px, 0)` }
+                : undefined
+
+              return (
+                <div
+                  key={agentId}
+                  ref={el => {
+                    if (el) {
+                      rosterRowRefs.current.set(agentId, el)
+                    } else {
+                      rosterRowRefs.current.delete(agentId)
+                    }
+                  }}
+                  tabIndex={0}
+                  style={rowStyle}
+                  className={cx(css.rosterRow, isDragging && css.rosterRowDragging)}
+                  title={t('lounge.drawer.rosterDragHint')}
+                  aria-label={`${displayName} · ${t('lounge.drawer.rosterDragHint')}`}
+                  aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+                  data-dragging={isDragging ? 'true' : 'false'}
+                  data-testid={`lounge-drawer-member-${agentId}`}
+                  onPointerDown={event => handleRosterPointerDown(agentId, event)}
+                  onKeyDown={event => {
+                    if (event.altKey && event.key === 'ArrowUp') {
+                      event.preventDefault()
+                      handleKeyboardReorderMember(idx, -1)
+                    } else if (event.altKey && event.key === 'ArrowDown') {
+                      event.preventDefault()
+                      handleKeyboardReorderMember(idx, 1)
+                    }
+                  }}
+                >
+                  <span className={css.rosterDragHandle} aria-hidden="true">
+                    <svg
+                      className={css.actionIconSvg}
+                      viewBox="0 0 16 16"
+                      fill="currentColor"
+                    >
+                      <circle cx="5.5" cy="3.5" r="1.15" />
+                      <circle cx="10.5" cy="3.5" r="1.15" />
+                      <circle cx="5.5" cy="8" r="1.15" />
+                      <circle cx="10.5" cy="8" r="1.15" />
+                      <circle cx="5.5" cy="12.5" r="1.15" />
+                      <circle cx="10.5" cy="12.5" r="1.15" />
+                    </svg>
+                  </span>
+                  <LoungeAvatarBadge
+                    displayName={displayName}
+                    avatar={member?.avatar}
+                    accentColor={member?.accentColor}
+                  />
+                  <div className={css.rosterMeta}>
+                    <span className={css.rosterName}>{displayName}</span>
+                    <span className={css.rosterSlug}>@{agentId}</span>
+                  </div>
+                  <div className={css.rosterActions}>
+                    <button
+                      type="button"
+                      className={css.iconActionBtn}
+                      aria-label={t('lounge.drawer.rosterMention', { name: displayName })}
+                      title={t('lounge.drawer.rosterMention', { name: displayName })}
+                      data-testid={`lounge-drawer-mention-${agentId}`}
+                      onClick={() => onMentionMember?.(resolvedMember)}
+                    >
+                      <svg
+                        className={css.actionIconSvg}
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M21 15a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2Z" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className={css.iconActionBtn}
+                      disabled={atMin}
+                      aria-label={t('lounge.drawer.rosterRemove')}
+                      title={
+                        atMin
+                          ? t('lounge.drawer.rosterMinGuard')
+                          : t('lounge.drawer.rosterRemove')
+                      }
+                      data-testid={`lounge-drawer-remove-${agentId}`}
+                      onClick={() => handleRemoveMember(agentId)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+
+          {addableProfiles.length > 0 ? (
+            <div className={css.addMemberRow}>
+              <SettingsSelect
+                id={addSelectId}
+                value=""
+                aria-label={t('lounge.drawer.rosterAdd')}
+                data-testid="lounge-drawer-add-select"
+                onChange={event => handleAddMemberImmediate(event.target.value)}
+              >
+                <option value="">{t('lounge.drawer.rosterAddPlaceholder')}</option>
+                {addableProfiles.map(profile => (
+                  <option key={profile.agentId} value={profile.agentId}>
+                    {profile.displayName} (@{profile.agentId})
+                  </option>
+                ))}
+              </SettingsSelect>
+            </div>
+          ) : (
+            <p className={css.sectionHint}>{t('lounge.drawer.rosterAllAdded')}</p>
+          )}
+        </section>
+
+        {/* 3. Speaking */}
+        <section className={css.section}>
+          <h4 id={routingGroupId} className={css.sectionTitle}>
+            {t('lounge.drawer.orchestrationSection')}
+          </h4>
+
+          <div
+            className={css.routingRadioGroup}
+            role="radiogroup"
+            aria-labelledby={routingGroupId}
+            data-testid="lounge-drawer-routing-group"
+          >
+            {ROUTING_MODES.map((mode, idx) => {
+              const selected = routingMode === mode
+              return (
+                <button
+                  key={mode}
+                  ref={el => {
+                    if (el) {
+                      routingBtnRefs.current.set(mode, el)
+                    } else {
+                      routingBtnRefs.current.delete(mode)
+                    }
+                  }}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  tabIndex={selected ? 0 : -1}
+                  className={cx(css.routingCard, selected && css.routingCardActive)}
+                  data-testid={`lounge-drawer-routing-${mode}`}
+                  onClick={() => handleSelectRoutingMode(mode)}
+                  onKeyDown={event => handleRoutingKeyDown(idx, event)}
+                >
+                  <span className={css.routingCardIcon}>{renderRoutingModeIcon(mode)}</span>
+                  <span className={css.routingCardBody}>
+                    <span className={css.routingCardTitle}>{t(routingModeLabelKey(mode))}</span>
+                    <span className={css.routingCardDesc}>{t(routingModeDescKey(mode))}</span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+
+          {/* Instant-save toggle: persists immediately upon confirmation */}
+          <HideHumanIdentityField
+            key={room.sessionId}
+            scopeKey={room.sessionId}
+            checked={room.hideHumanIdentity}
+            disabled={savingHideHuman}
+            initialModalOpen={initialHideIdentityModalOpen}
+            testIdPrefix="lounge-drawer-hide-human"
+            t={t}
+            onChange={handleToggleHideHuman}
+          />
+        </section>
+      </div>
+    </aside>
   )
 
   if (embeddedInRightbar) {

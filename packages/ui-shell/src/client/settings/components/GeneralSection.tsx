@@ -52,9 +52,6 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
   const [compactionDraftPct, setCompactionDraftPct] = useState(committedCompactionPct)
   const lastCommittedCompactionPctRef = useRef(committedCompactionPct)
 
-  const [maxRelayHopsDraft, setMaxRelayHopsDraft] = useState(
-    String(groupDefaults.defaultMaxRelayHops),
-  )
   const [humanNameDraft, setHumanNameDraft] = useState(groupDefaults.humanDisplayName)
 
   useEffect(() => {
@@ -63,17 +60,12 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
   }, [committedCompactionPct])
 
   useEffect(() => {
-    setMaxRelayHopsDraft(String(groupDefaults.defaultMaxRelayHops))
-  }, [groupDefaults.defaultMaxRelayHops])
-
-  useEffect(() => {
     setHumanNameDraft(groupDefaults.humanDisplayName)
   }, [groupDefaults.humanDisplayName])
 
   const compactionThresholdId = useId()
   const autoApplyAgentId = useId()
   const allowUncId = useId()
-  const loungeMaxHopsId = useId()
   const loungeHumanNameId = useId()
   const loungeInterruptId = useId()
   const loungePerTurnRecallId = useId()
@@ -117,25 +109,19 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
     })
   }
 
-  const handleSaveLoungeFields = (): void => {
-    const trimmedHops = maxRelayHopsDraft.trim()
-    const rawHops = trimmedHops ? Number(trimmedHops) : Number.NaN
-    const parsedHops = Number.isFinite(rawHops)
-      ? Math.max(1, Math.min(10, Math.round(rawHops)))
-      : null
-    if (parsedHops === null) {
-      setActionError(t('settings.browser.invalidNumber'))
-      setMaxRelayHopsDraft(String(groupDefaults.defaultMaxRelayHops))
+  const commitHumanName = (): void => {
+    const nextName = humanNameDraft.trim()
+    if (!nextName) {
+      setHumanNameDraft(groupDefaults.humanDisplayName)
       return
     }
-    setMaxRelayHopsDraft(String(parsedHops))
-    const nextName = humanNameDraft.trim()
-    void runAction('lounge-fields', async () => {
-      if (parsedHops !== groupDefaults.defaultMaxRelayHops) {
-        await adapter.memory.updateGroupDefaultField('defaultMaxRelayHops', parsedHops)
-      }
-      if (nextName && nextName !== groupDefaults.humanDisplayName) {
+    if (nextName === groupDefaults.humanDisplayName) return
+    void runAction('lounge-human-name', async () => {
+      try {
         await adapter.memory.updateGroupDefaultField('humanDisplayName', nextName)
+      } catch (err) {
+        setHumanNameDraft(adapter.memory.state.getSnapshot().groupDefaults.humanDisplayName)
+        throw err
       }
     })
   }
@@ -384,12 +370,12 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
                     label: t('settings.memory.loungeDefaults.routing.mentionAndJudge'),
                   },
                   {
-                    value: 'mention_only',
-                    label: t('settings.memory.loungeDefaults.routing.mentionOnly'),
-                  },
-                  {
                     value: 'round_robin',
                     label: t('settings.memory.loungeDefaults.routing.roundRobin'),
+                  },
+                  {
+                    value: 'mention_only',
+                    label: t('settings.memory.loungeDefaults.routing.mentionOnly'),
                   },
                 ]}
                 onChange={next =>
@@ -402,53 +388,25 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
           />
 
           <SettingsRow
-            label={t('settings.memory.loungeDefaults.maxHops')}
-            htmlFor={loungeMaxHopsId}
-            control={
-              <div className={opsCss.inlineGroupNowrap}>
-                <SettingsInput
-                  id={loungeMaxHopsId}
-                  type="number"
-                  min={1}
-                  max={10}
-                  mono
-                  disabled={!memoryState.groupDefaultsWritable}
-                  className={opsCss.compactNumberInput}
-                  value={maxRelayHopsDraft}
-                  onChange={e => setMaxRelayHopsDraft(e.target.value)}
-                />
-                <SettingsButton
-                  size="sm"
-                  disabled={!memoryState.groupDefaultsWritable || savingTarget === 'lounge-fields'}
-                  onClick={handleSaveLoungeFields}
-                >
-                  {t('settings.common.save')}
-                </SettingsButton>
-              </div>
-            }
-          />
-
-          <SettingsRow
             label={t('settings.memory.loungeDefaults.humanName')}
             description={t('settings.memory.loungeDefaults.humanNameDesc')}
             htmlFor={loungeHumanNameId}
             control={
-              <div className={opsCss.inlineGroupNowrap}>
-                <SettingsInput
-                  id={loungeHumanNameId}
-                  disabled={!memoryState.groupDefaultsWritable}
-                  className={opsCss.compactInput}
-                  value={humanNameDraft}
-                  onChange={e => setHumanNameDraft(e.target.value)}
-                />
-                <SettingsButton
-                  size="sm"
-                  disabled={!memoryState.groupDefaultsWritable || savingTarget === 'lounge-fields'}
-                  onClick={handleSaveLoungeFields}
-                >
-                  {t('settings.common.save')}
-                </SettingsButton>
-              </div>
+              <SettingsInput
+                id={loungeHumanNameId}
+                disabled={!memoryState.groupDefaultsWritable || savingTarget === 'lounge-human-name'}
+                className={opsCss.compactInput}
+                value={humanNameDraft}
+                onChange={e => setHumanNameDraft(e.target.value)}
+                onBlur={commitHumanName}
+                onKeyDown={e => {
+                  const nativeEv = e.nativeEvent as KeyboardEvent & { readonly keyCode?: number }
+                  if (nativeEv.isComposing || nativeEv.keyCode === 229) return
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur()
+                  }
+                }}
+              />
             }
           />
 

@@ -3118,4 +3118,114 @@ describe('UX-5 Codex Round 3 — Live Adapter Edge-Case Regressions', () => {
     expect(adapter.state.getSnapshot().rooms[0]?.title).toBe('Fresh Service Title')
     adapter.dispose()
   })
+
+  it('[B3-P1-03] makes sendMessage await all in-flight updateRoom calls for the same room and rejects without sending if an update fails', async () => {
+    const events: string[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>(resolve => {
+      releaseFirst = resolve
+    })
+    let releaseSecond!: () => void
+    const secondGate = new Promise<void>(resolve => {
+      releaseSecond = resolve
+    })
+    let shouldFailNextUpdate = false
+
+    const initialGroup = makeGroupView({
+      sessionId: 'room_b3_send_sync',
+      state: 'loaded',
+      title: 'Sync Room',
+      topic: 'Old Scenario',
+      routingMode: 'mention_and_judge',
+    })
+    let serverGroup: ApsisGroupSessionViewLike = { ...initialGroup }
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike>({
+      revision: 1,
+      groups: [initialGroup],
+    })
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      async updateRoster(input) {
+        if (shouldFailNextUpdate) {
+          events.push('update:fail')
+          throw new Error('Scenario save failed')
+        }
+        if (input.topic !== undefined) {
+          events.push('update:topic:start')
+          await firstGate
+          serverGroup = { ...serverGroup, topic: input.topic }
+          events.push('update:topic:done')
+          return { ...serverGroup }
+        }
+        if (input.routingMode !== undefined) {
+          events.push('update:routing:start')
+          await secondGate
+          serverGroup = { ...serverGroup, routingMode: input.routingMode }
+          events.push('update:routing:done')
+          return { ...serverGroup }
+        }
+        return { ...serverGroup }
+      },
+      async sendMessage(input) {
+        events.push(`send:${serverGroup.routingMode}:${input.text ?? ''}`)
+        return {
+          sessionId: input.sessionId,
+          accepted: true,
+          turn: 1,
+          queued: false,
+          interrupted: false,
+          userMessageId: 'msg-sync-1',
+        }
+      },
+      async stopRelay() {
+        events.push('stopRelay')
+        return { sessionId: 'room_b3_send_sync', stopped: true }
+      },
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get: name => (name === 'apsisGroupChatClient' ? groupClient : undefined),
+    })
+
+    // Enqueue scenario + routing updates, then immediately fire sendMessage & stopRelay
+    const pTopic = adapter.updateRoom({ sessionId: 'room_b3_send_sync', topic: 'New Scenario' })
+    const pRouting = adapter.updateRoom({
+      sessionId: 'room_b3_send_sync',
+      routingMode: 'mention_only',
+    })
+    const pSend = adapter.sendMessage({ sessionId: 'room_b3_send_sync', text: 'hello' })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // stopRelay MUST NOT be blocked by queued setting updates
+    await adapter.stopRelay('room_b3_send_sync', true)
+    expect(events).toContain('stopRelay')
+    expect(events.some(e => e.startsWith('send:'))).toBe(false)
+
+    releaseFirst()
+    await pTopic
+    expect(events.some(e => e.startsWith('send:'))).toBe(false)
+
+    releaseSecond()
+    await Promise.all([pRouting, pSend])
+    expect(events).toEqual([
+      'update:topic:start',
+      'stopRelay',
+      'update:topic:done',
+      'update:routing:start',
+      'update:routing:done',
+      'send:mention_only:hello',
+    ])
+
+    // If a queued update fails, sendMessage MUST reject without calling client.sendMessage
+    shouldFailNextUpdate = true
+    const pFailUpdate = adapter.updateRoom({ sessionId: 'room_b3_send_sync', topic: 'Broken' })
+    const pFailSend = adapter.sendMessage({ sessionId: 'room_b3_send_sync', text: 'should not send' })
+    await expect(pFailUpdate).rejects.toThrow('Scenario save failed')
+    await expect(pFailSend).rejects.toThrow('Scenario save failed')
+    expect(events.filter(e => e.startsWith('send:'))).toHaveLength(1)
+
+    adapter.dispose()
+  })
 })

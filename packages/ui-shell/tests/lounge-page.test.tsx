@@ -1125,7 +1125,8 @@ describe('ApsisLoungePage — LoungeComposer IME-safe @mention, @all Hint & Meta
       expect(popover).not.toBeNull()
       expect(popover?.getAttribute('data-apsis-lounge-portal')).toBe('true')
       expect(popover?.getAttribute('data-apsis-theme')).toBe('night')
-      expect(doc.body.querySelector('[data-testid="lounge-mention-all-clipped"]')).not.toBeNull()
+      // Batch 3: maxRelayHops cap is removed; @all is never clipped by a hop limit
+      expect(doc.body.querySelector('[data-testid="lounge-mention-all-clipped"]')).toBeNull()
       expect(
         doc.body.querySelector('[data-testid="lounge-mention-option-all"]')?.getAttribute('aria-selected'),
       ).toBe('true')
@@ -1157,11 +1158,11 @@ describe('ApsisLoungePage — LoungeComposer IME-safe @mention, @all Hint & Meta
       expect(doc.body.querySelector('[data-testid="lounge-mention-popover"]')).toBeNull()
       expect(textarea.value).toBe('@Architect ')
 
-      // Typing '@all ' displays inline hop-cap hint even when mention popover is closed
+      // Typing '@all ' works cleanly without obsolete hop-cap clipping hints
       act(() => {
         changeInputValue(textarea, '@all check latency', '@all check latency'.length)
       })
-      expect(container.querySelector('[data-testid="lounge-inline-all-clipped"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="lounge-inline-all-clipped"]')).toBeNull()
 
       // Metal key is in 'send' mode; clicking sends message and appends user + responder messages
       const metalSlot = container.querySelector('[data-apsis-metal-send="true"]')!
@@ -1234,18 +1235,19 @@ describe('ApsisLoungePage — LoungeComposer IME-safe @mention, @all Hint & Meta
 // ---------------------------------------------------------------------------
 
 describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => {
-  it('supports roster add/reorder/remove with >=2 guard, saves updates, and deletes room via portaled confirm modal', async () => {
-    await withMountedDom(async ({ doc, container, root, changeSelectValue }) => {
+  it('supports instant-save roster add/reorder/remove with >=2 guard, mention bubble button, and deletes room via sidebar action menu', async () => {
+    await withMountedDom(async ({ doc, container, root, changeSelectValue, dispatchKeyDown }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const freshDraftStore = createApsisDraftStore()
       const updateSpy = vi.spyOn(adapter, 'updateRoom')
       const deleteSpy = vi.spyOn(adapter, 'deleteRoom')
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tEn }))
+        root.render(createElement(ApsisLoungePage, { adapter, draftStore: freshDraftStore, t: tEn }))
         await flushMicrotasks()
       })
 
-      // UX-5: Open portaled room drawer from the merged single header trigger ([avatar stack · N + settings icon])
+      // Open portaled room drawer from the far-right gear settings trigger
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
@@ -1253,6 +1255,10 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
       const drawerEl = doc.body.querySelector('[data-testid="lounge-room-drawer"]')
       expect(drawerEl).not.toBeNull()
       expect(drawerEl?.getAttribute('data-apsis-lounge-portal')).toBe('true')
+      // Batch 3: Instant-save drawer removes Save/Reset footer and Maintenance section
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-footer"]')).toBeNull()
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-delete-btn"]')).toBeNull()
 
       const readRosterOrder = () =>
         doc.body
@@ -1261,33 +1267,44 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
 
       expect(readRosterOrder()).toEqual(['architect', 'researcher', 'critic'])
 
-      // UX-5: Add member button is disabled while the placeholder '' option is selected
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-add-btn"]')!.disabled).toBe(true)
-
-      // Add 'editor' from addableProfiles select
-      act(() => {
+      // Batch 3: Selecting 'editor' from addableProfiles immediately adds & instant-saves
+      await act(async () => {
         changeSelectValue(doc.body.querySelector('[data-testid="lounge-drawer-add-select"]')!, 'editor')
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-add-btn"]')!.disabled).toBe(false)
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-add-btn"]')!.click()
+        await flushMicrotasks()
       })
       expect(readRosterOrder()).toEqual(['architect', 'researcher', 'critic', 'editor'])
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'room-arch-review',
+          memberAgentIds: ['architect', 'researcher', 'critic', 'editor'],
+        }),
+      )
 
-      // Reorder: move 'researcher' up into index 0
+      // Batch 3: Member cards reorder via drag / Alt+Arrow (no ↑/↓ arrow buttons) and instant-save
       const researcherRow = doc.body.querySelector('[data-testid="lounge-drawer-member-researcher"]')!
-      const moveUpBtn = researcherRow.querySelectorAll('button')[0]!
-      act(() => {
-        moveUpBtn.click()
+      expect(researcherRow.querySelectorAll('button').length).toBe(2)
+      await act(async () => {
+        dispatchKeyDown(researcherRow, { key: 'ArrowUp', altKey: true })
+        await flushMicrotasks()
       })
       expect(readRosterOrder()).toEqual(['researcher', 'architect', 'critic', 'editor'])
 
-      // Remove down to 2 members and verify >=2 guard disables remaining remove buttons
+      // Clicking chat-bubble '@' button inserts @DisplayName into composer
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-remove-editor"]')!.click()
+        doc.body.querySelector('[data-testid="lounge-drawer-mention-researcher"]')!.click()
       })
-      act(() => {
+      expect(container.querySelector('[data-testid="lounge-composer-input"]')!.value).toBe(
+        '@Researcher ',
+      )
+
+      // Remove down to 2 members immediately and verify >=2 guard disables remaining remove buttons
+      await act(async () => {
+        doc.body.querySelector('[data-testid="lounge-drawer-remove-editor"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
         doc.body.querySelector('[data-testid="lounge-drawer-remove-critic"]')!.click()
+        await flushMicrotasks()
       })
       expect(readRosterOrder()).toEqual(['researcher', 'architect'])
       expect(doc.body.querySelector('[data-testid="lounge-drawer-remove-researcher"]')!.disabled).toBe(
@@ -1296,22 +1313,19 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
       expect(doc.body.querySelector('[data-testid="lounge-drawer-remove-architect"]')!.disabled).toBe(
         true,
       )
-
-      // Save updated roster
-      await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(updateSpy).toHaveBeenCalledWith(
+      expect(updateSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({
           sessionId: 'room-arch-review',
           memberAgentIds: ['researcher', 'architect'],
         }),
       )
 
-      // UX-5: Delete room opens MemoryConfirmModal portaled directly into document.body
+      // Delete room lives in the room sidebar action menu and opens portaled MemoryConfirmModal
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-delete-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
+      })
+      act(() => {
+        doc.body.querySelector('[data-testid="lounge-room-action-delete"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-delete-confirm-modal"]')).toBeNull()
       const deleteModal = doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')
@@ -1429,8 +1443,8 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
       expect(updateSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({ hideHumanIdentity: true }),
       )
-      // Sticky Save button stays clean/disabled because hideHumanIdentity saved immediately
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!.disabled).toBe(true)
+      // Batch 3: Settings drawer uses instant-save (no Save footer)
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
 
       // Toggling OFF then ON again now skips modal immediately and persists each change
       await act(async () => {
@@ -1847,9 +1861,8 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
       })
       expect(container.querySelector('[data-testid="lounge-header-routing"]')).toBeNull()
       expect(container.querySelector('[data-testid="lounge-header-hops"]')).toBeNull()
-      expect(container.querySelector('[data-testid="lounge-relay-hops"]')?.textContent).toBe(
-        'Hops 2/3',
-      )
+      // B3-P2-08: Obsolete maxRelayHops ratio badge is removed from LoungeRelayBar
+      expect(container.querySelector('[data-testid="lounge-relay-hops"]')).toBeNull()
 
       const queuedRoom = {
         ...idleZeroRoom,
@@ -1875,9 +1888,8 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
         )
       })
       expect(container.querySelector('[data-testid="lounge-header-hops"]')).toBeNull()
-      expect(container.querySelector('[data-testid="lounge-relay-hops"]')?.textContent).toBe(
-        '接力 1/3',
-      )
+      expect(container.querySelector('[data-testid="lounge-relay-hops"]')).toBeNull()
+      expect(container.querySelector('[data-testid="lounge-relay-queued"]')).not.toBeNull()
 
       // V2: ImageLightboxModal portals to document.body with active data-apsis-theme
       container.setAttribute('data-apsis-theme', 'warm-charcoal')
@@ -1937,9 +1949,9 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
         await flushMicrotasks()
       })
 
-      // UX-5: Secondary options start collapsed under "More settings" with compact default summary
+      // UX-5 Batch 3: Secondary options start collapsed under "More settings" with compact default summary
       expect(container.querySelector('[data-testid="lounge-create-user-persona-select"]')).toBeNull()
-      expect(container.querySelector('[data-testid="lounge-create-more-summary"]')?.textContent).toContain('Auto')
+      expect(container.querySelector('[data-testid="lounge-create-more-summary"]')?.textContent).toContain('Contextual')
       act(() => {
         container.querySelector('[data-testid="lounge-create-more-toggle"]')!.click()
       })
@@ -2074,9 +2086,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       const drawerSelect = doc.body.querySelector(
         '[data-testid="lounge-drawer-user-persona-select"]',
       )!
-      const saveBtn = doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!
       expect(drawerSelect.value).toBe('product-morgan')
-      expect(saveBtn.disabled).toBe(true)
       expect(doc.body.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).toBeNull()
 
       // Manage identities link inside drawer works
@@ -2085,13 +2095,9 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       })
       expect(onOpenUserPersonas).toHaveBeenCalledTimes(1)
 
-      // Clear room override back to "follow global default" (sends userPersonaId: null!)
-      act(() => {
-        changeSelectValue(drawerSelect, '')
-      })
-      expect(saveBtn.disabled).toBe(false)
+      // Clear room override back to "follow global default" (instant-saves userPersonaId: null!)
       await act(async () => {
-        saveBtn.click()
+        changeSelectValue(drawerSelect, '')
         await flushMicrotasks()
       })
       expect(updateSpy).toHaveBeenLastCalledWith(
@@ -2115,20 +2121,14 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       expect(missingNotice).not.toBeNull()
       expect(missingNotice?.textContent).toContain('You')
 
-      // Saving from missing state stays disabled until the user explicitly chooses a replacement or "Follow global default"
-      const saveBtnAfterMissing = doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!
-      expect(saveBtnAfterMissing.disabled).toBe(true)
+      // Missing persona sentinel stays inert until the user explicitly chooses a replacement or "Follow global default"
       const selectAfterMissing = doc.body.querySelector(
         '[data-testid="lounge-drawer-user-persona-select"]',
       )!
       expect(selectAfterMissing.value).toBe('__apsis_missing_persona__')
 
-      act(() => {
-        changeSelectValue(selectAfterMissing, '')
-      })
-      expect(saveBtnAfterMissing.disabled).toBe(false)
       await act(async () => {
-        saveBtnAfterMissing.click()
+        changeSelectValue(selectAfterMissing, '')
         await flushMicrotasks()
       })
       expect(updateSpy).toHaveBeenLastCalledWith(
@@ -2142,7 +2142,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
   })
 
   it('[P1-15] keeps missing userPersonaId clean on drawer open, omits userPersonaId when editing only title, and sends userPersonaId: null only when explicitly cleared', async () => {
-    await withMountedDom(async ({ doc, container, root, changeInputValue, changeSelectValue }) => {
+    await withMountedDom(async ({ doc, container, root, changeInputValue, changeSelectValue, dispatchKeyDown }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
       // Bind room-doc-polish to a deleted persona before opening the drawer
       await adapter.updateRoom({
@@ -2168,20 +2168,17 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       const personaSelect = doc.body.querySelector(
         '[data-testid="lounge-drawer-user-persona-select"]',
       )!
-      const saveBtn = doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!
       expect(doc.body.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).not.toBeNull()
       expect(personaSelect.value).toBe('__apsis_missing_persona__')
       expect(personaSelect.options[0]?.value).toBe('__apsis_missing_persona__')
-      expect(saveBtn.disabled).toBe(true)
 
-      // Edit ONLY the room title and click Save -> payload MUST NOT include userPersonaId
+      // Edit ONLY the room title and press Enter -> instant-save payload MUST NOT include userPersonaId
       const titleInput = doc.body.querySelector('[data-testid="lounge-drawer-title-input"]')!
       act(() => {
         changeInputValue(titleInput, 'Docs Desk Renamed')
       })
-      expect(saveBtn.disabled).toBe(false)
       await act(async () => {
-        saveBtn.click()
+        dispatchKeyDown(titleInput, { key: 'Enter' })
         await flushMicrotasks()
       })
 
@@ -2196,15 +2193,10 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       expect(firstPayload && 'userPersonaId' in firstPayload).toBe(false)
       // Missing binding remains intact on room until explicitly changed
       expect(doc.body.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).not.toBeNull()
-      expect(saveBtn.disabled).toBe(true)
 
-      // Explicitly select "Follow global default" -> Save DOES send userPersonaId: null
-      act(() => {
-        changeSelectValue(personaSelect, '')
-      })
-      expect(saveBtn.disabled).toBe(false)
+      // Explicitly select "Follow global default" -> instant-save DOES send userPersonaId: null
       await act(async () => {
-        saveBtn.click()
+        changeSelectValue(personaSelect, '')
         await flushMicrotasks()
       })
 
@@ -2336,13 +2328,16 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
       expect(onClose).toHaveBeenCalledTimes(0)
 
-      // 2. Open drawer -> open portaled compact confirm modal -> Escape closes modal without closing drawer or Lounge
+      // 2. Open drawer + open portaled compact confirm modal via composer Context Vial -> Escape closes modal without closing drawer or Lounge
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
+        container.querySelector('[data-apsis-context-vial="true"]')!.click()
+      })
+      act(() => {
+        doc.body.querySelector('[data-apsis-vial-compact="true"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-compact-confirm-modal"]')).toBeNull()
       expect(doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')).not.toBeNull()
@@ -2550,11 +2545,11 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       })
       expect(container.querySelector('[data-testid="lounge-create-view"]')).not.toBeNull()
 
-      // Secondary settings collapsed by default with compact summary
+      // Secondary settings collapsed by default with compact summary (no maxRelayHops)
       expect(container.querySelector('[data-testid="lounge-create-more-body"]')).toBeNull()
       const summary = container.querySelector('[data-testid="lounge-create-more-summary"]')
-      expect(summary?.textContent).toContain('自动选人')
-      expect(summary?.textContent).toContain('接力 3 次')
+      expect(summary?.textContent).toContain('情境发言')
+      expect(summary?.textContent).not.toContain('接力')
 
       // <2 members disables submit button and shows inline hint beside submit bar
       const submitBtn = container.querySelector('[data-testid="lounge-create-submit-btn"]')!
@@ -2589,9 +2584,10 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
     })
   })
 
-  it('protects unsaved drawer edits on close/backdrop/Esc/room-switch, preserves draft across immediate hideHumanIdentity save, and echoes honest compaction results', async () => {
-    await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchWindowKeyDown }) => {
+  it('instant-saves drawer edits on Enter/backdrop/close, preserves title across immediate hideHumanIdentity save, and echoes honest compaction results via Context Vial', async () => {
+    await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const updateSpy = vi.spyOn(adapter, 'updateRoom')
       const compactSpy = vi
         .spyOn(adapter, 'compactRoom')
         .mockResolvedValueOnce({
@@ -2607,24 +2603,20 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Open portaled drawer & verify backdrop exists directly in document.body
+      // Open portaled drawer & verify backdrop exists directly in document.body without Save/Reset footer
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
       expect(doc.body.querySelector('[data-testid="lounge-drawer-backdrop"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!.disabled).toBe(true)
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-reset-btn"]')!.disabled).toBe(true)
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-reset-btn"]')).toBeNull()
 
-      // Edit room title -> sticky footer enables Save & Reset
+      // Edit room title -> immediate hideHumanIdentity confirmation saves WITHOUT clobbering active title edit
       const titleInput = doc.body.querySelector('[data-testid="lounge-drawer-title-input"]')!
       act(() => {
         changeInputValue(titleInput, '架构讨论草稿')
       })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!.disabled).toBe(false)
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-reset-btn"]')!.disabled).toBe(false)
-
-      // Immediate hideHumanIdentity confirmation saves WITHOUT clobbering unsaved title draft
       act(() => {
         doc.body.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!.click()
       })
@@ -2633,51 +2625,24 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
       expect(doc.body.querySelector('[data-testid="lounge-drawer-title-input"]')!.value).toBe('架构讨论草稿')
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!.disabled).toBe(false)
 
-      // Clicking backdrop with unsaved changes shows inline discard confirmation instead of silently dropping edits
-      act(() => {
+      // Clicking backdrop closes drawer cleanly AND flushes pending title instant-save
+      await act(async () => {
         doc.body.querySelector('[data-testid="lounge-drawer-backdrop"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-
-      // Escape dismisses discard prompt first while keeping drawer and draft intact
-      act(() => {
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-title-input"]')!.value).toBe('架构讨论草稿')
-
-      // Switching room in sidebar while dirty triggers external discard confirmation; confirming discards & switches room
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="lounge-header-title"]')?.textContent).toBe(
-        'Architecture Review',
-      )
-      await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-drawer-discard-confirm"]')!.click()
         await flushMicrotasks()
       })
-      expect(container.querySelector('[data-testid="lounge-header-title"]')?.textContent).toBe(
-        'Documentation Desk',
-      )
-
-      // Switch back to room-arch-review, re-open drawer, and verify honest compaction feedback (nothing vs N compacted)
-      await act(async () => {
-        container.querySelector('[data-testid="lounge-room-item-room-arch-review"]')!.click()
-        await flushMicrotasks()
+      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
+      expect(updateSpy).toHaveBeenLastCalledWith({
+        sessionId: 'room-arch-review',
+        title: '架构讨论草稿',
       })
-      if (!doc.body.querySelector('[data-testid="lounge-room-drawer"]')) {
-        act(() => {
-          container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
-        })
-      }
+
+      // Trigger compaction from composer Context Vial and verify honest compaction feedback (nothing vs N compacted)
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
+        container.querySelector('[data-apsis-context-vial="true"]')!.click()
+      })
+      act(() => {
+        doc.body.querySelector('[data-apsis-vial-compact="true"]')!.click()
       })
       await act(async () => {
         const modal = doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')!
@@ -2691,7 +2656,10 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       )
 
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
+        container.querySelector('[data-apsis-context-vial="true"]')!.click()
+      })
+      act(() => {
+        doc.body.querySelector('[data-apsis-vial-compact="true"]')!.click()
       })
       await act(async () => {
         const modal = doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')!
@@ -3053,7 +3021,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
     })
   })
 
-  it('[B-P1-02, B-P1-03, B-P3-02] guards sidebar rename/archive/deep-link/manage-identities when drawer is dirty, merges clean server fields without clobbering draft, and auto-closes frozen modals on room switch/delete', async () => {
+  it('[B-P1-02, B-P1-03, B-P3-02] merges clean server fields without clobbering active scenario edit, allows frictionless navigation with instant-save, and auto-closes frozen modals on room switch/delete', async () => {
     await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
       const deepLink = createDeepLinkSubject(null)
@@ -3073,82 +3041,42 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Open drawer and edit ONLY topic
+      // Open drawer, expand collapsible Scenario editor, and edit ONLY scenario
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')).toBeNull()
       act(() => {
-        changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '未保存的主题草稿')
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+      })
+      act(() => {
+        changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '正在编辑的情景设定')
       })
 
-      // B-P1-02 (field-level merge): External same-room title update MUST sync clean title WITHOUT wiping unsaved topic draft!
+      // B-P1-02 (field-level merge): External same-room title update MUST sync clean title WITHOUT wiping active scenario edit!
       await act(async () => {
         await adapter.updateRoom({ sessionId: 'room-arch-review', title: '外部同步的新标题' })
         await flushMicrotasks()
       })
       expect(doc.body.querySelector('[data-testid="lounge-drawer-title-input"]')!.value).toBe('外部同步的新标题')
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe('未保存的主题草稿')
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe('正在编辑的情景设定')
 
-      // B-P1-02: Clicking "管理身份" while dirty triggers discard prompt instead of silently navigating away
+      // Collapse flushes scenario edit cleanly; Manage Identities works without blocking modal
+      await act(async () => {
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-collapse"]')!.click()
+        await flushMicrotasks()
+      })
       act(() => {
         doc.body.querySelector('[data-testid="lounge-manage-identities-btn"]')!.click()
       })
-      expect(onOpenUserPersonas).toHaveBeenCalledTimes(0)
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-discard-cancel"]')!.click()
-      })
+      expect(onOpenUserPersonas).toHaveBeenCalledTimes(1)
 
-      // B-P1-02: Cross-room deep link while dirty triggers discard prompt instead of silently dropping edits
+      // B-P1-03: Open compact confirm modal via composer Context Vial, then delete that room externally -> modal auto-closes!
       act(() => {
-        deepLink.push({ seq: 50, target: { sessionId: 'room-doc-polish' } })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="lounge-header-title"]')?.textContent).toBe('外部同步的新标题')
-
-      // B-P3-02: Clicking Reset returns drawer to clean AND clears pending external discard prompt
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-reset-btn"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).toBeNull()
-
-      // Dirty again -> sidebar archive & rename on active room both show discard prompt
-      act(() => {
-        changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '草稿2')
+        container.querySelector('[data-apsis-context-vial="true"]')!.click()
       })
       act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!.click()
-      })
-      expect(onArchiveRoom).toHaveBeenCalledTimes(0)
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-discard-cancel"]')!.click()
-      })
-
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-rename"]')!.click()
-      })
-      expect(container.querySelector('[data-testid="lounge-room-rename-input-room-arch-review"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-discard-confirm"]')!.click()
-      })
-      // Confirming discard closes drawer and resumes deferred inline rename
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
-      expect(container.querySelector('[data-testid="lounge-room-rename-input-room-arch-review"]')).not.toBeNull()
-
-      // B-P1-03: Open compact confirm modal on active room, then delete that room externally -> modal auto-closes!
-      act(() => {
-        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
+        doc.body.querySelector('[data-apsis-vial-compact="true"]')!.click()
       })
       expect(doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')).not.toBeNull()
       await act(async () => {
@@ -3435,7 +3363,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
     })
   })
 
-  it('[R2-P1-01, R2-P1-02, R2-P3-01] sends minimal diff patch from drawer, preserves dirty drawer on same-room deep-link, and ignores Escape during IME composition', async () => {
+  it('[R2-P1-01, R2-P1-02, R2-P3-01] sends minimal diff patch on scenario collapse, preserves open drawer on implicit same-room deep-link, closes on explicit openDrawer=false, and ignores Escape during IME composition', async () => {
     await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchWindowKeyDown }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
       const deepLink = createDeepLinkSubject(null)
@@ -3452,52 +3380,49 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Open drawer and edit ONLY topic
+      // Open drawer, expand Scenario, and edit ONLY scenario
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+      })
+      act(() => {
         changeInputValue(
           doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!,
-          '仅修改主题',
+          '仅修改情景设定',
         )
       })
 
-      // R2-P3-01: Escape during CJK IME composition (isComposing / keyCode 229) MUST NOT trigger discard prompt or close drawer
+      // R2-P3-01: Escape during CJK IME composition (isComposing / keyCode 229) MUST NOT close drawer
       act(() => {
         dispatchWindowKeyDown({ key: 'Escape', isComposing: true, keyCode: 229 })
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).toBeNull()
 
-      // R2-P1-02 (implicit openDrawer): Same-room deep link MUST keep dirty drawer open with draft intact
+      // R2-P1-02 (implicit openDrawer): Same-room deep link keeps drawer open with edit intact
       act(() => {
         deepLink.push({ seq: 81, target: { sessionId: 'room-arch-review' } })
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe('仅修改主题')
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).toBeNull()
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe('仅修改情景设定')
 
-      // R2-P1-02 (explicit openDrawer: false): Explicit close request on dirty drawer prompts instead of silently discarding
-      act(() => {
-        deepLink.push({ seq: 82, target: { sessionId: 'room-arch-review', openDrawer: false } })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-discard-cancel"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe('仅修改主题')
-
-      // R2-P1-01: Saving topic-only edit sends strictly `{ sessionId, topic }` (omitting untouched title/members/routing/maxRelayHops)
+      // R2-P1-01: Collapsing scenario flushes strictly `{ sessionId, topic }` (omitting untouched fields)
       await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')!.click()
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-collapse"]')!.click()
         await flushMicrotasks()
       })
       expect(updateSpy).toHaveBeenCalledTimes(1)
       expect(updateSpy.mock.calls[0]?.[0]).toEqual({
         sessionId: 'room-arch-review',
-        topic: '仅修改主题',
+        topic: '仅修改情景设定',
       })
+
+      // R2-P1-02 (explicit openDrawer: false): Closes open drawer cleanly
+      act(() => {
+        deepLink.push({ seq: 82, target: { sessionId: 'room-arch-review', openDrawer: false } })
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
     })
   })
 
@@ -3548,8 +3473,8 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       expect(container.querySelector('[data-lounge-view="create"]')).not.toBeNull()
     })
 
-    // 2. R2-P2-06: Deferred archive after dirty-drawer discard re-checks live relay busy state and aborts if room became active
-    await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
+    // 2. R2-P2-06: Archiving while live relay is active blocks archive and shows busy warning
+    await withMountedDom(async ({ doc, container, root }) => {
       const ctrl = makeControllablePhaseAdapter()
       const onArchiveRoom = vi.fn().mockResolvedValue(undefined)
 
@@ -3564,38 +3489,22 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Open drawer & make dirty while room is idle
-      act(() => {
-        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
-      })
-      act(() => {
-        changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '草稿')
-      })
-
-      // Trigger archive from sidebar -> opens discard confirmation
+      // Open action menu while room is idle, then room transitions to thinking BEFORE clicking archive!
       act(() => {
         container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
       })
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
-      expect(onArchiveRoom).toHaveBeenCalledTimes(0)
-
-      // Room transitions to thinking BEFORE user confirms discard!
-      act(() => {
         ctrl.setPhase('thinking')
       })
+      const archiveItem = doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!
+      expect(archiveItem.disabled).toBe(true)
       await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-drawer-discard-confirm"]')!.click()
+        archiveItem.click()
         await flushMicrotasks()
       })
 
-      // Live busy re-check blocks archive and shows busy warning
+      // Live busy guard disables and blocks archive cleanly
       expect(onArchiveRoom).toHaveBeenCalledTimes(0)
-      expect(container.querySelector('[data-testid="lounge-status-banner"]')?.textContent).toContain(
-        '正在发言',
-      )
     })
   })
 
@@ -3711,12 +3620,12 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       })
       expect(container.querySelector('[data-testid="lounge-retry-speaker-msg-fail-r2"]')!.disabled).toBe(true)
 
-      // R2-P3-04: compactRoom returning { compacted: false, refreshFailed: true } displays non-misleading notice
+      // R2-P3-04: compactRoom returning { compacted: false, refreshFailed: true } displays non-misleading notice (triggered from Context Vial)
       act(() => {
-        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+        container.querySelector('[data-apsis-context-vial="true"]')!.click()
       })
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
+        doc.body.querySelector('[data-apsis-vial-compact="true"]')!.click()
       })
       await act(async () => {
         const modal = doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')!
@@ -3956,12 +3865,15 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Open active room-arch-review drawer -> open Delete modal -> confirm delete (HTTP pending)
+      // Open active room-arch-review drawer -> open Delete modal via sidebar menu -> confirm delete (HTTP pending)
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-delete-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
+      })
+      act(() => {
+        doc.body.querySelector('[data-testid="lounge-room-action-delete"]')!.click()
       })
       act(() => {
         const modal = doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')!
@@ -3995,8 +3907,8 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
     })
 
-    // 3. R3-B-P2-05 & R3-B-P3-01: Header toggle respects dirty drawer & directDeepLink preserves tri-state openDrawer
-    await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
+    // 3. R3-B-P2-05 & R3-B-P3-01: Header toggle closes cleanly (instant-save) & directDeepLink preserves tri-state openDrawer
+    await withMountedDom(async ({ doc, container, root }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
 
       await act(async () => {
@@ -4010,24 +3922,11 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Open drawer & dirty topic
+      // Open drawer via header button
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
-      act(() => {
-        changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '未保存修改')
-      })
-
-      // R3-B-P2-05: Clicking header members button while dirty triggers discard confirmation instead of closing silently
-      act(() => {
-        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-discard-cancel"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).toBeNull()
 
       // R3-B-P3-01: Updating directDeepLink from openDrawer=undefined to openDrawer=false is NOT deduplicated away
       await act(async () => {
@@ -4040,7 +3939,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         )
         await flushMicrotasks()
       })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-discard-prompt"]')).not.toBeNull()
+      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
     })
   })
 
@@ -4377,11 +4276,14 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       })
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
-      // Dirty room-doc-polish's topic inside the drawer
+      // Expand Room B's scenario inside the drawer and start editing
+      act(() => {
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+      })
       act(() => {
         changeInputValue(
           doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!,
-          '房间B未保存草稿',
+          '房间B情景草稿',
         )
       })
 
@@ -4399,10 +4301,10 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Room B's dirty drawer MUST stay open with its unsaved draft completely intact!
+      // Room B's drawer MUST stay open with its active scenario edit completely intact!
       expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
       expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe(
-        '房间B未保存草稿',
+        '房间B情景草稿',
       )
     })
 
@@ -4932,6 +4834,370 @@ describe('UX-5 Batch 2 — Single-Chat Shell Unification (Focus Stage, Unified D
       unsubBridge()
       rightbarPortalHost.remove()
       expect(hoveredLounge).toBe(0)
+    })
+  })
+
+  it('Batch 3: renders LoungeMemberStrip quick-@ rail, unlimited collapsible Scenario, persona-first Roster, 3-card Speaking instant-save, and composer Context Vial', async () => {
+    await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
+      const base = makeAdapter({ scenario: 'active-chat' })
+      const baseSnap = base.state.getSnapshot()
+      const enrichedRooms = baseSnap.rooms.map((r, i) =>
+        i === 0
+          ? {
+              ...r,
+              contextUsage: {
+                estimatedTokens: 38400,
+                usedTokens: 38400,
+                contextWindow: 128000,
+                percent: 30,
+                systemTokens: 6400,
+                messageTokens: 32000,
+                surfaceMessageCount: 14,
+                canCompact: true,
+              },
+            }
+          : r,
+      )
+      const listeners = new Set<() => void>()
+      let currentSnap: LoungeSnapshot = {
+        ...baseSnap,
+        rooms: enrichedRooms,
+        autoCompactionThresholdRatio: 0.75,
+      }
+      const updateRoom = vi.fn(async (input: Parameters<LoungeAdapter['updateRoom']>[0]) => {
+        currentSnap = {
+          ...currentSnap,
+          rooms: currentSnap.rooms.map(r =>
+            r.sessionId === input.sessionId
+              ? {
+                  ...r,
+                  ...(input.title !== undefined ? { title: input.title } : {}),
+                  ...(input.topic !== undefined ? { topic: input.topic } : {}),
+                  ...(input.routingMode !== undefined ? { routingMode: input.routingMode } : {}),
+                  ...(input.memberAgentIds !== undefined
+                    ? { memberAgentIds: [...input.memberAgentIds] }
+                    : {}),
+                }
+              : r,
+          ),
+        }
+        for (const fn of listeners) fn()
+      })
+      const adapter: LoungeAdapter = {
+        ...base,
+        state: {
+          getSnapshot: () => currentSnap,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        updateRoom,
+      }
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, t: tZh }))
+        await flushMicrotasks()
+      })
+
+      // 1. Vertical LoungeMemberStrip renders all room members and clicking inserts `@DisplayName ` into composer
+      const strip = container.querySelector('[data-testid="lounge-member-strip"]')
+      expect(strip).not.toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="lounge-member-strip-architect"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="lounge-composer-input"]')!.value).toBe(
+        '@Architect ',
+      )
+
+      // 2. Composer embeds single-chat ApsisContextVial displaying live context usage percentage & triggering compact modal
+      const vialBtn = container.querySelector('[data-apsis-context-vial="true"]')
+      expect(vialBtn).not.toBeNull()
+      expect(vialBtn?.getAttribute('data-percent')).toBe('30')
+      act(() => {
+        vialBtn!.click()
+      })
+      const vialTotals = doc.body.querySelector('[data-apsis-vial-totals="true"]')
+      expect(vialTotals?.textContent).toContain('38.4k')
+      expect(vialTotals?.textContent).toContain('128k')
+      act(() => {
+        doc.body.querySelector('[data-apsis-vial-compact="true"]')!.click()
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')).not.toBeNull()
+      act(() => {
+        const modal = doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')!
+        modal.querySelectorAll('button')[0]!.click()
+      })
+
+      // 3. Settings drawer: clean headings (no composite "A与B"), collapsed unlimited Scenario, persona before AI roster, 3 Speaking cards
+      act(() => {
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+      })
+      const drawer = doc.body.querySelector('[data-testid="lounge-room-drawer"]')!
+      expect(drawer.textContent).not.toContain('设置与成员')
+      expect(drawer.textContent).not.toContain('发言与身份')
+      expect(drawer.textContent).not.toContain('历史与管理')
+      expect(drawer.textContent).not.toContain('单轮接力上限')
+      expect(drawer.textContent).not.toContain('记忆模式')
+
+      // Persona selector sits above AI member roster list inside 成员 section
+      const personaEl = drawer.querySelector('[data-testid="lounge-drawer-user-persona-select"]')!
+      const rosterEl = drawer.querySelector('[data-testid="lounge-drawer-roster-list"]')!
+      const drawerNodes = drawer.querySelectorAll('[data-testid]')
+      expect(drawerNodes.indexOf(personaEl)).toBeLessThan(drawerNodes.indexOf(rosterEl))
+
+      // Collapsible Scenario expands to unlimited-length textarea (>200 chars saved intact!)
+      expect(drawer.querySelector('[data-testid="lounge-drawer-topic-input"]')).toBeNull()
+      act(() => {
+        drawer.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+      })
+      const longScenario = '设定背景：'.repeat(60)
+      expect(longScenario.length).toBeGreaterThan(200)
+      const topicEl = drawer.querySelector('[data-testid="lounge-drawer-topic-input"]')!
+      expect(topicEl.getAttribute('maxlength')).toBeNull()
+      act(() => {
+        changeInputValue(topicEl, longScenario)
+      })
+      await act(async () => {
+        drawer.querySelector('[data-testid="lounge-drawer-scenario-collapse"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateRoom).toHaveBeenCalledWith({
+        sessionId: 'room-arch-review',
+        topic: longScenario,
+      })
+
+      // Speaking mode 3 radio cards instant-save cleanly
+      const routingCards = drawer.querySelectorAll('button[role="radio"][data-testid^="lounge-drawer-routing-"]')
+      expect(routingCards.map(el => el.getAttribute('data-testid'))).toEqual([
+        'lounge-drawer-routing-mention_and_judge',
+        'lounge-drawer-routing-round_robin',
+        'lounge-drawer-routing-mention_only',
+      ])
+      await act(async () => {
+        drawer.querySelector('[data-testid="lounge-drawer-routing-round_robin"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateRoom).toHaveBeenLastCalledWith({
+        sessionId: 'room-arch-review',
+        routingMode: 'round_robin',
+      })
+      expect(
+        drawer
+          .querySelector('[data-testid="lounge-drawer-routing-round_robin"]')
+          ?.getAttribute('aria-checked'),
+      ).toBe('true')
+    })
+  })
+
+  it('Batch 3 Review Regressions [B3-P1-01, B3-P1-02, B3-P2-02, B3-P2-03, B3-P2-06]: protects instant-save revert/error/roster receipts, disambiguates colliding @mentions, avoids fake 128k window, and dismisses @mention on vial open', async () => {
+    await withMountedDom(async ({ doc, container, root, changeInputValue, changeSelectValue, dispatchKeyDown }) => {
+      const base = makeAdapter({ scenario: 'active-chat' })
+      const baseSnap = base.state.getSnapshot()
+      const listeners = new Set<() => void>()
+      const pendingCalls: Array<{
+        readonly input: Parameters<LoungeAdapter['updateRoom']>[0]
+        readonly resolve: () => void
+        readonly reject: (err: Error) => void
+      }> = []
+
+      // Room with unknown contextWindow (null) & colliding member names ('Sam' x2 + 'all')
+      const baseRoom = baseSnap.rooms[0]!
+      const roomWithCollisions: LoungeRoomSummary = {
+        ...baseRoom,
+        topic: '初始情景A',
+        memberAgentIds: ['architect', 'researcher', 'critic'],
+        members: [
+          { agentId: 'architect', displayName: 'Sam', bio: '', accentColor: '' },
+          { agentId: 'researcher', displayName: 'Sam', bio: '', accentColor: '' },
+          { agentId: 'critic', displayName: 'all', bio: '', accentColor: '' },
+        ],
+        contextUsage: {
+          estimatedTokens: 2400,
+          usedTokens: 2400,
+          contextWindow: null,
+          percent: null,
+          systemTokens: 400,
+          messageTokens: 2000,
+          surfaceMessageCount: 4,
+          canCompact: true,
+        },
+      }
+      let snap: LoungeSnapshot = {
+        ...baseSnap,
+        rooms: [roomWithCollisions, ...baseSnap.rooms.slice(1)],
+        availableProfiles: [
+          ...roomWithCollisions.members,
+          { agentId: 'editor', displayName: 'Editor', bio: '', accentColor: '' },
+        ],
+      }
+
+      const emit = () => {
+        for (const fn of listeners) fn()
+      }
+
+      const updateRoom = vi.fn((input: Parameters<LoungeAdapter['updateRoom']>[0]) => {
+        return new Promise<LoungeRoomSummary>((resolve, reject) => {
+          pendingCalls.push({
+            input,
+            resolve: () => {
+              snap = {
+                ...snap,
+                rooms: snap.rooms.map(r => {
+                  if (r.sessionId !== input.sessionId) return r
+                  const nextIds = input.memberAgentIds ? [...input.memberAgentIds] : r.memberAgentIds
+                  return {
+                    ...r,
+                    ...(input.title !== undefined ? { title: input.title } : {}),
+                    ...(input.topic !== undefined ? { topic: input.topic } : {}),
+                    ...(input.routingMode !== undefined ? { routingMode: input.routingMode } : {}),
+                    memberAgentIds: nextIds,
+                    members: nextIds.map(
+                      id =>
+                        snap.availableProfiles.find(p => p.agentId === id) ?? {
+                          agentId: id,
+                          displayName: id,
+                          bio: '',
+                          accentColor: '',
+                        },
+                    ),
+                  }
+                }),
+              }
+              emit()
+              resolve(snap.rooms[0]!)
+            },
+            reject: err => {
+              reject(err)
+            },
+          })
+        })
+      })
+
+      const adapter: LoungeAdapter = {
+        ...base,
+        state: {
+          getSnapshot: () => snap,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        updateRoom,
+      }
+      const freshDraftStore = createApsisDraftStore()
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, draftStore: freshDraftStore, t: tZh }))
+        await flushMicrotasks()
+      })
+
+      // B3-P2-02: Colliding display names ('Sam' x2) and reserved '@all' member disambiguate cleanly to @agentId
+      act(() => {
+        container.querySelector('[data-testid="lounge-member-strip-researcher"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="lounge-composer-input"]')!.value).toBe(
+        '@researcher ',
+      )
+      act(() => {
+        container.querySelector('[data-testid="lounge-member-strip-critic"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="lounge-composer-input"]')!.value).toBe(
+        '@researcher @critic ',
+      )
+
+      // B3-P2-03 & B3-P2-06: Unknown contextWindow never fabricates 128k, and opening vial dismisses @mention popover
+      const composer = container.querySelector('[data-testid="lounge-composer-input"]')!
+      act(() => {
+        changeInputValue(composer, '@', 1)
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-mention-popover"]')).not.toBeNull()
+      const vialBtn = container.querySelector('[data-apsis-context-vial="true"]')!
+      expect(vialBtn.getAttribute('data-percent')).toBe('unknown')
+      expect(vialBtn.textContent).toContain('~2.4k')
+      act(() => {
+        vialBtn.click()
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-mention-popover"]')).toBeNull()
+      expect(doc.body.querySelector('[data-apsis-vial-totals="true"]')?.textContent).toBe('~2.4k')
+      expect(doc.body.querySelector('[data-apsis-vial-window="true"]')?.textContent).toContain('待获取')
+
+      // B3-P1-01: Topic edit A -> B (in-flight) -> revert A queues A; failed B never wipes newer edit C
+      act(() => {
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+      })
+      act(() => {
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+      })
+      const topicEl = doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!
+      act(() => {
+        changeInputValue(topicEl, '情景B')
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-collapse"]')!.click()
+      })
+      expect(pendingCalls).toHaveLength(1)
+      expect(pendingCalls[0]!.input.topic).toBe('情景B')
+
+      // While B is in-flight, reopen and revert back to server's original '初始情景A' -> MUST still queue A!
+      act(() => {
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+      })
+      act(() => {
+        changeInputValue(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!, '初始情景A')
+        doc.body.querySelector('[data-testid="lounge-drawer-scenario-collapse"]')!.click()
+      })
+      expect(pendingCalls).toHaveLength(2)
+      expect(pendingCalls[1]!.input.topic).toBe('初始情景A')
+
+      // Reject B while A is newer -> local value stays '初始情景A', then resolve A
+      await act(async () => {
+        pendingCalls[0]!.reject(new Error('network blip'))
+        await flushMicrotasks()
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')?.textContent).toContain(
+        '初始情景A',
+      )
+      await act(async () => {
+        pendingCalls[1]!.resolve()
+        await flushMicrotasks()
+      })
+      pendingCalls.length = 0
+
+      // B3-P1-02: Rapid roster edits (add editor -> remove critic -> receipt for add arrives -> move researcher up) NEVER resurrects critic!
+      act(() => {
+        changeSelectValue(doc.body.querySelector('[data-testid="lounge-drawer-add-select"]')!, 'editor')
+      })
+      act(() => {
+        doc.body.querySelector('[data-testid="lounge-drawer-remove-critic"]')!.click()
+      })
+      expect(pendingCalls).toHaveLength(2)
+      expect(pendingCalls[0]!.input.memberAgentIds).toEqual(['architect', 'researcher', 'critic', 'editor'])
+      expect(pendingCalls[1]!.input.memberAgentIds).toEqual(['architect', 'researcher', 'editor'])
+
+      // Intermediate receipt for step 1 (still containing critic) arrives while step 2 is in flight
+      await act(async () => {
+        pendingCalls[0]!.resolve()
+        await flushMicrotasks()
+      })
+      const orderAfterIntermediate = doc.body
+        .querySelectorAll('[data-testid^="lounge-drawer-member-"]')
+        .map(el => el.getAttribute('data-testid')!.replace('lounge-drawer-member-', ''))
+      expect(orderAfterIntermediate).toEqual(['architect', 'researcher', 'editor'])
+
+      // Reorder researcher up before step 2 settles -> step 3 MUST NOT include removed critic
+      act(() => {
+        dispatchKeyDown(doc.body.querySelector('[data-testid="lounge-drawer-member-researcher"]')!, {
+          key: 'ArrowUp',
+          altKey: true,
+        })
+      })
+      expect(pendingCalls).toHaveLength(3)
+      expect(pendingCalls[2]!.input.memberAgentIds).toEqual(['researcher', 'architect', 'editor'])
+
+      await act(async () => {
+        pendingCalls[1]!.resolve()
+        pendingCalls[2]!.resolve()
+        await flushMicrotasks()
+      })
     })
   })
 })

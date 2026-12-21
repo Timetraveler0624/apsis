@@ -13,9 +13,20 @@ import {
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
+import {
+  ApsisAttachMenu,
+  type ApsisAttachMenuItem,
+} from '../../fx/ApsisAttachMenu.js'
 import { ApsisBorderBeam } from '../../fx/ApsisBorderBeam.js'
 import { ApsisMetalSend } from '../../fx/ApsisMetalSend.js'
+import { APSIS_ATTACH_MENU_DEFAULTS } from '../../fx/stage.js'
 import { normalizeApsisSessionId } from '../../chat/apsis-stores.js'
+import {
+  ApsisContextVial,
+  resolveContextVialLevel,
+  type ContextBreakdownProjectionLike,
+  type ContextVialOccupancy,
+} from '../../prism/ApsisContextVial.js'
 import type { ShellTranslate } from '../../i18n.js'
 import {
   getSharedApsisDraftStore,
@@ -40,8 +51,14 @@ import {
   getLoungeDraftGuardState,
   LoungeAvatarBadge,
   resolveActiveApsisTheme,
+  resolveSafeMentionToken,
 } from './LoungeShared.js'
 import css from './LoungeComposer.module.css'
+
+export interface LoungePendingMentionRequest {
+  readonly seq: number
+  readonly token: string
+}
 
 export interface LoungeComposerProps {
   readonly room: LoungeRoomSummary
@@ -50,6 +67,10 @@ export interface LoungeComposerProps {
   readonly interruptActiveStreamOnUserMessage?: boolean
   readonly initialMentionOpen?: boolean
   readonly draftStore?: ApsisDraftStore
+  readonly autoCompactionThresholdRatio?: number
+  readonly compacting?: boolean
+  readonly pendingMention?: LoungePendingMentionRequest | null
+  readonly onRequestCompact?: () => void
   readonly onSend: (text: string, attachments: readonly LoungeAttachmentDraft[]) => Promise<void>
   readonly onStopRelay: () => Promise<void>
   readonly t: ShellTranslate
@@ -77,7 +98,43 @@ type MentionOption =
     }
 
 const EMAIL_PREFIX_RE = /[a-zA-Z0-9._%+-]/
-const MENTION_ALL_DRAFT_RE = /(?:^|[^a-zA-Z0-9._%+-])@(?:all|everyone|全体成员|全体)(?![a-zA-Z0-9_-])/i
+
+const LOUNGE_FILE_ICON = (
+  <svg
+    viewBox="0 0 24 24"
+    width="15"
+    height="15"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+    <polyline points="14 2 14 8 20 8" />
+    <line x1="12" y1="18" x2="12" y2="12" />
+    <line x1="9" y1="15" x2="15" y2="15" />
+  </svg>
+)
+
+const LOUNGE_IMAGE_ICON = (
+  <svg
+    viewBox="0 0 24 24"
+    width="15"
+    height="15"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+    <circle cx="8.5" cy="8.5" r="1.5" />
+    <polyline points="21 15 16 10 5 21" />
+  </svg>
+)
 
 function detectActiveMention(value: string, cursor: number): ActiveMentionSpan | null {
   const safeCursor = Math.max(0, Math.min(cursor, value.length))
@@ -121,6 +178,10 @@ export function LoungeComposer({
   interruptActiveStreamOnUserMessage = true,
   initialMentionOpen = false,
   draftStore: providedDraftStore,
+  autoCompactionThresholdRatio,
+  compacting = false,
+  pendingMention = null,
+  onRequestCompact,
   onSend,
   onStopRelay,
   t,
@@ -150,6 +211,7 @@ export function LoungeComposer({
   const mentionPopoverRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const imageInputRef = useRef<HTMLInputElement | null>(null)
   const textRef = useRef(text)
   textRef.current = text
   const attachmentsRef = useRef<readonly LoungeAttachmentDraft[]>(attachments)
@@ -211,6 +273,40 @@ export function LoungeComposer({
     })
   }, [draftStore, initialMentionOpen])
 
+  // Insert `@DisplayName ` into the composer when triggered from LoungeMemberStrip or LoungeRoomDrawer.
+  const lastMentionReqSeqRef = useRef<number>(pendingMention?.seq ?? 0)
+  useEffect(() => {
+    if (!pendingMention || pendingMention.seq <= lastMentionReqSeqRef.current) return
+    lastMentionReqSeqRef.current = pendingMention.seq
+    const rawToken = pendingMention.token.trim()
+    if (!rawToken) return
+    const current = textRef.current
+    const needsLeadingSpace = current.length > 0 && !/\s$/.test(current)
+    const nextText = `${current}${needsLeadingSpace ? ' ' : ''}${rawToken} `
+    const nextCaret = nextText.length
+    bumpLoungeDraftRevision(draftStore, room.sessionId)
+    textRef.current = nextText
+    setText(nextText)
+    draftStore.setLoungeDraft(room.sessionId, nextText)
+    setMentionSpan(null)
+    setMentionDismissed(false)
+    setActiveMentionIdx(0)
+
+    const focusCaret = () => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      if (typeof el.setSelectionRange === 'function') {
+        el.setSelectionRange(nextCaret, nextCaret)
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(focusCaret)
+    } else {
+      focusCaret()
+    }
+  }, [pendingMention, draftStore, room.sessionId])
+
   const relayActive = isRoomRelayActive(room.relay)
   // Strict §3/§5 single-protagonist mutex: BorderBeam lights up ONLY during `speaking`.
   const beamActive = room.relay.phase === 'speaking'
@@ -249,7 +345,7 @@ export function LoungeComposer({
         kind: 'member',
         key: member.agentId,
         member,
-        insertToken: `@${member.displayName}`,
+        insertToken: resolveSafeMentionToken(member, room.members),
       }
       if (!query) {
         scored.push({ option, score: 500 - idx, order: idx + 1 })
@@ -370,11 +466,84 @@ export function LoungeComposer({
     }
   }, [text, room.sessionId])
 
-  const highlightedOption = mentionOpen ? mentionOptions[activeMentionIdx] : undefined
-  const draftMentionsAll = MENTION_ALL_DRAFT_RE.test(text)
-  const showAllClippedHint =
-    room.members.length > room.maxRelayHops &&
-    (draftMentionsAll || highlightedOption?.kind === 'all')
+  const contextVialState = useMemo<{
+    readonly occupancy: ContextVialOccupancy | null
+    readonly breakdown: ContextBreakdownProjectionLike | null
+    readonly canCompact: boolean
+  }>(() => {
+    const usage = room.contextUsage
+    if (usage) {
+      const usedTokens = Math.max(0, usage.usedTokens ?? usage.estimatedTokens ?? 0)
+      const hasKnownWindow =
+        typeof usage.contextWindow === 'number' &&
+        Number.isFinite(usage.contextWindow) &&
+        usage.contextWindow > 0
+      const contextWindow = hasKnownWindow ? usage.contextWindow! : 0
+      const percent = hasKnownWindow
+        ? typeof usage.percent === 'number' && Number.isFinite(usage.percent)
+          ? Math.max(0, Math.min(100, Math.round(usage.percent)))
+          : Math.max(0, Math.min(100, Math.round((usedTokens / contextWindow) * 100)))
+        : 0
+      const systemTokens =
+        typeof usage.systemTokens === 'number' && Number.isFinite(usage.systemTokens)
+          ? Math.max(0, usage.systemTokens)
+          : 0
+      const messageTokens =
+        typeof usage.messageTokens === 'number' && Number.isFinite(usage.messageTokens)
+          ? Math.max(0, usage.messageTokens)
+          : Math.max(0, usedTokens - systemTokens)
+      return {
+        occupancy: {
+          percent,
+          usedTokens,
+          contextWindow,
+          level: hasKnownWindow ? resolveContextVialLevel(percent) : 'normal',
+          unknownWindow: !hasKnownWindow,
+        },
+        breakdown: {
+          systemTokens,
+          toolsTokens: 0,
+          messageTokens,
+        },
+        canCompact: room.state === 'loaded' && usage.canCompact !== false,
+      }
+    }
+    if (!onRequestCompact) {
+      return { occupancy: null, breakdown: null, canCompact: false }
+    }
+    return {
+      occupancy: {
+        percent: 0,
+        usedTokens: 0,
+        contextWindow: 0,
+        level: 'normal',
+        unknownWindow: true,
+      },
+      breakdown: null,
+      canCompact: room.state === 'loaded',
+    }
+  }, [room.contextUsage, room.state, onRequestCompact])
+
+  const attachDisabled = disabled || attachments.length >= LOUNGE_MAX_ATTACHMENTS
+  const attachItems = useMemo<readonly ApsisAttachMenuItem[]>(
+    () => [
+      {
+        id: 'upload-file',
+        label: t('chat.composer.attach.uploadFile'),
+        icon: LOUNGE_FILE_ICON,
+        disabled: attachDisabled,
+        onSelect: () => fileInputRef.current?.click(),
+      },
+      {
+        id: 'upload-image',
+        label: t('chat.composer.attach.uploadImage'),
+        icon: LOUNGE_IMAGE_ICON,
+        disabled: attachDisabled,
+        onSelect: () => imageInputRef.current?.click(),
+      },
+    ],
+    [t, attachDisabled],
+  )
 
   const mentionSpanRef = useRef<ActiveMentionSpan | null>(mentionSpan)
   mentionSpanRef.current = mentionSpan
@@ -816,15 +985,6 @@ export function LoungeComposer({
           })}
         </div>
       )}
-
-      {showAllClippedHint && (
-        <div className={css.mentionClippedNote} data-testid="lounge-mention-all-clipped">
-          {t('lounge.composer.mentionAllClippedHint', {
-            max: room.maxRelayHops,
-            total: room.members.length,
-          })}
-        </div>
-      )}
     </div>
   ) : null
 
@@ -956,38 +1116,49 @@ export function LoungeComposer({
                     className={css.hiddenFileInput}
                     aria-hidden="true"
                     tabIndex={-1}
+                    data-testid="lounge-composer-file-input"
                     onChange={handleFileInputChange}
                   />
-                  <button
-                    type="button"
-                    className={css.attachBtn}
-                    disabled={disabled || attachments.length >= LOUNGE_MAX_ATTACHMENTS}
-                    aria-label={t('lounge.composer.attachButton')}
-                    title={t('lounge.composer.attachButton')}
-                    data-testid="lounge-composer-attach-btn"
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    <svg
-                      className={css.attachIcon}
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden="true"
-                    >
-                      <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                    </svg>
-                  </button>
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    multiple
+                    accept="image/png,image/jpeg,image/webp"
+                    className={css.hiddenFileInput}
+                    aria-hidden="true"
+                    tabIndex={-1}
+                    data-testid="lounge-composer-image-input"
+                    onChange={handleFileInputChange}
+                  />
+                  <ApsisAttachMenu
+                    direction="up"
+                    mode={APSIS_ATTACH_MENU_DEFAULTS.mode}
+                    gooeyBlurPx={APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx}
+                    items={attachItems}
+                    disabled={attachDisabled}
+                    triggerLabel={t('lounge.composer.attachButton')}
+                    onOpenChange={nextOpen => {
+                      if (nextOpen) setMentionDismissed(true)
+                    }}
+                  />
 
-                  {showAllClippedHint && !mentionOpen && (
-                    <span className={css.inlineClippedNote} data-testid="lounge-inline-all-clipped">
-                      {t('lounge.composer.mentionAllClippedHint', {
-                        max: room.maxRelayHops,
-                        total: room.members.length,
-                      })}
-                    </span>
+                  {contextVialState.occupancy && (
+                    <ApsisContextVial
+                      occupancy={contextVialState.occupancy}
+                      breakdown={contextVialState.breakdown}
+                      streaming={relayActive}
+                      compacting={compacting}
+                      compactDisabled={
+                        disabled || relayActive || compacting || !contextVialState.canCompact
+                      }
+                      autoThresholdRatio={autoCompactionThresholdRatio}
+                      onCompact={onRequestCompact}
+                      onOpenChange={nextOpen => {
+                        if (nextOpen) setMentionDismissed(true)
+                      }}
+                      closeOnCompact
+                      t={t}
+                    />
                   )}
                 </div>
 

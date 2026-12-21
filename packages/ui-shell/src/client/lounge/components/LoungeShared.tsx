@@ -44,6 +44,35 @@ export function cx(...parts: readonly (string | false | null | undefined)[]): st
   return parts.filter(Boolean).join(' ')
 }
 
+const RESERVED_MENTION_ALL_NAMES = new Set(['all', 'everyone', '全体', '全体成员'])
+
+/**
+ * Returns `@DisplayName` when unambiguous in the room, or falls back to `@agentId`
+ * whenever the display name is empty, contains whitespace, collides with `@all`/`@全体`,
+ * or collides case-insensitively with another member's display name or agentId.
+ */
+export function resolveSafeMentionToken(
+  member: Pick<LoungeMember, 'agentId' | 'displayName'>,
+  allMembers: readonly Pick<LoungeMember, 'agentId' | 'displayName'>[],
+): string {
+  const rawName = member.displayName.trim()
+  if (!rawName || /\s/.test(rawName)) {
+    return `@${member.agentId}`
+  }
+  const lowerName = rawName.toLowerCase()
+  if (RESERVED_MENTION_ALL_NAMES.has(lowerName)) {
+    return `@${member.agentId}`
+  }
+  const hasCollision = allMembers.some(other => {
+    if (other.agentId === member.agentId) return false
+    return (
+      other.displayName.trim().toLowerCase() === lowerName ||
+      other.agentId.trim().toLowerCase() === lowerName
+    )
+  })
+  return hasCollision ? `@${member.agentId}` : `@${rawName}`
+}
+
 // ---------------------------------------------------------------------------
 // Cross-Mount Draft Revision & Deleted-Room Guard (R3-B-P2-01)
 // ---------------------------------------------------------------------------

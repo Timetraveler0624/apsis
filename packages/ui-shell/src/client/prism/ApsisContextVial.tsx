@@ -47,6 +47,8 @@ export interface ContextVialOccupancy {
   readonly usedTokens: number
   readonly contextWindow: number
   readonly level: ContextVialLevel
+  /** True when backend has not yet probed the model context window; avoids displaying a fabricated window cap. */
+  readonly unknownWindow?: boolean
 }
 
 export interface ContextSpliceSegment {
@@ -169,6 +171,10 @@ export interface ApsisContextVialProps {
   readonly compactionErrorMessage?: string | null
   readonly onDismissCompactionError?: () => void
   readonly onCompact?: () => void | Promise<unknown>
+  /** Close the breakdown popover immediately when clicking compact (e.g. when the host opens a confirmation modal). */
+  readonly closeOnCompact?: boolean
+  /** Notifies host whenever the breakdown popover opens or closes (e.g. to dismiss sibling popovers). */
+  readonly onOpenChange?: (open: boolean) => void
   readonly reducedMotion?: boolean
   readonly t?: ShellTranslate
   readonly className?: string
@@ -190,6 +196,8 @@ export function ApsisContextVial({
   compactionErrorMessage,
   onDismissCompactionError,
   onCompact,
+  closeOnCompact = false,
+  onOpenChange,
   reducedMotion: reducedMotionOverride,
   t: providedT,
   className,
@@ -202,6 +210,7 @@ export function ApsisContextVial({
   const mountedRef = useRef(true)
 
   const [open, setOpen] = useState(false)
+  const openRef = useRef(false)
   const [hoveredSlice, setHoveredSlice] = useState<ContextSpliceKey | null>(null)
   const [localCompacting, setLocalCompacting] = useState(false)
   const [compactError, setCompactError] = useState<string | null>(null)
@@ -218,23 +227,37 @@ export function ApsisContextVial({
     [explicitOccupancy, pressure],
   )
 
+  const updateOpen = useCallback(
+    (next: boolean) => {
+      if (openRef.current === next) return
+      openRef.current = next
+      setOpen(next)
+      if (!next) {
+        setHoveredSlice(null)
+      }
+      onOpenChange?.(next)
+    },
+    [onOpenChange],
+  )
+
   useEffect(() => {
     if (!occupancy && open) {
-      setOpen(false)
-      setHoveredSlice(null)
+      updateOpen(false)
     }
-  }, [occupancy, open])
+  }, [occupancy, open, updateOpen])
 
   const handleClose = useCallback(() => {
-    setOpen(false)
-    setHoveredSlice(null)
-  }, [])
+    updateOpen(false)
+  }, [updateOpen])
 
   const isCompacting = Boolean(controlledCompacting) || localCompacting
 
   const handleCompact = useCallback(async () => {
     if (!onCompact || isCompacting || compactDisabled) return
     setCompactError(null)
+    if (closeOnCompact) {
+      handleClose()
+    }
     setLocalCompacting(true)
     try {
       await onCompact()
@@ -247,7 +270,7 @@ export function ApsisContextVial({
         setLocalCompacting(false)
       }
     }
-  }, [onCompact, isCompacting, compactDisabled, t])
+  }, [onCompact, isCompacting, compactDisabled, closeOnCompact, handleClose, t])
 
   const segments = useMemo(
     () => (occupancy ? buildContextSpliceSegments(occupancy, breakdown) : []),
@@ -256,10 +279,16 @@ export function ApsisContextVial({
 
   if (!occupancy) return null
 
-  const { percent, usedTokens, contextWindow, level } = occupancy
-  const bubbling = (streaming || isCompacting) && !reducedMotion && percent > 0
-  const reading = `${percent}%`
-  const ariaLabel = t('chat.context.percent', { percent })
+  const { percent, usedTokens, contextWindow, level, unknownWindow } = occupancy
+  const bubbling = (streaming || isCompacting) && !reducedMotion && (percent > 0 || (Boolean(unknownWindow) && usedTokens > 0))
+  const reading = unknownWindow
+    ? usedTokens > 0
+      ? `~${formatCompactTokens(usedTokens)}`
+      : '--'
+    : `${percent}%`
+  const ariaLabel = unknownWindow
+    ? t('vial.title')
+    : t('chat.context.percent', { percent })
   const statusText = isCompacting ? t('vial.compacting') : t(LEVEL_STATUS_KEY[level])
   const autoThresholdPercent =
     typeof autoThresholdRatio === 'number' && Number.isFinite(autoThresholdRatio)
@@ -267,7 +296,7 @@ export function ApsisContextVial({
       : null
 
   const liquidStyle: CSSProperties = {
-    height: `${percent}%`,
+    height: unknownWindow ? '0%' : `${percent}%`,
   }
 
   const visibleBarSegments = segments.filter(seg => seg.barWidthPercent > 0)
@@ -282,7 +311,7 @@ export function ApsisContextVial({
         className={triggerClass}
         data-apsis-context-vial="true"
         data-level={level}
-        data-percent={percent}
+        data-percent={unknownWindow ? 'unknown' : percent}
         data-streaming={streaming ? 'true' : 'false'}
         data-bubbling={bubbling ? 'true' : 'false'}
         aria-label={ariaLabel}
@@ -290,11 +319,11 @@ export function ApsisContextVial({
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         title={`${ariaLabel} · ${statusText}`}
-        onClick={() => setOpen(v => !v)}
+        onClick={() => updateOpen(!open)}
       >
         <span className={styles.tube} aria-hidden="true">
           <span className={styles.liquid} style={liquidStyle}>
-            {percent > 0 ? <span className={styles.meniscus} /> : null}
+            {!unknownWindow && percent > 0 ? <span className={styles.meniscus} /> : null}
           </span>
           {bubbling ? (
             <span className={styles.bubbles} data-apsis-vial-bubbles="true">
@@ -326,7 +355,9 @@ export function ApsisContextVial({
             </span>
           </span>
           <span className={styles.tokenTotals} data-apsis-vial-totals="true">
-            {`~${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}`}
+            {unknownWindow
+              ? `~${formatCompactTokens(usedTokens)}`
+              : `~${formatCompactTokens(usedTokens)} / ${formatCompactTokens(contextWindow)}`}
           </span>
         </div>
 
@@ -395,7 +426,7 @@ export function ApsisContextVial({
 
         <div className={styles.windowRow} data-apsis-vial-window="true">
           <span>{t('chat.context.window')}</span>
-          <span>{formatCompactTokens(contextWindow)}</span>
+          <span>{unknownWindow ? t('vial.windowUnknown') : formatCompactTokens(contextWindow)}</span>
         </div>
 
         {autoThresholdPercent !== null ? (

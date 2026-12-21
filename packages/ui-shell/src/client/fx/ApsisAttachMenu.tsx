@@ -258,7 +258,9 @@ export function ApsisAttachMenu({
     [isOpen, items.length],
   )
 
-  const effectiveMode: ApsisAttachMenuMode = reducedMotion ? 'glass' : mode
+  const supportsGooeyLayout = typeof ResizeObserver === 'function'
+  const effectiveMode: ApsisAttachMenuMode =
+    reducedMotion || !supportsGooeyLayout ? 'glass' : mode
   const isDown = direction === 'down'
   const closedPillY = isDown ? -CLOSED_PILL_Y_PX : CLOSED_PILL_Y_PX
   const gooeyTransition = useMemo(() => ({ stiffness: 360, damping: 24, mass: 0.9 }), [])

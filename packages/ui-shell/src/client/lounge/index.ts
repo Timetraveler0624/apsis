@@ -38,6 +38,10 @@ export {
   type LoungeComposerProps,
 } from './components/LoungeComposer.js'
 export {
+  LoungeMemberStrip,
+  type LoungeMemberStripProps,
+} from './components/LoungeMemberStrip.js'
+export {
   LoungeRoomDrawer,
   type LoungeRoomDrawerProps,
 } from './components/LoungeRoomDrawer.js'

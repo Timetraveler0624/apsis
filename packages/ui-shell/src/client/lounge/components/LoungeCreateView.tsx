@@ -15,13 +15,9 @@ import {
   SettingsInput,
   SettingsSegment,
   SettingsSelect,
-  SettingsSlider,
 } from '../../settings/components/SettingsControls.js'
 import {
-  LOUNGE_MAX_RELAY_HOPS,
-  LOUNGE_MAX_TOPIC_LENGTH,
   LOUNGE_MIN_MEMBERS,
-  LOUNGE_MIN_RELAY_HOPS,
   type ApsisUserPersonaRecordLike,
   type LoungeCreateInput,
   type LoungeMember,
@@ -61,14 +57,14 @@ export interface LoungeCreateViewProps {
 
 const ROUTING_MODES: readonly LoungeRoutingMode[] = [
   'mention_and_judge',
-  'mention_only',
   'round_robin',
+  'mention_only',
 ]
 
 export function LoungeCreateView({
   availableProfiles,
   defaultRoutingMode,
-  defaultMaxRelayHops,
+  defaultMaxRelayHops: _defaultMaxRelayHops,
   userPersonas = [],
   defaultUserPersonaId = null,
   humanDisplayName,
@@ -86,7 +82,6 @@ export function LoungeCreateView({
   const [topic, setTopic] = useState('')
   const [selectedIds, setSelectedIds] = useState<readonly string[]>([])
   const [routingMode, setRoutingMode] = useState<LoungeRoutingMode>(defaultRoutingMode)
-  const [maxRelayHops, setMaxRelayHops] = useState<number>(defaultMaxRelayHops)
   const [memoryMode, setMemoryMode] = useState<LoungeMemoryMode>('readonly')
   const [userPersonaId, setUserPersonaId] = useState('')
   const [hideHumanIdentity, setHideHumanIdentity] = useState(false)
@@ -95,7 +90,6 @@ export function LoungeCreateView({
 
   const nameId = useId()
   const topicId = useId()
-  const hopsId = useId()
   const userPersonaSelectId = useId()
 
   const notEnoughProfiles = availableProfiles.length < LOUNGE_MIN_MEMBERS
@@ -135,13 +129,12 @@ export function LoungeCreateView({
 
   const moreSummary = useMemo(() => {
     const routingShort = t(routingModeShortLabelKey(routingMode))
-    const hopsSummary = t('lounge.create.moreSummaryHops', { count: maxRelayHops })
     const memorySummary =
       memoryMode === 'incognito'
         ? t('lounge.header.memoryIncognito')
         : t('lounge.header.memoryReadonly')
-    return `${routingShort} · ${hopsSummary} · ${memorySummary}`
-  }, [routingMode, maxRelayHops, memoryMode, t])
+    return `${routingShort} · ${memorySummary}`
+  }, [routingMode, memoryMode, t])
 
   const toggleProfile = useCallback((agentId: string) => {
     setValidationError(null)
@@ -160,10 +153,9 @@ export function LoungeCreateView({
     setValidationError(null)
     void onSubmit({
       ...(title.trim() ? { title: title.trim() } : {}),
-      ...(topic.trim() ? { topic: topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) } : {}),
+      ...(topic.trim() ? { topic: topic.trim() } : {}),
       memberAgentIds: [...selectedIds],
       routingMode,
-      maxRelayHops,
       memoryMode,
       hideHumanIdentity,
       ...(userPersonaId ? { userPersonaId } : {}),
@@ -290,14 +282,11 @@ export function LoungeCreateView({
                   <label htmlFor={topicId} className={css.label}>
                     {t('lounge.create.topicLabel')}
                   </label>
-                  <span className={css.metaCount}>
-                    {topic.length}/{LOUNGE_MAX_TOPIC_LENGTH}
-                  </span>
+                  <span className={css.metaCount}>{t('lounge.common.optional')}</span>
                 </div>
                 <MemoryTextarea
                   id={topicId}
-                  rows={2}
-                  maxLength={LOUNGE_MAX_TOPIC_LENGTH}
+                  rows={3}
                   value={topic}
                   disabled={submitting}
                   placeholder={t('lounge.create.topicPlaceholder')}
@@ -317,26 +306,6 @@ export function LoungeCreateView({
                   disabled={submitting}
                   ariaLabel={t('lounge.create.routingLabel')}
                   onChange={setRoutingMode}
-                />
-              </div>
-
-              <div className={css.field}>
-                <div className={css.labelWithHelp}>
-                  <label htmlFor={hopsId} className={css.label}>
-                    {t('lounge.create.maxHopsLabel')}
-                  </label>
-                  <LoungeHelpTip text={t('lounge.create.maxHopsHint')} />
-                </div>
-                <SettingsSlider
-                  id={hopsId}
-                  min={LOUNGE_MIN_RELAY_HOPS}
-                  max={LOUNGE_MAX_RELAY_HOPS}
-                  step={1}
-                  value={maxRelayHops}
-                  displayValue={String(maxRelayHops)}
-                  disabled={submitting}
-                  ariaLabel={t('lounge.create.maxHopsLabel')}
-                  onChange={setMaxRelayHops}
                 />
               </div>
 

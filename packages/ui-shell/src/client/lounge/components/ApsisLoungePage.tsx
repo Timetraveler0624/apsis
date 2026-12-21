@@ -35,14 +35,16 @@ import {
   type LoungeCreateInput,
   type LoungeDeepLinkEnvelope,
   type LoungeDeepLinkTarget,
+  type LoungeMember,
   type LoungeMessage,
   type LoungeRoomSummary,
   type LoungeRosterUpdateInput,
 } from '../types.js'
 import type { LoungeRightbarBridge } from '../lounge-rightbar-bridge.js'
-import { LoungeComposer } from './LoungeComposer.js'
+import { LoungeComposer, type LoungePendingMentionRequest } from './LoungeComposer.js'
 import { LoungeCreateView } from './LoungeCreateView.js'
 import { LoungeHeader } from './LoungeHeader.js'
+import { LoungeMemberStrip } from './LoungeMemberStrip.js'
 import { LoungeMessageStream } from './LoungeMessageStream.js'
 import { LoungeRelayBar } from './LoungeRelayBar.js'
 import { LoungeRoomDrawer } from './LoungeRoomDrawer.js'
@@ -53,6 +55,7 @@ import {
   ImageLightboxModal,
   isDefaultHumanPlaceholder,
   markLoungeRoomDraftDeleted,
+  resolveSafeMentionToken,
   useLoungeState,
   useLoungeTranslator,
   type ImageLightboxTarget,
@@ -82,15 +85,6 @@ interface LoungeNotice {
   readonly tone: 'info' | 'success' | 'warn' | 'danger'
   readonly message: string
 }
-
-type PendingNavigationAction =
-  | { readonly kind: 'select-room'; readonly room: LoungeRoomSummary }
-  | { readonly kind: 'start-create' }
-  | { readonly kind: 'deep-link'; readonly target: LoungeDeepLinkTarget }
-  | { readonly kind: 'open-user-personas' }
-  | { readonly kind: 'archive-room'; readonly sessionId: string }
-  | { readonly kind: 'start-rename'; readonly room: LoungeRoomSummary }
-  | { readonly kind: 'close-drawer' }
 
 interface CompactTargetRoom {
   readonly sessionId: string
@@ -194,15 +188,13 @@ export function ApsisLoungePage({
   const [drawerOpen, setDrawerOpen] = useState<boolean>(
     Boolean(initialDrawerOpen || (initialHideIdentityModalOpen && !initialCreateMode)),
   )
-  const [drawerCloseRequestSeq, setDrawerCloseRequestSeq] = useState(0)
-  const [drawerDirty, setDrawerDirty] = useState(false)
-  const [pendingNavAction, setPendingNavAction] = useState<PendingNavigationAction | null>(null)
+  const [pendingMention, setPendingMention] = useState<LoungePendingMentionRequest | null>(null)
   const [pendingRenameRoomId, setPendingRenameRoomId] = useState<string | null>(null)
   const [openingRoomId, setOpeningRoomId] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [creatingRoom, setCreatingRoom] = useState(false)
   const [createSubmitError, setCreateSubmitError] = useState<string | null>(null)
-  const [savingDrawer, setSavingDrawer] = useState(false)
+  const [savingDrawerCount, setSavingDrawerCount] = useState(0)
   const [savingHideHuman, setSavingHideHuman] = useState(false)
   const [pendingRetries, setPendingRetries] = useState<readonly PendingRetryEntry[]>([])
   const [compacting, setCompacting] = useState(false)
@@ -318,8 +310,8 @@ export function ApsisLoungePage({
   createModeRef.current = createMode
   const drawerOpenRef = useRef<boolean>(drawerOpen)
   drawerOpenRef.current = drawerOpen
-  const drawerDirtyRef = useRef<boolean>(drawerDirty)
-  drawerDirtyRef.current = drawerDirty
+  const drawerFlushRef = useRef<(() => void) | null>(null)
+  const mentionReqSeqRef = useRef(0)
   const drawerOwnerRoomNormRef = useRef<string>(
     drawerOpen && activeRoom ? normalizeApsisSessionId(activeRoom.sessionId) : '',
   )
@@ -380,8 +372,7 @@ export function ApsisLoungePage({
 
     if (prevNorm !== activeNorm) {
       prevActiveRoomIdRef.current = activeRoom?.sessionId ?? null
-      setDrawerDirty(false)
-      setPendingNavAction(null)
+      setPendingMention(null)
       setDismissedStreamErrorSig(null)
       // R4-B-P1-02: Migrate open drawer ownership to the newly active room on normal room switches
       // (unless the drawer was just closed because the previous room vanished).
@@ -541,7 +532,6 @@ export function ApsisLoungePage({
       setCreateSubmitError(null)
       setCompactTargetRoom(null)
       setDeleteTargetRoom(null)
-      setPendingNavAction(null)
       const isCold = room.state === 'indexed'
       setOpeningRoomId(isCold ? room.sessionId : null)
       try {
@@ -565,18 +555,9 @@ export function ApsisLoungePage({
 
   const requestSelectRoom = useCallback(
     (room: LoungeRoomSummary) => {
-      if (
-        drawerOpen &&
-        drawerDirty &&
-        activeRoom &&
-        normalizeApsisSessionId(room.sessionId) !== normalizeApsisSessionId(activeRoom.sessionId)
-      ) {
-        setPendingNavAction({ kind: 'select-room', room })
-        return
-      }
       void activateRoom(room)
     },
-    [drawerOpen, drawerDirty, activeRoom, activateRoom],
+    [activateRoom],
   )
 
   const executeDeepLinkTarget = useCallback(
@@ -590,7 +571,6 @@ export function ApsisLoungePage({
         setCreateMode(true)
         setCreateSubmitError(null)
         setDrawerOpen(false)
-        setPendingNavAction(null)
         return
       }
       const targetSessionId = resolved.sessionId ?? target.sessionId?.trim() ?? null
@@ -601,17 +581,15 @@ export function ApsisLoungePage({
       createModeRef.current = false
       setCreateMode(false)
       setCreateSubmitError(null)
-      setPendingNavAction(null)
-      // R2-P1-02: Never silently close an open dirty drawer when a same-room deep link arrives.
       if (!isSameActiveRoom) {
         drawerOwnerRoomNormRef.current = resolved.openDrawer ? norm : ''
         drawerOpenRef.current = resolved.openDrawer
         setDrawerOpen(resolved.openDrawer)
-      } else if (resolved.openDrawer) {
+      } else if (target.openDrawer === true) {
         drawerOwnerRoomNormRef.current = norm
         drawerOpenRef.current = true
         setDrawerOpen(true)
-      } else if (!(drawerOpenRef.current && drawerDirtyRef.current)) {
+      } else if (target.openDrawer === false) {
         drawerOwnerRoomNormRef.current = ''
         drawerOpenRef.current = false
         setDrawerOpen(false)
@@ -630,25 +608,7 @@ export function ApsisLoungePage({
     [snapshot.rooms, activeRoom, activateRoom, adapter, showNotice, t],
   )
 
-  // B-P1-02 & R2-P1-02: Cross-room, create-mode, or explicit drawer-close deep links honor dirty drawer confirmation.
-  const applyDeepLinkTarget = useCallback(
-    (target: LoungeDeepLinkTarget) => {
-      if (drawerOpen && drawerDirty) {
-        const resolved = resolveLoungeDeepLink(target, snapshot.rooms)
-        const targetNorm = normalizeApsisSessionId(resolved.sessionId ?? target.sessionId ?? '')
-        const activeNorm = activeRoom ? normalizeApsisSessionId(activeRoom.sessionId) : ''
-        const leavesCurrentRoom =
-          resolved.mode === 'create' || (targetNorm.length > 0 && targetNorm !== activeNorm)
-        const explicitlyClosesDirtyDrawer = target.openDrawer === false
-        if (leavesCurrentRoom || explicitlyClosesDirtyDrawer) {
-          setPendingNavAction({ kind: 'deep-link', target })
-          return
-        }
-      }
-      executeDeepLinkTarget(target)
-    },
-    [drawerOpen, drawerDirty, snapshot.rooms, activeRoom, executeDeepLinkTarget],
-  )
+  const applyDeepLinkTarget = executeDeepLinkTarget
 
   // Consume observable deep-link envelopes (live shell path).
   useEffect(() => {
@@ -722,10 +682,6 @@ export function ApsisLoungePage({
   }, [adapter, refreshing, showNotice, t])
 
   const handleStartCreate = useCallback(() => {
-    if (drawerOpen && drawerDirty) {
-      setPendingNavAction({ kind: 'start-create' })
-      return
-    }
     navSeqRef.current += 1
     createModeRef.current = true
     drawerOwnerRoomNormRef.current = ''
@@ -733,15 +689,10 @@ export function ApsisLoungePage({
     setDrawerOpen(false)
     setCreateSubmitError(null)
     setCreateMode(true)
-  }, [drawerOpen, drawerDirty])
+  }, [])
 
-  // R3-B-P2-05: Header members/settings button honors dirty-drawer confirmation instead of blindly closing.
   const handleToggleDrawer = useCallback(() => {
     if (drawerOpen) {
-      if (drawerDirty) {
-        setPendingNavAction({ kind: 'close-drawer' })
-        return
-      }
       drawerOwnerRoomNormRef.current = ''
       drawerOpenRef.current = false
       setDrawerOpen(false)
@@ -752,31 +703,34 @@ export function ApsisLoungePage({
       : ''
     drawerOpenRef.current = true
     setDrawerOpen(true)
-  }, [drawerOpen, drawerDirty, activeRoom])
+  }, [drawerOpen, activeRoom])
 
   const handleRequestOpenUserPersonas = useCallback(() => {
-    if (!onOpenUserPersonas) return
-    if (drawerOpen && drawerDirty) {
-      setPendingNavAction({ kind: 'open-user-personas' })
-      return
-    }
-    onOpenUserPersonas()
-  }, [onOpenUserPersonas, drawerOpen, drawerDirty])
+    onOpenUserPersonas?.()
+  }, [onOpenUserPersonas])
 
-  const handleBeforeStartRename = useCallback(
-    (room: LoungeRoomSummary): boolean => {
+  const handleMentionMember = useCallback(
+    (member: LoungeMember, opts?: { readonly fromDrawer?: boolean }) => {
+      const token = resolveSafeMentionToken(member, activeRoom?.members ?? [])
+      // B3-P2-05: In narrow fullscreen rightbar mode (<=768px), close settings first so main chat exits inert & composer can focus.
       if (
-        drawerOpen &&
-        drawerDirty &&
-        activeRoom &&
-        normalizeApsisSessionId(room.sessionId) === normalizeApsisSessionId(activeRoom.sessionId)
+        opts?.fromDrawer &&
+        typeof window !== 'undefined' &&
+        window.innerWidth > 0 &&
+        window.innerWidth <= 768
       ) {
-        setPendingNavAction({ kind: 'start-rename', room })
-        return false
+        drawerFlushRef.current?.()
+        drawerOwnerRoomNormRef.current = ''
+        drawerOpenRef.current = false
+        setDrawerOpen(false)
       }
-      return true
+      mentionReqSeqRef.current += 1
+      setPendingMention({
+        seq: mentionReqSeqRef.current,
+        token,
+      })
     },
-    [drawerOpen, drawerDirty, activeRoom],
+    [activeRoom?.members],
   )
 
   const executeArchiveRoom = useCallback(
@@ -801,15 +755,14 @@ export function ApsisLoungePage({
         .then(() => {
           if (!mountedRef.current) return
           showNotice('info', t('lounge.sidebar.archivedNotice'))
-          // R2-P1-03: Only close drawer & auto-switch rooms if the user has not navigated away,
-          // entered create mode, or dirtied the drawer while the archive write was in flight.
+          // R2-P1-03: Only close drawer & auto-switch rooms if the user has not navigated away
+          // or entered create mode while the archive write was in flight.
           const currentActiveNorm = activeRoomIdRef.current
             ? normalizeApsisSessionId(activeRoomIdRef.current)
             : ''
           if (
             navSeqRef.current === startNavSeq &&
             !createModeRef.current &&
-            !drawerDirtyRef.current &&
             currentActiveNorm === roomNorm
           ) {
             drawerOwnerRoomNormRef.current = ''
@@ -831,59 +784,6 @@ export function ApsisLoungePage({
     },
     [archiveRoomFn, activateRoom, showNotice, t],
   )
-
-  const handleConfirmExternalDiscard = useCallback(() => {
-    const action = pendingNavAction
-    setPendingNavAction(null)
-    drawerDirtyRef.current = false
-    drawerOpenRef.current = false
-    drawerOwnerRoomNormRef.current = ''
-    setDrawerDirty(false)
-    setDrawerOpen(false)
-    if (!action) return
-    switch (action.kind) {
-      case 'start-create':
-        navSeqRef.current += 1
-        createModeRef.current = true
-        setCreateSubmitError(null)
-        setCreateMode(true)
-        break
-      case 'select-room':
-        void activateRoom(action.room)
-        break
-      case 'deep-link':
-        executeDeepLinkTarget(action.target)
-        break
-      case 'open-user-personas':
-        onOpenUserPersonas?.()
-        break
-      case 'archive-room':
-        executeArchiveRoom(action.sessionId)
-        break
-      case 'start-rename':
-        setPendingRenameRoomId(action.room.sessionId)
-        break
-      case 'close-drawer':
-        break
-    }
-  }, [
-    pendingNavAction,
-    activateRoom,
-    executeDeepLinkTarget,
-    onOpenUserPersonas,
-    executeArchiveRoom,
-  ])
-
-  const handleCancelExternalDiscard = useCallback(() => {
-    setPendingNavAction(null)
-  }, [])
-
-  const handleDrawerDirtyChange = useCallback((dirty: boolean) => {
-    setDrawerDirty(dirty)
-    if (!dirty) {
-      setPendingNavAction(null)
-    }
-  }, [])
 
   // R3-B-P1-02: Only auto-activate the newly created room & exit create mode if the user has not
   // navigated to another room while `createRoom` was in flight.
@@ -921,6 +821,8 @@ export function ApsisLoungePage({
   const handleSendMessage = useCallback(
     async (text: string, attachments: readonly LoungeAttachmentDraft[]) => {
       if (!activeRoom) return
+      // B3-P1-03: Flush any unblurred/debounced settings edits into adapter.updateRoom before sending.
+      drawerFlushRef.current?.()
       try {
         await adapter.sendMessage({
           sessionId: activeRoom.sessionId,
@@ -1046,28 +948,24 @@ export function ApsisLoungePage({
 
   const handleSaveDrawer = useCallback(
     async (input: LoungeRosterUpdateInput) => {
-      if (savingDrawer || savingHideHuman) return
-      setSavingDrawer(true)
+      setSavingDrawerCount(c => c + 1)
       try {
         await adapter.updateRoom(input)
-        if (mountedRef.current) {
-          setPendingNavAction(null)
-          showNotice('success', t('lounge.drawer.savedNotice'))
-        }
       } catch (err) {
         showNotice('danger', formatLoungeError(err, t))
+        throw err
       } finally {
         if (mountedRef.current) {
-          setSavingDrawer(false)
+          setSavingDrawerCount(c => Math.max(0, c - 1))
         }
       }
     },
-    [savingDrawer, savingHideHuman, adapter, showNotice, t],
+    [adapter, showNotice, t],
   )
 
   const handleToggleHideHumanIdentity = useCallback(
     async (nextChecked: boolean) => {
-      if (!activeRoom || savingHideHuman || savingDrawer) return
+      if (!activeRoom || savingHideHuman) return
       setSavingHideHuman(true)
       try {
         await adapter.updateRoom({
@@ -1088,7 +986,7 @@ export function ApsisLoungePage({
         }
       }
     },
-    [activeRoom, savingHideHuman, savingDrawer, adapter, showNotice, t],
+    [activeRoom, savingHideHuman, adapter, showNotice, t],
   )
 
   const handleRenameRoom = useCallback(
@@ -1113,19 +1011,9 @@ export function ApsisLoungePage({
         showNotice('warn', t('lounge.error.roomBusy'))
         return
       }
-      const roomNorm = normalizeApsisSessionId(room.sessionId)
-      if (
-        drawerOpen &&
-        drawerDirty &&
-        activeRoom &&
-        normalizeApsisSessionId(activeRoom.sessionId) === roomNorm
-      ) {
-        setPendingNavAction({ kind: 'archive-room', sessionId: room.sessionId })
-        return
-      }
       executeArchiveRoom(room.sessionId)
     },
-    [archiveRoomFn, drawerOpen, drawerDirty, activeRoom, executeArchiveRoom, showNotice, t],
+    [archiveRoomFn, executeArchiveRoom, showNotice, t],
   )
 
   const handleUnarchiveRoom = useCallback(
@@ -1158,6 +1046,24 @@ export function ApsisLoungePage({
   const handleConfirmCompact = useCallback(() => {
     if (!compactTargetRoom || compacting) return
     const targetSessionId = compactTargetRoom.sessionId
+    const targetNorm = normalizeApsisSessionId(targetSessionId)
+    // B3-P2-03: Re-verify live relay busy status & compactability right before committing compaction.
+    const liveRoom = roomsRef.current.find(r => normalizeApsisSessionId(r.sessionId) === targetNorm)
+    if (!liveRoom) {
+      setCompactTargetRoom(null)
+      return
+    }
+    if (isRoomRelayActive(liveRoom.relay)) {
+      const msg = t('lounge.error.roomBusy')
+      setCompactModalError(msg)
+      showNotice('warn', msg)
+      return
+    }
+    if (liveRoom.contextUsage && liveRoom.contextUsage.canCompact === false) {
+      setCompactTargetRoom(null)
+      showNotice('info', t('lounge.drawer.compactNothingNotice'))
+      return
+    }
     setCompacting(true)
     setCompactModalError(null)
     void adapter
@@ -1323,22 +1229,16 @@ export function ApsisLoungePage({
 
   const showFloatingClose = Boolean(onClose) && workspaceView !== 'room'
 
-  // Forward host Rightbar outside-click / Esc close requests cleanly: close immediately when clean,
-  // or ask `LoungeRoomDrawer` to show its unsaved-changes discard prompt when dirty.
+  // Forward host Rightbar outside-click / Esc close requests cleanly (settings are instant-save).
   useEffect(() => {
     if (!rightbarBridge) return
     return rightbarBridge.subscribeCloseRequest(() => {
       if (!drawerOpenRef.current) return
-      if (!drawerDirtyRef.current || workspaceView !== 'room' || !activeRoomIdRef.current) {
-        setPendingNavAction(null)
-        drawerOwnerRoomNormRef.current = ''
-        drawerOpenRef.current = false
-        setDrawerOpen(false)
-        return
-      }
-      setDrawerCloseRequestSeq(seq => seq + 1)
+      drawerOwnerRoomNormRef.current = ''
+      drawerOpenRef.current = false
+      setDrawerOpen(false)
     })
-  }, [rightbarBridge, workspaceView])
+  }, [rightbarBridge])
 
   const roomSettingsElement =
     workspaceView === 'room' && activeRoom ? (
@@ -1346,34 +1246,27 @@ export function ApsisLoungePage({
         key={`drawer:${activeRoom.sessionId}`}
         open={drawerOpen}
         embeddedInRightbar={Boolean(rightbarBridge)}
-        closeRequestSeq={drawerCloseRequestSeq}
         room={activeRoom}
         availableProfiles={snapshot.availableProfiles}
         anchorRef={workspaceRef}
+        flushEditsRef={drawerFlushRef}
         userPersonas={snapshot.userPersonas}
         defaultUserPersonaId={snapshot.defaultUserPersonaId}
         humanDisplayName={snapshot.humanDisplayName}
-        saving={savingDrawer}
+        saving={savingDrawerCount > 0}
         savingHideHuman={savingHideHuman}
-        compacting={compacting}
         hasTopModalOpen={
           compactTargetRoom !== null || deleteTargetRoom !== null || lightboxTarget !== null
         }
         initialHideIdentityModalOpen={initialHideIdentityModalOpen}
-        externalDiscardPrompt={pendingNavAction !== null}
-        onDirtyChange={handleDrawerDirtyChange}
-        onConfirmExternalDiscard={handleConfirmExternalDiscard}
-        onCancelExternalDiscard={handleCancelExternalDiscard}
         onClose={() => {
-          setPendingNavAction(null)
           drawerOwnerRoomNormRef.current = ''
           drawerOpenRef.current = false
           setDrawerOpen(false)
         }}
         onSave={handleSaveDrawer}
         onToggleHideHumanIdentity={handleToggleHideHumanIdentity}
-        onRequestCompact={handleOpenCompactModal}
-        onRequestDelete={() => handleOpenDeleteModal(activeRoom)}
+        onMentionMember={member => handleMentionMember(member, { fromDrawer: true })}
         onOpenUserPersonas={onOpenUserPersonas ? handleRequestOpenUserPersonas : undefined}
         t={t}
       />
@@ -1420,7 +1313,6 @@ export function ApsisLoungePage({
           archivedSessionIds={archivedSessionIds}
           onSelectRoom={requestSelectRoom}
           onStartCreate={handleStartCreate}
-          onBeforeStartRename={handleBeforeStartRename}
           pendingRenameRoomId={pendingRenameRoomId}
           onConsumePendingRename={() => setPendingRenameRoomId(null)}
           onRenameRoom={handleRenameRoom}
@@ -1589,6 +1481,14 @@ export function ApsisLoungePage({
               t={t}
             />
 
+            <LoungeMemberStrip
+              members={activeRoom.members}
+              activeSpeakerAgentId={activeRoom.relay.thinkingAgentId}
+              disabled={!snapshot.available}
+              onMentionMember={handleMentionMember}
+              t={t}
+            />
+
             <LoungeMessageStream
               room={activeRoom}
               timeline={activeTimeline}
@@ -1616,6 +1516,10 @@ export function ApsisLoungePage({
               interruptActiveStreamOnUserMessage={snapshot.interruptActiveStreamOnUserMessage}
               initialMentionOpen={initialMentionOpen}
               draftStore={draftStore}
+              autoCompactionThresholdRatio={snapshot.autoCompactionThresholdRatio}
+              compacting={compacting}
+              pendingMention={pendingMention}
+              onRequestCompact={handleOpenCompactModal}
               onSend={handleSendMessage}
               onStopRelay={handleStopRelay}
               t={t}

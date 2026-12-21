@@ -208,15 +208,6 @@
     text-align: center;
   }
 
-  .mentionClippedNote {
-    padding: var(--apsis-space-2) var(--apsis-space-3);
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
-    background: var(--apsis-fill-1);
-    color: var(--apsis-warn);
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-  }
-
   /* ── Crystal-Glass Composer Card (STRICT: overflow: visible for beam & popover) ── */
   .composerCard {
     position: relative;
@@ -450,14 +441,5 @@
   .attachIcon {
     width: var(--apsis-plus-icon);
     height: var(--apsis-plus-icon);
-  }
-
-  .inlineClippedNote {
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-tight);
-    color: var(--apsis-warn);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 }

@@ -7,15 +7,26 @@
     flex-direction: column;
     overflow: hidden;
     contain: layout style;
-    background: var(--apsis-atlas-win-fill);
+    background: var(--apsis-atlas-win-fill-solid);
     box-shadow: var(--apsis-atlas-win-shadow);
     transition:
       box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
       opacity var(--apsis-dur-base) var(--apsis-ease-out);
   }
 
-  .interacting,
+  @supports (backdrop-filter: blur(0)) {
+    .floatWin {
+      background: var(--apsis-atlas-win-fill);
+      -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
+      backdrop-filter: var(--apsis-atlas-win-filter);
+    }
+  }
+
+  .floatWin.interacting,
   .floatWin[data-atlas-live-dragging='true'] {
+    background: var(--apsis-atlas-win-fill-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
     will-change: transform;
   }
 
@@ -138,6 +149,57 @@
     scrollbar-width: none;
   }
 
+  .tabStripMulti {
+    flex: 1 1 auto;
+  }
+
+  .tabStrip[data-scroll-left='true'] {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      var(--apsis-canvas) var(--apsis-space-4),
+      var(--apsis-canvas) 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      var(--apsis-canvas) var(--apsis-space-4),
+      var(--apsis-canvas) 100%
+    );
+  }
+
+  .tabStrip[data-scroll-right='true'] {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      var(--apsis-canvas) 0,
+      var(--apsis-canvas) calc(100% - var(--apsis-space-4)),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      var(--apsis-canvas) 0,
+      var(--apsis-canvas) calc(100% - var(--apsis-space-4)),
+      transparent 100%
+    );
+  }
+
+  .tabStrip[data-scroll-left='true'][data-scroll-right='true'] {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      var(--apsis-canvas) var(--apsis-space-4),
+      var(--apsis-canvas) calc(100% - var(--apsis-space-4)),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      var(--apsis-canvas) var(--apsis-space-4),
+      var(--apsis-canvas) calc(100% - var(--apsis-space-4)),
+      transparent 100%
+    );
+  }
+
   .tabStrip::-webkit-scrollbar {
     display: none;
   }
@@ -149,12 +211,16 @@
     cursor: move;
   }
 
+  .dragSpacerCompact {
+    flex: 0 0 var(--apsis-space-3);
+  }
+
   .tabItem {
     position: relative;
-    flex: 0 0 auto;
+    flex: 1 1 0;
     height: var(--apsis-atlas-tab-h);
-    min-width: var(--apsis-atlas-tab-min-w);
-    max-width: var(--apsis-atlas-tab-max-w);
+    min-width: 4.5rem;
+    max-width: 11.25rem;
     padding: var(--apsis-atlas-tab-pad);
     border-radius: var(--apsis-radius-sm);
     display: inline-flex;
@@ -250,8 +316,10 @@
   }
 
   .tabCloseBtn {
-    width: var(--apsis-atlas-tab-close-size);
-    height: var(--apsis-atlas-tab-close-size);
+    width: 1.375rem;
+    height: 1.375rem;
+    min-width: 1.375rem;
+    min-height: 1.375rem;
     padding: 0;
     border: none;
     border-radius: var(--apsis-radius-xs);
@@ -356,6 +424,11 @@
     color: var(--apsis-text-strong);
   }
 
+  .iconBtnActive {
+    background: var(--apsis-selected);
+    color: var(--apsis-warm);
+  }
+
   .focusBtn:hover {
     color: var(--apsis-warm);
   }
@@ -375,6 +448,17 @@
     stroke: none;
   }
 
+  .embeddedStack {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
   .embeddedBody {
     position: relative;
     z-index: 1;
@@ -385,6 +469,10 @@
     flex-direction: column;
     overflow: hidden;
     user-select: text;
+  }
+
+  .tabPaneHidden {
+    display: none;
   }
 
   .body {
@@ -1197,12 +1285,20 @@
     overflow-y: auto;
     padding: var(--apsis-space-1);
     border-radius: var(--apsis-radius-md);
-    background: var(--apsis-atlas-popover-fill);
+    background: var(--apsis-atlas-popover-fill-solid);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     border: 1px solid var(--apsis-line-2);
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  @supports (backdrop-filter: blur(0)) {
+    .composerPopover {
+      background: var(--apsis-atlas-popover-fill);
+      -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
+      backdrop-filter: var(--apsis-atlas-popover-filter);
+    }
   }
 
   .popoverLeft {

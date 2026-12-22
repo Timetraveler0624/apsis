@@ -4,7 +4,13 @@ import {
   type AtlasDrawItem,
   type AtlasDustInstance,
 } from './atlasCameraAndOrbits.js'
-import { ATLAS_CHROME_RGB, BH_BASIS, BH_NORMAL, TAN_HALF_FOV, formatCanvasRgba } from './atlasMath.js'
+import {
+  BH_BASIS,
+  BH_NORMAL,
+  TAN_HALF_FOV,
+  formatCanvasRgba,
+  readLiveAtlasCanvasTheme,
+} from './atlasMath.js'
 import type { AtlasCameraBasis, AtlasRgb01, AtlasSkyPalette } from './atlasTypes.js'
 
 const MAX_DUST_INSTANCES = 2400
@@ -1699,27 +1705,80 @@ export function renderAtlasFallback2D(
     }
   }
 
+  const chrome = readLiveAtlasCanvasTheme(ctx.canvas ?? null).chrome
+
   for (const item of drawList) {
     const sx = (item.ndcX * 0.5 + 0.5) * w
     const sy = (0.5 - item.ndcY * 0.5) * h
     if (item.kind === 'blackhole') {
+      // Skip bottom-right localized edge portal in 2D fallback so it never double-draws over CSS `.edgePortal`
+      if (item.localBasis !== undefined) continue
       const r = Math.max(12, item.pxR * 0.45)
       const op = item.opacity ?? 1
       const danger = item.dangerOverride ?? input.bhDanger
       const diskCol: readonly [number, number, number] =
-        danger > 0.35 ? ATLAS_CHROME_RGB.dangerRed : warmRgb
+        danger > 0.35 ? chrome.dangerRed : warmRgb
+      // Honor projected 3D accretion-disk normal tilt so the fallback ellipse matches BH_NORMAL
+      const diskRot = Math.atan2(-item.nScreen[1], item.nScreen[0]) - Math.PI * 0.5
       ctx.beginPath()
-      ctx.ellipse(sx, sy, r * 1.9, Math.max(4, r * item.diskTilt * 0.9), 0, 0, Math.PI * 2)
+      ctx.ellipse(sx, sy, r * 1.9, Math.max(4, r * item.diskTilt * 0.9), diskRot, 0, Math.PI * 2)
       ctx.strokeStyle = formatCanvasRgba(diskCol, 0.55 * op)
       ctx.lineWidth = 2.4
       ctx.stroke()
       ctx.beginPath()
       ctx.arc(sx, sy, r * 0.55, 0, Math.PI * 2)
-      ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.96 * op)
+      ctx.fillStyle = formatCanvasRgba(chrome.deepVoid, 0.96 * op)
       ctx.fill()
       ctx.strokeStyle = formatCanvasRgba(diskCol, 0.72 * op)
       ctx.lineWidth = 1.2
       ctx.stroke()
+    } else if (item.mode === 2) {
+      // Artifact Moons: preserve shape cues matching the WebGL2 shader (diamond / media frame / cluster / code pip)
+      const r = Math.max(4, item.pxR * 0.44)
+      ctx.fillStyle = formatCanvasRgba(item.col, item.alpha * 0.92)
+      ctx.strokeStyle = formatCanvasRgba(
+        item.pulse > 0.25 ? item.accent : item.col,
+        Math.min(1, item.alpha * (item.pulse > 0.25 ? 0.95 : 0.72)),
+      )
+      ctx.lineWidth = item.pulse > 0.25 ? 1.6 : 1.15
+      if (item.flags > 3.0 && item.flags < 4.0) {
+        // Artifact diamond
+        ctx.beginPath()
+        ctx.moveTo(sx, sy - r)
+        ctx.lineTo(sx + r, sy)
+        ctx.lineTo(sx, sy + r)
+        ctx.lineTo(sx - r, sy)
+        if (typeof ctx.closePath === 'function') ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      } else if (item.flags >= 4.0) {
+        // Image / video media frame
+        const half = r * 0.88
+        ctx.beginPath()
+        ctx.moveTo(sx - half, sy - half)
+        ctx.lineTo(sx + half, sy - half)
+        ctx.lineTo(sx + half, sy + half)
+        ctx.lineTo(sx - half, sy + half)
+        if (typeof ctx.closePath === 'function') ctx.closePath()
+        ctx.fill()
+        ctx.stroke()
+      } else if (item.flags > 2.0 && item.flags <= 3.0) {
+        // Overflow cluster ring
+        ctx.beginPath()
+        ctx.arc(sx, sy, r * 0.95, 0, Math.PI * 2)
+        if (typeof ctx.setLineDash === 'function') ctx.setLineDash([2.5, 2.5])
+        ctx.stroke()
+        if (typeof ctx.setLineDash === 'function') ctx.setLineDash([])
+        ctx.beginPath()
+        ctx.arc(sx, sy, Math.max(2, r * 0.42), 0, Math.PI * 2)
+        ctx.fill()
+      } else {
+        // Code / document moon circle with bright core
+        ctx.beginPath()
+        ctx.arc(sx, sy, r * 0.85, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+      }
     } else {
       const volBlend = item.mode === 0 ? (item.starParams?.[0] ?? 0) : 0
       if (item.mode === 0 && volBlend > 0.2) {

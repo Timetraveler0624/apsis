@@ -13,11 +13,30 @@
 
   .card {
     position: relative;
+    isolation: isolate;
     width: min(var(--apsis-atlas-modal-w), calc(100vw - var(--apsis-space-8)));
     padding: var(--apsis-atlas-modal-pad);
     border-radius: var(--apsis-radius-lg);
-    background: var(--apsis-atlas-popover-fill);
+    background: var(--apsis-atlas-popover-fill-solid);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+  }
+
+  @supports (backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0)) {
+    .card {
+      background: var(--apsis-atlas-popover-fill);
+      -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
+      backdrop-filter: var(--apsis-atlas-popover-filter);
+    }
+  }
+
+  .card::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background: var(--apsis-glass-sheen);
   }
 
   .card::after {

@@ -920,8 +920,31 @@
     background: var(--apsis-surface-3);
   }
 
+  .streamHostEmbedded .scrollArea {
+    padding: var(--apsis-space-4) var(--apsis-space-5) var(--apsis-space-8);
+  }
+
+  .streamHostEmbedded .streamInner {
+    max-width: min(100%, var(--apsis-lounge-stream-max-w));
+  }
+
   .jumpLatestBtn:focus-visible {
     outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
     outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  /* Compact floating panes (<= 460px / 28.75rem down to 320px): tighten padding and clamp images cleanly */
+  @container (max-width: 28.75rem) {
+    .streamHostEmbedded .scrollArea {
+      padding: var(--apsis-space-3) var(--apsis-space-3) var(--apsis-space-6);
+    }
+
+    .streamHostEmbedded .agentMessage {
+      padding-left: var(--apsis-space-3);
+    }
+
+    .streamHostEmbedded .imageAttachmentThumb {
+      max-width: 100%;
+    }
   }
 }

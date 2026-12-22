@@ -150,7 +150,7 @@ export function cssColorToRgb01(raw: string | null | undefined, fallback: AtlasR
         parsed = [r / 255, g / 255, b / 255]
       }
     }
-  } else {
+  } else if (/^rgba?\s*\(/i.test(trimmed)) {
     const numMatches = trimmed.match(/[\d.]+/g)
     if (numMatches && numMatches.length >= 3) {
       const r = Number.parseFloat(numMatches[0]!)
@@ -294,7 +294,17 @@ export const MOON_KIND_RGB: Readonly<Record<'artifact' | 'image' | 'video' | 'co
     cluster: [0.812, 0.847, 0.894],
   })
 
-export const ATLAS_CHROME_RGB = Object.freeze({
+export interface AtlasChromePalette {
+  readonly iceLine: AtlasRgb01
+  readonly brightText: AtlasRgb01
+  readonly labelText: AtlasRgb01
+  readonly mutedText: AtlasRgb01
+  readonly warmGold: AtlasRgb01
+  readonly dangerRed: AtlasRgb01
+  readonly deepVoid: AtlasRgb01
+}
+
+export const ATLAS_CHROME_RGB: AtlasChromePalette = Object.freeze({
   iceLine: [0.776, 0.835, 0.910] as AtlasRgb01,
   brightText: [0.957, 0.969, 0.988] as AtlasRgb01,
   labelText: [0.875, 0.906, 0.945] as AtlasRgb01,
@@ -303,6 +313,197 @@ export const ATLAS_CHROME_RGB = Object.freeze({
   dangerRed: [0.855, 0.424, 0.463] as AtlasRgb01,
   deepVoid: [0.055, 0.071, 0.106] as AtlasRgb01,
 })
+
+function parseDirectCssColorOrNull(raw: string | null | undefined): AtlasRgb01 | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || (!trimmed.startsWith('#') && !/^rgba?\s*\(/i.test(trimmed))) return null
+  const sentinel: AtlasRgb01 = [-1, -1, -1]
+  const parsed = cssColorToRgb01(trimmed, sentinel)
+  return parsed[0] < 0 ? null : parsed
+}
+
+function readFirstCssRgb(
+  style: Pick<CSSStyleDeclaration, 'getPropertyValue'> | null | undefined,
+  vars: readonly string[],
+): AtlasRgb01 | null {
+  if (!style || typeof style.getPropertyValue !== 'function') return null
+  for (const name of vars) {
+    const parsed = parseDirectCssColorOrNull(style.getPropertyValue(name))
+    if (parsed) return parsed
+  }
+  return null
+}
+
+function mixRgb01(a: AtlasRgb01, b: AtlasRgb01, t: number): AtlasRgb01 {
+  return [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+}
+
+/**
+ * Derives the 2D HUD & orbital chrome RGB palette dynamically from computed Apsis CSS theme
+ * tokens (`--apsis-p-base`, `--apsis-text`, `--apsis-text-dim`, `--apsis-text-muted`,
+ * `--apsis-border`, `--apsis-accent`/`--apsis-warm`, `--apsis-danger`), falling back cleanly
+ * to Nord defaults (`ATLAS_CHROME_RGB`) when computed styles are unavailable.
+ */
+export function resolveAtlasChromePalette(
+  style?: Pick<CSSStyleDeclaration, 'getPropertyValue'> | null,
+): AtlasChromePalette {
+  if (!style || typeof style.getPropertyValue !== 'function') {
+    return ATLAS_CHROME_RGB
+  }
+
+  const baseRgb = readFirstCssRgb(style, [
+    '--apsis-p-base-bottom',
+    '--apsis-p-base',
+    '--apsis-canvas',
+  ])
+  const textRgb = readFirstCssRgb(style, ['--apsis-text', '--apsis-p-ink'])
+  const dimTextRgb = readFirstCssRgb(style, ['--apsis-text-dim', '--apsis-p-ink-dim'])
+  const mutedTextRgb = readFirstCssRgb(style, ['--apsis-text-muted', '--apsis-p-ink-muted'])
+  const borderRgb = readFirstCssRgb(style, ['--apsis-border'])
+  const accentRgb = readFirstCssRgb(style, ['--apsis-accent', '--apsis-warm', '--apsis-p-warm'])
+  const dangerRgb = readFirstCssRgb(style, ['--apsis-danger', '--apsis-p-danger'])
+
+  const brightText: AtlasRgb01 = textRgb
+    ? mixRgb01(textRgb, [1, 1, 1], 0.34)
+    : ATLAS_CHROME_RGB.brightText
+  const mutedText: AtlasRgb01 = mutedTextRgb ?? ATLAS_CHROME_RGB.mutedText
+  const labelText: AtlasRgb01 =
+    dimTextRgb ?? (textRgb ? mixRgb01(textRgb, mutedText, 0.22) : ATLAS_CHROME_RGB.labelText)
+  const iceLine: AtlasRgb01 =
+    borderRgb ??
+    (mutedTextRgb || textRgb
+      ? mixRgb01(mutedText, brightText, 0.45)
+      : ATLAS_CHROME_RGB.iceLine)
+  const warmGold: AtlasRgb01 = accentRgb ?? ATLAS_CHROME_RGB.warmGold
+  const dangerRed: AtlasRgb01 = dangerRgb
+    ? mixRgb01(dangerRgb, [0.96, 0.48, 0.52], 0.22)
+    : ATLAS_CHROME_RGB.dangerRed
+  const deepVoid: AtlasRgb01 = baseRgb
+    ? [
+        clamp(baseRgb[0] * 0.44, 0.025, 0.14),
+        clamp(baseRgb[1] * 0.44, 0.025, 0.14),
+        clamp(baseRgb[2] * 0.44, 0.025, 0.14),
+      ]
+    : ATLAS_CHROME_RGB.deepVoid
+
+  return {
+    iceLine,
+    brightText,
+    labelText,
+    mutedText,
+    warmGold,
+    dangerRed,
+    deepVoid,
+  }
+}
+
+export const DEFAULT_ATLAS_FONT_SANS =
+  '"Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif'
+export const DEFAULT_ATLAS_FONT_MONO =
+  '"JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Noto Sans SC", monospace'
+
+export interface AtlasCanvasThemeSnapshot {
+  readonly chrome: AtlasChromePalette
+  readonly fontSans: string
+  readonly fontMono: string
+}
+
+let cachedCanvasThemeEl: Element | null = null
+let cachedCanvasThemeAttr: string | null = null
+let cachedCanvasRootThemeAttr: string | null = null
+let cachedCanvasRootStyleKey = ''
+let cachedCanvasStyleFn: unknown = null
+let cachedCanvasThemeSnap: AtlasCanvasThemeSnapshot | null = null
+
+function cleanComputedFontStack(raw: string | null | undefined, fallback: string): string {
+  if (!raw || typeof raw !== 'string') return fallback
+  const trimmed = raw.trim()
+  if (!trimmed || /\bvar\s*\(/i.test(trimmed)) return fallback
+  return trimmed
+}
+
+/**
+ * Resolves live theme-aware chrome RGBs and computed `--apsis-font-sans` / `--apsis-font-mono`
+ * from the nearest `[data-apsis-theme]` ancestor or document root, memoized across 60/144fps
+ * frames with zero per-frame style recomputation while theme & font attributes are unchanged.
+ */
+export function readLiveAtlasCanvasTheme(el?: Element | null): AtlasCanvasThemeSnapshot {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return {
+      chrome: ATLAS_CHROME_RGB,
+      fontSans: DEFAULT_ATLAS_FONT_SANS,
+      fontMono: DEFAULT_ATLAS_FONT_MONO,
+    }
+  }
+
+  const themedEl =
+    (el && typeof el.closest === 'function' ? el.closest('[data-apsis-theme]') : null) ??
+    el ??
+    (typeof document !== 'undefined'
+      ? (document.querySelector?.('[data-apsis-root-shell][data-apsis-theme]') ??
+        document.documentElement)
+      : null)
+
+  const themeAttr = themedEl?.getAttribute?.('data-apsis-theme') ?? null
+  const rootEl = typeof document !== 'undefined' ? document.documentElement : null
+  const rootThemeAttr = rootEl?.getAttribute?.('data-apsis-theme') ?? null
+  const rootStyleKey =
+    rootEl && typeof rootEl.getAttribute === 'function'
+      ? (rootEl.getAttribute('style') ?? '')
+      : ''
+  const styleFn = window.getComputedStyle
+
+  if (
+    cachedCanvasThemeSnap !== null &&
+    cachedCanvasThemeEl === themedEl &&
+    cachedCanvasThemeAttr === themeAttr &&
+    cachedCanvasRootThemeAttr === rootThemeAttr &&
+    cachedCanvasRootStyleKey === rootStyleKey &&
+    cachedCanvasStyleFn === styleFn
+  ) {
+    return cachedCanvasThemeSnap
+  }
+
+  let computed: CSSStyleDeclaration | null = null
+  try {
+    if (themedEl) {
+      computed = styleFn(themedEl)
+    }
+  } catch {
+    computed = null
+  }
+
+  const chrome = resolveAtlasChromePalette(computed)
+  const fontSans = cleanComputedFontStack(
+    computed?.getPropertyValue('--apsis-font-sans') ||
+      computed?.getPropertyValue('--apsis-font-sans-override'),
+    DEFAULT_ATLAS_FONT_SANS,
+  )
+  const fontMono = cleanComputedFontStack(
+    computed?.getPropertyValue('--apsis-font-mono') ||
+      computed?.getPropertyValue('--apsis-font-mono-override'),
+    DEFAULT_ATLAS_FONT_MONO,
+  )
+
+  const snap: AtlasCanvasThemeSnapshot = { chrome, fontSans, fontMono }
+  cachedCanvasThemeEl = themedEl ?? null
+  cachedCanvasThemeAttr = themeAttr
+  cachedCanvasRootThemeAttr = rootThemeAttr
+  cachedCanvasRootStyleKey = rootStyleKey
+  cachedCanvasStyleFn = styleFn
+  cachedCanvasThemeSnap = snap
+  return snap
+}
+
+export function invalidateAtlasCanvasThemeCache(): void {
+  cachedCanvasThemeSnap = null
+  cachedCanvasThemeEl = null
+  cachedCanvasThemeAttr = null
+  cachedCanvasRootThemeAttr = null
+  cachedCanvasRootStyleKey = ''
+  cachedCanvasStyleFn = null
+}
 
 export function pickCelestialHexByKey(key: string): string {
   const idx = hashString32(key) % CELESTIAL_FALLBACK_RGB.length

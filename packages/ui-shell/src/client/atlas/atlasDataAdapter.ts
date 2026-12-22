@@ -159,7 +159,88 @@ export function placeStarSystemsIn3D(
 }
 
 const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|mkv|avi|m4v|ogv)$/i
+const SVG_EXT_RE = /\.svg$/i
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i
+const ATLAS_PREVIEW_MAX_CHARS = 120
+const ATLAS_PARTICIPANT_NAMES_SYM = Symbol('apsis.atlas.participantNames')
+
+interface AtlasSessionNodeWithSearchNames extends AtlasSessionNode {
+  readonly [ATLAS_PARTICIPANT_NAMES_SYM]?: readonly string[]
+}
+
+/**
+ * Strips raw Markdown formatting (`**bold**`, `*italic*`, `` `code` ``, `# headings`,
+ * `[text](url)`, `> quotes`, fenced ticks, and unclosed emphasis markers left by upstream
+ * truncation) and caps length cleanly so Atlas tooltips never show raw Markdown tokens.
+ */
+export function sanitizeAtlasPreviewText(
+  raw: string | null | undefined,
+  maxChars = ATLAS_PREVIEW_MAX_CHARS,
+): string {
+  if (!raw || typeof raw !== 'string') return ''
+  let text = raw
+    // Remove fenced code block markers while preserving inner snippet text
+    .replace(/```[a-zA-Z0-9_-]*[ \t]*/g, ' ')
+    // Markdown images `![alt](url)` -> alt
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    // Markdown links `[label](url)` -> label
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    // Leading blockquote markers `> ` first so quoted headings (`> ### Title`) also strip cleanly
+    .replace(/^[ \t]*(?:>[ \t]?)+/gm, '')
+    // Leading heading hashes `# `, `## `, ...
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    // Paired inline code
+    .replace(/`([^`]*)`/g, '$1')
+    // Paired bold/strikethrough (`**...**`, `__...__`, `~~...~~`)
+    .replace(/\*\*([^*]+?)\*\*/g, '$1')
+    .replace(/__([^_]+?)__/g, '$1')
+    .replace(/~~([^~]+?)~~/g, '$1')
+    // Paired italic (`*text*` without matching `2 * 3` arithmetic)
+    .replace(/(^|[\s(（【「『“"'，。！？、；：])\*([^\s*](?:[^*]*?[^\s*])?)\*(?=[\s.,!?;:)\]}）】，。！？、；：]|$)/g, '$1$2')
+    // Dangling unclosed emphasis/backtick markers left behind by truncated previews
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/(^|\s)\*(?=\S)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (maxChars > 1 && text.length > maxChars) {
+    text = `${text.slice(0, maxChars - 1).trimEnd()}…`
+  }
+  return text
+}
+
+function isSessionIdArchived(
+  archivedSessionIds: ReadonlySet<string> | undefined,
+  rawId: string,
+  normId: string,
+): boolean {
+  if (!archivedSessionIds || archivedSessionIds.size === 0) return false
+  return archivedSessionIds.has(normId) || archivedSessionIds.has(rawId)
+}
+
+function resolveGroupRoomSessionId(room: unknown): string {
+  if (!room || typeof room !== 'object') return ''
+  const rec = room as { readonly sessionId?: unknown; readonly id?: unknown }
+  if (typeof rec.sessionId === 'string' && rec.sessionId.trim()) return rec.sessionId.trim()
+  if (typeof rec.id === 'string' && rec.id.trim()) return rec.id.trim()
+  return ''
+}
+
+function isLoungeRoomBusy(
+  room: NonNullable<ApsisGroupChatSnapshotLike['groups']>[number],
+  hostSessionRunningById?: ReadonlyMap<string, boolean>,
+): boolean {
+  const relay = room?.relay
+  const norm = normalizeApsisSessionId(resolveGroupRoomSessionId(room))
+  return (
+    Boolean(relay?.thinkingAgentId) ||
+    Boolean(relay?.activeAttemptId) ||
+    (relay?.phase !== undefined && relay.phase !== 'idle') ||
+    (relay?.queuedAgentIds?.length ?? 0) > 0 ||
+    (relay?.pendingUserQueueSize ?? 0) > 0 ||
+    Boolean(norm && hostSessionRunningById?.get(norm))
+  )
+}
 
 function takeFirstLines(text: string, maxLines: number): string {
   if (!text || maxLines <= 0) return ''
@@ -200,6 +281,8 @@ export function extractSessionMoonsFromEvents(input: {
     readonly artifactDetail?: string
     readonly mediaDetail?: string
     readonly fileModifiedDetail?: string
+    readonly artifactLines?: (count: number) => string
+    readonly fileStatusLabels?: Readonly<Partial<Record<'modified' | 'added' | 'deleted', string>>>
   }
 }): readonly AtlasMoonItem[] {
   const { sessionId } = input
@@ -268,12 +351,15 @@ export function extractSessionMoonsFromEvents(input: {
     if (seenKeys.has(key)) continue
     seenKeys.add(key)
     const snippetLines = takeFirstLines(entry.code, 14)
+    const linesLabel = input.labels?.artifactLines
+      ? input.labels.artifactLines(entry.lineCount)
+      : `${String(entry.lineCount)}L`
     moons.push({
       id: `moon-art-${entry.id}`,
       sessionId,
       type: 'artifact',
       name: entry.title,
-      detail: `${entry.kind.toUpperCase()} · v${String(entry.version)} · ${String(entry.lineCount)} lines`,
+      detail: `${entry.kind.toUpperCase()} · v${String(entry.version)} · ${linesLabel}`,
       snippet: snippetLines,
       artifactKind: entry.kind,
       artifactLang: entry.lang,
@@ -295,10 +381,27 @@ export function extractSessionMoonsFromEvents(input: {
     seenKeys.add(key)
 
     const isVideo = VIDEO_EXT_RE.test(file.basename)
-    const isImage = IMAGE_EXT_RE.test(file.basename)
-    const moonType: 'video' | 'image' | 'code' = isVideo ? 'video' : isImage ? 'image' : 'code'
+    const isSvg = !file.binary && SVG_EXT_RE.test(file.basename)
+    const isImage = !isSvg && IMAGE_EXT_RE.test(file.basename)
+    const moonType: 'video' | 'image' | 'artifact' | 'code' = isVideo
+      ? 'video'
+      : isSvg
+        ? 'artifact'
+        : isImage
+          ? 'image'
+          : 'code'
+    const statusSymbols: Readonly<Record<'modified' | 'added' | 'deleted', string>> = {
+      added: '+',
+      deleted: '-',
+      modified: '±',
+    }
+    const statusLabel =
+      input.labels?.fileStatusLabels?.[file.status] ??
+      (file.status === 'modified' && input.labels?.fileModifiedDetail
+        ? input.labels.fileModifiedDetail
+        : statusSymbols[file.status])
     const diffStat =
-      file.added > 0 || file.deleted > 0 ? `+${String(file.added)}/-${String(file.deleted)}` : file.status
+      file.added > 0 || file.deleted > 0 ? `+${String(file.added)}/-${String(file.deleted)}` : statusLabel
     const dirPrefix = file.directory ? `${file.directory} · ` : ''
     moons.push({
       id: `moon-file-${hashString32(`${sessionId}:${normalizedPath}`).toString(16)}`,
@@ -310,6 +413,7 @@ export function extractSessionMoonsFromEvents(input: {
       addedLines: file.added,
       deletedLines: file.deleted,
       fileStatus: file.status,
+      ...(isSvg ? { artifactKind: 'svg' as const, artifactLang: 'svg' } : {}),
       ...(file.binary ? { binary: true } : {}),
       ...(file.oversized ? { oversized: true } : {}),
     })
@@ -326,11 +430,24 @@ export function extractSessionMoonsFromEvents(input: {
     const isVideo =
       VIDEO_EXT_RE.test(media.name) ||
       Boolean(media.mimeType && media.mimeType.toLowerCase().startsWith('video/'))
+    const isSvgFile =
+      Boolean(media.path) &&
+      !media.thumbnailUrl &&
+      (SVG_EXT_RE.test(media.name) ||
+        SVG_EXT_RE.test(media.path!) ||
+        media.mimeType?.toLowerCase() === 'image/svg+xml')
     const isImage =
-      media.mediaKind === 'image' ||
-      IMAGE_EXT_RE.test(media.name) ||
-      Boolean(media.mimeType && media.mimeType.toLowerCase().startsWith('image/'))
-    const moonType: 'video' | 'image' | 'code' = isVideo ? 'video' : isImage ? 'image' : 'code'
+      !isSvgFile &&
+      (media.mediaKind === 'image' ||
+        IMAGE_EXT_RE.test(media.name) ||
+        Boolean(media.mimeType && media.mimeType.toLowerCase().startsWith('image/')))
+    const moonType: 'video' | 'image' | 'artifact' | 'code' = isVideo
+      ? 'video'
+      : isSvgFile
+        ? 'artifact'
+        : isImage
+          ? 'image'
+          : 'code'
     const sizeLabel = formatByteSize(media.sizeBytes)
     const detailParts = [media.mimeType ?? media.language, sizeLabel].filter(Boolean)
 
@@ -339,7 +456,8 @@ export function extractSessionMoonsFromEvents(input: {
       sessionId,
       type: moonType,
       name: media.name,
-      detail: detailParts.join(' · ') || input.labels?.mediaDetail || 'Attachment',
+      detail: detailParts.join(' · ') || input.labels?.mediaDetail || '',
+      ...(isSvgFile ? { artifactKind: 'svg' as const, artifactLang: 'svg' } : {}),
       ...(media.thumbnailUrl ? { thumbnailUrl: media.thumbnailUrl } : {}),
       ...(media.mimeType ? { mimeType: media.mimeType } : {}),
       ...(media.path ? { filePath: media.path } : {}),
@@ -494,17 +612,29 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
     })
   }
 
-  const groupRooms = input.groupChatSnapshot?.groups ?? []
-  const hasGroupRooms = groupRooms.length > 0
-  if (hasGroupRooms && !seenPartnerIds.has(ATLAS_LOUNGE_SYSTEM_ID)) {
+  const groupRooms = (input.groupChatSnapshot?.groups ?? []).filter(
+    (g): g is NonNullable<typeof g> => Boolean(resolveGroupRoomSessionId(g)),
+  )
+  const activeGroupRooms = groupRooms.filter(room => {
+    const rawId = resolveGroupRoomSessionId(room)
+    const norm = normalizeApsisSessionId(rawId)
+    return Boolean(norm) && !isSessionIdArchived(input.archivedSessionIds, rawId, norm)
+  })
+  const hasActiveGroupRooms = activeGroupRooms.length > 0
+  const hasBusyActiveGroupRoom = activeGroupRooms.some(room =>
+    isLoungeRoomBusy(room, input.hostSessionRunningById),
+  )
+  const loungeColorHex = rgb01ToHex(ATLAS_CHROME_RGB.warmGold)
+
+  if (hasActiveGroupRooms && !seenPartnerIds.has(ATLAS_LOUNGE_SYSTEM_ID)) {
     seenPartnerIds.add(ATLAS_LOUNGE_SYSTEM_ID)
     partnerDescriptors.push({
       id: ATLAS_LOUNGE_SYSTEM_ID,
       name: labels.loungeSystemName,
-      color: rgb01ToHex(ATLAS_CHROME_RGB.warmGold),
+      color: loungeColorHex,
       desc: labels.loungeSystemDesc,
       isLounge: true,
-      presence: groupRooms.some(g => Boolean(g?.relay?.thinkingAgentId)) ? 'busy' : 'awake',
+      presence: hasBusyActiveGroupRoom ? 'busy' : 'awake',
     })
   }
 
@@ -580,7 +710,7 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
     const updatedAt = parseTimestampMs(raw.updatedAt ?? raw.createdAt, nowMs)
     const updatedMinutes = Math.max(0, Math.round((nowMs - updatedAt) / 60000))
     const moons = input.moonsBySessionId?.get(norm) ?? []
-    const preview = input.previewBySessionId?.get(norm) ?? ''
+    const preview = sanitizeAtlasPreviewText(input.previewBySessionId?.get(norm) ?? '')
 
     const node: AtlasSessionNode = {
       id: raw.id,
@@ -612,9 +742,17 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
     }
   }
 
-  // Add real Lounge group rooms into the `lounge` star system
-  if (hasGroupRooms) {
-    const loungeSys = partnerMap.get(ATLAS_LOUNGE_SYSTEM_ID)!
+  // Add real Lounge group rooms into the dedicated `lounge` star system (never mixed into Daily Chat)
+  if (groupRooms.length > 0) {
+    const profileNameById = new Map<string, string>()
+    for (const p of partnerSystems) {
+      if (!p.isLounge && !p.isBlackHole) profileNameById.set(p.id, p.name)
+    }
+    const loungeSys = partnerMap.get(ATLAS_LOUNGE_SYSTEM_ID)
+    const loungeSysId = loungeSys?.id ?? ATLAS_LOUNGE_SYSTEM_ID
+    const loungeSysName = loungeSys?.name ?? labels.loungeSystemName
+    const loungeSysColor = loungeSys?.color ?? loungeColorHex
+
     for (const room of groupRooms) {
       if (!room?.sessionId) continue
       const norm = normalizeApsisSessionId(room.sessionId)
@@ -623,30 +761,59 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
 
       const updatedAt = parseTimestampMs(room.updatedAt ?? room.createdAt, nowMs)
       const updatedMinutes = Math.max(0, Math.round((nowMs - updatedAt) / 60000))
-      const isSpeaking =
-        Boolean(room.relay?.thinkingAgentId) ||
-        Boolean(room.relay?.activeAttemptId) ||
-        Boolean(input.hostSessionRunningById?.get(norm))
+      const isArchivedRoom = isSessionIdArchived(input.archivedSessionIds, room.sessionId, norm)
+      const isSpeaking = isLoungeRoomBusy(room, input.hostSessionRunningById)
       const moons = input.moonsBySessionId?.get(norm) ?? []
-      const preview =
+      const preview = sanitizeAtlasPreviewText(
         input.previewBySessionId?.get(norm) ||
-        room.topic?.trim() ||
-        labels.loungeSystemDesc
+          room.topic?.trim() ||
+          labels.loungeSystemDesc,
+      )
 
-      const isArchivedRoom = Boolean(input.archivedSessionIds?.has(norm))
-      const roomNode: AtlasSessionNode = {
+      const participantIds: string[] = []
+      const seenPartIds = new Set<string>()
+      for (const id of room.memberAgentIds ?? []) {
+        if (id && !seenPartIds.has(id)) {
+          seenPartIds.add(id)
+          participantIds.push(id)
+        }
+      }
+      const participantNames: string[] = []
+      const seenPartNames = new Set<string>()
+      const addPartName = (name: string | undefined): void => {
+        const clean = name?.trim()
+        if (clean && !seenPartNames.has(clean)) {
+          seenPartNames.add(clean)
+          participantNames.push(clean)
+        }
+      }
+      if (Array.isArray(room.members)) {
+        for (const m of room.members) {
+          if (m?.agentId && !seenPartIds.has(m.agentId)) {
+            seenPartIds.add(m.agentId)
+            participantIds.push(m.agentId)
+          }
+          addPartName(m?.displayName)
+          if (m?.agentId) addPartName(profileNameById.get(m.agentId))
+        }
+      }
+      for (const id of participantIds) {
+        addPartName(profileNameById.get(id))
+      }
+
+      const roomNode: AtlasSessionNodeWithSearchNames = {
         id: room.sessionId,
         title: room.title?.trim() || labels.loungeSystemName,
-        partnerId: loungeSys.id,
-        partnerName: loungeSys.name,
-        partnerColor: loungeSys.color,
-        workspaceId: ATLAS_UNASSIGNED_WORKSPACE_ID,
-        workspaceName: labels.unassignedWorkspaceName,
+        partnerId: loungeSysId,
+        partnerName: loungeSysName,
+        partnerColor: loungeSysColor,
+        workspaceId: ATLAS_LOUNGE_SYSTEM_ID,
+        workspaceName: labels.loungeSystemName,
         cwd: null,
         updatedAt,
         updatedMinutes,
         pinned: false,
-        streaming: isArchivedRoom ? false : isSpeaking,
+        streaming: isSpeaking,
         archived: isArchivedRoom,
         blank: false,
         isFork: false,
@@ -654,8 +821,11 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
         isTrigger: false,
         hasUnreadTrigger: false,
         preview,
-        participants: room.memberAgentIds ?? [],
+        participants: participantIds,
         moons,
+        ...(participantNames.length > 0
+          ? { [ATLAS_PARTICIPANT_NAMES_SYM]: participantNames }
+          : {}),
       }
       if (isArchivedRoom) {
         archivedSessions.push(roomNode)
@@ -665,7 +835,7 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
     }
   }
 
-  // 3. Workspace Star Systems (all registered workspaces + `daily-space` Daily Chat star, ordered by recent activity desc)
+  // 3. Workspace Star Systems (all registered workspaces + Daily Chat star + dedicated Lounge star when active)
   const latestActivityByWorkspaceId = new Map<string, number>()
   for (const s of activeSessions) {
     const prev = latestActivityByWorkspaceId.get(s.workspaceId) ?? 0
@@ -679,6 +849,8 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
     readonly name: string
     readonly color: string
     readonly desc: string
+    readonly isLounge?: boolean
+    readonly presence?: NavigationCharacterItem['presence']
     readonly isUnassignedWorkspace?: boolean
     readonly latestTs: number
   }> = []
@@ -690,6 +862,18 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
       color: pickCelestialHexByKey(`ws:${ws.id}`),
       desc: ws.path?.trim() || labels.workspaceDescFallback,
       latestTs: latestActivityByWorkspaceId.get(ws.id) ?? 0,
+    })
+  }
+
+  if (hasActiveGroupRooms) {
+    workspaceDescriptors.push({
+      id: ATLAS_LOUNGE_SYSTEM_ID,
+      name: labels.loungeSystemName,
+      color: loungeColorHex,
+      desc: labels.loungeSystemDesc,
+      isLounge: true,
+      presence: hasBusyActiveGroupRoom ? 'busy' : 'awake',
+      latestTs: latestActivityByWorkspaceId.get(ATLAS_LOUNGE_SYSTEM_ID) ?? 0,
     })
   }
 
@@ -708,9 +892,12 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
   }
 
   // Assign 3D spatial seats using a stable deterministic key order (registered workspaces by ID,
-  // Daily Chat anchored last) so archiving all sessions under a workspace NEVER teleports its star
-  // or leaves a focused system camera pointing at a different project.
+  // Daily Chat anchored last, Lounge anchored at LOUNGE_HUB_POS) so archiving all sessions under
+  // a workspace NEVER teleports its star or leaves a focused system camera pointing elsewhere.
   const stableWorkspaceSeatOrder = [...workspaceDescriptors].sort((a, b) => {
+    const aLounge = Boolean(a.isLounge)
+    const bLounge = Boolean(b.isLounge)
+    if (aLounge !== bLounge) return aLounge ? 1 : -1
     const aUnassigned = Boolean(a.isUnassignedWorkspace)
     const bUnassigned = Boolean(b.isUnassignedWorkspace)
     if (aUnassigned !== bUnassigned) return aUnassigned ? 1 : -1
@@ -795,16 +982,30 @@ export function getSessionSystemId(
         : (universe.workspaceSystems[0]?.id ?? session.workspaceId))
 }
 
-export function matchesAtlasSearch(session: AtlasSessionNode, rawQuery: string): boolean {
+export function matchesAtlasSearch(
+  session: AtlasSessionNode,
+  rawQuery: string,
+  partnerMap?: ReadonlyMap<string, Pick<AtlasStarSystem, 'name'>>,
+): boolean {
   const q = rawQuery.trim()
   if (!q) return true
   const moonNames = session.moons.map(m => m.name).join(' ')
+  const participantIds = session.participants ?? []
+  const cachedPartNames =
+    (session as AtlasSessionNodeWithSearchNames)[ATLAS_PARTICIPANT_NAMES_SYM] ?? []
+  const resolvedPartNames =
+    partnerMap && participantIds.length > 0
+      ? participantIds.map(id => partnerMap.get(id)?.name ?? '').filter(Boolean)
+      : []
   const hay = [
     session.title,
     session.workspaceName,
     session.partnerName,
     session.preview,
     moonNames,
+    ...participantIds,
+    ...cachedPartNames,
+    ...resolvedPartNames,
     session.id,
   ].join(' ')
   return scoreFuzzyMatch(q, hay) >= 0

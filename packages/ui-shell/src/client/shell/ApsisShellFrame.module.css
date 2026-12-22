@@ -1112,8 +1112,8 @@
   .mainAtlasZoomActive {
     transition:
       transform var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
-      opacity var(--apsis-dur-base) var(--apsis-ease-out),
-      border-radius var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease);
+      clip-path var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
+      opacity var(--apsis-dur-base) var(--apsis-ease-out);
   }
 
   .atlasZoomBackdrop {
@@ -1143,6 +1143,24 @@
     display: block;
   }
 
+  /* During shrink FLIP, keep the focused landing floating window hidden while `.atlasShrinkGhost`
+     contracts onto its rect, then cross-fade it in smoothly to eliminate double-window ghosting. */
+  .app[data-apsis-atlas-transition='shrink']
+    .atlasLayer
+    :global([data-apsis-atlas-window][data-focused='true']) {
+    animation: apsisAtlasShrinkTargetReveal var(--apsis-atlas-zoom-dur) var(--apsis-ease-out) both;
+  }
+
+  @keyframes apsisAtlasShrinkTargetReveal {
+    0%,
+    54% {
+      opacity: 0;
+    }
+    100% {
+      opacity: 1;
+    }
+  }
+
   .atlasShrinkGhost {
     position: fixed;
     z-index: calc(var(--apsis-z-panel-float) + 4);
@@ -1151,20 +1169,26 @@
     border-radius: var(--apsis-radius-lg);
     transform-origin: center center;
     will-change: transform, opacity;
-    background: var(--apsis-atlas-win-fill);
-    -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
-    backdrop-filter: var(--apsis-atlas-win-filter);
+    background: var(--apsis-atlas-win-fill-solid);
     box-shadow: var(--apsis-atlas-win-shadow-focused);
     display: flex;
     flex-direction: column;
+  }
+
+  @supports (backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0)) {
+    .atlasShrinkGhost {
+      background: var(--apsis-atlas-win-fill);
+      -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
+      backdrop-filter: var(--apsis-atlas-win-filter);
+    }
   }
 
   .atlasShrinkGhostActive {
     transition:
       transform var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
       border-radius var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
-      opacity calc(var(--apsis-atlas-zoom-dur) * 0.52) var(--apsis-ease-out)
-        calc(var(--apsis-atlas-zoom-dur) * 0.48);
+      opacity calc(var(--apsis-atlas-zoom-dur) * 0.46) var(--apsis-ease-out)
+        calc(var(--apsis-atlas-zoom-dur) * 0.54);
   }
 
   .atlasShrinkGhostHead {

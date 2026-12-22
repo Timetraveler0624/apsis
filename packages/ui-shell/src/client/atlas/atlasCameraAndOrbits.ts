@@ -1,5 +1,6 @@
 import {
   ATLAS_BLACKHOLE_ID,
+  ATLAS_LOUNGE_SYSTEM_ID,
   buildSessionOrbitMoons,
   getActiveStarSystems,
   getSessionSystemId,
@@ -10,6 +11,8 @@ import {
   ATLAS_CHROME_RGB,
   BH_BASIS,
   BH_NORMAL,
+  DEFAULT_ATLAS_FONT_MONO,
+  DEFAULT_ATLAS_FONT_SANS,
   INNER_ORBIT_CAPS,
   KUIPER_INNER_RADIUS,
   KUIPER_RADIAL_SPAN,
@@ -25,15 +28,30 @@ import {
   dot3,
   formatCanvasRgba,
   hashString32,
+  invalidateAtlasCanvasThemeCache,
   len3,
   lerp,
   normalize3,
   orbitBasis,
   orbitPoint,
+  readLiveAtlasCanvasTheme,
+  resolveAtlasChromePalette,
   scale3,
   seededRand,
   sub3,
+  type AtlasCanvasThemeSnapshot,
+  type AtlasChromePalette,
 } from './atlasMath.js'
+
+export {
+  DEFAULT_ATLAS_FONT_MONO,
+  DEFAULT_ATLAS_FONT_SANS,
+  invalidateAtlasCanvasThemeCache,
+  readLiveAtlasCanvasTheme,
+  resolveAtlasChromePalette,
+  type AtlasCanvasThemeSnapshot,
+  type AtlasChromePalette,
+}
 import {
   isStarDragKind,
   type AtlasBodyOrbitState,
@@ -680,6 +698,7 @@ export interface AtlasSceneFramePlan {
     readonly c: AtlasBodyOrbitState
     readonly pr: AtlasProjectedPoint
     readonly pxR: number
+    readonly matched?: boolean
   }[]
 }
 
@@ -994,9 +1013,22 @@ export function buildAtlasSearchIndex(
   for (const s of universe.activeSessions) {
     const sid = getSessionSystemId(universe, lens, s)
     sysSessionCounts.set(sid, (sysSessionCounts.get(sid) ?? 0) + 1)
-    if (qActive && matchesAtlasSearch(s, searchQuery)) {
+    if (qActive && matchesAtlasSearch(s, searchQuery, universe.partnerMap)) {
       matchedSessionIds!.add(s.id)
       sysMatchCounts.set(sid, (sysMatchCounts.get(sid) ?? 0) + 1)
+    }
+  }
+
+  sysSessionCounts.set(ATLAS_BLACKHOLE_ID, universe.archivedSessions.length)
+  if (qActive) {
+    for (const s of universe.archivedSessions) {
+      if (matchesAtlasSearch(s, searchQuery, universe.partnerMap)) {
+        matchedSessionIds!.add(s.id)
+        sysMatchCounts.set(
+          ATLAS_BLACKHOLE_ID,
+          (sysMatchCounts.get(ATLAS_BLACKHOLE_ID) ?? 0) + 1,
+        )
+      }
     }
   }
 
@@ -1210,6 +1242,7 @@ export interface BuildScenePlanInput {
   readonly portalPull?: number
   readonly portalDanger?: number
   readonly starStyle?: AtlasStarStyle
+  readonly chromePalette?: AtlasChromePalette
 }
 
 export interface BuildScenePlanFullInput extends BuildScenePlanInput {
@@ -1249,8 +1282,10 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     portalPull = 0,
     portalDanger = 0,
     starStyle = 'volumetric',
+    chromePalette,
   } = input
 
+  const chrome = chromePalette ?? readLiveAtlasCanvasTheme().chrome
   const systems = getActiveStarSystems(universe, lens)
   const resolvedIndex = searchIndex ?? buildAtlasSearchIndex(universe, lens, searchQuery)
   const qActive = resolvedIndex.queryActive
@@ -1278,6 +1313,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
 
     const isFocusedSys = activeSystemId === sys.id
     const count = universe.archivedSessions.length
+    const bhMatchCount = sysMatchCounts.get(ATLAS_BLACKHOLE_ID) ?? 0
     const isHovered = hovered?.kind === 'blackhole' && hovered.id === sys.id
     const isDistant = !isFocusedSys && tier !== 'galaxy'
 
@@ -1308,7 +1344,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       nScreen: [nScrX / nLen, nScrY / nLen],
       diskTilt: clamp(Math.abs(sinElev), 0.15, 0.94),
       diskSign: sinElev >= 0 ? 1.0 : -1.0,
-      hover: isHovered ? 1.0 : 0.0,
+      hover: isHovered ? 1.0 : qActive && bhMatchCount > 0 ? 0.65 : 0.0,
     })
     hitTargets.push({
       kind: 'blackhole',
@@ -1448,7 +1484,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         stretch = [(toSinkX / toSinkLen) * stretchAmt, (toSinkYUp / toSinkLen) * stretchAmt]
       }
 
-      const dangerRed = ATLAS_CHROME_RGB.dangerRed
+      const dangerRed = chrome.dangerRed
       let col: AtlasRgb01 = params.origCol
       if (isDanger) {
         col = [
@@ -1718,12 +1754,11 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     const pr = project3D(sys.pos, camBasis, viewportW, viewportH)
     sysProjMap.set(sys.id, pr)
 
-    const sysDragKind: AtlasDragKind =
-      lens === 'workspace'
+    const sysDragKind: AtlasDragKind = sys.isLounge
+      ? 'lounge-star'
+      : lens === 'workspace'
         ? 'workspace-star'
-        : sys.isLounge
-          ? 'lounge-star'
-          : 'partner-star'
+        : 'partner-star'
     const isStarDragActive =
       (draggingPlanet?.dragKind === sysDragKind && draggingPlanet.id === sys.id) ||
       (activeSnap?.dragKind === sysDragKind && activeSnap.id === sys.id)
@@ -1929,6 +1964,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
 
     const worldRadius = c.size * (isFocusedPlanet ? 1.18 : 1.0)
     const basePxR = clamp(worldRadius * 2.38 * pr.pxPerUnit, 11, isFocusedPlanet ? 112 : 44)
+    const baseAlpha = qActive && matched ? Math.max(sysReveal * dim, 0.92) : sysReveal * dim
     const dragVis = applyPlanetDragOverride({
       id: s.id,
       isArchived: false,
@@ -1937,7 +1973,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       origCol: colRgb,
       origAccent: warmRgb,
       origLightDir: lightView,
-      origAlpha: sysReveal * dim,
+      origAlpha: baseAlpha,
       origPulse: pulse,
     })
 
@@ -1973,7 +2009,11 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       pr: dragVis.pr,
       pxR: dragVis.pxR,
       matched,
-      sysReveal: dragVis.active ? Math.max(sysReveal, 0.96) : sysReveal,
+      sysReveal: dragVis.active
+        ? Math.max(sysReveal, 0.96)
+        : qActive && matched
+          ? Math.max(sysReveal, 0.92)
+          : sysReveal,
       hasOpenWin,
     })
 
@@ -2031,20 +2071,24 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     len3(sub3(camBasis.camPos, universe.blackHoleSystem.pos))
   const bhReveal =
     activeSystemId === ATLAS_BLACKHOLE_ID ? 1.0 : clamp((115 - bhDist) / 60, 0, 1)
+  const bhMatchCount = sysMatchCounts.get(ATLAS_BLACKHOLE_ID) ?? 0
   const archivedProj: Array<{
     readonly s: AtlasSessionNode
     readonly c: AtlasBodyOrbitState
     readonly pr: AtlasProjectedPoint
     readonly pxR: number
+    readonly matched: boolean
   }> = []
 
-  if (bhReveal > 0.02) {
+  if (bhReveal > 0.02 || (qActive && bhMatchCount > 0)) {
     for (const s of universe.archivedSessions) {
       const c = bodyPosCache.get(s.id)
       if (!c) continue
+      const matched = qActive ? (matchedSessionIds?.has(s.id) ?? false) : true
       const isDragOrSnap =
         (draggingPlanet !== null && draggingPlanet.id === s.id) ||
         (activeSnap !== null && activeSnap.id === s.id)
+      if (!isDragOrSnap && bhReveal <= 0.02 && !(qActive && matched)) continue
       const pr = project3D([c.x, c.y, c.z], camBasis, viewportW, viewportH)
       if (!isDragOrSnap && (!pr.visible || !pr.onScreen)) continue
       const colRgb = cssColorToRgb01(s.partnerColor)
@@ -2059,13 +2103,23 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       let escapeTargetName: string | undefined
       let escapeTargetRgb: AtlasRgb01 | undefined
       if (isDragOrSnap) {
-        const homeSysId = getSessionSystemId(universe, lens, { ...s, archived: false })
-        const homeSys = getStarSystemById(universe, lens, homeSysId)
-        if (homeSys && !homeSys.isBlackHole) {
-          escapeTargetName = homeSys.name
-          escapeTargetRgb = cssColorToRgb01(homeSys.color, colRgb)
+        if (s.isGroup) {
+          const loungeSys = getStarSystemById(universe, lens, ATLAS_LOUNGE_SYSTEM_ID)
+          escapeTargetName = loungeSys?.name ?? s.partnerName
+          escapeTargetRgb = loungeSys ? cssColorToRgb01(loungeSys.color, colRgb) : colRgb
+        } else {
+          const homeSysId = getSessionSystemId(universe, lens, { ...s, archived: false })
+          const homeSys = getStarSystemById(universe, lens, homeSysId)
+          if (homeSys && !homeSys.isBlackHole) {
+            escapeTargetName = homeSys.name
+            escapeTargetRgb = cssColorToRgb01(homeSys.color, colRgb)
+          }
         }
       }
+      const archDim = qActive && !matched ? 0.24 : 1.0
+      const archAlpha =
+        qActive && matched ? Math.max(bhReveal * 0.9, 0.92) : bhReveal * 0.9 * archDim
+      const archPulse = (isHov || isSel ? 0.85 : 0.1) + (qActive && matched ? 0.85 : 0)
       const dragVis = applyPlanetDragOverride({
         id: s.id,
         isArchived: true,
@@ -2077,8 +2131,8 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         ...(escapeTargetRgb ? { escapeTargetRgb } : {}),
         origAccent: warmRgb,
         origLightDir: [-0.35, 0.35, 0.85],
-        origAlpha: bhReveal * 0.9,
-        origPulse: isHov || isSel ? 0.85 : 0.1,
+        origAlpha: archAlpha,
+        origPulse: archPulse,
       })
 
       drawList.push({
@@ -2107,7 +2161,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         isKuiper: false,
         isArchived: true,
       })
-      archivedProj.push({ s, c, pr: dragVis.pr, pxR: dragVis.pxR })
+      archivedProj.push({ s, c, pr: dragVis.pr, pxR: dragVis.pxR, matched })
     }
   }
 
@@ -2394,6 +2448,7 @@ export interface BuildOrbitSegmentsInput {
   readonly activePlanetId: string | null
   readonly hovered: AtlasHitTarget | null
   readonly warmRgb: AtlasRgb01
+  readonly chromePalette?: AtlasChromePalette
 }
 
 /**
@@ -2420,8 +2475,10 @@ export function buildAtlasOrbitSegments(
     activePlanetId,
     hovered,
     warmRgb,
+    chromePalette,
   } = input
 
+  const chrome = chromePalette ?? readLiveAtlasCanvasTheme().chrome
   const maxSegments = Math.floor(out.length / ATLAS_ORBIT_SEGMENT_STRIDE)
   if (maxSegments <= 0 || w <= 0 || h <= 0) return 0
 
@@ -2577,7 +2634,7 @@ export function buildAtlasOrbitSegments(
         1,
         rr,
         96,
-        ATLAS_CHROME_RGB.iceLine,
+        chrome.iceLine,
         0.068 * galAlpha,
         1.0,
         0,
@@ -2606,7 +2663,7 @@ export function buildAtlasOrbitSegments(
           basis.v[2],
           def.radius,
           88,
-          isInner ? warmRgb : ATLAS_CHROME_RGB.iceLine,
+          isInner ? warmRgb : chrome.iceLine,
           (isInner ? 0.22 : 0.15 - idx * 0.02) * orbitAlpha,
           isInner ? 1.15 : 1.0,
           0,
@@ -2629,7 +2686,7 @@ export function buildAtlasOrbitSegments(
           1,
           21.5,
           96,
-          ATLAS_CHROME_RGB.iceLine,
+          chrome.iceLine,
           0.10 * orbitAlpha,
           1.0,
           2,
@@ -2680,7 +2737,7 @@ export function buildAtlasOrbitSegments(
           m.basis.v[2],
           m.radius,
           64,
-          m.isCluster ? ATLAS_CHROME_RGB.iceLine : warmRgb,
+          m.isCluster ? chrome.iceLine : warmRgb,
           m.isCluster ? (isHov ? 0.38 : 0.16) : isHov ? 0.44 : 0.18,
           isHov ? 1.25 : 0.9,
           m.isCluster ? 3 : 0,
@@ -2806,6 +2863,11 @@ export interface RenderHud2DInput {
   readonly warmRgb: AtlasRgb01
   readonly labels: AtlasHudLabels
   readonly starStyle?: AtlasStarStyle
+  readonly chromePalette?: AtlasChromePalette
+  readonly fontSans?: string
+  readonly fontMono?: string
+  /** Left rail safe clearance (CSS px) preventing projected labels from slipping under the rail. Defaults to 72. */
+  readonly leftSafePx?: number
 }
 
 /**
@@ -2835,24 +2897,20 @@ function measureTextCached(ctx: CanvasRenderingContext2D, font: string, text: st
   return width
 }
 
+const MIN_CANVAS_LABEL_PX = 12
+const DEFAULT_LEFT_SAFE_PX = 72
+
 function formatCanvasFont(
   weight: number,
   size: number,
   family: 'sans' | 'mono' = 'sans',
+  fontSans = DEFAULT_ATLAS_FONT_SANS,
+  fontMono = DEFAULT_ATLAS_FONT_MONO,
 ): string {
-  const stack =
-    family === 'mono'
-      ? '"JetBrains Mono", Inter, sans-serif'
-      : 'Inter, system-ui, sans-serif'
-  return `${weight} ${size}px ${stack}`
+  const clampedSize = Math.max(MIN_CANVAS_LABEL_PX, size)
+  const stack = family === 'mono' ? fontMono : fontSans
+  return `${weight} ${clampedSize}px ${stack}`
 }
-
-const FONT_LABEL_11 = formatCanvasFont(400, 11, 'sans')
-const FONT_LABEL_10_5 = formatCanvasFont(400, 10.5, 'sans')
-const FONT_LABEL_11_5 = formatCanvasFont(400, 11.5, 'sans')
-const FONT_LABEL_12_5_MED = formatCanvasFont(500, 12.5, 'sans')
-const FONT_LABEL_13_MED = formatCanvasFont(500, 13, 'sans')
-const FONT_MONO_11 = formatCanvasFont(400, 11, 'mono')
 
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
@@ -2903,7 +2961,29 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     orbitSegmentCount,
     warmRgb,
     labels,
+    chromePalette,
+    fontSans: providedFontSans,
+    fontMono: providedFontMono,
+    leftSafePx: providedLeftSafePx,
   } = input
+
+  const liveTheme = readLiveAtlasCanvasTheme(ctx.canvas ?? null)
+  const chrome = chromePalette ?? liveTheme.chrome
+  const fontSans = providedFontSans || liveTheme.fontSans
+  const fontMono = providedFontMono || liveTheme.fontMono
+  const fontLabel12 = formatCanvasFont(400, 12, 'sans', fontSans, fontMono)
+  const fontLabel12_5Med = formatCanvasFont(500, 12.5, 'sans', fontSans, fontMono)
+  const fontLabel13Med = formatCanvasFont(500, 13, 'sans', fontSans, fontMono)
+  const fontMono12 = formatCanvasFont(400, 12, 'mono', fontSans, fontMono)
+  const leftSafePx =
+    typeof providedLeftSafePx === 'number' && Number.isFinite(providedLeftSafePx) && providedLeftSafePx >= 0
+      ? providedLeftSafePx
+      : DEFAULT_LEFT_SAFE_PX
+  const rightSafePad = 14
+  const clampLabelX = (rawX: number, labelW: number, minX = leftSafePx): number => {
+    const maxX = Math.max(minX, w - labelW - rightSafePad)
+    return clamp(rawX, minX, maxX)
+  }
 
   const systems = getActiveStarSystems(universe, lens)
   const qActive = searchQuery.trim().length > 0
@@ -2935,6 +3015,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
               activePlanetId,
               hovered,
               warmRgb,
+              chromePalette: chrome,
             },
             segBuf,
           )
@@ -2942,12 +3023,16 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   }
 
   const occupiedBoxes: Array<{ readonly x: number; readonly y: number; readonly w: number; readonly h: number }> = []
-  const canPlaceLabel = (x: number, y: number, lw: number, lh: number): boolean => {
+  const overlapsOccupied = (x: number, y: number, lw: number, lh: number): boolean => {
     for (const b of occupiedBoxes) {
       if (x < b.x + b.w + 6 && x + lw + 6 > b.x && y < b.y + b.h + 4 && y + lh + 4 > b.y) {
-        return false
+        return true
       }
     }
+    return false
+  }
+  const canPlaceLabel = (x: number, y: number, lw: number, lh: number): boolean => {
+    if (overlapsOccupied(x, y, lw, lh)) return false
     occupiedBoxes.push({ x, y, w: lw, h: lh })
     return true
   }
@@ -2970,7 +3055,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         ctx.lineTo(CLIP_SCRATCH.x1, CLIP_SCRATCH.y1)
         ctx.strokeStyle = sys.isBlackHole
           ? formatCanvasRgba(warmRgb, 0.18 * galAlpha)
-          : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.14 * galAlpha)
+          : formatCanvasRgba(chrome.iceLine, 0.14 * galAlpha)
         ctx.lineWidth = 1
         ctx.setLineDash([2, 3])
         ctx.stroke()
@@ -2979,7 +3064,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       if (pFoot.onScreen) {
         ctx.beginPath()
         ctx.arc(pFoot.x, pFoot.y, 2.2, 0, Math.PI * 2)
-        ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.28 * galAlpha)
+        ctx.fillStyle = formatCanvasRgba(chrome.iceLine, 0.28 * galAlpha)
         ctx.fill()
       }
     }
@@ -3032,14 +3117,44 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       const kuiperCount = Math.max(0, totalInSys - MAX_INNER_PLANETS)
       if (kuiperCount > 0) {
         const kpPt = project3D([sys.pos[0], sys.pos[1] - 1.2, sys.pos[2] + 25.5], camBasis, w, h)
-        if (kpPt.visible && kpPt.onScreen) {
+        if (kpPt.visible && kpPt.onScreen && kpPt.x >= -16 && kpPt.x <= w + 16) {
           const kTag = labels.kuiperBeltTag(kuiperCount)
-          ctx.font = FONT_LABEL_11
-          const kw = measureTextCached(ctx, FONT_LABEL_11, kTag)
-          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.56)
-          ctx.fillText(kTag, kpPt.x - kw * 0.5, kpPt.y + 4)
+          ctx.font = fontLabel12
+          const kw = measureTextCached(ctx, fontLabel12, kTag)
+          const kx = clampLabelX(kpPt.x - kw * 0.5, kw)
+          ctx.fillStyle = formatCanvasRgba(chrome.mutedText, 0.56)
+          ctx.fillText(kTag, kx, kpPt.y + 4)
         }
       }
+    }
+  }
+
+  // Reserve the focused planet's sphere & title label box BEFORE placing Moon labels so
+  // nearby satellite labels (e.g. `image.png`) automatically clear the planet title vertically.
+  let focusedPlanetLabelBox: {
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  } | null = null
+  if (activePlanetId) {
+    const focusedItem = plan.activePlanetsProj.find(item => item.s.id === activePlanetId)
+    if (focusedItem) {
+      const { s, pr, pxR } = focusedItem
+      const bodyPad = clamp(pxR * 0.45, 16, 48)
+      occupiedBoxes.push({
+        x: pr.x - bodyPad,
+        y: pr.y - bodyPad,
+        w: bodyPad * 2,
+        h: bodyPad * 2,
+      })
+      const fLabel = s.title.length > 14 ? `${s.title.slice(0, 13)}…` : s.title
+      ctx.font = fontLabel13Med
+      const fTw = measureTextCached(ctx, fontLabel13Med, fLabel)
+      const fLx = clampLabelX(pr.x - fTw * 0.5, fTw)
+      const fLy = clamp(pr.y + clamp(pxR * 0.56, 26, 58), 24, Math.max(24, h - 22))
+      focusedPlanetLabelBox = { x: fLx - 4, y: fLy - 13, w: fTw + 8, h: 17 }
+      occupiedBoxes.push(focusedPlanetLabelBox)
     }
   }
 
@@ -3052,28 +3167,50 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     for (const item of plan.activeMoonsProj) {
       if (item.m.sessionId !== activePlanetId) continue
       const { m, pr, reveal } = item
+      if (pr.x < -16 || pr.x > w + 16) continue
       const isHov = hovered?.kind === 'moon' && hovered.id === m.id
-      ctx.font = FONT_LABEL_11
+      ctx.font = fontLabel12
       const shortName = m.name.length > 18 ? `${m.name.slice(0, 17)}…` : m.name
-      const tw = measureTextCached(ctx, FONT_LABEL_11, shortName)
+      const tw = measureTextCached(ctx, fontLabel12, shortName)
       const candidates: readonly [number, number][] = [
-        [pr.x + 17, pr.y + 4],
-        [pr.x - tw - 17, pr.y + 4],
-        [pr.x - tw * 0.5, pr.y - 16],
-        [pr.x - tw * 0.5, pr.y + 24],
+        [clampLabelX(pr.x + 17, tw), pr.y + 4],
+        [clampLabelX(pr.x - tw - 17, tw), pr.y + 4],
+        [clampLabelX(pr.x - tw * 0.5, tw), pr.y - 16],
+        [clampLabelX(pr.x - tw * 0.5, tw), pr.y + 24],
+        [clampLabelX(pr.x + 17, tw), pr.y - 16],
+        [clampLabelX(pr.x + 17, tw), pr.y + 24],
+        [clampLabelX(pr.x - tw * 0.5, tw), pr.y - 34],
+        [clampLabelX(pr.x - tw * 0.5, tw), pr.y + 42],
       ]
       let placed: readonly [number, number] | null = null
-      for (const [cx, cy] of candidates) {
-        if (canPlaceLabel(cx, cy - 10, tw, 13)) {
+      for (const [cx, rawCy] of candidates) {
+        const cy = clamp(rawCy, 20, Math.max(20, h - 14))
+        if (canPlaceLabel(cx, cy - 11, tw, 14)) {
           placed = [cx, cy]
           break
         }
       }
       if (isHov || placed) {
-        const [lx, ly] = placed ?? candidates[0]!
+        let [lx, ly] = placed ?? candidates[0]!
+        if (!placed && focusedPlanetLabelBox) {
+          // Lightweight vertical nudge if even hovered fallback overlaps the focused planet title
+          if (
+            lx < focusedPlanetLabelBox.x + focusedPlanetLabelBox.w + 6 &&
+            lx + tw + 6 > focusedPlanetLabelBox.x &&
+            ly - 11 < focusedPlanetLabelBox.y + focusedPlanetLabelBox.h + 4 &&
+            ly + 3 > focusedPlanetLabelBox.y
+          ) {
+            const aboveY = focusedPlanetLabelBox.y - 8
+            const belowY = focusedPlanetLabelBox.y + focusedPlanetLabelBox.h + 15
+            ly =
+              pr.y < focusedPlanetLabelBox.y && aboveY >= 20
+                ? aboveY
+                : clamp(belowY, 20, Math.max(20, h - 14))
+          }
+        }
         ctx.fillStyle = isHov
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
-          : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.78 * reveal)
+          ? formatCanvasRgba(chrome.brightText, 0.96)
+          : formatCanvasRgba(chrome.labelText, 0.80 * reveal)
         ctx.fillText(shortName, lx, ly)
       }
     }
@@ -3082,7 +3219,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   // 5. Star System captions & distant micro-reticles (`✦ / ◎` distinguishing systems from skybox stars)
   for (const sys of systems) {
     const pr = plan.sysProjMap.get(sys.id)
-    if (!pr?.visible || !pr.onScreen) continue
+    if (!pr?.visible || !pr.onScreen || pr.x < -16 || pr.x > w + 16) continue
     const isFocusedSys = activeSystemId === sys.id
     const isHov =
       hovered !== null &&
@@ -3091,35 +3228,38 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     const count = sys.isBlackHole
       ? universe.archivedSessions.length
       : (plan.sysSessionCounts.get(sys.id) ?? 0)
+    const matchCount = plan.sysMatchCounts.get(sys.id) ?? 0
     const lastPxR = plan.sysPxRadiusMap.get(sys.id) ?? 46
 
     if (tier === 'galaxy') {
       const label = sys.name
       const sub = sys.isBlackHole ? labels.archivedSub(count) : labels.sessionSub(count)
-      ctx.font = FONT_LABEL_13_MED
-      const tw = measureTextCached(ctx, FONT_LABEL_13_MED, label)
+      ctx.font = fontLabel13Med
+      const tw = measureTextCached(ctx, fontLabel13Med, label)
       const ly = pr.y + (sys.isBlackHole ? Math.max(46, lastPxR * 0.72) : 28)
-      const lx = pr.x - tw * 0.5
-      ctx.fillStyle = isHov
-        ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.98)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.90)
+      const lx = clampLabelX(pr.x - tw * 0.5, tw)
+      ctx.fillStyle =
+        isHov || (qActive && matchCount > 0)
+          ? formatCanvasRgba(chrome.brightText, 0.98)
+          : formatCanvasRgba(chrome.labelText, 0.90)
       ctx.fillText(label, lx, ly)
 
-      ctx.font = FONT_MONO_11
-      const sw = measureTextCached(ctx, FONT_MONO_11, sub)
+      ctx.font = fontMono12
+      const sw = measureTextCached(ctx, fontMono12, sub)
+      const sx = clampLabelX(pr.x - sw * 0.5, sw)
       ctx.fillStyle = sys.isBlackHole
-        ? formatCanvasRgba(warmRgb, 0.76)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.68)
-      ctx.fillText(sub, pr.x - sw * 0.5, ly + 15)
+        ? formatCanvasRgba(warmRgb, qActive && matchCount > 0 ? 0.94 : 0.78)
+        : formatCanvasRgba(chrome.mutedText, 0.72)
+      ctx.fillText(sub, sx, ly + 16)
     } else if (!isFocusedSys) {
       const tag = sys.isBlackHole ? `◎ ${sys.name}` : `✦ ${sys.name}`
-      ctx.font = FONT_LABEL_10_5
-      const tw = measureTextCached(ctx, FONT_LABEL_10_5, tag)
-      const lx = pr.x + 11
-      const ly = pr.y + 3
+      ctx.font = fontLabel12
+      const tw = measureTextCached(ctx, fontLabel12, tag)
+      const lx = clampLabelX(pr.x + 11, tw)
+      const ly = pr.y + 4
       ctx.strokeStyle = isHov
         ? formatCanvasRgba(warmRgb, 0.88)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.36)
+        : formatCanvasRgba(chrome.iceLine, 0.36)
       ctx.lineWidth = 1
       ctx.beginPath()
       ctx.moveTo(pr.x, pr.y - 5.5)
@@ -3128,29 +3268,29 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       ctx.lineTo(pr.x - 5.5, pr.y)
       ctx.closePath()
       ctx.stroke()
-      if (isHov || canPlaceLabel(lx, ly - 10, tw, 12)) {
+      if (isHov || canPlaceLabel(lx, ly - 11, tw, 14)) {
         ctx.fillStyle = isHov
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.94)
-          : formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.62)
+          ? formatCanvasRgba(chrome.brightText, 0.94)
+          : formatCanvasRgba(chrome.mutedText, 0.66)
         ctx.fillText(tag, lx, ly)
       }
     } else if (tier === 'system') {
-      ctx.font = FONT_LABEL_12_5_MED
+      ctx.font = fontLabel12_5Med
       const tag = sys.isBlackHole
         ? labels.systemCenterArchived(sys.name, count)
         : labels.systemCenterSessions(sys.name, count)
-      const tw = measureTextCached(ctx, FONT_LABEL_12_5_MED, tag)
+      const tw = measureTextCached(ctx, fontLabel12_5Med, tag)
       const yOff = sys.isBlackHole
         ? clamp(lastPxR * 0.54, 78, 148)
         : input.starStyle === 'classic'
           ? 34
           : clamp(lastPxR * ATLAS_STAR_BODY_LOCAL_R + 22, 36, 148)
-      const lx = pr.x - tw * 0.5
+      const lx = clampLabelX(pr.x - tw * 0.5, tw)
       const ly = pr.y + yOff
       canPlaceLabel(lx - 6, ly - 14, tw + 12, 18)
       ctx.fillStyle = sys.isBlackHole
         ? formatCanvasRgba(warmRgb, 0.84)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.78)
+        : formatCanvasRgba(chrome.labelText, 0.78)
       ctx.fillText(tag, lx, ly)
     }
   }
@@ -3191,24 +3331,30 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
 
     if (hideLabelInGravity) continue
     if (tier === 'planet' && !isFocused && !isHov && !isThisAnchored) continue
+    if (!isThisAnchored && (pr.x < -16 || pr.x > w + 16)) continue
 
     const label = s.title.length > 14 ? `${s.title.slice(0, 13)}…` : s.title
-    const planetFont = isFocused ? FONT_LABEL_13_MED : FONT_LABEL_11_5
+    const planetFont = isFocused ? fontLabel13Med : fontLabel12
     ctx.font = planetFont
     const tw = measureTextCached(ctx, planetFont, label)
-    const lx = isFocused ? pr.x - tw * 0.5 : pr.x + clamp(pxR * 0.48, 10, 22)
-    const ly = isFocused ? pr.y + clamp(pxR * 0.56, 26, 58) : pr.y + 4
+    const minPlanetX = hasOpenWin && !isFocused ? leftSafePx + 10 : leftSafePx
+    const lx = isFocused
+      ? clampLabelX(pr.x - tw * 0.5, tw)
+      : clampLabelX(pr.x + clamp(pxR * 0.48, 10, 22), tw, minPlanetX)
+    const ly = isFocused
+      ? clamp(pr.y + clamp(pxR * 0.56, 26, 58), 24, Math.max(24, h - 22))
+      : pr.y + 4
     if (
       isFocused ||
       isHov ||
       isThisAnchored ||
       (qActive && matched) ||
-      canPlaceLabel(lx, ly - 11, tw, 14)
+      canPlaceLabel(lx, ly - 11, tw, 15)
     ) {
       ctx.fillStyle =
         isFocused || isHov || isThisAnchored || (qActive && matched)
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96 * dragLabelFade)
-          : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.78 * sysReveal)
+          ? formatCanvasRgba(chrome.brightText, 0.96 * dragLabelFade)
+          : formatCanvasRgba(chrome.labelText, 0.80 * sysReveal)
       ctx.fillText(label, lx, ly)
       if (hasOpenWin && !isFocused) {
         ctx.fillStyle = formatCanvasRgba(warmRgb, 0.82 * dragLabelFade)
@@ -3219,14 +3365,16 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
 
   // 7. Matched/hovered Kuiper Belt labels
   for (const k of plan.kuiperLabels) {
+    if (k.pr.x < -16 || k.pr.x > w + 16) continue
     const label = k.s.title.length > 16 ? `${k.s.title.slice(0, 15)}…` : k.s.title
-    ctx.font = FONT_LABEL_11
-    const tw = measureTextCached(ctx, FONT_LABEL_11, label)
-    if (canPlaceLabel(k.pr.x + 9, k.pr.y - 8, tw, 13)) {
+    ctx.font = fontLabel12
+    const tw = measureTextCached(ctx, fontLabel12, label)
+    const lx = clampLabelX(k.pr.x + 9, tw)
+    if (canPlaceLabel(lx, k.pr.y - 9, tw, 14)) {
       ctx.fillStyle = k.matched
         ? formatCanvasRgba(warmRgb, 0.95)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.85)
-      ctx.fillText(label, k.pr.x + 9, k.pr.y + 3)
+        : formatCanvasRgba(chrome.labelText, 0.85)
+      ctx.fillText(label, lx, k.pr.y + 4)
     }
   }
 
@@ -3234,6 +3382,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   for (const a of plan.archivedProj) {
     const isHov = hovered?.kind === 'planet' && hovered.id === a.s.id
     const isThisAnchored = activeAnchor !== null && activeAnchor.id === a.s.id
+    const isSearchMatch = qActive && Boolean(a.matched)
     if (
       isThisAnchored &&
       (activeAnchor.mode === 'escape' ||
@@ -3241,16 +3390,17 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     ) {
       continue
     }
+    if (!isThisAnchored && (a.pr.x < -16 || a.pr.x > w + 16)) continue
     const label = a.s.title.length > 15 ? `${a.s.title.slice(0, 14)}…` : a.s.title
-    ctx.font = FONT_LABEL_11_5
-    const tw = measureTextCached(ctx, FONT_LABEL_11_5, label)
-    const lx = a.pr.x + clamp(a.pxR * 0.46, 12, 22)
+    ctx.font = fontLabel12
+    const tw = measureTextCached(ctx, fontLabel12, label)
+    const lx = clampLabelX(a.pr.x + clamp(a.pxR * 0.46, 12, 22), tw)
     const ly = a.pr.y + 4
-    if (isHov || isThisAnchored || canPlaceLabel(lx, ly - 10, tw, 13)) {
+    if (isHov || isThisAnchored || isSearchMatch || canPlaceLabel(lx, ly - 11, tw, 14)) {
       ctx.fillStyle =
-        isHov || isThisAnchored
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
-          : formatCanvasRgba(warmRgb, 0.78)
+        isHov || isThisAnchored || isSearchMatch
+          ? formatCanvasRgba(chrome.brightText, 0.96)
+          : formatCanvasRgba(warmRgb, qActive ? 0.34 : 0.78)
       ctx.fillText(label, lx, ly)
     }
   }
@@ -3281,7 +3431,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     const homeDist = homeVisible ? Math.hypot(drawX - homeX, drawY - homeY) : 0
     const canDash = typeof ctx.setLineDash === 'function'
     const isEscaping = pullState === 'escape'
-    const restoreRgb = escapeTargetRgb ?? ATLAS_CHROME_RGB.iceLine
+    const restoreRgb = escapeTargetRgb ?? chrome.iceLine
 
     // On-demand elliptical Black Hole gravity escape boundary enclosing both archived orbit rings
     if (
@@ -3302,7 +3452,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       ctx.ellipse(sinkX, sinkY, escapeRx, escapeRy, 0, 0, Math.PI * 2)
       ctx.strokeStyle = isEscaping
         ? formatCanvasRgba(restoreRgb, 0.44)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.22)
+        : formatCanvasRgba(chrome.iceLine, 0.22)
       ctx.lineWidth = isEscaping ? 1.25 : 1.05
       if (canDash) ctx.setLineDash([5, 6])
       ctx.stroke()
@@ -3314,7 +3464,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       ctx.ellipse(sinkX, sinkY, escapeRx, escapeRy, 0, ellipAng - arcSpan, ellipAng + arcSpan)
       ctx.strokeStyle = isEscaping
         ? formatCanvasRgba(restoreRgb, 0.88)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.44)
+        : formatCanvasRgba(chrome.iceLine, 0.44)
       ctx.lineWidth = isEscaping ? 2.0 : 1.3
       ctx.stroke()
 
@@ -3338,11 +3488,11 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       // Restrained escape guidance caption beneath the escape boundary in neutral drag state
       if (pullState === 'none' && labels.escapeHint) {
         const hint = labels.escapeHint
-        ctx.font = FONT_LABEL_11
-        const tw = measureTextCached(ctx, FONT_LABEL_11, hint)
+        ctx.font = fontLabel12
+        const tw = measureTextCached(ctx, fontLabel12, hint)
         const hintY = clamp(sinkY + escapeRy + 20, 40, h - 22)
-        const hintX = clamp(sinkX - tw * 0.5, 16, Math.max(16, w - tw - 16))
-        ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.72)
+        const hintX = clampLabelX(sinkX - tw * 0.5, tw)
+        ctx.fillStyle = formatCanvasRgba(chrome.mutedText, 0.72)
         ctx.fillText(hint, hintX, hintY)
       }
     }
@@ -3360,10 +3510,10 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         distFade * (mode === 'drag' ? (isEscaping ? 0.22 : lerp(0.56, 0.24, pullProgress)) : 0.42)
       const anchorRgb =
         pullState === 'singularity'
-          ? ATLAS_CHROME_RGB.dangerRed
+          ? chrome.dangerRed
           : isEscaping
             ? restoreRgb
-            : ATLAS_CHROME_RGB.iceLine
+            : chrome.iceLine
 
       ctx.beginPath()
       ctx.arc(homeX, homeY, anchorR, 0, Math.PI * 2)
@@ -3434,20 +3584,20 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
             ? labels.releaseRestore(escapeTargetName)
             : labels.releaseRestoreFallback
         if (restoreText) {
-          ctx.font = FONT_LABEL_11_5
-          const tw = measureTextCached(ctx, FONT_LABEL_11_5, restoreText)
+          ctx.font = fontLabel12
+          const tw = measureTextCached(ctx, fontLabel12, restoreText)
           const padX = 10
           const dotGap = 11
           const pillW = tw + padX * 2 + dotGap
-          const pillH = 24
+          const pillH = 25
           const preferAbove = drawY - drawPxR * 0.56 - pillH - 12 > 54
           const pillY = preferAbove
             ? drawY - drawPxR * 0.56 - pillH - 12
             : Math.min(h - pillH - 14, drawY + drawPxR * 0.56 + 12)
-          const pillX = clamp(drawX - pillW * 0.5, 16, Math.max(16, w - pillW - 16))
+          const pillX = clampLabelX(drawX - pillW * 0.5, pillW)
 
           drawRoundedRectPath(ctx, pillX, pillY, pillW, pillH, pillH * 0.5)
-          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.86)
+          ctx.fillStyle = formatCanvasRgba(chrome.deepVoid, 0.86)
           ctx.fill()
           ctx.strokeStyle = formatCanvasRgba(restoreRgb, 0.62)
           ctx.lineWidth = 1
@@ -3458,8 +3608,8 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
           ctx.fillStyle = formatCanvasRgba(restoreRgb, 0.96)
           ctx.fill()
 
-          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
-          ctx.fillText(restoreText, pillX + padX + dotGap, pillY + 16)
+          ctx.fillStyle = formatCanvasRgba(chrome.brightText, 0.96)
+          ctx.fillText(restoreText, pillX + padX + dotGap, pillY + 17)
         }
       }
     }
@@ -3473,13 +3623,13 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       const dyS = sinkY - drawY
       const distS = Math.hypot(dxS, dyS)
       if (distS > 8) {
-        const strandRgb = isDanger ? ATLAS_CHROME_RGB.dangerRed : warmRgb
+        const strandRgb = isDanger ? chrome.dangerRed : warmRgb
         const mx1 = (drawX + sinkX) * 0.5 + dyS * 0.18
         const my1 = (drawY + sinkY) * 0.5 - dxS * 0.18
         const grad1 = ctx.createLinearGradient(drawX, drawY, sinkX, sinkY)
         grad1.addColorStop(0, formatCanvasRgba(strandRgb, (isDanger ? 0.92 : 0.88) * fadeCapture))
         grad1.addColorStop(0.58, formatCanvasRgba(strandRgb, (isDanger ? 0.54 : 0.46) * fadeCapture))
-        grad1.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.05))
+        grad1.addColorStop(1, formatCanvasRgba(chrome.deepVoid, 0.05))
         ctx.beginPath()
         ctx.moveTo(drawX, drawY)
         ctx.quadraticCurveTo(mx1, my1, sinkX, sinkY)
@@ -3492,7 +3642,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         const my2 = (drawY + sinkY) * 0.5 + dxS * 0.12
         const grad2 = ctx.createLinearGradient(drawX, drawY, sinkX, sinkY)
         grad2.addColorStop(0, formatCanvasRgba(strandRgb, (isDanger ? 0.50 : 0.44) * fadeCapture))
-        grad2.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.02))
+        grad2.addColorStop(1, formatCanvasRgba(chrome.deepVoid, 0.02))
         ctx.beginPath()
         ctx.moveTo(drawX, drawY)
         ctx.quadraticCurveTo(mx2, my2, sinkX, sinkY)
@@ -3521,28 +3671,28 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
                   : labels.partnerReleaseDelete
                 : labels.partnerReleaseArchive
         if (starHint) {
-          ctx.font = FONT_LABEL_11_5
-          const tw = measureTextCached(ctx, FONT_LABEL_11_5, starHint)
+          ctx.font = fontLabel12
+          const tw = measureTextCached(ctx, fontLabel12, starHint)
           const padX = 11
           const pillW = tw + padX * 2
-          const pillH = 24
+          const pillH = 25
           const bhR = plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID) ?? 110
           const pillY = clamp(sinkY + clamp(bhR * 0.62, 54, 114), 56, h - pillH - 18)
-          const pillX = clamp(sinkX - pillW * 0.5, 16, Math.max(16, w - pillW - 16))
-          const borderRgb = starDanger ? ATLAS_CHROME_RGB.dangerRed : warmRgb
+          const pillX = clampLabelX(sinkX - pillW * 0.5, pillW)
+          const borderRgb = starDanger ? chrome.dangerRed : warmRgb
 
           drawRoundedRectPath(ctx, pillX, pillY, pillW, pillH, pillH * 0.5)
-          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.88)
+          ctx.fillStyle = formatCanvasRgba(chrome.deepVoid, 0.88)
           ctx.fill()
           ctx.strokeStyle = formatCanvasRgba(borderRgb, 0.68)
           ctx.lineWidth = 1
           ctx.stroke()
 
           ctx.fillStyle = formatCanvasRgba(
-            starDanger ? ATLAS_CHROME_RGB.dangerRed : ATLAS_CHROME_RGB.brightText,
+            starDanger ? chrome.dangerRed : chrome.brightText,
             0.96,
           )
-          ctx.fillText(starHint, pillX + padX, pillY + 16)
+          ctx.fillText(starHint, pillX + padX, pillY + 17)
         }
       } else if (
         activeSystemId === ATLAS_BLACKHOLE_ID &&
@@ -3551,10 +3701,11 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         labels.releaseDelete
       ) {
         const hint = labels.releaseDelete
-        ctx.font = FONT_LABEL_11_5
-        const tw = measureTextCached(ctx, FONT_LABEL_11_5, hint)
-        ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.dangerRed, 0.92)
-        ctx.fillText(hint, sinkX - tw * 0.5, sinkY + clamp((plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID) ?? 140) * 0.44, 58, 102))
+        ctx.font = fontLabel12
+        const tw = measureTextCached(ctx, fontLabel12, hint)
+        const hx = clampLabelX(sinkX - tw * 0.5, tw)
+        ctx.fillStyle = formatCanvasRgba(chrome.dangerRed, 0.92)
+        ctx.fillText(hint, hx, sinkY + clamp((plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID) ?? 140) * 0.44, 58, 102))
       }
     }
   } else if (draggingPlanet) {
@@ -3585,10 +3736,10 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       grad.addColorStop(
         0,
         isDanger
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.dangerRed, 0.86)
+          ? formatCanvasRgba(chrome.dangerRed, 0.86)
           : formatCanvasRgba(warmRgb, 0.78),
       )
-      grad.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.05))
+      grad.addColorStop(1, formatCanvasRgba(chrome.deepVoid, 0.05))
       ctx.beginPath()
       ctx.moveTo(dragX, dragY)
       ctx.quadraticCurveTo(mx, my, pullRes.sinkX, pullRes.sinkY)

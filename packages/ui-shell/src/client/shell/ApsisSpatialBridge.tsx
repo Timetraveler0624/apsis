@@ -38,6 +38,7 @@ import {
   type ApsisTriggersSnapshotLike,
 } from '../chat/apsis-stores.js'
 import {
+  ATLAS_LOUNGE_SYSTEM_ID,
   atlasWindowGeometryToZoomRect,
   loadAtlasPreferences,
   resolveTargetAtlasWindowGeometry,
@@ -45,6 +46,7 @@ import {
   type AtlasMinimizeBridge,
   type AtlasNavigationCommand,
   type AtlasSpatialTransitionState,
+  type AtlasWindowsLayoutState,
   type AtlasWorkspaceDescriptor,
   type AtlasZoomRect,
   type MinimizeToAtlasRequest,
@@ -65,6 +67,7 @@ import {
   countUncertainWorkspaceSessions,
   extractArchivedMessagesFromRecords,
   extractWorkspaceLabel,
+  getSharedApsisDraftStore,
   isWorkshopHostPanel,
   resolveDefaultWorkshopPanelId,
   resolveExplicitSessionAgentId,
@@ -88,6 +91,8 @@ import {
 } from '../navigation/index.js'
 import { isSharedGroupSessionId } from '../navigation/session-model.js'
 import { isLoungePanelId } from '../lounge/lounge-rightbar-bridge.js'
+import { clearStagedLoungeAttachments } from '../lounge/components/LoungeComposer.js'
+import { markLoungeRoomDraftDeleted } from '../lounge/components/LoungeShared.js'
 import type { LoungeAdapter } from '../lounge/types.js'
 import {
   ApsisAmbientAura,
@@ -896,6 +901,60 @@ export interface UseSpatialShellBridgeOptions {
   readonly t: ShellTranslate
 }
 
+/**
+ * Resolves Atlas top inset (CSS px) under Electron frameless titlebar mode (`--apsis-titlebar-h`),
+ * aligned 1:1 with `ApsisStarAtlas3D.getViewportBounds()` so shrink FLIP lands without vertical snap.
+ */
+export function readAtlasTopInsetPx(targetEl: Element | null | undefined): number {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return 0
+  }
+  const target = targetEl ?? (typeof document !== 'undefined' ? document.documentElement : null)
+  if (!target) return 0
+  try {
+    const style = window.getComputedStyle(target)
+    const rawTitlebar = Number.parseFloat(style.getPropertyValue('--apsis-titlebar-h'))
+    if (Number.isFinite(rawTitlebar) && rawTitlebar > 0) {
+      const rawHudTop = Number.parseFloat(style.getPropertyValue('--apsis-atlas-hud-top'))
+      const rawBaseGap = Number.parseFloat(style.getPropertyValue('--apsis-space-4'))
+      const baseGap = Number.isFinite(rawBaseGap) && rawBaseGap >= 0 ? rawBaseGap : 16
+      return Number.isFinite(rawHudTop) && rawHudTop > baseGap
+        ? Math.round(rawHudTop - baseGap)
+        : Math.round(rawTitlebar)
+    }
+  } catch {
+    return 0
+  }
+  return 0
+}
+
+/**
+ * Aligns Atlas left inset (CSS px) strictly with `--apsis-atlas-hud-left` (`80px`) and
+ * `--apsis-atlas-hud-left-pinned` (`364px`).
+ */
+export function resolveAtlasLeftInsetPx(drawerPinnedInFlow: boolean): number {
+  return drawerPinnedInFlow ? 364 : 80
+}
+
+/**
+ * Computes authoritative Group Chat catalog readiness for Star Atlas:
+ * requires `groupChatSnapshot !== null && groupChatSnapshot.indexReady === true && groupChatSnapshot.persistenceConnected !== false`
+ * whenever a group-chat client is present (matching `lounge/adapters.ts` `roomsAuthoritative`) so
+ * cold startup persistence indexing or transient persistence disconnects never prematurely prune
+ * persisted Lounge floating windows.
+ */
+export function resolveAtlasGroupChatReady(
+  hasGroupChatClient: boolean,
+  groupChatSnapshot: ApsisGroupChatSnapshotLike | null | undefined,
+): boolean {
+  return !hasGroupChatClient
+    ? true
+    : groupChatSnapshot !== null &&
+        groupChatSnapshot !== undefined &&
+        groupChatSnapshot.indexReady === true &&
+        groupChatSnapshot.persistenceConnected !== false
+}
+
 export interface SpatialAtlasCatalogReadiness {
   readonly sessionsReady: boolean
   readonly workspacesReady: boolean
@@ -975,6 +1034,15 @@ export interface SpatialAtlasBridgeData {
       readonly activeSessionId?: string
     },
   ) => Promise<ApsisDeleteSessionResultLike | void>
+  /** Permanent delete callback for UX-5 Lounge multi-partner rooms (`handleDeleteLoungeRoom`). */
+  readonly deleteLoungeRoom: (sessionId: string) => Promise<void>
+  /**
+   * Registers a synchronous live Atlas floating-window layout reader so shrink FLIP resolves
+   * the exact latest window geometry without waiting on `saveAtlasPreferences`'s 200ms debounce.
+   */
+  readonly registerLiveWindowsLayoutGetter: (
+    getter: (() => AtlasWindowsLayoutState | null) | null,
+  ) => void
 }
 
 export interface SpatialShellBridgeResult {
@@ -1809,6 +1877,46 @@ export function useSpatialShellBridge({
 
   const handleSelectLounge = useCallback(() => {
     setDrawerScope('lounge')
+    if (posture === 'atlas') {
+      // P2-10: When Group Chat is authoritatively ready with 0 active non-archived Lounge rooms,
+      // open the Lounge session drawer so the user can click `+` to create a room instead of
+      // dispatching a no-op fly to a non-existent star. When not yet ready, still dispatch
+      // `fly-system(ATLAS_LOUNGE_SYSTEM_ID)` so Star Atlas holds and executes it once ready.
+      const groupClient = getClients().groupChat
+      const liveGroupSnap = groupClient?.store.getSnapshot() ?? groupChatSnapshotRef.current
+      const isGroupChatReady = resolveAtlasGroupChatReady(Boolean(groupClient), liveGroupSnap)
+      if (isGroupChatReady) {
+        const archivedNorms = new Set<string>()
+        for (const id of workspacesStateRef.current?.archivedSessionIds ?? []) {
+          if (typeof id !== 'string') continue
+          archivedNorms.add(id)
+          const norm = normalizeApsisSessionId(id)
+          if (norm) archivedNorms.add(norm)
+        }
+        const activeLoungeCount = (liveGroupSnap?.groups ?? []).filter(room => {
+          const sid = typeof room?.sessionId === 'string' ? room.sessionId.trim() : ''
+          if (!sid) return false
+          const norm = normalizeApsisSessionId(sid)
+          return Boolean(norm) && !archivedNorms.has(sid) && !archivedNorms.has(norm)
+        }).length
+        if (activeLoungeCount === 0) {
+          if (!effectiveDrawerPinnedInFlow) {
+            layoutStore.setFloatingDrawerOpen(true)
+          }
+          return
+        }
+      }
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+      atlasNavSeqRef.current += 1
+      setAtlasNavCommand({
+        seq: atlasNavSeqRef.current,
+        kind: 'fly-system',
+        targetId: ATLAS_LOUNGE_SYSTEM_ID,
+      })
+      return
+    }
     if (isLoungePanelId(activePanelId) && posture === 'focus') {
       if (!effectiveDrawerPinnedInFlow) {
         layoutStore.setFloatingDrawerOpen(!floatingDrawerOpen)
@@ -1828,6 +1936,7 @@ export function useSpatialShellBridge({
     effectiveDrawerPinnedInFlow,
     floatingDrawerOpen,
     trySelectRegisteredPanel,
+    getClients,
     layout,
     layoutStore,
   ])
@@ -2122,6 +2231,14 @@ export function useSpatialShellBridge({
     ],
   )
 
+  const liveAtlasWindowsLayoutGetterRef = useRef<(() => AtlasWindowsLayoutState | null) | null>(null)
+  const registerLiveAtlasWindowsLayoutGetter = useCallback(
+    (getter: (() => AtlasWindowsLayoutState | null) | null) => {
+      liveAtlasWindowsLayoutGetterRef.current = getter
+    },
+    [],
+  )
+
   const handleMinimizeToAtlas = useCallback(
     (req: MinimizeToAtlasRequest) => {
       const trimmedId = req.sessionId.trim()
@@ -2139,22 +2256,31 @@ export function useSpatialShellBridge({
         320,
         Math.round(shellRect?.height || (typeof window !== 'undefined' ? window.innerHeight : 860)),
       )
+      const topInsetPx = readAtlasTopInsetPx(shellRef.current)
+      const leftInsetPx = resolveAtlasLeftInsetPx(effectiveDrawerPinnedInFlow)
       const sourceRect = measureShellMainRect()
-      const savedPrefs = loadAtlasPreferences()
+      const liveLayout = liveAtlasWindowsLayoutGetterRef.current?.() ?? null
+      const layoutForTarget: AtlasWindowsLayoutState =
+        liveLayout ??
+        (() => {
+          const savedPrefs = loadAtlasPreferences()
+          return {
+            windows: savedPrefs.windows,
+            focusedWindowId: savedPrefs.focusedWindowId ?? null,
+            focusedSessionId: savedPrefs.focusedSessionId,
+            zCounter: savedPrefs.zCounter,
+            isTiled: savedPrefs.isTiled,
+            preTileSnapshot: savedPrefs.preTileSnapshot,
+          }
+        })()
       const targetGeom = resolveTargetAtlasWindowGeometry(
-        {
-          windows: savedPrefs.windows,
-          focusedWindowId: savedPrefs.focusedWindowId ?? null,
-          focusedSessionId: savedPrefs.focusedSessionId,
-          zCounter: savedPrefs.zCounter,
-          isTiled: savedPrefs.isTiled,
-          preTileSnapshot: savedPrefs.preTileSnapshot,
-        },
+        layoutForTarget,
         trimmedId,
         {
           width: stageW,
           height: stageH,
-          leftInsetPx: effectiveDrawerPinnedInFlow ? 376 : 82,
+          leftInsetPx,
+          topInsetPx,
         },
         { alignRight: true },
       )
@@ -2266,24 +2392,80 @@ export function useSpatialShellBridge({
 
   const handleDeleteLoungeRoom = useCallback(
     async (sessionId: string) => {
+      const trimmed = sessionId.trim()
+      const targetNorm = normalizeApsisSessionId(trimmed)
+      // UX6-P1-01: Re-read authoritative live Group Chat & host session busy state immediately
+      // before invoking deleteRoom so active relays / queued speakers are never aborted silently.
+      const isRelayBusy = (
+        relay:
+          | {
+              readonly phase?: string
+              readonly thinkingAgentId?: string | null
+              readonly activeAttemptId?: string | null
+              readonly queuedAgentIds?: readonly string[]
+              readonly pendingUserQueueSize?: number
+            }
+          | null
+          | undefined,
+      ): boolean =>
+        Boolean(relay?.thinkingAgentId) ||
+        Boolean(relay?.activeAttemptId) ||
+        (relay?.phase !== undefined && relay.phase !== 'idle') ||
+        (relay?.queuedAgentIds?.length ?? 0) > 0 ||
+        (relay?.pendingUserQueueSize ?? 0) > 0
+
+      const groupClient = getClients().groupChat
+      const liveGroupSnap = groupClient?.store.getSnapshot() ?? groupChatSnapshotRef.current
+      const liveGroupRoom = targetNorm
+        ? (liveGroupSnap?.groups ?? []).find(
+            g => normalizeApsisSessionId(g?.sessionId) === targetNorm,
+          )
+        : undefined
       const adapter = loungeAdapterRef.current
+      const liveAdapterRoom =
+        targetNorm && adapter?.state && typeof adapter.state.getSnapshot === 'function'
+          ? adapter.state
+              .getSnapshot()
+              .rooms.find(r => normalizeApsisSessionId(r.sessionId) === targetNorm)
+          : undefined
+      const liveSessionsById =
+        sessionsService?.list?.getSnapshot?.()?.byId ?? sessionsStateRef.current?.byId ?? {}
+      const rawSession =
+        liveSessionsById[trimmed] ??
+        (targetNorm
+          ? (liveSessionsById[targetNorm] ?? liveSessionsById[`s_${targetNorm}`])
+          : undefined)
+      if (
+        isRelayBusy(liveGroupRoom?.relay) ||
+        isRelayBusy(liveAdapterRoom?.relay) ||
+        Boolean(rawSession?.running)
+      ) {
+        const busyErr = new Error(t('drawer.delete.liveWarning')) as Error & { code?: string }
+        busyErr.code = 'APSIS_GROUP_BUSY'
+        throw busyErr
+      }
+
       if (adapter && typeof adapter.deleteRoom === 'function') {
         await adapter.deleteRoom(sessionId)
       } else {
-        const groupClient = getClients().groupChat
         if (!groupClient || typeof groupClient.deleteGroup !== 'function') {
           throw new Error('Group chat delete service unavailable')
         }
         await groupClient.deleteGroup(sessionId)
       }
-      draftStore?.clearLoungeDraft(sessionId)
+      // P2-04: Clear both text draft and staged attachments (revoking Blob URLs) even when the
+      // room's floating Lounge tab is unmounted/closed.
+      const targetDraftStore = draftStore ?? getSharedApsisDraftStore()
+      markLoungeRoomDraftDeleted(targetDraftStore, sessionId)
+      targetDraftStore.clearLoungeDraft(sessionId)
+      clearStagedLoungeAttachments(targetDraftStore, sessionId, { revokeBlobUrls: true })
       try {
         await sessionsService?.refresh?.()
       } catch {
         // Best-effort client session list reconciliation
       }
     },
-    [getClients, draftStore, sessionsService],
+    [getClients, draftStore, sessionsService, t],
   )
 
   const handleSelectSession = useCallback(
@@ -2461,6 +2643,61 @@ export function useSpatialShellBridge({
       }
     },
     [ctx, handleArchiveSession, t],
+  )
+
+  // UX-6 Atlas single-body archive guard: routes Lounge rooms through `handleArchiveLoungeRoom`
+  // (busy-room guard + active-room switch) and refuses archiving live/running 1v1 sessions.
+  const handleAtlasArchiveSession = useCallback(
+    async (sessionId: string) => {
+      const trimmed = sessionId.trim()
+      if (!trimmed) {
+        throw new Error('Invalid session ID for archive')
+      }
+      const targetNorm = normalizeApsisSessionId(trimmed)
+      const byId = sessionsStateRef.current?.byId ?? {}
+      const rawSession = byId[trimmed] ?? (targetNorm ? byId[targetNorm] : undefined)
+      const latestRoom = (groupChatSnapshotRef.current?.groups ?? []).find(
+        g => normalizeApsisSessionId(g?.sessionId) === targetNorm,
+      )
+      const isGroup =
+        Boolean(latestRoom) ||
+        isSharedGroupSessionId(trimmed, groupChatSnapshotRef.current, memorySnapshotRef.current)
+
+      if (isGroup) {
+        const relay = latestRoom?.relay
+        const isBusy =
+          Boolean(relay?.thinkingAgentId) ||
+          Boolean(relay?.activeAttemptId) ||
+          (relay?.phase !== undefined && relay.phase !== 'idle') ||
+          (relay?.queuedAgentIds?.length ?? 0) > 0 ||
+          (relay?.pendingUserQueueSize ?? 0) > 0 ||
+          Boolean(rawSession?.running)
+        if (isBusy) {
+          const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+            ctx,
+            'contextMenus',
+          )
+          contextMenus?.notify?.(t('drawer.delete.liveWarning'), false)
+          throw new Error(t('drawer.delete.liveWarning'))
+        }
+        await handleArchiveLoungeRoom(trimmed)
+        return
+      }
+
+      const navMatch = navigationSessionsRef.current.find(
+        s => s.id === trimmed || normalizeApsisSessionId(s.id) === targetNorm,
+      )
+      if (Boolean(rawSession?.running) || Boolean(navMatch?.running)) {
+        const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+          ctx,
+          'contextMenus',
+        )
+        contextMenus?.notify?.(t('drawer.delete.liveWarning'), false)
+        throw new Error(t('drawer.delete.liveWarning'))
+      }
+      await handleArchiveSession(trimmed)
+    },
+    [ctx, handleArchiveLoungeRoom, handleArchiveSession, t],
   )
 
   const handleRestoreAndOpenSession = useCallback(
@@ -4822,7 +5059,7 @@ export function useSpatialShellBridge({
       ? true
       : workspacesState !== undefined &&
         (typeof workspacesState.phase === 'string' ? workspacesState.phase === 'ready' : true)
-    const groupChatReady = !hasGroupChatClient ? true : groupChatSnapshot !== null
+    const groupChatReady = resolveAtlasGroupChatReady(hasGroupChatClient, groupChatSnapshot)
     return {
       sessionsReady,
       workspacesReady,
@@ -4855,7 +5092,7 @@ export function useSpatialShellBridge({
       onOpenSessionFocus: handleOpenSessionFocus,
       onBeginExpandTransition: beginExpandTransition,
       onMinimizeToAtlas: handleMinimizeToAtlas,
-      onArchiveSession: handleArchiveSession,
+      onArchiveSession: handleAtlasArchiveSession,
       onArchiveWorkspaceSessions: handleArchiveWorkspaceSessions,
       onRequestDeleteWorkspace: handleRequestDeleteWorkspace,
       onArchivePartnerSessions: handleArchivePartnerSessions,
@@ -4866,6 +5103,8 @@ export function useSpatialShellBridge({
       loadArchivedHistory: handleLoadArchivedHistory,
       previewDeleteSession: handlePreviewDeleteSession,
       deleteSession: handleDeleteSession,
+      deleteLoungeRoom: handleDeleteLoungeRoom,
+      registerLiveWindowsLayoutGetter: registerLiveAtlasWindowsLayoutGetter,
     }),
     [
       navigationSessions,
@@ -4884,7 +5123,7 @@ export function useSpatialShellBridge({
       handleOpenSessionFocus,
       beginExpandTransition,
       handleMinimizeToAtlas,
-      handleArchiveSession,
+      handleAtlasArchiveSession,
       handleArchiveWorkspaceSessions,
       handleRequestDeleteWorkspace,
       handleArchivePartnerSessions,
@@ -4895,6 +5134,8 @@ export function useSpatialShellBridge({
       handleLoadArchivedHistory,
       handlePreviewDeleteSession,
       handleDeleteSession,
+      handleDeleteLoungeRoom,
+      registerLiveAtlasWindowsLayoutGetter,
     ],
   )
 

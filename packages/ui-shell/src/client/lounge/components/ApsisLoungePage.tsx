@@ -41,7 +41,11 @@ import {
   type LoungeRosterUpdateInput,
 } from '../types.js'
 import type { LoungeRightbarBridge } from '../lounge-rightbar-bridge.js'
-import { LoungeComposer, type LoungePendingMentionRequest } from './LoungeComposer.js'
+import {
+  clearStagedLoungeAttachments,
+  LoungeComposer,
+  type LoungePendingMentionRequest,
+} from './LoungeComposer.js'
 import { LoungeCreateView } from './LoungeCreateView.js'
 import { LoungeHeader } from './LoungeHeader.js'
 import { LoungeMemberStrip } from './LoungeMemberStrip.js'
@@ -341,6 +345,7 @@ export function ApsisLoungePage({
         if (!roomNorms.has(prevRoomNorm)) {
           markLoungeRoomDraftDeleted(draftStore, prevRoomNorm)
           draftStore.clearLoungeDraft(prevRoomNorm)
+          clearStagedLoungeAttachments(draftStore, prevRoomNorm, { revokeBlobUrls: true })
           if (
             drawerOwnerRoomNormRef.current === prevRoomNorm &&
             (activeNorm === '' || activeNorm === prevRoomNorm || prevNorm === prevRoomNorm)
@@ -1127,6 +1132,7 @@ export function ApsisLoungePage({
       .then(() => {
         markLoungeRoomDraftDeleted(draftStore, deletingSessionId)
         draftStore.clearLoungeDraft(deletingSessionId)
+        clearStagedLoungeAttachments(draftStore, deletingSessionId, { revokeBlobUrls: true })
         if (!mountedRef.current) return
         setDeleteTargetRoom(null)
         // R3-B-P1-03 & R4-B-P1-02: Only close the drawer if it still belongs to the deleted room
@@ -1299,6 +1305,7 @@ export function ApsisLoungePage({
     <div
       className={cx(css.pageShell, hideRoomList && css.pageShellSingleCol, className)}
       data-apsis-lounge-page="true"
+      data-apsis-drop-scope="lounge"
       data-lounge-available={snapshot.available ? 'true' : 'false'}
       data-lounge-view={workspaceView}
     >

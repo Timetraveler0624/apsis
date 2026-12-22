@@ -12,6 +12,10 @@ export {
   type ApsisLoungePageProps,
 } from './components/ApsisLoungePage.js'
 export {
+  ApsisEmbeddedLounge,
+  type ApsisEmbeddedLoungeProps,
+} from './components/ApsisEmbeddedLounge.js'
+export {
   LoungeRoomList,
   type LoungeRoomListProps,
 } from './components/LoungeRoomList.js'
@@ -34,8 +38,13 @@ export {
   type LoungeMessageStreamProps,
 } from './components/LoungeMessageStream.js'
 export {
+  clearStagedLoungeAttachments,
+  getStagedLoungeAttachments,
   LoungeComposer,
+  setStagedLoungeAttachments,
+  subscribeStagedLoungeAttachments,
   type LoungeComposerProps,
+  type LoungePendingMentionRequest,
 } from './components/LoungeComposer.js'
 export {
   LoungeMemberStrip,

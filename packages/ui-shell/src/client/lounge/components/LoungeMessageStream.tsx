@@ -10,10 +10,10 @@ import {
 import type { ShellTranslate } from '../../i18n.js'
 import { attachLongCodeFoldManager } from '../../prism/long-code-fold.js'
 import { SettingsButton } from '../../settings/components/SettingsControls.js'
-import type { LoungeMentionTarget } from '../markdown.js'
+import type { LoungeCodeBlockRenderContext, LoungeMentionTarget } from '../markdown.js'
 import { isRoomRelayActive, type LoungeMessage, type LoungeRoomSummary, type LoungeRoomTimelineState } from '../types.js'
 import { LoungeLiveDraftItem, LoungeMessageItem } from './LoungeMessageItem.js'
-import type { ImageLightboxTarget } from './LoungeShared.js'
+import { cx, type ImageLightboxTarget } from './LoungeShared.js'
 import css from './LoungeMessageStream.module.css'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -24,9 +24,14 @@ export interface LoungeMessageStreamProps {
   readonly timeline: LoungeRoomTimelineState | undefined
   readonly humanDisplayName?: string
   readonly pendingRetryIds?: ReadonlySet<string>
+  readonly variant?: 'focus' | 'embedded'
+  /** Set false when hosted inside a hidden keep-alive tab (`display: none`) so stick-to-bottom state is preserved and restored on reveal. Defaults to true. */
+  readonly active?: boolean
   readonly onLoadEarlier: () => void
   readonly onRetryMessage?: (message: LoungeMessage) => void
   readonly onPreviewImage?: (target: ImageLightboxTarget) => void
+  /** Optional custom fenced code-block renderer threaded to `LoungeMarkdown` (e.g. inline ArtifactCardBlock / Mermaid). */
+  readonly renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode
   readonly t: ShellTranslate
 }
 
@@ -35,13 +40,21 @@ export function LoungeMessageStream({
   timeline,
   humanDisplayName,
   pendingRetryIds,
+  variant = 'focus',
+  active = true,
   onLoadEarlier,
   onRetryMessage,
   onPreviewImage,
+  renderCodeBlock,
   t,
 }: LoungeMessageStreamProps): ReactNode {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const nearBottomRef = useRef(true)
+  const stickToBottomBeforeHideRef = useRef(true)
+  const pendingRevealRestoreRef = useRef(false)
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const prevActiveRef = useRef(active)
   const [showJumpLatest, setShowJumpLatest] = useState(false)
   const prevScrollHeightRef = useRef<number | null>(null)
   const prevFirstMsgIdRef = useRef<string | null>(null)
@@ -81,26 +94,74 @@ export function LoungeMessageStream({
       el.scrollTop = el.scrollHeight
     }
     nearBottomRef.current = true
+    stickToBottomBeforeHideRef.current = true
     setShowJumpLatest(false)
   }, [])
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
+    // P2-05: Ignore zero-size scroll reads while hidden (`display: none`) or during active-reveal snapback
+    // so stick-to-bottom tracking is never clobbered by layout collapse/expansion.
+    if (!activeRef.current || pendingRevealRestoreRef.current) return
+    if (el.scrollHeight <= 0 && el.clientHeight <= 0) return
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
     const nearBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX
     nearBottomRef.current = nearBottom
+    stickToBottomBeforeHideRef.current = nearBottom
     setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + NEAR_BOTTOM_THRESHOLD_PX)
   }, [])
 
   // Reset scroll to bottom when switching rooms.
   useEffect(() => {
     nearBottomRef.current = true
+    stickToBottomBeforeHideRef.current = true
+    pendingRevealRestoreRef.current = false
     setShowJumpLatest(false)
     prevScrollHeightRef.current = null
     prevFirstMsgIdRef.current = null
-    scrollToBottom('auto')
+    if (activeRef.current) {
+      scrollToBottom('auto')
+    }
   }, [room.sessionId, scrollToBottom])
+
+  // P2-05: Preserve stick-to-bottom across keep-alive tab hide (`display: none`) and snap back to latest on reveal.
+  useIsomorphicLayoutEffect(() => {
+    const wasActive = prevActiveRef.current
+    prevActiveRef.current = active
+    if (wasActive && !active) {
+      stickToBottomBeforeHideRef.current = nearBottomRef.current
+      pendingRevealRestoreRef.current = false
+      return
+    }
+    if (!wasActive && active) {
+      if (stickToBottomBeforeHideRef.current || nearBottomRef.current) {
+        pendingRevealRestoreRef.current = true
+        const el = scrollRef.current
+        if (el && el.scrollHeight > 0) {
+          scrollToBottom('auto')
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          let cancelled = false
+          const rafId = requestAnimationFrame(() => {
+            if (cancelled) return
+            if (stickToBottomBeforeHideRef.current || nearBottomRef.current) {
+              scrollToBottom('auto')
+            }
+            pendingRevealRestoreRef.current = false
+          })
+          return () => {
+            cancelled = true
+            pendingRevealRestoreRef.current = false
+            if (typeof cancelAnimationFrame === 'function') {
+              cancelAnimationFrame(rafId)
+            }
+          }
+        }
+        pendingRevealRestoreRef.current = false
+      }
+    }
+  }, [active, scrollToBottom])
 
   // Preserve viewport position when older messages are prepended, or follow bottom if near bottom.
   const latestDraftSignature = liveDrafts
@@ -112,6 +173,10 @@ export function LoungeMessageStream({
   useIsomorphicLayoutEffect(() => {
     const el = scrollRef.current
     if (!el) return
+    if (!active || (el.scrollHeight <= 0 && el.clientHeight <= 0)) {
+      prevFirstMsgIdRef.current = firstMessageId
+      return
+    }
 
     // If older messages were prepended (first message changed while scrollHeight snapshot exists), preserve offset.
     if (
@@ -133,7 +198,7 @@ export function LoungeMessageStream({
     if (nearBottomRef.current) {
       el.scrollTop = el.scrollHeight
     }
-  }, [firstMessageId, lastMessageId, messages.length, latestDraftSignature])
+  }, [active, firstMessageId, lastMessageId, messages.length, latestDraftSignature])
 
   // Attach long-code-fold fallback ONLY when mounted standalone (outside ApsisSpatialBridge root shell).
   useEffect(() => {
@@ -164,7 +229,10 @@ export function LoungeMessageStream({
   const isEmpty = !loading && messages.length === 0 && liveDrafts.length === 0
 
   return (
-    <div className={css.streamHost}>
+    <div
+      className={cx(css.streamHost, variant === 'embedded' && css.streamHostEmbedded)}
+      data-lounge-variant={variant}
+    >
       <div
         ref={scrollRef}
         className={css.scrollArea}
@@ -211,6 +279,7 @@ export function LoungeMessageStream({
                   retried={retriedMessageIds.has(message.id)}
                   onRetryMessage={onRetryMessage}
                   onPreviewImage={onPreviewImage}
+                  renderCodeBlock={renderCodeBlock}
                   t={t}
                 />
               ))}
@@ -220,6 +289,7 @@ export function LoungeMessageStream({
                   key={draft.attemptId}
                   draft={draft}
                   mentionTargets={mentionTargets}
+                  renderCodeBlock={renderCodeBlock}
                   t={t}
                 />
               ))}

@@ -5,6 +5,7 @@ import type { ApsisMemorySourceKind } from '../../memory-page/types.js'
 import { SettingsButton } from '../../settings/components/SettingsControls.js'
 import {
   LoungeMarkdown,
+  type LoungeCodeBlockRenderContext,
   type LoungeMarkdownClassNames,
   type LoungeMentionTarget,
 } from '../markdown.js'
@@ -177,6 +178,8 @@ export interface LoungeMessageItemProps {
   readonly retried?: boolean
   readonly onRetryMessage?: (message: LoungeMessage) => void
   readonly onPreviewImage?: (target: ImageLightboxTarget) => void
+  /** Optional custom fenced code-block renderer (e.g. inline ArtifactCardBlock / Mermaid in Atlas floating Lounge). */
+  readonly renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode
   readonly t: ShellTranslate
 }
 
@@ -189,6 +192,7 @@ export const LoungeMessageItem = memo(function LoungeMessageItem({
   retried = false,
   onRetryMessage,
   onPreviewImage,
+  renderCodeBlock,
   t,
 }: LoungeMessageItemProps): ReactNode {
   const [compactionExpanded, setCompactionExpanded] = useState(false)
@@ -443,6 +447,7 @@ export const LoungeMessageItem = memo(function LoungeMessageItem({
             text={message.text}
             mentions={mentionTargets}
             streaming={false}
+            renderCodeBlock={renderCodeBlock}
             classNames={MARKDOWN_CLASS_NAMES}
             t={t}
           />
@@ -455,12 +460,14 @@ export const LoungeMessageItem = memo(function LoungeMessageItem({
 export interface LoungeLiveDraftItemProps {
   readonly draft: LoungeLiveDraft
   readonly mentionTargets: readonly LoungeMentionTarget[]
+  readonly renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode
   readonly t: ShellTranslate
 }
 
 export const LoungeLiveDraftItem = memo(function LoungeLiveDraftItem({
   draft,
   mentionTargets,
+  renderCodeBlock,
   t,
 }: LoungeLiveDraftItemProps): ReactNode {
   const [reasoningExpanded, setReasoningExpanded] = useState(false)
@@ -522,6 +529,7 @@ export const LoungeLiveDraftItem = memo(function LoungeLiveDraftItem({
             text={draft.text}
             mentions={mentionTargets}
             streaming={!draft.ended}
+            renderCodeBlock={renderCodeBlock}
             classNames={MARKDOWN_CLASS_NAMES}
             t={t}
           />

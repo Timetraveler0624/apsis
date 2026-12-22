@@ -55,6 +55,10 @@ export interface LoungeRoomDrawerProps {
   readonly savingHideHuman?: boolean
   readonly hasTopModalOpen?: boolean
   readonly initialHideIdentityModalOpen?: boolean
+  /** Optional tab/room scope key; changing it flushes edits and dismisses open modals cleanly. */
+  readonly scopeKey?: string
+  /** Set false inside keep-alive hidden floating tabs so portaled modals & Escape hooks dismiss cleanly. */
+  readonly active?: boolean
   readonly onClose: () => void
   readonly onSave: (input: LoungeRosterUpdateInput) => Promise<void>
   readonly onToggleHideHumanIdentity?: (nextChecked: boolean) => Promise<void>
@@ -202,6 +206,8 @@ export function LoungeRoomDrawer({
   savingHideHuman = false,
   hasTopModalOpen = false,
   initialHideIdentityModalOpen = false,
+  scopeKey,
+  active = true,
   onClose,
   onSave,
   onToggleHideHumanIdentity,
@@ -503,7 +509,7 @@ export function LoungeRoomDrawer({
     }
   }, [flushEditsRef, open])
 
-  // Flush any unblurred title / debounced scenario text cleanly if the drawer closes or unmounts.
+  // Flush any unblurred title / debounced scenario text cleanly if the drawer closes, hides, switches scope, or unmounts.
   const prevOpenRef = useRef(open)
   useEffect(() => {
     if (prevOpenRef.current && !open) {
@@ -514,6 +520,28 @@ export function LoungeRoomDrawer({
     }
     prevOpenRef.current = open
   }, [open])
+
+  const prevActiveRef = useRef(active)
+  useEffect(() => {
+    if (prevActiveRef.current && !active) {
+      topicComposingRef.current = false
+      scenarioModalOpenRef.current = false
+      flushPendingTextEditsRef.current()
+      setScenarioModalOpen(false)
+    }
+    prevActiveRef.current = active
+  }, [active])
+
+  const prevScopeKeyRef = useRef<string | undefined>(scopeKey)
+  useEffect(() => {
+    if (prevScopeKeyRef.current !== scopeKey) {
+      prevScopeKeyRef.current = scopeKey
+      topicComposingRef.current = false
+      scenarioModalOpenRef.current = false
+      flushPendingTextEditsRef.current()
+      setScenarioModalOpen(false)
+    }
+  }, [scopeKey])
 
   useEffect(() => {
     return () => {
@@ -1156,7 +1184,7 @@ export function LoungeRoomDrawer({
   }, [open, scenarioModalOpen, topic])
 
   useEffect(() => {
-    if (!open || !scenarioModalOpen || typeof window === 'undefined') return
+    if (!open || !active || !scenarioModalOpen || typeof window === 'undefined') return
     const onKeyDown = (event: KeyboardEvent): void => {
       const kev = event as KeyboardEvent & { readonly keyCode?: number }
       if (kev.isComposing || kev.keyCode === 229) return
@@ -1705,8 +1733,8 @@ export function LoungeRoomDrawer({
 
           {/* Instant-save toggle: persists immediately upon confirmation */}
           <HideHumanIdentityField
-            key={room.sessionId}
-            scopeKey={room.sessionId}
+            key={scopeKey ?? room.sessionId}
+            scopeKey={`${scopeKey ?? room.sessionId}|${active ? 'active' : 'hidden'}`}
             checked={room.hideHumanIdentity}
             disabled={savingHideHuman}
             initialModalOpen={initialHideIdentityModalOpen}
@@ -1719,7 +1747,8 @@ export function LoungeRoomDrawer({
     </aside>
   )
 
-  const scenarioModalNode = scenarioModalOpen ? (
+  const scenarioModalNode =
+    active && scenarioModalOpen ? (
     <div
       className={css.scenarioModalBackdrop}
       data-apsis-theme={resolvedPortalTheme}

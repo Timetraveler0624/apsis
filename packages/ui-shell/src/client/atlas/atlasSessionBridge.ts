@@ -1753,6 +1753,18 @@ export function useAtlasLiveSession({
             }
           }
           const errCode = prep.errors[0]?.code ?? 'read_failed'
+          const readableError =
+            errCode === 'max_count_exceeded'
+              ? 'Too many attachments'
+              : errCode === 'image_too_large' || errCode === 'file_too_large'
+                ? 'File exceeds size limit'
+                : errCode === 'unsupported_image_type'
+                  ? 'Unsupported image type'
+                  : errCode === 'binary_file_rejected'
+                    ? 'Binary file not supported'
+                    : errCode === 'empty_file'
+                      ? 'File is empty'
+                      : 'Failed to read file'
           return {
             id,
             kind: isImage ? 'image' : 'file',
@@ -1761,7 +1773,7 @@ export function useAtlasLiveSession({
             sizeBytes: file.size,
             file,
             status: 'error',
-            error: errCode,
+            error: readableError,
           }
         } catch (err) {
           return {

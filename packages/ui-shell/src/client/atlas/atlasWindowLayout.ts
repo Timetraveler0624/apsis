@@ -13,11 +13,14 @@ export const ATLAS_MAX_OPEN_WINDOWS = 6
 export const ATLAS_MIN_WINDOW_W = 320
 export const ATLAS_MIN_WINDOW_H = 280
 export const ATLAS_DEFAULT_WIN_TOP_Y = 66
-export const ATLAS_DEFAULT_WIN_BOTTOM_GAP = 58
+export const ATLAS_DEFAULT_WIN_BOTTOM_GAP = 64
+export const ATLAS_WINDOW_BOTTOM_SAFE_PX = 64
 export const ATLAS_DEFAULT_WIN_RIGHT_GAP = 16
 export const ATLAS_DEFAULT_WIN_WIDTH_RATIO = 0.30
 export const ATLAS_DEFAULT_WIN_MAX_W = 840
-export const ATLAS_DEFAULT_WIN_MAX_H = 1440
+export const ATLAS_DEFAULT_WIN_MAX_H = 920
+export const ATLAS_Z_BASE = 10
+export const ATLAS_Z_REBASE_THRESHOLD = 160
 export const ATLAS_PERSIST_STORAGE_KEY = 'apsis.ui-shell.atlas3d.v1'
 export const ATLAS_TAB_WINDOWS_STORAGE_KEY = 'apsis.ui-shell.atlas3d.windows.v1'
 
@@ -205,6 +208,309 @@ function resolveFocusAfterMutation(
   }
 }
 
+function rebaseAtlasWindowZStack(
+  windows: readonly AtlasFloatingWindowState[],
+  zCounter: number,
+  preTileSnapshot: AtlasTileSnapshot | null = null,
+): {
+  readonly windows: readonly AtlasFloatingWindowState[]
+  readonly zCounter: number
+  readonly preTileSnapshot: AtlasTileSnapshot | null
+} {
+  const maxWinZ = windows.reduce((acc, w) => Math.max(acc, w.z), 0)
+  if (zCounter <= ATLAS_Z_REBASE_THRESHOLD && maxWinZ <= ATLAS_Z_REBASE_THRESHOLD) {
+    return { windows, zCounter, preTileSnapshot }
+  }
+  const ranked = windows
+    .map((win, idx) => ({ id: getAtlasWindowId(win), z: win.z, idx }))
+    .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.idx - b.idx))
+  const nextZById = new Map<string, number>()
+  ranked.forEach((entry, rank) => {
+    nextZById.set(entry.id, ATLAS_Z_BASE + rank)
+  })
+  const rebasedWindows = windows.map(w => {
+    const mapped = nextZById.get(getAtlasWindowId(w))
+    return mapped !== undefined && mapped !== w.z ? { ...w, z: mapped } : w
+  })
+  let rebasedSnap: AtlasTileSnapshot | null = preTileSnapshot
+  if (preTileSnapshot) {
+    const snapEntries = Object.entries(preTileSnapshot).sort((a, b) => a[1].z - b[1].z)
+    const nextSnap: Record<string, AtlasWindowGeometry> = {}
+    snapEntries.forEach(([key, geom], rank) => {
+      nextSnap[key] = { ...geom, z: ATLAS_Z_BASE + rank }
+    })
+    rebasedSnap = nextSnap
+  }
+  const nextCounter = Math.max(
+    ATLAS_Z_BASE + rebasedWindows.length,
+    ATLAS_Z_BASE + (rebasedSnap ? Object.keys(rebasedSnap).length : 0),
+  )
+  return {
+    windows: rebasedWindows,
+    zCounter: nextCounter,
+    preTileSnapshot: rebasedSnap,
+  }
+}
+
+export interface AtlasUnifiedZRebaseResult {
+  readonly state: AtlasWindowsLayoutState
+  readonly inspectorZ: number | undefined
+  readonly rebased: boolean
+}
+
+/**
+ * Unified Z-stack synchronizer/rebaser for both floating windows (including `preTileSnapshot`)
+ * and the Atlas Inspector. Keeps relative stacking order intact and guarantees all z-indices stay
+ * compact inside `[ATLAS_Z_BASE .. ATLAS_Z_BASE + N]` (well below `.tabDragGhost` `z: 202`).
+ *
+ * - Pass `{ focusInspector: true }` when focusing/opening the Inspector so it lands strictly on top.
+ * - Pass `{ prevZCounter: prev.zCounter }` right after a window mutation (`focusAtlasWindow`,
+ *   `openOrFocusAtlasWindow`, etc.) so an Inspector on the pre-rebase scale never strands above
+ *   the newly focused floating window.
+ */
+export function rebaseAtlasZStackWithInspector(
+  state: AtlasWindowsLayoutState,
+  inspectorZ: number | undefined,
+  options?: {
+    readonly focusInspector?: boolean
+    readonly prevZCounter?: number
+  },
+): AtlasUnifiedZRebaseResult {
+  const focusInspector = options?.focusInspector === true
+  const maxWinZ = state.windows.reduce((acc, w) => Math.max(acc, w.z), 0)
+
+  // Case 1: Focusing or opening the Inspector -> ensure Inspector lands strictly above all windows
+  if (focusInspector) {
+    const candidateTopZ = Math.max(state.zCounter, maxWinZ, inspectorZ ?? 0) + 1
+    if (candidateTopZ <= ATLAS_Z_REBASE_THRESHOLD) {
+      return {
+        state: { ...state, zCounter: candidateTopZ },
+        inspectorZ: candidateTopZ,
+        rebased: false,
+      }
+    }
+    const ranked = state.windows
+      .map((win, idx) => ({ id: getAtlasWindowId(win), z: win.z, idx }))
+      .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.idx - b.idx))
+    const nextZById = new Map<string, number>()
+    ranked.forEach((entry, rank) => {
+      nextZById.set(entry.id, ATLAS_Z_BASE + rank)
+    })
+    const rebasedWindows = state.windows.map(w => {
+      const mapped = nextZById.get(getAtlasWindowId(w))
+      return mapped !== undefined && mapped !== w.z ? { ...w, z: mapped } : w
+    })
+    let rebasedSnap: AtlasTileSnapshot | null = state.preTileSnapshot
+    if (rebasedSnap) {
+      const snapEntries = Object.entries(rebasedSnap).sort((a, b) => a[1].z - b[1].z)
+      const nextSnap: Record<string, AtlasWindowGeometry> = {}
+      snapEntries.forEach(([key, geom], rank) => {
+        nextSnap[key] = { ...geom, z: ATLAS_Z_BASE + rank }
+      })
+      rebasedSnap = nextSnap
+    }
+    const nextInspectorZ = ATLAS_Z_BASE + rebasedWindows.length
+    const nextCounter = Math.max(
+      nextInspectorZ + 1,
+      ATLAS_Z_BASE + (rebasedSnap ? Object.keys(rebasedSnap).length : 0),
+    )
+    return {
+      state: {
+        ...state,
+        windows: rebasedWindows,
+        zCounter: nextCounter,
+        preTileSnapshot: rebasedSnap,
+      },
+      inspectorZ: nextInspectorZ,
+      rebased: true,
+    }
+  }
+
+  // Case 2: A preceding window op just rebased `state` while `inspectorZ` remained on the old scale.
+  // Re-pack Inspector strictly beneath the top-most window so the just-focused window stays in front.
+  const stateJustRebased =
+    inspectorZ !== undefined &&
+    ((options?.prevZCounter !== undefined && state.zCounter < options.prevZCounter) ||
+      inspectorZ > state.zCounter)
+
+  if (stateJustRebased && inspectorZ !== undefined) {
+    if (state.windows.length === 0) {
+      const clampedInspZ = Math.min(inspectorZ, ATLAS_Z_BASE)
+      return {
+        state: { ...state, zCounter: Math.max(state.zCounter, clampedInspZ + 1) },
+        inspectorZ: clampedInspZ,
+        rebased: true,
+      }
+    }
+    const ranked = state.windows
+      .map((win, idx) => ({ id: getAtlasWindowId(win), z: win.z, idx }))
+      .sort((a, b) => (a.z !== b.z ? a.z - b.z : a.idx - b.idx))
+    const nextZById = new Map<string, number>()
+    const topRank = ranked.length - 1
+    let nextInspectorZ = ATLAS_Z_BASE
+    ranked.forEach((entry, rank) => {
+      if (rank < topRank) {
+        nextZById.set(entry.id, ATLAS_Z_BASE + rank)
+      } else {
+        nextInspectorZ = ATLAS_Z_BASE + rank
+        nextZById.set(entry.id, ATLAS_Z_BASE + rank + 1)
+      }
+    })
+    const rebasedWindows = state.windows.map(w => {
+      const mapped = nextZById.get(getAtlasWindowId(w))
+      return mapped !== undefined && mapped !== w.z ? { ...w, z: mapped } : w
+    })
+    const nextCounter = Math.max(state.zCounter, ATLAS_Z_BASE + ranked.length + 1)
+    return {
+      state: {
+        ...state,
+        windows: rebasedWindows,
+        zCounter: nextCounter,
+      },
+      inspectorZ: nextInspectorZ,
+      rebased: true,
+    }
+  }
+
+  // Case 3: General threshold check across windows + optional inspectorZ
+  const maxAllZ = Math.max(state.zCounter, maxWinZ, inspectorZ ?? 0)
+  if (maxAllZ <= ATLAS_Z_REBASE_THRESHOLD) {
+    return { state, inspectorZ, rebased: false }
+  }
+
+  type StackEntry =
+    | { readonly kind: 'window'; readonly id: string; readonly z: number; readonly order: number }
+    | { readonly kind: 'inspector'; readonly z: number; readonly order: number }
+
+  const entries: StackEntry[] = state.windows.map((win, idx) => ({
+    kind: 'window',
+    id: getAtlasWindowId(win),
+    z: win.z,
+    order: idx,
+  }))
+  if (inspectorZ !== undefined) {
+    entries.push({ kind: 'inspector', z: inspectorZ, order: entries.length })
+  }
+  entries.sort((a, b) => (a.z !== b.z ? a.z - b.z : a.order - b.order))
+
+  const nextZById = new Map<string, number>()
+  let nextInspectorZ = inspectorZ
+  entries.forEach((entry, rank) => {
+    const mapped = ATLAS_Z_BASE + rank
+    if (entry.kind === 'window') {
+      nextZById.set(entry.id, mapped)
+    } else {
+      nextInspectorZ = mapped
+    }
+  })
+
+  const rebasedWindows = state.windows.map(w => {
+    const mapped = nextZById.get(getAtlasWindowId(w))
+    return mapped !== undefined && mapped !== w.z ? { ...w, z: mapped } : w
+  })
+  let rebasedSnap: AtlasTileSnapshot | null = state.preTileSnapshot
+  if (rebasedSnap) {
+    const snapEntries = Object.entries(rebasedSnap).sort((a, b) => a[1].z - b[1].z)
+    const nextSnap: Record<string, AtlasWindowGeometry> = {}
+    snapEntries.forEach(([key, geom], rank) => {
+      nextSnap[key] = { ...geom, z: ATLAS_Z_BASE + rank }
+    })
+    rebasedSnap = nextSnap
+  }
+  const nextCounter = Math.max(
+    ATLAS_Z_BASE + entries.length,
+    ATLAS_Z_BASE + (rebasedSnap ? Object.keys(rebasedSnap).length : 0),
+  )
+  return {
+    state: {
+      ...state,
+      windows: rebasedWindows,
+      zCounter: nextCounter,
+      preTileSnapshot: rebasedSnap,
+    },
+    inspectorZ: nextInspectorZ,
+    rebased: true,
+  }
+}
+
+export interface AnchorPreservingClampOptions {
+  readonly minW?: number
+  readonly minH?: number
+  readonly rightMarginPx?: number
+  readonly bottomSafePx?: number
+}
+
+/**
+ * Clamps a partial geometry update `{ x?, y?, w?, h? }` against `viewport` bounds while
+ * strictly preserving opposite anchor edges during West/North/East/South resizes (zero drift!).
+ * Shared by both floating windows (`updateAtlasWindowGeometry`) and `ApsisAtlasInspector`.
+ */
+export function clampAnchorPreservingGeometry(
+  prev: AtlasWindowGeometry,
+  nextRect: Partial<Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'>>,
+  viewport: AtlasViewportBounds,
+  options?: AnchorPreservingClampOptions,
+): AtlasWindowGeometry {
+  const minW = options?.minW ?? ATLAS_MIN_WINDOW_W
+  const minH = options?.minH ?? ATLAS_MIN_WINDOW_H
+  const rightMargin = options?.rightMarginPx ?? 8
+  const bottomSafe = options?.bottomSafePx ?? ATLAS_WINDOW_BOTTOM_SAFE_PX
+  const topInset = resolveAtlasTopInsetPx(viewport)
+  const minX = Math.max(74, viewport.leftInsetPx)
+  const minY = 60 + topInset
+  const maxW = Math.max(minW, Math.round(viewport.width - minX - rightMargin))
+  const maxH = Math.max(minH, Math.round(viewport.height - minY - bottomSafe))
+
+  let reqX = nextRect.x ?? prev.x
+  let reqY = nextRect.y ?? prev.y
+  let reqW = nextRect.w ?? prev.w
+  let reqH = nextRect.h ?? prev.h
+
+  // Preserve opposite right/bottom anchor when West/North resize crosses viewport min bounds
+  if (nextRect.x !== undefined && nextRect.w !== undefined && reqX < minX) {
+    const intendedRight = Math.round(reqX + reqW)
+    const prevRight = Math.round(prev.x + prev.w)
+    if (Math.abs(intendedRight - prevRight) <= 2) {
+      reqX = minX
+      reqW = Math.max(minW, intendedRight - minX)
+    }
+  }
+  if (nextRect.y !== undefined && nextRect.h !== undefined && reqY < minY) {
+    const intendedBottom = Math.round(reqY + reqH)
+    const prevBottom = Math.round(prev.y + prev.h)
+    if (Math.abs(intendedBottom - prevBottom) <= 2) {
+      reqY = minY
+      reqH = Math.max(minH, intendedBottom - minY)
+    }
+  }
+
+  // Preserve left/top anchor when East/South resize crosses viewport right/bottom bounds
+  if (nextRect.w !== undefined && Math.abs(Math.round(reqX) - Math.round(prev.x)) <= 2) {
+    const maxRight = Math.round(viewport.width - rightMargin)
+    if (reqX + reqW > maxRight) {
+      reqW = Math.max(minW, maxRight - Math.round(reqX))
+    }
+  }
+  if (nextRect.h !== undefined && Math.abs(Math.round(reqY) - Math.round(prev.y)) <= 2) {
+    const maxBottom = Math.round(viewport.height - bottomSafe)
+    if (reqY + reqH > maxBottom) {
+      reqH = Math.max(minH, maxBottom - Math.round(reqY))
+    }
+  }
+
+  const w = clamp(Math.round(reqW), minW, maxW)
+  const h = clamp(Math.round(reqH), minH, maxH)
+  const maxX = Math.max(minX, Math.round(viewport.width - w - rightMargin))
+  const maxY = Math.max(minY, Math.round(viewport.height - h - bottomSafe))
+  return {
+    x: clamp(Math.round(reqX), minX, maxX),
+    y: clamp(Math.round(reqY), minY, maxY),
+    w,
+    h,
+    z: prev.z,
+  }
+}
+
 export function createInitialWindowsLayout(): AtlasWindowsLayoutState {
   return {
     windows: [],
@@ -221,14 +527,18 @@ export function clampWindowGeometry(
   viewport: AtlasViewportBounds,
 ): AtlasWindowGeometry {
   const topInset = resolveAtlasTopInsetPx(viewport)
-  const maxW = Math.max(ATLAS_MIN_WINDOW_W, Math.round(viewport.width - viewport.leftInsetPx - 20))
-  const maxH = Math.max(ATLAS_MIN_WINDOW_H, Math.round(viewport.height - 110 - topInset))
+  const minX = Math.max(74, viewport.leftInsetPx)
+  const minY = 60 + topInset
+  const maxW = Math.max(ATLAS_MIN_WINDOW_W, Math.round(viewport.width - minX - 8))
+  const maxH = Math.max(
+    ATLAS_MIN_WINDOW_H,
+    Math.round(viewport.height - minY - ATLAS_WINDOW_BOTTOM_SAFE_PX),
+  )
   const w = clamp(Math.round(rect.w), ATLAS_MIN_WINDOW_W, maxW)
   const h = clamp(Math.round(rect.h), ATLAS_MIN_WINDOW_H, maxH)
-  const minX = Math.max(74, viewport.leftInsetPx)
-  const maxX = Math.max(minX, Math.round(viewport.width - 120))
-  const minY = 60 + topInset
-  const maxY = Math.max(minY, Math.round(viewport.height - 68))
+  // Keep right-edge header controls reachable and bottom composer above `.hudBottom`
+  const maxX = Math.max(minX, Math.round(viewport.width - w - 8))
+  const maxY = Math.max(minY, Math.round(viewport.height - h - ATLAS_WINDOW_BOTTOM_SAFE_PX))
   return {
     x: clamp(Math.round(rect.x), minX, maxX),
     y: clamp(Math.round(rect.y), minY, maxY),
@@ -252,7 +562,7 @@ export function computeDefaultAtlasWindowGeometry(
   )
   const maxClampW = Math.max(
     ATLAS_MIN_WINDOW_W,
-    Math.round(viewport.width - viewport.leftInsetPx - 20),
+    Math.round(viewport.width - Math.max(74, viewport.leftInsetPx) - 8),
   )
   const maxAllowedW = Math.max(ATLAS_MIN_WINDOW_W, Math.min(availW, maxClampW))
   const idealW = Math.max(360, Math.round(viewport.width * ATLAS_DEFAULT_WIN_WIDTH_RATIO))
@@ -264,7 +574,10 @@ export function computeDefaultAtlasWindowGeometry(
     maxAllowedW,
   )
 
-  const maxClampH = Math.max(ATLAS_MIN_WINDOW_H, Math.round(viewport.height - 110 - topInset))
+  const maxClampH = Math.max(
+    ATLAS_MIN_WINDOW_H,
+    Math.round(viewport.height - (60 + topInset) - ATLAS_WINDOW_BOTTOM_SAFE_PX),
+  )
   const safeAvailH = Math.max(
     ATLAS_MIN_WINDOW_H,
     Math.round(viewport.height - defaultTopY - ATLAS_DEFAULT_WIN_BOTTOM_GAP),
@@ -280,7 +593,7 @@ export function computeDefaultAtlasWindowGeometry(
     : viewport.width * 0.44 + offsetX
   const x = clamp(Math.round(rawX), minX, maxX)
 
-  const maxY = Math.max(defaultTopY, Math.round(viewport.height - h - 48))
+  const maxY = Math.max(defaultTopY, Math.round(viewport.height - h - ATLAS_WINDOW_BOTTOM_SAFE_PX))
   const y = clamp(Math.round(defaultTopY + offsetY), defaultTopY, maxY)
   return { x, y, w, h }
 }
@@ -358,13 +671,15 @@ export function openOrFocusAtlasWindow(
       }
       return w
     })
+    const rebased = rebaseAtlasWindowZStack(nextWindows, nextZ, prev.preTileSnapshot)
     return {
       state: {
         ...prev,
-        windows: nextWindows,
+        windows: rebased.windows,
         focusedWindowId: existingId,
         focusedSessionId: sessionId,
-        zCounter: nextZ,
+        zCounter: rebased.zCounter,
+        preTileSnapshot: rebased.preTileSnapshot,
       },
       autoMinimizedId,
     }
@@ -390,13 +705,15 @@ export function openOrFocusAtlasWindow(
           justSpawned: false,
         }
       })
+      const rebased = rebaseAtlasWindowZStack(nextWindows, nextZ, prev.preTileSnapshot)
       return {
         state: {
           ...prev,
-          windows: nextWindows,
+          windows: rebased.windows,
           focusedWindowId: hostId,
           focusedSessionId: sessionId,
-          zCounter: nextZ,
+          zCounter: rebased.zCounter,
+          preTileSnapshot: rebased.preTileSnapshot,
         },
         autoMinimizedId: null,
       }
@@ -440,13 +757,14 @@ export function openOrFocusAtlasWindow(
       : { ...win, justSpawned: false }
   })
 
+  const rebased = rebaseAtlasWindowZStack([...updatedPrev, spawned], nextZ, null)
   return {
     state: {
       ...prev,
-      windows: [...updatedPrev, spawned],
+      windows: rebased.windows,
       focusedWindowId: newWinId,
       focusedSessionId: sessionId,
-      zCounter: nextZ,
+      zCounter: rebased.zCounter,
       // Opening a brand-new window clears tiled state so the user can re-tile cleanly
       isTiled: false,
       preTileSnapshot: null,
@@ -472,23 +790,26 @@ export function focusAtlasWindow(
     return prev
   }
   const nextZ = prev.zCounter + 1
+  const nextWindows = prev.windows.map((w, i) =>
+    i === idx
+      ? {
+          ...w,
+          id: targetId,
+          activeSessionId: targetActive,
+          sessionId: targetActive,
+          z: nextZ,
+          justSpawned: false,
+        }
+      : w,
+  )
+  const rebased = rebaseAtlasWindowZStack(nextWindows, nextZ, prev.preTileSnapshot)
   return {
     ...prev,
-    zCounter: nextZ,
+    zCounter: rebased.zCounter,
     focusedWindowId: targetId,
     focusedSessionId: targetActive,
-    windows: prev.windows.map((w, i) =>
-      i === idx
-        ? {
-            ...w,
-            id: targetId,
-            activeSessionId: targetActive,
-            sessionId: targetActive,
-            z: nextZ,
-            justSpawned: false,
-          }
-        : w,
-    ),
+    windows: rebased.windows,
+    preTileSnapshot: rebased.preTileSnapshot,
   }
 }
 
@@ -514,25 +835,28 @@ export function activateAtlasWindowTab(
     return prev
   }
   const nextZ = prev.zCounter + 1
+  const nextWindows = prev.windows.map((w, i) =>
+    i === idx
+      ? {
+          ...w,
+          id: targetId,
+          tabs,
+          activeSessionId: sessionId,
+          sessionId,
+          minimized: false,
+          z: nextZ,
+          justSpawned: false,
+        }
+      : w,
+  )
+  const rebased = rebaseAtlasWindowZStack(nextWindows, nextZ, prev.preTileSnapshot)
   return {
     ...prev,
-    zCounter: nextZ,
+    zCounter: rebased.zCounter,
     focusedWindowId: targetId,
     focusedSessionId: sessionId,
-    windows: prev.windows.map((w, i) =>
-      i === idx
-        ? {
-            ...w,
-            id: targetId,
-            tabs,
-            activeSessionId: sessionId,
-            sessionId,
-            minimized: false,
-            z: nextZ,
-            justSpawned: false,
-          }
-        : w,
-    ),
+    windows: rebased.windows,
+    preTileSnapshot: rebased.preTileSnapshot,
   }
 }
 
@@ -704,7 +1028,7 @@ export function detachAtlasWindowTab(
   const newWindowId = allocateAtlasWindowId(prev.windows)
   const desiredW = targetRect.w ?? srcWin.w
   const desiredH = targetRect.h ?? srcWin.h
-  const bottomSafeMargin = 54
+  const bottomSafeMargin = ATLAS_WINDOW_BOTTOM_SAFE_PX
   const minComfortH = Math.min(desiredH, Math.max(ATLAS_MIN_WINDOW_H, 420))
   const maxSafeX = Math.max(
     Math.max(74, viewport.leftInsetPx),
@@ -767,13 +1091,14 @@ export function detachAtlasWindowTab(
     return { ...w, justSpawned: false }
   })
 
+  const rebased = rebaseAtlasWindowZStack([...nextWindows, detachedWindow], nextZ, null)
   return {
     state: {
       ...prev,
-      windows: [...nextWindows, detachedWindow],
+      windows: rebased.windows,
       focusedWindowId: newWindowId,
       focusedSessionId: sessionId,
-      zCounter: nextZ,
+      zCounter: rebased.zCounter,
       isTiled: false,
       preTileSnapshot: null,
     },
@@ -856,14 +1181,19 @@ export function mergeAtlasWindowTab(
     nextWindows.push({ ...w, justSpawned: false })
   }
 
+  const rebased = rebaseAtlasWindowZStack(
+    nextWindows,
+    nextZ,
+    srcWillClose ? null : prev.preTileSnapshot,
+  )
   return {
     ...prev,
-    windows: nextWindows,
+    windows: rebased.windows,
     focusedWindowId: dstId,
     focusedSessionId: sessionId,
-    zCounter: nextZ,
+    zCounter: rebased.zCounter,
     isTiled: srcWillClose ? false : prev.isTiled,
-    preTileSnapshot: srcWillClose ? null : prev.preTileSnapshot,
+    preTileSnapshot: srcWillClose ? null : rebased.preTileSnapshot,
   }
 }
 
@@ -920,12 +1250,13 @@ export function mergeAtlasWindowAllTabs(
     nextWindows.push({ ...w, justSpawned: false })
   }
 
+  const rebased = rebaseAtlasWindowZStack(nextWindows, nextZ, null)
   return {
     ...prev,
-    windows: nextWindows,
+    windows: rebased.windows,
     focusedWindowId: dstId,
     focusedSessionId: srcActive,
-    zCounter: nextZ,
+    zCounter: rebased.zCounter,
     isTiled: false,
     preTileSnapshot: null,
   }
@@ -1023,16 +1354,7 @@ export function updateAtlasWindowGeometry(
   let changed = false
   const nextWindows = prev.windows.map((win, idx) => {
     if (idx !== targetIdx) return win
-    const clamped = clampWindowGeometry(
-      {
-        x: nextRect.x ?? win.x,
-        y: nextRect.y ?? win.y,
-        w: nextRect.w ?? win.w,
-        h: nextRect.h ?? win.h,
-        z: win.z,
-      },
-      viewport,
-    )
+    const clamped = clampAnchorPreservingGeometry(win, nextRect, viewport)
     if (
       clamped.x === win.x &&
       clamped.y === win.y &&
@@ -1090,19 +1412,21 @@ export function toggleTileAtlasWindows(
       const wid = getAtlasWindowId(win)
       const saved = snap[wid] ?? snap[win.sessionId]
       if (!saved) return win
-      if (saved.z > maxRestoredZ) maxRestoredZ = saved.z
+      const clampedSaved = clampWindowGeometry(saved, viewport)
+      if (clampedSaved.z > maxRestoredZ) maxRestoredZ = clampedSaved.z
       return {
         ...win,
-        x: saved.x,
-        y: saved.y,
-        w: saved.w,
-        h: saved.h,
-        z: saved.z,
+        x: clampedSaved.x,
+        y: clampedSaved.y,
+        w: clampedSaved.w,
+        h: clampedSaved.h,
+        z: clampedSaved.z,
         animateLayout: !win.minimized,
         justSpawned: false,
       }
     })
-    const topVisible = [...restoredWindows]
+    const rebased = rebaseAtlasWindowZStack(restoredWindows, maxRestoredZ, null)
+    const topVisible = [...rebased.windows]
       .filter(w => !w.minimized)
       .sort((a, b) => b.z - a.z)[0]
     return {
@@ -1110,10 +1434,10 @@ export function toggleTileAtlasWindows(
       count: openWins.length,
       state: {
         ...prev,
-        windows: restoredWindows,
+        windows: rebased.windows,
         focusedWindowId: topVisible ? getAtlasWindowId(topVisible) : null,
         focusedSessionId: topVisible ? getAtlasWindowActiveSessionId(topVisible) : null,
-        zCounter: maxRestoredZ,
+        zCounter: rebased.zCounter,
         isTiled: false,
         preTileSnapshot: null,
       },
@@ -1129,7 +1453,8 @@ export function toggleTileAtlasWindows(
   const leftPad = Math.max(86, viewport.leftInsetPx + 4)
   const rightPad = 20
   const topPad = 70 + resolveAtlasTopInsetPx(viewport)
-  const bottomPad = 62
+  // Reserve generous bottom clearance above `.hudBottom` / `.softToast` so tiled composers are never covered
+  const bottomPad = Math.max(76, ATLAS_WINDOW_BOTTOM_SAFE_PX + 12)
   const gap = 14
   const availW = Math.max(ATLAS_MIN_WINDOW_W, viewport.width - leftPad - rightPad)
   const availH = Math.max(ATLAS_MIN_WINDOW_H, viewport.height - topPad - bottomPad)
@@ -1166,7 +1491,7 @@ export function toggleTileAtlasWindows(
       Math.max(ATLAS_MIN_WINDOW_H, viewport.height - topPad - bottomPad),
     )
     const maxX = Math.max(leftPad, viewport.width - clampedW - 12)
-    const maxY = Math.max(topPad, viewport.height - Math.min(clampedH, 120) - bottomPad)
+    const maxY = Math.max(topPad, viewport.height - clampedH - bottomPad)
     posById.set(getAtlasWindowId(win), {
       x: clamp(Math.round(rawX), leftPad, maxX),
       y: clamp(Math.round(rawY), topPad, maxY),
@@ -1381,16 +1706,18 @@ function parseSavedWindowsPayload(
 
   const isTiled =
     Boolean(parsed?.isTiled) && preTileSnapshot !== null && windows.some(w => !w.minimized)
+  const rawZCounter =
+    typeof parsed?.zCounter === 'number' && Number.isFinite(parsed.zCounter)
+      ? Math.max(20, Math.round(parsed.zCounter))
+      : 20
+  const rebased = rebaseAtlasWindowZStack(windows, rawZCounter, isTiled ? preTileSnapshot : null)
   return {
-    windows,
+    windows: rebased.windows,
     focusedWindowId: resolvedFocus.focusedWindowId,
     focusedSessionId: resolvedFocus.focusedSessionId,
-    zCounter:
-      typeof parsed?.zCounter === 'number' && Number.isFinite(parsed.zCounter)
-        ? Math.max(20, Math.round(parsed.zCounter))
-        : 20,
+    zCounter: rebased.zCounter,
     isTiled,
-    preTileSnapshot: isTiled ? preTileSnapshot : null,
+    preTileSnapshot: isTiled ? rebased.preTileSnapshot : null,
   }
 }
 

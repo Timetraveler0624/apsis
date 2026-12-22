@@ -134,6 +134,36 @@ function useDesktopFramelessTitlebar(): boolean {
   return active
 }
 
+function computeAtlasExpandVisualFrom(
+  sourceRect: AtlasZoomRect,
+  targetRect: AtlasZoomRect,
+): {
+  readonly transform: string
+  readonly clipPath: string
+} {
+  const safeToW = Math.max(1, targetRect.width)
+  const safeToH = Math.max(1, targetRect.height)
+  const flip = computeAtlasFlipTransform(sourceRect, targetRect)
+  // Uniform scale preserves 1:1 chat prose aspect ratio (never squishes text horizontally)
+  const uniformScale = Math.min(0.96, Math.max(0.76, Math.sqrt(flip.scaleX * flip.scaleY)))
+  const tx = Math.round(flip.translateX * 0.14 * 100) / 100
+  const ty = Math.round(flip.translateY * 0.14 * 100) / 100
+  const insetTop = Math.max(0, Math.min(safeToH, Math.round(sourceRect.top - targetRect.top)))
+  const insetLeft = Math.max(0, Math.min(safeToW, Math.round(sourceRect.left - targetRect.left)))
+  const insetRight = Math.max(
+    0,
+    Math.min(safeToW, Math.round(targetRect.left + safeToW - (sourceRect.left + sourceRect.width))),
+  )
+  const insetBottom = Math.max(
+    0,
+    Math.min(safeToH, Math.round(targetRect.top + safeToH - (sourceRect.top + sourceRect.height))),
+  )
+  return {
+    transform: `translate3d(${tx}px, ${ty}px, 0) scale(${uniformScale.toFixed(4)})`,
+    clipPath: `inset(${insetTop}px ${insetRight}px ${insetBottom}px ${insetLeft}px round var(--apsis-radius-lg))`,
+  }
+}
+
 function readAtlasZoomMotionSpec(el: HTMLElement | null): {
   readonly durationMs: number
   readonly easing: string
@@ -726,12 +756,15 @@ export function ApsisShellView({
                 height: Math.round(measured.height),
               }
             : activeAtlasTransition.targetRect
-        const flip = computeAtlasFlipTransform(activeAtlasTransition.sourceRect, targetRect)
-        const fromTf = formatAtlasFlipCssTransform(flip)
+        const expandFrom = computeAtlasExpandVisualFrom(activeAtlasTransition.sourceRect, targetRect)
         primaryAnim = mainEl.animate(
           [
-            { transform: fromTf, opacity: 0.9 },
-            { transform: 'translate3d(0, 0, 0) scale(1, 1)', opacity: 1 },
+            { transform: expandFrom.transform, clipPath: expandFrom.clipPath, opacity: 0.82 },
+            {
+              transform: 'translate3d(0, 0, 0) scale(1)',
+              clipPath: 'inset(0px 0px 0px 0px round 0px)',
+              opacity: 1,
+            },
           ],
           { duration: durationMs, easing, fill: 'both' },
         )
@@ -766,7 +799,7 @@ export function ApsisShellView({
           { duration: durationMs, easing, fill: 'both' },
         )
         animations.push(primaryAnim)
-        const fadeDelay = Math.round(durationMs * 0.48)
+        const fadeDelay = Math.round(durationMs * 0.54)
         const fadeDur = Math.max(1, durationMs - fadeDelay)
         animations.push(
           ghostEl.animate(
@@ -1356,21 +1389,21 @@ export function ApsisShellView({
         return { overflow: 'hidden' }
       }
       if (effectiveAtlasZoomPhase === 'from') {
-        const flip = computeAtlasFlipTransform(
+        const expandFrom = computeAtlasExpandVisualFrom(
           activeAtlasTransition.sourceRect,
           activeAtlasTransition.targetRect,
         )
         return {
-          transform: formatAtlasFlipCssTransform(flip),
-          opacity: 0.9,
-          borderRadius: 'var(--apsis-radius-lg)',
+          transform: expandFrom.transform,
+          clipPath: expandFrom.clipPath,
+          opacity: 0.82,
           overflow: 'hidden',
         }
       }
       return {
-        transform: 'translate3d(0, 0, 0) scale(1, 1)',
+        transform: 'translate3d(0, 0, 0) scale(1)',
+        clipPath: 'inset(0px 0px 0px 0px round 0px)',
         opacity: 1,
-        borderRadius: '0px',
         overflow: 'hidden',
       }
     }
@@ -1688,6 +1721,10 @@ export function ApsisShellView({
             )}
             style={atlasMainStyle}
             data-apsis-slot="main"
+            data-apsis-drop-scope="main"
+            data-apsis-drop-inactive={
+              effectivePosture === 'atlas' || effectivePosture === 'page' ? 'true' : undefined
+            }
             aria-hidden={
               mainHiddenForAtlas || (!isAtlasPosture && rightbarMode === 'fullscreen') || undefined
             }
@@ -1709,6 +1746,14 @@ export function ApsisShellView({
                       css.mainConversationLayerHidden,
                   )}
                   data-apsis-main-conversation-layer="true"
+                  data-apsis-drop-inactive={
+                    effectivePosture === 'page' ||
+                    (effectivePosture === 'focus' &&
+                      focusOverlayContent !== undefined &&
+                      focusOverlayContent !== null)
+                      ? 'true'
+                      : undefined
+                  }
                   aria-hidden={
                     effectivePosture === 'page' ||
                     (effectivePosture === 'focus' &&

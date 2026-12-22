@@ -49,6 +49,19 @@ import {
   registerBtwInputTrigger,
   type BtwInputTriggerContextLike,
 } from './register-btw-trigger.js'
+import {
+  registerScopedAttachmentsSlot,
+  type StoredAttachmentEntryLike,
+} from './scoped-attachment-drop.js'
+
+export {
+  APSIS_SCOPED_ATTACHMENTS_SLOT_ID,
+  CONVERSATION_INPUT_ATTACHMENTS_SLOT,
+  isDropScopeEligibleForNode,
+  isNodeDropInactive,
+  registerScopedAttachmentsSlot,
+  resolveTargetDropScope,
+} from './scoped-attachment-drop.js'
 
 export interface Batch1SlotRegisterOptions {
   readonly name: string
@@ -70,6 +83,9 @@ export interface Batch1SlotRegistryLike {
    * Waits until the owning parent declares `slotName` and automatically re-applies across reloads.
    */
   inject?(slotName: string, callback: () => () => void): () => void
+  entries?(slotName: string): readonly StoredAttachmentEntryLike[]
+  entriesOfSlot?(slotName: string): readonly StoredAttachmentEntryLike[]
+  subscribe?(slotName: string, fn: () => void): () => void
 }
 
 export interface Batch1ChatSlotContextLike extends ApsisServiceLookupLike {
@@ -508,6 +524,8 @@ export function registerBatch1ChatSlots(
     ),
     // 12. Zero-residue capture-phase width-handle seed bridge (prevents 704px -> DSH formula jump on first drag)
     installWidthHandleSeedBridge(),
+    // 13. Site-accurate cross-window file-drop router wrapping native `conversation.input.attachments` (`R5-P1-01`)
+    registerScopedAttachmentsSlot(ctx),
   ]
 
   let disposed = false

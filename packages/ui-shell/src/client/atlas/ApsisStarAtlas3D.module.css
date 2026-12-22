@@ -10,10 +10,11 @@
     background: var(--apsis-canvas);
   }
 
-  /* During expand transition, hide floating windows/tooltips/toasts so the live 3D cosmos recedes cleanly without double-vision ghosting while retain hands off to mainView. */
+  /* During expand transition, hide floating windows/tooltips/toasts/empty captions so the live 3D cosmos recedes cleanly without double-vision ghosting while retain hands off to mainView. */
   .stageBackdrop .floatingLayer,
   .stageBackdrop .bodyTooltip,
-  .stageBackdrop .softToast {
+  .stageBackdrop .softToast,
+  .stageBackdrop .emptySystemHint {
     opacity: 0;
     pointer-events: none;
   }
@@ -54,11 +55,11 @@
     cursor: grabbing;
   }
 
-  /* ── Opaque crystal-edge surface helper (opaque fill avoids redundant GPU backdrop-filter passes over live WebGL) ── */
+  /* ── True crystal-glass HUD & floating popover surfaces (§8.5) with solid fallback ── */
   .glass {
     position: relative;
     isolation: isolate;
-    background: var(--apsis-atlas-popover-fill);
+    background: var(--apsis-atlas-win-fill-solid);
     box-shadow: var(--apsis-glass-elevation);
   }
 
@@ -90,8 +91,22 @@
   }
 
   .popoverSurface {
-    background: var(--apsis-atlas-popover-fill);
+    background: var(--apsis-atlas-popover-fill-solid);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+  }
+
+  @supports (backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0)) {
+    .glass {
+      background: var(--apsis-atlas-win-fill);
+      -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
+      backdrop-filter: var(--apsis-atlas-win-filter);
+    }
+
+    .popoverSurface {
+      background: var(--apsis-atlas-popover-fill);
+      -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
+      backdrop-filter: var(--apsis-atlas-popover-filter);
+    }
   }
 
   /* ── Top HUD capsule bar ── */
@@ -106,7 +121,8 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--apsis-space-2);
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    min-width: 0;
     transition: left var(--apsis-dur-base) var(--apsis-ease-out);
   }
 
@@ -115,11 +131,23 @@
     left: var(--apsis-atlas-hud-left-pinned);
   }
 
+  .hudTopRight {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    flex: 0 1 auto;
+    pointer-events: none;
+  }
+
   .hudGroup {
     pointer-events: auto;
     display: inline-flex;
     align-items: center;
     gap: var(--apsis-space-1);
+    min-width: 0;
+    flex: 0 1 auto;
+    max-width: 100%;
     padding: var(--apsis-atlas-hud-pad);
     border-radius: var(--apsis-radius-lg);
   }
@@ -129,6 +157,9 @@
     align-items: center;
     gap: 2px;
     padding: 0 var(--apsis-space-1);
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
   }
 
   .crumbBtn {
@@ -138,19 +169,28 @@
     font-family: inherit;
     font-size: var(--apsis-type-sm);
     line-height: 1;
+    min-height: var(--apsis-atlas-ctrl-h);
     padding: var(--apsis-atlas-crumb-pad);
     border-radius: var(--apsis-radius-sm);
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: var(--apsis-space-1);
-    max-width: var(--apsis-atlas-crumb-max-w);
+    min-width: 0;
+    flex: 0 1 auto;
+    max-width: min(var(--apsis-atlas-crumb-max-w), 12vw);
     white-space: nowrap;
     overflow: hidden;
-    text-overflow: ellipsis;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
       color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .crumbText {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .crumbBtn:hover {
@@ -167,6 +207,7 @@
     color: var(--apsis-text-faint);
     font-size: var(--apsis-type-xs);
     opacity: 0.65;
+    flex: 0 0 auto;
   }
 
   .hudSep {
@@ -174,10 +215,13 @@
     height: var(--apsis-space-4);
     background: var(--apsis-line-1);
     margin: 0 2px;
+    flex: 0 0 auto;
   }
 
   .lensSwitch {
     display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
     padding: 2px;
     border-radius: var(--apsis-radius-sm);
     background: var(--apsis-fill-1);
@@ -191,9 +235,13 @@
     font-family: inherit;
     font-size: var(--apsis-type-xs);
     line-height: 1;
+    min-height: var(--apsis-atlas-win-btn);
     padding: var(--apsis-atlas-lens-pad);
     border-radius: var(--apsis-radius-xs);
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     white-space: nowrap;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -215,13 +263,17 @@
     align-items: center;
     gap: var(--apsis-space-1);
     height: var(--apsis-atlas-ctrl-h);
+    min-width: 0;
+    flex: 0 1 auto;
     padding: var(--apsis-atlas-search-pad);
     border-radius: var(--apsis-radius-sm);
     background: var(--apsis-fill-1);
   }
 
   .hudSearchInput {
-    width: var(--apsis-atlas-search-w);
+    width: clamp(6.5rem, 11.5vw, var(--apsis-atlas-search-w));
+    min-width: 5.25rem;
+    flex: 1 1 auto;
     border: none;
     outline: none;
     background: transparent;
@@ -231,8 +283,50 @@
     line-height: 1;
   }
 
+  .hudSearchInput::-webkit-search-cancel-button,
+  .hudSearchInput::-webkit-search-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+    display: none;
+  }
+
   .hudSearchInput::placeholder {
     color: var(--apsis-text-faint);
+  }
+
+  .hudSearchCount {
+    font-size: var(--apsis-type-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--apsis-warm);
+    white-space: nowrap;
+    flex: 0 0 auto;
+    line-height: 1;
+  }
+
+  .hudSearchEmpty {
+    color: var(--apsis-text-faint);
+  }
+
+  .hudSearchClear {
+    width: var(--apsis-atlas-win-btn);
+    height: var(--apsis-atlas-win-btn);
+    padding: 0;
+    border: none;
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    flex: 0 0 auto;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .hudSearchClear:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
   }
 
   .hudKbd {
@@ -242,6 +336,7 @@
     padding: var(--apsis-atlas-kbd-pad);
     border-radius: var(--apsis-radius-xs);
     background: var(--apsis-fill-2);
+    flex: 0 0 auto;
   }
 
   .hudBtn {
@@ -259,6 +354,7 @@
     line-height: 1;
     cursor: pointer;
     white-space: nowrap;
+    flex: 0 0 auto;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
       color var(--apsis-dur-fast) var(--apsis-ease-out);
@@ -315,7 +411,8 @@
     position: absolute;
     top: calc(100% + var(--apsis-space-2));
     right: 0;
-    z-index: var(--apsis-z-panel-float);
+    z-index: var(--apsis-z-popover);
+    pointer-events: auto;
     width: var(--apsis-atlas-pop-w);
     padding: var(--apsis-space-1);
     border-radius: var(--apsis-radius-md);
@@ -422,6 +519,8 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--apsis-space-2);
+    flex-wrap: nowrap;
+    min-width: 0;
     pointer-events: none;
     transition: left var(--apsis-dur-base) var(--apsis-ease-out);
   }
@@ -430,17 +529,20 @@
     display: flex;
     align-items: center;
     gap: var(--apsis-space-2);
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    min-width: 0;
+    flex: 1 1 auto;
   }
 
   .starStyleSwitch {
     pointer-events: auto;
     display: inline-flex;
     align-items: center;
+    flex: 0 0 auto;
     gap: 2px;
     padding: 2px;
     border-radius: var(--apsis-radius-md);
-    opacity: 0.78;
+    opacity: 0.82;
     transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
@@ -451,7 +553,7 @@
 
   .starStyleBtn {
     width: var(--apsis-atlas-tool-btn);
-    height: var(--apsis-atlas-count-size);
+    height: var(--apsis-atlas-win-btn);
     padding: 0;
     border: none;
     border-radius: var(--apsis-radius-xs);
@@ -486,11 +588,14 @@
     pointer-events: auto;
     display: inline-flex;
     align-items: center;
+    flex: 0 0 auto;
     gap: var(--apsis-space-2);
+    min-height: var(--apsis-atlas-ctrl-h);
     padding: var(--apsis-atlas-chip-lg-pad);
     border-radius: var(--apsis-radius-md);
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text-muted);
+    white-space: nowrap;
   }
 
   .scaleChip {
@@ -517,14 +622,33 @@
 
   .gestureHint {
     pointer-events: none;
+    flex: 0 1 auto;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-size: var(--apsis-type-xs);
+    line-height: 1.4;
     color: var(--apsis-text-faint);
     padding: var(--apsis-atlas-chip-lg-pad);
     border-radius: var(--apsis-radius-md);
-    background: var(--apsis-atlas-hint-bg);
-    -webkit-backdrop-filter: blur(var(--apsis-space-2));
-    backdrop-filter: blur(var(--apsis-space-2));
-    opacity: 0.84;
+    background: var(--apsis-atlas-win-fill-solid);
+    opacity: 0.86;
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  @supports (backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0)) {
+    .gestureHint {
+      background: var(--apsis-atlas-hint-bg);
+      -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
+      backdrop-filter: var(--apsis-atlas-popover-filter);
+    }
+  }
+
+  .portalActive .gestureHint,
+  .portalActive .miniDockPills {
+    opacity: 0;
+    pointer-events: none;
   }
 
   .miniDockPills {
@@ -532,14 +656,28 @@
     display: flex;
     align-items: center;
     gap: var(--apsis-space-1);
-    flex-wrap: wrap;
-    justify-content: flex-end;
+    flex-wrap: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: min(44%, 28rem);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    justify-content: flex-start;
+    padding: 2px 0;
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .miniDockPills::-webkit-scrollbar {
+    display: none;
   }
 
   .dockPill {
     display: inline-flex;
     align-items: center;
+    flex: 0 0 auto;
     gap: var(--apsis-space-1);
+    min-height: var(--apsis-atlas-ctrl-h);
     padding: var(--apsis-atlas-chip-lg-pad);
     border-radius: var(--apsis-radius-md);
     border: none;
@@ -547,6 +685,7 @@
     font-family: inherit;
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text-dim);
+    white-space: nowrap;
     transition:
       transform var(--apsis-dur-fast) var(--apsis-ease-out),
       color var(--apsis-dur-fast) var(--apsis-ease-out);
@@ -676,17 +815,6 @@
     overflow: hidden;
   }
 
-  .btHint {
-    margin-top: var(--apsis-space-2);
-    padding-top: var(--apsis-space-1);
-    border-top: 1px solid var(--apsis-line-1);
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-faint);
-    display: flex;
-    justify-content: space-between;
-    gap: var(--apsis-space-1);
-  }
-
   /* ── On-Demand Bottom-Right Edge Event Horizon Portal (planet drag to archive/delete) ── */
   .edgePortal {
     position: absolute;
@@ -740,11 +868,19 @@
     white-space: nowrap;
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text);
-    background: var(--apsis-atlas-popover-fill);
+    background: var(--apsis-atlas-popover-fill-solid);
     border: 1px solid var(--apsis-line-2);
     transition:
       color var(--apsis-dur-fast) var(--apsis-ease-out),
       border-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  @supports (backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0)) {
+    .edgePortalLabel {
+      background: var(--apsis-atlas-popover-fill);
+      -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
+      backdrop-filter: var(--apsis-atlas-popover-filter);
+    }
   }
 
   .edgePortalHorizon .edgePortalLabel {
@@ -757,21 +893,68 @@
     border-color: var(--apsis-atlas-danger-ring);
   }
 
-  /* ── Subtle Toast Feedback Pill ── */
+  /* ── Quiet Empty System / Empty Black Hole Micro-Caption ── */
+  .emptySystemHint {
+    position: absolute;
+    left: calc(50% + var(--apsis-rail-w) / 2);
+    bottom: calc(var(--apsis-atlas-toast-bottom) + var(--apsis-space-6));
+    transform: translateX(-50%);
+    z-index: calc(var(--apsis-z-panel-float) - 1);
+    pointer-events: none;
+    max-width: min(calc(100% - var(--apsis-atlas-hud-left) - var(--apsis-space-8)), 30rem);
+    text-align: center;
+    font-size: var(--apsis-type-xs);
+    letter-spacing: var(--apsis-tracking-meta);
+    color: var(--apsis-text-faint);
+    opacity: 0.84;
+    transition: left var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .drawerPinned .emptySystemHint {
+    left: calc(50% + (var(--apsis-rail-w) + var(--apsis-drawer-w)) / 2);
+  }
+
+  /* ── Subtle Top-Center Toast Feedback Pill (clears floating composers & bottom HUD) ── */
   .softToast {
     position: absolute;
-    left: 50%;
-    bottom: var(--apsis-atlas-toast-bottom);
+    left: calc(50% + var(--apsis-rail-w) / 2);
+    top: calc(var(--apsis-atlas-hud-top) + var(--apsis-atlas-ctrl-h) + var(--apsis-space-4) + 2px);
     transform: translateX(-50%);
-    z-index: var(--apsis-z-dialog);
+    z-index: var(--apsis-z-toast);
     display: inline-flex;
     align-items: center;
     gap: var(--apsis-space-2);
+    max-width: min(calc(100% - var(--apsis-atlas-hud-left) - var(--apsis-space-8)), 34rem);
     padding: var(--apsis-atlas-toast-pad);
     border-radius: var(--apsis-radius-full);
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text);
     pointer-events: none;
+    transition: left var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .drawerPinned .softToast {
+    left: calc(50% + (var(--apsis-rail-w) + var(--apsis-drawer-w)) / 2);
+  }
+
+  /* On wide viewports (>= 74rem / 1184px), dock toast centered in the .hudTop row so it clears tiled windows too */
+  @media (min-width: 74rem) {
+    .softToast {
+      top: calc(var(--apsis-atlas-hud-top) + var(--apsis-space-1));
+      max-width: min(calc(100% - var(--apsis-atlas-hud-left) - 44rem), 30rem);
+    }
+
+    .drawerPinned .softToast {
+      top: calc(var(--apsis-atlas-hud-top) + var(--apsis-atlas-ctrl-h) + var(--apsis-space-4) + 2px);
+      max-width: min(calc(100% - var(--apsis-atlas-hud-left-pinned) - var(--apsis-space-8)), 34rem);
+    }
+  }
+
+  @media (min-width: 96rem) {
+    .drawerPinned .softToast {
+      top: calc(var(--apsis-atlas-hud-top) + var(--apsis-space-1));
+      max-width: min(calc(100% - var(--apsis-atlas-hud-left-pinned) - 44rem), 30rem);
+    }
   }
 
   .toastDot {
@@ -779,5 +962,6 @@
     height: var(--apsis-warm-dot);
     border-radius: var(--apsis-radius-full);
     background: var(--apsis-warm);
+    flex: 0 0 auto;
   }
 }

@@ -932,9 +932,17 @@
   --apsis-artifact-menu-min-w:       140px;
   --apsis-artifact-menu-max-w:       240px;
 
-  /* ── 第 5D 批 真三维实时星图视图、黑洞归档星系、卫星预览与多会话浮窗 ── */
-  --apsis-atlas-win-fill:            color-mix(in srgb, var(--apsis-surface-1) 80%, var(--apsis-p-shade) 20%);
-  --apsis-atlas-win-filter:          blur(12px) saturate(1.18);
+  /* ── 第 5D 批 真三维实时星图视图、黑洞归档星系、卫星预览与多会话浮窗（UX-6 §8.5 真晶面磨砂玻璃）── */
+  --apsis-atlas-win-fill:            color-mix(in srgb, var(--apsis-surface-1) 66%, transparent);
+  --apsis-atlas-win-fill-solid:      color-mix(in srgb, var(--apsis-surface-1) 92%, var(--apsis-p-shade) 8%);
+  --apsis-atlas-win-filter:          blur(18px) saturate(1.38) brightness(1.03);
+  --apsis-atlas-composer-veil:       linear-gradient(
+                                       180deg,
+                                       transparent 0px,
+                                       color-mix(in srgb, var(--apsis-surface-1) 24%, transparent) calc(var(--apsis-composer-seat-fade-h) * 0.48),
+                                       color-mix(in srgb, var(--apsis-surface-1) 58%, transparent) calc(var(--apsis-composer-seat-fade-h) * 1.1),
+                                       color-mix(in srgb, var(--apsis-surface-1) 74%, transparent) 100%
+                                     );
   --apsis-atlas-win-shadow:          0 14px 36px color-mix(in srgb, var(--apsis-p-shade) 42%, transparent);
   --apsis-atlas-win-shadow-focused:  0 18px 46px color-mix(in srgb, var(--apsis-p-shade) 56%, transparent), 0 0 0 1px color-mix(in srgb, var(--apsis-warm) 36%, transparent);
   --apsis-atlas-win-head-h:          40px;
@@ -967,8 +975,9 @@
   --apsis-atlas-reasoning-max-h:     180px;
   --apsis-atlas-rz-edge:             6px;
   --apsis-atlas-rz-corner:           12px;
-  --apsis-atlas-popover-fill:        color-mix(in srgb, var(--apsis-surface-1) 86%, var(--apsis-p-shade) 14%);
-  --apsis-atlas-popover-filter:      blur(12px) saturate(1.16);
+  --apsis-atlas-popover-fill:        color-mix(in srgb, var(--apsis-surface-1) 76%, transparent);
+  --apsis-atlas-popover-fill-solid:  color-mix(in srgb, var(--apsis-surface-1) 94%, var(--apsis-p-shade) 6%);
+  --apsis-atlas-popover-filter:      blur(16px) saturate(1.38);
   --apsis-atlas-dot-sm:              6px;
   --apsis-atlas-dot-md:              8px;
   --apsis-atlas-icon-sm:             13px;

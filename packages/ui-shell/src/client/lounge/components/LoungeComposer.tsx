@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type ClipboardEvent,
   type CSSProperties,
@@ -60,6 +61,381 @@ export interface LoungePendingMentionRequest {
   readonly token: string
 }
 
+// ---------------------------------------------------------------------------
+// Per-Room Staged Attachment & In-Flight Ingestion Store
+// (Survives Focus <-> Atlas Maximize/Shrink & Room-Scoped Mid-Read Transitions)
+// ---------------------------------------------------------------------------
+
+export interface StagedLoungeAttachmentState {
+  readonly attachments: readonly LoungeAttachmentDraft[]
+  readonly pendingReadCount: number
+  readonly attachErrors: readonly string[]
+}
+
+interface StagedAttachmentEntry {
+  attachments: readonly LoungeAttachmentDraft[]
+  pendingReadCount: number
+  attachErrors: readonly string[]
+  /** Monotonic generation bumped on explicit clear/delete so in-flight reads discard & revoke cleanly. */
+  clearGen: number
+  deletedGen: number
+  /** Per-room serialized ingestion queue so sequential drops/picks across remounts preserve order & caps. */
+  ingestQueue: Promise<void>
+  snapshot: StagedLoungeAttachmentState
+}
+
+interface StagedAttachmentBucket {
+  readonly byRoom: Map<string, StagedAttachmentEntry>
+  readonly listeners: Set<() => void>
+}
+
+const EMPTY_STAGED_ATTACHMENTS: readonly LoungeAttachmentDraft[] = Object.freeze([])
+const EMPTY_ATTACH_ERRORS: readonly string[] = Object.freeze([])
+const EMPTY_STAGED_ATTACHMENT_STATE: StagedLoungeAttachmentState = Object.freeze({
+  attachments: EMPTY_STAGED_ATTACHMENTS,
+  pendingReadCount: 0,
+  attachErrors: EMPTY_ATTACH_ERRORS,
+})
+const stagedAttachmentsByStore = new WeakMap<ApsisDraftStore, StagedAttachmentBucket>()
+
+function getStagedAttachmentBucket(store: ApsisDraftStore): StagedAttachmentBucket {
+  let bucket = stagedAttachmentsByStore.get(store)
+  if (!bucket) {
+    bucket = { byRoom: new Map(), listeners: new Set() }
+    stagedAttachmentsByStore.set(store, bucket)
+  }
+  return bucket
+}
+
+function refreshEntrySnapshot(entry: StagedAttachmentEntry): void {
+  if (
+    entry.attachments.length === 0 &&
+    entry.pendingReadCount === 0 &&
+    entry.attachErrors.length === 0
+  ) {
+    entry.snapshot = EMPTY_STAGED_ATTACHMENT_STATE
+    return
+  }
+  entry.snapshot = {
+    attachments: entry.attachments,
+    pendingReadCount: entry.pendingReadCount,
+    attachErrors: entry.attachErrors,
+  }
+}
+
+function createAttachmentEntry(deletedGen: number): StagedAttachmentEntry {
+  return {
+    attachments: EMPTY_STAGED_ATTACHMENTS,
+    pendingReadCount: 0,
+    attachErrors: EMPTY_ATTACH_ERRORS,
+    clearGen: 0,
+    deletedGen,
+    ingestQueue: Promise.resolve(),
+    snapshot: EMPTY_STAGED_ATTACHMENT_STATE,
+  }
+}
+
+function revokeUnusedBlobUrls(
+  prev: readonly LoungeAttachmentDraft[],
+  next: readonly LoungeAttachmentDraft[],
+): void {
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return
+  const keptUrls = new Set<string>()
+  for (const att of next) {
+    if (att.previewUrl) keptUrls.add(att.previewUrl)
+  }
+  for (const att of prev) {
+    if (att.previewUrl && att.previewUrl.startsWith('blob:') && !keptUrls.has(att.previewUrl)) {
+      try {
+        URL.revokeObjectURL(att.previewUrl)
+      } catch {
+        // Ignore blob revocation failures on detached/test URLs.
+      }
+    }
+  }
+}
+
+function emitStagedAttachments(bucket: StagedAttachmentBucket): void {
+  for (const listener of [...bucket.listeners]) {
+    listener()
+  }
+}
+
+function evictDeletedEntry(
+  bucket: StagedAttachmentBucket,
+  norm: string,
+  entry: StagedAttachmentEntry,
+): void {
+  entry.clearGen += 1
+  entry.pendingReadCount = 0
+  entry.attachErrors = EMPTY_ATTACH_ERRORS
+  entry.snapshot = EMPTY_STAGED_ATTACHMENT_STATE
+  bucket.byRoom.delete(norm)
+  revokeUnusedBlobUrls(entry.attachments, EMPTY_STAGED_ATTACHMENTS)
+}
+
+/**
+ * Reads staged unsent attachments, in-flight read count, and validation errors for a room
+ * (normalized across `s_` prefixes). Automatically evicts & revokes stale entries on deletion.
+ */
+export function getStagedLoungeAttachmentState(
+  store: ApsisDraftStore,
+  sessionId: string,
+): StagedLoungeAttachmentState {
+  const norm = normalizeApsisSessionId(sessionId) || sessionId
+  if (!norm) return EMPTY_STAGED_ATTACHMENT_STATE
+  const bucket = stagedAttachmentsByStore.get(store)
+  if (!bucket) return EMPTY_STAGED_ATTACHMENT_STATE
+  const entry = bucket.byRoom.get(norm)
+  if (!entry) return EMPTY_STAGED_ATTACHMENT_STATE
+  const currentDeletedGen = getLoungeDraftGuardState(store, norm).deletedGen
+  if (entry.deletedGen !== currentDeletedGen) {
+    evictDeletedEntry(bucket, norm, entry)
+    return EMPTY_STAGED_ATTACHMENT_STATE
+  }
+  return entry.snapshot
+}
+
+/**
+ * Reads staged unsent Lounge composer attachments for a room (normalized across `s_` prefixes).
+ * Automatically evicts and revokes stale entries if the room was marked deleted.
+ */
+export function getStagedLoungeAttachments(
+  store: ApsisDraftStore,
+  sessionId: string,
+): readonly LoungeAttachmentDraft[] {
+  return getStagedLoungeAttachmentState(store, sessionId).attachments
+}
+
+/**
+ * Updates staged unsent Lounge composer attachments for a room and notifies sibling mounted views.
+ * Revokes `blob:` preview URLs only for attachments actually removed from the staged list.
+ */
+export function setStagedLoungeAttachments(
+  store: ApsisDraftStore,
+  sessionId: string,
+  attachments: readonly LoungeAttachmentDraft[],
+): void {
+  const norm = normalizeApsisSessionId(sessionId) || sessionId
+  if (!norm) return
+  const bucket = getStagedAttachmentBucket(store)
+  const currentDeletedGen = getLoungeDraftGuardState(store, norm).deletedGen
+  const existing = bucket.byRoom.get(norm)
+  if (existing && existing.deletedGen !== currentDeletedGen) {
+    evictDeletedEntry(bucket, norm, existing)
+  }
+  const live = bucket.byRoom.get(norm)
+  const prev = live?.attachments ?? EMPTY_STAGED_ATTACHMENTS
+  revokeUnusedBlobUrls(prev, attachments)
+  if (attachments.length === 0) {
+    if (!live) return
+    live.attachments = EMPTY_STAGED_ATTACHMENTS
+    if (live.pendingReadCount === 0 && live.attachErrors.length === 0) {
+      live.snapshot = EMPTY_STAGED_ATTACHMENT_STATE
+      bucket.byRoom.delete(norm)
+    } else {
+      refreshEntrySnapshot(live)
+    }
+    emitStagedAttachments(bucket)
+    return
+  }
+  const entry = live ?? createAttachmentEntry(currentDeletedGen)
+  entry.attachments = attachments
+  entry.deletedGen = currentDeletedGen
+  refreshEntrySnapshot(entry)
+  if (!live) {
+    bucket.byRoom.set(norm, entry)
+  }
+  emitStagedAttachments(bucket)
+}
+
+/** Clears attachment intake validation error notices for a room without discarding staged files. */
+export function clearStagedLoungeAttachErrors(
+  store: ApsisDraftStore,
+  sessionId: string,
+): void {
+  const norm = normalizeApsisSessionId(sessionId) || sessionId
+  if (!norm) return
+  const bucket = stagedAttachmentsByStore.get(store)
+  if (!bucket) return
+  const entry = bucket.byRoom.get(norm)
+  if (!entry || entry.attachErrors.length === 0) return
+  entry.attachErrors = EMPTY_ATTACH_ERRORS
+  if (entry.attachments.length === 0 && entry.pendingReadCount === 0) {
+    entry.snapshot = EMPTY_STAGED_ATTACHMENT_STATE
+    bucket.byRoom.delete(norm)
+  } else {
+    refreshEntrySnapshot(entry)
+  }
+  emitStagedAttachments(bucket)
+}
+
+/**
+ * Clears staged unsent Lounge composer attachments, intake errors, and in-flight read generations for a room.
+ * Pass `revokeBlobUrls: false` while a send is in flight so rollback can restore them safely on error.
+ */
+export function clearStagedLoungeAttachments(
+  store: ApsisDraftStore,
+  sessionId: string,
+  options?: { readonly revokeBlobUrls?: boolean },
+): void {
+  const norm = normalizeApsisSessionId(sessionId) || sessionId
+  if (!norm) return
+  const bucket = stagedAttachmentsByStore.get(store)
+  if (!bucket) return
+  const prev = bucket.byRoom.get(norm)
+  if (!prev) return
+  // R5-P2-01: Bump clearGen & reset pendingReadCount so any in-flight `prepareAttachments`
+  // resolves cleanly as discarded and revokes newly created Blob URLs.
+  prev.clearGen += 1
+  prev.pendingReadCount = 0
+  prev.attachErrors = EMPTY_ATTACH_ERRORS
+  prev.snapshot = EMPTY_STAGED_ATTACHMENT_STATE
+  bucket.byRoom.delete(norm)
+  if (options?.revokeBlobUrls !== false) {
+    revokeUnusedBlobUrls(prev.attachments, EMPTY_STAGED_ATTACHMENTS)
+  }
+  emitStagedAttachments(bucket)
+}
+
+/**
+ * Room-level serialized attachment ingestion (R5-P2-01):
+ * Runs `adapter.prepareAttachments` scoped to `(store, normSessionId)` independently of any single
+ * `LoungeComposer` mount so Maximize/Shrink transitions (`Focus <-> Atlas`) mid-read preserve
+ * `pendingReadCount`, commit all prepared files to the newly mounted composer, and revoke/discard
+ * safely if the room is cleared or deleted mid-read.
+ */
+function ingestStagedLoungeAttachments(params: {
+  readonly store: ApsisDraftStore
+  readonly sessionId: string
+  readonly adapter: LoungeAdapter
+  readonly files: readonly LoungeAttachmentFileLike[]
+  readonly t: ShellTranslate
+}): Promise<void> {
+  const { store, sessionId, adapter, files, t } = params
+  if (files.length === 0) return Promise.resolve()
+  const norm = normalizeApsisSessionId(sessionId) || sessionId
+  if (!norm) return Promise.resolve()
+
+  const bucket = getStagedAttachmentBucket(store)
+  const currentDeletedGen = getLoungeDraftGuardState(store, norm).deletedGen
+  const existing = bucket.byRoom.get(norm)
+  if (existing && existing.deletedGen !== currentDeletedGen) {
+    evictDeletedEntry(bucket, norm, existing)
+  }
+  const entry = bucket.byRoom.get(norm) ?? createAttachmentEntry(currentDeletedGen)
+  if (!bucket.byRoom.has(norm)) {
+    bucket.byRoom.set(norm, entry)
+  }
+
+  const startClearGen = entry.clearGen
+  const startDeletedGen = entry.deletedGen
+  const batchCount = files.length
+
+  // R4-B-P2-01: Bump shared draft revision immediately on file intake (before async encoding settles)
+  // so an earlier in-flight send failure across remounts cannot roll back stale text/attachments onto it.
+  bumpLoungeDraftRevision(store, sessionId)
+  entry.pendingReadCount += batchCount
+  refreshEntrySnapshot(entry)
+  emitStagedAttachments(bucket)
+
+  const isStillValid = (): boolean =>
+    bucket.byRoom.get(norm) === entry &&
+    entry.clearGen === startClearGen &&
+    getLoungeDraftGuardState(store, norm).deletedGen === startDeletedGen
+
+  const evictIfRoomDeleted = (): void => {
+    if (
+      bucket.byRoom.get(norm) === entry &&
+      getLoungeDraftGuardState(store, norm).deletedGen !== startDeletedGen
+    ) {
+      evictDeletedEntry(bucket, norm, entry)
+      emitStagedAttachments(bucket)
+    }
+  }
+
+  const run = entry.ingestQueue
+    .catch(() => {})
+    .then(async () => {
+      if (!isStillValid()) {
+        evictIfRoomDeleted()
+        return
+      }
+      const existingCount = entry.attachments.length
+      let prepared: Awaited<ReturnType<LoungeAdapter['prepareAttachments']>>
+      try {
+        prepared = await adapter.prepareAttachments(files, existingCount)
+      } catch {
+        return
+      }
+      if (!isStillValid()) {
+        revokeUnusedBlobUrls(prepared.accepted, EMPTY_STAGED_ATTACHMENTS)
+        evictIfRoomDeleted()
+        return
+      }
+      // B-P2-06: Validate against the live latest count and explicitly report any excess files (never silently slice).
+      const remainingSlots = Math.max(0, LOUNGE_MAX_ATTACHMENTS - entry.attachments.length)
+      const acceptedNow = prepared.accepted.slice(0, remainingSlots)
+      const overflowFiles = prepared.accepted.slice(remainingSlots)
+      if (overflowFiles.length > 0) {
+        revokeUnusedBlobUrls(overflowFiles, EMPTY_STAGED_ATTACHMENTS)
+      }
+      let mutated = false
+      if (acceptedNow.length > 0) {
+        bumpLoungeDraftRevision(store, sessionId)
+        entry.attachments = [...entry.attachments, ...acceptedNow]
+        mutated = true
+      }
+      const allErrors = [
+        ...prepared.errors,
+        ...overflowFiles.map(file => ({
+          fileName: file.name,
+          code: 'max_count_exceeded' as const,
+        })),
+      ]
+      if (allErrors.length > 0) {
+        const messages = allErrors.map(err => formatAttachmentValidationError(err, t))
+        entry.attachErrors = [...new Set([...entry.attachErrors, ...messages])]
+        mutated = true
+      }
+      if (mutated) {
+        refreshEntrySnapshot(entry)
+        emitStagedAttachments(bucket)
+      }
+    })
+    .finally(() => {
+      if (isStillValid()) {
+        entry.pendingReadCount = Math.max(0, entry.pendingReadCount - batchCount)
+        if (
+          entry.attachments.length === 0 &&
+          entry.pendingReadCount === 0 &&
+          entry.attachErrors.length === 0
+        ) {
+          entry.snapshot = EMPTY_STAGED_ATTACHMENT_STATE
+          bucket.byRoom.delete(norm)
+        } else {
+          refreshEntrySnapshot(entry)
+        }
+        emitStagedAttachments(bucket)
+      }
+    })
+
+  entry.ingestQueue = run
+  return run
+}
+
+/** Subscribes to per-room staged attachment & in-flight read updates scoped to `store`. */
+export function subscribeStagedLoungeAttachments(
+  store: ApsisDraftStore,
+  listener: () => void,
+): () => void {
+  const bucket = getStagedAttachmentBucket(store)
+  bucket.listeners.add(listener)
+  return () => {
+    bucket.listeners.delete(listener)
+  }
+}
+
 export interface LoungeComposerProps {
   readonly room: LoungeRoomSummary
   readonly adapter: LoungeAdapter
@@ -71,6 +447,9 @@ export interface LoungeComposerProps {
   readonly compacting?: boolean
   readonly pendingMention?: LoungePendingMentionRequest | null
   readonly memberStrip?: ReactNode
+  readonly variant?: 'focus' | 'embedded'
+  /** Set false inside keep-alive hidden floating tabs so portaled `@mention` popovers & Escape hooks dismiss cleanly. */
+  readonly active?: boolean
   readonly onRequestCompact?: () => void
   readonly onSend: (text: string, attachments: readonly LoungeAttachmentDraft[]) => Promise<void>
   readonly onStopRelay: () => Promise<void>
@@ -183,6 +562,8 @@ export function LoungeComposer({
   compacting = false,
   pendingMention = null,
   memberStrip = null,
+  variant = 'focus',
+  active = true,
   onRequestCompact,
   onSend,
   onStopRelay,
@@ -195,9 +576,24 @@ export function LoungeComposer({
   const [text, setText] = useState(() =>
     initialMentionOpen ? '@' : draftStore.getLoungeDraft(room.sessionId),
   )
-  const [attachments, setAttachments] = useState<readonly LoungeAttachmentDraft[]>([])
-  const [pendingAttachmentCount, setPendingAttachmentCount] = useState(0)
-  const [attachErrors, setAttachErrors] = useState<readonly string[]>([])
+  // R5-P2-01: Subscribe to room-level staged attachments, in-flight read count, and intake errors
+  // so Focus <-> Atlas view switches mid-read seamlessly preserve reading state & receive results.
+  const subscribeAttachmentState = useCallback(
+    (listener: () => void) => subscribeStagedLoungeAttachments(draftStore, listener),
+    [draftStore],
+  )
+  const getAttachmentState = useCallback(
+    () => getStagedLoungeAttachmentState(draftStore, room.sessionId),
+    [draftStore, room.sessionId],
+  )
+  const stagedAttachmentState = useSyncExternalStore(
+    subscribeAttachmentState,
+    getAttachmentState,
+    getAttachmentState,
+  )
+  const attachments = stagedAttachmentState.attachments
+  const pendingAttachmentCount = stagedAttachmentState.pendingReadCount
+  const attachErrors = stagedAttachmentState.attachErrors
   const [submitting, setSubmitting] = useState(false)
   const [dragOver, setDragOver] = useState(false)
   const [mentionSpan, setMentionSpan] = useState<ActiveMentionSpan | null>(() =>
@@ -218,9 +614,6 @@ export function LoungeComposer({
   textRef.current = text
   const attachmentsRef = useRef<readonly LoungeAttachmentDraft[]>(attachments)
   attachmentsRef.current = attachments
-  const pendingAttachmentCountRef = useRef(pendingAttachmentCount)
-  pendingAttachmentCountRef.current = pendingAttachmentCount
-  const ingestQueueRef = useRef<Promise<void>>(Promise.resolve())
   const dragDepthRef = useRef(0)
   const composingRef = useRef(false)
   const mountedRef = useRef(true)
@@ -232,8 +625,7 @@ export function LoungeComposer({
     }
   }, [])
 
-  // Track active room + monotonic room-switch generation so in-flight async work
-  // (attachment encoding or failed-send rollback) can never leak across rooms.
+  // Track active room + monotonic room-switch generation so failed-send rollback can never leak across rooms.
   const currentRoomIdRef = useRef(room.sessionId)
   const roomGenRef = useRef(0)
   if (currentRoomIdRef.current !== room.sessionId) {
@@ -241,7 +633,7 @@ export function LoungeComposer({
     roomGenRef.current += 1
   }
 
-  // Restore persisted room draft & reset transient state on room switch while keeping showcase initialMentionOpen intact on initial mount.
+  // Restore persisted room draft on room switch while keeping showcase initialMentionOpen intact on initial mount.
   const prevRoomIdRef = useRef(room.sessionId)
   useEffect(() => {
     if (prevRoomIdRef.current !== room.sessionId) {
@@ -249,11 +641,6 @@ export function LoungeComposer({
       const restored = draftStore.getLoungeDraft(room.sessionId)
       textRef.current = restored
       setText(restored)
-      attachmentsRef.current = []
-      setAttachments([])
-      pendingAttachmentCountRef.current = 0
-      setPendingAttachmentCount(0)
-      setAttachErrors([])
       setSubmitting(false)
       setMentionSpan(null)
       setMentionDismissed(false)
@@ -261,7 +648,7 @@ export function LoungeComposer({
     }
   }, [room.sessionId, draftStore])
 
-  // Stay in sync when another surface (e.g. Star Atlas floating window or another tab) updates this room's draft.
+  // Stay in sync when another surface (e.g. Star Atlas floating window or Focus Lounge) updates this room's text draft.
   useEffect(() => {
     return draftStore.state.subscribe(() => {
       if (!mountedRef.current || composingRef.current || initialMentionOpen) return
@@ -274,6 +661,13 @@ export function LoungeComposer({
       }
     })
   }, [draftStore, initialMentionOpen])
+
+  // Dismiss portaled `@mention` popover whenever a keep-alive floating tab becomes inactive.
+  useEffect(() => {
+    if (!active) {
+      setMentionDismissed(true)
+    }
+  }, [active])
 
   // Insert `@DisplayName ` into the composer when triggered from LoungeMemberStrip or LoungeRoomDrawer.
   const lastMentionReqSeqRef = useRef<number>(pendingMention?.seq ?? 0)
@@ -365,7 +759,7 @@ export function LoungeComposer({
     return scored.map(entry => entry.option)
   }, [mentionSpan, mentionDismissed, room.members, t])
 
-  const mentionOpen = mentionSpan !== null && !mentionDismissed
+  const mentionOpen = active && mentionSpan !== null && !mentionDismissed
 
   useEffect(() => {
     if (activeMentionIdx >= mentionOptions.length) {
@@ -609,75 +1003,15 @@ export function LoungeComposer({
 
   const ingestFiles = useCallback(
     async (files: readonly LoungeAttachmentFileLike[]) => {
-      if (files.length === 0) return
-      const targetRoomId = room.sessionId
-      const targetGen = roomGenRef.current
-      const batchCount = files.length
-      // R4-B-P2-01: Bump shared draft revision immediately on file intake (before async encoding settles)
-      // so an earlier in-flight send failure across remounts cannot roll back stale text/attachments onto it.
-      bumpLoungeDraftRevision(draftStore, targetRoomId)
-      pendingAttachmentCountRef.current += batchCount
-      setPendingAttachmentCount(prev => prev + batchCount)
-
-      const run = ingestQueueRef.current
-        .catch(() => {})
-        .then(async () => {
-          if (
-            !mountedRef.current ||
-            currentRoomIdRef.current !== targetRoomId ||
-            roomGenRef.current !== targetGen
-          ) {
-            return
-          }
-          const existingCount = attachmentsRef.current.length
-          const prepared = await adapter.prepareAttachments(files, existingCount)
-          if (
-            !mountedRef.current ||
-            currentRoomIdRef.current !== targetRoomId ||
-            roomGenRef.current !== targetGen
-          ) {
-            return
-          }
-          // B-P2-06: Validate against the live latest count and explicitly report any excess files (never silently slice).
-          const remainingSlots = Math.max(0, LOUNGE_MAX_ATTACHMENTS - attachmentsRef.current.length)
-          const acceptedNow = prepared.accepted.slice(0, remainingSlots)
-          const overflowFiles = prepared.accepted.slice(remainingSlots)
-          if (acceptedNow.length > 0) {
-            bumpLoungeDraftRevision(draftStore, targetRoomId)
-            const nextList = [...attachmentsRef.current, ...acceptedNow]
-            attachmentsRef.current = nextList
-            setAttachments(nextList)
-          }
-          const allErrors = [
-            ...prepared.errors,
-            ...overflowFiles.map(file => ({
-              fileName: file.name,
-              code: 'max_count_exceeded' as const,
-            })),
-          ]
-          if (allErrors.length > 0) {
-            const messages = allErrors.map(err => formatAttachmentValidationError(err, t))
-            setAttachErrors(prev => [...new Set([...prev, ...messages])])
-          }
-        })
-        .finally(() => {
-          if (
-            mountedRef.current &&
-            currentRoomIdRef.current === targetRoomId &&
-            roomGenRef.current === targetGen
-          ) {
-            pendingAttachmentCountRef.current = Math.max(
-              0,
-              pendingAttachmentCountRef.current - batchCount,
-            )
-            setPendingAttachmentCount(prev => Math.max(0, prev - batchCount))
-          }
-        })
-
-      ingestQueueRef.current = run
-      await run
+      await ingestStagedLoungeAttachments({
+        store: draftStore,
+        sessionId: room.sessionId,
+        adapter,
+        files,
+        t,
+      })
     },
-    [adapter, room.sessionId, t],
+    [draftStore, room.sessionId, adapter, t],
   )
 
   const handleFileInputChange = useCallback(
@@ -719,6 +1053,7 @@ export function LoungeComposer({
       if (disabled) return
       if (!event.dataTransfer?.types?.includes('Files')) return
       event.preventDefault()
+      event.stopPropagation()
       dragDepthRef.current += 1
       setDragOver(true)
     },
@@ -730,6 +1065,7 @@ export function LoungeComposer({
       if (disabled) return
       if (!event.dataTransfer?.types?.includes('Files')) return
       event.preventDefault()
+      event.stopPropagation()
       event.dataTransfer.dropEffect = 'copy'
       if (!dragOver) setDragOver(true)
     },
@@ -739,6 +1075,7 @@ export function LoungeComposer({
   const handleDragLeave = useCallback((event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer?.types?.includes('Files')) return
     event.preventDefault()
+    event.stopPropagation()
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
     if (dragDepthRef.current === 0) {
       setDragOver(false)
@@ -748,6 +1085,7 @@ export function LoungeComposer({
   const handleDrop = useCallback(
     (event: DragEvent<HTMLDivElement>) => {
       event.preventDefault()
+      event.stopPropagation()
       dragDepthRef.current = 0
       setDragOver(false)
       if (disabled) return
@@ -761,11 +1099,11 @@ export function LoungeComposer({
 
   const handleRemoveAttachment = useCallback(
     (id: string) => {
-      bumpLoungeDraftRevision(draftStore, currentRoomIdRef.current)
+      const activeRoomId = currentRoomIdRef.current
+      bumpLoungeDraftRevision(draftStore, activeRoomId)
       const next = attachmentsRef.current.filter(att => att.id !== id)
-      attachmentsRef.current = next
-      setAttachments(next)
-      setAttachErrors([])
+      setStagedLoungeAttachments(draftStore, activeRoomId, next)
+      clearStagedLoungeAttachErrors(draftStore, activeRoomId)
     },
     [draftStore],
   )
@@ -783,16 +1121,15 @@ export function LoungeComposer({
     textRef.current = ''
     setText('')
     draftStore.clearLoungeDraft(targetRoomId)
+    clearStagedLoungeAttachments(draftStore, targetRoomId, { revokeBlobUrls: false })
     bumpLoungeDraftRevision(draftStore, targetRoomId)
     const sendGuard = getLoungeDraftGuardState(draftStore, targetRoomId)
-    attachmentsRef.current = []
-    setAttachments([])
-    setAttachErrors([])
     setMentionSpan(null)
     setMentionDismissed(false)
 
     try {
       await onSend(snapshotText, snapshotAttachments)
+      revokeUnusedBlobUrls(snapshotAttachments, EMPTY_STAGED_ATTACHMENTS)
     } catch {
       // R2-P2-07 & R3-B-P2-01: Verify the target room still exists and has NOT been deleted or edited
       // across remounts before atomically rolling back failed text/attachments.
@@ -809,9 +1146,12 @@ export function LoungeComposer({
         liveGuard.revision === sendGuard.revision
 
       if (!draftUnmodifiedSinceSend) {
+        revokeUnusedBlobUrls(snapshotAttachments, EMPTY_STAGED_ATTACHMENTS)
         return
       }
 
+      let restoredAttachments = false
+      const liveAttachmentState = getStagedLoungeAttachmentState(draftStore, targetRoomId)
       const stillOnTargetRoom =
         mountedRef.current &&
         currentRoomIdRef.current === targetRoomId &&
@@ -819,8 +1159,8 @@ export function LoungeComposer({
       if (stillOnTargetRoom) {
         const composerUntouched =
           textRef.current.length === 0 &&
-          attachmentsRef.current.length === 0 &&
-          pendingAttachmentCountRef.current === 0 &&
+          liveAttachmentState.attachments.length === 0 &&
+          liveAttachmentState.pendingReadCount === 0 &&
           draftStore.getLoungeDraft(targetRoomId).length === 0
         if (composerUntouched) {
           if (snapshotText.length > 0) {
@@ -829,13 +1169,26 @@ export function LoungeComposer({
             setText(snapshotText)
           }
           if (snapshotAttachments.length > 0) {
-            attachmentsRef.current = snapshotAttachments
-            setAttachments(snapshotAttachments)
+            setStagedLoungeAttachments(draftStore, targetRoomId, snapshotAttachments)
+            restoredAttachments = true
           }
         }
-      } else if (snapshotText.length > 0 && draftStore.getLoungeDraft(targetRoomId).length === 0) {
-        // User already switched away from `targetRoomId` without touching its draft: restore text only to owning room.
-        draftStore.setLoungeDraft(targetRoomId, snapshotText)
+      } else {
+        // User switched away or transitioned Focus <-> Atlas without touching this room's draft: restore to owning room caches.
+        if (snapshotText.length > 0 && draftStore.getLoungeDraft(targetRoomId).length === 0) {
+          draftStore.setLoungeDraft(targetRoomId, snapshotText)
+        }
+        if (
+          snapshotAttachments.length > 0 &&
+          liveAttachmentState.attachments.length === 0 &&
+          liveAttachmentState.pendingReadCount === 0
+        ) {
+          setStagedLoungeAttachments(draftStore, targetRoomId, snapshotAttachments)
+          restoredAttachments = true
+        }
+      }
+      if (!restoredAttachments) {
+        revokeUnusedBlobUrls(snapshotAttachments, EMPTY_STAGED_ATTACHMENTS)
       }
     } finally {
       if (
@@ -993,8 +1346,9 @@ export function LoungeComposer({
 
   return (
     <div
-      className={css.composerDock}
+      className={cx(css.composerDock, variant === 'embedded' && css.composerDockEmbedded)}
       data-apsis-lounge-composer="true"
+      data-lounge-variant={variant}
       data-beam-active={beamActive ? 'true' : 'false'}
       data-pending-attachments={String(pendingAttachmentCount)}
     >
@@ -1007,7 +1361,7 @@ export function LoungeComposer({
               type="button"
               className={css.attachErrorDismiss}
               aria-label={t('lounge.common.dismiss')}
-              onClick={() => setAttachErrors([])}
+              onClick={() => clearStagedLoungeAttachErrors(draftStore, room.sessionId)}
             >
               ×
             </button>

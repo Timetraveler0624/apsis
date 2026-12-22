@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { createPortal } from 'react-dom'
 import type {
   ApsisDeleteSessionPreviewLike,
@@ -7,6 +16,24 @@ import type {
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import type { AtlasSessionNode } from './atlasTypes.js'
 import css from './ApsisAtlasDeleteModal.module.css'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+function resolveNearestApsisTheme(anchorEl: Element | null): string | undefined {
+  if (typeof document === 'undefined') return undefined
+  if (anchorEl && typeof anchorEl.closest === 'function') {
+    const themedAncestor = anchorEl.closest('[data-apsis-theme]')
+    const ancestorTheme = themedAncestor?.getAttribute('data-apsis-theme')?.trim()
+    if (ancestorTheme) return ancestorTheme
+  }
+  const rootTheme = document.documentElement?.getAttribute?.('data-apsis-theme')?.trim()
+  if (rootTheme) return rootTheme
+  const shellTheme = document
+    .querySelector?.('[data-apsis-root-shell][data-apsis-theme], [data-apsis-theme]')
+    ?.getAttribute('data-apsis-theme')
+    ?.trim()
+  return shellTheme || undefined
+}
 
 export interface ApsisAtlasDeleteModalProps {
   readonly session: AtlasSessionNode | null
@@ -21,6 +48,8 @@ export interface ApsisAtlasDeleteModalProps {
       readonly forbidLive?: boolean
     },
   ) => Promise<ApsisDeleteSessionResultLike | void>
+  /** Permanent delete callback for UX-5 Lounge multi-partner rooms (`session.isGroup === true`). */
+  readonly deleteLoungeRoom?: (sessionId: string) => Promise<void>
   readonly onArchiveInstead?: (sessionId: string) => void | Promise<void>
   readonly onDeleted?: (sessionId: string) => void
   readonly onClose: () => void
@@ -32,6 +61,7 @@ export function ApsisAtlasDeleteModal({
   session,
   previewDeleteSession,
   deleteSession,
+  deleteLoungeRoom,
   onArchiveInstead,
   onDeleted,
   onClose,
@@ -46,9 +76,16 @@ export function ApsisAtlasDeleteModal({
   const [preview, setPreview] = useState<ApsisDeleteSessionPreviewLike | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [retrySeq, setRetrySeq] = useState<number>(0)
+  const [resolvedTheme, setResolvedTheme] = useState<string | undefined>(() =>
+    resolveNearestApsisTheme(null),
+  )
   const mountedRef = useRef(true)
+  const portalAnchorRef = useRef<HTMLSpanElement | null>(null)
+  const inlineBackdropRef = useRef<HTMLDivElement | null>(null)
   const activeSessionIdRef = useRef<string | null>(session?.id ?? null)
   activeSessionIdRef.current = session?.id ?? null
+  const sessionRef = useRef<AtlasSessionNode | null>(session)
+  sessionRef.current = session
 
   useEffect(() => {
     mountedRef.current = true
@@ -57,15 +94,41 @@ export function ApsisAtlasDeleteModal({
     }
   }, [])
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     if (!session) return
+    const anchorEl = portalDialog
+      ? portalAnchorRef.current
+      : (inlineBackdropRef.current?.parentElement ?? null)
+    const nextTheme = resolveNearestApsisTheme(anchorEl)
+    setResolvedTheme(prev => (prev === nextTheme ? prev : nextTheme))
+  }, [session?.id, portalDialog])
+
+  const sessionId = session?.id ?? null
+  const sessionPartnerId = session?.partnerId ?? ''
+  const sessionIsGroup = Boolean(session?.isGroup)
+
+  useEffect(() => {
+    if (!sessionId) return
+    const current = sessionRef.current
+    if (!current || current.id !== sessionId) return
     let cancelled = false
     setErrorMsg(null)
     setPreview(null)
 
-    if (session.isGroup) {
-      setErrorMsg(t('atlas.delete.groupUnsupported'))
-      setPhase('error')
+    if (sessionIsGroup) {
+      if (typeof deleteLoungeRoom === 'function') {
+        setPreview({
+          sessionId: current.id,
+          agentId: current.partnerId,
+          cascadedSessionIds: [current.id],
+          affectedAgentIds: [...(current.participants ?? [])],
+          isLive: current.streaming,
+        })
+        setPhase('ready')
+      } else {
+        setErrorMsg(t('atlas.delete.groupUnsupported'))
+        setPhase('error')
+      }
       return () => {
         cancelled = true
       }
@@ -73,11 +136,11 @@ export function ApsisAtlasDeleteModal({
 
     if (typeof previewDeleteSession !== 'function') {
       setPreview({
-        sessionId: session.id,
-        agentId: session.partnerId,
-        cascadedSessionIds: [session.id],
-        affectedAgentIds: [session.partnerId],
-        isLive: session.streaming,
+        sessionId: current.id,
+        agentId: current.partnerId,
+        cascadedSessionIds: [current.id],
+        affectedAgentIds: [current.partnerId],
+        isLive: current.streaming,
       })
       setPhase('ready')
       return () => {
@@ -86,7 +149,7 @@ export function ApsisAtlasDeleteModal({
     }
 
     setPhase('loading')
-    void previewDeleteSession(session.id, session.partnerId).then(
+    void previewDeleteSession(sessionId, sessionPartnerId).then(
       res => {
         if (cancelled) return
         setPreview(res)
@@ -101,7 +164,16 @@ export function ApsisAtlasDeleteModal({
     return () => {
       cancelled = true
     }
-  }, [session, previewDeleteSession, retrySeq, t])
+  }, [sessionId, sessionPartnerId, sessionIsGroup, previewDeleteSession, deleteLoungeRoom, retrySeq, t])
+
+  // Keep Lounge preview `isLive` synchronized when the live session's `streaming` flag changes while modal stays open
+  useEffect(() => {
+    if (!session || !session.isGroup) return
+    setPreview(prev => {
+      if (!prev || prev.sessionId !== session.id || prev.isLive === session.streaming) return prev
+      return { ...prev, isLive: session.streaming }
+    })
+  }, [session?.id, session?.isGroup, session?.streaming])
 
   useEffect(() => {
     if (!session || typeof document === 'undefined') return
@@ -118,35 +190,60 @@ export function ApsisAtlasDeleteModal({
     return () => document.removeEventListener('keydown', onKeyDown, true)
   }, [session, phase, onClose])
 
+  const canDeleteCurrentSession = session?.isGroup
+    ? typeof deleteLoungeRoom === 'function'
+    : typeof deleteSession === 'function'
+
   const isPreviewVerified =
     Boolean(session) &&
-    !session?.isGroup &&
     phase === 'ready' &&
     preview !== null &&
     preview.sessionId === session?.id &&
     !preview.isLive &&
     !session?.streaming &&
-    typeof deleteSession === 'function'
+    canDeleteCurrentSession
 
   const handleConfirmDelete = useCallback(async () => {
-    if (!session || !isPreviewVerified || typeof deleteSession !== 'function') return
-    const targetId = session.id
+    const liveSession = sessionRef.current
+    if (!liveSession || !isPreviewVerified) return
+    // Re-check live busy/streaming state immediately before invoking destructive deletion (`UX6-P1-01`).
+    if (liveSession.streaming) {
+      setErrorMsg(t('drawer.delete.liveWarning'))
+      return
+    }
+    const targetId = liveSession.id
     setPhase('deleting')
     setErrorMsg(null)
     try {
-      await deleteSession(targetId, {
-        agentId: session.partnerId,
-        forbidLive: true,
-      })
+      if (liveSession.isGroup) {
+        if (typeof deleteLoungeRoom !== 'function') return
+        await deleteLoungeRoom(targetId)
+      } else {
+        if (typeof deleteSession !== 'function') return
+        await deleteSession(targetId, {
+          agentId: liveSession.partnerId,
+          forbidLive: true,
+        })
+      }
       if (!mountedRef.current || activeSessionIdRef.current !== targetId) return
       onDeleted?.(targetId)
       onClose()
-    } catch {
+    } catch (err) {
       if (!mountedRef.current || activeSessionIdRef.current !== targetId) return
-      setErrorMsg(t('drawer.delete.failed'))
+      const rawMsg = err instanceof Error ? err.message.trim() : ''
+      const isBusyErr =
+        liveSession.streaming ||
+        /busy|running|live|relay|active|运行|忙碌|发言/iu.test(rawMsg)
+      if (isBusyErr) {
+        setErrorMsg(rawMsg || t('drawer.delete.liveWarning'))
+      } else if (liveSession.isGroup && rawMsg) {
+        setErrorMsg(rawMsg)
+      } else {
+        setErrorMsg(t('drawer.delete.failed'))
+      }
       setPhase('error')
     }
-  }, [session, isPreviewVerified, deleteSession, onDeleted, onClose, t])
+  }, [isPreviewVerified, deleteLoungeRoom, deleteSession, onDeleted, onClose, t])
 
   const handleArchiveInstead = useCallback(async () => {
     if (!session || phase === 'deleting' || typeof onArchiveInstead !== 'function') return
@@ -168,13 +265,11 @@ export function ApsisAtlasDeleteModal({
 
   const isLive = Boolean(preview?.isLive || session.streaming)
   const cascadeCount = Math.max(0, (preview?.cascadedSessionIds?.length ?? 1) - 1)
-  const themeAttr =
-    typeof document !== 'undefined'
-      ? (document.documentElement.getAttribute('data-apsis-theme') ?? undefined)
-      : undefined
+  const themeAttr = resolvedTheme
 
   const modalNode = (
     <div
+      ref={portalDialog ? undefined : inlineBackdropRef}
       className={css.backdrop}
       data-apsis-atlas-delete-modal="true"
       data-apsis-theme={themeAttr}
@@ -236,16 +331,18 @@ export function ApsisAtlasDeleteModal({
             {t('atlas.delete.cancel')}
           </button>
 
-          {phase === 'error' && !session.isGroup && typeof previewDeleteSession === 'function' && (
-            <button
-              type="button"
-              className={css.btnGhost}
-              data-atlas-delete-retry="true"
-              onClick={() => setRetrySeq(prev => prev + 1)}
-            >
-              {t('atlas.delete.retryPreview')}
-            </button>
-          )}
+          {phase === 'error' &&
+            ((!session.isGroup && typeof previewDeleteSession === 'function') ||
+              (session.isGroup && typeof deleteLoungeRoom === 'function')) && (
+              <button
+                type="button"
+                className={css.btnGhost}
+                data-atlas-delete-retry="true"
+                onClick={() => setRetrySeq(prev => prev + 1)}
+              >
+                {t('atlas.delete.retryPreview')}
+              </button>
+            )}
 
           {!session.archived && onArchiveInstead && (
             <button
@@ -274,7 +371,12 @@ export function ApsisAtlasDeleteModal({
     </div>
   )
 
-  return portalDialog && typeof document !== 'undefined' && document.body
-    ? createPortal(modalNode, document.body)
-    : modalNode
+  return portalDialog && typeof document !== 'undefined' && document.body ? (
+    <>
+      <span ref={portalAnchorRef} hidden aria-hidden="true" />
+      {createPortal(modalNode, document.body)}
+    </>
+  ) : (
+    modalNode
+  )
 }

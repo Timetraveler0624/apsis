@@ -44,6 +44,26 @@
     transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
   }
 
+  /* Embedded Star Atlas floating window variant: translucent scroll veil without oversized warm haze */
+  .composerDockEmbedded {
+    padding: var(--apsis-space-2) var(--apsis-space-5) var(--apsis-space-3);
+  }
+
+  .composerDockEmbedded::before {
+    top: calc(var(--apsis-composer-seat-fade-h) * -1);
+    left: 0;
+    right: 0;
+    transform: none;
+    width: 100%;
+    background: var(--apsis-atlas-composer-veil, var(--apsis-composer-seat-veil));
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .composerDockEmbedded::after {
+    display: none;
+  }
+
   .composerWrap {
     position: relative;
     width: 100%;
@@ -298,7 +318,7 @@
     display: flex;
     flex-direction: column;
     gap: calc(var(--apsis-space-1) / 2);
-    max-width: var(--apsis-lounge-attach-chip-max-w);
+    max-width: min(var(--apsis-lounge-attach-chip-max-w), 100%);
     padding: var(--apsis-space-1) var(--apsis-space-6) var(--apsis-space-1) var(--apsis-space-2);
   }
 
@@ -380,7 +400,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    row-gap: var(--apsis-space-1);
+    column-gap: var(--apsis-space-2);
   }
 
   .leftActions {
@@ -441,5 +463,26 @@
   .attachIcon {
     width: var(--apsis-plus-icon);
     height: var(--apsis-plus-icon);
+  }
+
+  /* Compact floating panes (<= 460px / 28.75rem down to 320px): keep attach menu safe (>= 8px) and footer wrapped cleanly */
+  @container (max-width: 28.75rem) {
+    .composerDockEmbedded {
+      padding: var(--apsis-space-1) var(--apsis-space-3) var(--apsis-space-2);
+    }
+
+    .composerDockEmbedded .composerCard {
+      border-radius: var(--apsis-radius-lg);
+    }
+
+    .composerDockEmbedded .cardContent {
+      padding: var(--apsis-space-2) var(--apsis-space-3);
+      gap: var(--apsis-space-1);
+    }
+
+    .composerDockEmbedded .leftActions,
+    .composerDockEmbedded .rightActions {
+      gap: var(--apsis-space-1);
+    }
   }
 }

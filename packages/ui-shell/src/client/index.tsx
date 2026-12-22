@@ -93,6 +93,7 @@ import { isSharedGroupSessionId } from './navigation/session-model.js'
 import {
   ApsisEmbeddedConversation,
   ApsisEmbeddedConversationSlotPanel,
+  buildSessionFileAddress,
   ConnectedWingBtwBranchBadge,
   createBtwTabController,
   createRightWingController,
@@ -130,11 +131,13 @@ import {
   type MemoryPageDeepLinkTarget,
 } from './memory-page/index.js'
 import {
+  ApsisEmbeddedLounge,
   ApsisLoungePage,
   createLiveLoungeAdapter,
   createLoungeRightbarBridge,
   isLoungePanelId,
   type LoungeAdapter,
+  type LoungeCodeBlockRenderContext,
   type LoungeDeepLinkEnvelope,
   type LoungeDeepLinkTarget,
   type LoungeRightbarBridge,
@@ -250,6 +253,7 @@ interface SidebarRightControllerLike {
   toggleExpanded(): void
   commandTarget(element?: Element | null): unknown
   toggleFullscreen(target: unknown): void
+  openResource?(address: string, options?: Record<string, unknown>): void
 }
 
 interface ApsisLayoutService {
@@ -498,6 +502,7 @@ interface ConnectedShellBodyProps {
   readonly appearanceStore: ApsisAppearanceStore
   readonly onOpenLoungeRoom?: (sessionId: string) => void
   readonly onOpenLoungeCreate?: () => void
+  readonly onOpenUserPersonas?: () => void
   readonly loungeAdapter?: LoungeAdapter
   readonly loungeRightbarBridge?: LoungeRightbarBridge
   readonly onOpenSession?: (sessionId: string) => void | Promise<void>
@@ -560,6 +565,7 @@ function ConnectedApsisShellBody({
   appearanceStore,
   onOpenLoungeRoom,
   onOpenLoungeCreate,
+  onOpenUserPersonas,
   loungeAdapter,
   loungeRightbarBridge,
   onOpenSession,
@@ -1244,7 +1250,7 @@ function ConnectedApsisShellBody({
     if (!SessionProvider || typeof renderSlot !== 'function' || !hasSessionsRetain) {
       return undefined
     }
-    return (sessionId: string): ReactNode => (
+    return (sessionId: string, options?: { readonly active: boolean }): ReactNode => (
       <ApsisEmbeddedConversation
         key={sessionId}
         ctx={ctx}
@@ -1253,10 +1259,38 @@ function ConnectedApsisShellBody({
         SessionProvider={SessionProvider}
         renderConversationSlot={() => renderSlot(APSIS_ATLAS_CONVERSATION_SLOT_NAME, {})}
         hideInheritedHistory={false}
+        active={options?.active ?? true}
         t={t}
       />
     )
   }, [ctx, rootProps.SessionProvider, rootProps.renderSlot, hasSessionsRetain, t])
+
+  const renderAtlasEmbeddedLounge = useMemo(() => {
+    if (!loungeAdapter) return undefined
+    return (
+      sessionId: string,
+      options: {
+        readonly settingsOpen: boolean
+        readonly onCloseSettings: () => void
+        readonly active: boolean
+        readonly renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode
+      },
+    ): ReactNode => (
+      <ApsisEmbeddedLounge
+        key={sessionId}
+        sessionId={sessionId}
+        adapter={loungeAdapter}
+        draftStore={draftStore}
+        t={t}
+        settingsOpen={options.settingsOpen}
+        onCloseSettings={options.onCloseSettings}
+        onOpenRoom={onOpenLoungeRoom}
+        onOpenUserPersonas={onOpenUserPersonas}
+        active={options.active}
+        {...(options.renderCodeBlock ? { renderCodeBlock: options.renderCodeBlock } : {})}
+      />
+    )
+  }, [loungeAdapter, draftStore, t, onOpenLoungeRoom, onOpenUserPersonas])
 
   const atlasContent = atlasHasMounted ? (
     <ApsisStarAtlas3D
@@ -1278,6 +1312,7 @@ function ConnectedApsisShellBody({
       activityMode={atlasActivityMode}
       captureBackdropOnExpand={false}
       renderEmbeddedConversation={renderAtlasEmbeddedConversation}
+      renderEmbeddedLounge={renderAtlasEmbeddedLounge}
       onCollapseUnpinnedDrawer={handleCloseFloatingDrawer}
       onOpenSessionFocus={spatialBridge.atlasBridge.onOpenSessionFocus}
       onOpenArtifactInFocus={handleAtlasOpenArtifactInFocus}
@@ -1292,6 +1327,8 @@ function ConnectedApsisShellBody({
       loadArchivedHistory={spatialBridge.atlasBridge.loadArchivedHistory}
       previewDeleteSession={spatialBridge.atlasBridge.previewDeleteSession}
       deleteSession={spatialBridge.atlasBridge.deleteSession}
+      deleteLoungeRoom={spatialBridge.atlasBridge.deleteLoungeRoom}
+      registerLiveWindowsLayoutGetter={spatialBridge.atlasBridge.registerLiveWindowsLayoutGetter}
       draftStore={draftStore}
       t={t}
     />
@@ -2007,15 +2044,22 @@ export function apply(ctx: ClientContextLike): void {
       } catch {
         return
       }
-      if (!kind || !code.trim()) return
+      const hasInlineArtifactPayload = Boolean(kind && code.trim())
+      const fileAddress =
+        !hasInlineArtifactPayload && moon.filePath
+          ? buildSessionFileAddress(trimmed, moon.filePath)
+          : null
+      if (!hasInlineArtifactPayload && !fileAddress) return
 
-      const payload = {
-        kind,
-        lang,
-        code,
-        ...(entry?.meta ? { meta: entry.meta } : {}),
-        origin: 'chat' as const,
-      }
+      const payload = hasInlineArtifactPayload
+        ? {
+            kind: kind!,
+            lang,
+            code,
+            ...(entry?.meta ? { meta: entry.meta } : {}),
+            origin: 'chat' as const,
+          }
+        : null
 
       const scheduleAdoptedOpen = (): void => {
         if (artifactOpenSeq !== mySeq) return
@@ -2026,9 +2070,19 @@ export function apply(ctx: ClientContextLike): void {
           return mounted === trimmed || normalizeApsisSessionId(mounted) === targetNorm
         }
         const tryOpen = (): boolean => {
-          if (artifactOpenSeq !== mySeq || !artifactsControllerRef) return true
-          if (sr?.mounted && !matchesMounted()) return false
-          return artifactsControllerRef.openInCanvas(trimmed, payload)
+          if (artifactOpenSeq !== mySeq) return true
+          if (payload) {
+            if (!artifactsControllerRef) return true
+            if (sr?.mounted && !matchesMounted()) return false
+            return artifactsControllerRef.openInCanvas(trimmed, payload)
+          }
+          if (fileAddress) {
+            if (!sr || typeof sr.openResource !== 'function') return true
+            if (sr.mounted && !matchesMounted()) return false
+            sr.openResource(fileAddress)
+            return true
+          }
+          return true
         }
 
         if (tryOpen()) return
@@ -2071,6 +2125,11 @@ export function apply(ctx: ClientContextLike): void {
       }
     }
 
+    const openUserPersonasFromLounge = (): void => {
+      loungeDeepLink.clearPending()
+      openMemoryPagePanel({ kind: 'user-personas' })
+    }
+
     const ApsisRootShell = (props: RootShellProps): ReactNode => {
       const t = resolveT(props.t)
       return (
@@ -2093,6 +2152,7 @@ export function apply(ctx: ClientContextLike): void {
                 appearanceStore={appearanceStore}
                 onOpenLoungeRoom={openLoungeRoom}
                 onOpenLoungeCreate={openLoungeCreate}
+                onOpenUserPersonas={openUserPersonasFromLounge}
                 loungeAdapter={liveLoungeAdapter}
                 loungeRightbarBridge={loungeRightbarBridge}
                 onOpenSession={openHomeSession}
@@ -2244,10 +2304,6 @@ export function apply(ctx: ClientContextLike): void {
     )
 
     // Register first-class Focus-stage `'apsis-lounge'` panel inside DSH `'main'` slot
-    const openUserPersonasFromLounge = (): void => {
-      loungeDeepLink.clearPending()
-      openMemoryPagePanel({ kind: 'user-personas' })
-    }
     const ApsisLoungeMainPanel = (props: {
       readonly t?: (key: string, params?: Record<string, unknown>) => string
     }): ReactNode => (

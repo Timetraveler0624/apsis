@@ -1,5 +1,7 @@
 .wrapper {
+  container-type: inline-size;
   margin: var(--apsis-space-3) 0;
+  min-width: 0;
 }
 
 .card {
@@ -12,6 +14,7 @@
   background: var(--apsis-artifact-card-fill);
   box-shadow: var(--apsis-artifact-card-ring);
   cursor: pointer;
+  min-width: 0;
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
@@ -37,6 +40,8 @@
 
 .badge {
   flex: none;
+  flex-shrink: 0;
+  white-space: nowrap;
   padding: var(--apsis-artifact-badge-pad);
   border-radius: var(--apsis-artifact-badge-radius);
   background: var(--apsis-artifact-badge-fill);
@@ -49,7 +54,9 @@
 .titleGroup {
   display: flex;
   flex-direction: column;
+  flex: 1 1 0;
   min-width: 0;
+  gap: calc(var(--apsis-space-1) / 2);
 }
 
 .title {
@@ -60,15 +67,24 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .submeta {
   display: flex;
   align-items: center;
-  gap: var(--apsis-space-2);
+  flex-wrap: wrap;
+  row-gap: calc(var(--apsis-space-1) / 2);
+  column-gap: var(--apsis-space-2);
   color: var(--apsis-text-faint);
   font-size: var(--apsis-type-xs);
   line-height: var(--apsis-leading-ui);
+  min-width: 0;
+}
+
+.submeta > span {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .actions {
@@ -76,6 +92,7 @@
   align-items: center;
   gap: var(--apsis-space-1);
   flex: none;
+  flex-shrink: 0;
 }
 
 .previewBtn,
@@ -83,6 +100,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  white-space: nowrap;
+  flex-shrink: 0;
   height: var(--apsis-artifact-ctrl-h);
   padding: var(--apsis-artifact-ctrl-pad);
   border: 0;
@@ -127,4 +146,18 @@
 
 .sourceBody {
   margin-top: var(--apsis-space-2);
+}
+
+/* Narrow embedded / floating panes (<= 416px): stack actions cleanly onto row 2 so badge/kind/lines never break character-by-character. */
+@container (max-width: 26rem) {
+  .card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--apsis-space-2);
+  }
+
+  .actions {
+    justify-content: flex-end;
+    width: 100%;
+  }
 }

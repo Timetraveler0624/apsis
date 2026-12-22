@@ -65,10 +65,14 @@
 
   .drawerTitle {
     margin: 0;
+    min-width: 0;
     font-size: var(--apsis-type-md);
     font-weight: var(--apsis-weight-strong);
     line-height: var(--apsis-leading-tight);
     color: var(--apsis-text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .drawerHeaderActions {

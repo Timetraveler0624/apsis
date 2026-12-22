@@ -414,6 +414,46 @@ export function markInheritedBtwFlowNodes(
   return reached
 }
 
+function findEmbeddedScrollContainer(rootEl: Element | null | undefined): HTMLElement | null {
+  if (!rootEl || typeof rootEl.querySelector !== 'function') return null
+  const explicit = rootEl.querySelector('[data-chat-scroll]') as HTMLElement | null
+  if (explicit) return explicit
+  const win = rootEl.ownerDocument?.defaultView ?? (typeof window !== 'undefined' ? window : null)
+  const getStyle =
+    win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle.bind(win) : null
+  const queue: Element[] = Array.from(rootEl.children ?? [])
+  while (queue.length > 0) {
+    const current = queue.shift()
+    if (!current) continue
+    const htmlEl = current as HTMLElement
+    const inlineOverflowY = htmlEl.style?.overflowY ?? htmlEl.style?.overflow ?? ''
+    if (
+      inlineOverflowY === 'auto' ||
+      inlineOverflowY === 'scroll' ||
+      inlineOverflowY === 'overlay'
+    ) {
+      return htmlEl
+    }
+    if (getStyle) {
+      try {
+        const oy = getStyle(htmlEl)?.overflowY ?? ''
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') {
+          return htmlEl
+        }
+      } catch {
+        // Ignore computed-style failures on detached or synthetic nodes.
+      }
+    }
+    if (current.children && current.children.length > 0) {
+      for (let i = 0; i < current.children.length; i += 1) {
+        const child = current.children[i]
+        if (child) queue.push(child)
+      }
+    }
+  }
+  return null
+}
+
 export interface ApsisEmbeddedConversationProps {
   readonly ctx: ApsisServiceLookupLike
   readonly sessionId: string
@@ -425,6 +465,8 @@ export interface ApsisEmbeddedConversationProps {
   readonly hideInheritedHistory?: boolean
   /** Number of leading events inherited from parent (`branch.inheritedEventCount`); all nodes at seq <= this count are hidden when `hideInheritedHistory` is true. */
   readonly inheritedCutoffSeq?: number
+  /** False when parked inside a hidden keep-alive tab in Star Atlas floating windows. Defaults to true. */
+  readonly active?: boolean
   readonly className?: string
   readonly t?: ShellTranslate
 }
@@ -448,6 +490,7 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
   renderConversationSlot,
   hideInheritedHistory = false,
   inheritedCutoffSeq,
+  active = true,
   className,
   t: providedT,
 }: ApsisEmbeddedConversationProps): ReactNode {
@@ -650,7 +693,7 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
       }
       return
     }
-    if (!container) return
+    if (!container || !active) return
 
     syncInheritedDom()
 
@@ -665,7 +708,7 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
     return () => {
       observer.disconnect()
     }
-  }, [hideInheritedHistory, sessionId, retained, effectiveCutoffSeq, syncInheritedDom])
+  }, [hideInheritedHistory, active, sessionId, retained, effectiveCutoffSeq, syncInheritedDom])
 
   const activeReference = retained && retained.sessionId === sessionId ? retained.ref : null
   const onSessionRef = useContext(ApsisEmbeddedSessionRefContext)
@@ -677,15 +720,121 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
     }
   }, [onSessionRef, sessionId, activeReference])
 
+  // Preserve scrollTop across `active: true -> false -> true` tab switches while unmounting the
+  // embedded slot when hidden so DSH `ComposerAttachments` never keeps global `document` drag/drop
+  // listeners active for hidden 1v1 tabs (`R4-P1-01`). Retention stays alive in `sessions.retain`.
+  const prevActiveRef = useRef(active)
+  const lastScrollTopRef = useRef<{ readonly sessionId: string; readonly scrollTop: number } | null>(
+    null,
+  )
+  const pendingRestoreScrollRef = useRef<{
+    readonly sessionId: string
+    readonly scrollTop: number
+  } | null>(null)
+
+  if (prevActiveRef.current && !active) {
+    const liveScrollEl = findEmbeddedScrollContainer(rootRef.current)
+    const liveTop =
+      liveScrollEl &&
+      typeof liveScrollEl.scrollTop === 'number' &&
+      Number.isFinite(liveScrollEl.scrollTop)
+        ? liveScrollEl.scrollTop
+        : lastScrollTopRef.current?.sessionId === sessionId
+          ? lastScrollTopRef.current.scrollTop
+          : null
+    if (liveTop !== null) {
+      pendingRestoreScrollRef.current = { sessionId, scrollTop: liveTop }
+    }
+  }
+
+  useEffect(() => {
+    if (!active) return
+    const root = rootRef.current
+    if (!root || typeof root.addEventListener !== 'function') return
+    const onScroll = (ev: Event): void => {
+      const target = ev.target as HTMLElement | null
+      const scrollEl =
+        target && typeof target.scrollTop === 'number'
+          ? target
+          : findEmbeddedScrollContainer(root)
+      if (
+        scrollEl &&
+        typeof scrollEl.scrollTop === 'number' &&
+        Number.isFinite(scrollEl.scrollTop)
+      ) {
+        lastScrollTopRef.current = {
+          sessionId: sessionIdRef.current,
+          scrollTop: scrollEl.scrollTop,
+        }
+      }
+    }
+    root.addEventListener('scroll', onScroll, { passive: true, capture: true })
+    return () => {
+      root.removeEventListener('scroll', onScroll, { capture: true })
+    }
+  }, [active])
+
+  useIsomorphicLayoutEffect(() => {
+    prevActiveRef.current = active
+    if (lastScrollTopRef.current && lastScrollTopRef.current.sessionId !== sessionId) {
+      lastScrollTopRef.current = null
+    }
+    if (
+      pendingRestoreScrollRef.current &&
+      pendingRestoreScrollRef.current.sessionId !== sessionId
+    ) {
+      pendingRestoreScrollRef.current = null
+    }
+    if (!active || !activeReference) return
+    const pending = pendingRestoreScrollRef.current
+    if (!pending || pending.sessionId !== sessionId) return
+    pendingRestoreScrollRef.current = null
+
+    const root = rootRef.current
+    if (!root) return
+    const targetTop = pending.scrollTop
+    const applyRestore = (): boolean => {
+      const scrollEl = findEmbeddedScrollContainer(root)
+      if (!scrollEl) return false
+      scrollEl.scrollTop = targetTop
+      return true
+    }
+    applyRestore()
+
+    if (typeof requestAnimationFrame !== 'function') return
+    let userInteracted = false
+    let rafId: number | null = null
+    const cancelRestoreOnUserInput = (): void => {
+      userInteracted = true
+    }
+    root.addEventListener('wheel', cancelRestoreOnUserInput, { passive: true, capture: true })
+    root.addEventListener('pointerdown', cancelRestoreOnUserInput, { passive: true, capture: true })
+    rafId = requestAnimationFrame(() => {
+      rafId = null
+      if (!userInteracted) {
+        applyRestore()
+      }
+    })
+    return () => {
+      root.removeEventListener('wheel', cancelRestoreOnUserInput, { capture: true })
+      root.removeEventListener('pointerdown', cancelRestoreOnUserInput, { capture: true })
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [active, activeReference, sessionId])
+
   return (
     <div
       ref={rootRef}
       className={className ? `${styles.root} ${className}` : styles.root}
       data-apsis-embedded-chat="true"
       data-apsis-embedded-session-id={sessionId}
+      data-apsis-embedded-active={active ? 'true' : 'false'}
+      data-apsis-drop-scope={hideInheritedHistory ? 'btw' : undefined}
       data-apsis-btw-embedded={hideInheritedHistory ? 'true' : undefined}
     >
-      {activeReference ? (
+      {!active ? null : activeReference ? (
         <ApsisBtwIsolationContext.Provider value={isolationContextValue}>
           <SessionProvider session={activeReference}>{renderConversationSlot()}</SessionProvider>
         </ApsisBtwIsolationContext.Provider>

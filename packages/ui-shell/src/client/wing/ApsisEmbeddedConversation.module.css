@@ -11,6 +11,12 @@
     background: transparent;
     color: var(--apsis-text);
     position: relative;
+    /* Gentle 8px top scroll feather inside compact embedded headers so first-line prose never clips mid-glyph. */
+    --apsis-scroll-top-fade: var(--apsis-space-2);
+  }
+
+  :global([data-apsis-atlas-window]) .root {
+    --apsis-embedded-composer-veil: var(--apsis-atlas-composer-veil, var(--apsis-composer-seat-veil));
   }
 
   .root :global([data-conversation-scroll]),
@@ -18,8 +24,12 @@
     background: transparent;
   }
 
-  /* Match main-chat composer seat veil (`host-overrides.css` Rule 2a): smoothly fade out and
-     obscure scrolled transcript prose behind the translucent floating InputBar & footer telemetry. */
+  .root :global([data-content-phase='active'] [data-conversation-scroll]) {
+    padding-top: var(--apsis-space-3);
+  }
+
+  /* Match main-chat composer seat veil (`host-overrides.css` Rule 2a), blending cleanly into
+     Atlas frosted crystal-glass windows via `--apsis-atlas-composer-veil` without a dark seam. */
   .root :global([data-content-phase='active'] [data-composer-seat])::before {
     content: '';
     position: absolute;
@@ -27,7 +37,7 @@
     bottom: 0;
     left: 0;
     right: 0;
-    background: var(--apsis-composer-seat-veil);
+    background: var(--apsis-embedded-composer-veil, var(--apsis-composer-seat-veil));
     z-index: -2;
     pointer-events: none;
   }
@@ -67,6 +77,11 @@
       flex-wrap: wrap;
       row-gap: var(--apsis-space-1);
       column-gap: var(--apsis-space-2);
+    }
+
+    .root :global([data-composer-dock]:not(:empty)) {
+      gap: var(--apsis-space-2);
+      padding: var(--apsis-space-1) 0 var(--apsis-space-2);
     }
   }
 
@@ -112,5 +127,17 @@
   .retryBtn:focus-visible {
     outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
     outline-offset: var(--apsis-focus-ring-offset);
+  }
+}
+
+/* Unlayered override (beats upstream unlayered `.bOPqQW_anchor { display: flex }`):
+   Below 420px (26.25rem), hide verbose secondary turn/token/speed stats so context vial % & model picker stay legible with zero orphaned icons. */
+@container (max-width: 26.25rem) {
+  .root :global([data-composer-dock] [data-composer-stat]) {
+    display: none;
+  }
+
+  .root :global([data-composer-dock]:not(:empty)) {
+    padding: var(--apsis-space-1) 0;
   }
 }

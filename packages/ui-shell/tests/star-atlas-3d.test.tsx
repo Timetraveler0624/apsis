@@ -1276,11 +1276,11 @@ describe('Step 5D Star Atlas 3D — floating window layout & toggleable Tile <->
     expect({ x: win2k.x, y: win2k.y, w: win2k.w, h: win2k.h }).toEqual(target2k)
     expect(win2k.w / vp2k.width).toBeGreaterThanOrEqual(0.28)
     expect(win2k.w / vp2k.width).toBeLessThanOrEqual(0.32)
-    expect(win2k.h / vp2k.height).toBeGreaterThanOrEqual(0.86)
-    expect(win2k.h / vp2k.height).toBeLessThanOrEqual(0.92)
+    expect(win2k.h).toBeLessThanOrEqual(920)
+    expect(win2k.h).toBeGreaterThanOrEqual(720)
     expect(vp2k.width - (win2k.x + win2k.w)).toBe(16)
     expect(win2k.y).toBe(66)
-    expect(vp2k.height - (win2k.y + win2k.h)).toBeGreaterThanOrEqual(52)
+    expect(vp2k.height - (win2k.y + win2k.h)).toBeGreaterThanOrEqual(64)
     // Idempotent under clampWindowGeometry (no jump on focus/restore)
     const clamped2k = clampWindowGeometry(win2k, vp2k)
     expect({ x: clamped2k.x, y: clamped2k.y, w: clamped2k.w, h: clamped2k.h }).toEqual(target2k)
@@ -1303,9 +1303,10 @@ describe('Step 5D Star Atlas 3D — floating window layout & toggleable Tile <->
       const g = computeDefaultAtlasWindowGeometry(0, vp, { alignRight: true })
       expect(g.w / vp.width).toBeGreaterThanOrEqual(0.28)
       expect(g.w / vp.width).toBeLessThanOrEqual(0.32)
-      expect(g.h / vp.height).toBeGreaterThanOrEqual(0.84)
+      expect(g.h).toBeLessThanOrEqual(920)
+      expect(g.h).toBeGreaterThanOrEqual(Math.min(920, Math.round(vp.height * 0.82)))
       expect(g.x + g.w).toBe(vp.width - 16)
-      expect(g.y + g.h).toBeLessThanOrEqual(vp.height - 52)
+      expect(g.y + g.h).toBeLessThanOrEqual(vp.height - 64)
     }
 
     // 4. Narrow viewport with pinned left drawer gracefully keeps planet cosmos clear
@@ -1319,7 +1320,7 @@ describe('Step 5D Star Atlas 3D — floating window layout & toggleable Tile <->
     const vp4k = { width: 3840, height: 2160, leftInsetPx: 82 }
     const g4k = computeDefaultAtlasWindowGeometry(0, vp4k, { alignRight: true })
     expect(g4k.w).toBeLessThanOrEqual(840)
-    expect(g4k.h).toBeLessThanOrEqual(1440)
+    expect(g4k.h).toBeLessThanOrEqual(920)
     expect(g4k.x + g4k.w).toBe(vp4k.width - 16)
   })
 })
@@ -1932,7 +1933,7 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
     }
   })
 
-  it('P1-3 & P1-5: hides live moon actions when session becomes archived and hides permanent delete for archived Lounge rooms', async () => {
+  it('P1-3 & UX-6: hides live moon actions when archived and exposes permanent delete for archived Lounge rooms when wired', async () => {
     const moon: AtlasMoonItem = {
       id: 'm-art',
       sessionId: 's-1',
@@ -1989,7 +1990,11 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
         }),
       )
     })
-    expect(dom!.container.textContent).toContain('在右侧画布打开预览')
+    expect(
+      dom!.container
+        .querySelector('[data-atlas-inspector-act="open-focus"]')
+        ?.getAttribute('aria-label'),
+    ).toBe('在右侧画布打开预览')
     expect(dom!.container.textContent).toContain('打开所属会话浮窗')
 
     // Re-render once archived -> live canvas/window actions are hidden
@@ -2007,10 +2012,10 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
         }),
       )
     })
-    expect(dom!.container.textContent).not.toContain('在右侧画布打开预览')
+    expect(dom!.container.querySelector('[data-atlas-inspector-act="open-focus"]')).toBeNull()
     expect(dom!.container.textContent).not.toContain('打开所属会话浮窗')
 
-    // Archived Lounge room inspector hides single-agent permanent delete button
+    // Archived Lounge room inspector exposes permanent delete when onRequestDeleteSession is provided (UX-6 unified delete parity)
     await act(async () => {
       root!.render(
         createElement(ApsisAtlasInspector, {
@@ -2021,6 +2026,24 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
           onOpenSessionWindow: vi.fn(),
           onRestoreArchived: vi.fn(),
           onRequestDeleteSession: vi.fn(),
+          onClose: vi.fn(),
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    expect(dom!.container.textContent).toContain('永久删除')
+    expect(dom!.container.textContent).toContain('还原回原星系')
+
+    // When onRequestDeleteSession is omitted, delete button stays hidden
+    await act(async () => {
+      root!.render(
+        createElement(ApsisAtlasInspector, {
+          inspector: { kind: 'archive', sessionId: 'grp-1' },
+          session: { ...baseSession, id: 'grp-1', archived: true, isGroup: true },
+          drawerPinned: false,
+          onSelectClusterItem: vi.fn(),
+          onOpenSessionWindow: vi.fn(),
+          onRestoreArchived: vi.fn(),
           onClose: vi.fn(),
           t: createShellTranslator('zh'),
         }),
@@ -2331,13 +2354,14 @@ describe('Step 5D Star Atlas 3D — Codex P2 pure logic regression checks', () =
       expect(w.y + w.h).toBeLessThanOrEqual(narrowPinnedViewport.height)
     }
 
-    // Minimize s-2 while tiled, then Restore -> s-2 stays minimized AND recovers pre-tile coordinates
+    // Minimize s-2 while tiled, then Restore -> s-2 stays minimized AND recovers clamped pre-tile coordinates
     const minimizedWhileTiled = minimizeAtlasWindow(tiled.state, 's-2')
     const restored = toggleTileAtlasWindows(minimizedWhileTiled, narrowPinnedViewport)
     expect(restored.action).toBe('restored')
     const restoredS2 = restored.state.windows.find(w => w.sessionId === 's-2')!
     expect(restoredS2.minimized).toBe(true)
-    expect(restoredS2.x).toBe(origS2.x)
+    expect(restoredS2.x).toBeGreaterThanOrEqual(narrowPinnedViewport.leftInsetPx)
+    expect(restoredS2.x + restoredS2.w).toBeLessThanOrEqual(narrowPinnedViewport.width)
     expect(restoredS2.y).toBe(origS2.y)
     expect(restoredS2.w).toBe(origS2.w)
     expect(restoredS2.h).toBe(origS2.h)
@@ -2682,17 +2706,25 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     // All 8 resize handles present
     expect(dom!.container.querySelectorAll('[data-atlas-inspector-resize]').length).toBe(8)
 
-    // External HTTPS defaults to off, toggles on per-artifact
+    // External HTTPS defaults to off inside the `···` More popover, toggles on per-artifact
+    const openMorePopover = async () => {
+      await act(async () => {
+        dom!.container.querySelector('[data-atlas-inspector-more-toggle="true"]')!.click()
+      })
+    }
+    await openMorePopover()
     const extBtn = dom!.container.querySelector('[data-atlas-inspector-external]')!
     expect(extBtn.getAttribute('data-atlas-inspector-external')).toBe('off')
     await act(async () => {
       extBtn.click()
     })
+    await openMorePopover()
     expect(
       dom!.container
         .querySelector('[data-atlas-inspector-external]')
         ?.getAttribute('data-atlas-inspector-external'),
     ).toBe('on')
+    await openMorePopover()
 
     // Toggle Preview -> Source view
     await act(async () => {
@@ -4548,23 +4580,26 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       globalThis.requestAnimationFrame = origRaf
     }
 
-    // CSS contract: opaque Atlas panels carry zero wasted backdrop-filter; message rows use content-visibility
+    // UX-6 §8.5 CSS contract: crystal-glass HUD/popovers use @supports backdrop-filter + solid fallbacks; message rows keep content-visibility
     const floatWinCss = readFileSync(
       new URL('../src/client/atlas/ApsisAtlasFloatingWindow.module.css', import.meta.url),
-      'utf8',
-    )
-    const inspectorCss = readFileSync(
-      new URL('../src/client/atlas/ApsisAtlasInspector.module.css', import.meta.url),
       'utf8',
     )
     const atlasCss = readFileSync(
       new URL('../src/client/atlas/ApsisStarAtlas3D.module.css', import.meta.url),
       'utf8',
     )
-    expect(floatWinCss).not.toContain('backdrop-filter')
     expect(floatWinCss).toContain('content-visibility: auto')
-    expect(inspectorCss).not.toContain('backdrop-filter')
-    expect(atlasCss).not.toContain('--apsis-atlas-popover-filter')
+    expect(atlasCss).toContain('var(--apsis-atlas-win-fill-solid)')
+    expect(atlasCss).toContain('var(--apsis-atlas-win-fill)')
+    expect(atlasCss).toContain('var(--apsis-atlas-popover-fill-solid)')
+    expect(atlasCss).toContain('var(--apsis-atlas-popover-fill)')
+    expect(atlasCss).toContain('-webkit-backdrop-filter: var(--apsis-atlas-win-filter)')
+    expect(atlasCss).toContain('backdrop-filter: var(--apsis-atlas-win-filter)')
+    expect(atlasCss).toContain('-webkit-backdrop-filter: var(--apsis-atlas-popover-filter)')
+    expect(atlasCss).toContain('backdrop-filter: var(--apsis-atlas-popover-filter)')
+    expect(atlasCss).toContain('@supports (backdrop-filter: blur(0))')
+    expect(atlasCss).not.toContain('.btHint')
   })
 
   it('Step 6/6: renders GFM tables, collapses grouped multi-step reasoning/tool process, and turns SVG/HTML fences into clickable Artifact cards', async () => {
@@ -6883,7 +6918,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
         renderEmbeddedConversation: embeddedRenderer,
       }),
     )
-    expect(embeddedRenderer).toHaveBeenCalledWith('sess-emb-1')
+    expect(embeddedRenderer).toHaveBeenCalledWith('sess-emb-1', { active: true })
     expect(singleHtml).toContain('data-atlas-embedded-body="true"')
     expect(singleHtml).toContain('Embedded:sess-emb-1')
     expect(singleHtml).toContain('data-atlas-win-moons="true"')
@@ -6912,5 +6947,1192 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(embeddedRenderer).not.toHaveBeenCalled()
     expect(archivedHtml).not.toContain('data-atlas-embedded-body="true"')
     expect(archivedHtml).toContain('data-atlas-win-body="true"')
+  })
+
+  it('UX-6 Phase B (Part 2): crystal-glass HUD, keyboard shortcuts/guards, search Enter/clear/count, outside-click winMgr, Kuiper gating, empty hints, live getter & Lounge delete modal', async () => {
+    const atlasCss = readFileSync(
+      new URL('../src/client/atlas/ApsisStarAtlas3D.module.css', import.meta.url),
+      'utf8',
+    )
+    const atlasTsx = readFileSync(
+      new URL('../src/client/atlas/ApsisStarAtlas3D.tsx', import.meta.url),
+      'utf8',
+    )
+
+    // 1. CSS & source contracts: responsive single-row HUD, scrollable miniDock, top-center toast,
+    //    custom search cancel hiding, >=24px hit targets, deleted .btHint, protectedFromDelete preserved in tick()
+    expect(atlasCss).toContain('::-webkit-search-cancel-button')
+    expect(atlasCss).toContain('overflow-x: auto;')
+    expect(atlasCss).toContain('z-index: var(--apsis-z-toast);')
+    expect(atlasCss).toContain('height: var(--apsis-atlas-win-btn);')
+    expect(atlasCss).toContain('min-height: var(--apsis-atlas-win-btn);')
+    expect(atlasCss).toContain('min-height: var(--apsis-atlas-ctrl-h);')
+    expect(atlasCss).not.toContain('.btHint')
+    expect(atlasTsx).not.toContain('css.btHint')
+    expect(atlasTsx).toContain('protectedFromDelete: isProt')
+    expect(atlasTsx).toContain('readLiveAtlasCanvasTheme(stageRef.current)')
+
+    // 2. Bilingual copy hygiene checks (no compound `与` labels, no `1v1 会话`, no stale `黑洞视界` / `客厅管理页`)
+    expect(APSIS_SHELL_ZH['atlas.telemetry.planetView']).toBe('行星轨道')
+    expect(APSIS_SHELL_EN['atlas.telemetry.planetView']).toBe('Planet orbit')
+    expect(APSIS_SHELL_ZH['atlas.delete.title']).toBe('确认永久删除此会话')
+    expect(APSIS_SHELL_ZH['atlas.delete.descSuffix']).not.toContain('黑洞视界')
+    expect(APSIS_SHELL_ZH['atlas.delete.descSuffix']).toContain('独占记忆')
+    expect(APSIS_SHELL_ZH['atlas.delete.groupUnsupported']).not.toContain('客厅管理页')
+    expect(APSIS_SHELL_EN['atlas.delete.groupUnsupported']).not.toContain('manage them in Lounge')
+    expect(APSIS_SHELL_ZH['atlas.portal.partnerReleaseArchive']).toContain('单聊会话')
+    expect(APSIS_SHELL_ZH['atlas.portal.partnerReleaseArchive']).not.toContain('1v1')
+    expect(APSIS_SHELL_ZH['atlas.portal.partnerReleaseDelete']).toContain('单聊会话')
+    expect(APSIS_SHELL_ZH['atlas.portal.partnerReleaseDelete']).not.toContain('1v1')
+    expect(APSIS_SHELL_ZH['atlas.system.dailySpaceDesc']).not.toContain('与')
+    expect(APSIS_SHELL_ZH['atlas.search.matches']).toContain('{count}')
+    expect(APSIS_SHELL_ZH['atlas.search.noMatches']).toBe('无匹配')
+    expect(APSIS_SHELL_EN['atlas.search.noMatches']).toBe('No matches')
+    expect(APSIS_SHELL_ZH['atlas.empty.system'].length).toBeGreaterThan(0)
+    expect(APSIS_SHELL_ZH['atlas.empty.blackHole'].length).toBeGreaterThan(0)
+
+    // 3. Mount interactive stage with 26 sessions in Alpha (Kuiper), 0 in Beta (empty), 0 archived initially
+    const now = Date.now()
+    const characters = [
+      makeCharacter('agent-alpha', 'Alpha', '#88C0D0'),
+      makeCharacter('agent-beta', 'Beta', '#C8A882'),
+    ]
+    const sessions: NavigationSessionItem[] = Array.from({ length: 26 }, (_, i) =>
+      makeSession(`s-k-${i}`, {
+        title: i === 0 ? 'Nebula Search Target' : `Alpha Session ${i}`,
+        agentId: 'agent-alpha',
+        updatedAt: now - i * 60_000,
+      }),
+    )
+    const groupChatSnapshot = {
+      indexReady: true,
+      groups: [
+        {
+          sessionId: 'grp-lounge-arch',
+          title: 'Archived Lounge Room',
+          topic: 'Old room',
+          memberAgentIds: ['agent-alpha'],
+          updatedAt: now - 120_000,
+        } as never,
+      ],
+    }
+
+    let registeredGetter: (() => unknown) | null = null
+    const registerLiveWindowsLayoutGetter = vi.fn((getter: (() => unknown) | null) => {
+      registeredGetter = getter
+    })
+    const deleteLoungeRoom = vi.fn().mockResolvedValue(undefined)
+    const loadArchivedHistory = vi.fn().mockResolvedValue({ messages: [], hasMore: false })
+    const t = createShellTranslator('zh')
+
+    const renderAtlas = async (opts?: {
+      readonly navCmd?: AtlasNavigationCommand | null
+      readonly archivedIds?: ReadonlySet<string>
+      readonly includeLounge?: boolean
+    }) => {
+      await act(async () => {
+        root!.render(
+          createElement(ApsisStarAtlas3D, {
+            sessions,
+            characters,
+            archivedSessionIds: opts?.archivedIds,
+            groupChatSnapshot: opts?.includeLounge ? groupChatSnapshot : { indexReady: true, groups: [] },
+            navigationCommand: opts?.navCmd ?? null,
+            registerLiveWindowsLayoutGetter: registerLiveWindowsLayoutGetter as never,
+            deleteLoungeRoom,
+            loadArchivedHistory,
+            t,
+          }),
+        )
+      })
+    }
+
+    await renderAtlas()
+    const atlasRoot = dom!.container.querySelector('[data-apsis-star-atlas="true"]')!
+    expect(atlasRoot).not.toBeNull()
+
+    // User sign-off: ALL four bottom controls remain present (star style, scale chip, gesture hint)
+    expect(dom!.container.querySelector('[data-atlas-star-style-switch="true"]')).not.toBeNull()
+    expect(dom!.container.textContent).toContain('388 ly')
+    expect(dom!.container.textContent).toContain(APSIS_SHELL_ZH['atlas.gesture.hint'])
+
+    // Live window layout getter registered synchronously
+    expect(registerLiveWindowsLayoutGetter).toHaveBeenCalled()
+    expect(typeof registeredGetter).toBe('function')
+
+    // Kuiper depth slider hidden in Galaxy tier even though Alpha has 26 (>24) sessions
+    expect(dom!.container.querySelector('[data-atlas-kuiper-slider="true"]')).toBeNull()
+
+    // Fly into Alpha system -> Kuiper slider appears; no empty hint
+    await renderAtlas({ navCmd: { seq: 1, kind: 'fly-system', targetId: 'agent-alpha' } })
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('system')
+    expect(dom!.container.querySelector('[data-atlas-kuiper-slider="true"]')).not.toBeNull()
+    expect(dom!.container.querySelector('[data-atlas-empty-hint]')).toBeNull()
+
+    // Fly into empty Beta system -> Kuiper slider hides & quiet empty-system micro-caption appears
+    await renderAtlas({ navCmd: { seq: 2, kind: 'fly-system', targetId: 'agent-beta' } })
+    expect(dom!.container.querySelector('[data-atlas-kuiper-slider="true"]')).toBeNull()
+    const emptySysHint = dom!.container.querySelector('[data-atlas-empty-hint="system"]')
+    expect(emptySysHint).not.toBeNull()
+    expect(emptySysHint?.textContent).toBe(APSIS_SHELL_ZH['atlas.empty.system'])
+
+    // Fly into empty Black Hole -> quiet empty-blackhole micro-caption appears
+    await renderAtlas({ navCmd: { seq: 3, kind: 'fly-blackhole' } })
+    const emptyBhHint = dom!.container.querySelector('[data-atlas-empty-hint="blackhole"]')
+    expect(emptyBhHint).not.toBeNull()
+    expect(emptyBhHint?.textContent).toBe(APSIS_SHELL_ZH['atlas.empty.blackHole'])
+
+    // 4. Keyboard shortcuts: Ctrl+0 and Ctrl+R are IGNORED; non-modal [role="dialog"] does NOT block;
+    //    active [aria-modal="true"] DOES block; unmodified R resets to galaxy!
+    const winView = dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: '0' }), {
+          ctrlKey: true,
+          target: dom!.doc.body,
+        }),
+      )
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'r' }), {
+          ctrlKey: true,
+          target: dom!.doc.body,
+        }),
+      )
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'r' }), {
+          isComposing: true,
+          target: dom!.doc.body,
+        }),
+      )
+      const selectEl = dom!.doc.createElement('select')
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'r' }), {
+          target: selectEl,
+        }),
+      )
+    })
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('system')
+
+    const modalEl = dom!.doc.createElement('div')
+    modalEl.setAttribute('aria-modal', 'true')
+    dom!.doc.body.appendChild(modalEl)
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'r' }), {
+          target: dom!.doc.body,
+        }),
+      )
+    })
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('system')
+    modalEl.remove()
+
+    const nonModalPopover = dom!.doc.createElement('div')
+    nonModalPopover.setAttribute('role', 'dialog')
+    dom!.doc.body.appendChild(nonModalPopover)
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'r' }), {
+          target: dom!.doc.body,
+        }),
+      )
+    })
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('galaxy')
+    nonModalPopover.remove()
+
+    // 5. Search UX: live match count, zero-match badge, custom clear button, and Enter jumps to matched planet
+    const searchInput = dom!.container.querySelector('[data-atlas-search="true"]') as unknown as {
+      value: string
+      focus(): void
+      _valueTracker?: { setValue(v: string): void }
+      emitPropertyChange(prop: string): void
+      dispatchEvent(e: FakeEvent): boolean
+    }
+    expect(searchInput).not.toBeNull()
+    const triggerSearchInput = async (val: string) => {
+      await act(async () => {
+        searchInput.focus()
+        const prev = searchInput.value
+        const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(searchInput), 'value')
+        if (desc?.set) desc.set.call(searchInput, val)
+        else searchInput.value = val
+        searchInput._valueTracker?.setValue(prev)
+        searchInput.emitPropertyChange('value')
+        searchInput.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
+        searchInput.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+      })
+    }
+
+    await triggerSearchInput('zzzz-no-match')
+    expect(dom!.container.querySelector('[data-atlas-search-empty="true"]')?.textContent).toBe('无匹配')
+    expect(dom!.container.querySelector('[data-atlas-search-clear="true"]')).not.toBeNull()
+
+    await triggerSearchInput('Nebula Search Target')
+    expect(dom!.container.querySelector('[data-atlas-search-count="1"]')?.textContent).toBe('1 项')
+
+    await act(async () => {
+      searchInput.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }), {
+          nativeEvent: { isComposing: false },
+          keyCode: 13,
+        }),
+      )
+    })
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('planet')
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-k-0"]')).not.toBeNull()
+
+    // Live getter synchronously sees the opened floating window
+    const liveLayout = registeredGetter?.() as { windows?: readonly { sessionId: string }[] } | null
+    expect(liveLayout?.windows?.some(w => w.sessionId === 's-k-0')).toBe(true)
+
+    // Custom × button clears search query cleanly
+    const clearBtn = dom!.container.querySelector('[data-atlas-search-clear="true"]') as unknown as {
+      click(): void
+    }
+    await act(async () => {
+      clearBtn.click()
+    })
+    expect(searchInput.value).toBe('')
+    expect(dom!.container.querySelector('[data-atlas-search-clear="true"]')).toBeNull()
+
+    // 6. Alt+T keyboard shortcut toggles tile <-> restore cleanly
+    expect(atlasRoot.getAttribute('data-atlas-tiled')).toBe('false')
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 't' }), {
+          altKey: true,
+          code: 'KeyT',
+          target: dom!.doc.body,
+        }),
+      )
+    })
+    expect(atlasRoot.getAttribute('data-atlas-tiled')).toBe('true')
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 't' }), {
+          altKey: true,
+          code: 'KeyT',
+          target: dom!.doc.body,
+        }),
+      )
+    })
+    expect(atlasRoot.getAttribute('data-atlas-tiled')).toBe('false')
+
+    // 7. Window Manager counts VISIBLE windows (!w.minimized) and closes on document outside pointerdown
+    const winMgrBtn = dom!.container.querySelector('[data-atlas-win-mgr="true"]') as unknown as {
+      click(): void
+    }
+    expect(dom!.container.querySelector('[data-atlas-win-count="1"]')?.textContent).toBe('1')
+    await act(async () => {
+      ;(dom!.container.querySelector('[data-atlas-win-act="minimize"]') as unknown as {
+        click(): void
+      }).click()
+    })
+    // 1 minimized window -> visible count is 0 (never inflated against ATLAS_MAX_OPEN_WINDOWS)
+    expect(dom!.container.querySelector('[data-atlas-win-count="0"]')?.textContent).toBe('0')
+    await act(async () => {
+      winMgrBtn.click()
+    })
+    const winMgrMenu = dom!.container.querySelector('[data-atlas-win-mgr-menu="true"]')
+    expect(winMgrMenu).not.toBeNull()
+    expect(winMgrMenu?.textContent).toContain('0 / 6')
+
+    // Outside pointerdown closes winMgrOpen cleanly
+    await act(async () => {
+      dom!.doc.body.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+    })
+    expect(dom!.container.querySelector('[data-atlas-win-mgr-menu="true"]')).toBeNull()
+
+    // 8. Archived Lounge planet opens Archive Inspector -> layered Escape closes winMgr -> inspector -> tier,
+    //    AND clicking Delete opens ApsisAtlasDeleteModal (no stale groupUnsupported block!) & calls deleteLoungeRoom
+    await renderAtlas({
+      includeLounge: true,
+      archivedIds: new Set(['grp-lounge-arch']),
+      navCmd: { seq: 4, kind: 'fly-planet', targetId: 'grp-lounge-arch' },
+    })
+    expect(dom!.container.querySelector('[data-apsis-atlas-inspector="archive"]')).not.toBeNull()
+
+    // Open winMgr while archive inspector is open -> 1st Escape closes winMgr, 2nd Escape closes archive inspector!
+    await act(async () => {
+      winMgrBtn.click()
+    })
+    expect(dom!.container.querySelector('[data-atlas-win-mgr-menu="true"]')).not.toBeNull()
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' }), {
+          target: dom!.doc.body,
+        }),
+      )
+    })
+    expect(dom!.container.querySelector('[data-atlas-win-mgr-menu="true"]')).toBeNull()
+    expect(dom!.container.querySelector('[data-apsis-atlas-inspector="archive"]')).not.toBeNull()
+
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' }), {
+          target: dom!.doc.body,
+        }),
+      )
+    })
+    expect(dom!.container.querySelector('[data-apsis-atlas-inspector]')).toBeNull()
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('planet')
+
+    // Re-open archive inspector on Lounge room & click Delete -> Delete Modal opens & calls deleteLoungeRoom
+    await renderAtlas({
+      includeLounge: true,
+      archivedIds: new Set(['grp-lounge-arch']),
+      navCmd: { seq: 5, kind: 'fly-planet', targetId: 'grp-lounge-arch' },
+    })
+    const archiveInsp = dom!.container.querySelector('[data-apsis-atlas-inspector="archive"]')!
+    expect(archiveInsp).not.toBeNull()
+    const inspDeleteBtn = archiveInsp
+      .querySelectorAll('button')
+      .find(btn => btn.textContent.includes('永久删除'))
+    expect(inspDeleteBtn).toBeDefined()
+    await act(async () => {
+      inspDeleteBtn!.click()
+    })
+    const deleteModal = dom!.doc.querySelector('[data-apsis-atlas-delete-modal="true"]')
+    expect(deleteModal).not.toBeNull()
+    const confirmBtn = deleteModal!.querySelector('[data-atlas-delete-confirm="true"]') as unknown as {
+      click(): void
+    }
+    await act(async () => {
+      confirmBtn.click()
+    })
+    expect(deleteLoungeRoom).toHaveBeenCalledWith('grp-lounge-arch')
+    expect(atlasTsx).toContain('deleteLoungeRoom={deleteLoungeRoom}')
+    expect(atlasTsx).not.toContain("t('atlas.delete.groupUnsupported')")
+
+    // Unmount cleans up live window layout getter cleanly (`null`)
+    await act(async () => {
+      root!.unmount()
+    })
+    root = null
+    expect(registeredGetter).toBeNull()
+  })
+
+  it('UX-6 Round 1 fixes: spotlight-safe clear labels (P1-1), sanitized hydrated previews (P1-2), live deleteTargetId (P1-01), per-tab isTabReady (P2-03), Escape drag priority (P2-06), NW Inspector clamp (P2-08), unified Z-rebase (P2-09), deferred Lounge fly (P2-10), and deduplicated Black Hole search count (P2-12)', async () => {
+    const atlasCss = readFileSync(
+      new URL('../src/client/atlas/ApsisStarAtlas3D.module.css', import.meta.url),
+      'utf8',
+    )
+    const atlasTsx = readFileSync(
+      new URL('../src/client/atlas/ApsisStarAtlas3D.tsx', import.meta.url),
+      'utf8',
+    )
+
+    // Live P1-1: Zero "搜索" / "search" substring in clear-filter button keys (prevents dsh-spotlight hijack)
+    for (const key of [
+      'atlas.search.clear',
+      'drawer.search.clear',
+      'settings.nav.searchClear',
+      'memoryPage.memories.clearSearch',
+    ] as const) {
+      expect(APSIS_SHELL_ZH[key]).not.toContain('搜索')
+      expect(APSIS_SHELL_EN[key].toLowerCase()).not.toContain('search')
+    }
+    expect(APSIS_SHELL_ZH['atlas.search.clear']).toBe('清空筛选')
+    expect(APSIS_SHELL_EN['atlas.search.clear']).toBe('Clear filter')
+
+    // Live P2: Wide-viewport media query docks .softToast cleanly in .hudTop row so it clears tiled windows
+    expect(atlasCss).toContain('@media (min-width: 74rem)')
+    expect(atlasCss).toContain('top: calc(var(--apsis-atlas-hud-top) + var(--apsis-space-1));')
+
+    // Live P1-2: Hydrated previews run through sanitizeAtlasPreviewText in both handler and overlay
+    expect(atlasTsx).toContain('sanitizeAtlasPreviewText(preview)')
+    expect(atlasTsx).toContain('sanitizeAtlasPreviewText(rawHydratedPreview)')
+
+    const now = Date.now()
+    const characters = [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')]
+    const baseSessions: NavigationSessionItem[] = [
+      makeSession('s-1', { title: 'Alpha One', agentId: 'agent-alpha', updatedAt: now - 60_000 }),
+      makeSession('s-2', { title: 'Alpha Two', agentId: 'agent-alpha', updatedAt: now - 120_000 }),
+      makeSession('s-arch', {
+        title: 'Archived Alpha',
+        agentId: 'agent-alpha',
+        archived: true,
+        updatedAt: now - 300_000,
+      }),
+    ]
+    const t = createShellTranslator('zh')
+    const winView = dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }
+    const loadArchivedHistory = vi.fn().mockResolvedValue({ messages: [], hasMore: false })
+
+    // P2-10: Deferred fly-system(ATLAS_LOUNGE_SYSTEM_ID) while groupChatReady === false
+    const deferredCmd: AtlasNavigationCommand = {
+      seq: 1,
+      kind: 'fly-system',
+      targetId: ATLAS_LOUNGE_SYSTEM_ID,
+    }
+    await act(async () => {
+      root!.render(
+        createElement(ApsisStarAtlas3D, {
+          sessions: baseSessions,
+          characters,
+          catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: false },
+          groupChatSnapshot: null,
+          navigationCommand: deferredCmd,
+          loadArchivedHistory,
+          t,
+        }),
+      )
+    })
+    const atlasRoot = dom!.container.querySelector('[data-apsis-star-atlas="true"]')!
+    // Held pending while groupChatReady === false
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('galaxy')
+
+    const liveGroupSnapshot = {
+      indexReady: true,
+      persistenceConnected: true,
+      groups: [
+        {
+          sessionId: 'grp-live',
+          title: 'Active Lounge',
+          topic: 'Discussion',
+          memberAgentIds: ['agent-alpha'],
+          updatedAt: now - 30_000,
+        } as never,
+        {
+          sessionId: 'grp-arch-live',
+          title: 'Archived Lounge Busy Test',
+          topic: 'Old room',
+          memberAgentIds: ['agent-alpha'],
+          updatedAt: now - 90_000,
+        } as never,
+      ],
+    }
+
+    // Once groupChatReady flips true with the Lounge room, the pending command executes automatically!
+    const origRaf = globalThis.requestAnimationFrame
+    const origCancelRaf = globalThis.cancelAnimationFrame
+    const rafQueue: FrameRequestCallback[] = []
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame
+    try {
+      await act(async () => {
+        root!.render(
+          createElement(ApsisStarAtlas3D, {
+            sessions: baseSessions,
+            characters,
+            archivedSessionIds: new Set(['grp-arch-live']),
+            catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: true },
+            groupChatSnapshot: liveGroupSnapshot,
+            navigationCommand: deferredCmd,
+            loadArchivedHistory,
+            t,
+          }),
+        )
+      })
+      // Flush one animation frame generation cleanly (avoids infinite rAF recursion)
+      await act(async () => {
+        const batch = rafQueue.splice(0, rafQueue.length)
+        for (const cb of batch) cb(16)
+      })
+    } finally {
+      globalThis.requestAnimationFrame = origRaf
+      globalThis.cancelAnimationFrame = origCancelRaf
+    }
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('system')
+    expect(dom!.container.querySelector('[data-atlas-crumb="system"]')?.textContent).toContain('客厅')
+
+    // P2-12: Searching "归档黑洞" reports exact count 1 (never double-counted as 2!)
+    const searchInput = dom!.container.querySelector('[data-atlas-search="true"]') as unknown as {
+      value: string
+      focus(): void
+      _valueTracker?: { setValue(v: string): void }
+      emitPropertyChange(prop: string): void
+      dispatchEvent(e: FakeEvent): boolean
+    }
+    await act(async () => {
+      searchInput.focus()
+      const prev = searchInput.value
+      const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(searchInput), 'value')
+      if (desc?.set) desc.set.call(searchInput, '归档黑洞')
+      else searchInput.value = '归档黑洞'
+      searchInput._valueTracker?.setValue(prev)
+      searchInput.emitPropertyChange('value')
+      searchInput.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
+      searchInput.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+    })
+    expect(dom!.container.querySelector('[data-atlas-search-count="1"]')?.textContent).toBe('1 项')
+    expect(
+      dom!.container.querySelector('[data-atlas-search-clear="true"]')?.getAttribute('aria-label'),
+    ).toBe('清空筛选')
+
+    // P2-06: Escape during active floating window drag cancels drag WITHOUT stepping back Atlas tier!
+    await act(async () => {
+      root!.render(
+        createElement(ApsisStarAtlas3D, {
+          sessions: baseSessions,
+          characters,
+          archivedSessionIds: new Set(['grp-arch-live']),
+          catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: true },
+          groupChatSnapshot: liveGroupSnapshot,
+          navigationCommand: { seq: 2, kind: 'fly-planet', targetId: 's-1', openWindow: true },
+          loadArchivedHistory,
+          t,
+        }),
+      )
+    })
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('planet')
+    const win1El = dom!.container.querySelector('[data-apsis-atlas-window="s-1"]')!
+    const win1Head = win1El.querySelector('[data-atlas-window-head]')!
+    await act(async () => {
+      win1Head.dispatchEvent(
+        Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+          button: 0,
+          pointerId: 41,
+          clientX: 400,
+          clientY: 86,
+        }),
+      )
+    })
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('pointermove', { bubbles: true, cancelable: true }), {
+          pointerId: 41,
+          buttons: 1,
+          clientX: 460,
+          clientY: 140,
+        }),
+      )
+    })
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' }), {
+          target: dom!.doc.body,
+        }),
+      )
+    })
+    // Tier stays 'planet' — Escape cancelled the drag instead of stepping back to 'system'!
+    expect(atlasRoot.getAttribute('data-atlas-tier')).toBe('planet')
+
+    // P2-08: Inspector NW resize clamped against left/top edges preserves bottom-right anchor (zero drift)
+    await act(async () => {
+      root!.render(
+        createElement(ApsisStarAtlas3D, {
+          sessions: baseSessions,
+          characters,
+          archivedSessionIds: new Set(['grp-arch-live']),
+          catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: true },
+          groupChatSnapshot: liveGroupSnapshot,
+          navigationCommand: { seq: 3, kind: 'fly-planet', targetId: 's-arch' },
+          loadArchivedHistory,
+          t,
+        }),
+      )
+    })
+    const inspEl = dom!.container.querySelector('[data-apsis-atlas-inspector="archive"]')!
+    expect(inspEl).not.toBeNull()
+    const x0 = Number.parseFloat(String(inspEl.style.left ?? '0'))
+    const y0 = Number.parseFloat(String(inspEl.style.top ?? '0'))
+    const w0 = Number.parseFloat(String(inspEl.style.width ?? '0'))
+    const h0 = Number.parseFloat(String(inspEl.style.height ?? '0'))
+    const right0 = x0 + w0
+    const bottom0 = y0 + h0
+    const nwHandle = inspEl.querySelector('[data-atlas-inspector-resize="nw"]')!
+    await act(async () => {
+      nwHandle.dispatchEvent(
+        Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+          button: 0,
+          pointerId: 51,
+          clientX: x0,
+          clientY: y0,
+        }),
+      )
+    })
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('pointermove', { bubbles: true, cancelable: true }), {
+          pointerId: 51,
+          buttons: 1,
+          clientX: x0 - 900,
+          clientY: y0 - 900,
+        }),
+      )
+    })
+    await act(async () => {
+      winView.dispatchEvent(
+        Object.assign(createFakeEvent('pointerup', { bubbles: true, cancelable: true }), {
+          pointerId: 51,
+          clientX: x0 - 900,
+          clientY: y0 - 900,
+        }),
+      )
+    })
+    const x1 = Number.parseFloat(String(inspEl.style.left ?? '0'))
+    const y1 = Number.parseFloat(String(inspEl.style.top ?? '0'))
+    const w1 = Number.parseFloat(String(inspEl.style.width ?? '0'))
+    const h1 = Number.parseFloat(String(inspEl.style.height ?? '0'))
+    expect(x1).toBeGreaterThanOrEqual(74)
+    expect(y1).toBeGreaterThanOrEqual(60)
+    expect(x1 + w1).toBe(right0)
+    expect(y1 + h1).toBe(bottom0)
+
+    // UX6-P1-01: Live deleteTargetId updates Delete Modal dynamically when target Lounge room turns busy
+    const deleteLoungeRoom = vi.fn().mockResolvedValue(undefined)
+    await act(async () => {
+      root!.render(
+        createElement(ApsisStarAtlas3D, {
+          sessions: baseSessions,
+          characters,
+          archivedSessionIds: new Set(['grp-arch-live']),
+          catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: true },
+          groupChatSnapshot: liveGroupSnapshot,
+          navigationCommand: { seq: 4, kind: 'fly-planet', targetId: 'grp-arch-live' },
+          deleteLoungeRoom,
+          loadArchivedHistory,
+          t,
+        }),
+      )
+    })
+    const loungeInsp = dom!.container.querySelector('[data-apsis-atlas-inspector="archive"]')!
+    const loungeDelBtn = loungeInsp
+      .querySelectorAll('button')
+      .find(btn => btn.textContent.includes('永久删除'))!
+    await act(async () => {
+      loungeDelBtn.click()
+    })
+    const modalEl = dom!.doc.querySelector('[data-apsis-atlas-delete-modal="true"]')!
+    expect(modalEl).not.toBeNull()
+    const confirmBefore = modalEl.querySelector('[data-atlas-delete-confirm="true"]')!
+    expect(confirmBefore.disabled).toBe(false)
+
+    // Re-render while modal is open with target Lounge room turning busy (speaking)
+    await act(async () => {
+      root!.render(
+        createElement(ApsisStarAtlas3D, {
+          sessions: baseSessions,
+          characters,
+          archivedSessionIds: new Set(['grp-arch-live']),
+          catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: true },
+          groupChatSnapshot: {
+            indexReady: true,
+            persistenceConnected: true,
+            groups: [
+              liveGroupSnapshot.groups[0]!,
+              {
+                ...(liveGroupSnapshot.groups[1] as Record<string, unknown>),
+                relay: { phase: 'speaking', thinkingAgentId: 'agent-alpha' },
+              } as never,
+            ],
+          },
+          navigationCommand: { seq: 4, kind: 'fly-planet', targetId: 'grp-arch-live' },
+          deleteLoungeRoom,
+          loadArchivedHistory,
+          t,
+        }),
+      )
+    })
+    const confirmAfter = dom!.doc
+      .querySelector('[data-apsis-atlas-delete-modal="true"]')!
+      .querySelector('[data-atlas-delete-confirm="true"]')!
+    expect(confirmAfter.disabled).toBe(true)
+
+    // Unmount before fresh storage-backed P2-03 & P2-09 tests
+    await act(async () => {
+      root!.unmount()
+    })
+    root = null
+
+    // P2-03 + P2-09: Mixed 1v1 + Lounge keep-alive tab readiness gating & Unified Z-stack rebase with Inspector
+    const memLocalMap = new Map<string, string>()
+    const memSessionMap = new Map<string, string>()
+    const makeMemStorage = (m: Map<string, string>) => ({
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        m.set(k, String(v))
+      },
+      removeItem: (k: string) => {
+        m.delete(k)
+      },
+    })
+    const prevWinLocal = dom!.doc.defaultView.localStorage
+    const prevWinSession = dom!.doc.defaultView.sessionStorage
+    dom!.doc.defaultView.localStorage = makeMemStorage(memLocalMap)
+    dom!.doc.defaultView.sessionStorage = makeMemStorage(memSessionMap)
+    try {
+      saveAtlasPreferences({
+        version: 1,
+        lens: 'partner',
+        kuiperDepth: 48,
+        starStyle: 'volumetric',
+        windows: [
+          {
+            id: 'win-mixed',
+            sessionId: 's-1',
+            activeSessionId: 's-1',
+            tabs: ['s-1', 'grp-live'],
+            x: 120,
+            y: 72,
+            w: 440,
+            h: 480,
+            z: 158,
+            minimized: false,
+          },
+          {
+            id: 'win-2',
+            sessionId: 's-2',
+            activeSessionId: 's-2',
+            tabs: ['s-2'],
+            x: 580,
+            y: 72,
+            w: 440,
+            h: 480,
+            z: 159,
+            minimized: false,
+          },
+        ],
+        focusedWindowId: 'win-2',
+        focusedSessionId: 's-2',
+        zCounter: 159,
+        isTiled: false,
+        preTileSnapshot: null,
+      })
+
+      root = createRoot(dom!.container as unknown as Element)
+      const renderEmbeddedConversation = vi.fn((sid: string) =>
+        createElement('div', { 'data-mock-1v1': sid }, sid),
+      )
+      const renderEmbeddedLounge = vi.fn((sid: string) =>
+        createElement('div', { 'data-mock-lounge': sid }, sid),
+      )
+
+      // While groupChatReady === false, hidden Lounge tab in mixed window MUST NOT mount
+      await act(async () => {
+        root!.render(
+          createElement(ApsisStarAtlas3D, {
+            sessions: baseSessions,
+            characters,
+            catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: false },
+            groupChatSnapshot: liveGroupSnapshot,
+            renderEmbeddedConversation,
+            renderEmbeddedLounge,
+            loadArchivedHistory,
+            t,
+          }),
+        )
+      })
+      expect(renderEmbeddedConversation).toHaveBeenCalledWith('s-1', { active: true })
+      expect(renderEmbeddedLounge).not.toHaveBeenCalled()
+
+      // Once groupChatReady flips true, hidden Lounge tab mounts cleanly (with active: false)
+      await act(async () => {
+        root!.render(
+          createElement(ApsisStarAtlas3D, {
+            sessions: baseSessions,
+            characters,
+            catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: true },
+            groupChatSnapshot: liveGroupSnapshot,
+            navigationCommand: { seq: 10, kind: 'fly-planet', targetId: 's-arch' },
+            renderEmbeddedConversation,
+            renderEmbeddedLounge,
+            loadArchivedHistory,
+            t,
+          }),
+        )
+      })
+      expect(renderEmbeddedLounge).toHaveBeenCalledWith(
+        'grp-live',
+        expect.objectContaining({ active: false }),
+      )
+
+      // P2-09: Inspector opened at zCounter >= 160 triggers unified Z-rebase; focusing win-2 keeps win-2 strictly ABOVE Inspector!
+      const inspForZ = dom!.container.querySelector('[data-apsis-atlas-inspector="archive"]')!
+      const winMixedEl = dom!.container.querySelector('[data-apsis-atlas-window="s-1"]')!
+      expect(Number(inspForZ.style.zIndex)).toBeGreaterThan(Number(winMixedEl.style.zIndex))
+
+      // Focus win-mixed (will bump/rebase z-stack cleanly with Inspector included)
+      await act(async () => {
+        winMixedEl.dispatchEvent(
+          Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+            button: 0,
+            pointerId: 61,
+            clientX: 160,
+            clientY: 160,
+          }),
+        )
+      })
+      const finalWinZ = Number(
+        dom!.container.querySelector('[data-apsis-atlas-window="s-1"]')!.style.zIndex,
+      )
+      const finalInspZ = Number(
+        dom!.container.querySelector('[data-apsis-atlas-inspector="archive"]')!.style.zIndex,
+      )
+      expect(finalWinZ).toBeLessThan(60)
+      expect(finalInspZ).toBeLessThan(60)
+      expect(finalWinZ).toBeGreaterThan(finalInspZ)
+    } finally {
+      if (prevWinLocal === undefined) {
+        delete dom!.doc.defaultView.localStorage
+      } else {
+        dom!.doc.defaultView.localStorage = prevWinLocal
+      }
+      if (prevWinSession === undefined) {
+        delete dom!.doc.defaultView.sessionStorage
+      } else {
+        dom!.doc.defaultView.sessionStorage = prevWinSession
+      }
+    }
+  })
+
+  it('UX-6 Round 2 fixes: R2-P2-03 boundary NW resize keeps floating window DOM synced with clamped state under pinned drawer + topInset, and R2-P2-04 detached-tab Escape cancel restores all 6 tiled windows + isTiled + preTileSnapshot', async () => {
+    const now = Date.now()
+    const characters = [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')]
+    const sessions: NavigationSessionItem[] = Array.from({ length: 7 }, (_, i) =>
+      makeSession(`s-r2-${i + 1}`, {
+        title: `Session R2-${i + 1}`,
+        agentId: 'agent-alpha',
+        updatedAt: now - i * 60_000,
+      }),
+    )
+    const t = createShellTranslator('zh')
+    const winView = dom!.doc.defaultView as {
+      dispatchEvent: (e: FakeEvent) => boolean
+      getComputedStyle: () => { getPropertyValue: (prop: string) => string }
+      localStorage?: unknown
+      sessionStorage?: unknown
+    }
+
+    const memLocal = new Map<string, string>()
+    const memSession = new Map<string, string>()
+    const makeMemStorage = (m: Map<string, string>) => ({
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        m.set(k, String(v))
+      },
+      removeItem: (k: string) => {
+        m.delete(k)
+      },
+    })
+    const prevWinLocal = winView.localStorage
+    const prevWinSession = winView.sessionStorage
+    const prevGetComputedStyle = winView.getComputedStyle
+    winView.localStorage = makeMemStorage(memLocal)
+    winView.sessionStorage = makeMemStorage(memSession)
+    // Simulate Electron frameless titlebar inset (`--apsis-titlebar-h: 36px`, `--apsis-atlas-hud-top: 44px` -> topInsetPx = 28)
+    winView.getComputedStyle = () => ({
+      getPropertyValue: (prop: string) => {
+        if (prop === '--apsis-titlebar-h') return '36px'
+        if (prop === '--apsis-atlas-hud-top') return '44px'
+        if (prop === '--apsis-space-4') return '16px'
+        return ''
+      },
+    })
+
+    try {
+      // ── Part A (R2-P2-03): Pinned drawer (leftInset=376) + frameless topInset (28 -> minY=88) + NW boundary resize ──
+      // Spawn floating window ALREADY flush against the pinned-drawer left boundary & topInset boundary
+      saveAtlasPreferences({
+        version: 1,
+        lens: 'partner',
+        kuiperDepth: 48,
+        starStyle: 'volumetric',
+        windows: [
+          {
+            id: 'win-boundary',
+            sessionId: 's-r2-1',
+            activeSessionId: 's-r2-1',
+            tabs: ['s-r2-1'],
+            x: 376,
+            y: 88,
+            w: 440,
+            h: 460,
+            z: 22,
+            minimized: false,
+          },
+        ],
+        focusedWindowId: 'win-boundary',
+        focusedSessionId: 's-r2-1',
+        zCounter: 22,
+        isTiled: false,
+        preTileSnapshot: null,
+      })
+
+      let liveGetter: (() => { windows: readonly { id?: string; x: number; y: number; w: number; h: number }[] } | null) | null =
+        null
+      await act(async () => {
+        root!.render(
+          createElement(ApsisStarAtlas3D, {
+            sessions,
+            characters,
+            drawerPinned: true,
+            registerLiveWindowsLayoutGetter: (g => {
+              liveGetter = g as typeof liveGetter
+            }) as never,
+            t,
+          }),
+        )
+      })
+
+      const winBoundaryEl = dom!.container.querySelector('[data-apsis-atlas-window="s-r2-1"]')!
+      expect(winBoundaryEl).not.toBeNull()
+      const nwHandle = winBoundaryEl.querySelector('[data-atlas-resize="nw"]')!
+      expect(nwHandle).not.toBeNull()
+
+      // Drag NW handle far into the pinned drawer & titlebar zone -> clamped commit equals previous rect!
+      await act(async () => {
+        nwHandle.dispatchEvent(
+          Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+            button: 0,
+            pointerId: 71,
+            clientX: 376,
+            clientY: 88,
+          }),
+        )
+      })
+      await act(async () => {
+        winView.dispatchEvent(
+          Object.assign(createFakeEvent('pointermove', { bubbles: true, cancelable: true }), {
+            pointerId: 71,
+            buttons: 1,
+            clientX: 40,
+            clientY: 10,
+          }),
+        )
+      })
+      // Confirm live DOM preview actually entered the forbidden drawer/topInset zone before commit
+      expect(Number.parseFloat(String(winBoundaryEl.style.left ?? '999'))).toBeLessThan(376)
+      expect(Number.parseFloat(String(winBoundaryEl.style.top ?? '999'))).toBeLessThan(88)
+      await act(async () => {
+        winView.dispatchEvent(
+          Object.assign(createFakeEvent('pointerup', { bubbles: true, cancelable: true }), {
+            pointerId: 71,
+            clientX: 40,
+            clientY: 10,
+          }),
+        )
+      })
+
+      // DOM inline styles MUST match clamped canonical layout (never stuck invading pinned drawer or top HUD!)
+      const finalDomLeft = Number.parseFloat(String(winBoundaryEl.style.left ?? '0'))
+      const finalDomTop = Number.parseFloat(String(winBoundaryEl.style.top ?? '0'))
+      const finalDomWidth = Number.parseFloat(String(winBoundaryEl.style.width ?? '0'))
+      const finalDomHeight = Number.parseFloat(String(winBoundaryEl.style.height ?? '0'))
+      const committed = liveGetter?.()?.windows?.[0]!
+      expect(finalDomLeft).toBe(committed.x)
+      expect(finalDomTop).toBe(committed.y)
+      expect(finalDomWidth).toBe(committed.w)
+      expect(finalDomHeight).toBe(committed.h)
+      expect(finalDomLeft).toBeGreaterThanOrEqual(376)
+      expect(finalDomTop).toBeGreaterThanOrEqual(88)
+      expect(finalDomLeft + finalDomWidth).toBe(376 + 440)
+      expect(finalDomTop + finalDomHeight).toBe(88 + 460)
+
+      // ── Part B (R2-P2-04): 6 tiled windows (win-1 has 2 tabs) -> live detach tab -> Escape cancel restores all 6 visible windows, isTiled=true & preTileSnapshot ──
+      await act(async () => {
+        root!.unmount()
+      })
+      root = null
+      memLocal.clear()
+      memSession.clear()
+
+      const preTileSnap = {
+        'win-t1': { x: 110, y: 90, w: 380, h: 420, z: 11 },
+        'win-t2': { x: 220, y: 100, w: 380, h: 420, z: 12 },
+        'win-t3': { x: 330, y: 110, w: 380, h: 420, z: 13 },
+        'win-t4': { x: 440, y: 120, w: 380, h: 420, z: 14 },
+        'win-t5': { x: 550, y: 130, w: 380, h: 420, z: 15 },
+        'win-t6': { x: 660, y: 140, w: 380, h: 420, z: 16 },
+      }
+      saveAtlasPreferences({
+        version: 1,
+        lens: 'partner',
+        kuiperDepth: 48,
+        starStyle: 'volumetric',
+        windows: [
+          {
+            id: 'win-t1',
+            sessionId: 's-r2-1',
+            activeSessionId: 's-r2-1',
+            tabs: ['s-r2-1', 's-r2-7'],
+            x: 82,
+            y: 94,
+            w: 420,
+            h: 360,
+            z: 21,
+            minimized: false,
+          },
+          {
+            id: 'win-t2',
+            sessionId: 's-r2-2',
+            activeSessionId: 's-r2-2',
+            tabs: ['s-r2-2'],
+            x: 512,
+            y: 94,
+            w: 420,
+            h: 360,
+            z: 22,
+            minimized: false,
+          },
+          {
+            id: 'win-t3',
+            sessionId: 's-r2-3',
+            activeSessionId: 's-r2-3',
+            tabs: ['s-r2-3'],
+            x: 942,
+            y: 94,
+            w: 420,
+            h: 360,
+            z: 23,
+            minimized: false,
+          },
+          {
+            id: 'win-t4',
+            sessionId: 's-r2-4',
+            activeSessionId: 's-r2-4',
+            tabs: ['s-r2-4'],
+            x: 82,
+            y: 464,
+            w: 420,
+            h: 360,
+            z: 24,
+            minimized: false,
+          },
+          {
+            id: 'win-t5',
+            sessionId: 's-r2-5',
+            activeSessionId: 's-r2-5',
+            tabs: ['s-r2-5'],
+            x: 512,
+            y: 464,
+            w: 420,
+            h: 360,
+            z: 25,
+            minimized: false,
+          },
+          {
+            id: 'win-t6',
+            sessionId: 's-r2-6',
+            activeSessionId: 's-r2-6',
+            tabs: ['s-r2-6'],
+            x: 942,
+            y: 464,
+            w: 420,
+            h: 360,
+            z: 26,
+            minimized: false,
+          },
+        ],
+        focusedWindowId: 'win-t6',
+        focusedSessionId: 's-r2-6',
+        zCounter: 26,
+        isTiled: true,
+        preTileSnapshot: preTileSnap,
+      })
+
+      let tiledLayoutGetter:
+        | (() => {
+            readonly windows: readonly {
+              readonly id?: string
+              readonly tabs?: readonly string[]
+              readonly minimized?: boolean
+            }[]
+            readonly isTiled: boolean
+            readonly preTileSnapshot: Record<string, unknown> | null
+          } | null)
+        | null = null
+
+      root = createRoot(dom!.container as unknown as Element)
+      await act(async () => {
+        root!.render(
+          createElement(ApsisStarAtlas3D, {
+            sessions,
+            characters,
+            registerLiveWindowsLayoutGetter: (g => {
+              tiledLayoutGetter = g as typeof tiledLayoutGetter
+            }) as never,
+            t,
+          }),
+        )
+      })
+
+      const atlasRootTiled = dom!.container.querySelector('[data-apsis-star-atlas="true"]')!
+      expect(atlasRootTiled.getAttribute('data-atlas-tiled')).toBe('true')
+      expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(6)
+
+      // Live-detach tab s-r2-7 out of win-t1 -> triggers 6-window soft cap (auto-minimizes oldest window) & clears isTiled
+      const tab7El = dom!.container.querySelector('[data-atlas-tab="s-r2-7"]')!
+      expect(tab7El).not.toBeNull()
+      const winT1Head = dom!.container
+        .querySelector('[data-atlas-window-id="win-t1"]')!
+        .querySelector('[data-atlas-window-head]') as unknown as {
+        getBoundingClientRect: () => {
+          left: number
+          top: number
+          right: number
+          bottom: number
+          width: number
+          height: number
+        }
+      }
+      winT1Head.getBoundingClientRect = () => ({
+        left: 82,
+        top: 94,
+        right: 502,
+        bottom: 134,
+        width: 420,
+        height: 40,
+      })
+
+      await act(async () => {
+        tab7El.dispatchEvent(
+          Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+            button: 0,
+            pointerId: 82,
+            clientX: 240,
+            clientY: 112,
+          }),
+        )
+      })
+      // Pull far outside header to live-detach into a 7th window (auto-minimizing win-t2)
+      await act(async () => {
+        winView.dispatchEvent(
+          Object.assign(createFakeEvent('pointermove', { bubbles: true, cancelable: true }), {
+            pointerId: 82,
+            buttons: 1,
+            clientX: 400,
+            clientY: 260,
+          }),
+        )
+      })
+      const midDetachLayout = tiledLayoutGetter?.()
+      expect(midDetachLayout?.isTiled).toBe(false)
+      expect(midDetachLayout?.windows.some(w => w.minimized)).toBe(true)
+
+      // Press Escape to cancel live-detached tab drag -> restores ALL 6 visible windows, original tab order, isTiled=true & preTileSnapshot!
+      await act(async () => {
+        winView.dispatchEvent(
+          Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' }), {
+            target: dom!.doc.body,
+          }),
+        )
+      })
+      const restoredLayout = tiledLayoutGetter?.()
+      expect(restoredLayout?.isTiled).toBe(true)
+      expect(restoredLayout?.preTileSnapshot).toEqual(preTileSnap)
+      expect(restoredLayout?.windows.length).toBe(6)
+      expect(restoredLayout?.windows.every(w => !w.minimized)).toBe(true)
+      expect(restoredLayout?.windows.find(w => w.id === 'win-t1')?.tabs).toEqual([
+        's-r2-1',
+        's-r2-7',
+      ])
+      expect(atlasRootTiled.getAttribute('data-atlas-tiled')).toBe('true')
+    } finally {
+      winView.getComputedStyle = prevGetComputedStyle
+      if (prevWinLocal === undefined) {
+        delete winView.localStorage
+      } else {
+        winView.localStorage = prevWinLocal
+      }
+      if (prevWinSession === undefined) {
+        delete winView.sessionStorage
+      } else {
+        winView.sessionStorage = prevWinSession
+      }
+    }
   })
 })

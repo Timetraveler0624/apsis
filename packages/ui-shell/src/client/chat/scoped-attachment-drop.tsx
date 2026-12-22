@@ -1,0 +1,679 @@
+import {
+  createElement,
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useSyncExternalStore,
+  type ComponentType,
+  type ReactNode,
+} from 'react'
+
+export const CONVERSATION_INPUT_ATTACHMENTS_SLOT = 'conversation.input.attachments'
+export const APSIS_SCOPED_ATTACHMENTS_SLOT_ID = 'apsis-scoped-attachments'
+
+const DROP_SCOPE_SELECTOR = '[data-apsis-drop-scope]'
+const EMPTY_RECORD: Readonly<Record<string, unknown>> = Object.freeze({})
+
+export interface StoredAttachmentEntryLike {
+  readonly component?: unknown
+  readonly options?: {
+    readonly id?: string
+    readonly key?: string
+    readonly priority?: number
+  }
+  readonly inject?: ((...args: never[]) => Record<string, unknown>) | undefined
+  readonly locale?: string | undefined
+}
+
+export interface ScopedAttachmentsSlotRegistryLike {
+  register(
+    options: {
+      readonly name: string
+      readonly id?: string
+      readonly priority?: number
+      readonly locale?: string
+    },
+    component: (props: never) => ReactNode,
+  ): () => void
+  inject?(slotName: string, callback: () => () => void): () => void
+  entries?(slotName: string): readonly StoredAttachmentEntryLike[]
+  entriesOfSlot?(slotName: string): readonly StoredAttachmentEntryLike[]
+  subscribe?(slotName: string, fn: () => void): () => void
+}
+
+export interface ScopedAttachmentsContextLike {
+  readonly slots: ScopedAttachmentsSlotRegistryLike
+}
+
+export interface DropEventLike {
+  readonly target: EventTarget | null
+  readonly defaultPrevented: boolean
+}
+
+function toClosestElement(target: EventTarget | null): Element | null {
+  if (!target || typeof target !== 'object') return null
+  const maybeEl = target as Partial<Element> & {
+    readonly parentElement?: Element | null
+    readonly parentNode?: Node | null
+  }
+  if (typeof maybeEl.closest === 'function') return maybeEl as Element
+  if (maybeEl.parentElement && typeof maybeEl.parentElement.closest === 'function') {
+    return maybeEl.parentElement
+  }
+  const parentNode = maybeEl.parentNode as Partial<Element> | null | undefined
+  if (parentNode && typeof parentNode.closest === 'function') {
+    return parentNode as Element
+  }
+  return null
+}
+
+/**
+ * Resolves the closest marked Apsis drop-scope container (`main`, `atlas-window`, `btw`, `lounge`)
+ * for any DOM `EventTarget` (including `#text` nodes).
+ */
+export function resolveTargetDropScope(target: EventTarget | null): Element | null {
+  const el = toClosestElement(target)
+  if (!el) return null
+  return el.closest(DROP_SCOPE_SELECTOR)
+}
+
+/**
+ * Returns `true` when the anchor node is detached or has any hidden, inert, Atlas/Page-obscured,
+ * or Atlas-backdrop ancestor. Walks ancestors via `parentNode` directly so a `hidden` attribute
+ * on an anchor sentinel itself never produces a false positive.
+ */
+export function isNodeDropInactive(anchor: Element | null): boolean {
+  if (!anchor) return true
+  if ('isConnected' in anchor && anchor.isConnected === false) return true
+  let cur: Node | null = anchor
+  while (cur) {
+    const el = cur as Partial<Element> & { readonly parentNode?: Node | null }
+    const isSelfAnchor = cur === anchor && el.getAttribute?.('data-apsis-attachment-scope-anchor') === 'true'
+    if (typeof el.hasAttribute === 'function' && typeof el.getAttribute === 'function') {
+      if (
+        (!isSelfAnchor && el.hasAttribute('hidden')) ||
+        el.hasAttribute('inert') ||
+        el.getAttribute('data-apsis-drop-inactive') === 'true' ||
+        el.getAttribute('data-apsis-atlas-backdrop') === 'true'
+      ) {
+        return true
+      }
+    }
+    cur = el.parentNode ?? null
+  }
+  return false
+}
+
+/**
+ * Pure cross-window drop routing predicate:
+ * - Rejects inactive/hidden/inert anchors (`main` behind Atlas/Page/Focus-Lounge, hidden tabs, etc.).
+ * - Rejects drops already handled/prevented before reaching `document` or targeting a `lounge` scope.
+ * - Routes explicit drops inside a marked scope (`main`, `atlas-window`, `btw`) EXCLUSIVELY to that
+ *   exact scope element (including unfocused tiled Atlas floating windows).
+ * - Routes empty-background drops (`hitScope === null`) only to active visible `main` or the
+ *   currently focused `atlas-window`.
+ */
+export function isDropScopeEligibleForNode(
+  anchor: Element | null,
+  dropEvent: DropEventLike | null | undefined,
+): boolean {
+  if (!anchor || isNodeDropInactive(anchor)) return false
+  if (!dropEvent) return true
+  if (dropEvent.defaultPrevented) return false
+
+  const hitScope = resolveTargetDropScope(dropEvent.target)
+  if (hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge') {
+    return false
+  }
+
+  const myScope = resolveTargetDropScope(anchor)
+  if (!myScope) return false
+
+  if (hitScope !== null) {
+    return myScope === hitScope
+  }
+
+  const myKind = myScope.getAttribute('data-apsis-drop-scope')
+  if (myKind === 'main') return true
+  if (myKind === 'atlas-window') {
+    return myScope.getAttribute('data-focused') === 'true'
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Ref-counted Document Drag/Drop Router (zero residue on last unmount)
+// ---------------------------------------------------------------------------
+
+interface MountedAttachmentInstance {
+  getAnchor(): HTMLElement | null
+  getCanAcceptDrop(): boolean
+}
+
+interface ActiveDropSnapshot {
+  readonly token: number
+  readonly event: Event
+  readonly target: EventTarget | null
+  handledBeforeDocument: boolean
+  cleanupTimer: ReturnType<typeof setTimeout> | null
+}
+
+interface DragHoverSnapshot {
+  readonly active: boolean
+  readonly hasEligibleTarget: boolean
+  readonly targetCanAcceptDrop: boolean
+}
+
+const IDLE_HOVER_SNAPSHOT: DragHoverSnapshot = Object.freeze({
+  active: false,
+  hasEligibleTarget: false,
+  targetCanAcceptDrop: false,
+})
+
+const mountedInstances = new Set<MountedAttachmentInstance>()
+const hoverSubscribers = new Set<() => void>()
+
+let activeDropSnapshot: ActiveDropSnapshot | null = null
+let nextDropToken = 0
+let hoverSnapshot: DragHoverSnapshot = IDLE_HOVER_SNAPSHOT
+let dshOverlayMayBeOpen = false
+let synthesizingDragEnd = false
+let trackerTeardown: (() => void) | null = null
+
+function publishHoverSnapshot(next: DragHoverSnapshot): void {
+  if (
+    hoverSnapshot.active === next.active &&
+    hoverSnapshot.hasEligibleTarget === next.hasEligibleTarget &&
+    hoverSnapshot.targetCanAcceptDrop === next.targetCanAcceptDrop
+  ) {
+    return
+  }
+  hoverSnapshot = next
+  for (const listener of [...hoverSubscribers]) {
+    try {
+      listener()
+    } catch {
+      // Isolate subscriber errors.
+    }
+  }
+}
+
+function getHoverSnapshot(): DragHoverSnapshot {
+  return hoverSnapshot
+}
+
+function subscribeHoverSnapshot(listener: () => void): () => void {
+  hoverSubscribers.add(listener)
+  return () => {
+    hoverSubscribers.delete(listener)
+  }
+}
+
+function isFileDragEvent(event: Event): boolean {
+  const dt = (event as { readonly dataTransfer?: DataTransfer | null }).dataTransfer
+  if (!dt || !dt.types) return false
+  try {
+    const types = Array.from(dt.types)
+    return types.includes('Files') || types.some(type => type.includes('file-drag'))
+  } catch {
+    return false
+  }
+}
+
+function resolveEligibleMountedInstance(
+  target: EventTarget | null,
+  defaultPrevented: boolean,
+): MountedAttachmentInstance | null {
+  const dropView: DropEventLike = { target, defaultPrevented }
+  for (const instance of mountedInstances) {
+    if (isDropScopeEligibleForNode(instance.getAnchor(), dropView)) {
+      return instance
+    }
+  }
+  return null
+}
+
+function resetDshOverlayIfNeeded(win: Window | null): void {
+  if (!dshOverlayMayBeOpen) return
+  dshOverlayMayBeOpen = false
+  if (!win || typeof win.dispatchEvent !== 'function' || typeof Event !== 'function') return
+  synthesizingDragEnd = true
+  try {
+    win.dispatchEvent(new Event('dragend'))
+  } catch {
+    // Ignore synthetic dragend failures in minimal environments.
+  } finally {
+    synthesizingDragEnd = false
+  }
+}
+
+function clearActiveDropSnapshot(expected?: ActiveDropSnapshot): void {
+  const current = activeDropSnapshot
+  if (!current) return
+  if (expected && current !== expected) return
+  if (current.cleanupTimer !== null) {
+    clearTimeout(current.cleanupTimer)
+    current.cleanupTimer = null
+  }
+  activeDropSnapshot = null
+}
+
+function scheduleDropCleanup(snapshot: ActiveDropSnapshot): void {
+  // Macrotask fallback (`setTimeout(..., 0)`), never `queueMicrotask`: under the HTML Living
+  // Standard, browsers run a microtask checkpoint between individual native event listeners
+  // whenever the JS call stack empties, which would clear `activeDropSnapshot` between `document`
+  // capture `drop` and DSH's `document` bubble `drop` listener (`R6-P1-01`).
+  snapshot.cleanupTimer = setTimeout(() => {
+    snapshot.cleanupTimer = null
+    clearActiveDropSnapshot(snapshot)
+  }, 0)
+}
+
+function installGlobalDropTracker(): (() => void) | null {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
+    return null
+  }
+  const doc = document
+  const body = doc.body
+  const win = doc.defaultView ?? (typeof window !== 'undefined' ? window : null)
+
+  const handleDragHoverCapture = (event: Event): void => {
+    if (!isFileDragEvent(event)) return
+    const eligible = resolveEligibleMountedInstance(event.target, false)
+    if (eligible) {
+      dshOverlayMayBeOpen = true
+      publishHoverSnapshot({
+        active: true,
+        hasEligibleTarget: true,
+        targetCanAcceptDrop: eligible.getCanAcceptDrop(),
+      })
+    } else {
+      publishHoverSnapshot({
+        active: true,
+        hasEligibleTarget: false,
+        targetCanAcceptDrop: false,
+      })
+      resetDshOverlayIfNeeded(win)
+    }
+  }
+
+  const handleDragLeaveCapture = (event: Event): void => {
+    if (!isFileDragEvent(event)) return
+    const dragEv = event as DragEvent
+    const leftViewport =
+      win !== null &&
+      typeof dragEv.clientX === 'number' &&
+      typeof dragEv.clientY === 'number' &&
+      (dragEv.clientX <= 0 ||
+        dragEv.clientY <= 0 ||
+        dragEv.clientX >= win.innerWidth ||
+        dragEv.clientY >= win.innerHeight)
+    if ((event.target === doc.documentElement || event.target === doc.body) && leftViewport) {
+      dshOverlayMayBeOpen = false
+      publishHoverSnapshot(IDLE_HOVER_SNAPSHOT)
+    }
+  }
+
+  const handleDropCapture = (event: Event): void => {
+    clearActiveDropSnapshot()
+    nextDropToken += 1
+    const snapshot: ActiveDropSnapshot = {
+      token: nextDropToken,
+      event,
+      target: event.target,
+      handledBeforeDocument: Boolean(event.defaultPrevented),
+      cleanupTimer: null,
+    }
+    activeDropSnapshot = snapshot
+    dshOverlayMayBeOpen = false
+    publishHoverSnapshot(IDLE_HOVER_SNAPSHOT)
+    scheduleDropCleanup(snapshot)
+  }
+
+  // Runs strictly AFTER React #root synthetic handlers (e.g. LoungeComposer) and BEFORE
+  // `document` bubble listeners installed by DSH `ComposerAttachments`.
+  const handleBodyBubbleDrag = (event: Event): void => {
+    if (!isFileDragEvent(event)) return
+    const hitScope = resolveTargetDropScope(event.target)
+    const isLoungeHit = hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge'
+    if (isLoungeHit || !resolveEligibleMountedInstance(event.target, Boolean(event.defaultPrevented))) {
+      if (event.type !== 'dragleave') {
+        event.stopPropagation()
+      }
+      resetDshOverlayIfNeeded(win)
+    }
+  }
+
+  const handleBodyBubbleDrop = (event: Event): void => {
+    if (activeDropSnapshot && activeDropSnapshot.event === event && event.defaultPrevented) {
+      activeDropSnapshot.handledBeforeDocument = true
+    }
+    const hitScope = resolveTargetDropScope(event.target)
+    const isLoungeHit = hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge'
+    if (isLoungeHit) {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+  }
+
+  const handleWindowBubbleDragOver = (event: Event): void => {
+    if (!isFileDragEvent(event)) return
+    const hitScope = resolveTargetDropScope(event.target)
+    if (hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge') return
+    const eligible = resolveEligibleMountedInstance(event.target, false)
+    const dt = (event as { readonly dataTransfer?: DataTransfer | null }).dataTransfer
+    if (eligible && dt) {
+      try {
+        dt.dropEffect = eligible.getCanAcceptDrop() ? 'copy' : 'none'
+      } catch {
+        // Ignore read-only dataTransfer in synthetic environments.
+      }
+    }
+  }
+
+  const handleWindowDragEnd = (): void => {
+    if (synthesizingDragEnd) return
+    dshOverlayMayBeOpen = false
+    publishHoverSnapshot(IDLE_HOVER_SNAPSHOT)
+  }
+
+  const handleWindowDropEnd = (event: Event): void => {
+    if (activeDropSnapshot && activeDropSnapshot.event === event) {
+      clearActiveDropSnapshot(activeDropSnapshot)
+    }
+  }
+
+  doc.addEventListener('dragenter', handleDragHoverCapture, true)
+  doc.addEventListener('dragover', handleDragHoverCapture, true)
+  doc.addEventListener('dragleave', handleDragLeaveCapture, true)
+  doc.addEventListener('drop', handleDropCapture, true)
+
+  if (body && typeof body.addEventListener === 'function') {
+    body.addEventListener('dragenter', handleBodyBubbleDrag, false)
+    body.addEventListener('dragover', handleBodyBubbleDrag, false)
+    body.addEventListener('dragleave', handleBodyBubbleDrag, false)
+    body.addEventListener('drop', handleBodyBubbleDrop, false)
+  }
+
+  if (win && typeof win.addEventListener === 'function') {
+    win.addEventListener('dragover', handleWindowBubbleDragOver, false)
+    win.addEventListener('dragend', handleWindowDragEnd, false)
+    win.addEventListener('drop', handleWindowDropEnd, false)
+  }
+
+  return () => {
+    doc.removeEventListener('dragenter', handleDragHoverCapture, true)
+    doc.removeEventListener('dragover', handleDragHoverCapture, true)
+    doc.removeEventListener('dragleave', handleDragLeaveCapture, true)
+    doc.removeEventListener('drop', handleDropCapture, true)
+    if (body && typeof body.removeEventListener === 'function') {
+      body.removeEventListener('dragenter', handleBodyBubbleDrag, false)
+      body.removeEventListener('dragover', handleBodyBubbleDrag, false)
+      body.removeEventListener('dragleave', handleBodyBubbleDrag, false)
+      body.removeEventListener('drop', handleBodyBubbleDrop, false)
+    }
+    if (win && typeof win.removeEventListener === 'function') {
+      win.removeEventListener('dragover', handleWindowBubbleDragOver, false)
+      win.removeEventListener('dragend', handleWindowDragEnd, false)
+      win.removeEventListener('drop', handleWindowDropEnd, false)
+    }
+    clearActiveDropSnapshot()
+    dshOverlayMayBeOpen = false
+    publishHoverSnapshot(IDLE_HOVER_SNAPSHOT)
+  }
+}
+
+function registerMountedInstance(instance: MountedAttachmentInstance): () => void {
+  mountedInstances.add(instance)
+  if (mountedInstances.size === 1 && trackerTeardown === null) {
+    trackerTeardown = installGlobalDropTracker()
+  }
+  return () => {
+    mountedInstances.delete(instance)
+    if (mountedInstances.size === 0 && trackerTeardown !== null) {
+      const teardown = trackerTeardown
+      trackerTeardown = null
+      teardown()
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transparent Slot Wrapper around Native DSH `ComposerAttachments`
+// ---------------------------------------------------------------------------
+
+interface ComposerAttachmentsSlotPropsLike extends Record<string, unknown> {
+  readonly sessionId?: string
+  readonly canAcceptDrop?: boolean
+  readonly onAddFiles?: (files: readonly File[], directories?: ReadonlySet<File>) => void
+}
+
+interface NativeEntryStore {
+  getSnapshot(): StoredAttachmentEntryLike | null
+  subscribe(listener: () => void): () => void
+}
+
+function createScopedAttachmentsComponent(nativeStore: NativeEntryStore) {
+  function ApsisScopedComposerAttachments(props: ComposerAttachmentsSlotPropsLike): ReactNode {
+    const nativeEntry = useSyncExternalStore(
+      nativeStore.subscribe,
+      nativeStore.getSnapshot,
+      nativeStore.getSnapshot,
+    )
+    const hover = useSyncExternalStore(
+      subscribeHoverSnapshot,
+      getHoverSnapshot,
+      getHoverSnapshot,
+    )
+    const anchorRef = useRef<HTMLSpanElement | null>(null)
+    const propsRef = useRef(props)
+    propsRef.current = props
+
+    useEffect(() => {
+      const instance: MountedAttachmentInstance = {
+        getAnchor: () => anchorRef.current,
+        getCanAcceptDrop: () => Boolean(propsRef.current.canAcceptDrop),
+      }
+      return registerMountedInstance(instance)
+    }, [])
+
+    const nativeInjected = useMemo<Readonly<Record<string, unknown>>>(() => {
+      if (!nativeEntry?.inject) return EMPTY_RECORD
+      try {
+        const result = (
+          nativeEntry.inject as (sessionId?: string) => Record<string, unknown> | undefined
+        )(typeof props.sessionId === 'string' ? props.sessionId : undefined)
+        return result && typeof result === 'object' ? result : EMPTY_RECORD
+      } catch {
+        return EMPTY_RECORD
+      }
+    }, [nativeEntry, props.sessionId])
+
+    const rawOnAddFiles = props.onAddFiles
+    const guardedOnAddFiles = useCallback(
+      (files: readonly File[], directories?: ReadonlySet<File>): void => {
+        if (typeof rawOnAddFiles !== 'function') return
+        const drop = activeDropSnapshot
+        if (!drop) {
+          // Non-drop intake (file picker `+` button or clipboard paste): ALWAYS forward unchanged.
+          rawOnAddFiles(files, directories)
+          return
+        }
+        if (!propsRef.current.canAcceptDrop) return
+        const eligible = isDropScopeEligibleForNode(anchorRef.current, {
+          target: drop.target,
+          defaultPrevented: drop.handledBeforeDocument,
+        })
+        if (!eligible) return
+        rawOnAddFiles(files, directories)
+      },
+      [rawOnAddFiles],
+    )
+
+    const effectiveCanAcceptDrop = hover.active
+      ? hover.hasEligibleTarget && hover.targetCanAcceptDrop
+      : Boolean(props.canAcceptDrop)
+
+    const NativeComponent =
+      nativeEntry && typeof nativeEntry.component === 'function'
+        ? (nativeEntry.component as ComponentType<Record<string, unknown>>)
+        : null
+
+    return createElement(
+      Fragment,
+      null,
+      createElement('span', {
+        ref: anchorRef,
+        'aria-hidden': 'true',
+        style: { display: 'none' },
+        'data-apsis-attachment-scope-anchor': 'true',
+      }),
+      NativeComponent
+        ? createElement(NativeComponent, {
+            ...props,
+            ...nativeInjected,
+            canAcceptDrop: effectiveCanAcceptDrop,
+            onAddFiles: guardedOnAddFiles,
+          })
+        : null,
+    )
+  }
+
+  return ApsisScopedComposerAttachments
+}
+
+function findNativeAttachmentEntry(
+  entries: readonly StoredAttachmentEntryLike[] | undefined,
+  wrapperComponent: unknown,
+): StoredAttachmentEntryLike | null {
+  if (!Array.isArray(entries) || entries.length === 0) return null
+  for (const entry of entries) {
+    if (!entry || typeof entry.component !== 'function') continue
+    if (entry.options?.id === APSIS_SCOPED_ATTACHMENTS_SLOT_ID) continue
+    if (entry.component === wrapperComponent) continue
+    return entry
+  }
+  return null
+}
+
+/**
+ * Wraps DSH's native `conversation.input.attachments` (`ComposerAttachments`) at `priority: -10`
+ * once a native occupant is present (whether registered before or after `ui-shell`) so document-level
+ * file drops route strictly to the single composer under the cursor instead of fanning out across
+ * every mounted single-chat instance (Focus main, Atlas floating windows, `/btw` rightbar, Lounge).
+ *
+ * Hot-disable reversible: disposing unregisters our wrapper and tears down all global listeners,
+ * immediately restoring native `ComposerAttachments` untouched.
+ */
+export function registerScopedAttachmentsSlot(ctx: ScopedAttachmentsContextLike): () => void {
+  const slots = ctx?.slots
+  if (!slots || typeof slots.register !== 'function') return () => {}
+  const hasEntries = typeof slots.entries === 'function'
+  const hasEntriesOfSlot = typeof slots.entriesOfSlot === 'function'
+  if (!hasEntries && !hasEntriesOfSlot) return () => {}
+
+  const mountForDeclaration = (): (() => void) => {
+    let disposed = false
+    let mutatingWrapper = false
+    let currentNative: StoredAttachmentEntryLike | null = null
+    let wrapperDisposer: (() => void) | null = null
+    const listeners = new Set<() => void>()
+
+    const notify = (): void => {
+      for (const fn of [...listeners]) {
+        try {
+          fn()
+        } catch {
+          // Isolate subscriber errors.
+        }
+      }
+    }
+
+    const nativeStore: NativeEntryStore = {
+      getSnapshot: () => currentNative,
+      subscribe: listener => {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    }
+
+    const ScopedAttachmentsWrapper = createScopedAttachmentsComponent(nativeStore)
+
+    const sync = (): void => {
+      if (disposed || mutatingWrapper) return
+      let nextNative: StoredAttachmentEntryLike | null
+      if (hasEntries) {
+        nextNative = findNativeAttachmentEntry(
+          slots.entries?.(CONVERSATION_INPUT_ATTACHMENTS_SLOT),
+          ScopedAttachmentsWrapper,
+        )
+      } else if (wrapperDisposer === null) {
+        nextNative = findNativeAttachmentEntry(
+          slots.entriesOfSlot?.(CONVERSATION_INPUT_ATTACHMENTS_SLOT),
+          ScopedAttachmentsWrapper,
+        )
+      } else {
+        nextNative = currentNative
+      }
+
+      if (nextNative !== currentNative) {
+        currentNative = nextNative
+        notify()
+      }
+
+      if (currentNative !== null && wrapperDisposer === null) {
+        mutatingWrapper = true
+        try {
+          wrapperDisposer = slots.register(
+            {
+              name: CONVERSATION_INPUT_ATTACHMENTS_SLOT,
+              id: APSIS_SCOPED_ATTACHMENTS_SLOT_ID,
+              priority: -10,
+              locale: 'conversation',
+            },
+            ScopedAttachmentsWrapper as (props: never) => ReactNode,
+          )
+        } finally {
+          mutatingWrapper = false
+        }
+      } else if (currentNative === null && wrapperDisposer !== null) {
+        const old = wrapperDisposer
+        wrapperDisposer = null
+        mutatingWrapper = true
+        try {
+          old()
+        } finally {
+          mutatingWrapper = false
+        }
+      }
+    }
+
+    const unsubscribe =
+      typeof slots.subscribe === 'function'
+        ? slots.subscribe(CONVERSATION_INPUT_ATTACHMENTS_SLOT, sync)
+        : () => {}
+
+    sync()
+
+    return () => {
+      if (disposed) return
+      disposed = true
+      unsubscribe()
+      if (wrapperDisposer !== null) {
+        const old = wrapperDisposer
+        wrapperDisposer = null
+        old()
+      }
+      currentNative = null
+      listeners.clear()
+    }
+  }
+
+  return typeof slots.inject === 'function'
+    ? slots.inject(CONVERSATION_INPUT_ATTACHMENTS_SLOT, mountForDeclaration)
+    : mountForDeclaration()
+}

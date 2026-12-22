@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
@@ -24,7 +25,10 @@ import {
   type ApsisTriggersSnapshotLike,
 } from '../chat/apsis-stores.js'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
-import type { LoungeMentionTarget } from '../lounge/markdown.js'
+import type {
+  LoungeCodeBlockRenderContext,
+  LoungeMentionTarget,
+} from '../lounge/markdown.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
 import type { ArchivedSessionHistoryPage } from '../navigation/ApsisArchivedSessionModal.js'
 import {
@@ -57,8 +61,10 @@ import {
   computeGalaxyCam,
   computePlanetFramedTarget,
   hitTest3D,
+  invalidateAtlasCanvasThemeCache,
   isCentralBlackHoleInteractive,
   project3D,
+  readLiveAtlasCanvasTheme,
   renderAtlasHud2D,
   resolvePlanetDragPullState,
   resolveWheelTierTransition,
@@ -71,10 +77,12 @@ import {
 } from './atlasCameraAndOrbits.js'
 import {
   ATLAS_BLACKHOLE_ID,
+  ATLAS_LOUNGE_SYSTEM_ID,
   buildAtlasUniverseModel,
   getActiveStarSystems,
   getSessionSystemId,
   getStarSystemById,
+  sanitizeAtlasPreviewText,
   type AtlasWorkspaceDescriptor,
 } from './atlasDataAdapter.js'
 import {
@@ -125,6 +133,7 @@ import {
 import {
   ATLAS_MAX_OPEN_WINDOWS,
   activateAtlasWindowTab,
+  clampAnchorPreservingGeometry,
   closeAllAtlasWindows,
   closeAtlasSessionTab,
   closeAtlasWindow,
@@ -140,6 +149,7 @@ import {
   minimizeAtlasWindow,
   openOrFocusAtlasWindow,
   pruneClosedOrMissingWindows,
+  rebaseAtlasZStackWithInspector,
   reorderAtlasWindowTab,
   saveAtlasPreferences,
   toggleTileAtlasWindows,
@@ -251,10 +261,29 @@ export interface ApsisStarAtlas3DProps {
       readonly forbidLive?: boolean
     },
   ) => Promise<ApsisDeleteSessionResultLike | void>
+  /** Permanent delete callback for UX-5 Lounge multi-partner rooms (`session.isGroup === true`). */
+  readonly deleteLoungeRoom?: (sessionId: string) => Promise<void>
+  /** Synchronous live window layout getter registered with the shell bridge for zero-lag Focus -> Atlas shrink FLIP. */
+  readonly registerLiveWindowsLayoutGetter?: (
+    getter: (() => AtlasWindowsLayoutState | null) | null,
+  ) => void
   /** Shared persistent draft store (`W-10`) syncing Focus single-chat, Lounge rooms, and Atlas floating windows. */
   readonly draftStore?: ApsisDraftStore
   /** Optional full DSH main-conversation renderer reused inside active single-chat floating windows (UX-4 R2-D). */
-  readonly renderEmbeddedConversation?: (sessionId: string) => ReactNode
+  readonly renderEmbeddedConversation?: (
+    sessionId: string,
+    options?: { readonly active: boolean },
+  ) => ReactNode
+  /** Optional UX-5 embedded Lounge room renderer reused inside active Lounge floating windows (UX-6). */
+  readonly renderEmbeddedLounge?: (
+    sessionId: string,
+    options: {
+      readonly settingsOpen: boolean
+      readonly onCloseSettings: () => void
+      readonly active: boolean
+      readonly renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode
+    },
+  ) => ReactNode
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -289,6 +318,13 @@ const RESET_ICON = (
   </svg>
 )
 
+const CLEAR_SEARCH_ICON = (
+  <svg viewBox="0 0 16 16" className={css.iconSvg} aria-hidden="true">
+    <path d="M4.5 4.5 11.5 11.5" />
+    <path d="M11.5 4.5 4.5 11.5" />
+  </svg>
+)
+
 function cx(...parts: readonly (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
 }
@@ -319,13 +355,40 @@ function moonKindLabel(type: AtlasMoonItem['type'], t: ShellTranslate): string {
   }
 }
 
-function readActiveThemeId(override?: string): string {
+function readActiveThemeId(override?: string, anchorEl?: Element | null): string {
   if (override) return override
+  if (anchorEl && typeof anchorEl.closest === 'function') {
+    const ancestorAttr = anchorEl.closest('[data-apsis-theme]')?.getAttribute('data-apsis-theme')
+    if (ancestorAttr) return ancestorAttr
+  }
   if (typeof document !== 'undefined') {
     const attr = document.documentElement.getAttribute('data-apsis-theme')
     if (attr) return attr
   }
   return 'nord'
+}
+
+function readAtlasTopInsetPx(targetEl: Element | null): number {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return 0
+  }
+  const target = targetEl ?? (typeof document !== 'undefined' ? document.documentElement : null)
+  if (!target) return 0
+  try {
+    const style = window.getComputedStyle(target)
+    const rawTitlebar = Number.parseFloat(style.getPropertyValue('--apsis-titlebar-h'))
+    if (Number.isFinite(rawTitlebar) && rawTitlebar > 0) {
+      const rawHudTop = Number.parseFloat(style.getPropertyValue('--apsis-atlas-hud-top'))
+      const rawBaseGap = Number.parseFloat(style.getPropertyValue('--apsis-space-4'))
+      const baseGap = Number.isFinite(rawBaseGap) && rawBaseGap >= 0 ? rawBaseGap : 16
+      return Number.isFinite(rawHudTop) && rawHudTop > baseGap
+        ? Math.round(rawHudTop - baseGap)
+        : Math.round(rawTitlebar)
+    }
+  } catch {
+    return 0
+  }
+  return 0
 }
 
 function hitIdentityKey(hit: AtlasHitTarget | null): string {
@@ -409,8 +472,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   loadArchivedHistory,
   previewDeleteSession,
   deleteSession,
+  deleteLoungeRoom,
+  registerLiveWindowsLayoutGetter,
   draftStore: providedDraftStore,
   renderEmbeddedConversation,
+  renderEmbeddedLounge,
   t: providedT,
   className,
 }: ApsisStarAtlas3DProps): ReactNode {
@@ -451,8 +517,33 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   })
   const [inspectorFocused, setInspectorFocused] = useState<boolean>(false)
   const inspectorUserMovedRef = useRef<boolean>(false)
-  const [deleteTarget, setDeleteTarget] = useState<AtlasSessionNode | null>(null)
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null)
+  const deleteTargetFallbackRef = useRef<AtlasSessionNode | null>(null)
   const [winMgrOpen, setWinMgrOpen] = useState<boolean>(false)
+  const [floatingWindowInteracting, setFloatingWindowInteracting] = useState<boolean>(false)
+  const [inspectorInteracting, setInspectorInteracting] = useState<boolean>(false)
+  const floatingWindowInteractingRef = useRef<boolean>(false)
+  const inspectorInteractingRef = useRef<boolean>(false)
+  const handleFloatingWindowInteractionChange = useCallback((interacting: boolean) => {
+    floatingWindowInteractingRef.current = interacting
+    setFloatingWindowInteracting(interacting)
+    if (!interacting) {
+      // `onCancelDetachedTab` / commit callbacks fire strictly before `onInteractionChange(false)`.
+      preDetachLayoutRef.current = null
+    }
+  }, [])
+  const handleInspectorInteractionChange = useCallback((interacting: boolean) => {
+    inspectorInteractingRef.current = interacting
+    setInspectorInteracting(interacting)
+  }, [])
+  const openDeleteTarget = useCallback((sessionNode: AtlasSessionNode) => {
+    deleteTargetFallbackRef.current = sessionNode
+    setDeleteTargetId(sessionNode.id)
+  }, [])
+  const closeDeleteTarget = useCallback(() => {
+    setDeleteTargetId(null)
+    deleteTargetFallbackRef.current = null
+  }, [])
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [cursorMode, setCursorMode] = useState<'default' | 'hover' | 'orbit' | 'pan' | 'drag'>('default')
   const [tooltipHit, setTooltipHit] = useState<AtlasHitTarget | null>(null)
@@ -467,6 +558,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     memorySnapshot?.defaultAgentId?.trim() ||
     'default'
   const [themeId, setThemeId] = useState<string>(() => readActiveThemeId(themeOverride))
+  const [themeRev, setThemeRev] = useState<number>(0)
 
   const [windowsState, setWindowsState] = useState<AtlasWindowsLayoutState>(() => ({
     windows: initialPrefs.windows,
@@ -478,6 +570,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   }))
   const windowsStateRef = useRef(windowsState)
   windowsStateRef.current = windowsState
+  const preDetachLayoutRef = useRef<{
+    readonly detachedWindowId: string
+    readonly state: AtlasWindowsLayoutState
+    readonly inspectorZ: number
+  } | null>(null)
   const [tabDragPreview, setTabDragPreview] = useState<AtlasTabDragPreview | null>(null)
   const [attachmentsBySession, setAttachmentsBySession] = useState<
     Readonly<Record<string, readonly AtlasPendingAttachment[]>>
@@ -600,9 +697,12 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const hudCanvasRef = useRef<HTMLCanvasElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const winMgrWrapRef = useRef<HTMLDivElement | null>(null)
+  const winMgrMenuRef = useRef<HTMLDivElement | null>(null)
   const zoomReadoutRef = useRef<HTMLSpanElement | null>(null)
   const tooltipElRef = useRef<HTMLDivElement | null>(null)
   const tooltipPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
+  const topInsetPxRef = useRef<number>(0)
   const stageSizeRef = useRef<{ width: number; height: number } | null>(null)
   const canvasRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(
     null,
@@ -642,23 +742,75 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     }
   }, [])
 
-  // Observe live theme attribute changes on `document.documentElement`
+  // Register live window layout getter synchronously so Focus -> Atlas shrink FLIP reads exact geometry with 0ms lag
+  useIsomorphicLayoutEffect(() => {
+    if (!registerLiveWindowsLayoutGetter) return
+    const getter = (): AtlasWindowsLayoutState | null => windowsStateRef.current
+    registerLiveWindowsLayoutGetter(getter)
+    return () => {
+      registerLiveWindowsLayoutGetter(null)
+    }
+  }, [registerLiveWindowsLayoutGetter])
+
+  // Close Window Manager popover whenever clicking outside (floating windows, HUD controls, left rail, or canvas)
   useEffect(() => {
+    if (!winMgrOpen || typeof document === 'undefined') return
+    const onOutsidePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null
+      if (!target) {
+        setWinMgrOpen(false)
+        return
+      }
+      if (
+        winMgrWrapRef.current?.contains(target) ||
+        winMgrMenuRef.current?.contains(target)
+      ) {
+        return
+      }
+      setWinMgrOpen(false)
+    }
+    document.addEventListener('pointerdown', onOutsidePointerDown, true)
+    return () => document.removeEventListener('pointerdown', onOutsidePointerDown, true)
+  }, [winMgrOpen])
+
+  // Observe live theme, font-override style, and frameless desktop titlebar changes across document root & scoped theme wrappers
+  useEffect(() => {
+    invalidateAtlasCanvasThemeCache()
+    topInsetPxRef.current = readAtlasTopInsetPx(stageRef.current)
     if (themeOverride) {
       setThemeId(themeOverride)
-      return
+      setThemeRev(prev => prev + 1)
     }
     if (typeof document === 'undefined') return
     const sync = (): void => {
-      setThemeId(readActiveThemeId())
+      invalidateAtlasCanvasThemeCache()
+      topInsetPxRef.current = readAtlasTopInsetPx(stageRef.current)
+      setThemeId(readActiveThemeId(themeOverride, stageRef.current))
+      setThemeRev(prev => prev + 1)
+      requestRenderRef.current()
     }
     sync()
     if (typeof MutationObserver === 'undefined') return
     const obs = new MutationObserver(sync)
     obs.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['data-apsis-theme'],
+      attributeFilter: [
+        'data-apsis-theme',
+        'style',
+        'data-apsis-desktop-titlebar',
+        'data-apsis-desktop-fullscreen',
+      ],
     })
+    const scopedThemedAncestor =
+      stageRef.current && typeof stageRef.current.closest === 'function'
+        ? stageRef.current.closest('[data-apsis-theme]')
+        : null
+    if (scopedThemedAncestor && scopedThemedAncestor !== document.documentElement) {
+      obs.observe(scopedThemedAncestor, {
+        attributes: true,
+        attributeFilter: ['data-apsis-theme', 'style'],
+      })
+    }
     return () => obs.disconnect()
   }, [themeOverride])
 
@@ -732,9 +884,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         const baseNode = list[i]!
         const norm = normalizeApsisSessionId(baseNode.id) || baseNode.id
         const nextMoons = moonsByNormId.get(norm) ?? baseNode.moons
-        const hydratedPreview = previewByNormId.get(norm)
+        const rawHydratedPreview = previewByNormId.get(norm)
+        const hydratedPreview = rawHydratedPreview ? sanitizeAtlasPreviewText(rawHydratedPreview) : ''
         const nextPreview =
-          hydratedPreview && hydratedPreview.length > 0 ? hydratedPreview : baseNode.preview
+          hydratedPreview.length > 0 ? hydratedPreview : baseNode.preview
 
         const prevEntry = prevCache.get(baseNode.id)
         if (
@@ -793,6 +946,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     for (const s of universe.archivedSessions) map.set(s.id, s)
     return map
   }, [universe])
+
+  const deleteTarget = useMemo(
+    () => (deleteTargetId ? (sessionByIdMap.get(deleteTargetId) ?? null) : null),
+    [deleteTargetId, sessionByIdMap],
+  )
 
   const allMentionTargets = useMemo<readonly LoungeMentionTarget[]>(() => {
     return universe.partnerSystems
@@ -942,6 +1100,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     starStyle,
     reducedMotion,
     themeId,
+    themeRev,
+    drawerPinned,
+    anyWindowInteracting: floatingWindowInteracting || inspectorInteracting,
     hoveredDrawerSessionId,
     activityMode,
     openWindowIds: new Set<string>(),
@@ -972,6 +1133,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     starStyle,
     reducedMotion,
     themeId,
+    themeRev,
+    drawerPinned,
+    anyWindowInteracting: floatingWindowInteracting || inspectorInteracting,
     hoveredDrawerSessionId,
     activityMode,
     openWindowIds,
@@ -1041,27 +1205,8 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   }, [universe, moonsByNormId, hudLabels.clusterName])
 
   const getViewportBounds = useCallback((): AtlasViewportBounds => {
-    let topInsetPx = 0
-    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      const target = stageRef.current ?? document.documentElement
-      if (target) {
-        try {
-          const style = window.getComputedStyle(target)
-          const rawTitlebar = Number.parseFloat(style.getPropertyValue('--apsis-titlebar-h'))
-          if (Number.isFinite(rawTitlebar) && rawTitlebar > 0) {
-            const rawHudTop = Number.parseFloat(style.getPropertyValue('--apsis-atlas-hud-top'))
-            const rawBaseGap = Number.parseFloat(style.getPropertyValue('--apsis-space-4'))
-            const baseGap = Number.isFinite(rawBaseGap) && rawBaseGap >= 0 ? rawBaseGap : 16
-            topInsetPx =
-              Number.isFinite(rawHudTop) && rawHudTop > baseGap
-                ? Math.round(rawHudTop - baseGap)
-                : Math.round(rawTitlebar)
-          }
-        } catch {
-          topInsetPx = 0
-        }
-      }
-    }
+    const topInsetPx = readAtlasTopInsetPx(stageRef.current)
+    topInsetPxRef.current = topInsetPx
     const cached = stageSizeRef.current
     if (cached && cached.width > 1 && cached.height > 1) {
       return {
@@ -1113,12 +1258,15 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         })
       }
       if (preview) {
-        setPreviewByNormId(prev => {
-          if (prev.get(norm) === preview) return prev
-          const next = new Map(prev)
-          next.set(norm, preview)
-          return next
-        })
+        const cleanPreview = sanitizeAtlasPreviewText(preview)
+        if (cleanPreview) {
+          setPreviewByNormId(prev => {
+            if (prev.get(norm) === cleanPreview) return prev
+            const next = new Map(prev)
+            next.set(norm, cleanPreview)
+            return next
+          })
+        }
       }
     },
     [],
@@ -1137,32 +1285,55 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     [ctx, handleMoonsHydrated],
   )
 
+  const syncWindowMutationWithInspectorZ = useCallback(
+    (prev: AtlasWindowsLayoutState, next: AtlasWindowsLayoutState): AtlasWindowsLayoutState => {
+      const activeInspectorZ = stateRef.current.inspector ? inspectorGeomRef.current.z : undefined
+      const rebased = rebaseAtlasZStackWithInspector(next, activeInspectorZ, {
+        prevZCounter: prev.zCounter,
+      })
+      if (rebased.rebased && rebased.inspectorZ !== undefined) {
+        const nextInspZ = rebased.inspectorZ
+        inspectorGeomRef.current = { ...inspectorGeomRef.current, z: nextInspZ }
+        setInspectorGeom(g => (g.z === nextInspZ ? g : { ...g, z: nextInspZ }))
+      }
+      return rebased.state
+    },
+    [],
+  )
+
   const openWindow = useCallback(
     (
       sessionId: string,
       options?: { readonly alignRight?: boolean; readonly skipSpawnAnim?: boolean },
     ) => {
+      preDetachLayoutRef.current = null
       const viewport = getViewportBounds()
       let minimizedOther = false
       setInspectorFocused(false)
       setWindowsState(prev => {
         const res = openOrFocusAtlasWindow(prev, sessionId, viewport, options)
         minimizedOther = res.autoMinimizedId !== null
-        return res.state
+        return syncWindowMutationWithInspectorZ(prev, res.state)
       })
       if (minimizedOther) {
         showToast(t('atlas.toast.softCapMinimized', { max: ATLAS_MAX_OPEN_WINDOWS }))
       }
     },
-    [getViewportBounds, showToast, t],
+    [getViewportBounds, syncWindowMutationWithInspectorZ, showToast, t],
   )
 
   const focusInspectorWindow = useCallback(() => {
     setInspectorFocused(true)
     setWindowsState(prev => {
-      const nextZ = prev.zCounter + 1
-      setInspectorGeom(g => ({ ...g, z: nextZ }))
-      return { ...prev, zCounter: nextZ }
+      const res = rebaseAtlasZStackWithInspector(prev, inspectorGeomRef.current.z, {
+        focusInspector: true,
+      })
+      if (res.inspectorZ !== undefined) {
+        const nextInspZ = res.inspectorZ
+        inspectorGeomRef.current = { ...inspectorGeomRef.current, z: nextInspZ }
+        setInspectorGeom(g => (g.z === nextInspZ ? g : { ...g, z: nextInspZ }))
+      }
+      return res.state
     })
   }, [])
 
@@ -1178,41 +1349,44 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           ? Math.min(460, Math.max(ATLAS_MIN_INSPECTOR_H, Math.round(vp.height * 0.56)))
           : Math.min(540, Math.max(380, Math.round(vp.height * 0.64)))
 
-      setInspector(next)
+      // Always emit a fresh inspector object identity so re-selecting an Option B workspace file moon refreshes V2 content
+      setInspector({ ...next })
       setInspectorFocused(true)
       setWindowsState(prev => {
-        const nextZ = prev.zCounter + 1
+        const res = rebaseAtlasZStackWithInspector(prev, inspectorGeomRef.current.z, {
+          focusInspector: true,
+        })
+        const nextZ = res.inspectorZ ?? prev.zCounter + 1
         setInspectorGeom(cur => {
           const topInset = Math.max(0, Math.round(vp.topInsetPx ?? 0))
           const minX = Math.max(74, vp.leftInsetPx)
-          const minY = 60 + topInset
           const maxW = Math.max(ATLAS_MIN_INSPECTOR_W, Math.round(vp.width - minX - 20))
           const maxH = Math.max(ATLAS_MIN_INSPECTOR_H, Math.round(vp.height - 110 - topInset))
+          let nextGeom: AtlasWindowGeometry
           if (inspectorUserMovedRef.current) {
-            const w = clamp(cur.w, ATLAS_MIN_INSPECTOR_W, maxW)
-            const h = clamp(cur.h, ATLAS_MIN_INSPECTOR_H, maxH)
-            return {
-              x: clamp(cur.x, minX, Math.max(minX, vp.width - 140)),
-              y: clamp(cur.y, minY, Math.max(minY, vp.height - 80)),
-              w,
-              h,
-              z: nextZ,
-            }
+            const clamped = clampAnchorPreservingGeometry(cur, {}, vp, {
+              minW: ATLAS_MIN_INSPECTOR_W,
+              minH: ATLAS_MIN_INSPECTOR_H,
+            })
+            nextGeom = { ...clamped, z: nextZ }
+          } else {
+            // Smart non-overlapping placement: avoid covering left planet when room permits
+            const w = clamp(desiredW, ATLAS_MIN_INSPECTOR_W, maxW)
+            const h = clamp(desiredH, ATLAS_MIN_INSPECTOR_H, maxH)
+            const openWins = res.state.windows.filter(win => !win.minimized)
+            const rawX =
+              openWins.length > 0
+                ? Math.max(minX + 12, Math.round(vp.width * 0.5 - w * 0.5 - 36))
+                : Math.round(vp.width - w - 28)
+            const x = clamp(rawX, minX, Math.max(minX, vp.width - w - 18))
+            const defaultMinY = 62 + topInset
+            const y = clamp(Math.round(76 + topInset), defaultMinY, Math.max(defaultMinY, vp.height - h - 56))
+            nextGeom = { x, y, w, h, z: nextZ }
           }
-          // Smart non-overlapping placement: avoid covering left planet when room permits
-          const w = clamp(desiredW, ATLAS_MIN_INSPECTOR_W, maxW)
-          const h = clamp(desiredH, ATLAS_MIN_INSPECTOR_H, maxH)
-          const openWins = prev.windows.filter(win => !win.minimized)
-          const rawX =
-            openWins.length > 0
-              ? Math.max(minX + 12, Math.round(vp.width * 0.5 - w * 0.5 - 36))
-              : Math.round(vp.width - w - 28)
-          const x = clamp(rawX, minX, Math.max(minX, vp.width - w - 18))
-          const defaultMinY = 62 + topInset
-          const y = clamp(Math.round(76 + topInset), defaultMinY, Math.max(defaultMinY, vp.height - h - 56))
-          return { x, y, w, h, z: nextZ }
+          inspectorGeomRef.current = nextGeom
+          return nextGeom
         })
-        return { ...prev, zCounter: nextZ }
+        return res.state
       })
     },
     [getViewportBounds],
@@ -1222,17 +1396,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     (next: Partial<Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'>>) => {
       inspectorUserMovedRef.current = true
       const vp = getViewportBounds()
-      const topInset = Math.max(0, Math.round(vp.topInsetPx ?? 0))
-      const minX = Math.max(74, vp.leftInsetPx)
-      const minY = 60 + topInset
-      const maxW = Math.max(ATLAS_MIN_INSPECTOR_W, Math.round(vp.width - minX - 20))
-      const maxH = Math.max(ATLAS_MIN_INSPECTOR_H, Math.round(vp.height - 110 - topInset))
       setInspectorGeom(prev => {
-        const w = clamp(Math.round(next.w ?? prev.w), ATLAS_MIN_INSPECTOR_W, maxW)
-        const h = clamp(Math.round(next.h ?? prev.h), ATLAS_MIN_INSPECTOR_H, maxH)
-        const x = clamp(Math.round(next.x ?? prev.x), minX, Math.max(minX, vp.width - 120))
-        const y = clamp(Math.round(next.y ?? prev.y), minY, Math.max(minY, vp.height - 68))
-        return { ...prev, x, y, w, h }
+        const clamped = clampAnchorPreservingGeometry(prev, next, vp, {
+          minW: ATLAS_MIN_INSPECTOR_W,
+          minH: ATLAS_MIN_INSPECTOR_H,
+        })
+        inspectorGeomRef.current = clamped
+        return clamped
       })
     },
     [getViewportBounds],
@@ -1268,8 +1438,17 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   )
 
   const flyToSystem = useCallback(
-    (sysId: string, opts?: { readonly silent?: boolean; readonly yaw?: number; readonly pitch?: number }) => {
-      const sys = getStarSystemById(stateRef.current.universe, stateRef.current.lens, sysId)
+    (
+      sysId: string,
+      opts?: {
+        readonly silent?: boolean
+        readonly yaw?: number
+        readonly pitch?: number
+        readonly lensOverride?: AtlasLens
+      },
+    ) => {
+      const effectiveLens = opts?.lensOverride ?? stateRef.current.lens
+      const sys = getStarSystemById(stateRef.current.universe, effectiveLens, sysId)
       if (!sys) return
       setTier('system')
       setActiveSystemId(sys.id)
@@ -1278,7 +1457,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       setInspector(null)
       const isBh = Boolean(sys.isBlackHole)
       const sysCount = stateRef.current.universe.activeSessions.filter(
-        s => getSessionSystemId(stateRef.current.universe, stateRef.current.lens, s) === sys.id,
+        s => getSessionSystemId(stateRef.current.universe, effectiveLens, s) === sys.id,
       ).length
       targetCamRef.current = {
         target: [sys.pos[0], sys.pos[1], sys.pos[2]],
@@ -1462,21 +1641,30 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       lastNavSeqRef.current = cmdSeq
       flyToSystem(ATLAS_BLACKHOLE_ID)
     } else if (navigationCommand.kind === 'fly-system' && navigationCommand.targetId) {
+      const tid = navigationCommand.targetId
+      const targetExistsInPartner = getStarSystemById(universe, 'partner', tid) !== null
+      if (
+        tid === ATLAS_LOUNGE_SYSTEM_ID &&
+        !effectiveCatalogReady.groupChatReady &&
+        !targetExistsInPartner
+      ) {
+        // Hold Lounge fly-system pending until groupChatSnapshot finishes indexing & Lounge star appears
+        return
+      }
       lastNavSeqRef.current = cmdSeq
       if (lens !== 'partner') {
         setLens('partner')
         physicsRef.current.morphFlash = 1.0
       }
       // Schedule on next frame if lens switched so partnerMap is active; guard against stale seq/unmount
-      const tid = navigationCommand.targetId
       if (typeof requestAnimationFrame === 'function') {
         pendingNavRafRef.current = requestAnimationFrame(() => {
           pendingNavRafRef.current = null
           if (!mountedRef.current || lastNavSeqRef.current !== cmdSeq) return
-          flyToSystem(tid)
+          flyToSystem(tid, { lensOverride: 'partner' })
         })
       } else {
-        flyToSystem(tid)
+        flyToSystem(tid, { lensOverride: 'partner' })
       }
     } else if (navigationCommand.kind === 'fly-planet' && navigationCommand.targetId) {
       const landed = flyToPlanet(navigationCommand.targetId, {
@@ -1496,7 +1684,16 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       lastNavSeqRef.current = cmdSeq
     }
     requestRenderRef.current()
-  }, [navigationCommand, lens, allCatalogsReady, universe, flyToGalaxy, flyToSystem, flyToPlanet])
+  }, [
+    navigationCommand,
+    lens,
+    allCatalogsReady,
+    effectiveCatalogReady.groupChatReady,
+    universe,
+    flyToGalaxy,
+    flyToSystem,
+    flyToPlanet,
+  ])
 
   useEffect(() => {
     return () => {
@@ -1528,6 +1725,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   )
 
   const handleToggleTile = useCallback(() => {
+    preDetachLayoutRef.current = null
     setWinMgrOpen(false)
     const viewport = getViewportBounds()
     const result = toggleTileAtlasWindows(windowsState, viewport)
@@ -1660,18 +1858,31 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   windowsBySessionRef.current = windowMaps.bySession
 
   // Stable floating-window callbacks so `memo(ApsisAtlasFloatingWindow)` skips full chat re-renders on zoom tier transitions
-  const handleFocusWindow = useCallback((windowId: string) => {
-    setInspectorFocused(false)
-    setWindowsState(prev => focusAtlasWindow(prev, windowId))
-  }, [])
+  const handleFocusWindow = useCallback(
+    (windowId: string) => {
+      preDetachLayoutRef.current = null
+      setInspectorFocused(false)
+      setWindowsState(prev =>
+        syncWindowMutationWithInspectorZ(prev, focusAtlasWindow(prev, windowId)),
+      )
+    },
+    [syncWindowMutationWithInspectorZ],
+  )
 
-  const handleSelectWindowTab = useCallback((windowId: string, sessionId: string) => {
-    setInspectorFocused(false)
-    setWindowsState(prev => activateAtlasWindowTab(prev, windowId, sessionId))
-  }, [])
+  const handleSelectWindowTab = useCallback(
+    (windowId: string, sessionId: string) => {
+      preDetachLayoutRef.current = null
+      setInspectorFocused(false)
+      setWindowsState(prev =>
+        syncWindowMutationWithInspectorZ(prev, activateAtlasWindowTab(prev, windowId, sessionId)),
+      )
+    },
+    [syncWindowMutationWithInspectorZ],
+  )
 
   const handleCloseWindowTab = useCallback(
     (windowId: string, sessionId: string) => {
+      preDetachLayoutRef.current = null
       setWindowsState(prev => closeAtlasWindowTab(prev, windowId, sessionId))
       clearSessionAttachments(sessionId)
     },
@@ -1695,25 +1906,45 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       const stageRect = stageRef.current?.getBoundingClientRect()
       const targetX = dropPoint.clientX - (stageRect?.left ?? 0) - 88
       const targetY = dropPoint.clientY - (stageRect?.top ?? 0) - 18
+      const prevSnapshot = windowsStateRef.current
+      const prevInspectorZ = inspectorGeomRef.current.z
       const res = detachAtlasWindowTab(
-        windowsStateRef.current,
+        prevSnapshot,
         sourceWindowId,
         sessionId,
         { x: targetX, y: targetY },
         viewport,
       )
       if (!res.newWindowId) return null
+      preDetachLayoutRef.current = {
+        detachedWindowId: res.newWindowId,
+        state: prevSnapshot,
+        inspectorZ: prevInspectorZ,
+      }
       setInspectorFocused(false)
-      windowsStateRef.current = res.state
-      setWindowsState(res.state)
+      const nextState = syncWindowMutationWithInspectorZ(prevSnapshot, res.state)
+      windowsStateRef.current = nextState
+      setWindowsState(nextState)
       if (res.autoMinimizedId !== null) {
         showToast(t('atlas.toast.softCapMinimized', { max: ATLAS_MAX_OPEN_WINDOWS }))
       }
-      const created = res.state.windows.find(w => getAtlasWindowId(w) === res.newWindowId)
+      const created = nextState.windows.find(w => getAtlasWindowId(w) === res.newWindowId)
       return created ? { windowId: res.newWindowId, x: created.x, y: created.y } : null
     },
-    [getViewportBounds, showToast, t],
+    [getViewportBounds, syncWindowMutationWithInspectorZ, showToast, t],
   )
+
+  const handleCancelDetachedTab = useCallback((detachedWindowId: string) => {
+    const saved = preDetachLayoutRef.current
+    if (!saved || saved.detachedWindowId !== detachedWindowId) return
+    preDetachLayoutRef.current = null
+    windowsStateRef.current = saved.state
+    setWindowsState(saved.state)
+    if (inspectorGeomRef.current.z !== saved.inspectorZ) {
+      inspectorGeomRef.current = { ...inspectorGeomRef.current, z: saved.inspectorZ }
+      setInspectorGeom(g => (g.z === saved.inspectorZ ? g : { ...g, z: saved.inspectorZ }))
+    }
+  }, [])
 
   const handleMergeWindowTab = useCallback(
     (
@@ -1722,12 +1953,16 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       targetWindowId: string,
       insertIndex?: number,
     ) => {
+      preDetachLayoutRef.current = null
       setInspectorFocused(false)
       setWindowsState(prev =>
-        mergeAtlasWindowTab(prev, sourceWindowId, sessionId, targetWindowId, insertIndex),
+        syncWindowMutationWithInspectorZ(
+          prev,
+          mergeAtlasWindowTab(prev, sourceWindowId, sessionId, targetWindowId, insertIndex),
+        ),
       )
     },
-    [],
+    [syncWindowMutationWithInspectorZ],
   )
 
   const handleMergeWindowAllTabs = useCallback(
@@ -1736,16 +1971,21 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       targetWindowId: string,
       insertIndex?: number,
     ) => {
+      preDetachLayoutRef.current = null
       setInspectorFocused(false)
       setWindowsState(prev =>
-        mergeAtlasWindowAllTabs(prev, sourceWindowId, targetWindowId, insertIndex),
+        syncWindowMutationWithInspectorZ(
+          prev,
+          mergeAtlasWindowAllTabs(prev, sourceWindowId, targetWindowId, insertIndex),
+        ),
       )
     },
-    [],
+    [syncWindowMutationWithInspectorZ],
   )
 
   const handleUpdateWindowGeometry = useCallback(
     (windowId: string, nextRect: Partial<Pick<AtlasFloatingWindowState, 'x' | 'y' | 'w' | 'h'>>) => {
+      preDetachLayoutRef.current = null
       setWindowsState(prev => updateAtlasWindowGeometry(prev, windowId, nextRect, getViewportBounds()))
     },
     [getViewportBounds],
@@ -1773,11 +2013,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   )
 
   const handleMinimizeWindow = useCallback((windowId: string) => {
+    preDetachLayoutRef.current = null
     setWindowsState(prev => minimizeAtlasWindow(prev, windowId))
   }, [])
 
   const handleCloseWindow = useCallback(
     (windowId: string) => {
+      preDetachLayoutRef.current = null
       const closingWin = windowsByIdRef.current.get(windowId)
       const tabIds = closingWin ? getAtlasWindowTabs(closingWin) : [windowId]
       setWindowsState(prev => closeAtlasWindow(prev, windowId))
@@ -1855,15 +2097,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
   const handleInspectorRequestDeleteSession = useCallback(
     (s: AtlasSessionNode) => {
-      if (s.isGroup) {
-        showToast(t('atlas.delete.groupUnsupported'))
-        return
-      }
       setInspector(null)
       setInspectorFocused(false)
-      setDeleteTarget(s)
+      openDeleteTarget(s)
     },
-    [showToast, t],
+    [openDeleteTarget],
   )
 
   const handleInspectorClose = useCallback(() => {
@@ -1889,6 +2127,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     }
 
     let cachedThemeId: string | null = null
+    let cachedThemeRev = -1
     let cachedWarmRgb = ATLAS_CHROME_RGB.warmGold
     let cachedBaseRgb: readonly [number, number, number] = [0.18, 0.204, 0.251]
     let lastOrbitCount = 0
@@ -1990,8 +2229,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         }
       }
 
-      if (cachedThemeId !== st.themeId) {
+      if (cachedThemeId !== st.themeId || cachedThemeRev !== st.themeRev) {
         cachedThemeId = st.themeId
+        cachedThemeRev = st.themeRev
         const computedStyle =
           typeof window !== 'undefined' && stageRef.current
             ? window.getComputedStyle(stageRef.current)
@@ -2005,6 +2245,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           [0.18, 0.204, 0.251],
         )
       }
+      const canvasTheme = readLiveAtlasCanvasTheme(stageRef.current)
       const warmRgb = cachedWarmRgb
       const baseRgb = cachedBaseRgb
       const skyPalette = resolveAtlasSkyPalette(st.themeId)
@@ -2046,6 +2287,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       const liveDrag = draggingPlanetRef.current
       if (liveDrag) {
         const dragKind = liveDrag.dragKind ?? 'planet'
+        const isProt = Boolean(liveDrag.protectedFromDelete)
         if (!liveDrag.useCentralBh) {
           const portalPull: 'none' | 'horizon' | 'singularity' =
             liveDrag.pullState === 'singularity'
@@ -2054,13 +2296,28 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 ? 'horizon'
                 : 'none'
           setPortalState(prev =>
-            prev.visible && prev.pull === portalPull && prev.dragKind === dragKind
+            prev.visible &&
+            prev.pull === portalPull &&
+            prev.dragKind === dragKind &&
+            Boolean(prev.protectedFromDelete) === isProt
               ? prev
-              : { visible: true, pull: portalPull, dragKind },
+              : {
+                  visible: true,
+                  pull: portalPull,
+                  dragKind,
+                  protectedFromDelete: isProt,
+                },
           )
         } else {
           setPortalState(prev =>
-            prev.visible ? { visible: false, pull: 'none', dragKind } : prev,
+            prev.visible
+              ? {
+                  visible: false,
+                  pull: 'none',
+                  dragKind,
+                  protectedFromDelete: isProt,
+                }
+              : prev,
           )
         }
       }
@@ -2076,7 +2333,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       const focusMoonsLen = focusBody?.moons.length ?? 0
       const focusFirstMoonId = focusMoonsLen > 0 ? focusBody!.moons[0]!.id : ''
       const hoveredKey = hitIdentityKey(hoveredRef.current)
-      const orbitStateKey = `${w}x${h}|${st.tier}|${st.lens}|${st.activeSystemId ?? ''}|${st.activePlanetId ?? ''}|${hoveredKey}|${st.themeId}|${focusMoonsLen}|${focusFirstMoonId}|${plan.activeMoonsProj.length}`
+      const orbitStateKey = `${w}x${h}|${st.tier}|${st.lens}|${st.activeSystemId ?? ''}|${st.activePlanetId ?? ''}|${hoveredKey}|${st.themeId}|${st.themeRev}|${focusMoonsLen}|${focusFirstMoonId}|${plan.activeMoonsProj.length}`
       const focusX = focusBody?.x ?? 0
       const focusY = focusBody?.y ?? 0
       const focusZ = focusBody?.z ?? 0
@@ -2115,6 +2372,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
             activePlanetId: st.activePlanetId,
             hovered: hoveredRef.current,
             warmRgb,
+            chromePalette: canvasTheme.chrome,
           },
           orbitSegBuf,
         )
@@ -2194,6 +2452,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           orbitSegmentCount,
           reducedMotion: st.reducedMotion,
           starStyle: st.starStyle,
+          chromePalette: canvasTheme.chrome,
+          fontSans: canvasTheme.fontSans,
+          fontMono: canvasTheme.fontMono,
+          leftSafePx: st.drawerPinned ? 364 : 72,
         })
       }
 
@@ -2403,6 +2665,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     starStyle,
     reducedMotion,
     themeId,
+    themeRev,
     hoveredDrawerSessionId,
     openWindowIds,
     drawerPinned,
@@ -2455,37 +2718,84 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     return () => canvas.removeEventListener('wheel', onWheel)
   }, [])
 
-  // ── Global Keyboard Shortcuts inside Atlas (`/`, `0`, `Escape`) ──
+  // ── Global Keyboard Shortcuts inside Atlas (`/`, `Alt+T`, `R`/`0`, `Escape`) ──
   useEffect(() => {
     if (activityMode !== 'active') return
     const onKeyDown = (event: KeyboardEvent): void => {
-      // P2-06: Suspend Star Atlas background shortcuts whenever a confirmation dialog/alertdialog is open.
-      if (
-        typeof document !== 'undefined' &&
-        document.querySelector('[role="alertdialog"], [role="dialog"]')
-      ) {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) {
         return
       }
+      // Suspend Star Atlas background shortcuts whenever an active modal dialog is open
+      if (typeof document !== 'undefined') {
+        const modals =
+          typeof document.querySelectorAll === 'function'
+            ? Array.from(document.querySelectorAll('[aria-modal="true"]'))
+            : typeof document.documentElement?.querySelectorAll === 'function'
+              ? Array.from(document.documentElement.querySelectorAll('[aria-modal="true"]'))
+              : document.querySelector?.('[aria-modal="true"]')
+                ? [document.querySelector('[aria-modal="true"]')!]
+                : []
+        const hasVisibleModal = modals.some(el => {
+          const htmlEl = el as HTMLElement
+          return !(
+            typeof htmlEl.closest === 'function' &&
+            htmlEl.closest('[inert], [hidden], [aria-hidden="true"]')
+          )
+        })
+        if (hasVisibleModal) {
+          return
+        }
+      }
       const target = event.target as HTMLElement | null
+      const tagName = target?.tagName?.toUpperCase() ?? ''
       const inEditable =
         target !== null &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+        (tagName === 'INPUT' ||
+          tagName === 'TEXTAREA' ||
+          tagName === 'SELECT' ||
+          Boolean(target.isContentEditable) ||
+          (typeof target.closest === 'function' &&
+            Boolean(target.closest('[contenteditable="true"], [contenteditable=""]'))))
       if (inEditable) {
         if (event.key === 'Escape') target.blur()
         return
       }
-      if (event.key === '/') {
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        (event.key === 't' || event.key === 'T' || event.code === 'KeyT')
+      ) {
+        event.preventDefault()
+        handleToggleTile()
+        return
+      }
+      const hasModifier = Boolean(event.ctrlKey || event.metaKey || event.altKey)
+      if (!hasModifier && event.key === '/') {
         event.preventDefault()
         searchInputRef.current?.focus()
-      } else if (event.key === '0') {
+      } else if (!hasModifier && (event.key === 'r' || event.key === 'R' || event.key === '0')) {
+        event.preventDefault()
         flyToGalaxy()
       } else if (event.key === 'Escape') {
         if (deleteTarget) {
           // ApsisAtlasDeleteModal owns Escape (including blocking Escape while deleting)
           return
         }
+        if (
+          floatingWindowInteractingRef.current ||
+          inspectorInteractingRef.current ||
+          stateRef.current.anyWindowInteracting
+        ) {
+          // Active floating window / inspector drag or resize owns Escape cancellation
+          return
+        }
         if (winMgrOpen) {
+          event.preventDefault()
           setWinMgrOpen(false)
+        } else if (stateRef.current.inspector) {
+          event.preventDefault()
+          handleInspectorClose()
         } else {
           stepBackTier()
         }
@@ -2493,7 +2803,15 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [activityMode, deleteTarget, winMgrOpen, flyToGalaxy, stepBackTier])
+  }, [
+    activityMode,
+    deleteTarget,
+    winMgrOpen,
+    handleToggleTile,
+    handleInspectorClose,
+    flyToGalaxy,
+    stepBackTier,
+  ])
 
   // Invalidate cached canvas rect whenever layout-shifting shell props change
   useEffect(() => {
@@ -2609,8 +2927,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         const prevKey = hitIdentityKey(prevHit)
         const nextKey = hitIdentityKey(hit)
         if (hit && !draggingPlanetRef.current) {
-          const left = Math.round(clamp(sx + 18, 78, Math.max(78, rect.width - 294)))
-          const top = Math.round(clamp(sy - 28, 66, Math.max(66, rect.height - 176)))
+          if (prevKey !== nextKey) {
+            topInsetPxRef.current = readAtlasTopInsetPx(stageRef.current)
+          }
+          const minLeft = stateRef.current.drawerPinned ? 372 : 80
+          const minTop = topInsetPxRef.current + 60
+          const left = Math.round(clamp(sx + 18, minLeft, Math.max(minLeft, rect.width - 276)))
+          const top = Math.round(clamp(sy - 28, minTop, Math.max(minTop, rect.height - 148)))
           tooltipPosRef.current = { x: left, y: top }
           if (tooltipElRef.current) {
             tooltipElRef.current.style.transform = `translate3d(${left}px, ${top}px, 0)`
@@ -2761,8 +3084,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 },
           )
         } else {
+          const isProt = Boolean(dp.protectedFromDelete)
           setPortalState(prev =>
-            prev.visible ? { visible: false, pull: 'none', dragKind } : prev,
+            prev.visible
+              ? { visible: false, pull: 'none', dragKind, protectedFromDelete: isProt }
+              : prev,
           )
         }
       }
@@ -3076,11 +3402,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           if (finalPull === 'singularity') {
             const s = sessionByIdMap.get(dp.id)
             if (s) {
-              if (s.isGroup) {
-                showToast(t('atlas.delete.groupUnsupported'))
-              } else {
-                setDeleteTarget(s)
-              }
+              openDeleteTarget(s)
             }
           }
         }
@@ -3103,9 +3425,16 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           return
         }
         if (hit.kind === 'blackhole') {
-          flyToSystem(ATLAS_BLACKHOLE_ID)
+          flyToSystem(ATLAS_BLACKHOLE_ID, {
+            silent:
+              stateRef.current.tier === 'system' &&
+              stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID,
+          })
         } else if (hit.kind === 'system') {
-          flyToSystem(hit.id)
+          flyToSystem(hit.id, {
+            silent:
+              stateRef.current.tier === 'system' && stateRef.current.activeSystemId === hit.id,
+          })
         } else if (hit.kind === 'planet') {
           flyToPlanet(hit.id)
         } else if (hit.kind === 'moon') {
@@ -3124,6 +3453,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       onRequestDeletePartner,
       resolvedDefaultAgentId,
       sessionByIdMap,
+      openDeleteTarget,
       stepBackTier,
       flyToSystem,
       flyToPlanet,
@@ -3261,16 +3591,179 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     () => windowsState.windows.filter(w => w.minimized),
     [windowsState.windows],
   )
-  const hasKuiperSessions = useMemo(() => {
-    const counts = new Map<string, number>()
+  const visibleWindowCount = visibleWindows.length
+
+  useEffect(() => {
+    if (activityMode !== 'active' || resolvedVisibleWindows.length === 0) {
+      floatingWindowInteractingRef.current = false
+      setFloatingWindowInteracting(false)
+      if (activityMode !== 'active') {
+        preDetachLayoutRef.current = null
+      }
+    }
+  }, [activityMode, resolvedVisibleWindows.length])
+
+  useEffect(() => {
+    if (activityMode !== 'active' || !inspector) {
+      inspectorInteractingRef.current = false
+      setInspectorInteracting(false)
+    }
+  }, [activityMode, inspector])
+
+  const isFloatingTabReady = useCallback(
+    (tabSession: AtlasSessionNode): boolean =>
+      tabSession.isGroup
+        ? effectiveCatalogReady.groupChatReady && effectiveCatalogReady.workspacesReady
+        : effectiveCatalogReady.sessionsReady && effectiveCatalogReady.workspacesReady,
+    [
+      effectiveCatalogReady.groupChatReady,
+      effectiveCatalogReady.sessionsReady,
+      effectiveCatalogReady.workspacesReady,
+    ],
+  )
+
+  const activeSystemHasKuiper = useMemo(() => {
+    if (tier !== 'system' || !activeSystemId || activeSystemId === ATLAS_BLACKHOLE_ID) {
+      return false
+    }
+    let count = 0
     for (const s of universe.activeSessions) {
-      const sid = getSessionSystemId(universe, lens, s)
-      const next = (counts.get(sid) ?? 0) + 1
-      if (next > MAX_INNER_PLANETS) return true
-      counts.set(sid, next)
+      if (getSessionSystemId(universe, lens, s) === activeSystemId) {
+        count += 1
+        if (count > MAX_INNER_PLANETS) return true
+      }
     }
     return false
-  }, [universe, lens])
+  }, [tier, activeSystemId, universe, lens])
+
+  const activeSystemSessionCount = useMemo(() => {
+    if (tier !== 'system' || !activeSystemId) return -1
+    if (activeSystemId === ATLAS_BLACKHOLE_ID) return universe.archivedSessions.length
+    return searchIndex.sysSessionCounts.get(activeSystemId) ?? 0
+  }, [tier, activeSystemId, universe.archivedSessions.length, searchIndex.sysSessionCounts])
+
+  const trimmedSearchQuery = searchQuery.trim()
+  const searchDisplayMatches = useMemo(() => {
+    if (!trimmedSearchQuery) return 0
+    const sessionHits = searchIndex.matchedSessionIds?.size ?? 0
+    if (sessionHits > 0) return sessionHits
+    const qLower = trimmedSearchQuery.toLowerCase()
+    const seenSysIds = new Set<string>()
+    for (const sys of getActiveStarSystems(universe, lens)) {
+      if (seenSysIds.has(sys.id)) continue
+      if (sys.name.toLowerCase().includes(qLower) || sys.desc.toLowerCase().includes(qLower)) {
+        seenSysIds.add(sys.id)
+      }
+    }
+    if (
+      !seenSysIds.has(universe.blackHoleSystem.id) &&
+      (universe.blackHoleSystem.name.toLowerCase().includes(qLower) ||
+        universe.blackHoleSystem.desc.toLowerCase().includes(qLower))
+    ) {
+      seenSysIds.add(universe.blackHoleSystem.id)
+    }
+    return seenSysIds.size
+  }, [trimmedSearchQuery, searchIndex, universe, lens])
+
+  const handleSearchKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLInputElement>) => {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return
+      if (event.key === 'Escape') {
+        if (searchQuery) {
+          event.preventDefault()
+          event.stopPropagation()
+          setSearchQuery('')
+        } else {
+          event.currentTarget.blur()
+        }
+        return
+      }
+      if (event.key !== 'Enter') return
+      const q = searchQuery.trim()
+      if (!q) return
+      event.preventDefault()
+
+      const matchedIds = searchIndex.matchedSessionIds
+      if (matchedIds && matchedIds.size > 0) {
+        let bestActive: AtlasSessionNode | null = null
+        let bestInCurrentSys = false
+        for (const s of universe.activeSessions) {
+          if (!matchedIds.has(s.id)) continue
+          const inCur =
+            activeSystemId !== null && getSessionSystemId(universe, lens, s) === activeSystemId
+          if (
+            !bestActive ||
+            (inCur && !bestInCurrentSys) ||
+            (inCur === bestInCurrentSys && s.updatedMinutes < bestActive.updatedMinutes)
+          ) {
+            bestActive = s
+            bestInCurrentSys = inCur
+          }
+        }
+        let bestTarget = bestActive
+        if (!bestTarget) {
+          for (const s of universe.archivedSessions) {
+            if (!matchedIds.has(s.id)) continue
+            if (!bestTarget || s.updatedMinutes < bestTarget.updatedMinutes) {
+              bestTarget = s
+            }
+          }
+        }
+        if (bestTarget) {
+          if (tier === 'planet' && activePlanetId === bestTarget.id) {
+            if (bestTarget.archived) {
+              openInspectorAtSmartRect({ kind: 'archive', sessionId: bestTarget.id })
+            } else {
+              openWindow(bestTarget.id, { alignRight: true })
+            }
+          } else {
+            flyToPlanet(bestTarget.id)
+          }
+          requestRenderRef.current()
+          return
+        }
+      }
+
+      const qLower = q.toLowerCase()
+      const bh = universe.blackHoleSystem
+      if (bh.name.toLowerCase().includes(qLower) || bh.desc.toLowerCase().includes(qLower)) {
+        flyToSystem(ATLAS_BLACKHOLE_ID)
+        requestRenderRef.current()
+        return
+      }
+      const matchedSys = getActiveStarSystems(universe, lens).find(
+        sys => sys.name.toLowerCase().includes(qLower) || sys.desc.toLowerCase().includes(qLower),
+      )
+      if (matchedSys) {
+        flyToSystem(matchedSys.id)
+        requestRenderRef.current()
+      }
+    },
+    [
+      searchQuery,
+      searchIndex,
+      universe,
+      lens,
+      tier,
+      activeSystemId,
+      activePlanetId,
+      flyToPlanet,
+      flyToSystem,
+      openWindow,
+      openInspectorAtSmartRect,
+    ],
+  )
+
+  const inspectorSessionWindowOpen = useMemo(
+    () =>
+      Boolean(
+        inspector &&
+          windowsState.windows.some(
+            w => !w.minimized && getAtlasWindowTabs(w).includes(inspector.sessionId),
+          ),
+      ),
+    [inspector, windowsState.windows],
+  )
 
   const tierLabelText =
     tier === 'galaxy'
@@ -3302,10 +3795,12 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       className={cx(
         css.stage,
         drawerPinned && css.drawerPinned,
+        portalState.visible && css.portalActive,
         activityMode === 'backdrop' && css.stageBackdrop,
         className,
       )}
       data-apsis-star-atlas="true"
+      data-apsis-theme={themeOverride || undefined}
       data-atlas-activity={activityMode}
       data-atlas-tier={tier}
       data-atlas-lens={lens}
@@ -3394,7 +3889,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
               data-atlas-crumb="galaxy"
               onClick={() => flyToGalaxy()}
             >
-              <span>{t('atlas.breadcrumb.galaxy')}</span>
+              <span className={css.crumbText}>{t('atlas.breadcrumb.galaxy')}</span>
             </button>
 
             {activeSysObj && (
@@ -3413,7 +3908,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                     style={{ backgroundColor: activeSysObj.color }}
                     aria-hidden="true"
                   />
-                  <span>{activeSysObj.name}</span>
+                  <span className={css.crumbText}>{activeSysObj.name}</span>
                 </button>
               </>
             )}
@@ -3434,7 +3929,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                     style={{ backgroundColor: activePlanetObj.partnerColor }}
                     aria-hidden="true"
                   />
-                  <span>{activePlanetObj.title}</span>
+                  <span className={css.crumbText}>{activePlanetObj.title}</span>
                 </button>
               </>
             )}
@@ -3464,188 +3959,224 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           </div>
         </div>
 
-        <div className={cx(css.hudGroup, css.glass)}>
-          <div className={css.hudSearch}>
-            {SEARCH_ICON}
-            <input
-              ref={searchInputRef}
-              type="search"
-              className={css.hudSearchInput}
-              value={searchQuery}
-              placeholder={t('atlas.search.placeholder')}
-              aria-label={t('atlas.search.placeholder')}
-              data-atlas-search="true"
-              onChange={event => setSearchQuery(event.target.value)}
-            />
-            <span className={css.hudKbd} aria-hidden="true">
-              /
-            </span>
-          </div>
-
-          <span className={css.hudSep} aria-hidden="true" />
-
-          <button
-            type="button"
-            className={cx(css.hudBtn, windowsState.isTiled && css.hudBtnActive)}
-            data-atlas-tile-btn="true"
-            aria-pressed={windowsState.isTiled}
-            title={
-              windowsState.isTiled ? t('atlas.tile.restoreTitle') : t('atlas.tile.tileTitle')
-            }
-            onClick={handleToggleTile}
-          >
-            {TILE_ICON}
-            <span>
-              {windowsState.isTiled ? t('atlas.tile.restore') : t('atlas.tile.tile')}
-            </span>
-          </button>
-
-          <div className={css.winMgrWrap}>
-            <button
-              type="button"
-              className={cx(css.hudBtn, winMgrOpen && css.hudBtnActive)}
-              data-atlas-win-mgr="true"
-              aria-expanded={winMgrOpen}
-              onClick={() => setWinMgrOpen(prev => !prev)}
-            >
-              {WINDOWS_ICON}
-              <span>{t('atlas.windows.label')}</span>
-              <span className={css.hudCount}>{windowsState.windows.length}</span>
-            </button>
-
-            {winMgrOpen && (
-              <div
-                className={cx(css.popMenu, css.glass, css.popoverSurface)}
-                data-atlas-win-mgr-menu="true"
-                role="menu"
-              >
-                <div className={css.popHead}>
-                  {t('atlas.windows.header', {
-                    open: windowsState.windows.length,
-                    max: ATLAS_MAX_OPEN_WINDOWS,
-                  })}
-                </div>
-                {windowsState.windows.length === 0 ? (
-                  <div className={css.popHead}>{t('atlas.windows.emptyHint')}</div>
-                ) : (
-                  windowsState.windows.map(w => {
-                    const wid = getAtlasWindowId(w)
-                    const activeSid = getAtlasWindowActiveSessionId(w)
-                    const validTabs = getAtlasWindowTabs(w)
-                      .map(sid => sessionByIdMap.get(sid))
-                      .filter((node): node is AtlasSessionNode => Boolean(node && !node.archived))
-                    if (validTabs.length === 0) return null
-                    if (validTabs.length === 1) {
-                      const s = validTabs[0]!
-                      return (
-                        <button
-                          key={wid}
-                          type="button"
-                          role="menuitem"
-                          className={css.popItem}
-                          onClick={() => {
-                            setWinMgrOpen(false)
-                            openWindow(s.id)
-                          }}
-                        >
-                          <span className={css.popItemLeft}>
-                            <span
-                              className={css.dotSm}
-                              style={{ backgroundColor: s.partnerColor }}
-                              aria-hidden="true"
-                            />
-                            <span className={css.popItemTitle}>{s.title}</span>
-                          </span>
-                          <span className={css.popItemMeta}>
-                            {w.minimized ? t('atlas.windows.minimized') : t('atlas.windows.visible')}
-                          </span>
-                        </button>
-                      )
-                    }
-                    return (
-                      <div key={wid} className={css.popWinGroup} data-atlas-win-mgr-group={wid}>
-                        <div className={css.popWinGroupHead}>
-                          <span>{t('atlas.window.tabCount', { count: validTabs.length })}</span>
-                          <span>
-                            {w.minimized ? t('atlas.windows.minimized') : t('atlas.windows.visible')}
-                          </span>
-                        </div>
-                        {validTabs.map(tabNode => {
-                          const isTabActive = tabNode.id === activeSid
-                          return (
-                            <button
-                              key={tabNode.id}
-                              type="button"
-                              role="menuitem"
-                              data-atlas-win-mgr-tab={tabNode.id}
-                              className={cx(
-                                css.popItem,
-                                css.popTabItem,
-                                isTabActive && css.popTabItemActive,
-                              )}
-                              onClick={() => {
-                                setWinMgrOpen(false)
-                                openWindow(tabNode.id)
-                              }}
-                            >
-                              <span className={css.popItemLeft}>
-                                <span
-                                  className={css.dotSm}
-                                  style={{ backgroundColor: tabNode.partnerColor }}
-                                  aria-hidden="true"
-                                />
-                                <span className={css.popItemTitle}>{tabNode.title}</span>
-                              </span>
-                              {isTabActive && <span className={css.popActiveDot} aria-hidden="true" />}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    )
-                  })
-                )}
-                <div className={css.popSep} />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className={css.popItem}
-                  onClick={handleToggleTile}
+        <div className={css.hudTopRight}>
+          <div className={cx(css.hudGroup, css.glass)}>
+            <div className={css.hudSearch}>
+              {SEARCH_ICON}
+              <input
+                ref={searchInputRef}
+                type="search"
+                className={css.hudSearchInput}
+                value={searchQuery}
+                placeholder={t('atlas.search.placeholder')}
+                aria-label={t('atlas.search.placeholder')}
+                data-atlas-search="true"
+                onChange={event => setSearchQuery(event.target.value)}
+                onKeyDown={handleSearchKeyDown}
+              />
+              {trimmedSearchQuery.length > 0 && (
+                <span
+                  className={cx(
+                    css.hudSearchCount,
+                    searchDisplayMatches === 0 && css.hudSearchEmpty,
+                  )}
+                  data-atlas-search-count={searchDisplayMatches}
+                  data-atlas-search-empty={searchDisplayMatches === 0 ? 'true' : undefined}
                 >
-                  <span>
-                    {windowsState.isTiled
-                      ? t('atlas.tile.restoreMenu')
-                      : t('atlas.tile.tileMenu')}
-                  </span>
-                </button>
+                  {searchDisplayMatches > 0
+                    ? t('atlas.search.matches', { count: searchDisplayMatches })
+                    : t('atlas.search.noMatches')}
+                </span>
+              )}
+              {searchQuery.length > 0 ? (
                 <button
                   type="button"
-                  role="menuitem"
-                  className={css.popItem}
+                  className={css.hudSearchClear}
+                  aria-label={t('atlas.search.clear')}
+                  title={t('atlas.search.clear')}
+                  data-atlas-search-clear="true"
                   onClick={() => {
-                    setWinMgrOpen(false)
-                    setWindowsState(prev => closeAllAtlasWindows(prev))
-                    for (const list of Object.values(attachmentsBySessionRef.current)) {
-                      revokeAtlasAttachmentUrls(list)
-                    }
-                    setAttachmentsBySession({})
+                    setSearchQuery('')
+                    searchInputRef.current?.focus()
                   }}
                 >
-                  <span>{t('atlas.windows.closeAll')}</span>
+                  {CLEAR_SEARCH_ICON}
                 </button>
-              </div>
-            )}
+              ) : (
+                <span className={css.hudKbd} aria-hidden="true">
+                  /
+                </span>
+              )}
+            </div>
+
+            <span className={css.hudSep} aria-hidden="true" />
+
+            <button
+              type="button"
+              className={cx(css.hudBtn, windowsState.isTiled && css.hudBtnActive)}
+              data-atlas-tile-btn="true"
+              aria-pressed={windowsState.isTiled}
+              title={
+                windowsState.isTiled ? t('atlas.tile.restoreTitle') : t('atlas.tile.tileTitle')
+              }
+              onClick={handleToggleTile}
+            >
+              {TILE_ICON}
+              <span>
+                {windowsState.isTiled ? t('atlas.tile.restore') : t('atlas.tile.tile')}
+              </span>
+            </button>
+
+            <div ref={winMgrWrapRef} className={css.winMgrWrap}>
+              <button
+                type="button"
+                className={cx(css.hudBtn, winMgrOpen && css.hudBtnActive)}
+                data-atlas-win-mgr="true"
+                aria-expanded={winMgrOpen}
+                onClick={() => setWinMgrOpen(prev => !prev)}
+              >
+                {WINDOWS_ICON}
+                <span>{t('atlas.windows.label')}</span>
+                <span className={css.hudCount} data-atlas-win-count={visibleWindowCount}>
+                  {visibleWindowCount}
+                </span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className={css.hudBtn}
+              data-atlas-reset-cam="true"
+              title={t('atlas.camera.resetTitle')}
+              onClick={() => flyToGalaxy()}
+            >
+              {RESET_ICON}
+              <span>{t('atlas.camera.reset')}</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            className={css.hudBtn}
-            data-atlas-reset-cam="true"
-            title={t('atlas.camera.resetTitle')}
-            onClick={() => flyToGalaxy()}
-          >
-            {RESET_ICON}
-            <span>{t('atlas.camera.reset')}</span>
-          </button>
+          {winMgrOpen && (
+            <div
+              ref={winMgrMenuRef}
+              className={cx(css.popMenu, css.glass, css.popoverSurface)}
+              data-atlas-win-mgr-menu="true"
+              role="menu"
+            >
+              <div className={css.popHead}>
+                {t('atlas.windows.header', {
+                  open: visibleWindowCount,
+                  max: ATLAS_MAX_OPEN_WINDOWS,
+                })}
+              </div>
+              {windowsState.windows.length === 0 ? (
+                <div className={css.popHead}>{t('atlas.windows.emptyHint')}</div>
+              ) : (
+                windowsState.windows.map(w => {
+                  const wid = getAtlasWindowId(w)
+                  const activeSid = getAtlasWindowActiveSessionId(w)
+                  const validTabs = getAtlasWindowTabs(w)
+                    .map(sid => sessionByIdMap.get(sid))
+                    .filter((node): node is AtlasSessionNode => Boolean(node && !node.archived))
+                  if (validTabs.length === 0) return null
+                  if (validTabs.length === 1) {
+                    const s = validTabs[0]!
+                    return (
+                      <button
+                        key={wid}
+                        type="button"
+                        role="menuitem"
+                        className={css.popItem}
+                        onClick={() => {
+                          setWinMgrOpen(false)
+                          openWindow(s.id)
+                        }}
+                      >
+                        <span className={css.popItemLeft}>
+                          <span
+                            className={css.dotSm}
+                            style={{ backgroundColor: s.partnerColor }}
+                            aria-hidden="true"
+                          />
+                          <span className={css.popItemTitle}>{s.title}</span>
+                        </span>
+                        <span className={css.popItemMeta}>
+                          {w.minimized ? t('atlas.windows.minimized') : t('atlas.windows.visible')}
+                        </span>
+                      </button>
+                    )
+                  }
+                  return (
+                    <div key={wid} className={css.popWinGroup} data-atlas-win-mgr-group={wid}>
+                      <div className={css.popWinGroupHead}>
+                        <span>{t('atlas.window.tabCount', { count: validTabs.length })}</span>
+                        <span>
+                          {w.minimized ? t('atlas.windows.minimized') : t('atlas.windows.visible')}
+                        </span>
+                      </div>
+                      {validTabs.map(tabNode => {
+                        const isTabActive = tabNode.id === activeSid
+                        return (
+                          <button
+                            key={tabNode.id}
+                            type="button"
+                            role="menuitem"
+                            data-atlas-win-mgr-tab={tabNode.id}
+                            className={cx(
+                              css.popItem,
+                              css.popTabItem,
+                              isTabActive && css.popTabItemActive,
+                            )}
+                            onClick={() => {
+                              setWinMgrOpen(false)
+                              openWindow(tabNode.id)
+                            }}
+                          >
+                            <span className={css.popItemLeft}>
+                              <span
+                                className={css.dotSm}
+                                style={{ backgroundColor: tabNode.partnerColor }}
+                                aria-hidden="true"
+                              />
+                              <span className={css.popItemTitle}>{tabNode.title}</span>
+                            </span>
+                            {isTabActive && <span className={css.popActiveDot} aria-hidden="true" />}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )
+                })
+              )}
+              <div className={css.popSep} />
+              <button
+                type="button"
+                role="menuitem"
+                className={css.popItem}
+                onClick={handleToggleTile}
+              >
+                <span>
+                  {windowsState.isTiled
+                    ? t('atlas.tile.restoreMenu')
+                    : t('atlas.tile.tileMenu')}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={css.popItem}
+                onClick={() => {
+                  setWinMgrOpen(false)
+                  setWindowsState(prev => closeAllAtlasWindows(prev))
+                  for (const list of Object.values(attachmentsBySessionRef.current)) {
+                    revokeAtlasAttachmentUrls(list)
+                  }
+                  setAttachmentsBySession({})
+                }}
+              >
+                <span>{t('atlas.windows.closeAll')}</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -3695,8 +4226,8 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
             </span>
           </div>
 
-          {hasKuiperSessions && (
-            <label className={cx(css.depthChip, css.glass)}>
+          {activeSystemHasKuiper && (
+            <label className={cx(css.depthChip, css.glass)} data-atlas-kuiper-slider="true">
               <span>{t('atlas.kuiper.depthLabel')}</span>
               <input
                 type="range"
@@ -3779,6 +4310,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 tabs={tabSessions}
                 focused={isFocusedWin}
                 enabled={readyForSession && !s.archived}
+                isTabReady={isFloatingTabReady}
                 draft={
                   s.isGroup
                     ? draftStore.getLoungeDraft(s.id)
@@ -3795,6 +4327,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 onCloseTab={handleCloseWindowTab}
                 onReorderTab={handleReorderWindowTab}
                 onDetachTab={handleDetachWindowTab}
+                onCancelDetachedTab={handleCancelDetachedTab}
                 onMergeTab={handleMergeWindowTab}
                 onMergeWindow={handleMergeWindowAllTabs}
                 onTabDragChange={setTabDragPreview}
@@ -3805,7 +4338,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 onClose={handleCloseWindow}
                 onSelectMoon={handleSelectMoon}
                 onMoonsHydrated={handleMoonsHydrated}
+                onInteractionChange={handleFloatingWindowInteractionChange}
                 renderEmbeddedConversation={renderEmbeddedConversation}
+                renderEmbeddedLounge={renderEmbeddedLounge}
                 t={t}
               />
             )
@@ -3854,6 +4389,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
             drawerPinned={drawerPinned}
             geometry={inspectorGeom}
             focused={inspectorFocused}
+            globalDragging={floatingWindowInteracting}
+            sessionWindowOpen={inspectorSessionWindowOpen}
+            onInteractionChange={handleInspectorInteractionChange}
             onFocus={focusInspectorWindow}
             onUpdateGeometry={handleUpdateInspectorGeometry}
             onBackToCluster={handleInspectorBackToCluster}
@@ -3892,12 +4430,12 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                   {t('atlas.hud.archivedCount', { count: tooltipHit.count })}
                 </span>
               </div>
-              <div className={css.btMeta}>{t('atlas.tooltip.blackholeMeta')}</div>
-              <div className={css.btPreview}>{tooltipHit.data.desc}</div>
-              <div className={css.btHint}>
-                <span>{t('atlas.tooltip.enterBlackhole')}</span>
-                <span>{t('atlas.tooltip.rightClickBack')}</span>
+              <div className={css.btMeta}>
+                {activeSystemId === ATLAS_BLACKHOLE_ID && tier !== 'galaxy'
+                  ? t('atlas.tooltip.insideBlackholeMeta')
+                  : t('atlas.tooltip.blackholeMeta')}
               </div>
+              <div className={css.btPreview}>{tooltipHit.data.desc}</div>
             </>
           )}
 
@@ -3915,55 +4453,29 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                     ? tooltipHit.data.isLounge
                       ? t('atlas.tooltip.loungeCluster')
                       : t('atlas.tooltip.partnerStar')
-                    : t('atlas.tooltip.workspaceDomain')}
+                    : tooltipHit.data.isLounge
+                      ? t('atlas.tooltip.loungeCluster')
+                      : t('atlas.tooltip.workspaceDomain')}
                 </span>
               </div>
               <div className={css.btMeta}>
-                {t('atlas.hud.sessionCount', { count: tooltipHit.count })}
+                {activeSystemId === tooltipHit.id && tier !== 'galaxy' && !tooltipHit.isDistant
+                  ? t('atlas.tooltip.insideSystemMeta', { count: tooltipHit.count })
+                  : t('atlas.hud.sessionCount', { count: tooltipHit.count })}
                 {tooltipHit.matchCount > 0
                   ? ` · ${t('atlas.tooltip.matchCount', { count: tooltipHit.matchCount })}`
                   : ''}
               </div>
               <div className={css.btPreview}>{tooltipHit.data.desc}</div>
-              <div className={css.btHint}>
-                <span>
-                  {tooltipHit.isDistant
-                    ? t('atlas.tooltip.crossWarp')
-                    : t('atlas.tooltip.expandSystem')}
-                </span>
-                <span>
-                  {(() => {
-                    const starMeta = resolveDraggableStarHit(
-                      tooltipHit,
-                      lens,
-                      resolvedDefaultAgentId,
-                    )
-                    if (
-                      starMeta?.dragKind === 'workspace-star' &&
-                      (onArchiveWorkspaceSessions || onRequestDeleteWorkspace)
-                    ) {
-                      return t('atlas.tooltip.dragWorkspaceToBlackhole')
-                    }
-                    if (
-                      starMeta?.dragKind === 'partner-star' &&
-                      (onArchivePartnerSessions || onRequestDeletePartner)
-                    ) {
-                      return starMeta.protectedFromDelete
-                        ? t('atlas.tooltip.dragProtectedPartnerToBlackhole')
-                        : t('atlas.tooltip.dragPartnerToBlackhole')
-                    }
-                    if (starMeta?.dragKind === 'lounge-star' && onArchiveLoungeRooms) {
-                      return t('atlas.tooltip.dragLoungeToBlackhole')
-                    }
-                    return t('atlas.tooltip.leftDragOrbit')
-                  })()}
-                </span>
-              </div>
             </>
           )}
 
           {tooltipHit.kind === 'planet' && (() => {
             const livePlanet = sessionByIdMap.get(tooltipHit.id) ?? tooltipHit.data
+            const showWorkspaceInMeta =
+              Boolean(livePlanet.workspaceName) &&
+              !livePlanet.isGroup &&
+              livePlanet.workspaceName !== livePlanet.partnerName
             return (
               <>
                 <div className={css.btTop}>
@@ -3993,24 +4505,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                   </span>
                 </div>
                 <div className={css.btMeta}>
-                  {livePlanet.partnerName} · {livePlanet.workspaceName} ·{' '}
+                  {livePlanet.partnerName}
+                  {showWorkspaceInMeta ? ` · ${livePlanet.workspaceName}` : ''} ·{' '}
                   {formatRelTime(livePlanet.updatedMinutes, t)}
                 </div>
                 {livePlanet.preview && (
                   <div className={css.btPreview}>{livePlanet.preview}</div>
                 )}
-                <div className={css.btHint}>
-                  <span>
-                    {livePlanet.archived || tooltipHit.isArchived
-                      ? t('atlas.tooltip.archivedInspect')
-                      : t('atlas.tooltip.planetZoom')}
-                  </span>
-                  <span>
-                    {livePlanet.archived || tooltipHit.isArchived
-                      ? t('atlas.tooltip.dragSingularity')
-                      : t('atlas.tooltip.dragArchive')}
-                  </span>
-                </div>
               </>
             )
           })()}
@@ -4031,20 +4532,30 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 <span className={css.btBadge}>{moonKindLabel(tooltipHit.data.type, t)}</span>
               </div>
               <div className={css.btMeta}>{tooltipHit.data.detail}</div>
-              <div className={css.btHint}>
-                <span>{t('atlas.tooltip.moonPreview')}</span>
-                <span>{t('atlas.tooltip.hoverBrake')}</span>
-              </div>
             </>
           )}
         </div>
       )}
 
-      {/* 8. Secondary-Confirmation Permanent Delete Modal */}
+      {/* 8. Quiet Empty System / Empty Black Hole Micro-Caption */}
+      {tier === 'system' && activeSysObj && activeSystemSessionCount === 0 && (
+        <div
+          className={css.emptySystemHint}
+          data-atlas-empty-hint={activeSystemId === ATLAS_BLACKHOLE_ID ? 'blackhole' : 'system'}
+          aria-live="polite"
+        >
+          {activeSystemId === ATLAS_BLACKHOLE_ID
+            ? t('atlas.empty.blackHole')
+            : t('atlas.empty.system')}
+        </div>
+      )}
+
+      {/* 9. Secondary-Confirmation Permanent Delete Modal */}
       <ApsisAtlasDeleteModal
         session={deleteTarget}
         previewDeleteSession={previewDeleteSession}
         deleteSession={deleteSession}
+        deleteLoungeRoom={deleteLoungeRoom}
         onArchiveInstead={handleArchive}
         onDeleted={deletedId => {
           setWindowsState(prev => closeAtlasSessionTab(prev, deletedId))
@@ -4056,18 +4567,24 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           } else {
             setInspector(prev => (prev && prev.sessionId === deletedId ? null : prev))
           }
-          const deletedTitle =
-            sessionByIdMap.get(deletedId)?.title ??
-            (deleteTarget?.id === deletedId ? deleteTarget.title : undefined)
-          if (deletedTitle) {
-            showToast(t('atlas.toast.deleted', { title: deletedTitle }))
+          const deletedNode =
+            sessionByIdMap.get(deletedId) ??
+            (deleteTargetFallbackRef.current?.id === deletedId
+              ? deleteTargetFallbackRef.current
+              : undefined)
+          if (deletedNode?.title) {
+            showToast(
+              deletedNode.isGroup
+                ? t('atlas.toast.deletedLounge', { title: deletedNode.title })
+                : t('atlas.toast.deleted', { title: deletedNode.title }),
+            )
           }
         }}
-        onClose={() => setDeleteTarget(null)}
+        onClose={closeDeleteTarget}
         t={t}
       />
 
-      {/* 10. Subtle Bottom Toast Pill */}
+      {/* 10. Subtle Top-Center Toast Pill */}
       {toastMsg && (
         <div className={cx(css.softToast, css.glass, css.popoverSurface)} role="status">
           <span className={css.toastDot} aria-hidden="true" />

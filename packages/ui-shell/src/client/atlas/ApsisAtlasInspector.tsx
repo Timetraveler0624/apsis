@@ -25,7 +25,12 @@ import {
   buildArtifactSandboxSrcDoc,
   readActiveApsisThemePalette,
 } from '../artifacts/sandbox-builder.js'
-import type { ArtifactKind, ArtifactRuntimeBundle } from '../artifacts/types.js'
+import { fnv1a32Hex } from '../artifacts/scanner.js'
+import type {
+  ArtifactKind,
+  ArtifactRuntimeBundle,
+  ArtifactViewportPreset,
+} from '../artifacts/types.js'
 import type { ApsisServiceLookupLike } from '../chat/apsis-stores.js'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import type {
@@ -43,11 +48,23 @@ import type {
   AtlasSessionNode,
   AtlasWindowGeometry,
 } from './atlasTypes.js'
+import { ATLAS_WINDOW_BOTTOM_SAFE_PX } from './atlasWindowLayout.js'
 import type { AtlasZoomRect } from './atlasZoomTransition.js'
 import css from './ApsisAtlasInspector.module.css'
 
 export const ATLAS_MIN_INSPECTOR_W = 320
 export const ATLAS_MIN_INSPECTOR_H = 260
+
+const VIEWPORT_TARGET_WIDTH: Readonly<Record<'tablet' | 'mobile', number>> = {
+  tablet: 768,
+  mobile: 390,
+}
+const STAGE_HORIZONTAL_GUTTER = 24
+const MIN_DIAGRAM_ZOOM = 50
+const MAX_DIAGRAM_ZOOM = 200
+const DIAGRAM_ZOOM_STEP = 25
+
+type InspectorBackdropMode = 'theme' | 'light'
 
 type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 const RESIZE_DIRS: readonly ResizeDir[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']
@@ -60,6 +77,11 @@ export interface ApsisAtlasInspectorProps {
   /** Managed floating window geometry (x, y, w, h, z); falls back to internal state when omitted. */
   readonly geometry?: AtlasWindowGeometry
   readonly focused?: boolean
+  /** True while any sibling floating window is actively being dragged/resized so preview iframes stay shielded. */
+  readonly globalDragging?: boolean
+  /** True when the inspected moon's owning session already has an open floating window, hiding redundant footer button. */
+  readonly sessionWindowOpen?: boolean
+  readonly onInteractionChange?: (interacting: boolean) => void
   readonly onFocus?: () => void
   readonly onUpdateGeometry?: (
     next: Partial<Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'>>,
@@ -106,6 +128,83 @@ const BACK_ICON = (
     <path d="M15 18l-6-6 6-6" />
   </svg>
 )
+
+const MORE_ICON = (
+  <svg viewBox="0 0 16 16" className={css.btnIcon} fill="currentColor" aria-hidden="true">
+    <circle cx="3.5" cy="8" r="1.15" />
+    <circle cx="8" cy="8" r="1.15" />
+    <circle cx="12.5" cy="8" r="1.15" />
+  </svg>
+)
+
+function resolveLightCanvasBackdropColor(): string {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function' || !document.body) {
+    return 'Canvas'
+  }
+  const probe = document.createElement('div')
+  probe.style.colorScheme = 'light'
+  probe.style.backgroundColor = 'Canvas'
+  probe.style.position = 'fixed'
+  probe.style.visibility = 'hidden'
+  probe.style.pointerEvents = 'none'
+  document.body.appendChild(probe)
+  try {
+    const resolved = getComputedStyle(probe).backgroundColor
+    return resolved && !resolved.endsWith(', 0)') && resolved !== 'transparent' ? resolved : 'Canvas'
+  } finally {
+    probe.remove()
+  }
+}
+
+function inferArtifactKindFromFilePath(filePath: string | undefined): ArtifactKind | null {
+  if (!filePath) return null
+  const lower = filePath.trim().toLowerCase()
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html'
+  if (lower.endsWith('.svg')) return 'svg'
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown'
+  if (lower.endsWith('.mmd') || lower.endsWith('.mermaid')) return 'mermaid'
+  return null
+}
+
+function trySetPointerCapture(el: Element | null | undefined, pointerId: number): boolean {
+  if (!el || typeof (el as HTMLElement).setPointerCapture !== 'function') return false
+  try {
+    ;(el as HTMLElement).setPointerCapture(pointerId)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function tryReleasePointerCapture(el: Element | null | undefined, pointerId: number): void {
+  if (!el || typeof (el as HTMLElement).releasePointerCapture !== 'function') return
+  try {
+    if (
+      typeof (el as HTMLElement).hasPointerCapture !== 'function' ||
+      (el as HTMLElement).hasPointerCapture(pointerId)
+    ) {
+      ;(el as HTMLElement).releasePointerCapture(pointerId)
+    }
+  } catch {
+    // Ignore pointer capture release errors after detach
+  }
+}
+
+function readInspectorStageBounds(
+  el: HTMLElement | null,
+): { readonly width: number; readonly height: number } | null {
+  const parent = el?.parentElement
+  if (parent && typeof parent.getBoundingClientRect === 'function') {
+    const r = parent.getBoundingClientRect()
+    if (Number.isFinite(r.width) && r.width > 0 && Number.isFinite(r.height) && r.height > 0) {
+      return { width: r.width, height: r.height }
+    }
+  }
+  if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+    return { width: window.innerWidth, height: window.innerHeight }
+  }
+  return null
+}
 
 function cx(...parts: readonly (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -197,6 +296,9 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
   drawerPinned,
   geometry: controlledGeom,
   focused = true,
+  globalDragging = false,
+  sessionWindowOpen = false,
+  onInteractionChange,
   onFocus,
   onUpdateGeometry,
   onBackToCluster,
@@ -245,10 +347,33 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
 
   const [interacting, setInteracting] = useState(false)
   const cardRef = useRef<HTMLElement | null>(null)
+  const headRef = useRef<HTMLElement | null>(null)
+  const moreWrapRef = useRef<HTMLDivElement | null>(null)
   const activeGestureCleanupRef = useRef<(() => void) | null>(null)
+  const onInteractionChangeRef = useRef(onInteractionChange)
+  onInteractionChangeRef.current = onInteractionChange
+  const interactingStateRef = useRef(false)
+  const setInteractingTracked = useCallback((next: boolean) => {
+    setInteracting(next)
+    if (interactingStateRef.current !== next) {
+      interactingStateRef.current = next
+      onInteractionChangeRef.current?.(next)
+    }
+  }, [])
 
-  // Inline artifact preview state
+  // Inline artifact preview state (aligned with UX-4 R2-E ArtifactCanvasTab)
   const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
+  const [viewport, setViewport] = useState<ArtifactViewportPreset>('desktop')
+  const [backdrop, setBackdrop] = useState<InspectorBackdropMode>('theme')
+  const [diagramZoom, setDiagramZoom] = useState<number>(100)
+  const [moreOpen, setMoreOpen] = useState(false)
+  const [runtimeRetrySeq, setRuntimeRetrySeq] = useState(0)
+  const [themeTick, setThemeTick] = useState(0)
+  const [stageEl, setStageEl] = useState<HTMLDivElement | null>(null)
+  const [stageSize, setStageSize] = useState<{ readonly width: number; readonly height: number }>({
+    width: 0,
+    height: 0,
+  })
   const [allowExternalByKey, setAllowExternalByKey] = useState<Readonly<Record<string, boolean>>>({})
   const [runtimeState, setRuntimeState] = useState<{
     readonly kind: ArtifactKind | null
@@ -263,8 +388,12 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
   const [saving, setSaving] = useState(false)
   const [saveBanner, setSaveBanner] = useState<SaveBannerState>(null)
 
-  // Image zoom state ('fit' or numeric multiplier 0.25..4) & per-media external HTTPS opt-in
+  // Image zoom state ('fit' or numeric multiplier 0.25..4) & natural dimensions for sizer box
   const [imgZoom, setImgZoom] = useState<'fit' | number>('fit')
+  const [imgNaturalSize, setImgNaturalSize] = useState<{
+    readonly width: number
+    readonly height: number
+  } | null>(null)
   const [allowExternalMediaByKey, setAllowExternalMediaByKey] = useState<
     Readonly<Record<string, boolean>>
   >({})
@@ -299,8 +428,80 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
       mountedRef.current = false
       activeGestureCleanupRef.current?.()
       activeGestureCleanupRef.current = null
+      if (interactingStateRef.current) {
+        interactingStateRef.current = false
+        onInteractionChangeRef.current?.(false)
+      }
     }
   }, [])
+
+  // Observe live Apsis theme changes (`data-apsis-theme`) so sandboxed previews & Mermaid repaint live.
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver !== 'function') return
+    const target =
+      document.querySelector('[data-apsis-root-shell]') ??
+      document.querySelector('[data-apsis-theme]') ??
+      document.documentElement
+    if (!target) return
+    const observer = new MutationObserver(() => {
+      setThemeTick(tick => tick + 1)
+    })
+    observer.observe(target, { attributes: true, attributeFilter: ['data-apsis-theme', 'class'] })
+    return () => {
+      observer.disconnect()
+    }
+  }, [])
+
+  // Dismiss compact `More` popover on outside pointerdown, Escape, or window blur (iframe focus).
+  useEffect(() => {
+    if (!moreOpen || typeof document === 'undefined') return
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null
+      if (moreWrapRef.current && target && !moreWrapRef.current.contains(target)) {
+        setMoreOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setMoreOpen(false)
+    }
+    const onBlur = () => setMoreOpen(false)
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    const canListenWindow =
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function' &&
+      typeof window.removeEventListener === 'function'
+    if (canListenWindow) {
+      window.addEventListener('blur', onBlur)
+    }
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+      if (canListenWindow) {
+        window.removeEventListener('blur', onBlur)
+      }
+    }
+  }, [moreOpen])
+
+  // Track preview stage dimensions for proportional viewport scaling & diagram zoom sizer box.
+  useEffect(() => {
+    if (!stageEl) return
+    const measure = () => {
+      const w = stageEl.clientWidth
+      const h = stageEl.clientHeight
+      if (Number.isFinite(w) && w > 0) {
+        const nextH = Number.isFinite(h) && h > 0 ? h : 0
+        setStageSize(prev => (prev.width === w && prev.height === nextH ? prev : { width: w, height: nextH }))
+      }
+    }
+    measure()
+    if (typeof ResizeObserver !== 'function') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(stageEl)
+    return () => {
+      ro.disconnect()
+    }
+  }, [stageEl, viewMode, viewport, runtimeState.loading, runtimeState.error, geom.w, geom.h])
 
   const activeMoon = inspector && inspector.kind !== 'archive' ? inspector.moon : null
   const isMoon = inspector?.kind === 'moon'
@@ -313,11 +514,11 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
   useEffect(() => {
     activeGestureCleanupRef.current?.()
     activeGestureCleanupRef.current = null
-    setInteracting(false)
-  }, [inspectorIdentityKey])
+    setInteractingTracked(false)
+  }, [inspectorIdentityKey, setInteractingTracked])
 
-  // Resolve inline renderable Artifact payload (HTML / SVG / Mermaid / React / Markdown)
-  const inlineArtifact = useMemo(() => {
+  // Resolve direct inline renderable Artifact payload (HTML / SVG / Mermaid / React / Markdown)
+  const directInlineArtifact = useMemo(() => {
     if (!isMoon || !activeMoon) return null
     const entry = activeMoon.artifactEntry
     const kind = entry?.kind ?? activeMoon.artifactKind
@@ -330,22 +531,112 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
       code,
       filename: entry?.filename ?? defaultFilenameForKind(activeMoon.name, kind),
       version: entry?.version ?? 1,
+      truncated: false,
+      sourceKind: 'artifact' as const,
     }
   }, [isMoon, activeMoon])
 
-  const hasInlineArtifact = inlineArtifact !== null
-  const artifactKey = inlineArtifact && sessionId ? `${sessionId}::${inlineArtifact.id}` : ''
+  // Load workspace text for code / deliverables/presented file moons without a direct inline artifact payload
+  // (including `.svg` deliverables even if classified as `'image'` so they promote into the full SVG vector toolbar: `P2-11`).
+  const isSvgWorkspaceFile = Boolean(
+    activeMoon?.filePath && activeMoon.filePath.trim().toLowerCase().endsWith('.svg'),
+  )
+  const readableFilePath =
+    isMoon &&
+    activeMoon &&
+    activeMoon.filePath &&
+    !directInlineArtifact &&
+    activeMoon.type !== 'cluster' &&
+    activeMoon.type !== 'video' &&
+    (activeMoon.type !== 'image' || isSvgWorkspaceFile)
+      ? activeMoon.filePath
+      : undefined
+  const expectedCodeKey = sessionId && readableFilePath ? `${sessionId}::${readableFilePath}` : ''
+  // Include `inspector` reference in deps so re-opening or re-selecting a workspace file moon
+  // always fetches fresh V2 content from disk and refreshes its content hash (`R2-P1-03`).
+  useEffect(() => {
+    if (!sessionId || !readableFilePath) {
+      setFileTextState({ key: '', loading: false, text: null, truncated: false })
+      return
+    }
+    const key = `${sessionId}::${readableFilePath}`
+    const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null
+    let cancelled = false
+    setFileTextState({ key, loading: true, text: null, truncated: false })
+    void readAtlasWorkspaceFileText(ctx, sessionId, readableFilePath, abortCtrl?.signal).then(res => {
+      if (cancelled) return
+      setFileTextState({
+        key,
+        loading: false,
+        text: res !== null ? res.text : null,
+        truncated: Boolean(res?.truncated),
+      })
+    })
+    return () => {
+      cancelled = true
+      abortCtrl?.abort()
+    }
+  }, [ctx, sessionId, readableFilePath, inspector])
+
+  const matchedFileText = fileTextState.key === expectedCodeKey ? fileTextState.text : null
+  const matchedFileLoading = fileTextState.key === expectedCodeKey && fileTextState.loading
+  const matchedFileTruncated = fileTextState.key === expectedCodeKey && fileTextState.truncated
+
+  // Option B: Promote loaded renderable `deliverables/presented` file moons (.html/.svg/.md/.mmd) to inline preview
+  // while strictly preserving `truncated` so truncated reads can NEVER overwrite the full workspace file (`UX6-P0-01`).
+  const inlineArtifact = useMemo(() => {
+    if (directInlineArtifact) return directInlineArtifact
+    if (!isMoon || !activeMoon || !readableFilePath || matchedFileText === null || !matchedFileText.trim()) {
+      return null
+    }
+    const inferredKind = inferArtifactKindFromFilePath(readableFilePath)
+    if (!inferredKind) return null
+    return {
+      id: `file-${activeMoon.id}`,
+      kind: inferredKind,
+      title: activeMoon.name,
+      code: matchedFileText,
+      filename: readableFilePath,
+      version: 1,
+      truncated: matchedFileTruncated,
+      sourceKind: 'file' as const,
+    }
+  }, [directInlineArtifact, isMoon, activeMoon, readableFilePath, matchedFileText, matchedFileTruncated])
+
+  const isWorkspaceFileBacked = inlineArtifact?.sourceKind === 'file'
+  const isTruncatedInlineFile = Boolean(inlineArtifact?.truncated)
+  // Key file-moon external-resource opt-in by content hash so rewritten files at the same path
+  // NEVER inherit stale external-network permissions (`UX6-P1-05`).
+  const artifactKey = useMemo(() => {
+    if (!inlineArtifact || !sessionId) return ''
+    if (inlineArtifact.sourceKind === 'file') {
+      return `${sessionId}::${inlineArtifact.id}::${fnv1a32Hex(inlineArtifact.code)}`
+    }
+    return `${sessionId}::${inlineArtifact.id}`
+  }, [inlineArtifact, sessionId])
   const activeArtifactKeyRef = useRef(artifactKey)
   activeArtifactKeyRef.current = artifactKey
   const allowExternal = artifactKey ? allowExternalByKey[artifactKey] === true : false
 
+  // Close save bar immediately when inspecting a workspace-backed or truncated file preview (`R2-P1-03`)
+  useEffect(() => {
+    if ((isWorkspaceFileBacked || isTruncatedInlineFile) && saveOpen) {
+      setSaveOpen(false)
+    }
+  }, [isWorkspaceFileBacked, isTruncatedInlineFile, saveOpen])
+
   // Reset per-moon transient UI when switching targets
   useEffect(() => {
     setViewMode('preview')
+    setViewport('desktop')
+    setDiagramZoom(100)
+    setMoreOpen(false)
     setImgZoom('fit')
+    setImgNaturalSize(null)
     setCopied(false)
     setSaveOpen(false)
     setSaveBanner(null)
+    setRuntimeRetrySeq(0)
     if (inlineArtifact) {
       setSavePath(inlineArtifact.filename)
     } else {
@@ -366,7 +657,10 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
     }
     let cancelled = false
     setRuntimeState(prev =>
-      prev.kind === inlineArtifactKind && !prev.error && Object.keys(prev.bundle).length > 0
+      prev.kind === inlineArtifactKind &&
+      !prev.error &&
+      Object.keys(prev.bundle).length > 0 &&
+      runtimeRetrySeq === 0
         ? prev
         : { kind: inlineArtifactKind, loading: true, error: null, bundle: {} },
     )
@@ -388,9 +682,10 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
     return () => {
       cancelled = true
     }
-  }, [inlineArtifactKind, fetchImpl])
+  }, [inlineArtifactKind, fetchImpl, runtimeRetrySeq])
 
   const srcDoc = useMemo(() => {
+    void themeTick
     if (!inlineArtifact) return ''
     if (
       (inlineArtifact.kind === 'mermaid' || inlineArtifact.kind === 'react') &&
@@ -405,35 +700,9 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
       allowExternal,
       runtimes: runtimeState.bundle,
       palette: readActiveApsisThemePalette(),
+      backdrop,
     })
-  }, [inlineArtifact, allowExternal, runtimeState])
-
-  // Load full workspace text for modified code/document moons (primitive deps so unrelated session updates never restart load)
-  const codeFilePath = isMoon && activeMoon?.type === 'code' ? activeMoon.filePath : undefined
-  const expectedCodeKey = sessionId && codeFilePath ? `${sessionId}::${codeFilePath}` : ''
-  useEffect(() => {
-    if (!sessionId || !codeFilePath || hasInlineArtifact) {
-      setFileTextState({ key: '', loading: false, text: null, truncated: false })
-      return
-    }
-    const key = `${sessionId}::${codeFilePath}`
-    const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null
-    let cancelled = false
-    setFileTextState({ key, loading: true, text: null, truncated: false })
-    void readAtlasWorkspaceFileText(ctx, sessionId, codeFilePath, abortCtrl?.signal).then(res => {
-      if (cancelled) return
-      setFileTextState({
-        key,
-        loading: false,
-        text: res !== null ? res.text : null,
-        truncated: Boolean(res?.truncated),
-      })
-    })
-    return () => {
-      cancelled = true
-      abortCtrl?.abort()
-    }
-  }, [ctx, sessionId, codeFilePath, hasInlineArtifact])
+  }, [inlineArtifact, allowExternal, runtimeState, backdrop, themeTick])
 
   // Load workspace media bytes (image/video) whenever no safe local data:/blob: thumbnail exists
   const localThumbnailUrl =
@@ -448,7 +717,8 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
     isMoon &&
     activeMoon &&
     (activeMoon.type === 'image' || activeMoon.type === 'video') &&
-    !localThumbnailUrl
+    !localThumbnailUrl &&
+    !isSvgWorkspaceFile
       ? activeMoon.filePath
       : undefined
   const expectedMediaKey = sessionId && mediaFilePath ? `${sessionId}::${mediaFilePath}` : ''
@@ -525,6 +795,8 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
 
       activeGestureCleanupRef.current?.()
       const pointerId = event.pointerId
+      const captureTarget = headRef.current ?? event.currentTarget
+      const captured = trySetPointerCapture(captureTarget, pointerId)
       const startX = event.clientX
       const startY = event.clientY
       const ox = geomRef.current.x
@@ -533,6 +805,7 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
       let lastDy = 0
       let moved = false
       let rafId: number | null = null
+      let finished = false
 
       const applyDragTransform = (): void => {
         rafId = null
@@ -542,8 +815,43 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
         }
       }
 
+      const cleanup = (finishMode: 'commit' | 'revert' | 'abort'): void => {
+        if (finished) return
+        finished = true
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        if (captured) {
+          tryReleasePointerCapture(captureTarget, pointerId)
+        }
+        const el = cardRef.current
+        if (el) {
+          el.style.transform = ''
+        }
+        setInteractingTracked(false)
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('keydown', onEsc, true)
+        window.removeEventListener('blur', onBlur)
+        if (activeGestureCleanupRef.current === abortCleanup) {
+          activeGestureCleanupRef.current = null
+        }
+        if (finishMode === 'commit' && moved) {
+          updateGeom({
+            x: ox + lastDx,
+            y: oy + lastDy,
+          })
+        }
+      }
+
       const onMove = (moveEv: PointerEvent): void => {
         if (moveEv.pointerId !== pointerId) return
+        if (typeof moveEv.buttons === 'number' && moveEv.buttons === 0) {
+          cleanup('commit')
+          return
+        }
         lastDx = moveEv.clientX - startX
         lastDy = moveEv.clientY - startY
         moved = true
@@ -555,41 +863,37 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
           applyDragTransform()
         }
       }
-      const cleanup = (commitPosition: boolean): void => {
-        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(rafId)
-          rafId = null
-        }
-        const el = cardRef.current
-        if (el) {
-          el.style.transform = ''
-        }
-        setInteracting(false)
-        window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onUp)
-        window.removeEventListener('pointercancel', onUp)
-        if (activeGestureCleanupRef.current === cancelCleanup) {
-          activeGestureCleanupRef.current = null
-        }
-        if (commitPosition && moved) {
-          updateGeom({
-            x: ox + lastDx,
-            y: oy + lastDy,
-          })
-        }
-      }
-      const cancelCleanup = (): void => cleanup(false)
+      const abortCleanup = (): void => cleanup('abort')
       const onUp = (upEv: PointerEvent): void => {
         if (upEv.pointerId !== pointerId) return
-        cleanup(true)
+        cleanup('commit')
       }
-      setInteracting(true)
-      activeGestureCleanupRef.current = cancelCleanup
+      const onCancel = (cancelEv: PointerEvent): void => {
+        if (cancelEv.pointerId !== pointerId) return
+        cleanup('revert')
+      }
+      const onEsc = (keyEv: KeyboardEvent): void => {
+        const legacyCode = (keyEv as KeyboardEvent & { readonly keyCode?: number }).keyCode
+        if (keyEv.isComposing || legacyCode === 229) return
+        if (keyEv.key === 'Escape') {
+          keyEv.preventDefault()
+          keyEv.stopPropagation()
+          keyEv.stopImmediatePropagation?.()
+          cleanup('revert')
+        }
+      }
+      const onBlur = (): void => {
+        cleanup('revert')
+      }
+      setInteractingTracked(true)
+      activeGestureCleanupRef.current = abortCleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
-      window.addEventListener('pointercancel', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      window.addEventListener('keydown', onEsc, { capture: true })
+      window.addEventListener('blur', onBlur)
     },
-    [onFocus, updateGeom],
+    [onFocus, setInteractingTracked, updateGeom],
   )
 
   const handleResizePointerDown = useCallback(
@@ -601,80 +905,150 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
 
       activeGestureCleanupRef.current?.()
       const pointerId = event.pointerId
+      const captureTarget = event.currentTarget
+      const captured = trySetPointerCapture(captureTarget, pointerId)
       const startX = event.clientX
       const startY = event.clientY
       const ox = geomRef.current.x
       const oy = geomRef.current.y
       const ow = geomRef.current.w
       const oh = geomRef.current.h
-      let pendingRect: { x: number; y: number; w: number; h: number } | null = null
+      const rightAnchor = ox + ow
+      const bottomAnchor = oy + oh
+      const stageBounds = readInspectorStageBounds(cardRef.current)
+      const minLeft = Math.min(ox, 8)
+      const minTop = Math.min(oy, 56)
+      let latestRect: { x: number; y: number; w: number; h: number } | null = null
       let rafId: number | null = null
+      let finished = false
 
-      const flushResize = (): void => {
+      const applyDomResizePreview = (rect: { readonly x: number; readonly y: number; readonly w: number; readonly h: number }): void => {
+        const el = cardRef.current
+        if (!el) return
+        el.style.left = `${Math.round(rect.x)}px`
+        el.style.top = `${Math.round(rect.y)}px`
+        el.style.width = `${Math.round(rect.w)}px`
+        el.style.height = `${Math.round(rect.h)}px`
+      }
+
+      const flushPreview = (): void => {
         rafId = null
-        if (!pendingRect) return
-        const next = pendingRect
-        pendingRect = null
-        updateGeom(next)
+        if (!latestRect) return
+        applyDomResizePreview(latestRect)
+      }
+
+      const cleanup = (finishMode: 'commit' | 'revert' | 'abort'): void => {
+        if (finished) return
+        finished = true
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        if (captured) {
+          tryReleasePointerCapture(captureTarget, pointerId)
+        }
+        if (finishMode === 'commit') {
+          // ALWAYS reset DOM inline preview styles back to canonical pre-gesture props BEFORE
+          // committing so a boundary clamp returning unchanged `geometry` never leaves stale
+          // out-of-bounds preview styles stuck on the DOM (`R2-P2-03`).
+          applyDomResizePreview({ x: ox, y: oy, w: ow, h: oh })
+          if (latestRect) {
+            updateGeom(latestRect)
+          }
+        } else {
+          applyDomResizePreview({ x: ox, y: oy, w: ow, h: oh })
+        }
+        latestRect = null
+        setInteractingTracked(false)
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('keydown', onEsc, true)
+        window.removeEventListener('blur', onBlur)
+        if (activeGestureCleanupRef.current === abortCleanup) {
+          activeGestureCleanupRef.current = null
+        }
       }
 
       const onMove = (moveEv: PointerEvent): void => {
         if (moveEv.pointerId !== pointerId) return
+        if (typeof moveEv.buttons === 'number' && moveEv.buttons === 0) {
+          cleanup('commit')
+          return
+        }
         const dx = moveEv.clientX - startX
         const dy = moveEv.clientY - startY
         let nx = ox
         let ny = oy
         let nw = ow
         let nh = oh
-        if (dir.includes('e')) nw = Math.max(ATLAS_MIN_INSPECTOR_W, ow + dx)
-        if (dir.includes('s')) nh = Math.max(ATLAS_MIN_INSPECTOR_H, oh + dy)
+        if (dir.includes('e')) {
+          nw = Math.max(ATLAS_MIN_INSPECTOR_W, ow + dx)
+          if (stageBounds) {
+            const maxW = Math.max(ATLAS_MIN_INSPECTOR_W, Math.max(ow, stageBounds.width - ox - 8))
+            nw = Math.min(nw, maxW)
+          }
+        }
+        if (dir.includes('s')) {
+          nh = Math.max(ATLAS_MIN_INSPECTOR_H, oh + dy)
+          if (stageBounds) {
+            const maxH = Math.max(
+              ATLAS_MIN_INSPECTOR_H,
+              Math.max(oh, stageBounds.height - oy - ATLAS_WINDOW_BOTTOM_SAFE_PX),
+            )
+            nh = Math.min(nh, maxH)
+          }
+        }
         if (dir.includes('w')) {
-          nw = Math.max(ATLAS_MIN_INSPECTOR_W, ow - dx)
-          nx = ox + (ow - nw)
+          const maxW = Math.max(ATLAS_MIN_INSPECTOR_W, rightAnchor - minLeft)
+          nw = Math.min(maxW, Math.max(ATLAS_MIN_INSPECTOR_W, ow - dx))
+          nx = rightAnchor - nw
         }
         if (dir.includes('n')) {
-          nh = Math.max(ATLAS_MIN_INSPECTOR_H, oh - dy)
-          ny = oy + (oh - nh)
+          const maxH = Math.max(ATLAS_MIN_INSPECTOR_H, bottomAnchor - minTop)
+          nh = Math.min(maxH, Math.max(ATLAS_MIN_INSPECTOR_H, oh - dy))
+          ny = bottomAnchor - nh
         }
-        pendingRect = { x: nx, y: ny, w: nw, h: nh }
+        latestRect = { x: nx, y: ny, w: nw, h: nh }
         if (typeof requestAnimationFrame === 'function') {
           if (rafId === null) {
-            rafId = requestAnimationFrame(flushResize)
+            rafId = requestAnimationFrame(flushPreview)
           }
         } else {
-          flushResize()
+          flushPreview()
         }
       }
-      const cleanup = (flushFinal: boolean): void => {
-        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(rafId)
-          rafId = null
-        }
-        if (flushFinal && pendingRect) {
-          flushResize()
-        } else {
-          pendingRect = null
-        }
-        setInteracting(false)
-        window.removeEventListener('pointermove', onMove)
-        window.removeEventListener('pointerup', onUp)
-        window.removeEventListener('pointercancel', onUp)
-        if (activeGestureCleanupRef.current === cancelCleanup) {
-          activeGestureCleanupRef.current = null
-        }
-      }
-      const cancelCleanup = (): void => cleanup(false)
+      const abortCleanup = (): void => cleanup('abort')
       const onUp = (upEv: PointerEvent): void => {
         if (upEv.pointerId !== pointerId) return
-        cleanup(true)
+        cleanup('commit')
       }
-      setInteracting(true)
-      activeGestureCleanupRef.current = cancelCleanup
+      const onCancel = (cancelEv: PointerEvent): void => {
+        if (cancelEv.pointerId !== pointerId) return
+        cleanup('revert')
+      }
+      const onEsc = (keyEv: KeyboardEvent): void => {
+        const legacyCode = (keyEv as KeyboardEvent & { readonly keyCode?: number }).keyCode
+        if (keyEv.isComposing || legacyCode === 229) return
+        if (keyEv.key === 'Escape') {
+          keyEv.preventDefault()
+          keyEv.stopPropagation()
+          keyEv.stopImmediatePropagation?.()
+          cleanup('revert')
+        }
+      }
+      const onBlur = (): void => {
+        cleanup('revert')
+      }
+      setInteractingTracked(true)
+      activeGestureCleanupRef.current = abortCleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
-      window.addEventListener('pointercancel', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      window.addEventListener('keydown', onEsc, { capture: true })
+      window.addEventListener('blur', onBlur)
     },
-    [onFocus, updateGeom],
+    [onFocus, setInteractingTracked, updateGeom],
   )
 
   // ── Inline Artifact Actions ──
@@ -698,16 +1072,17 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
     if (inlineArtifact.kind === 'svg') return inlineArtifact.code
     if (inlineArtifact.kind === 'mermaid') {
       const result = await preflightRenderMermaid(inlineArtifact.code, {
-        theme: 'dark',
+        theme: backdrop === 'light' ? 'default' : 'dark',
         ...(mermaidApi ? { mermaidApi } : {}),
       })
       return result.ok ? result.svg : null
     }
     return null
-  }, [inlineArtifact, mermaidApi])
+  }, [inlineArtifact, backdrop, mermaidApi])
 
   const handleExportSvg = useCallback(async () => {
-    if (!inlineArtifact || exportBusy) return
+    if (!inlineArtifact || inlineArtifact.truncated || exportBusy) return
+    setMoreOpen(false)
     setExportBusy(true)
     try {
       const svg = await resolveSvgForExport()
@@ -724,7 +1099,8 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
   }, [inlineArtifact, exportBusy, resolveSvgForExport, t])
 
   const handleExportPng = useCallback(async () => {
-    if (!inlineArtifact || exportBusy) return
+    if (!inlineArtifact || inlineArtifact.truncated || exportBusy) return
+    setMoreOpen(false)
     setExportBusy(true)
     try {
       const svg = await resolveSvgForExport()
@@ -732,16 +1108,21 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
         setSaveBanner({ tone: 'error', message: t('artifact.canvas.exportError') })
         return
       }
-      await exportSvgAsPngDownload(svg, inlineArtifact.filename)
+      const bg =
+        backdrop === 'light'
+          ? resolveLightCanvasBackdropColor()
+          : readActiveApsisThemePalette().canvas
+      await exportSvgAsPngDownload(svg, inlineArtifact.filename, 2, { backgroundColor: bg })
     } catch {
       setSaveBanner({ tone: 'error', message: t('artifact.canvas.exportError') })
     } finally {
       if (mountedRef.current) setExportBusy(false)
     }
-  }, [inlineArtifact, exportBusy, resolveSvgForExport, t])
+  }, [inlineArtifact, backdrop, exportBusy, resolveSvgForExport, t])
 
   const handleExportHtml = useCallback(() => {
-    if (!inlineArtifact) return
+    if (!inlineArtifact || inlineArtifact.truncated) return
+    setMoreOpen(false)
     const htmlPayload =
       inlineArtifact.kind === 'html'
         ? inlineArtifact.code
@@ -753,12 +1134,21 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
             allowExternal,
             runtimes: runtimeState.bundle,
             palette: readActiveApsisThemePalette(),
+            backdrop,
           })
     exportHtmlDownload(htmlPayload, inlineArtifact.filename)
-  }, [inlineArtifact, srcDoc, allowExternal, runtimeState.bundle])
+  }, [inlineArtifact, srcDoc, allowExternal, runtimeState.bundle, backdrop])
 
   const handleConfirmSave = useCallback(async () => {
-    if (!inlineArtifact || !session || saving) return
+    if (
+      !inlineArtifact ||
+      inlineArtifact.sourceKind === 'file' ||
+      inlineArtifact.truncated ||
+      !session ||
+      saving
+    ) {
+      return
+    }
     const reqSeq = ++saveSeqRef.current
     const targetKey = activeArtifactKeyRef.current
     setSaving(true)
@@ -862,9 +1252,15 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
     isMoon &&
     !session.archived &&
     !session.isGroup &&
-    Boolean(onOpenArtifactInFocus && inspector.moon.artifactEntry)
-  const canExportSvgPng =
+    Boolean(
+      onOpenArtifactInFocus &&
+        (inspector.moon.artifactEntry ||
+          (inspector.moon.artifactKind && (inspector.moon.snippet ?? '').trim().length > 0) ||
+          inspector.moon.filePath),
+    )
+  const isDiagramKind =
     inlineArtifact !== null && (inlineArtifact.kind === 'svg' || inlineArtifact.kind === 'mermaid')
+  const canExportSvgPng = isDiagramKind
 
   const matchedMediaBlobUrl =
     mediaBlobState.key === expectedMediaKey ? mediaBlobState.url : null
@@ -882,11 +1278,69 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
     isMoon && inspector.moon.type === 'image' ? resolvedMediaUrl : null
   const effectiveVideoUrl =
     isMoon && inspector.moon.type === 'video' ? resolvedMediaUrl : null
-  const matchedFileText = fileTextState.key === expectedCodeKey ? fileTextState.text : null
-  const matchedFileLoading = fileTextState.key === expectedCodeKey && fileTextState.loading
-  const matchedFileTruncated = fileTextState.key === expectedCodeKey && fileTextState.truncated
   const effectiveCodeContent =
     matchedFileText !== null ? matchedFileText : isMoon ? (inspector.moon.snippet ?? null) : null
+
+  // Compute proportional viewport scaling & real outer sizer box matching UX-4 R2-E `ArtifactCanvasTab`
+  const stageWidth = stageSize.width
+  const stageHeight = stageSize.height
+  const effectiveViewportScale = (() => {
+    if (!inlineArtifact || isDiagramKind || viewport === 'desktop') return 1
+    const targetW = VIEWPORT_TARGET_WIDTH[viewport]
+    if (stageWidth <= 0) return 1
+    const availW = Math.max(160, stageWidth - STAGE_HORIZONTAL_GUTTER)
+    return availW < targetW ? Math.max(0.32, availW / targetW) : 1
+  })()
+  const diagramZoomScale = isDiagramKind ? diagramZoom / 100 : 1
+  const isViewportScaled = Boolean(inlineArtifact && !isDiagramKind && effectiveViewportScale < 0.999)
+  const isDiagramZoomed = Boolean(inlineArtifact && isDiagramKind && diagramZoom !== 100)
+
+  let scaleBoxStyle: CSSProperties | undefined
+  let frameScaleStyle: CSSProperties | undefined
+  if (isViewportScaled && viewport !== 'desktop') {
+    const targetW = VIEWPORT_TARGET_WIDTH[viewport]
+    const availH = stageHeight > 0 ? Math.max(220, stageHeight - STAGE_HORIZONTAL_GUTTER) : 420
+    const targetH = Math.round(availH / effectiveViewportScale)
+    const scaledW = Math.round(targetW * effectiveViewportScale)
+    const scaledH = Math.round(targetH * effectiveViewportScale)
+    scaleBoxStyle = { width: `${String(scaledW)}px`, height: `${String(scaledH)}px` }
+    frameScaleStyle = {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      width: `${String(targetW)}px`,
+      height: `${String(targetH)}px`,
+      transform: `scale(${effectiveViewportScale.toFixed(4)})`,
+      transformOrigin: 'top left',
+    }
+  } else if (isDiagramZoomed) {
+    if (stageWidth > 0 && stageHeight > 0) {
+      const baseW = Math.max(220, stageWidth)
+      const baseH = Math.max(220, stageHeight)
+      scaleBoxStyle = {
+        width: `${String(Math.round(baseW * diagramZoomScale))}px`,
+        height: `${String(Math.round(baseH * diagramZoomScale))}px`,
+      }
+      frameScaleStyle = {
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: `${String(baseW)}px`,
+        height: `${String(baseH)}px`,
+        transform: `scale(${diagramZoomScale.toFixed(2)})`,
+        transformOrigin: 'top left',
+      }
+    } else {
+      frameScaleStyle = {
+        transform: `scale(${diagramZoomScale.toFixed(2)})`,
+        transformOrigin: 'top left',
+      }
+    }
+  }
+
+  const showMoonOpenWindowBtn = isMoon && !session.archived && !sessionWindowOpen
+  const showFooter = showMoonOpenWindowBtn || isArchive
+  const showDragShield = interacting || globalDragging
 
   const cardStyle: CSSProperties = {
     left: `${geom.x}px`,
@@ -906,7 +1360,7 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
       aria-label={titleText}
       onPointerDown={() => onFocus?.()}
     >
-      <header className={css.head} onPointerDown={handleHeaderPointerDown}>
+      <header ref={headRef} className={css.head} onPointerDown={handleHeaderPointerDown}>
         <div className={css.headLeft}>
           {fromCluster && onBackToCluster && (
             <button
@@ -975,7 +1429,7 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
         </div>
       </header>
 
-      {/* Inline Artifact Live Preview Toolbar */}
+      {/* Inline Artifact Live Preview Toolbar (UX-4 R2-E parity) */}
       {inlineArtifact && (
         <>
           <div className={css.toolbar} data-atlas-inspector-toolbar="artifact">
@@ -1000,72 +1454,265 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
                   {t('artifact.canvas.modeSource')}
                 </button>
               </div>
-              <button
-                type="button"
-                className={cx(css.toolBtn, allowExternal && css.toolBtnWarn)}
-                aria-pressed={allowExternal}
-                title={
-                  allowExternal
-                    ? t('artifact.canvas.externalTooltipOn')
-                    : t('artifact.canvas.externalTooltipOff')
-                }
-                data-atlas-inspector-external={allowExternal ? 'on' : 'off'}
-                onClick={() =>
-                  setAllowExternalByKey(prev => ({ ...prev, [artifactKey]: !allowExternal }))
-                }
-              >
-                {allowExternal ? t('artifact.canvas.externalOn') : t('artifact.canvas.externalOff')}
-              </button>
             </div>
 
             <div className={css.toolbarGroup}>
-              {canExportSvgPng ? (
-                <>
-                  <button
-                    type="button"
-                    className={css.toolBtn}
-                    disabled={exportBusy}
-                    onClick={() => void handleExportSvg()}
-                  >
-                    {t('artifact.canvas.exportSvg')}
-                  </button>
-                  <button
-                    type="button"
-                    className={css.toolBtn}
-                    disabled={exportBusy}
-                    onClick={() => void handleExportPng()}
-                  >
-                    {t('artifact.canvas.exportPng')}
-                  </button>
-                </>
-              ) : (
+              {viewMode === 'preview' && (
+                isDiagramKind ? (
+                  <div className={css.segmented} role="group" data-atlas-inspector-zoom="true">
+                    <button
+                      type="button"
+                      className={css.segBtn}
+                      disabled={diagramZoom <= MIN_DIAGRAM_ZOOM}
+                      aria-label={t('artifact.canvas.zoomOut')}
+                      title={t('artifact.canvas.zoomOut')}
+                      data-atlas-inspector-zoom-action="out"
+                      onClick={() =>
+                        setDiagramZoom(prev => Math.max(MIN_DIAGRAM_ZOOM, prev - DIAGRAM_ZOOM_STEP))
+                      }
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      className={css.segBtn}
+                      aria-label={t('artifact.canvas.zoomFit')}
+                      title={t('artifact.canvas.zoomFit')}
+                      data-atlas-inspector-zoom-action="fit"
+                      onClick={() => setDiagramZoom(100)}
+                    >
+                      {diagramZoom === 100 ? t('artifact.canvas.zoomFit') : `${String(diagramZoom)}%`}
+                    </button>
+                    <button
+                      type="button"
+                      className={css.segBtn}
+                      disabled={diagramZoom >= MAX_DIAGRAM_ZOOM}
+                      aria-label={t('artifact.canvas.zoomIn')}
+                      title={t('artifact.canvas.zoomIn')}
+                      data-atlas-inspector-zoom-action="in"
+                      onClick={() =>
+                        setDiagramZoom(prev => Math.min(MAX_DIAGRAM_ZOOM, prev + DIAGRAM_ZOOM_STEP))
+                      }
+                    >
+                      +
+                    </button>
+                  </div>
+                ) : (
+                  <div className={css.segmented} role="group">
+                    <button
+                      type="button"
+                      className={css.segBtn}
+                      aria-pressed={viewport === 'desktop'}
+                      title={t('artifact.canvas.viewportDesktop')}
+                      data-atlas-inspector-viewport="desktop"
+                      onClick={() => setViewport('desktop')}
+                    >
+                      {t('artifact.canvas.viewportDesktop')}
+                    </button>
+                    <button
+                      type="button"
+                      className={css.segBtn}
+                      aria-pressed={viewport === 'tablet'}
+                      title={t('artifact.canvas.viewportTablet')}
+                      data-atlas-inspector-viewport="tablet"
+                      onClick={() => setViewport('tablet')}
+                    >
+                      {t('artifact.canvas.viewportTabletShort')}
+                    </button>
+                    <button
+                      type="button"
+                      className={css.segBtn}
+                      aria-pressed={viewport === 'mobile'}
+                      title={t('artifact.canvas.viewportMobile')}
+                      data-atlas-inspector-viewport="mobile"
+                      onClick={() => setViewport('mobile')}
+                    >
+                      {t('artifact.canvas.viewportMobileShort')}
+                    </button>
+                  </div>
+                )
+              )}
+
+              <div ref={moreWrapRef} className={css.moreWrap}>
                 <button
                   type="button"
-                  className={css.toolBtn}
-                  onClick={handleExportHtml}
+                  className={cx(css.toolIconBtn, allowExternal && css.toolBtnWarn)}
+                  aria-haspopup="menu"
+                  aria-expanded={moreOpen}
+                  aria-label={t('artifact.canvas.moreActions')}
+                  title={
+                    allowExternal
+                      ? `${t('artifact.canvas.moreActions')} · ${t('artifact.canvas.externalOn')}`
+                      : t('artifact.canvas.moreActions')
+                  }
+                  data-atlas-inspector-more-toggle="true"
+                  onClick={() => setMoreOpen(prev => !prev)}
                 >
-                  {t('artifact.canvas.exportHtml')}
+                  {MORE_ICON}
+                  {allowExternal && <span className={css.warnDot} aria-hidden="true" />}
                 </button>
-              )}
-              <button
-                type="button"
-                className={css.toolBtn}
-                onClick={() => void handleCopyText(inlineArtifact.code)}
-              >
-                {copied ? t('artifact.canvas.copied') : t('artifact.canvas.copySource')}
-              </button>
-              <button
-                type="button"
-                className={css.toolBtn}
-                aria-expanded={saveOpen}
-                onClick={() => setSaveOpen(prev => !prev)}
-              >
-                {t('artifact.canvas.saveWorkspace')}
-              </button>
+
+                {moreOpen && (
+                  <div
+                    className={css.moreMenu}
+                    role="menu"
+                    aria-label={t('artifact.canvas.moreActions')}
+                    data-atlas-inspector-more-menu="true"
+                  >
+                    {viewMode === 'preview' && (
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={backdrop === 'light'}
+                        className={cx(css.menuItem, backdrop === 'light' && css.menuItemActive)}
+                        data-atlas-inspector-backdrop={backdrop}
+                        onClick={() => {
+                          setBackdrop(prev => (prev === 'theme' ? 'light' : 'theme'))
+                          setMoreOpen(false)
+                        }}
+                      >
+                        <span className={css.menuDot} aria-hidden="true" />
+                        <span className={css.menuItemLabel}>
+                          {backdrop === 'light'
+                            ? t('artifact.canvas.backdropDark')
+                            : t('artifact.canvas.backdropLight')}
+                        </span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={css.menuItem}
+                      data-atlas-inspector-copy="true"
+                      onClick={() => {
+                        void handleCopyText(inlineArtifact.code)
+                        setMoreOpen(false)
+                      }}
+                    >
+                      <span className={css.menuItemLabel}>
+                        {copied ? t('artifact.canvas.copied') : t('artifact.canvas.copySource')}
+                      </span>
+                    </button>
+
+                    {canExportSvgPng ? (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={css.menuItem}
+                          disabled={exportBusy || isTruncatedInlineFile}
+                          data-atlas-inspector-export="svg"
+                          onClick={() => void handleExportSvg()}
+                        >
+                          <span className={css.menuItemLabel}>{t('artifact.canvas.exportSvg')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={css.menuItem}
+                          disabled={exportBusy || isTruncatedInlineFile}
+                          data-atlas-inspector-export="png"
+                          onClick={() => void handleExportPng()}
+                        >
+                          <span className={css.menuItemLabel}>{t('artifact.canvas.exportPng')}</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={css.menuItem}
+                        disabled={isTruncatedInlineFile}
+                        data-atlas-inspector-export="html"
+                        onClick={handleExportHtml}
+                      >
+                        <span className={css.menuItemLabel}>{t('artifact.canvas.exportHtml')}</span>
+                      </button>
+                    )}
+
+                    {!isWorkspaceFileBacked && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={css.menuItem}
+                        disabled={isTruncatedInlineFile}
+                        aria-expanded={saveOpen}
+                        data-atlas-inspector-save-toggle="true"
+                        onClick={() => {
+                          if (isTruncatedInlineFile) return
+                          setMoreOpen(false)
+                          setSaveOpen(prev => !prev)
+                        }}
+                      >
+                        <span className={css.menuItemLabel}>{t('artifact.canvas.saveWorkspace')}</span>
+                      </button>
+                    )}
+
+                    <div className={css.menuDivider} role="separator" />
+
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={allowExternal}
+                      className={cx(css.menuItem, allowExternal && css.menuItemWarn)}
+                      title={
+                        allowExternal
+                          ? t('artifact.canvas.externalTooltipOn')
+                          : t('artifact.canvas.externalTooltipOff')
+                      }
+                      data-atlas-inspector-external={allowExternal ? 'on' : 'off'}
+                      onClick={() => {
+                        setAllowExternalByKey(prev => ({ ...prev, [artifactKey]: !allowExternal }))
+                        setMoreOpen(false)
+                      }}
+                    >
+                      <span className={css.menuDot} aria-hidden="true" />
+                      <span className={css.menuItemLabel}>
+                        {allowExternal
+                          ? t('artifact.canvas.externalOn')
+                          : t('artifact.canvas.externalOff')}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
-          {saveOpen && (
+          {isTruncatedInlineFile && (
+            <div
+              className={css.statusBar}
+              role="status"
+              data-atlas-inspector-truncated-banner="true"
+            >
+              <span>{t('atlas.inspector.fileTruncated')}</span>
+              {canOpenFocusCanvas && onOpenArtifactInFocus && inspector.kind === 'moon' && (
+                <button
+                  type="button"
+                  className={css.toolBtn}
+                  data-atlas-inspector-open-full-focus="true"
+                  onClick={() => {
+                    const r = cardRef.current?.getBoundingClientRect()
+                    const domRect: AtlasZoomRect | undefined =
+                      r && r.width > 10 && r.height > 10
+                        ? {
+                            left: Math.round(r.left),
+                            top: Math.round(r.top),
+                            width: Math.round(r.width),
+                            height: Math.round(r.height),
+                          }
+                        : undefined
+                    onOpenArtifactInFocus(session.id, inspector.moon, domRect)
+                  }}
+                >
+                  {t('atlas.inspector.openInCanvas')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {saveOpen && !isWorkspaceFileBacked && !isTruncatedInlineFile && (
             <div className={css.saveBar}>
               <input
                 type="text"
@@ -1106,8 +1753,19 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
                 saveBanner.tone === 'success' && css.statusSuccess,
               )}
               role="status"
+              data-atlas-inspector-status={saveBanner.tone}
             >
-              {saveBanner.message}
+              <span>{saveBanner.message}</span>
+              <button
+                type="button"
+                className={css.statusDismissBtn}
+                aria-label={t('artifact.canvas.dismissStatus')}
+                title={t('artifact.canvas.dismissStatus')}
+                data-atlas-inspector-status-dismiss="true"
+                onClick={() => setSaveBanner(null)}
+              >
+                ×
+              </button>
             </div>
           )}
         </>
@@ -1202,47 +1860,108 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
               <p className={css.desc}>{t('artifact.canvas.loadingRuntime')}</p>
             </div>
           ) : runtimeState.error ? (
-            <div className={css.centerState}>
+            <div className={css.centerState} data-atlas-inspector-runtime="error">
               <p className={css.errorText}>
                 {t('artifact.canvas.runtimeError', { message: runtimeState.error })}
               </p>
+              <button
+                type="button"
+                className={css.toolBtn}
+                data-atlas-inspector-runtime-retry="true"
+                onClick={() => setRuntimeRetrySeq(seq => seq + 1)}
+              >
+                {t('artifact.canvas.retryRuntime')}
+              </button>
             </div>
           ) : (
-            <div className={css.sandboxWrap}>
-              <iframe
-                className={css.sandboxIframe}
-                // SECURITY INVARIANT: NEVER add `allow-same-origin`.
-                sandbox="allow-scripts"
-                referrerPolicy="no-referrer"
-                srcDoc={srcDoc}
-                title={t('artifact.canvas.iframeTitle', { title: inlineArtifact.title })}
-                data-apsis-atlas-inline-iframe="true"
-              />
-              {interacting && <div className={css.dragShield} aria-hidden="true" />}
+            <div
+              ref={setStageEl}
+              className={cx(css.sandboxWrap, isDiagramZoomed && css.sandboxWrapZoomed)}
+              data-viewport={isDiagramKind ? 'desktop' : viewport}
+              data-backdrop={backdrop}
+              data-zoom-percent={isDiagramKind ? String(diagramZoom) : undefined}
+              data-atlas-inspector-stage="true"
+            >
+              <div
+                className={scaleBoxStyle ? css.scaleBox : css.scaleBoxFluid}
+                style={scaleBoxStyle}
+                data-atlas-inspector-scale-box={scaleBoxStyle ? 'true' : 'false'}
+              >
+                <div
+                  className={cx(css.frameWrap, frameScaleStyle && css.frameWrapScaled)}
+                  style={frameScaleStyle}
+                >
+                  <iframe
+                    className={css.sandboxIframe}
+                    // SECURITY INVARIANT: NEVER add `allow-same-origin`.
+                    sandbox="allow-scripts"
+                    referrerPolicy="no-referrer"
+                    srcDoc={srcDoc}
+                    title={t('artifact.canvas.iframeTitle', { title: inlineArtifact.title })}
+                    data-apsis-atlas-inline-iframe="true"
+                  />
+                </div>
+              </div>
+              {showDragShield && (
+                <div
+                  className={css.dragShield}
+                  data-atlas-inspector-drag-shield="true"
+                  aria-hidden="true"
+                />
+              )}
             </div>
           )
         )}
 
-        {/* Non-artifact Moons: Image / Video / Modified Code File */}
+        {/* Non-artifact Moons: Image / Video / Modified Code & Deliverable File */}
         {isMoon && !inlineArtifact && (
           <>
             {inspector.moon.type === 'image' && (
               effectiveImageUrl ? (
                 <div
-                  className={css.imageViewport}
+                  className={cx(
+                    css.imageViewport,
+                    typeof imgZoom === 'number' && css.imageViewportZoomed,
+                  )}
                   onWheel={handleImageWheel}
                   data-atlas-inspector-image="true"
                 >
-                  <img
-                    src={effectiveImageUrl}
-                    alt={inspector.moon.name}
-                    className={imgZoom === 'fit' ? css.imgFit : css.imgZoomed}
-                    style={
-                      typeof imgZoom === 'number'
-                        ? { transform: `scale(${imgZoom})`, transformOrigin: 'top left' }
-                        : undefined
-                    }
-                  />
+                  {typeof imgZoom === 'number' && imgNaturalSize ? (
+                    <div
+                      className={css.imageSizer}
+                      data-atlas-inspector-image-sizer="true"
+                      style={{
+                        width: `${String(Math.max(1, Math.round(imgNaturalSize.width * imgZoom)))}px`,
+                        height: `${String(Math.max(1, Math.round(imgNaturalSize.height * imgZoom)))}px`,
+                      }}
+                    >
+                      <img
+                        src={effectiveImageUrl}
+                        alt={inspector.moon.name}
+                        className={css.imgZoomedSized}
+                      />
+                    </div>
+                  ) : (
+                    <img
+                      src={effectiveImageUrl}
+                      alt={inspector.moon.name}
+                      className={imgZoom === 'fit' ? css.imgFit : css.imgZoomed}
+                      onLoad={ev => {
+                        const img = ev.currentTarget
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setImgNaturalSize({
+                            width: img.naturalWidth,
+                            height: img.naturalHeight,
+                          })
+                        }
+                      }}
+                      style={
+                        typeof imgZoom === 'number'
+                          ? { transform: `scale(${imgZoom})`, transformOrigin: 'top left' }
+                          : undefined
+                      }
+                    />
+                  )}
                 </div>
               ) : mediaBlobState.key === expectedMediaKey && mediaBlobState.loading ? (
                 <p className={css.desc} aria-busy="true">
@@ -1320,7 +2039,7 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
               </div>
             )}
 
-            {inspector.moon.type === 'code' && matchedFileLoading ? (
+            {readableFilePath && matchedFileLoading ? (
               <p className={css.desc} aria-busy="true">
                 {t('atlas.inspector.loadingFile')}
               </p>
@@ -1374,44 +2093,22 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
         )}
       </div>
 
-      {!isCluster && !(isMoon && session.archived) && (
+      {showFooter && (
         <footer className={css.foot}>
-          {isMoon && !session.archived && (
-            <>
-              <button
-                type="button"
-                className={css.btnGhost}
-                onClick={() => onOpenSessionWindow(session.id)}
-              >
-                {t('atlas.inspector.openWindow')}
-              </button>
-              {canOpenFocusCanvas && onOpenArtifactInFocus && (
-                <button
-                  type="button"
-                  className={css.btnGhost}
-                  onClick={() => {
-                    const r = cardRef.current?.getBoundingClientRect()
-                    const domRect: AtlasZoomRect | undefined =
-                      r && r.width > 10 && r.height > 10
-                        ? {
-                            left: Math.round(r.left),
-                            top: Math.round(r.top),
-                            width: Math.round(r.width),
-                            height: Math.round(r.height),
-                          }
-                        : undefined
-                    onOpenArtifactInFocus(session.id, inspector.moon, domRect)
-                  }}
-                >
-                  {t('atlas.inspector.openInCanvas')}
-                </button>
-              )}
-            </>
+          {showMoonOpenWindowBtn && (
+            <button
+              type="button"
+              className={css.btnGhost}
+              data-atlas-inspector-act="open-window"
+              onClick={() => onOpenSessionWindow(session.id)}
+            >
+              {t('atlas.inspector.openWindow')}
+            </button>
           )}
 
           {isArchive && (
             <>
-              {onRequestDeleteSession && !session.isGroup && (
+              {onRequestDeleteSession && (
                 <button
                   type="button"
                   className={css.btnDanger}

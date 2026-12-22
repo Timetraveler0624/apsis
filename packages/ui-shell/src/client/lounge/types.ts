@@ -375,6 +375,18 @@ export interface LoungeAdapter {
     sessionId: string | null,
     options?: { readonly forceRefresh?: boolean },
   ): Promise<void>
+  /**
+   * Ref-counted retention for concurrent multi-room surfaces (e.g. 3D Star Atlas floating windows).
+   * Increments the room's retain count, wakes cold `indexed` rooms via `openGroup`, loads initial
+   * messages if not yet loaded, and maintains one shared SSE subscription until all retainers
+   * release and Focus `activeRoomId` no longer points to this room. Returns an idempotent release fn.
+   */
+  retainRoom(sessionId: string): () => void
+  /**
+   * Wakes/rebinds a single room's SSE stream and reloads latest history without mutating Focus
+   * Lounge's `activeRoomId` (used for recovery inside embedded multi-room views).
+   */
+  reconnectRoom?(sessionId: string): Promise<void>
   openRoom(sessionId: string): Promise<LoungeRoomSummary>
   loadMessages(
     sessionId: string,

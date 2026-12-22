@@ -12,7 +12,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import { isMetalFxSupported, MetalFx, type MetalFxReflectionTarget } from 'metal-fx'
+import { isMetalFxSupported, MetalFx, redrawInstance, type MetalFxReflectionTarget } from 'metal-fx'
 import { createShellTranslator } from '../i18n.js'
 import styles from './ApsisMetalSend.module.css'
 import { usePrefersReducedMotion } from './reduced-motion.js'
@@ -223,10 +223,10 @@ const RETRY_GLYPH = (
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
-const METAL_SCALE_TOLERANCE_PX = 1.25
-const METAL_RADIUS_TOLERANCE_PX = 1.5
+const METAL_SCALE_TOLERANCE_PX = 0.65
+const METAL_RADIUS_TOLERANCE_PX = 1.0
 const MAX_METAL_RECOVERY_ATTEMPTS = 3
-const MAX_VERIFY_DISTORTED_RETRIES = 8
+const MAX_VERIFY_DISTORTED_RETRIES = 12
 const METAL_DEFER_STATIC_SCALE_TIMEOUT_MS = 1200
 const METAL_DEFER_TRANSITION_TIMEOUT_MS = 2000
 const METAL_UNDERLAY_RETIRE_AFTER_VISIBLE_MS = 180
@@ -245,7 +245,7 @@ function readPositiveLayoutSize(
 
 function hasActiveAtlasExpandAncestor(el: HTMLElement | null): boolean {
   if (!el || typeof el.closest !== 'function') return false
-  return el.closest('[data-apsis-atlas-transition="expand"]') !== null
+  return el.closest('[data-apsis-atlas-transition="expand"], [data-atlas-flipping="true"]') !== null
 }
 
 /**
@@ -314,7 +314,7 @@ export function isMetalFxGeometryStale(slotEl: HTMLElement | null): boolean {
         : 1
     const expectedPxW = Math.max(1, Math.round(layout.width * dpr))
     const expectedPxH = Math.max(1, Math.round(layout.height * dpr))
-    const pxTolerance = Math.max(2, Math.ceil(dpr * 1.5))
+    const pxTolerance = Math.max(1, Math.ceil(dpr * 0.75))
     if (
       Math.abs(canvasEl.width - expectedPxW) > pxTolerance ||
       Math.abs(canvasEl.height - expectedPxH) > pxTolerance
@@ -324,6 +324,34 @@ export function isMetalFxGeometryStale(slotEl: HTMLElement | null): boolean {
   }
 
   return false
+}
+
+/**
+ * Detects `metal-fx@2.0.10`'s paused-canvas wipe bug: whenever `metal-fx`'s internal
+ * `ResizeObserver` calls `updateInstance({ cssWidth, cssHeight })` on a `paused` instance,
+ * resizing `canvas.width/height` clears the 2D backing store to 100% transparent without
+ * repainting, leaving only the plain thin white inner-shadow rim.
+ */
+export function isMetalFxCanvasBlank(slotEl: HTMLElement | null): boolean {
+  if (!slotEl || typeof slotEl.querySelector !== 'function') return false
+  const rootEl = findPrimaryMetalRoot(slotEl)
+  if (!rootEl || rootEl.style?.visibility !== 'visible') return false
+  const canvasEl =
+    typeof rootEl.querySelector === 'function'
+      ? rootEl.querySelector<HTMLCanvasElement>('canvas.metal-fx-canvas')
+      : null
+  if (!canvasEl || canvasEl.width < 4 || canvasEl.height < 4) return false
+  try {
+    const ctx = canvasEl.getContext('2d')
+    if (!ctx || typeof ctx.getImageData !== 'function') return false
+    const data = ctx.getImageData(0, 0, canvasEl.width, canvasEl.height).data
+    for (let i = 3; i < data.length; i += 4) {
+      if ((data[i] ?? 0) > 16) return false
+    }
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function ApsisMetalSend({
@@ -475,17 +503,27 @@ export function ApsisMetalSend({
       typeof el.closest === 'function'
         ? el.closest('[data-apsis-atlas-transition], [data-apsis-root-shell]')
         : null
+    const atlasWinEl =
+      typeof el.closest === 'function' ? el.closest('[data-atlas-window-id]') : null
     let shellObserver: MutationObserver | null = null
-    if (shellEl && typeof MutationObserver !== 'undefined') {
+    if ((shellEl || atlasWinEl) && typeof MutationObserver !== 'undefined') {
       shellObserver = new MutationObserver(() => {
         if (!tryResume()) {
           schedulePoll()
         }
       })
-      shellObserver.observe(shellEl, {
-        attributes: true,
-        attributeFilter: ['data-apsis-atlas-transition'],
-      })
+      if (shellEl) {
+        shellObserver.observe(shellEl, {
+          attributes: true,
+          attributeFilter: ['data-apsis-atlas-transition'],
+        })
+      }
+      if (atlasWinEl && atlasWinEl !== shellEl) {
+        shellObserver.observe(atlasWinEl, {
+          attributes: true,
+          attributeFilter: ['data-atlas-flipping'],
+        })
+      }
     }
 
     let ro: ResizeObserver | null = null
@@ -510,8 +548,8 @@ export function ApsisMetalSend({
     }
   }, [supported, metalFailed, metalDeferred])
 
-  // Self-heal an already-mounted <MetalFx> instance if an ancestor expand transition or mid-animation
-  // ResizeObserver callback ever corrupted its borderRadius / backing canvas dimensions.
+  // Self-heal an already-mounted <MetalFx> instance if an ancestor expand/spawn/FLIP transition or
+  // mid-animation ResizeObserver callback corrupted its geometry or wiped its paused 2D canvas.
   useEffect(() => {
     if (!supported || metalFailed || metalDeferred) return
     if (typeof window === 'undefined') return
@@ -521,6 +559,7 @@ export function ApsisMetalSend({
     let cancelled = false
     let raf1 = 0
     let raf2 = 0
+    let settleTimer: ReturnType<typeof setTimeout> | null = null
     let distortedRetries = 0
 
     const verifySteadyGeometry = (): void => {
@@ -549,6 +588,29 @@ export function ApsisMetalSend({
         recoveryCountRef.current += 1
         setUnderlayVisible(true)
         setMetalMountKey(k => k + 1)
+        return
+      }
+      if (isMetalFxCanvasBlank(currentEl)) {
+        const rootEl = findPrimaryMetalRoot(currentEl)
+        const canvasEl =
+          rootEl && typeof rootEl.querySelector === 'function'
+            ? rootEl.querySelector<HTMLCanvasElement>('canvas.metal-fx-canvas')
+            : null
+        if (canvasEl && typeof redrawInstance === 'function') {
+          try {
+            redrawInstance(canvasEl)
+          } catch {
+            // Fall through to clean remount below if redraw fails
+          }
+        }
+        if (
+          isMetalFxCanvasBlank(currentEl) &&
+          recoveryCountRef.current < MAX_METAL_RECOVERY_ATTEMPTS
+        ) {
+          recoveryCountRef.current += 1
+          setUnderlayVisible(true)
+          setMetalMountKey(k => k + 1)
+        }
       }
     }
 
@@ -574,8 +636,10 @@ export function ApsisMetalSend({
       typeof el.closest === 'function'
         ? el.closest('[data-apsis-atlas-transition], [data-apsis-root-shell]')
         : null
+    const atlasWinEl =
+      typeof el.closest === 'function' ? el.closest('[data-atlas-window-id]') : null
     let shellObserver: MutationObserver | null = null
-    if (shellEl && typeof MutationObserver !== 'undefined') {
+    if ((shellEl || atlasWinEl) && typeof MutationObserver !== 'undefined') {
       shellObserver = new MutationObserver(() => {
         const currentEl = slotRef.current
         if (!currentEl) return
@@ -583,9 +647,35 @@ export function ApsisMetalSend({
           scheduleVerify()
         }
       })
-      shellObserver.observe(shellEl, {
+      if (shellEl) {
+        shellObserver.observe(shellEl, {
+          attributes: true,
+          attributeFilter: ['data-apsis-atlas-transition'],
+        })
+      }
+      if (atlasWinEl && atlasWinEl !== shellEl) {
+        shellObserver.observe(atlasWinEl, {
+          attributes: true,
+          attributeFilter: ['data-atlas-flipping'],
+        })
+      }
+    }
+
+    // Watch `canvas.metal-fx-canvas` width/height attribute mutations directly: whenever `metal-fx`'s
+    // internal ResizeObserver resizes the backing store while paused, repaint immediately via `redrawInstance`.
+    let canvasObserver: MutationObserver | null = null
+    const rootEl = findPrimaryMetalRoot(el)
+    const canvasEl =
+      rootEl && typeof rootEl.querySelector === 'function'
+        ? rootEl.querySelector<HTMLCanvasElement>('canvas.metal-fx-canvas')
+        : null
+    if (canvasEl && typeof MutationObserver !== 'undefined') {
+      canvasObserver = new MutationObserver(() => {
+        scheduleVerify()
+      })
+      canvasObserver.observe(canvasEl, {
         attributes: true,
-        attributeFilter: ['data-apsis-atlas-transition'],
+        attributeFilter: ['width', 'height'],
       })
     }
 
@@ -597,12 +687,34 @@ export function ApsisMetalSend({
       ro.observe(el)
     }
 
+    let io: IntersectionObserver | null = null
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            scheduleVerify()
+            break
+          }
+        }
+      })
+      io.observe(el)
+    }
+
+    // Post-mount settle verification catches any paused canvas cleared by an initial subpixel/spawn resize.
+    settleTimer = setTimeout(() => {
+      settleTimer = null
+      scheduleVerify()
+    }, 260)
+
     return () => {
       cancelled = true
+      if (settleTimer !== null) clearTimeout(settleTimer)
       if (raf1 !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1)
       if (raf2 !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2)
       shellObserver?.disconnect()
+      canvasObserver?.disconnect()
       ro?.disconnect()
+      io?.disconnect()
     }
   }, [supported, metalFailed, metalDeferred, metalMountKey])
 

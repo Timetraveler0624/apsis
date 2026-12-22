@@ -42,6 +42,7 @@ import {
   DESKTOP_APP_NAME,
   DESKTOP_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
+  DESKTOP_FLUSH_STORAGE_CHANNEL,
   DESKTOP_FULLSCREEN_CHANGE_CHANNEL,
   DESKTOP_FULLSCREEN_GET_CHANNEL,
   DESKTOP_HOTKEY_GET_CHANNEL,
@@ -87,6 +88,7 @@ export {
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
+  DESKTOP_FLUSH_STORAGE_CHANNEL,
   DESKTOP_FULLSCREEN_CHANGE_CHANNEL,
   DESKTOP_FULLSCREEN_GET_CHANNEL,
   DESKTOP_HOTKEY_GET_CHANNEL,
@@ -634,6 +636,16 @@ async function bootstrapDesktop(): Promise<void> {
   }
   ipcMain.on(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
 
+  const handleFlushStorage = (event: Electron.IpcMainEvent): void => {
+    if (!isTrustedMainFrameSender(event)) return
+    try {
+      session.defaultSession.flushStorageData()
+    } catch {
+      // Ignore storage flush errors during teardown
+    }
+  }
+  ipcMain.on(DESKTOP_FLUSH_STORAGE_CHANNEL, handleFlushStorage)
+
   const titlebarOverlayController = createDesktopTitleBarOverlayIpcHandler({
     platform: process.platform,
     isTrustedSender: (event) =>
@@ -941,6 +953,14 @@ async function bootstrapDesktop(): Promise<void> {
     }
   })
 
+  mainWindow.on('hide', () => {
+    try {
+      session.defaultSession.flushStorageData()
+    } catch {
+      // Ignore storage flush errors during hide
+    }
+  })
+
   tray = new Tray(currentIcons.trayIcon)
   tray.setToolTip(`${strings.tooltip}${modeDisplaySuffix}`)
   tray.setContextMenu(
@@ -987,41 +1007,111 @@ async function bootstrapDesktop(): Promise<void> {
     registeredHotkey = hotkeyManager.registerInitial()
   }
 
-  let cleanedUp = false
-  const performFullCleanup = async (): Promise<void> => {
-    if (cleanedUp) return
-    cleanedUp = true
+  let cleanupPromise: Promise<void> | null = null
+  let cleanupFinished = false
+  const handleTerminationSignal = (): void => {
+    if (isQuitting) return
     isQuitting = true
-    nativeTheme.off('updated', handleSystemAppearanceUpdated)
-    ipcMain.removeListener(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
-    ipcMain.removeListener(DESKTOP_TITLEBAR_OVERLAY_CHANNEL, handleTitleBarOverlaySet)
-    ipcMain.removeHandler(DESKTOP_FULLSCREEN_GET_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_HOTKEY_GET_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_PICK_DIRECTORY_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_PICK_FILE_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_SAVE_TEXT_FILE_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_CONSUME_NAV_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_PEEK_NAV_CHANNEL)
-    ipcMain.removeHandler(DESKTOP_ACK_NAV_CHANNEL)
-    activeNotifications.clear(true)
-    navigationBridge.clear()
-    session.defaultSession.setPermissionCheckHandler(null)
-    session.defaultSession.setPermissionRequestHandler(null)
-    globalShortcut.unregisterAll()
-    tray?.destroy()
-    tray = null
-    await currentHost.shutdown()
-    cleanupEphemeralUserDataDir()
+    app.quit()
+  }
+  if (!flags.smoke) {
+    process.on('SIGINT', handleTerminationSignal)
+    process.on('SIGTERM', handleTerminationSignal)
+  }
+
+  const flushChromiumStorage = (): void => {
+    try {
+      session.defaultSession.flushStorageData()
+    } catch {
+      // Ignore storage flush errors if session is already torn down
+    }
+  }
+
+  const closeMainWindowGracefully = async (): Promise<void> => {
+    const win = mainWindow
+    if (!win || win.isDestroyed()) return
+    await new Promise<void>((resolveClosed) => {
+      let settled = false
+      const done = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timeoutId)
+        resolveClosed()
+      }
+      const timeoutId = setTimeout(() => {
+        if (!win.isDestroyed()) {
+          try {
+            win.destroy()
+          } catch {
+            // Ignore destroy race
+          }
+        }
+        done()
+      }, 600)
+      win.once('closed', done)
+      try {
+        win.close()
+      } catch {
+        done()
+      }
+    })
+  }
+
+  const performFullCleanup = (): Promise<void> => {
+    cleanupPromise ??= (async () => {
+      isQuitting = true
+      process.off('SIGINT', handleTerminationSignal)
+      process.off('SIGTERM', handleTerminationSignal)
+      // Flush & close the renderer window first so `pagehide`/`beforeunload` handlers and pending
+      // `localStorage` commits reach Chromium's StorageService and flush to LevelDB before exit.
+      flushChromiumStorage()
+      await closeMainWindowGracefully()
+      flushChromiumStorage()
+      nativeTheme.off('updated', handleSystemAppearanceUpdated)
+      ipcMain.removeListener(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
+      ipcMain.removeListener(DESKTOP_FLUSH_STORAGE_CHANNEL, handleFlushStorage)
+      ipcMain.removeListener(DESKTOP_TITLEBAR_OVERLAY_CHANNEL, handleTitleBarOverlaySet)
+      ipcMain.removeHandler(DESKTOP_FULLSCREEN_GET_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_HOTKEY_GET_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_PICK_DIRECTORY_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_PICK_FILE_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_SAVE_TEXT_FILE_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_CONSUME_NAV_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_PEEK_NAV_CHANNEL)
+      ipcMain.removeHandler(DESKTOP_ACK_NAV_CHANNEL)
+      activeNotifications.clear(true)
+      navigationBridge.clear()
+      session.defaultSession.setPermissionCheckHandler(null)
+      session.defaultSession.setPermissionRequestHandler(null)
+      globalShortcut.unregisterAll()
+      tray?.destroy()
+      tray = null
+      await currentHost.shutdown()
+      flushChromiumStorage()
+      cleanupEphemeralUserDataDir()
+      cleanupFinished = true
+    })()
+    return cleanupPromise
+  }
+
+  const finishGracefulQuit = (): void => {
+    // Re-trigger graceful `app.quit()` so Chromium finalizes StorageService/LevelDB shutdown
+    // cleanly, with a hard fallback timer only if shutdown stalls.
+    const forceExitTimer = setTimeout(() => {
+      app.exit(0)
+    }, 1500)
+    forceExitTimer.unref()
+    app.quit()
   }
 
   app.on('before-quit', (event) => {
-    if (!cleanedUp) {
+    if (!cleanupFinished) {
       event.preventDefault()
       void performFullCleanup().then(() => {
-        app.exit(0)
+        finishGracefulQuit()
       })
     }
   })
@@ -1159,6 +1249,15 @@ async function bootstrapDesktop(): Promise<void> {
       const initialFullscreen = typeof api.isFullscreen === 'function'
         ? await api.isFullscreen()
         : undefined;
+      const smokePersistWrite = ${JSON.stringify(process.env.APSIS_SMOKE_PERSIST_WRITE ?? null)};
+      const persistedAtlasPrefsBefore = window.localStorage.getItem('apsis.ui-shell.atlas3d.v1');
+      if (typeof smokePersistWrite === 'string' && smokePersistWrite.length > 0) {
+        window.localStorage.setItem('apsis.ui-shell.atlas3d.v1', smokePersistWrite);
+        if (typeof api.flushStorage === 'function') {
+          api.flushStorage();
+        }
+      }
+      const persistedAtlasPrefsAfter = window.localStorage.getItem('apsis.ui-shell.atlas3d.v1');
       return {
         exposed: true,
         platform: api.platform,
@@ -1166,6 +1265,9 @@ async function bootstrapDesktop(): Promise<void> {
         hasSetTitleBarOverlay: typeof api.setTitleBarOverlay === 'function',
         hasIsFullscreen: typeof api.isFullscreen === 'function',
         hasOnFullscreenChange: typeof api.onFullscreenChange === 'function',
+        hasFlushStorage: typeof api.flushStorage === 'function',
+        persistedAtlasPrefsBefore,
+        persistedAtlasPrefsAfter,
         initialFullscreen,
         initial,
         invalidRejected: invalidRes && invalidRes.ok === false && typeof invalidRes.error === 'string',
@@ -1191,6 +1293,9 @@ async function bootstrapDesktop(): Promise<void> {
       hasSetTitleBarOverlay?: boolean
       hasIsFullscreen?: boolean
       hasOnFullscreenChange?: boolean
+      hasFlushStorage?: boolean
+      persistedAtlasPrefsBefore?: string | null
+      persistedAtlasPrefsAfter?: string | null
       initialFullscreen?: boolean
       initial?: { hotkey: string | null; defaultHotkey: string | null; platform: string }
       invalidRejected?: boolean
@@ -1261,7 +1366,7 @@ async function bootstrapDesktop(): Promise<void> {
         '\n',
     )
     await performFullCleanup()
-    app.exit(0)
+    finishGracefulQuit()
   }
 }
 

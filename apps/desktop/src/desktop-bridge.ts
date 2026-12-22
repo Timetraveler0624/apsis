@@ -59,6 +59,7 @@ export const DESKTOP_NAVIGATE_SESSION_CHANNEL = 'apsis:desktop:navigate-session'
 export const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
 export const DESKTOP_PEEK_NAV_CHANNEL = 'apsis:desktop:peek-pending-navigation'
 export const DESKTOP_ACK_NAV_CHANNEL = 'apsis:desktop:ack-pending-navigation'
+export const DESKTOP_FLUSH_STORAGE_CHANNEL = 'apsis:desktop:flush-storage'
 
 export const DEFAULT_MAX_ACTIVE_NOTIFICATIONS = 32
 export const DEFAULT_ACTIVE_NOTIFICATION_TTL_MS = 15 * 60_000

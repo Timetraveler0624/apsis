@@ -1864,6 +1864,19 @@ export function loadAtlasPreferences(
   }
 }
 
+function requestDesktopStorageFlushBestEffort(): void {
+  try {
+    const desk =
+      typeof window !== 'undefined'
+        ? (window as Window & { readonly apsisDesktop?: { readonly flushStorage?: () => void } })
+            .apsisDesktop
+        : undefined
+    desk?.flushStorage?.()
+  } catch {
+    // Ignore optional desktop bridge errors
+  }
+}
+
 export function saveAtlasPreferences(
   prefs: AtlasPersistedPreferences,
   storage?: StorageLike | null,
@@ -1898,16 +1911,20 @@ export function saveAtlasPreferences(
   if (sharedStore) {
     try {
       const cleanPreferredSize = normalizeAtlasWindowSize(prefs.preferredWindowSize)
-      sharedStore.setItem(
-        ATLAS_PERSIST_STORAGE_KEY,
-        JSON.stringify({
-          version: 1,
-          lens: prefs.lens,
-          kuiperDepth: prefs.kuiperDepth,
-          starStyle: prefs.starStyle === 'classic' ? 'classic' : 'volumetric',
-          preferredWindowSize: cleanPreferredSize,
-        }),
-      )
+      const serialized = JSON.stringify({
+        version: 1,
+        lens: prefs.lens,
+        kuiperDepth: prefs.kuiperDepth,
+        starStyle: prefs.starStyle === 'classic' ? 'classic' : 'volumetric',
+        preferredWindowSize: cleanPreferredSize,
+      })
+      const prevRaw = sharedStore.getItem(ATLAS_PERSIST_STORAGE_KEY)
+      if (prevRaw !== serialized) {
+        sharedStore.setItem(ATLAS_PERSIST_STORAGE_KEY, serialized)
+        if (storage === undefined) {
+          requestDesktopStorageFlushBestEffort()
+        }
+      }
     } catch {
       // Ignore storage quota or restricted context errors.
     }

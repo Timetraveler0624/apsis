@@ -1716,12 +1716,13 @@ describe('ApsisMetalSend Star Atlas expand transform & stale geometry protection
       }
       ext.querySelector = function (sel: string): unknown {
         const matches = (node: InstanceType<typeof FakeElement>): boolean => {
+          const cls = (node.getAttribute('class') ?? node.className ?? '').split(/\s+/)
           if (sel === '[data-apsis-metal-primary="true"]') {
             return node.getAttribute('data-apsis-metal-primary') === 'true'
           }
-          if (sel === '.metal-fx-root') return node.className.split(/\s+/).includes('metal-fx-root')
+          if (sel === '.metal-fx-root') return cls.includes('metal-fx-root')
           if (sel === 'canvas.metal-fx-canvas') {
-            return node.tagName === 'CANVAS' && node.className.split(/\s+/).includes('metal-fx-canvas')
+            return node.tagName === 'CANVAS' && cls.includes('metal-fx-canvas')
           }
           return false
         }
@@ -1913,6 +1914,253 @@ describe('ApsisMetalSend Star Atlas expand transform & stale geometry protection
       expect(metalRootElRef?.style.borderRadius).toBe('17px')
       expect(metalCanvasElRef?.width).toBe(34)
       expect(metalCanvasElRef?.height).toBe(34)
+
+      act(() => {
+        root.unmount()
+      })
+    } finally {
+      vi.doUnmock('metal-fx')
+      vi.resetModules()
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete g[k]
+        else g[k] = v
+      }
+    }
+  })
+
+  it('detects and self-heals a paused metal-fx canvas wiped transparent by a ResizeObserver width/height reset', async () => {
+    const { doc, win, FakeElement } = createMinimalDom()
+    const g = globalThis as Record<string, unknown>
+    const saved = {
+      window: g.window,
+      document: g.document,
+      MutationObserver: g.MutationObserver,
+      ResizeObserver: g.ResizeObserver,
+      IntersectionObserver: g.IntersectionObserver,
+      requestAnimationFrame: g.requestAnimationFrame,
+      cancelAnimationFrame: g.cancelAnimationFrame,
+      IS_REACT_ACT_ENVIRONMENT: g.IS_REACT_ACT_ENVIRONMENT,
+    }
+
+    const mutationEntries: Array<{ cb: () => void; target: unknown; disconnected: boolean }> = []
+    class FakeMutationObserver {
+      private cb: () => void
+      private entries: Array<{ cb: () => void; target: unknown; disconnected: boolean }> = []
+      constructor(cb: () => void) {
+        this.cb = cb
+      }
+      observe(target: unknown) {
+        const entry = { cb: this.cb, target, disconnected: false }
+        this.entries.push(entry)
+        mutationEntries.push(entry)
+      }
+      disconnect() {
+        for (const e of this.entries) e.disconnected = true
+      }
+    }
+
+    let rafSeq = 0
+    const rafQueue = new Map<number, () => void>()
+    const flushNextRaf = () => {
+      const pending = [...rafQueue.entries()]
+      rafQueue.clear()
+      for (const [, fn] of pending) fn()
+    }
+
+    let canvasOpaque = true
+    let redrawShouldPaint = true
+
+    const enhanceElement = (el: InstanceType<typeof FakeElement>) => {
+      const ext = el as InstanceType<typeof FakeElement> & {
+        offsetWidth: number
+        offsetHeight: number
+        width: number
+        height: number
+        closest: (sel: string) => unknown
+        querySelector: (sel: string) => unknown
+        getContext: (kind: string) => unknown
+      }
+      Object.defineProperty(ext, 'offsetWidth', { get: () => 34, configurable: true })
+      Object.defineProperty(ext, 'offsetHeight', { get: () => 34, configurable: true })
+      ext.width = 51
+      ext.height = 51
+      ext.getBoundingClientRect = () => ({ left: 0, top: 0, width: 34, height: 34, right: 34, bottom: 34 })
+      ext.closest = () => null
+      ext.getContext = (kind: string) => {
+        if (kind !== '2d') return null
+        return {
+          getImageData: () => ({
+            data: canvasOpaque
+              ? new Uint8ClampedArray([0, 0, 0, 255, 255, 255, 255, 255])
+              : new Uint8ClampedArray([0, 0, 0, 0, 0, 0, 0, 0]),
+          }),
+        }
+      }
+      ext.querySelector = function (sel: string): unknown {
+        const matches = (node: InstanceType<typeof FakeElement>): boolean => {
+          const cls = (node.getAttribute('class') ?? node.className ?? '').split(/\s+/)
+          if (sel === '[data-apsis-metal-primary="true"]') {
+            return node.getAttribute('data-apsis-metal-primary') === 'true'
+          }
+          if (sel === '.metal-fx-root') return cls.includes('metal-fx-root')
+          if (sel === 'canvas.metal-fx-canvas') {
+            return node.tagName === 'CANVAS' && cls.includes('metal-fx-canvas')
+          }
+          return false
+        }
+        const walk = (node: { childNodes?: unknown[] }): unknown => {
+          for (const child of node.childNodes ?? []) {
+            if (child instanceof FakeElement) {
+              if (matches(child)) return child
+              const nested = walk(child)
+              if (nested) return nested
+            }
+          }
+          return null
+        }
+        return walk(this)
+      }
+      return ext
+    }
+
+    const origCreate = doc.createElement.bind(doc)
+    doc.createElement = (tag: string) => enhanceElement(origCreate(tag))
+    ;(win as Record<string, unknown>).devicePixelRatio = 1.5
+    g.window = win
+    g.document = doc
+    g.MutationObserver = FakeMutationObserver
+    g.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    }
+    g.IntersectionObserver = class {
+      observe() {}
+      disconnect() {}
+    }
+    g.requestAnimationFrame = (fn: () => void) => {
+      const id = ++rafSeq
+      rafQueue.set(id, fn)
+      return id
+    }
+    g.cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id)
+    }
+    g.IS_REACT_ACT_ENVIRONMENT = true
+
+    let metalMountCount = 0
+    let metalRootElRef: (InstanceType<typeof FakeElement> & { style: Record<string, string> }) | null = null
+    let metalCanvasElRef: (InstanceType<typeof FakeElement> & { width: number; height: number }) | null = null
+    const redrawMock = vi.fn((canvas: HTMLCanvasElement) => {
+      if (canvas && redrawShouldPaint) {
+        canvasOpaque = true
+      }
+    })
+
+    vi.resetModules()
+    vi.doMock('metal-fx', () => ({
+      isMetalFxSupported: () => true,
+      redrawInstance: redrawMock,
+      MetalFx: function MockBlankCheckMetalFx(props: {
+        readonly disableGlow?: boolean
+        readonly children?: ReactNode
+        readonly [key: string]: unknown
+      }) {
+        useLayoutEffect(() => {
+          if (props['data-apsis-metal-primary'] !== 'true') return
+          metalMountCount += 1
+          if (metalRootElRef) {
+            metalRootElRef.style.borderRadius = '17px'
+            metalRootElRef.style.visibility = 'visible'
+          }
+          if (metalCanvasElRef) {
+            metalCanvasElRef.width = 51
+            metalCanvasElRef.height = 51
+          }
+        }, [props['data-apsis-metal-primary']])
+        return createElement(
+          'div',
+          {
+            className: 'metal-fx-root',
+            'data-apsis-metal-primary': props['data-apsis-metal-primary'],
+            ref: (el: unknown) => {
+              if (props['data-apsis-metal-primary'] === 'true') {
+                metalRootElRef = el as typeof metalRootElRef
+              }
+            },
+          },
+          createElement('canvas', {
+            className: 'metal-fx-canvas',
+            ref: (el: unknown) => {
+              if (props['data-apsis-metal-primary'] === 'true') {
+                metalCanvasElRef = el as typeof metalCanvasElRef
+              }
+            },
+          }),
+          props.children,
+        )
+      },
+    }))
+
+    const mountEl = doc.createElement('div')
+    doc.body.appendChild(mountEl)
+    const root = createRoot(mountEl as unknown as Element)
+
+    try {
+      const mod = await import('../src/client/fx/ApsisMetalSend.js')
+
+      act(() => {
+        root.render(createElement(mod.ApsisMetalSend, { canSend: false, running: false }))
+      })
+      expect(metalMountCount).toBe(1)
+      expect(metalCanvasElRef).not.toBeNull()
+
+      const findMetalSendSlot = (node: { childNodes?: unknown[] }): HTMLElement | null => {
+        for (const child of node.childNodes ?? []) {
+          if (child instanceof FakeElement) {
+            if (child.getAttribute('data-apsis-metal-send') === 'true') {
+              return child as unknown as HTMLElement
+            }
+            const nested = findMetalSendSlot(child)
+            if (nested) return nested
+          }
+        }
+        return null
+      }
+      const slotEl = findMetalSendSlot(mountEl)
+      expect(slotEl).not.toBeNull()
+      expect(mod.isMetalFxCanvasBlank(slotEl)).toBe(false)
+
+      // 1) Simulate metal-fx ResizeObserver resetting canvas.width/height while paused -> wipes pixels transparent
+      canvasOpaque = false
+      expect(mod.isMetalFxCanvasBlank(slotEl)).toBe(true)
+
+      act(() => {
+        for (const entry of [...mutationEntries]) {
+          if (!entry.disconnected && entry.target === metalCanvasElRef) entry.cb()
+        }
+        flushNextRaf()
+        flushNextRaf()
+      })
+
+      // Immediate zero-flicker recovery via redrawInstance without remounting
+      expect(redrawMock).toHaveBeenCalledTimes(1)
+      expect(redrawMock).toHaveBeenCalledWith(metalCanvasElRef)
+      expect(mod.isMetalFxCanvasBlank(slotEl)).toBe(false)
+      expect(metalMountCount).toBe(1)
+
+      // 2) If redrawInstance cannot repaint (e.g. missing frozen frame), falls back to clean remount
+      redrawShouldPaint = false
+      canvasOpaque = false
+      act(() => {
+        for (const entry of [...mutationEntries]) {
+          if (!entry.disconnected && entry.target === metalCanvasElRef) entry.cb()
+        }
+        flushNextRaf()
+        flushNextRaf()
+      })
+
+      expect(redrawMock).toHaveBeenCalledTimes(2)
+      expect(metalMountCount).toBe(2)
 
       act(() => {
         root.unmount()

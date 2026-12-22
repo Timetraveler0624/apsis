@@ -682,7 +682,7 @@ afterEach(async () => {
 // ---------------------------------------------------------------------------
 
 describe('UX-6 Phase B (Part 1) — Crystal-Glass, Narrow Chat & Card CSS', () => {
-  it('upgrades floating window & inspector surfaces to crystal-glass with drag blur pause and removes opaque --apsis-canvas slabs', () => {
+  it('upgrades floating window & inspector surfaces to crystal-glass, keeps glass intact during drag/resize, uses GPU FLIP for tile, and removes opaque --apsis-canvas slabs', () => {
     const winCss = readFileSync(
       resolve(PKG_ROOT, 'src/client/atlas/ApsisAtlasFloatingWindow.module.css'),
       'utf8',
@@ -692,7 +692,7 @@ describe('UX-6 Phase B (Part 1) — Crystal-Glass, Narrow Chat & Card CSS', () =
       'utf8',
     )
 
-    // Floating window crystal-glass + solid fallback + drag pause AFTER @supports
+    // Floating window crystal-glass + solid fallback; interacting MUST NOT drop backdrop-filter or revert to solid slab
     expect(winCss).toContain('background: var(--apsis-atlas-win-fill-solid);')
     expect(winCss).toContain('@supports (backdrop-filter: blur(0))')
     expect(winCss).toContain('-webkit-backdrop-filter: var(--apsis-atlas-win-filter);')
@@ -702,12 +702,16 @@ describe('UX-6 Phase B (Part 1) — Crystal-Glass, Narrow Chat & Card CSS', () =
     const winInteractingIdx = winCss.indexOf('.floatWin.interacting,')
     expect(winSupportsIdx).toBeGreaterThan(-1)
     expect(winInteractingIdx).toBeGreaterThan(winSupportsIdx)
-    expect(winCss.slice(winInteractingIdx, winInteractingIdx + 240)).toContain(
-      '-webkit-backdrop-filter: none;',
-    )
-    expect(winCss.slice(winInteractingIdx, winInteractingIdx + 240)).toContain(
-      'backdrop-filter: none;',
-    )
+    const winInteractingBlock = winCss.slice(winInteractingIdx, winInteractingIdx + 240)
+    expect(winInteractingBlock).toContain('will-change: transform;')
+    expect(winInteractingBlock).not.toContain('backdrop-filter: none;')
+    expect(winInteractingBlock).not.toContain('--apsis-atlas-win-fill-solid')
+
+    // Zero-reflow resize lock & GPU FLIP tile (no left/top/width/height CSS layout transitions)
+    expect(winCss).toContain(".floatWin[data-atlas-resizing='true'] .embeddedBody")
+    expect(winCss).toContain('--apsis-atlas-resize-lock-w')
+    expect(winCss).not.toContain('will-change: left, top, width, height;')
+    expect(winCss).not.toContain('width var(--apsis-dur-slow)')
 
     // Multi-tab flex-shrink & >= 22px close hit area & horizontal scroll masks
     expect(winCss).toContain('flex: 1 1 0;')
@@ -718,12 +722,17 @@ describe('UX-6 Phase B (Part 1) — Crystal-Glass, Narrow Chat & Card CSS', () =
     expect(winCss).toContain("[data-scroll-left='true']")
     expect(winCss).toContain("[data-scroll-right='true']")
 
-    // Inspector crystal-glass + drag pause + ZERO opaque `background: var(--apsis-canvas)` dark boxes
+    // Inspector crystal-glass kept intact during drag/resize + ZERO opaque `background: var(--apsis-canvas)` dark boxes
     expect(inspCss).toContain('background: var(--apsis-atlas-win-fill-solid);')
     expect(inspCss).toContain('@supports (backdrop-filter: blur(0))')
     expect(inspCss).toContain('-webkit-backdrop-filter: var(--apsis-atlas-win-filter);')
     expect(inspCss).toContain('-webkit-backdrop-filter: var(--apsis-atlas-popover-filter);')
-    expect(inspCss).toContain('.card.interacting {')
+    const inspInteractingIdx = inspCss.indexOf('.card.interacting {')
+    expect(inspInteractingIdx).toBeGreaterThan(-1)
+    expect(inspCss.slice(inspInteractingIdx, inspInteractingIdx + 120)).not.toContain(
+      'backdrop-filter: none;',
+    )
+    expect(inspCss).toContain(".card[data-atlas-resizing='true']")
     expect(inspCss).not.toMatch(/background:\s*var\(--apsis-canvas\)/)
   })
 
@@ -2716,5 +2725,56 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
     expect(embeddedCss).toMatch(/\.root\s+:global\(\[data-composer-dock\]:not\(:empty\)\)\s*\{[^}]*flex-wrap:\s*wrap/s)
     expect(hostCss).toMatch(/\[data-content-phase='active'\]\s+\[data-conversation-scroll\]\s*\{[^}]*overflow-x:\s*hidden/s)
     expect(hostCss).toMatch(/\[data-composer-dock\]:not\(:empty\)\s*\{[^}]*flex-wrap:\s*wrap/s)
+  })
+
+  it('invokes window.apsisDesktop.flushStorage() when default shared Atlas preferences change and deduplicates unchanged writes', () => {
+    const g = globalThis as Record<string, unknown>
+    const prevWindow = g.window
+    const localMap = new Map<string, string>()
+    const sessionMap = new Map<string, string>()
+    const makeStore = (m: Map<string, string>) => ({
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        m.set(k, v)
+      },
+      removeItem: (k: string) => {
+        m.delete(k)
+      },
+    })
+    const flushStorage = vi.fn()
+    g.window = {
+      localStorage: makeStore(localMap),
+      sessionStorage: makeStore(sessionMap),
+      apsisDesktop: { flushStorage },
+    }
+    try {
+      const basePrefs = {
+        version: 1 as const,
+        lens: 'partner' as const,
+        kuiperDepth: 48,
+        starStyle: 'volumetric' as const,
+        preferredWindowSize: { w: 940, h: 780 },
+        windows: [],
+        focusedWindowId: null,
+        focusedSessionId: null,
+        zCounter: 20,
+        isTiled: false,
+        preTileSnapshot: null,
+      }
+
+      saveAtlasPreferences(basePrefs)
+      expect(flushStorage).toHaveBeenCalledTimes(1)
+
+      // Pure window-only changes (same shared prefs) MUST NOT spam desktop flushStorage IPC
+      saveAtlasPreferences({ ...basePrefs, zCounter: 24 })
+      expect(flushStorage).toHaveBeenCalledTimes(1)
+
+      // Subsequent resize changing preferredWindowSize immediately triggers another flush
+      saveAtlasPreferences({ ...basePrefs, preferredWindowSize: { w: 1020, h: 820 } })
+      expect(flushStorage).toHaveBeenCalledTimes(2)
+    } finally {
+      if (prevWindow === undefined) delete g.window
+      else g.window = prevWindow
+    }
   })
 })

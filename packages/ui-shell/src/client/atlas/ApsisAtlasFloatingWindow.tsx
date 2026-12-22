@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -34,6 +35,7 @@ import {
   type ProcessStepLike,
 } from '../chat/process-model.js'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
+import { useEffectiveMotionLevel } from '../motion/index.js'
 import {
   LoungeMarkdown,
   type LoungeCodeBlockRenderContext,
@@ -304,6 +306,9 @@ function readAtlasStageBounds(
 }
 
 const EMPTY_ATLAS_MOONS: readonly AtlasMoonItem[] = Object.freeze([])
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+const ATLAS_TILE_FLIP_DURATION_MS = 240
+const ATLAS_TILE_FLIP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
 
 interface AtlasEmbeddedTabPaneProps {
   readonly tab: AtlasSessionNode
@@ -961,6 +966,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
 }: ApsisAtlasFloatingWindowProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
+  const reducedMotion = useEffectiveMotionLevel() === 'off'
 
   const windowId = getAtlasWindowId(win)
   const effectiveTabs = useMemo<readonly AtlasSessionNode[]>(() => {
@@ -1031,17 +1037,94 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   attachmentsRef.current = attachments
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map())
   const activeGestureCleanupRef = useRef<(() => void) | null>(null)
+  const activeFlipAnimRef = useRef<Animation | null>(null)
+  const prevWinGeomRef = useRef<{
+    readonly x: number
+    readonly y: number
+    readonly w: number
+    readonly h: number
+  }>({ x: win.x, y: win.y, w: win.w, h: win.h })
   const mountedRef = useRef(true)
   const onInteractionChangeRef = useRef(onInteractionChange)
   onInteractionChangeRef.current = onInteractionChange
-  const interactingStateRef = useRef(false)
-  const setInteractingTracked = useCallback((next: boolean) => {
-    setInteracting(next)
-    if (interactingStateRef.current !== next) {
-      interactingStateRef.current = next
-      onInteractionChangeRef.current?.(next)
+  const gestureInteractingRef = useRef(false)
+  const flipInteractingRef = useRef(false)
+  const reportedInteractingRef = useRef(false)
+  const syncInteractionToHost = useCallback(() => {
+    const combined = gestureInteractingRef.current || flipInteractingRef.current
+    if (reportedInteractingRef.current !== combined) {
+      reportedInteractingRef.current = combined
+      onInteractionChangeRef.current?.(combined)
     }
   }, [])
+  const setInteractingTracked = useCallback(
+    (next: boolean) => {
+      setInteracting(next)
+      gestureInteractingRef.current = next
+      syncInteractionToHost()
+    },
+    [syncInteractionToHost],
+  )
+  const setFlippingTracked = useCallback(
+    (next: boolean) => {
+      flipInteractingRef.current = next
+      syncInteractionToHost()
+    },
+    [syncInteractionToHost],
+  )
+  const cancelActiveFlipAnim = useCallback(() => {
+    const anim = activeFlipAnimRef.current
+    if (anim) {
+      activeFlipAnimRef.current = null
+      try {
+        anim.cancel()
+      } catch {
+        // Ignore already-finished animation cancel errors
+      }
+    }
+    sectionRef.current?.removeAttribute('data-atlas-flipping')
+    setFlippingTracked(false)
+  }, [setFlippingTracked])
+
+  // Pure GPU FLIP animation for Tile / Restore layout transitions (1 layout commit instead of per-frame reflow).
+  useIsomorphicLayoutEffect(() => {
+    const prev = prevWinGeomRef.current
+    const next = { x: win.x, y: win.y, w: win.w, h: win.h }
+    prevWinGeomRef.current = next
+
+    const el = sectionRef.current
+    const changed =
+      prev.x !== next.x || prev.y !== next.y || prev.w !== next.w || prev.h !== next.h
+    if (!win.animateLayout || !changed || reducedMotion || !el || typeof el.animate !== 'function') {
+      return
+    }
+    cancelActiveFlipAnim()
+    const dx = prev.x - next.x
+    const dy = prev.y - next.y
+    const sx = prev.w / Math.max(1, next.w)
+    const sy = prev.h / Math.max(1, next.h)
+    el.setAttribute('data-atlas-flipping', 'true')
+    setFlippingTracked(true)
+    const anim = el.animate(
+      [
+        { transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})` },
+        { transform: 'translate3d(0px, 0px, 0) scale(1, 1)' },
+      ],
+      {
+        duration: ATLAS_TILE_FLIP_DURATION_MS,
+        easing: ATLAS_TILE_FLIP_EASING,
+      },
+    )
+    activeFlipAnimRef.current = anim
+    const finish = (): void => {
+      if (activeFlipAnimRef.current !== anim) return
+      activeFlipAnimRef.current = null
+      el.removeAttribute('data-atlas-flipping')
+      setFlippingTracked(false)
+    }
+    anim.onfinish = finish
+    anim.oncancel = finish
+  }, [win.x, win.y, win.w, win.h, win.animateLayout, reducedMotion, cancelActiveFlipAnim, setFlippingTracked])
 
   // Prune per-tab Lounge settings drawer state when tabs are closed
   useEffect(() => {
@@ -1079,8 +1162,18 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       mountedRef.current = false
       activeGestureCleanupRef.current?.()
       activeGestureCleanupRef.current = null
-      if (interactingStateRef.current) {
-        interactingStateRef.current = false
+      if (activeFlipAnimRef.current) {
+        try {
+          activeFlipAnimRef.current.cancel()
+        } catch {
+          // Ignore already-finished animation cancel errors
+        }
+        activeFlipAnimRef.current = null
+      }
+      gestureInteractingRef.current = false
+      flipInteractingRef.current = false
+      if (reportedInteractingRef.current) {
+        reportedInteractingRef.current = false
         onInteractionChangeRef.current?.(false)
       }
       for (const ctrl of uploadControllersRef.current.values()) {
@@ -1440,6 +1533,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       const activeWinId = windowIdRef.current
       onFocus(activeWinId)
 
+      cancelActiveFlipAnim()
       activeGestureCleanupRef.current?.()
       const pointerId = event.pointerId
       const captureTarget = headRef.current ?? event.currentTarget
@@ -1602,7 +1696,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       window.addEventListener('keydown', onEsc, { capture: true })
       window.addEventListener('blur', onBlur)
     },
-    [onFocus, onMergeTab, onMergeWindow, onTabDragChange, onUpdateGeometry, setInteractingTracked],
+    [cancelActiveFlipAnim, onFocus, onMergeTab, onMergeWindow, onTabDragChange, onUpdateGeometry, setInteractingTracked],
   )
 
   const handleTabPointerDown = useCallback(
@@ -1624,6 +1718,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         onSelectTab?.(activeWinId, tab.id)
       }
 
+      cancelActiveFlipAnim()
       activeGestureCleanupRef.current?.()
       const pointerId = event.pointerId
       // Capture on the persistent header element (not the tab element which unmounts on detach).
@@ -2065,6 +2160,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       window.addEventListener('blur', onBlur)
     },
     [
+      cancelActiveFlipAnim,
       onFocus,
       onSelectTab,
       onReorderTab,
@@ -2086,6 +2182,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       const activeWinId = windowIdRef.current
       onFocus(activeWinId)
 
+      cancelActiveFlipAnim()
       activeGestureCleanupRef.current?.()
       const pointerId = event.pointerId
       const captureTarget = event.currentTarget
@@ -2104,6 +2201,33 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       let latestRect: { x: number; y: number; w: number; h: number } | null = null
       let rafId: number | null = null
       let finished = false
+
+      // Lock heavy embedded conversation/lounge body to its pre-resize layout box while dragging
+      // so the crystal-glass frame resizes at full refresh rate with zero per-frame DOM reflow.
+      const hostEl = sectionRef.current
+      if (hostEl) {
+        const stackEl =
+          typeof hostEl.querySelector === 'function'
+            ? hostEl.querySelector<HTMLElement>('[data-atlas-embedded-stack]')
+            : null
+        const lockW = stackEl?.clientWidth || ow
+        const lockH = stackEl?.clientHeight || Math.max(0, oh - 40)
+        if (lockW > 0 && lockH > 0) {
+          hostEl.style.setProperty('--apsis-atlas-resize-lock-w', `${Math.round(lockW)}px`)
+          hostEl.style.setProperty('--apsis-atlas-resize-lock-h', `${Math.round(lockH)}px`)
+        }
+        hostEl.setAttribute('data-atlas-resizing', 'true')
+        hostEl.setAttribute('data-atlas-resize-dir', dir)
+      }
+
+      const releaseResizeLock = (): void => {
+        const el = sectionRef.current
+        if (!el) return
+        el.removeAttribute('data-atlas-resizing')
+        el.removeAttribute('data-atlas-resize-dir')
+        el.style.removeProperty('--apsis-atlas-resize-lock-w')
+        el.style.removeProperty('--apsis-atlas-resize-lock-h')
+      }
 
       const applyDomResizePreview = (rect: { readonly x: number; readonly y: number; readonly w: number; readonly h: number }): void => {
         const el = sectionRef.current
@@ -2130,6 +2254,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         if (captured) {
           tryReleasePointerCapture(captureTarget, pointerId)
         }
+        releaseResizeLock()
         if (finishMode === 'commit') {
           // ALWAYS reset DOM inline preview styles back to canonical pre-gesture props BEFORE
           // committing so a boundary clamp returning unchanged `win` never leaves stale
@@ -2232,7 +2357,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       window.addEventListener('keydown', onEsc, { capture: true })
       window.addEventListener('blur', onBlur)
     },
-    [onFocus, onUpdateGeometry, setInteractingTracked],
+    [cancelActiveFlipAnim, onFocus, onUpdateGeometry, setInteractingTracked],
   )
 
   // ── Attachment Ingestion (file picker, clipboard paste, drag-drop) ──

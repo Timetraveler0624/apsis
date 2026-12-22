@@ -151,7 +151,7 @@ export function ApsisEmbeddedLounge({
   const [lightboxTarget, setLightboxTarget] = useState<ImageLightboxTarget | null>(null)
   const [notice, setNotice] = useState<EmbeddedLoungeNotice | null>(null)
   const [dismissedStreamErrorSig, setDismissedStreamErrorSig] = useState<string | null>(null)
-  const [containerWidth, setContainerWidth] = useState<number | null>(null)
+  const [isOverlaySettings, setIsOverlaySettings] = useState<boolean>(false)
 
   const rootRef = useRef<HTMLDivElement | null>(null)
   const mountedRef = useRef(true)
@@ -210,7 +210,8 @@ export function ApsisEmbeddedLounge({
     retainReleaseRef.current?.setActive?.(active)
   }, [active])
 
-  // Track container width so `@mention` clicks in narrow (<680px) overlay mode auto-close the overlay sheet.
+  // Track only the boolean overlay breakpoint so resizing a floating window never triggers
+  // per-pixel React re-renders of the entire Lounge message stream and composer.
   useEffect(() => {
     const el = rootRef.current
     if (!el) return
@@ -222,7 +223,8 @@ export function ApsisEmbeddedLounge({
             ? el.getBoundingClientRect().width
             : 0
       if (width > 0) {
-        setContainerWidth(prev => (prev === width ? prev : width))
+        const nextOverlay = width < OVERLAY_SETTINGS_BREAKPOINT_PX
+        setIsOverlaySettings(prev => (prev === nextOverlay ? prev : nextOverlay))
       }
     }
     syncWidth()
@@ -233,9 +235,6 @@ export function ApsisEmbeddedLounge({
       ro.disconnect()
     }
   }, [])
-
-  const isOverlaySettings =
-    containerWidth !== null && containerWidth > 0 && containerWidth < OVERLAY_SETTINGS_BREAKPOINT_PX
 
   const dismissNotice = useCallback(() => {
     clearNoticeTimer()
@@ -675,9 +674,11 @@ export function ApsisEmbeddedLounge({
     (member: LoungeMember) => {
       const targetRoom = roomRef.current
       const token = resolveSafeMentionToken(member, targetRoom?.members ?? [])
-      const measuredW =
-        rootRef.current?.clientWidth || containerWidth || OVERLAY_SETTINGS_BREAKPOINT_PX
-      if (measuredW > 0 && measuredW < OVERLAY_SETTINGS_BREAKPOINT_PX) {
+      const measuredW = rootRef.current?.clientWidth ?? 0
+      if (
+        (measuredW > 0 && measuredW < OVERLAY_SETTINGS_BREAKPOINT_PX) ||
+        (measuredW === 0 && isOverlaySettings)
+      ) {
         drawerFlushRef.current?.()
         onCloseSettings()
       }
@@ -687,7 +688,7 @@ export function ApsisEmbeddedLounge({
         token,
       })
     },
-    [containerWidth, onCloseSettings],
+    [isOverlaySettings, onCloseSettings],
   )
 
   const handleOpenCompactModal = useCallback(() => {

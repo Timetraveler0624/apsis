@@ -17,6 +17,7 @@ const DESKTOP_NAVIGATE_SESSION_CHANNEL = 'apsis:desktop:navigate-session'
 const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
 const DESKTOP_PEEK_NAV_CHANNEL = 'apsis:desktop:peek-pending-navigation'
 const DESKTOP_ACK_NAV_CHANNEL = 'apsis:desktop:ack-pending-navigation'
+const DESKTOP_FLUSH_STORAGE_CHANNEL = 'apsis:desktop:flush-storage'
 
 const VALID_SOURCES = new Set(['light', 'dark', 'system'])
 const TITLEBAR_HEIGHT = process.platform === 'win32' || process.platform === 'linux' || process.platform === 'darwin' ? 36 : 0
@@ -124,6 +125,7 @@ contextBridge.exposeInMainWorld(
     consumePendingNavigation: () => ipcRenderer.invoke(DESKTOP_CONSUME_NAV_CHANNEL),
     peekPendingNavigation: () => ipcRenderer.invoke(DESKTOP_PEEK_NAV_CHANNEL),
     ackPendingNavigation: (id) => ipcRenderer.invoke(DESKTOP_ACK_NAV_CHANNEL, id),
+    flushStorage: () => ipcRenderer.send(DESKTOP_FLUSH_STORAGE_CHANNEL),
   }),
 )
 
@@ -310,6 +312,7 @@ function startObserver() {
   syncDesktopChrome()
 
   const rootObserver = new MutationObserver(() => {
+    syncThemeSource()
     scheduleChromeSync()
   })
   rootObserver.observe(root, {

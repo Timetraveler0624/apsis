@@ -23,11 +23,13 @@
   }
 
   .floatWin.interacting,
-  .floatWin[data-atlas-live-dragging='true'] {
-    background: var(--apsis-atlas-win-fill-solid);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
+  .floatWin[data-atlas-live-dragging='true'],
+  .floatWin[data-atlas-flipping='true'] {
     will-change: transform;
+  }
+
+  .floatWin[data-atlas-flipping='true'] {
+    transform-origin: 0 0;
   }
 
   .floatWin::before,
@@ -76,13 +78,8 @@
   }
 
   .animatingLayout {
-    will-change: left, top, width, height;
-    transition:
-      left var(--apsis-dur-slow) var(--apsis-ease-out),
-      top var(--apsis-dur-slow) var(--apsis-ease-out),
-      width var(--apsis-dur-slow) var(--apsis-ease-out),
-      height var(--apsis-dur-slow) var(--apsis-ease-out),
-      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+    will-change: transform;
+    transform-origin: 0 0;
   }
 
   .spawning {
@@ -493,6 +490,35 @@
       scrollbar-width: thin;
       scrollbar-color: var(--apsis-scrollbar) transparent;
     }
+  }
+
+  /* Zero-reflow live resize: keep the full crystal-glass frame, specular sheen, refractive edge,
+     and header chrome resizing at native refresh rate while freezing heavy chat DOM layout until release. */
+  .floatWin[data-atlas-resizing='true'] {
+    contain: layout style paint;
+  }
+
+  .floatWin[data-atlas-resizing='true'] .embeddedStack,
+  .floatWin[data-atlas-resizing='true'] .body {
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .floatWin[data-atlas-resizing='true'] .embeddedBody {
+    width: var(--apsis-atlas-resize-lock-w, 100%);
+    min-width: var(--apsis-atlas-resize-lock-w, 100%);
+    height: var(--apsis-atlas-resize-lock-h, 100%);
+    min-height: var(--apsis-atlas-resize-lock-h, 100%);
+    flex: 0 0 auto;
+    contain: layout style paint;
+  }
+
+  .floatWin[data-atlas-resizing='true'][data-atlas-resize-dir*='w'] .embeddedBody {
+    margin-left: auto;
+  }
+
+  .floatWin[data-atlas-resizing='true'][data-atlas-resize-dir*='n'] .embeddedBody {
+    margin-top: auto;
   }
 
   .loadOlderRow {

@@ -523,10 +523,17 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   const [floatingWindowInteracting, setFloatingWindowInteracting] = useState<boolean>(false)
   const [inspectorInteracting, setInspectorInteracting] = useState<boolean>(false)
   const floatingWindowInteractingRef = useRef<boolean>(false)
+  const floatingInteractionCountRef = useRef<number>(0)
   const inspectorInteractingRef = useRef<boolean>(false)
   const handleFloatingWindowInteractionChange = useCallback((interacting: boolean) => {
-    floatingWindowInteractingRef.current = interacting
-    setFloatingWindowInteracting(interacting)
+    if (interacting) {
+      floatingInteractionCountRef.current += 1
+    } else {
+      floatingInteractionCountRef.current = Math.max(0, floatingInteractionCountRef.current - 1)
+    }
+    const anyActive = floatingInteractionCountRef.current > 0
+    floatingWindowInteractingRef.current = anyActive
+    setFloatingWindowInteracting(prev => (prev === anyActive ? prev : anyActive))
     if (!interacting) {
       // `onCancelDetachedTab` / commit callbacks fire strictly before `onInteractionChange(false)`.
       preDetachLayoutRef.current = null
@@ -1048,10 +1055,30 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   }, [lens, kuiperDepth, starStyle, windowsState])
 
   useEffect(() => {
-    return () => {
+    const flushNow = (): void => {
       saveAtlasPreferences(latestPrefsRef.current)
     }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', flushNow)
+      window.addEventListener('beforeunload', flushNow)
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', flushNow)
+        window.removeEventListener('beforeunload', flushNow)
+      }
+      flushNow()
+    }
   }, [])
+
+  // Resume the 3D cosmos rAF loop smoothly right after floating window drag/resize/FLIP-tile finishes.
+  useEffect(() => {
+    if (floatingWindowInteracting || inspectorInteracting) return
+    if (stateRef.current.activityMode === 'hibernated' || stateRef.current.reducedMotion) return
+    physicsRef.current.lastFrameMs =
+      typeof performance !== 'undefined' ? performance.now() : Date.now()
+    requestRenderRef.current()
+  }, [floatingWindowInteracting, inspectorInteracting])
 
   // Mutable high-frequency 3D simulation state (zero 60fps React re-renders)
   const bodyPosCacheRef = useRef<Map<string, AtlasBodyOrbitState>>(new Map())
@@ -2146,6 +2173,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     let lastOrbitKey = ''
     let lastOrbitCam = new Float64Array(13)
     let hasLastOrbit = false
+    let hasRenderedOnce = false
+    let lastRenderedW = 0
+    let lastRenderedH = 0
 
     const tick = (now: number): void => {
       rafId = null
@@ -2155,14 +2185,6 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
       const st = stateRef.current
       const phys = physicsRef.current
-      let dt = 0
-      if (!st.reducedMotion) {
-        dt = Math.min(0.05, Math.max(0.001, (now - (phys.lastFrameMs || now)) / 1000))
-        phys.lastFrameMs = now
-        phys.timeSec += dt
-      } else {
-        phys.lastFrameMs = now
-      }
 
       // Read cached stage dimensions (updated via ResizeObserver) to avoid per-frame layout reflow
       const cachedSz = stageSizeRef.current
@@ -2178,6 +2200,32 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           cachedSz?.height || stageRef.current?.clientHeight || window.innerHeight || 860,
         ),
       )
+
+      // Freeze the already-composited 3D cosmos frame while floating windows drag, resize, or
+      // FLIP-tile so 100% of GPU bandwidth serves crystal-glass backdrop-filter compositing.
+      if (
+        hasRenderedOnce &&
+        st.anyWindowInteracting &&
+        !pointerDownRef.current &&
+        !draggingPlanetRef.current &&
+        !planetSnapBackRef.current &&
+        cachedThemeId === st.themeId &&
+        cachedThemeRev === st.themeRev &&
+        w === lastRenderedW &&
+        h === lastRenderedH
+      ) {
+        phys.lastFrameMs = now
+        return
+      }
+
+      let dt = 0
+      if (!st.reducedMotion) {
+        dt = Math.min(0.05, Math.max(0.001, (now - (phys.lastFrameMs || now)) / 1000))
+        phys.lastFrameMs = now
+        phys.timeSec += dt
+      } else {
+        phys.lastFrameMs = now
+      }
       const rawDpr = window.devicePixelRatio || 1
       const hudDpr = Math.min(rawDpr, 2)
       const glDpr = w * h > 2_000_000 ? Math.min(rawDpr, 1.5) : hudDpr
@@ -2428,6 +2476,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       lastGlInputRef.current = glInput
       const glDrawn = renderer.render(glInput)
+      hasRenderedOnce = true
+      lastRenderedW = w
+      lastRenderedH = h
 
       if (hudCtx) {
         if (hudCanvas.width !== hudPw || hudCanvas.height !== hudPh) {
@@ -3607,6 +3658,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
   useEffect(() => {
     if (activityMode !== 'active' || resolvedVisibleWindows.length === 0) {
+      floatingInteractionCountRef.current = 0
       floatingWindowInteractingRef.current = false
       setFloatingWindowInteracting(false)
       if (activityMode !== 'active') {

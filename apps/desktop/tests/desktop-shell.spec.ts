@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -90,6 +91,9 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
             hasSetTitleBarOverlay?: boolean
             hasIsFullscreen?: boolean
             hasOnFullscreenChange?: boolean
+            hasFlushStorage?: boolean
+            persistedAtlasPrefsBefore?: string | null
+            persistedAtlasPrefsAfter?: string | null
             initialFullscreen?: boolean
             initial?: { hotkey: string | null; defaultHotkey: string | null; platform: string }
             invalidRejected?: boolean
@@ -200,6 +204,7 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.apsisDesktopProbe?.hasSetTitleBarOverlay).toBe(true)
         expect(result.apsisDesktopProbe?.hasIsFullscreen).toBe(true)
         expect(result.apsisDesktopProbe?.hasOnFullscreenChange).toBe(true)
+        expect(result.apsisDesktopProbe?.hasFlushStorage).toBe(true)
         expect(result.apsisDesktopProbe?.initialFullscreen).toBe(false)
         expect(result.apsisDesktopProbe?.initial?.defaultHotkey).toBeNull()
         expect(result.apsisDesktopProbe?.initial?.hotkey).toBeNull()
@@ -404,6 +409,136 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           removeDirWithRetry(devHomeDir),
           removeDirWithRetry(prodUserDataDir),
           removeDirWithRetry(devUserDataDir),
+        ])
+      }
+    },
+    120_000,
+  )
+
+  it(
+    'flushes localStorage to Chromium LevelDB before immediate quit so floating window preferredWindowSize survives full Desktop restart',
+    async () => {
+      const homeDir = mkdtempSync(join(tmpdir(), 'apsis-desktop-persist-home-'))
+      const userDataDir = mkdtempSync(join(tmpdir(), 'apsis-desktop-persist-ud-'))
+
+      const freePort = await new Promise<number>((resolvePort, rejectPort) => {
+        const srv = createServer()
+        srv.unref()
+        srv.on('error', rejectPort)
+        srv.listen(0, '127.0.0.1', () => {
+          const addr = srv.address()
+          const port = typeof addr === 'object' && addr ? addr.port : 0
+          srv.close((closeErr) => {
+            if (closeErr) rejectPort(closeErr)
+            else resolvePort(port)
+          })
+        })
+      })
+
+      const expectedPayload = JSON.stringify({
+        version: 1,
+        lens: 'partner',
+        kuiperDepth: 48,
+        starStyle: 'volumetric',
+        preferredWindowSize: { w: 940, h: 780 },
+      })
+
+      interface PersistSmokePayload {
+        hostPid: number
+        port: number
+        preloadErrors: string[]
+        apsisDesktopProbe?: {
+          hasFlushStorage?: boolean
+          persistedAtlasPrefsBefore?: string | null
+          persistedAtlasPrefsAfter?: string | null
+        }
+      }
+
+      const runPersistSmoke = (writePayload?: string): Promise<PersistSmokePayload> =>
+        new Promise((resolveRun, rejectRun) => {
+          const childEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            APSIS_NODE_BINARY: process.execPath,
+            APSIS_ISOLATE_AGENTS: '1',
+          }
+          delete childEnv.ELECTRON_RUN_AS_NODE
+          if (writePayload !== undefined) {
+            childEnv.APSIS_SMOKE_PERSIST_WRITE = writePayload
+          } else {
+            delete childEnv.APSIS_SMOKE_PERSIST_WRITE
+          }
+
+          const child = spawn(
+            electronBinary,
+            [
+              mainEntryJs,
+              '--mode',
+              'dev',
+              '--port',
+              String(freePort),
+              '--home',
+              homeDir,
+              '--user-data-dir',
+              userDataDir,
+              '--smoke',
+            ],
+            {
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            },
+          )
+
+          let stdout = ''
+          let stderr = ''
+          child.stdout.setEncoding('utf8')
+          child.stderr.setEncoding('utf8')
+          child.stdout.on('data', (chunk: string) => {
+            stdout += chunk
+          })
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            const marker = '__APSIS_DESKTOP_SMOKE__'
+            const idx = stdout.indexOf(marker)
+            if (code !== 0 || idx === -1) {
+              rejectRun(
+                new Error(
+                  `Desktop persist smoke failed (exit=${String(code)}):\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`,
+                ),
+              )
+              return
+            }
+            const jsonLine = stdout.slice(idx + marker.length).split(/\r?\n/)[0] ?? '{}'
+            resolveRun(JSON.parse(jsonLine) as PersistSmokePayload)
+          })
+        })
+
+      try {
+        // Launch #1: write preferredWindowSize, call flushStorage(), and quit immediately (<100ms)
+        const first = await runPersistSmoke(expectedPayload)
+        expect(first.port).toBe(freePort)
+        expect(first.preloadErrors).toEqual([])
+        expect(first.apsisDesktopProbe?.hasFlushStorage).toBe(true)
+        expect(first.apsisDesktopProbe?.persistedAtlasPrefsAfter).toBe(expectedPayload)
+
+        await new Promise(r => setTimeout(r, 250))
+        expect(isPidAlive(first.hostPid)).toBe(false)
+
+        // Launch #2: cold restart against the same origin + userDataDir; localStorage must survive
+        const second = await runPersistSmoke()
+        expect(second.port).toBe(freePort)
+        expect(second.preloadErrors).toEqual([])
+        expect(second.apsisDesktopProbe?.persistedAtlasPrefsBefore).toBe(expectedPayload)
+
+        await new Promise(r => setTimeout(r, 250))
+        expect(isPidAlive(second.hostPid)).toBe(false)
+      } finally {
+        await Promise.all([
+          removeDirWithRetry(homeDir),
+          removeDirWithRetry(userDataDir),
         ])
       }
     },

@@ -57,10 +57,16 @@
   }
 
   .card.interacting {
-    background: var(--apsis-atlas-win-fill-solid);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
     will-change: transform;
+  }
+
+  .card[data-atlas-resizing='true'] {
+    contain: layout style paint;
+  }
+
+  .card[data-atlas-resizing='true'] [data-atlas-inspector-body] {
+    pointer-events: none;
+    overflow: hidden;
   }
 
   .head {

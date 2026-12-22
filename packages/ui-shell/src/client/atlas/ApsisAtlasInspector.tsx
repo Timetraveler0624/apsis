@@ -921,6 +921,7 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
       let latestRect: { x: number; y: number; w: number; h: number } | null = null
       let rafId: number | null = null
       let finished = false
+      cardRef.current?.setAttribute('data-atlas-resizing', 'true')
 
       const applyDomResizePreview = (rect: { readonly x: number; readonly y: number; readonly w: number; readonly h: number }): void => {
         const el = cardRef.current
@@ -947,6 +948,7 @@ export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
         if (captured) {
           tryReleasePointerCapture(captureTarget, pointerId)
         }
+        cardRef.current?.removeAttribute('data-atlas-resizing')
         if (finishMode === 'commit') {
           // ALWAYS reset DOM inline preview styles back to canonical pre-gesture props BEFORE
           // committing so a boundary clamp returning unchanged `geometry` never leaves stale

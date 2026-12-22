@@ -33,6 +33,7 @@ export {
   ApsisMetalReflectScope,
   ApsisMetalSend,
   cleanupMetalFxStyleResidue,
+  isMetalFxCanvasBlank,
   isMetalFxGeometryStale,
   isMetalFxSupported,
   isMetalSlotScaleDistorted,

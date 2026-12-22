@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -6,24 +7,95 @@ import {
   useSyncExternalStore,
   type ChangeEvent,
   type InputHTMLAttributes,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type SelectHTMLAttributes,
   type SyntheticEvent,
 } from 'react'
 import type { HostObservable } from '../../chat/apsis-stores.js'
 import { createShellTranslator, type ShellTranslate } from '../../i18n.js'
+import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
 import type { ApsisSettingsAdapter } from '../types.js'
 import css from './SettingsControls.module.css'
 
 export { css as settingsControlsCss }
 
 // ---------------------------------------------------------------------------
-// Shared section prop contract & observable helpers
+// Shared section prop contract, observable helpers & transient saved notice
 // ---------------------------------------------------------------------------
 
 export interface SettingsSectionProps {
   readonly adapter: ApsisSettingsAdapter
   readonly t?: ShellTranslate
+  readonly onSaved?: (label?: string) => void
+  readonly onClearSaved?: () => void
+}
+
+export const DEFAULT_SAVED_NOTICE_DURATION_MS = 1800
+
+export interface TransientSavedNoticeHandle {
+  readonly visible: boolean
+  readonly label: string | null
+  readonly seq: number
+  readonly notifySaved: (label?: string) => void
+  readonly clear: () => void
+}
+
+export function useTransientSavedNotice(options?: {
+  readonly durationMs?: number
+  readonly resetKey?: string
+}): TransientSavedNoticeHandle {
+  const durationMs = options?.durationMs ?? DEFAULT_SAVED_NOTICE_DURATION_MS
+  const resetKey = options?.resetKey
+  const [state, setState] = useState<{
+    readonly visible: boolean
+    readonly label: string | null
+    readonly seq: number
+  }>({ visible: false, label: null, seq: 0 })
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const prevResetKeyRef = useRef<string | undefined>(resetKey)
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }, [])
+
+  const clear = useCallback(() => {
+    clearTimer()
+    setState(prev => (prev.visible || prev.label !== null ? { ...prev, visible: false, label: null } : prev))
+  }, [clearTimer])
+
+  const notifySaved = useCallback(
+    (label?: string) => {
+      clearTimer()
+      const normalized = typeof label === 'string' && label.trim().length > 0 ? label.trim() : null
+      setState(prev => ({ visible: true, label: normalized, seq: prev.seq + 1 }))
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null
+        setState(prev => (prev.visible ? { ...prev, visible: false } : prev))
+      }, durationMs)
+    },
+    [clearTimer, durationMs],
+  )
+
+  useEffect(() => {
+    if (prevResetKeyRef.current !== resetKey) {
+      prevResetKeyRef.current = resetKey
+      clear()
+    }
+  }, [resetKey, clear])
+
+  useEffect(() => clearTimer, [clearTimer])
+
+  return {
+    visible: state.visible,
+    label: state.label,
+    seq: state.seq,
+    notifySaved,
+    clear,
+  }
 }
 
 export function useSettingsObservable<T>(observable: HostObservable<T>): T {
@@ -109,40 +181,53 @@ export function SettingsCard({
 
 export interface SettingsRowProps {
   readonly label: ReactNode
+  readonly helpTip?: string
+  readonly helpTipTestId?: string
   readonly description?: string
   readonly htmlFor?: string
   readonly control: ReactNode
   readonly stacked?: boolean
   readonly muted?: boolean
+  readonly divided?: boolean
   readonly className?: string
+  readonly 'data-testid'?: string
 }
 
 export function SettingsRow({
   label,
+  helpTip,
+  helpTipTestId,
   description,
   htmlFor,
   control,
   stacked = false,
   muted = false,
+  divided = false,
   className,
+  'data-testid': testId,
 }: SettingsRowProps): ReactNode {
   return (
     <div
+      data-testid={testId}
       className={cx(
         css.row,
         stacked && css.rowStacked,
         muted && css.rowMuted,
+        divided && css.rowDivided,
         className,
       )}
     >
       <div className={css.rowMeta}>
-        {htmlFor ? (
-          <label className={css.rowLabel} htmlFor={htmlFor}>
-            {label}
-          </label>
-        ) : (
-          <span className={css.rowLabel}>{label}</span>
-        )}
+        <div className={css.rowLabelLine}>
+          {htmlFor ? (
+            <label className={css.rowLabel} htmlFor={htmlFor}>
+              {label}
+            </label>
+          ) : (
+            <span className={css.rowLabel}>{label}</span>
+          )}
+          {helpTip && <FieldHelpTip text={helpTip} data-testid={helpTipTestId} />}
+        </div>
         {description && <span className={css.rowDesc}>{description}</span>}
       </div>
       <div className={css.rowControl}>{control}</div>
@@ -253,6 +338,7 @@ export interface SettingsButtonProps {
   readonly disabled?: boolean
   readonly type?: 'button' | 'submit'
   readonly onClick?: () => void
+  readonly skipSliderBlurCommit?: boolean
   readonly title?: string
   readonly ariaLabel?: string
   readonly children: ReactNode
@@ -266,6 +352,7 @@ export function SettingsButton({
   disabled = false,
   type = 'button',
   onClick,
+  skipSliderBlurCommit = false,
   title,
   ariaLabel,
   children,
@@ -279,6 +366,7 @@ export function SettingsButton({
       title={title}
       aria-label={ariaLabel}
       data-testid={testId}
+      data-apsis-slider-skip-blur={skipSliderBlurCommit ? 'true' : undefined}
       className={cx(
         css.button,
         size === 'sm' && css.buttonSm,
@@ -304,6 +392,75 @@ export function SettingsInput({ mono = false, className, ...rest }: SettingsInpu
   return <input className={cx(css.input, mono && css.inputMono, className)} {...rest} />
 }
 
+export interface SettingsCheckboxProps {
+  readonly checked: boolean
+  readonly onChange: (checked: boolean) => void
+  readonly label?: ReactNode
+  readonly description?: string
+  readonly disabled?: boolean
+  readonly id?: string
+  readonly ariaLabel?: string
+  readonly className?: string
+  readonly 'data-testid'?: string
+}
+
+export function SettingsCheckbox({
+  checked,
+  onChange,
+  label,
+  description,
+  disabled = false,
+  id,
+  ariaLabel,
+  className,
+  'data-testid': testId,
+}: SettingsCheckboxProps): ReactNode {
+  return (
+    <label
+      htmlFor={id}
+      className={cx(
+        css.checkboxRow,
+        Boolean(description) && css.checkboxRowWithDesc,
+        disabled && css.checkboxRowDisabled,
+        className,
+      )}
+      data-apsis-checkbox=""
+    >
+      <span className={css.checkboxControl}>
+        <input
+          id={id}
+          type="checkbox"
+          className={css.checkboxNative}
+          checked={checked}
+          disabled={disabled}
+          aria-label={ariaLabel}
+          data-testid={testId}
+          onChange={event => onChange(event.target.checked)}
+        />
+        <span className={css.checkboxBox} aria-hidden="true">
+          <svg
+            className={css.checkboxCheck}
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
+          </svg>
+        </span>
+      </span>
+      {(label !== undefined || description) && (
+        <span className={css.checkboxText}>
+          {label !== undefined && <span className={css.checkboxLabel}>{label}</span>}
+          {description && <span className={css.checkboxDesc}>{description}</span>}
+        </span>
+      )}
+    </label>
+  )
+}
+
 export interface SettingsSelectProps
   extends Omit<SelectHTMLAttributes<HTMLSelectElement>, 'className'> {
   readonly mono?: boolean
@@ -317,59 +474,277 @@ export function SettingsSelect({
   ...rest
 }: SettingsSelectProps): ReactNode {
   return (
-    <select className={cx(css.select, mono && css.inputMono, className)} {...rest}>
-      {children}
-    </select>
+    <span className={cx(css.selectWrap, className)} data-apsis-select-wrap="">
+      <select className={cx(css.select, mono && css.inputMono)} {...rest}>
+        {children}
+      </select>
+      <svg
+        className={css.selectChevron}
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M4.5 6.25L8 9.75l3.5-3.5" />
+      </svg>
+    </span>
   )
 }
 
 export interface SettingsSliderProps {
   readonly value: number
+  readonly committedValue?: number
   readonly min: number
   readonly max: number
   readonly step?: number
   readonly onChange: (value: number) => void
   readonly onCommit?: (value: number) => void
+  readonly onRawDraftDirtyChange?: (dirty: boolean) => void
+  readonly commitDebounceMs?: number
   readonly displayValue?: string
+  readonly compact?: boolean
+  readonly showNumberInput?: boolean
+  readonly numberSuffix?: string
+  readonly numberInputAriaLabel?: string
+  readonly numberInputTestId?: string
+  readonly trailing?: ReactNode
   readonly disabled?: boolean
   readonly id?: string
   readonly ariaLabel?: string
+  readonly className?: string
   readonly 'data-testid'?: string
+}
+
+function clampSliderStep(raw: number, min: number, max: number, step: number): number {
+  const clamped = Math.min(max, Math.max(min, raw))
+  if (!Number.isFinite(step) || step <= 0) return clamped
+  const steps = Math.round((clamped - min) / step)
+  const snapped = min + steps * step
+  const decimals = String(step).includes('.') ? String(step).split('.')[1]!.length : 0
+  const fixed = decimals > 0 ? Number(snapped.toFixed(decimals)) : Math.round(snapped)
+  return Math.min(max, Math.max(min, fixed))
 }
 
 export function SettingsSlider({
   value,
+  committedValue,
   min,
   max,
   step = 1,
   onChange,
   onCommit,
+  onRawDraftDirtyChange,
+  commitDebounceMs = 0,
   displayValue,
+  compact = false,
+  showNumberInput = false,
+  numberSuffix,
+  numberInputAriaLabel,
+  numberInputTestId,
+  trailing,
   disabled = false,
   id,
   ariaLabel,
+  className,
   'data-testid': testId,
 }: SettingsSliderProps): ReactNode {
+  const hasCommittedValueProp = committedValue !== undefined
+  const authoritativeValue = hasCommittedValueProp ? committedValue : value
+  const [numberDraft, setNumberDraft] = useState(() => String(value))
+  const lastCommittedRef = useRef<number>(authoritativeValue)
+  const pendingDraftRef = useRef<number | null>(null)
+  const skipNextBlurActionRef = useRef<'none' | 'ignore' | 'revert'>('none')
+  const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const onCommitRef = useRef(onCommit)
+  onCommitRef.current = onCommit
+  const onRawDraftDirtyChangeRef = useRef(onRawDraftDirtyChange)
+  onRawDraftDirtyChangeRef.current = onRawDraftDirtyChange
+
+  const clearPendingCommit = useCallback(() => {
+    if (commitTimerRef.current !== null) {
+      clearTimeout(commitTimerRef.current)
+      commitTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => clearPendingCommit, [clearPendingCommit])
+
+  useEffect(() => {
+    if (!hasCommittedValueProp) return
+    clearPendingCommit()
+    pendingDraftRef.current = null
+    skipNextBlurActionRef.current = 'none'
+    lastCommittedRef.current = committedValue
+    setNumberDraft(String(committedValue))
+  }, [hasCommittedValueProp, committedValue, clearPendingCommit])
+
+  useEffect(() => {
+    if (pendingDraftRef.current === value) return
+    clearPendingCommit()
+    pendingDraftRef.current = null
+    skipNextBlurActionRef.current = 'none'
+    lastCommittedRef.current = hasCommittedValueProp ? committedValue : value
+    setNumberDraft(String(value))
+  }, [value, hasCommittedValueProp, committedValue, clearPendingCommit])
+
+  const rawDraftDirty = showNumberInput && numberDraft.trim() !== String(authoritativeValue)
+  useEffect(() => {
+    onRawDraftDirtyChangeRef.current?.(rawDraftDirty)
+  }, [rawDraftDirty])
+
+  const emitCommit = useCallback(
+    (nextVal: number, immediate = false): void => {
+      const commitFn = onCommitRef.current
+      if (!commitFn) return
+      const clamped = clampSliderStep(nextVal, min, max, step)
+      clearPendingCommit()
+      const flush = (): void => {
+        commitTimerRef.current = null
+        if (clamped === lastCommittedRef.current) return
+        lastCommittedRef.current = clamped
+        pendingDraftRef.current = null
+        onCommitRef.current?.(clamped)
+      }
+      if (!immediate && commitDebounceMs > 0) {
+        commitTimerRef.current = setTimeout(flush, commitDebounceMs)
+      } else {
+        flush()
+      }
+    },
+    [min, max, step, commitDebounceMs, clearPendingCommit],
+  )
+
+  const revertDraftToLastCommitted = useCallback((): void => {
+    clearPendingCommit()
+    const reverted = lastCommittedRef.current
+    const prevPending = pendingDraftRef.current
+    pendingDraftRef.current = null
+    setNumberDraft(String(reverted))
+    if (reverted !== value || (prevPending !== null && prevPending !== reverted)) {
+      onChange(reverted)
+    }
+  }, [clearPendingCommit, onChange, value])
+
   const handleChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const parsed = Number(event.target.value)
     if (Number.isFinite(parsed)) {
-      onChange(parsed)
+      clearPendingCommit()
+      const clamped = clampSliderStep(parsed, min, max, step)
+      pendingDraftRef.current = clamped
+      setNumberDraft(String(clamped))
+      onChange(clamped)
     }
   }
-  const handleCommit = onCommit
+
+  const handleRangeCommit = onCommit
     ? (event: SyntheticEvent<HTMLInputElement>): void => {
         const parsed = Number(event.currentTarget.value)
         if (Number.isFinite(parsed)) {
-          onCommit(parsed)
+          emitCommit(parsed, false)
         }
       }
     : undefined
+
+  const handleNumberInputChange = (event: ChangeEvent<HTMLInputElement>): void => {
+    clearPendingCommit()
+    skipNextBlurActionRef.current = 'none'
+    const raw = event.target.value
+    setNumberDraft(raw)
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    const parsed = Number(trimmed)
+    if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+      const snapped = clampSliderStep(parsed, min, max, step)
+      pendingDraftRef.current = snapped
+      onChange(snapped)
+    }
+  }
+
+  const commitNumberDraft = (): void => {
+    const trimmed = numberDraft.trim()
+    if (!trimmed) {
+      revertDraftToLastCommitted()
+      return
+    }
+    const parsed = Number(trimmed)
+    if (!Number.isFinite(parsed)) {
+      revertDraftToLastCommitted()
+      return
+    }
+    const clamped = clampSliderStep(parsed, min, max, step)
+    setNumberDraft(String(clamped))
+    if (clamped !== value) {
+      pendingDraftRef.current = clamped
+      onChange(clamped)
+    }
+    emitCommit(clamped, true)
+  }
+
+  const handleNumberInputBlur = (): void => {
+    const action = skipNextBlurActionRef.current
+    skipNextBlurActionRef.current = 'none'
+    if (action === 'ignore') return
+    if (action === 'revert') {
+      revertDraftToLastCommitted()
+      return
+    }
+    commitNumberDraft()
+  }
+
+  const handleNumberInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    const nativeEv = event.nativeEvent as KeyboardEvent & { readonly keyCode?: number }
+    if (nativeEv.isComposing || nativeEv.keyCode === 229) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      commitNumberDraft()
+      skipNextBlurActionRef.current = 'ignore'
+      event.currentTarget.blur()
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      revertDraftToLastCommitted()
+      skipNextBlurActionRef.current = 'ignore'
+      event.currentTarget.blur()
+    }
+  }
+
+  const handleTrailingPointerDown = (event: SyntheticEvent<HTMLSpanElement>): void => {
+    const buttonNum = (event as unknown as { readonly button?: number }).button
+    if (typeof buttonNum === 'number' && buttonNum !== 0) return
+    const target = event.target as HTMLElement | null
+    const skipHost = target?.closest?.('[data-apsis-slider-skip-blur="true"]') as
+      | (HTMLElement & { readonly disabled?: boolean })
+      | null
+    if (!skipHost) return
+    const button = target?.closest?.('button') as HTMLButtonElement | null
+    if (skipHost.disabled || button?.disabled) return
+    clearPendingCommit()
+    skipNextBlurActionRef.current = 'revert'
+  }
+
+  const handleTrailingPointerCancel = (): void => {
+    if (skipNextBlurActionRef.current === 'revert') {
+      skipNextBlurActionRef.current = 'none'
+    }
+  }
+
   return (
-    <div className={css.sliderWrap}>
+    <div
+      className={cx(
+        css.sliderWrap,
+        (compact || showNumberInput || Boolean(trailing)) && css.sliderWrapCompact,
+        className,
+      )}
+    >
       <input
         id={id}
         type="range"
-        className={css.slider}
+        className={cx(css.slider, (compact || showNumberInput) && css.sliderCompact)}
         min={min}
         max={max}
         step={step}
@@ -378,13 +753,51 @@ export function SettingsSlider({
         aria-label={ariaLabel}
         data-testid={testId}
         onChange={handleChange}
-        onPointerUp={handleCommit}
-        onMouseUp={handleCommit}
-        onTouchEnd={handleCommit}
-        onKeyUp={handleCommit}
-        onBlur={handleCommit}
+        onPointerUp={handleRangeCommit}
+        onMouseUp={handleRangeCommit}
+        onTouchEnd={handleRangeCommit}
+        onKeyUp={handleRangeCommit}
+        onBlur={handleRangeCommit}
       />
-      {displayValue !== undefined && <span className={css.sliderValue}>{displayValue}</span>}
+      {showNumberInput ? (
+        <span className={cx(css.sliderNumberBox, disabled && css.sliderNumberBoxDisabled)}>
+          <input
+            type="number"
+            inputMode="numeric"
+            className={css.sliderNumberInput}
+            min={min}
+            max={max}
+            step={step}
+            value={numberDraft}
+            disabled={disabled}
+            aria-label={numberInputAriaLabel ?? ariaLabel}
+            data-testid={numberInputTestId}
+            onFocus={() => {
+              skipNextBlurActionRef.current = 'none'
+            }}
+            onChange={handleNumberInputChange}
+            onBlur={handleNumberInputBlur}
+            onKeyDown={handleNumberInputKeyDown}
+          />
+          {numberSuffix && (
+            <span className={css.sliderNumberSuffix} aria-hidden="true">
+              {numberSuffix}
+            </span>
+          )}
+        </span>
+      ) : (
+        displayValue !== undefined && <span className={css.sliderValue}>{displayValue}</span>
+      )}
+      {trailing && (
+        <span
+          className={css.sliderTrailing}
+          onPointerDownCapture={handleTrailingPointerDown}
+          onMouseDownCapture={handleTrailingPointerDown}
+          onPointerCancelCapture={handleTrailingPointerCancel}
+        >
+          {trailing}
+        </span>
+      )}
     </div>
   )
 }
@@ -578,6 +991,27 @@ export function SettingsKbd({ keys, emptyLabel, className }: SettingsKbdProps): 
   )
 }
 
+export interface SettingsStatLabelProps {
+  readonly label: ReactNode
+  readonly value?: ReactNode
+  readonly className?: string
+  readonly title?: string
+}
+
+export function SettingsStatLabel({
+  label,
+  value,
+  className,
+  title,
+}: SettingsStatLabelProps): ReactNode {
+  return (
+    <span className={cx(css.statLabel, className)} title={title}>
+      <span>{label}</span>
+      {value !== undefined && <span className={css.statValue}>{value}</span>}
+    </span>
+  )
+}
+
 export interface SettingsEmptyStateProps {
   readonly message: string
   readonly action?: ReactNode
@@ -592,7 +1026,7 @@ export function SettingsEmptyState({
   return (
     <div className={cx(css.emptyState, className)}>
       <span>{message}</span>
-      {action && <div className={css.sectionActions}>{action}</div>}
+      {action && <div className={css.emptyStateAction}>{action}</div>}
     </div>
   )
 }
@@ -641,7 +1075,7 @@ export function ApsisPageCloseButton({
 }
 
 const PAGE_ESCAPE_BLOCKING_OVERLAY_SELECTOR =
-  '[role="dialog"][aria-modal="true"], dialog[open], [role="alertdialog"], [role="menu"], [role="listbox"], [data-apsis-lounge-drawer="true"], [data-apsis-popover], [data-apsis-memory-drawer], [data-apsis-workshop-popover="open"]'
+  '[role="dialog"][aria-modal="true"], dialog[open], [role="alertdialog"], [role="menu"], [role="listbox"], [data-apsis-lounge-drawer="true"], [data-apsis-popover], [data-apsis-memory-drawer], [data-apsis-workshop-popover="open"], [data-apsis-help-tip-bubble="true"]'
 
 const PAGE_ESCAPE_EXTERNAL_SURFACE_SELECTOR =
   '[data-dockkit-float], [data-apsis-slot="rightbar"]'

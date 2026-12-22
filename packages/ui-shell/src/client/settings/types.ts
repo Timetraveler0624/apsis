@@ -584,7 +584,6 @@ export type SettingsGroupRoutingMode = 'mention_and_judge' | 'mention_only' | 'r
 
 export interface SettingsGroupChatDefaultsFormValues {
   readonly defaultRoutingMode: SettingsGroupRoutingMode
-  readonly defaultMaxRelayHops: number
   readonly humanDisplayName: string
   readonly interruptActiveStreamOnUserMessage: boolean
   readonly enablePerTurnMemoryRecall?: boolean

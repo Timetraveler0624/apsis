@@ -167,7 +167,6 @@ const DEFAULT_AGENT_DEFAULTS: SettingsAgentDefaultsFormValues = Object.freeze({
 
 const DEFAULT_GROUP_DEFAULTS: SettingsGroupChatDefaultsFormValues = Object.freeze({
   defaultRoutingMode: 'mention_and_judge',
-  defaultMaxRelayHops: 3,
   humanDisplayName: 'User',
   interruptActiveStreamOnUserMessage: true,
   enablePerTurnMemoryRecall: true,
@@ -552,10 +551,6 @@ function mergeGroupDefaults(
       : DEFAULT_GROUP_DEFAULTS.defaultRoutingMode
   return {
     defaultRoutingMode: routingMode,
-    defaultMaxRelayHops:
-      typeof raw?.defaultMaxRelayHops === 'number' && Number.isFinite(raw.defaultMaxRelayHops)
-        ? raw.defaultMaxRelayHops
-        : DEFAULT_GROUP_DEFAULTS.defaultMaxRelayHops,
     humanDisplayName:
       typeof raw?.humanDisplayName === 'string'
         ? raw.humanDisplayName

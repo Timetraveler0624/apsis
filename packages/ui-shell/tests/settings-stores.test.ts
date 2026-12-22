@@ -385,14 +385,16 @@ describe('appearance-store typography & queryLocalFonts', () => {
 // ---------------------------------------------------------------------------
 
 describe('startup landing persistence & once-per-tab sessionStorage guard', () => {
-  it('persists startup landing and redirects at most once per tab without hijacking HMR', () => {
-    const local = createMemoryStorage()
+  it('always defaults startup landing to home (ignoring legacy last-session storage) and redirects at most once per tab without hijacking HMR', () => {
+    const local = createMemoryStorage({
+      [APSIS_STARTUP_LANDING_STORAGE_KEY]: 'last-session',
+    })
     const store = createAppearanceStore({ storage: local, doc: null })
     expect(store.getState().startupLanding).toBe('home')
 
+    // Removed UI setting cannot strand users on 'last-session'
     store.setStartupLanding('last-session')
-    expect(local.data.get(APSIS_STARTUP_LANDING_STORAGE_KEY)).toBe('last-session')
-    expect(store.getState().startupLanding).toBe('last-session')
+    expect(store.getState().startupLanding).toBe('home')
     store.dispose()
 
     // Fresh tab with 'home': peek is non-mutating, redirects once, then never again on re-render / HMR
@@ -639,8 +641,9 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     expect(adapter.memory.state.getSnapshot().embeddingStatus?.state).toBe('disabled')
     await adapter.memory.updateAgentDefaultField('allowUncExternalPersona', true)
     expect(adapter.memory.state.getSnapshot().agentDefaults.allowUncExternalPersona).toBe(true)
-    await adapter.memory.updateGroupDefaultField('defaultMaxRelayHops', 5)
-    expect(adapter.memory.state.getSnapshot().groupDefaults.defaultMaxRelayHops).toBe(5)
+    await adapter.memory.updateGroupDefaultField('defaultRoutingMode', 'round_robin')
+    expect(adapter.memory.state.getSnapshot().groupDefaults.defaultRoutingMode).toBe('round_robin')
+    expect('defaultMaxRelayHops' in adapter.memory.state.getSnapshot().groupDefaults).toBe(false)
     expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.3)
     await adapter.memory.updateCompactionThresholdRatio(0.65)
     expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.65)
@@ -772,7 +775,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
       ['apsis-memory', makeForm({ enabled: true, defaultSessionMemoryMode: 'write' }, memoryFormSet, memoryFormMutate)],
       ['apsis-web-providers', makeForm({ enableWebSearch: true })],
       ['apsis-agent-profile', makeForm({ autoApplyActiveAgentOnNewSession: true, allowUncExternalPersona: false })],
-      ['apsis-group-chat', makeForm({ defaultRoutingMode: 'mention_and_judge', defaultMaxRelayHops: 3 })],
+      ['apsis-group-chat', makeForm({ defaultRoutingMode: 'mention_and_judge' })],
       ['ui-conversation', makeForm({ busyEnter: 'queue' }, convFormSet)],
       ['ui-chat', makeForm({ linkOpening: 'sidebar', transcriptView: 'detailed', performanceUsage: 'detailed' }, chatFormSet)],
     ])

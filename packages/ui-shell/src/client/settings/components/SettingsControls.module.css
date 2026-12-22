@@ -69,6 +69,7 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: var(--apsis-space-3);
+    padding-bottom: var(--apsis-space-1);
   }
 
   .cardHeaderText {
@@ -80,9 +81,17 @@
 
   .cardTitle {
     margin: 0;
-    font-size: var(--apsis-type-lg);
-    font-weight: var(--apsis-weight-medium);
+    font-size: var(--apsis-type-body-default);
+    font-weight: var(--apsis-weight-strong);
     line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+  }
+
+  .subGroupTitle {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-strong);
+    line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-strong);
   }
 
@@ -97,11 +106,11 @@
   .cardBody {
     display: flex;
     flex-direction: column;
-    gap: var(--apsis-settings-row-gap);
+    gap: var(--apsis-space-4);
     min-width: 0;
   }
 
-  /* ── Setting rows ── */
+  /* ── Setting rows (clean vertical rhythm without per-row dividers; opt-in .rowDivided) ── */
   .row {
     display: flex;
     align-items: center;
@@ -110,8 +119,8 @@
     min-width: 0;
   }
 
-  .row + .row {
-    padding-top: var(--apsis-settings-row-gap);
+  .rowDivided {
+    padding-top: var(--apsis-space-4);
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
@@ -133,11 +142,21 @@
     flex: 1 1 auto;
   }
 
+  .rowLabelLine {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+    flex-wrap: wrap;
+    font-size: var(--apsis-type-md);
+    line-height: var(--apsis-leading-ui);
+  }
+
   .rowLabel {
     font-size: var(--apsis-type-md);
     font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text);
+    color: var(--apsis-text-dim);
   }
 
   .rowDesc {
@@ -346,7 +365,10 @@
   }
 
   .button:disabled {
-    opacity: var(--apsis-disabled-opacity);
+    opacity: 1;
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-faint);
     cursor: not-allowed;
   }
 
@@ -372,6 +394,13 @@
     box-shadow: none;
   }
 
+  .buttonPrimary:disabled {
+    opacity: 1;
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-faint);
+  }
+
   .buttonGhost {
     background: transparent;
     box-shadow: none;
@@ -382,6 +411,13 @@
     background: var(--apsis-hover);
     color: var(--apsis-text-strong);
     box-shadow: none;
+  }
+
+  .buttonGhost:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    background: transparent;
+    box-shadow: none;
+    color: var(--apsis-text-muted);
   }
 
   .buttonDanger {
@@ -396,7 +432,142 @@
     box-shadow: var(--apsis-danger-ring);
   }
 
+  .buttonDanger:disabled {
+    opacity: 1;
+    background: color-mix(in srgb, var(--apsis-danger) 8%, var(--apsis-fill-1));
+    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-danger) 26%, var(--apsis-line-1));
+    color: color-mix(in srgb, var(--apsis-danger) 55%, var(--apsis-text-muted));
+  }
+
+  /* ── Warm champagne custom checkbox ── */
+  .checkboxRow {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text);
+    cursor: pointer;
+    user-select: none;
+    min-width: 0;
+  }
+
+  .checkboxRowWithDesc {
+    align-items: flex-start;
+  }
+
+  .checkboxRowDisabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .checkboxControl {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: var(--apsis-space-4);
+    height: var(--apsis-space-4);
+  }
+
+  .checkboxRowWithDesc .checkboxControl {
+    margin-top: calc(var(--apsis-space-1) / 2);
+  }
+
+  .checkboxNative {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: inherit;
+  }
+
+  .checkboxBox {
+    width: var(--apsis-space-4);
+    height: var(--apsis-space-4);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: var(--apsis-settings-input-ring);
+    color: var(--apsis-on-warm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    pointer-events: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .checkboxRow:hover:not(.checkboxRowDisabled) .checkboxBox {
+    background: var(--apsis-fill-3);
+    box-shadow: var(--apsis-settings-input-ring-focus);
+  }
+
+  .checkboxNative:checked + .checkboxBox {
+    background: var(--apsis-warm);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-warm) 84%, var(--apsis-text-strong));
+    color: var(--apsis-on-warm);
+  }
+
+  .checkboxRow:hover:not(.checkboxRowDisabled) .checkboxNative:checked + .checkboxBox {
+    background: color-mix(in srgb, var(--apsis-warm) 88%, var(--apsis-text));
+  }
+
+  .checkboxNative:focus-visible + .checkboxBox {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .checkboxCheck {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    opacity: 0;
+    transform: scale(0.75);
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .checkboxNative:checked + .checkboxBox .checkboxCheck {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .checkboxText {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+  }
+
+  .checkboxLabel {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text);
+  }
+
+  .checkboxDesc {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
   /* ── Text inputs & selects ── */
+  .selectWrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+  }
+
   .input,
   .select {
     appearance: none;
@@ -443,9 +614,43 @@
   }
 
   .select {
-    padding-right: var(--apsis-space-6);
+    flex: 1 1 auto;
+    padding-right: calc(var(--apsis-space-6) + var(--apsis-space-1));
     cursor: pointer;
-    background-color: var(--apsis-surface-2);
+    background: var(--apsis-settings-input-fill);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .select:hover:not(:disabled) {
+    background: var(--apsis-fill-2);
+    box-shadow: var(--apsis-settings-input-ring-focus);
+  }
+
+  .selectChevron {
+    position: absolute;
+    right: var(--apsis-space-2);
+    top: 50%;
+    transform: translateY(-50%);
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    color: var(--apsis-text-muted);
+    pointer-events: none;
+    flex: none;
+    transition: color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .selectWrap:hover .select:not(:disabled) ~ .selectChevron {
+    color: var(--apsis-text);
+  }
+
+  .select:focus-visible ~ .selectChevron {
+    color: var(--apsis-text-strong);
+  }
+
+  .select:disabled ~ .selectChevron {
+    opacity: var(--apsis-disabled-opacity);
   }
 
   .select option,
@@ -455,24 +660,47 @@
     font-weight: var(--apsis-weight-regular);
   }
 
-  /* ── Slider ── */
+  /* ── Slider (shrink-safe + optional compact linked numeric box) ── */
   .sliderWrap {
     display: flex;
     align-items: center;
     gap: var(--apsis-space-3);
-    min-width: var(--apsis-settings-field-min-w);
-    flex: 1 1 auto;
+    width: min(var(--apsis-settings-field-min-w), 100%);
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 var(--apsis-settings-field-min-w);
+  }
+
+  .sliderWrapCompact {
+    width: auto;
+    flex: 0 1 auto;
+    gap: var(--apsis-space-2);
+    flex-wrap: nowrap;
+  }
+
+  @media (max-width: 768px) {
+    .sliderWrapCompact {
+      flex-wrap: wrap;
+    }
   }
 
   .slider {
     -webkit-appearance: none;
     appearance: none;
     flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
     height: var(--apsis-slider-track-h);
     border-radius: var(--apsis-radius-full);
     background: var(--apsis-slider-track-fill);
     outline: none;
     cursor: pointer;
+  }
+
+  .sliderCompact {
+    flex: 0 1 calc(var(--apsis-space-12) * 2 + var(--apsis-space-6));
+    width: calc(var(--apsis-space-12) * 2 + var(--apsis-space-6));
+    max-width: 100%;
   }
 
   .slider::-webkit-slider-thumb {
@@ -511,9 +739,103 @@
     font-weight: var(--apsis-weight-regular);
     font-variant-numeric: tabular-nums;
     color: var(--apsis-text-dim);
-    min-width: var(--apsis-space-12);
+    min-width: var(--apsis-space-8);
     text-align: right;
     flex: none;
+  }
+
+  .sliderNumberBox {
+    display: inline-flex;
+    align-items: center;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-height: var(--apsis-action-btn);
+    padding: 0 var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: var(--apsis-settings-input-ring);
+    box-sizing: border-box;
+    flex: none;
+    transition:
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .sliderTrailing {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
+  .sliderNumberBox:focus-within {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+    box-shadow: var(--apsis-settings-input-ring-focus);
+  }
+
+  .sliderNumberBoxDisabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .sliderNumberInput {
+    appearance: textfield;
+    -moz-appearance: textfield;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-space-8);
+    background: transparent;
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    font-variant-numeric: tabular-nums;
+    line-height: var(--apsis-leading-ui);
+    text-align: right;
+    outline: none;
+  }
+
+  .sliderNumberInput::-webkit-outer-spin-button,
+  .sliderNumberInput::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  .sliderNumberInput:disabled {
+    cursor: not-allowed;
+  }
+
+  .sliderNumberSuffix {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    user-select: none;
+    flex: none;
+  }
+
+  /* ── Static non-interactive stat labels (avoids button-like capsule affordance) ── */
+  .statGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .statLabel {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .statValue {
+    color: var(--apsis-text-dim);
+    font-weight: var(--apsis-weight-medium);
   }
 
   /* ── Badges & status dots ── */
@@ -748,7 +1070,12 @@
 
   /* ── Empty & loading blocks ── */
   .emptyState {
-    padding: var(--apsis-space-4);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-5) var(--apsis-space-4);
     border-radius: var(--apsis-settings-card-radius);
     background: var(--apsis-fill-1);
     box-shadow: var(--apsis-settings-card-ring);
@@ -756,6 +1083,14 @@
     font-size: var(--apsis-type-sm);
     line-height: var(--apsis-leading-ui);
     text-align: center;
+  }
+
+  .emptyStateAction {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
   }
 
   .inlineCode {

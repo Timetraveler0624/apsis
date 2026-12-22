@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -7,10 +9,21 @@ import {
   APSIS_THEME_CATALOG,
   createLiveSettingsAdapter,
   createMockSettingsAdapter,
+  DEFAULT_SAVED_NOTICE_DURATION_MS,
   SETTINGS_SECTION_IDS,
+  SettingsButton,
+  SettingsCheckbox,
+  SettingsEmptyState,
+  SettingsSelect,
+  SettingsSlider,
+  SettingsStatLabel,
   type ApsisSettingsAdapter,
   type MockSettingsScenario,
 } from '../src/client/settings/index.js'
+import {
+  computeClampedHelpTipCoords,
+  FieldHelpTip,
+} from '../src/client/shared/FieldHelpTip.js'
 import { ApsisSettingsPage } from '../src/client/settings/components/ApsisSettingsPage.js'
 import { AppearanceSection } from '../src/client/settings/components/AppearanceSection.js'
 import { BrowserSection } from '../src/client/settings/components/BrowserSection.js'
@@ -474,6 +487,13 @@ function createInteractiveDom() {
     }
     click(): void {
       if (this.disabled) return
+      if (this.tagName === 'INPUT' && this.type === 'checkbox') {
+        const prev = this._checked
+        const tracker = (this as unknown as { _valueTracker?: { setValue(v: string): void } })
+          ._valueTracker
+        this._checked = !prev
+        if (tracker) tracker.setValue(String(prev))
+      }
       this.dispatchEvent(createFakeEvent('click', { bubbles: true, cancelable: true }))
     }
     getBoundingClientRect() {
@@ -1150,34 +1170,13 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         model: 'gpt-4.1-mini',
       })
 
-      // Partner & Lounge defaults now live in GeneralSection with low-frequency toggles tucked in Advanced
+      // UX-7.1: Partner defaults & Lounge defaults blocks are removed from GeneralSection
       act(() => {
         root.render(createElement(GeneralSection, { adapter, t: tZh }))
       })
-      const agentAdv = container.querySelector('[data-testid="settings-agent-defaults-advanced"]')!
-      expect(agentAdv.getAttribute('aria-expanded')).toBe('false')
-      act(() => {
-        agentAdv.click()
-      })
-      const uncToggle = container
-        .querySelector('[data-testid="settings-agent-defaults"]')!
-        .querySelectorAll('button[role="switch"]')
-        .at(-1)!
-      await act(async () => {
-        uncToggle.click()
-        await flushMicrotasks()
-      })
-      expect(adapter.memory.state.getSnapshot().agentDefaults.allowUncExternalPersona).toBe(true)
-
-      const loungeRoutingBtn = container
-        .querySelector('[data-testid="settings-lounge-defaults"]')!
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tZh('settings.memory.loungeDefaults.routing.roundRobin'))!
-      await act(async () => {
-        loungeRoutingBtn.click()
-        await flushMicrotasks()
-      })
-      expect(adapter.memory.state.getSnapshot().groupDefaults.defaultRoutingMode).toBe('round_robin')
+      expect(container.querySelector('[data-testid="settings-agent-defaults"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-lounge-defaults"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-host-prefs"]')).not.toBeNull()
     })
   })
 
@@ -1244,37 +1243,42 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
     }
   })
 
-  it('W-09: renders auto-compaction threshold slider (15%–85%, default 30%) in GeneralSection, commits only on release, and resets to 30%', async () => {
+  it('W-09 / UX-7.1: renders single-row auto-compaction slider + linked number input (15%–85%, default 30%) in GeneralSection, commits once on release, and resets to 30%', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter('default')
       const updateSpy = vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio')
+      const onSaved = vi.fn()
 
       act(() => {
-        root.render(createElement(GeneralSection, { adapter, t: tZh }))
+        root.render(createElement(GeneralSection, { adapter, t: tZh, onSaved }))
       })
 
-      const card = container.querySelector('[data-testid="settings-memory-compaction"]')!
-      expect(card).not.toBeNull()
-      expect(card.textContent).toContain('30%')
+      const row = container.querySelector('[data-testid="settings-memory-compaction"]')!
+      expect(row).not.toBeNull()
+      expect(row.textContent).not.toContain(tZh('settings.memory.compaction.rangeHint'))
 
       const slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      const numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
       expect(slider).not.toBeNull()
+      expect(numInput).not.toBeNull()
       expect(slider.getAttribute('min')).toBe('15')
       expect(slider.getAttribute('max')).toBe('85')
       expect(slider.value).toBe('30')
+      expect(numInput.value).toBe('30')
 
       const resetBtn = container.querySelector('[data-testid="settings-compaction-reset-default"]')!
       expect(resetBtn).not.toBeNull()
       expect(resetBtn.disabled).toBe(true)
 
-      // Dragging updates local preview WITHOUT spamming backend writes
+      // Dragging updates local preview & linked number input WITHOUT spamming backend writes
       act(() => {
         changeInputValue(slider, '55')
       })
-      expect(card.textContent).toContain('55%')
+      expect(slider.value).toBe('55')
+      expect(numInput.value).toBe('55')
       expect(updateSpy).not.toHaveBeenCalled()
 
-      // Releasing pointer + mouseup + blur commits ONCE with 0.55
+      // Releasing pointer + mouseup + blur commits ONCE with 0.55 and fires onSaved
       await act(async () => {
         slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
         slider.dispatchEvent(createFakeEvent('mouseup', { bubbles: true }))
@@ -1285,8 +1289,9 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
       expect(updateSpy).toHaveBeenLastCalledWith(0.55)
       expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.55)
       expect(resetBtn.disabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(1)
 
-      // Clicking "Reset default (30%)" restores 0.3
+      // Clicking "Reset default" restores 0.3 and syncs both slider and number input
       await act(async () => {
         resetBtn.click()
         await flushMicrotasks()
@@ -1294,10 +1299,12 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
       expect(updateSpy).toHaveBeenCalledTimes(2)
       expect(updateSpy).toHaveBeenLastCalledWith(0.3)
       expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.3)
-      expect(card.textContent).toContain('30%')
+      expect(slider.value).toBe('30')
+      expect(numInput.value).toBe('30')
       expect(resetBtn.disabled).toBe(true)
+      expect(onSaved).toHaveBeenCalledTimes(2)
 
-      // #14: On save failure after another tab synced 60%, rollback preserves authoritative 60% (never stale 30%)
+      // #14: On save failure after another tab synced 60%, rollback preserves authoritative 60% (never stale 30%) and does NOT fire onSaved
       const originalUpdate = adapter.memory.updateCompactionThresholdRatio.bind(adapter.memory)
       updateSpy.mockImplementationOnce(async () => {
         await originalUpdate(0.6)
@@ -1310,8 +1317,9 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
         await flushMicrotasks()
       })
-      expect(card.textContent).toContain('60%')
       expect(slider.value).toBe('60')
+      expect(numInput.value).toBe('60')
+      expect(onSaved).toHaveBeenCalledTimes(2)
     })
   })
 })
@@ -3101,5 +3109,880 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
     } finally {
       live.dispose()
     }
+  })
+})
+
+describe('UX-7.0 Shared Controls Infrastructure & UX-7.1 General Section', () => {
+  it('GeneralSection renders slimmed 3-row Chat card, updated link labels, transcript help tip, and linked compaction number input', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue, dispatchWindowKeyDown }) => {
+      const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
+      const onClose = vi.fn()
+
+      act(() => {
+        root.render(
+          createElement(ApsisSettingsPage, {
+            adapter,
+            defaultSection: 'general',
+            onClose,
+            t: tZh,
+          }),
+        )
+      })
+
+      // No nested <main> landmark inside ApsisSettingsPage
+      expect(container.querySelector('main')).toBeNull()
+      const detailPane = container.querySelector('section[data-apsis-settings-detail]')!
+      expect(detailPane).not.toBeNull()
+      expect(detailPane.getAttribute('aria-label')).toBe(tZh('settings.detail.aria'))
+
+      // Single-concept card title "对话" (no compound "启动与对话")
+      const card = container.querySelector('[data-testid="settings-host-prefs"]')!
+      expect(card.querySelector('h3')?.textContent).toBe('对话')
+      expect(container.textContent).not.toContain('启动默认视图')
+      expect(container.textContent).not.toContain('回复进行时按 Enter')
+      expect(container.textContent).not.toContain('底部用量统计精度')
+      expect(container.querySelector('[data-testid="settings-agent-defaults"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-lounge-defaults"]')).toBeNull()
+
+      // Link opening updated labels ("内置浏览器" / "外部浏览器") + transient saved notice
+      const linkSeg = container.querySelector('[data-testid="settings-general-link-opening"]')!
+      const linkBtns = linkSeg.querySelectorAll('button[role="radio"]')
+      expect(linkBtns.map(b => b.textContent)).toEqual(['内置浏览器', '外部浏览器'])
+      const savedPill = container.querySelector('[data-testid="settings-saved-notice"]')!
+      expect(savedPill.getAttribute('data-visible')).toBe('false')
+
+      await act(async () => {
+        linkBtns[1]!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.plugins.state.getSnapshot().generalPrefs.linkOpening).toBe('new-tab')
+      expect(savedPill.getAttribute('data-visible')).toBe('true')
+      expect(savedPill.textContent).toContain(tZh('settings.common.saved'))
+
+      // Switching section clears transient saved notice immediately
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-appearance"]')!.click()
+      })
+      expect(savedPill.getAttribute('data-visible')).toBe('false')
+
+      // Switch back to general and test transcriptView help tip + Escape isolation
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-general"]')!.click()
+      })
+      const transcriptHelpBtn = container.querySelector('[data-testid="settings-transcript-view-help"]')!
+      expect(transcriptHelpBtn).not.toBeNull()
+      act(() => {
+        transcriptHelpBtn.click()
+      })
+      const portaledTip = doc.body.querySelector('[data-apsis-help-tip-bubble="true"]')!
+      expect(portaledTip).not.toBeNull()
+      expect(portaledTip.getAttribute('role')).toBe('tooltip')
+      expect(portaledTip.textContent).toContain('精简')
+      expect(portaledTip.textContent).toContain('完整')
+
+      // Escape dismisses tooltip WITHOUT closing ApsisSettingsPage
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(doc.body.querySelector('[data-apsis-help-tip-bubble="true"]')).toBeNull()
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Direct GeneralSection render with numeric input two-way sync, clamping (99->85, 5->15), and Escape revert
+      const updateSpy = vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio')
+      act(() => {
+        root.render(createElement(GeneralSection, { adapter, t: tEn, onSaved }))
+      })
+
+      expect(container.querySelector('[data-testid="settings-host-prefs"] h3')?.textContent).toBe('Chat')
+      const enLinkBtns = container
+        .querySelector('[data-testid="settings-general-link-opening"]')!
+        .querySelectorAll('button[role="radio"]')
+      expect(enLinkBtns.map(b => b.textContent)).toEqual(['Built-in browser', 'External browser'])
+
+      const slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      const numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
+      expect(slider.value).toBe('30')
+      expect(numInput.value).toBe('30')
+
+      // Typing in-range number syncs slider immediately without committing until Enter/blur
+      act(() => {
+        changeInputValue(numInput, '48')
+      })
+      expect(slider.value).toBe('48')
+      expect(updateSpy).not.toHaveBeenCalled()
+
+      // Pressing Enter commits once (and blur does not double-commit)
+      await act(async () => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        numInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      expect(updateSpy).toHaveBeenLastCalledWith(0.48)
+      expect(onSaved).toHaveBeenCalledTimes(1)
+
+      // Typing out-of-range high value (99) clamps to 85 on blur
+      act(() => {
+        changeInputValue(numInput, '99')
+      })
+      await act(async () => {
+        numInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+      expect(updateSpy).toHaveBeenLastCalledWith(0.85)
+      expect(slider.value).toBe('85')
+      expect(numInput.value).toBe('85')
+
+      // Typing out-of-range low value (5) clamps to 15 on Enter
+      act(() => {
+        changeInputValue(numInput, '5')
+      })
+      await act(async () => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledTimes(3)
+      expect(updateSpy).toHaveBeenLastCalledWith(0.15)
+      expect(slider.value).toBe('15')
+      expect(numInput.value).toBe('15')
+
+      // Typing a draft and pressing Escape reverts to last committed (15) without writing
+      act(() => {
+        changeInputValue(numInput, '72')
+      })
+      expect(slider.value).toBe('72')
+      act(() => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(slider.value).toBe('15')
+      expect(numInput.value).toBe('15')
+      expect(updateSpy).toHaveBeenCalledTimes(3)
+    })
+  })
+
+  it('auto-fades transient saved notice after timeout and prunes stale General search keywords', async () => {
+    vi.useFakeTimers()
+    try {
+      await withMountedDom(async ({ container, root, changeInputValue }) => {
+        const adapter = makeAdapter('default')
+
+        act(() => {
+          root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'general', t: tZh }))
+        })
+
+        // Trigger a save -> pill becomes visible, then auto-hides after DEFAULT_SAVED_NOTICE_DURATION_MS
+        const transcriptBtns = container
+          .querySelector('[data-testid="settings-general-transcript-view"]')!
+          .querySelectorAll('button[role="radio"]')
+        await act(async () => {
+          transcriptBtns[0]!.click()
+          await flushMicrotasks()
+        })
+        const savedPill = container.querySelector('[data-testid="settings-saved-notice"]')!
+        expect(savedPill.getAttribute('data-visible')).toBe('true')
+
+        act(() => {
+          vi.advanceTimersByTime(DEFAULT_SAVED_NOTICE_DURATION_MS + 50)
+        })
+        expect(savedPill.getAttribute('data-visible')).toBe('false')
+
+        // Stale General keywords ("接力", "relay", "startup") must not match General anymore
+        const searchInput = container.querySelector('[data-testid="settings-nav-search"]')!
+        for (const stale of ['接力', 'relay', 'startup']) {
+          act(() => {
+            changeInputValue(searchInput, stale)
+          })
+          const ids = container
+            .querySelectorAll('[data-apsis-settings-nav-item]')
+            .map(el => el.getAttribute('data-apsis-settings-nav-item'))
+          expect(ids, `stale keyword "${stale}" should not match general`).not.toContain('general')
+        }
+
+        // Valid General keywords ("压缩", "compaction", "链接") still match General
+        for (const valid of ['压缩', 'compaction', '链接']) {
+          act(() => {
+            changeInputValue(searchInput, valid)
+          })
+          const ids = container
+            .querySelectorAll('[data-apsis-settings-nav-item]')
+            .map(el => el.getAttribute('data-apsis-settings-nav-item'))
+          expect(ids, `valid keyword "${valid}" should match general`).toContain('general')
+        }
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clamps FieldHelpTip strictly inside viewport bounds across left, right, top, and bottom edges', () => {
+    // Left edge near 0 -> clamped to safeMargin (12), never negative
+    const leftClamped = computeClampedHelpTipCoords({
+      triggerRect: { left: 4, top: 200, right: 20, bottom: 216, width: 16, height: 16 },
+      bubbleWidth: 280,
+      bubbleHeight: 64,
+      viewportWidth: 1360,
+      viewportHeight: 860,
+    })
+    expect(leftClamped.left).toBe(12)
+    expect(leftClamped.placement).toBe('above')
+
+    // Right edge near 1360 -> right boundary stays <= 1360 - 12
+    const rightClamped = computeClampedHelpTipCoords({
+      triggerRect: { left: 1336, top: 200, right: 1352, bottom: 216, width: 16, height: 16 },
+      bubbleWidth: 280,
+      bubbleHeight: 64,
+      viewportWidth: 1360,
+      viewportHeight: 860,
+    })
+    expect(rightClamped.left + 280).toBeLessThanOrEqual(1360 - 12)
+
+    // Near top edge -> flips cleanly to 'below' so it never clips above viewport
+    const topFlipped = computeClampedHelpTipCoords({
+      triggerRect: { left: 400, top: 18, right: 416, bottom: 34, width: 16, height: 16 },
+      bubbleWidth: 240,
+      bubbleHeight: 80,
+      viewportWidth: 1360,
+      viewportHeight: 860,
+    })
+    expect(topFlipped.placement).toBe('below')
+    expect(topFlipped.top).toBeGreaterThanOrEqual(34)
+  })
+
+  it('exercises SettingsCheckbox, SettingsSelect chevron wrapper, SettingsEmptyState, SettingsStatLabel, and UX-7.0 CSS contracts', async () => {
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const onCheck = vi.fn()
+      const onSelect = vi.fn()
+
+      act(() => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(SettingsCheckbox, {
+              checked: false,
+              onChange: onCheck,
+              label: '启用暖香槟勾选',
+              description: '跨平台一致视觉',
+              'data-testid': 'ux7-checkbox',
+            }),
+            createElement(SettingsCheckbox, {
+              checked: true,
+              disabled: true,
+              onChange: onCheck,
+              label: '禁用项',
+              'data-testid': 'ux7-checkbox-disabled',
+            }),
+            createElement(
+              SettingsSelect,
+              {
+                value: 'a',
+                onChange: e => onSelect(e.target.value),
+                'data-testid': 'ux7-select',
+              },
+              createElement('option', { value: 'a' }, 'Option A'),
+              createElement('option', { value: 'b' }, 'Option B'),
+            ),
+            createElement(SettingsEmptyState, {
+              message: '空态居中',
+              action: createElement(SettingsButton, { variant: 'default' }, '添加'),
+            }),
+            createElement(SettingsStatLabel, { label: '运行中', value: 2 }),
+            createElement(FieldHelpTip, {
+              text: '说明文案',
+              'data-testid': 'ux7-help-trigger',
+              tooltipTestId: 'ux7-help-bubble',
+            }),
+          ),
+        )
+      })
+
+      // Checkbox interactive toggle + disabled guard
+      const cb = container.querySelector('[data-testid="ux7-checkbox"]')!
+      expect(cb.checked).toBe(false)
+      act(() => {
+        cb.click()
+      })
+      expect(onCheck).toHaveBeenCalledWith(true)
+
+      const disabledCb = container.querySelector('[data-testid="ux7-checkbox-disabled"]')!
+      expect(disabledCb.disabled).toBe(true)
+      act(() => {
+        disabledCb.click()
+      })
+      expect(onCheck).toHaveBeenCalledTimes(1)
+
+      // Select wrapper has chevron SVG and preserves select change interaction
+      const selectWrap = container.querySelector('[data-apsis-select-wrap]')!
+      expect(selectWrap).not.toBeNull()
+      expect(selectWrap.querySelector('svg')).not.toBeNull()
+      const selectEl = container.querySelector('[data-testid="ux7-select"]')!
+      act(() => {
+        changeSelectValue(selectEl, 'b')
+      })
+      expect(onSelect).toHaveBeenCalledWith('b')
+
+      // Static CSS hygiene verification for UX-7.0 fixes
+      const controlsCss = readFileSync(
+        resolve(__dirname, '../src/client/settings/components/SettingsControls.module.css'),
+        'utf8',
+      )
+      expect(controlsCss).not.toContain('.row + .row')
+      expect(controlsCss).toContain('.selectChevron')
+      expect(controlsCss).not.toMatch(/\.select\s*\{[^}]*background-color:\s*var\(--apsis-surface-2\)/u)
+      expect(controlsCss).toContain('.buttonPrimary:disabled')
+      expect(controlsCss).toContain('.buttonDanger:disabled')
+      expect(controlsCss).not.toMatch(/\.sliderWrap\s*\{[^}]*min-width:\s*var\(--apsis-settings-field-min-w\)/u)
+      expect(controlsCss).toMatch(/\.slider\s*\{[^}]*min-width:\s*0;/u)
+      expect(controlsCss).toMatch(/\.emptyState\s*\{[^}]*flex-direction:\s*column;/u)
+      expect(controlsCss).toMatch(/\.rowLabelLine\s*\{[^}]*font-size:\s*var\(--apsis-type-md\)/u)
+      expect(controlsCss).toMatch(/\.rowLabel\s*\{[^}]*font-size:\s*var\(--apsis-type-md\)/u)
+
+      // P3-3: outer .modelSelect wrapper must not clip inner <select> focus-visible outline
+      const opsCss = readFileSync(
+        resolve(__dirname, '../src/client/settings/components/OpsSections.module.css'),
+        'utf8',
+      )
+      expect(opsCss).not.toMatch(/\.modelSelect\s*\{[^}]*overflow:\s*hidden/u)
+    })
+  })
+
+  it('P2-1 & P2-2: clicking Reset Default discards unsaved draft without intermediate write, and clearing input reverts to last committed value', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      await adapter.memory.updateCompactionThresholdRatio(0.55)
+
+      let releaseSlowWrite: (() => void) | null = null
+      const origUpdate = adapter.memory.updateCompactionThresholdRatio.bind(adapter.memory)
+      const recordedRatios: number[] = []
+      vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio').mockImplementation(async ratio => {
+        recordedRatios.push(ratio)
+        if (releaseSlowWrite === null && ratio === 0.72) {
+          await new Promise<void>(resolve => {
+            releaseSlowWrite = resolve
+          })
+        }
+        await origUpdate(ratio)
+      })
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'general', t: tZh }))
+      })
+
+      const slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      const numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
+      const resetBtn = container.querySelector('[data-testid="settings-compaction-reset-default"]')!
+      expect(slider.value).toBe('55')
+      expect(numInput.value).toBe('55')
+      expect(resetBtn.disabled).toBe(false)
+
+      // P2-1: type 72 without Enter, then pointerdown + mousedown on Reset Default -> input blur -> click Reset Default
+      act(() => {
+        changeInputValue(numInput, '72')
+      })
+      expect(slider.value).toBe('72')
+
+      await act(async () => {
+        resetBtn.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+        resetBtn.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+        numInput.blur()
+        resetBtn.click()
+        await flushMicrotasks()
+      })
+
+      expect(recordedRatios).toEqual([0.3])
+      expect(slider.value).toBe('30')
+      expect(numInput.value).toBe('30')
+      expect(resetBtn.disabled).toBe(true)
+
+      // P2-2: starting from committed 30%, type 48 (preview), clear to '', blur -> must revert to 30% (not 48%)
+      act(() => {
+        changeInputValue(numInput, '48')
+      })
+      expect(slider.value).toBe('48')
+      act(() => {
+        changeInputValue(numInput, '')
+      })
+      await act(async () => {
+        numInput.blur()
+        await flushMicrotasks()
+      })
+      expect(numInput.value).toBe('30')
+      expect(slider.value).toBe('30')
+      expect(recordedRatios).toEqual([0.3])
+
+      // Focusing and blurring the slider afterwards must NOT commit the abandoned 48% preview
+      await act(async () => {
+        slider.focus()
+        slider.blur()
+        await flushMicrotasks()
+      })
+      expect(recordedRatios).toEqual([0.3])
+    })
+  })
+
+  it('P2-3: FieldHelpTip yields Escape to active editable input & IME, and clears pinned state when focus moves to another trigger', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue, dispatchWindowKeyDown }) => {
+      const adapter = makeAdapter('default')
+      const updateSpy = vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio')
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'general', t: tZh }))
+      })
+
+      const slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      const numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
+      const transcriptHelp = container.querySelector('[data-testid="settings-transcript-view-help"]')!
+      const compactionHelp = container.querySelector('[data-testid="settings-compaction-threshold-help"]')!
+
+      // Focus input, type 48, and hover over adjacent ? so FieldHelpTip is open while input is focused
+      act(() => {
+        changeInputValue(numInput, '48')
+      })
+      expect(doc.activeElement).toBe(numInput)
+      act(() => {
+        compactionHelp.parentElement!.dispatchEvent(createFakeEvent('mouseover', { bubbles: true }))
+        compactionHelp.parentElement!.dispatchEvent(createFakeEvent('mouseenter', { bubbles: false }))
+      })
+      expect(doc.body.querySelectorAll('[data-apsis-help-tip-bubble="true"]').length).toBe(1)
+
+      // Verify IME Escape (isComposing: true) is NOT intercepted by FieldHelpTip:
+      const imeEvt = createFakeEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+        isComposing: true,
+      })
+      act(() => {
+        // Trigger window capture listener first, then bubble from numInput (real DOM order)
+        ;(doc.defaultView.dispatchEvent as (e: ReturnType<typeof createFakeEvent>) => boolean)(imeEvt)
+        numInput.dispatchEvent(imeEvt)
+      })
+      expect(imeEvt.defaultPrevented).toBe(false)
+      expect(numInput.value).toBe('48')
+
+      // Real non-IME Escape while numInput is focused: window capture yields to editable input, numInput reverts 48 -> 30
+      const escEvt = createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      act(() => {
+        ;(doc.defaultView.dispatchEvent as (e: ReturnType<typeof createFakeEvent>) => boolean)(escEvt)
+        if (!escEvt.propagationStopped) {
+          numInput.dispatchEvent(escEvt)
+        }
+      })
+      expect(slider.value).toBe('30')
+      expect(numInput.value).toBe('30')
+      await act(async () => {
+        numInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).not.toHaveBeenCalled()
+
+      // Pin first ? button via click, then Tab/focus second ? button -> only 1 bubble may exist
+      act(() => {
+        transcriptHelp.focus()
+        transcriptHelp.click()
+      })
+      expect(doc.body.querySelectorAll('[data-apsis-help-tip-bubble="true"]').length).toBe(1)
+
+      act(() => {
+        transcriptHelp.blur()
+        compactionHelp.focus()
+      })
+      expect(doc.body.querySelectorAll('[data-apsis-help-tip-bubble="true"]').length).toBe(1)
+      expect(
+        doc.body.querySelector('[data-apsis-help-tip-bubble="true"]')?.textContent,
+      ).toContain('30%')
+
+      // Escape while non-editable ? trigger is focused closes tooltip
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(doc.body.querySelectorAll('[data-apsis-help-tip-bubble="true"]').length).toBe(0)
+    })
+  })
+
+  it('P2-4 & P3-1: keeps compaction lock independent across concurrent pref saves and clears stale saved notice on failure', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      let resolveCompaction: (() => void) | null = null
+      let shouldFailNextCompaction = false
+      const origUpdate = adapter.memory.updateCompactionThresholdRatio.bind(adapter.memory)
+
+      vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio').mockImplementation(async ratio => {
+        if (shouldFailNextCompaction) {
+          throw new Error('disk full')
+        }
+        await new Promise<void>(resolve => {
+          resolveCompaction = resolve
+        })
+        await origUpdate(ratio)
+      })
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'general', t: tZh }))
+      })
+
+      const slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      const numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
+      const linkBtns = container
+        .querySelector('[data-testid="settings-general-link-opening"]')!
+        .querySelectorAll('button[role="radio"]')
+      const savedPill = container.querySelector('[data-testid="settings-saved-notice"]')!
+
+      // Start slow compaction save (48%) -> compaction inputs are locked
+      act(() => {
+        changeInputValue(numInput, '48')
+      })
+      act(() => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(slider.disabled).toBe(true)
+      expect(numInput.disabled).toBe(true)
+
+      // P2-4: Toggle link opening while compaction save is still pending -> compaction lock MUST stay active
+      await act(async () => {
+        linkBtns[1]!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.plugins.state.getSnapshot().generalPrefs.linkOpening).toBe('new-tab')
+      expect(slider.disabled).toBe(true)
+      expect(numInput.disabled).toBe(true)
+
+      // Finish compaction save -> unlocks & shows transient saved notice
+      await act(async () => {
+        resolveCompaction?.()
+        await flushMicrotasks()
+      })
+      expect(slider.disabled).toBe(false)
+      expect(numInput.disabled).toBe(false)
+      expect(slider.value).toBe('48')
+      expect(savedPill.getAttribute('data-visible')).toBe('true')
+
+      // P3-1: Within 1.8s, trigger a failing compaction save (64%) -> stale saved notice clears immediately & error banner shows alone
+      shouldFailNextCompaction = true
+      act(() => {
+        changeInputValue(numInput, '64')
+      })
+      await act(async () => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        await flushMicrotasks()
+      })
+      expect(savedPill.getAttribute('data-visible')).toBe('false')
+      expect(container.textContent).toContain('disk full')
+      expect(slider.value).toBe('48')
+      expect(numInput.value).toBe('48')
+    })
+  })
+
+  it('P3-2: SettingsSlider cancels pending debounce commit when external authoritative value updates or Escape reverts', async () => {
+    vi.useFakeTimers()
+    try {
+      await withMountedDom(async ({ container, root, changeInputValue }) => {
+        const onCommit = vi.fn()
+        let currentVal = 30
+        const renderSlider = (val: number): void => {
+          currentVal = val
+          root.render(
+            createElement(SettingsSlider, {
+              value: currentVal,
+              min: 15,
+              max: 85,
+              step: 1,
+              commitDebounceMs: 250,
+              showNumberInput: true,
+              'data-testid': 'debounced-slider',
+              numberInputTestId: 'debounced-number',
+              onChange: next => renderSlider(next),
+              onCommit,
+            }),
+          )
+        }
+
+        act(() => {
+          renderSlider(30)
+        })
+
+        const slider = container.querySelector('[data-testid="debounced-slider"]')!
+        act(() => {
+          changeInputValue(slider, '45')
+          slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
+        })
+
+        // Before 250ms debounce fires, authoritative external sync updates value to 61
+        act(() => {
+          vi.advanceTimersByTime(100)
+          renderSlider(61)
+        })
+
+        // Advance well past original 250ms deadline -> stale 45 MUST NOT commit
+        act(() => {
+          vi.advanceTimersByTime(400)
+        })
+        expect(onCommit).not.toHaveBeenCalled()
+        expect(slider.value).toBe('61')
+
+        // Now drag to 70, release to arm debounce, then Escape in number input -> cancels timer & reverts to 61
+        const numInput = container.querySelector('[data-testid="debounced-number"]')!
+        act(() => {
+          changeInputValue(slider, '70')
+          slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
+        })
+        expect(slider.value).toBe('70')
+        act(() => {
+          numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        act(() => {
+          vi.advanceTimersByTime(400)
+        })
+        expect(onCommit).not.toHaveBeenCalled()
+        expect(slider.value).toBe('61')
+        expect(numInput.value).toBe('61')
+
+        // Second drag starting during debounce window cancels first pending timer (only final release commits)
+        act(() => {
+          changeInputValue(slider, '45')
+          slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
+        })
+        act(() => {
+          vi.advanceTimersByTime(120)
+          changeInputValue(slider, '60')
+        })
+        act(() => {
+          vi.advanceTimersByTime(200)
+        })
+        expect(onCommit).not.toHaveBeenCalled()
+        act(() => {
+          slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
+          vi.advanceTimersByTime(260)
+        })
+        expect(onCommit).toHaveBeenCalledTimes(1)
+        expect(onCommit).toHaveBeenLastCalledWith(60)
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('R2 P2-1, P3-1, P3-2, P3-3 & P3-4: authoritative catch-up, out-of-range reset, pointercancel, ordered feedback, and singleton FieldHelpTip', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      let releaseFirstWrite: (() => void) | null = null
+      const origUpdate = adapter.memory.updateCompactionThresholdRatio.bind(adapter.memory)
+      const recordedRatios: number[] = []
+      vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio').mockImplementation(async ratio => {
+        recordedRatios.push(ratio)
+        if (recordedRatios.length === 1) {
+          await new Promise<void>(resolve => {
+            releaseFirstWrite = resolve
+          })
+        }
+        await origUpdate(ratio)
+      })
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'general', t: tZh }))
+      })
+
+      // R2 P3-2: from default 30%, typing out-of-range '99' enables Reset Default and clicking it resets cleanly with 0 writes
+      let numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
+      let slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      let resetBtn = container.querySelector('[data-testid="settings-compaction-reset-default"]')!
+      expect(resetBtn.disabled).toBe(true)
+      act(() => {
+        changeInputValue(numInput, '99')
+      })
+      expect(resetBtn.disabled).toBe(false)
+      await act(async () => {
+        resetBtn.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+        resetBtn.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+        numInput.blur()
+        resetBtn.click()
+        await flushMicrotasks()
+      })
+      expect(numInput.value).toBe('30')
+      expect(slider.value).toBe('30')
+      expect(resetBtn.disabled).toBe(true)
+      expect(recordedRatios).toEqual([])
+
+      // R2 P2-1: slow write 48 -> switch section & return -> type 48 -> release slow write (Store=48) -> Escape stays 48 -> submit 30 succeeds!
+      act(() => {
+        changeInputValue(numInput, '48')
+      })
+      act(() => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-appearance"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-general"]')!.click()
+      })
+      numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
+      slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      act(() => {
+        changeInputValue(numInput, '48')
+      })
+      await act(async () => {
+        releaseFirstWrite?.()
+        await flushMicrotasks()
+      })
+      expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBeCloseTo(0.48, 5)
+
+      act(() => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(numInput.value).toBe('48')
+      expect(slider.value).toBe('48')
+
+      act(() => {
+        changeInputValue(numInput, '30')
+      })
+      await act(async () => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        await flushMicrotasks()
+      })
+      expect(recordedRatios).toEqual([0.48, 0.3])
+      expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBeCloseTo(0.3, 5)
+
+      // R2 P3-3: pointerdown -> pointercancel on Reset Default does not swallow subsequent normal blur commit
+      resetBtn = container.querySelector('[data-testid="settings-compaction-reset-default"]')!
+      act(() => {
+        changeInputValue(numInput, '72')
+      })
+      await act(async () => {
+        resetBtn.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+        resetBtn.dispatchEvent(createFakeEvent('pointercancel', { bubbles: true, cancelable: true }))
+        numInput.blur()
+        await flushMicrotasks()
+      })
+      expect(recordedRatios).toEqual([0.48, 0.3, 0.72])
+      expect(slider.value).toBe('72')
+
+      // R2 P3-1: earlier slow compaction success does not resurrect saved notice after newer failing linkOpening save
+      let releaseSlowCompaction: (() => void) | null = null
+      vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio').mockImplementationOnce(async ratio => {
+        await new Promise<void>(resolve => {
+          releaseSlowCompaction = resolve
+        })
+        await origUpdate(ratio)
+      })
+      vi.spyOn(adapter.plugins, 'setLinkOpening').mockRejectedValueOnce(new Error('link pref failed'))
+
+      act(() => {
+        changeInputValue(numInput, '55')
+      })
+      act(() => {
+        numInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      const linkBtns = container
+        .querySelector('[data-testid="settings-general-link-opening"]')!
+        .querySelectorAll('button[role="radio"]')
+      await act(async () => {
+        linkBtns[1]!.click()
+        await flushMicrotasks()
+      })
+      const savedPill = container.querySelector('[data-testid="settings-saved-notice"]')!
+      expect(container.textContent).toContain('link pref failed')
+      expect(savedPill.getAttribute('data-visible')).toBe('false')
+
+      await act(async () => {
+        releaseSlowCompaction?.()
+        await flushMicrotasks()
+      })
+      expect(savedPill.getAttribute('data-visible')).toBe('false')
+      expect(container.textContent).toContain('link pref failed')
+
+      // R2 P3-4: pinning first ? then hovering second ? (without focusing) keeps strictly 1 tooltip open
+      const transcriptHelp = container.querySelector('[data-testid="settings-transcript-view-help"]')!
+      const compactionHelp = container.querySelector('[data-testid="settings-compaction-threshold-help"]')!
+      act(() => {
+        transcriptHelp.click()
+      })
+      expect(doc.body.querySelectorAll('[data-apsis-help-tip-bubble="true"]').length).toBe(1)
+
+      act(() => {
+        compactionHelp.parentElement!.dispatchEvent(createFakeEvent('mouseover', { bubbles: true }))
+        compactionHelp.parentElement!.dispatchEvent(createFakeEvent('mouseenter', { bubbles: false }))
+      })
+      expect(doc.body.querySelectorAll('[data-apsis-help-tip-bubble="true"]').length).toBe(1)
+      expect(
+        doc.body.querySelector('[data-apsis-help-tip-bubble="true"]')?.textContent,
+      ).toContain('30%')
+    })
+  })
+
+  it('R3 P2-1: slow compaction failure after fast linkOpening success still shows error banner and clears saved notice, while superseded same-field failure stays ignored', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      let rejectSlowCompaction: ((err: Error) => void) | null = null
+      vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio').mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectSlowCompaction = reject
+          }),
+      )
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'general', t: tZh }))
+      })
+
+      const slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      const numInput = container.querySelector('[data-testid="settings-compaction-threshold-input"]')!
+      const linkBtns = container
+        .querySelector('[data-testid="settings-general-link-opening"]')!
+        .querySelectorAll('button[role="radio"]')
+      const savedPill = container.querySelector('[data-testid="settings-saved-notice"]')!
+
+      // 1. Type 52% then immediately click External browser (blur triggers slow compaction write, click succeeds linkOpening)
+      act(() => {
+        changeInputValue(numInput, '52')
+      })
+      await act(async () => {
+        numInput.blur()
+        linkBtns[1]!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.plugins.state.getSnapshot().generalPrefs.linkOpening).toBe('new-tab')
+      expect(savedPill.getAttribute('data-visible')).toBe('true')
+
+      // 2. Compaction write fails -> MUST rollback to 30%, show error banner, and clear saved notice!
+      await act(async () => {
+        rejectSlowCompaction?.(new Error('compaction persist rejected'))
+        await flushMicrotasks()
+      })
+      expect(slider.value).toBe('30')
+      expect(numInput.value).toBe('30')
+      expect(container.textContent).toContain('compaction persist rejected')
+      expect(savedPill.getAttribute('data-visible')).toBe('false')
+
+      // 3. Same-field retry supersedes older failure: first linkOpening click fails late after second succeeds -> saved notice stays intact & stale error ignored
+      let rejectFirstLink: ((err: Error) => void) | null = null
+      const origSetLink = adapter.plugins.setLinkOpening.bind(adapter.plugins)
+      vi.spyOn(adapter.plugins, 'setLinkOpening')
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              rejectFirstLink = reject
+            }),
+        )
+        .mockImplementationOnce(mode => origSetLink(mode))
+
+      act(() => {
+        linkBtns[0]!.click()
+      })
+      await act(async () => {
+        linkBtns[1]!.click()
+        await flushMicrotasks()
+      })
+      expect(savedPill.getAttribute('data-visible')).toBe('true')
+
+      await act(async () => {
+        rejectFirstLink?.(new Error('stale link error'))
+        await flushMicrotasks()
+      })
+      expect(savedPill.getAttribute('data-visible')).toBe('true')
+      expect(container.textContent).not.toContain('stale link error')
+    })
   })
 })

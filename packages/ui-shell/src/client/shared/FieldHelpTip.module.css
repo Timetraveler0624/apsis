@@ -4,6 +4,7 @@
     display: inline-flex;
     align-items: center;
     vertical-align: middle;
+    flex: none;
   }
 
   .trigger {
@@ -24,7 +25,8 @@
   }
 
   .trigger:hover,
-  .trigger:focus-visible {
+  .trigger:focus-visible,
+  .trigger[aria-expanded='true'] {
     color: var(--apsis-text-strong);
   }
 
@@ -35,35 +37,38 @@
 
   .bubble {
     position: absolute;
-    left: 50%;
+    left: 0;
     bottom: calc(100% + var(--apsis-space-2));
-    transform: translateX(-50%);
     z-index: var(--apsis-z-tooltip);
     width: max-content;
-    max-width: calc(var(--apsis-space-12) * 5);
+    max-width: min(var(--apsis-lounge-tooltip-max-w), calc(100vw - var(--apsis-space-6)));
     padding: var(--apsis-space-2) var(--apsis-space-3);
     border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-surface-3);
+    background: color-mix(in srgb, var(--apsis-surface-2) 90%, transparent);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
     box-shadow:
       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
-      var(--apsis-glass-elevation);
+      var(--apsis-shadow-float);
     color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
     font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     white-space: normal;
+    word-break: break-word;
     pointer-events: none;
-    opacity: 0;
-    visibility: hidden;
-    transition:
-      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
-      visibility var(--apsis-dur-fast) var(--apsis-ease-out);
+    box-sizing: border-box;
   }
 
-  .wrap:hover .bubble,
-  .wrap:focus-within .bubble,
-  .bubbleOpen {
-    opacity: 1;
-    visibility: visible;
+  .bubblePortaled {
+    position: fixed;
+    bottom: auto;
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .bubble {
+      background: var(--apsis-surface-2);
+    }
   }
 }

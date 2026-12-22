@@ -2081,6 +2081,7 @@ body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane]
  *     bleeds through across dark and light themes. */
 [data-apsis-root-shell] [data-apsis-page-shell-body='true'] {
   --dsw-alias-bg-base: transparent;
+  --dsw-alias-bg-l1: transparent;
 }
 
 [data-apsis-root-shell] [data-apsis-page-shell-body='true'] :where(
@@ -2318,12 +2319,12 @@ body[data-apsis-root-active='true'] > :not(#root) [role='menu'] [role='separator
   border-width: var(--apsis-line-width);
 }
 
-body[data-apsis-root-active='true'] > :not(#root) [role='tooltip'],
-body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
-[data-apsis-root-shell] [role='tooltip'] {
-  background: var(--apsis-popover-fill);
-  -webkit-backdrop-filter: var(--apsis-glass-filter);
-  backdrop-filter: var(--apsis-glass-filter);
+body[data-apsis-root-active='true'] > :not(#root) [role='tooltip']:not([data-apsis-help-tip-bubble='true']),
+body[data-apsis-root-active='true'] > :not(#root)[role='tooltip']:not([data-apsis-help-tip-bubble='true']),
+[data-apsis-root-shell] [role='tooltip']:not([data-apsis-help-tip-bubble='true']) {
+  background: var(--apsis-lounge-overlay-fill);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
   border: var(--apsis-line-width) solid var(--apsis-line-2);
   color: var(--apsis-text);
   box-shadow: var(--apsis-shadow-float);
@@ -2338,9 +2339,9 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
 
   body[data-apsis-root-active='true'] > :not(#root) [data-dockkit-tab-menu],
   body[data-apsis-root-active='true'] > :not(#root)[data-dockkit-tab-menu],
-  body[data-apsis-root-active='true'] > :not(#root) [role='tooltip'],
-  body[data-apsis-root-active='true'] > :not(#root)[role='tooltip'],
-  [data-apsis-root-shell] [role='tooltip'] {
+  body[data-apsis-root-active='true'] > :not(#root) [role='tooltip']:not([data-apsis-help-tip-bubble='true']),
+  body[data-apsis-root-active='true'] > :not(#root)[role='tooltip']:not([data-apsis-help-tip-bubble='true']),
+  [data-apsis-root-shell] [role='tooltip']:not([data-apsis-help-tip-bubble='true']) {
     background: var(--apsis-surface-2);
   }
 }

@@ -36,6 +36,7 @@ import {
   ApsisPageCloseButton,
   usePageEscapeToClose,
   useSettingsTranslator,
+  useTransientSavedNotice,
 } from './SettingsControls.js'
 import { WebSearchSection } from './WebSearchSection.js'
 import css from './ApsisSettingsPage.module.css'
@@ -80,36 +81,27 @@ const NAV_GROUPS: readonly NavSectionGroup[] = [
         labelKey: 'settings.nav.general',
         keywords: [
           '通用',
-          '启动',
-          '首屏',
-          '上次会话',
-          'enter',
-          '发送',
-          '队列',
-          '纠偏',
-          '压缩',
-          '上下文',
+          '对话',
           '链接',
+          '内置浏览器',
+          '外部浏览器',
           '执行细节',
-          '用量密度',
-          '伙伴',
-          '客厅',
-          '群聊',
-          '接力',
-          '称呼',
-          'unc',
+          '展示密度',
+          '压缩',
+          '自动压缩',
+          '上下文',
+          '阈值',
           'general',
-          'startup',
+          'chat',
+          'link',
+          'links',
+          'transcript',
+          'detail',
+          'density',
           'compact',
           'compaction',
           'threshold',
-          'busy enter',
-          'steer',
-          'queue',
-          'partner',
-          'lounge',
-          'relay',
-          'routing',
+          'context',
         ],
       },
       {
@@ -530,7 +522,7 @@ export function ApsisSettingsPage({
   const [navQuery, setNavQuery] = useState('')
   const lastDeepLinkSeqRef = useRef<number>(deepLinkSnap ? deepLinkSnap.seq : -1)
   const lastConsumedSeqRef = useRef<number>(-1)
-  const detailRef = useRef<HTMLDivElement>(null)
+  const detailRef = useRef<HTMLElement>(null)
 
   useEffect(() => {
     if (!deepLinkSnap) return
@@ -553,6 +545,7 @@ export function ApsisSettingsPage({
   }, [deepLinkSnap, controlledSection, onSectionChange, onConsumeDeepLink])
 
   const currentSection = controlledSection ?? internalSection
+  const savedNotice = useTransientSavedNotice({ resetKey: currentSection })
 
   usePageEscapeToClose(onClose)
 
@@ -652,38 +645,42 @@ export function ApsisSettingsPage({
   }
 
   const renderSection = (): ReactNode => {
+    const onSaved = savedNotice.notifySaved
+    const onClearSaved = savedNotice.clear
     switch (currentSection) {
       case 'general':
-        return <GeneralSection adapter={adapter} t={t} />
+        return <GeneralSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'appearance':
-        return <AppearanceSection adapter={adapter} t={t} />
+        return <AppearanceSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'hotkeys':
-        return <HotkeysDesktopSection adapter={adapter} t={t} />
+        return <HotkeysDesktopSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'models':
-        return <ModelsSection adapter={adapter} t={t} />
+        return <ModelsSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'web':
-        return <WebSearchSection adapter={adapter} t={t} />
+        return <WebSearchSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'browser':
-        return <BrowserSection adapter={adapter} t={t} />
+        return <BrowserSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'mcp':
-        return <McpServersSection adapter={adapter} t={t} />
+        return <McpServersSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'memory':
-        return <MemoryDefaultsSection adapter={adapter} t={t} />
+        return <MemoryDefaultsSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'triggers':
         return (
           <TriggersSection
             adapter={adapter}
             t={t}
+            onSaved={onSaved}
+            onClearSaved={onClearSaved}
             initialAgentFilter={triggersAgentFilter}
             onClearAgentFilter={() => setTriggersAgentFilter(null)}
           />
         )
       case 'budget':
-        return <BudgetLedgerSection adapter={adapter} t={t} />
+        return <BudgetLedgerSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'plugins':
-        return <PluginsAdvancedSection adapter={adapter} t={t} />
+        return <PluginsAdvancedSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'system':
-        return <SystemSection adapter={adapter} t={t} />
+        return <SystemSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
     }
   }
 
@@ -767,9 +764,10 @@ export function ApsisSettingsPage({
         </div>
       </nav>
 
-      <main
+      <section
         ref={detailRef}
         className={css.detailPane}
+        aria-label={t('settings.detail.aria')}
         data-apsis-settings-detail=""
       >
         <div
@@ -777,16 +775,45 @@ export function ApsisSettingsPage({
         >
           {renderSection()}
         </div>
-      </main>
+      </section>
 
-      {onClose && (
-        <ApsisPageCloseButton
-          className={css.pageCloseSlot}
-          label={t('settings.backToChat')}
-          onClose={onClose}
-          data-testid="settings-close-btn"
-        />
-      )}
+      <div className={css.pageTopRightSlot}>
+        <div
+          role="status"
+          aria-live="polite"
+          aria-hidden={!savedNotice.visible}
+          data-testid="settings-saved-notice"
+          data-visible={savedNotice.visible ? 'true' : 'false'}
+          className={
+            savedNotice.visible
+              ? `${css.savedNoticePill} ${css.savedNoticePillVisible}`
+              : css.savedNoticePill
+          }
+        >
+          <svg
+            className={css.savedNoticeIcon}
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3.5 8.5L6.5 11.5L12.5 5" />
+          </svg>
+          <span>{savedNotice.label ?? t('settings.common.saved')}</span>
+        </div>
+
+        {onClose && (
+          <ApsisPageCloseButton
+            className={css.pageCloseBtnInteractive}
+            label={t('settings.backToChat')}
+            onClose={onClose}
+            data-testid="settings-close-btn"
+          />
+        )}
+      </div>
     </div>
   )
 }

@@ -667,6 +667,7 @@ export const APSIS_SHELL_ZH = {
 
   // Batch 4 / W-16: Settings Navigation (3 groups · 11 sections)
   'settings.nav.aria': '设置分类导航',
+  'settings.detail.aria': '设置详情',
   'settings.nav.searchPlaceholder': '搜索设置项…',
   'settings.nav.searchClear': '清空筛选',
   'settings.nav.searchEmpty': '没有找到相关设置',
@@ -684,10 +685,10 @@ export const APSIS_SHELL_ZH = {
   'settings.nav.plugins': '插件',
   'settings.nav.system': '系统',
 
-  // W-16: Section 0 — General (Startup, Chat Preferences, Compaction, Partner & Lounge Defaults)
+  // W-16 / UX-7.1: Section 0 — General (Chat Preferences & Automatic Context Compaction)
   'settings.general.title': '通用',
-  'settings.general.subtitle': '启动方式、对话交互、上下文压缩以及伙伴与客厅默认行为',
-  'settings.general.startupChat.title': '启动与对话',
+  'settings.general.subtitle': '常用对话偏好与自动压缩',
+  'settings.general.startupChat.title': '对话',
 
   // Batch 4: Section 1 — Appearance, Themes (10), Typography, Locale, Motion, Window/Weather
   'settings.appearance.title': '外观',
@@ -993,10 +994,11 @@ export const APSIS_SHELL_ZH = {
   'settings.memory.core.organizerModelDesc': '空闲时自动沉淀与结构化整理使用的模型',
   'settings.memory.core.followDefaultWithModel': '跟随默认主模型（{model}）',
   'settings.memory.compaction.title': '上下文自动压缩',
-  'settings.memory.compaction.threshold': '自动压缩触发阈值',
-  'settings.memory.compaction.thresholdDesc': '当上下文占用达到该比例时自动整理早期对话，同时作用于 1 对 1 单聊与客厅群聊（默认 30%，1M 窗口约 300k tokens；小窗口模型会自动收紧保留比例）',
+  'settings.memory.compaction.threshold': '上下文自动压缩触发阈值',
+  'settings.memory.compaction.thresholdDesc': '当上下文占用达到该比例时自动整理早期对话，同时作用于 1 对 1 单聊与客厅群聊（可选 15%–85%，默认 30%，1M 窗口约 300k tokens；小窗口模型会自动收紧保留比例）',
+  'settings.memory.compaction.numberInputAria': '上下文自动压缩触发阈值百分比',
   'settings.memory.compaction.rangeHint': '可选范围 15% – 85%，松开滑块后即时生效',
-  'settings.memory.compaction.resetDefault': '恢复默认 (30%)',
+  'settings.memory.compaction.resetDefault': '恢复默认',
   'settings.memory.selfModel.title': '自我认知模型',
   'settings.memory.selfModel.hint': '用于后台提炼伙伴阶段性自我认知与成长提案',
   'settings.memory.selfModel.mode': '模型来源',
@@ -1197,9 +1199,10 @@ export const APSIS_SHELL_ZH = {
   'settings.plugins.hostPrefs.busyEnter.queue': '加入发送队列',
   'settings.plugins.hostPrefs.busyEnter.steer': '作为中途纠偏发送',
   'settings.plugins.hostPrefs.linkOpening': '对话链接打开方式',
-  'settings.plugins.hostPrefs.linkOpening.sidebar': '在侧边内置浏览器打开',
-  'settings.plugins.hostPrefs.linkOpening.newTab': '在新标签页打开',
+  'settings.plugins.hostPrefs.linkOpening.sidebar': '内置浏览器',
+  'settings.plugins.hostPrefs.linkOpening.newTab': '外部浏览器',
   'settings.plugins.hostPrefs.transcriptView': '执行细节展示密度',
+  'settings.plugins.hostPrefs.transcriptViewDesc': '控制对话中思考与工具步骤的展开程度：精简（仅保留结果摘要，隐藏实时过程）；标准（折叠步骤并显示简要状态与思考首行）；详细（当前轮展开，完成后收起历史）；完整（始终全部展开，不自动折叠）',
   'settings.plugins.hostPrefs.transcriptView.compact': '精简',
   'settings.plugins.hostPrefs.transcriptView.standard': '标准',
   'settings.plugins.hostPrefs.transcriptView.detailed': '详细',
@@ -3086,6 +3089,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
 
   // Batch 4 / W-16: Settings Navigation (3 groups · 11 sections)
   'settings.nav.aria': 'Settings sections',
+  'settings.detail.aria': 'Settings detail',
   'settings.nav.searchPlaceholder': 'Search settings…',
   'settings.nav.searchClear': 'Clear filter',
   'settings.nav.searchEmpty': 'No matching settings',
@@ -3103,10 +3107,10 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'settings.nav.plugins': 'Plugins',
   'settings.nav.system': 'System',
 
-  // W-16: Section 0 — General (Startup, Chat Preferences, Compaction, Partner & Lounge Defaults)
+  // W-16 / UX-7.1: Section 0 — General (Chat Preferences & Automatic Context Compaction)
   'settings.general.title': 'General',
-  'settings.general.subtitle': 'Startup view, chat interaction, context compaction, and partner or Lounge defaults',
-  'settings.general.startupChat.title': 'Startup & Chat',
+  'settings.general.subtitle': 'Core chat preferences and automatic compaction',
+  'settings.general.startupChat.title': 'Chat',
 
   // Batch 4: Section 1 — Appearance, Themes (10), Typography, Locale, Motion, Window/Weather
   'settings.appearance.title': 'Appearance',
@@ -3413,9 +3417,10 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'settings.memory.core.followDefaultWithModel': 'Follow default model ({model})',
   'settings.memory.compaction.title': 'Automatic context compaction',
   'settings.memory.compaction.threshold': 'Auto-compaction threshold',
-  'settings.memory.compaction.thresholdDesc': 'Automatically summarizes older turns once context usage reaches this share; applies to both 1-on-1 chats and Lounge group rooms (default 30%, ~300k tokens on 1M models; adapts safely on smaller windows)',
+  'settings.memory.compaction.thresholdDesc': 'Automatically summarizes older turns once context usage reaches this share; applies to both 1-on-1 chats and Lounge group rooms (range 15%–85%, default 30%, ~300k tokens on 1M models; adapts safely on smaller windows)',
+  'settings.memory.compaction.numberInputAria': 'Auto-compaction threshold percentage',
   'settings.memory.compaction.rangeHint': 'Range 15% – 85%; applies immediately on release',
-  'settings.memory.compaction.resetDefault': 'Reset default (30%)',
+  'settings.memory.compaction.resetDefault': 'Reset default',
   'settings.memory.selfModel.title': 'Self-cognition model',
   'settings.memory.selfModel.hint': 'Synthesizes partner self-cognition notes and growth proposals in the background',
   'settings.memory.selfModel.mode': 'Model source',
@@ -3616,9 +3621,10 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'settings.plugins.hostPrefs.busyEnter.queue': 'Queue next message',
   'settings.plugins.hostPrefs.busyEnter.steer': 'Send as live steering',
   'settings.plugins.hostPrefs.linkOpening': 'Chat link opening',
-  'settings.plugins.hostPrefs.linkOpening.sidebar': 'Open in sidebar browser',
-  'settings.plugins.hostPrefs.linkOpening.newTab': 'Open in new tab',
+  'settings.plugins.hostPrefs.linkOpening.sidebar': 'Built-in browser',
+  'settings.plugins.hostPrefs.linkOpening.newTab': 'External browser',
   'settings.plugins.hostPrefs.transcriptView': 'Process detail density',
+  'settings.plugins.hostPrefs.transcriptViewDesc': 'Controls how thinking and tool steps appear in chat: Compact (summary only, hides live details); Standard (grouped steps with live status and reasoning preview); Detailed (expands current turn, folds completed turns); Verbose (keeps every step expanded without folding)',
   'settings.plugins.hostPrefs.transcriptView.compact': 'Compact',
   'settings.plugins.hostPrefs.transcriptView.standard': 'Standard',
   'settings.plugins.hostPrefs.transcriptView.detailed': 'Detailed',

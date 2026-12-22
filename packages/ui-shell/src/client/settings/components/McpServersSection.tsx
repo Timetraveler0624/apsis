@@ -109,6 +109,8 @@ export interface McpServersSectionProps {
       }
   readonly mcpAdapter?: SettingsMcpSectionAdapter
   readonly t?: ShellTranslate | McpTranslate
+  readonly onSaved?: (label?: string) => void
+  readonly onClearSaved?: () => void
 }
 
 // ---------------------------------------------------------------------------

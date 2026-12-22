@@ -455,28 +455,16 @@ export function isStartupLandingMode(value: unknown): value is StartupLandingMod
   return value === 'home' || value === 'last-session'
 }
 
-export function readPersistedStartupLanding(storage?: StorageLike | null): StartupLandingMode {
-  const target = storage !== undefined ? storage : resolveDefaultLocalStorage()
-  if (!target) return DEFAULT_STARTUP_LANDING
-  try {
-    const raw = target.getItem(APSIS_STARTUP_LANDING_STORAGE_KEY)
-    return isStartupLandingMode(raw) ? raw : DEFAULT_STARTUP_LANDING
-  } catch {
-    return DEFAULT_STARTUP_LANDING
-  }
+export function readPersistedStartupLanding(_storage?: StorageLike | null): StartupLandingMode {
+  // UX-7.1: Always land on Rain Window Home; ignore any legacy persisted 'last-session' values.
+  return DEFAULT_STARTUP_LANDING
 }
 
 export function writePersistedStartupLanding(
-  landing: StartupLandingMode,
-  storage?: StorageLike | null,
+  _landing: StartupLandingMode,
+  _storage?: StorageLike | null,
 ): void {
-  const target = storage !== undefined ? storage : resolveDefaultLocalStorage()
-  if (!target) return
-  try {
-    target.setItem(APSIS_STARTUP_LANDING_STORAGE_KEY, landing)
-  } catch {
-    // Ignore storage errors.
-  }
+  // UX-7.1: Startup landing is fixed to 'home'; no-op retained for compatibility.
 }
 
 /**
@@ -634,8 +622,7 @@ export function createAppearanceStore(
   let typography: ApsisTypographySettings = options.initialTypography
     ? sanitizeTypographySettings(options.initialTypography, readPersistedTypography(storage))
     : readPersistedTypography(storage)
-  let startupLanding: StartupLandingMode =
-    options.initialStartupLanding ?? readPersistedStartupLanding(storage)
+  const startupLanding: StartupLandingMode = DEFAULT_STARTUP_LANDING
 
   let localFontsStatus: LocalFontsLoadStatus = 'idle'
   let localFontFamilies: readonly string[] = []
@@ -804,12 +791,8 @@ export function createAppearanceStore(
       emit()
     },
 
-    setStartupLanding(nextLanding) {
-      if (disposed || !isStartupLandingMode(nextLanding)) return
-      if (startupLanding === nextLanding) return
-      startupLanding = nextLanding
-      writePersistedStartupLanding(startupLanding, storage)
-      emit()
+    setStartupLanding(_nextLanding) {
+      // UX-7.1: Startup landing is fixed to 'home' so removed UI never strands users on 'last-session'.
     },
 
     async loadLocalSystemFonts(): Promise<LocalFontsLoadResult> {

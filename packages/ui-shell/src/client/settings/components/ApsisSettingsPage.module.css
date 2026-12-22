@@ -210,11 +210,62 @@
     white-space: nowrap;
   }
 
-  .pageCloseSlot {
+  .pageTopRightSlot {
     position: absolute;
     top: var(--apsis-space-3);
     right: calc(var(--apsis-space-3) + var(--apsis-scrollbar-w));
     z-index: var(--apsis-z-sticky);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    pointer-events: none;
+  }
+
+  .pageCloseBtnInteractive {
+    pointer-events: auto;
+  }
+
+  .savedNoticePill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-lounge-overlay-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-success-ring), var(--apsis-shadow-glass);
+    color: var(--apsis-success);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(calc(var(--apsis-space-1) * -1));
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-fast) var(--apsis-ease-out),
+      visibility var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .savedNoticePillVisible {
+    opacity: 1;
+    visibility: visible;
+    transform: translateY(0);
+  }
+
+  .savedNoticeIcon {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    flex: none;
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .savedNoticePill {
+      background: var(--apsis-surface-2);
+    }
   }
 
   .detailPane {

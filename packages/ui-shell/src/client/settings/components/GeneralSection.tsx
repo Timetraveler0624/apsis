@@ -1,24 +1,16 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type {
-  SettingsBusyEnterBehavior,
-  SettingsGroupRoutingMode,
   SettingsLinkOpeningMode,
-  SettingsPerformanceUsageMode,
   SettingsTranscriptViewMode,
-  StartupLandingMode,
 } from '../types.js'
-import opsCss from './OpsSections.module.css'
 import {
   SettingsBanner,
   SettingsButton,
   SettingsCard,
-  SettingsDisclosure,
-  SettingsInput,
   SettingsRow,
   SettingsSectionHeader,
   SettingsSegment,
   SettingsSlider,
-  SettingsToggle,
   settingsControlsCss,
   useSettingsObservable,
   useSettingsTranslator,
@@ -37,49 +29,92 @@ function clampCompactionPct(value: number): number {
   )
 }
 
-export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps): ReactNode {
+function getDefaultTranscriptViewMode(): SettingsTranscriptViewMode {
+  return typeof globalThis !== 'undefined' && 'dshDesktop' in globalThis
+    ? 'standard'
+    : 'detailed'
+}
+
+export function GeneralSection({
+  adapter,
+  t: explicitT,
+  onSaved,
+  onClearSaved,
+}: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
-  const appearance = useSettingsObservable(adapter.appearance.appearanceStore.state)
   const pluginsState = useSettingsObservable(adapter.plugins.state)
   const memoryState = useSettingsObservable(adapter.memory.state)
   const { generalPrefs } = pluginsState
-  const { agentDefaults, groupDefaults } = memoryState
 
-  const [actionError, setActionError] = useState<string | null>(null)
-  const [savingTarget, setSavingTarget] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<Readonly<Record<string, string>>>({})
+  const [compactionSaving, setCompactionSaving] = useState(false)
+  const [hasRawNumberDraft, setHasRawNumberDraft] = useState(false)
+  const mountedRef = useRef(true)
+  const fieldErrorsRef = useRef<Record<string, string>>({})
+  const savedSeqRef = useRef(0)
+  const targetSeqRef = useRef<Record<string, number>>({})
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const committedCompactionPct = clampCompactionPct(memoryState.autoCompactionThresholdRatio * 100)
   const [compactionDraftPct, setCompactionDraftPct] = useState(committedCompactionPct)
   const lastCommittedCompactionPctRef = useRef(committedCompactionPct)
-
-  const [humanNameDraft, setHumanNameDraft] = useState(groupDefaults.humanDisplayName)
 
   useEffect(() => {
     setCompactionDraftPct(committedCompactionPct)
     lastCommittedCompactionPctRef.current = committedCompactionPct
   }, [committedCompactionPct])
 
-  useEffect(() => {
-    setHumanNameDraft(groupDefaults.humanDisplayName)
-  }, [groupDefaults.humanDisplayName])
-
   const compactionThresholdId = useId()
-  const autoApplyAgentId = useId()
-  const allowUncId = useId()
-  const loungeHumanNameId = useId()
-  const loungeInterruptId = useId()
-  const loungePerTurnRecallId = useId()
-  const loungeShareFactsId = useId()
 
-  const runAction = async (target: string, fn: () => Promise<void>): Promise<void> => {
-    setActionError(null)
-    setSavingTarget(target)
+  const beginTargetAction = (target: string): { readonly targetSeq: number; readonly savedSeq: number } => {
+    const targetSeq = (targetSeqRef.current[target] ?? 0) + 1
+    targetSeqRef.current[target] = targetSeq
+    const savedSeq = ++savedSeqRef.current
+    if (Object.keys(fieldErrorsRef.current).length > 0) {
+      fieldErrorsRef.current = {}
+      setFieldErrors({})
+    }
+    onClearSaved?.()
+    return { targetSeq, savedSeq }
+  }
+
+  const finishTargetSuccess = (target: string, targetSeq: number, savedSeq: number): void => {
+    if (!mountedRef.current) return
+    if (targetSeqRef.current[target] === targetSeq && target in fieldErrorsRef.current) {
+      const next = { ...fieldErrorsRef.current }
+      delete next[target]
+      fieldErrorsRef.current = next
+      setFieldErrors(next)
+    }
+    if (savedSeqRef.current === savedSeq && Object.keys(fieldErrorsRef.current).length === 0) {
+      onSaved?.()
+    }
+  }
+
+  const finishTargetError = (target: string, targetSeq: number, err: unknown): void => {
+    if (!mountedRef.current) return
+    if (targetSeqRef.current[target] !== targetSeq) return
+    savedSeqRef.current += 1
+    const message = err instanceof Error ? err.message : String(err)
+    const next = { ...fieldErrorsRef.current, [target]: message }
+    fieldErrorsRef.current = next
+    setFieldErrors(next)
+    onClearSaved?.()
+  }
+
+  const runPrefAction = async (target: string, fn: () => Promise<void>): Promise<void> => {
+    const { targetSeq, savedSeq } = beginTargetAction(target)
     try {
       await fn()
+      finishTargetSuccess(target, targetSeq, savedSeq)
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSavingTarget(prev => (prev === target ? null : prev))
+      finishTargetError(target, targetSeq, err)
     }
   }
 
@@ -88,51 +123,49 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
   }
 
   const commitCompactionPct = (rawPct: number): void => {
+    if (compactionSaving) return
     const clamped = clampCompactionPct(rawPct)
     if (clamped === lastCommittedCompactionPctRef.current) {
       setCompactionDraftPct(clamped)
       return
     }
+    const { targetSeq, savedSeq } = beginTargetAction('compaction-threshold')
     lastCommittedCompactionPctRef.current = clamped
     setCompactionDraftPct(clamped)
-    void runAction('compaction-threshold', async () => {
+    setCompactionSaving(true)
+    void (async () => {
       try {
         await adapter.memory.updateCompactionThresholdRatio(clamped / 100)
+        finishTargetSuccess('compaction-threshold', targetSeq, savedSeq)
       } catch (err) {
         const latestPct = clampCompactionPct(
           adapter.memory.state.getSnapshot().autoCompactionThresholdRatio * 100,
         )
         lastCommittedCompactionPctRef.current = latestPct
-        setCompactionDraftPct(latestPct)
-        throw err
+        if (mountedRef.current) {
+          setCompactionDraftPct(latestPct)
+        }
+        finishTargetError('compaction-threshold', targetSeq, err)
+      } finally {
+        if (mountedRef.current) {
+          setCompactionSaving(false)
+        }
       }
-    })
+    })()
   }
 
-  const commitHumanName = (): void => {
-    const nextName = humanNameDraft.trim()
-    if (!nextName) {
-      setHumanNameDraft(groupDefaults.humanDisplayName)
-      return
-    }
-    if (nextName === groupDefaults.humanDisplayName) return
-    void runAction('lounge-human-name', async () => {
-      try {
-        await adapter.memory.updateGroupDefaultField('humanDisplayName', nextName)
-      } catch (err) {
-        setHumanNameDraft(adapter.memory.state.getSnapshot().groupDefaults.humanDisplayName)
-        throw err
-      }
-    })
-  }
+  const errorMessages = Object.values(fieldErrors)
+  const actionError = errorMessages.length > 0 ? errorMessages.join(' · ') : null
 
-  const showBusyEnter = generalPrefs.busyEnter !== undefined || generalPrefs.busyEnterWritable
   const showLinkOpening = generalPrefs.linkOpening !== undefined || generalPrefs.chatPrefsWritable
   const showTranscriptView =
     generalPrefs.transcriptView !== undefined || generalPrefs.chatPrefsWritable
-  const showPerformanceUsage =
-    generalPrefs.performanceUsage !== undefined || generalPrefs.chatPrefsWritable
   const compactionReadOnly = !memoryState.compactionWritable
+  const compactionBusy = compactionSaving
+  const isDefaultCompaction =
+    compactionDraftPct === DEFAULT_COMPACTION_THRESHOLD_PCT &&
+    committedCompactionPct === DEFAULT_COMPACTION_THRESHOLD_PCT &&
+    !hasRawNumberDraft
 
   return (
     <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="general">
@@ -147,44 +180,7 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
         </SettingsBanner>
       )}
 
-      {/* 1. Startup & Chat Interaction Preferences */}
       <SettingsCard title={t('settings.general.startupChat.title')} data-testid="settings-host-prefs">
-        <SettingsRow
-          label={t('settings.appearance.startup.label')}
-          description={t('settings.appearance.startup.desc')}
-          control={
-            <SettingsSegment<StartupLandingMode>
-              value={appearance.startupLanding}
-              ariaLabel={t('settings.appearance.startup.label')}
-              options={[
-                { value: 'home', label: t('settings.appearance.startup.home') },
-                { value: 'last-session', label: t('settings.appearance.startup.lastSession') },
-              ]}
-              onChange={mode => adapter.appearance.appearanceStore.setStartupLanding(mode)}
-            />
-          }
-        />
-
-        {showBusyEnter && (
-          <SettingsRow
-            label={t('settings.plugins.hostPrefs.busyEnter')}
-            control={
-              <SettingsSegment<SettingsBusyEnterBehavior>
-                value={generalPrefs.busyEnter ?? 'queue'}
-                disabled={!generalPrefs.busyEnterWritable}
-                ariaLabel={t('settings.plugins.hostPrefs.busyEnter')}
-                options={[
-                  { value: 'queue', label: t('settings.plugins.hostPrefs.busyEnter.queue') },
-                  { value: 'steer', label: t('settings.plugins.hostPrefs.busyEnter.steer') },
-                ]}
-                onChange={next =>
-                  void runAction('busy-enter', () => adapter.plugins.setBusyEnter(next))
-                }
-              />
-            }
-          />
-        )}
-
         {showLinkOpening && (
           <SettingsRow
             label={t('settings.plugins.hostPrefs.linkOpening')}
@@ -193,12 +189,13 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
                 value={generalPrefs.linkOpening ?? 'sidebar'}
                 disabled={!generalPrefs.chatPrefsWritable}
                 ariaLabel={t('settings.plugins.hostPrefs.linkOpening')}
+                data-testid="settings-general-link-opening"
                 options={[
                   { value: 'sidebar', label: t('settings.plugins.hostPrefs.linkOpening.sidebar') },
                   { value: 'new-tab', label: t('settings.plugins.hostPrefs.linkOpening.newTab') },
                 ]}
                 onChange={next =>
-                  void runAction('link-opening', () => adapter.plugins.setLinkOpening(next))
+                  void runPrefAction('link-opening', () => adapter.plugins.setLinkOpening(next))
                 }
               />
             }
@@ -208,12 +205,15 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
         {showTranscriptView && (
           <SettingsRow
             label={t('settings.plugins.hostPrefs.transcriptView')}
+            helpTip={t('settings.plugins.hostPrefs.transcriptViewDesc')}
+            helpTipTestId="settings-transcript-view-help"
             control={
               <SettingsSegment<SettingsTranscriptViewMode>
                 compact
-                value={generalPrefs.transcriptView ?? 'standard'}
+                value={generalPrefs.transcriptView ?? getDefaultTranscriptViewMode()}
                 disabled={!generalPrefs.chatPrefsWritable}
                 ariaLabel={t('settings.plugins.hostPrefs.transcriptView')}
+                data-testid="settings-general-transcript-view"
                 options={[
                   { value: 'compact', label: t('settings.plugins.hostPrefs.transcriptView.compact') },
                   { value: 'standard', label: t('settings.plugins.hostPrefs.transcriptView.standard') },
@@ -221,257 +221,56 @@ export function GeneralSection({ adapter, t: explicitT }: SettingsSectionProps):
                   { value: 'verbose', label: t('settings.plugins.hostPrefs.transcriptView.verbose') },
                 ]}
                 onChange={next =>
-                  void runAction('transcript-view', () => adapter.plugins.setTranscriptView(next))
+                  void runPrefAction('transcript-view', () => adapter.plugins.setTranscriptView(next))
                 }
               />
             }
           />
         )}
 
-        {showPerformanceUsage && (
+        {memoryState.compactionAvailable && (
           <SettingsRow
-            label={t('settings.plugins.hostPrefs.performanceUsage')}
+            label={t('settings.memory.compaction.threshold')}
+            helpTip={t('settings.memory.compaction.thresholdDesc')}
+            helpTipTestId="settings-compaction-threshold-help"
+            htmlFor={compactionThresholdId}
+            data-testid="settings-memory-compaction"
             control={
-              <SettingsSegment<SettingsPerformanceUsageMode>
-                value={generalPrefs.performanceUsage ?? 'compact'}
-                disabled={!generalPrefs.chatPrefsWritable}
-                ariaLabel={t('settings.plugins.hostPrefs.performanceUsage')}
-                options={[
-                  {
-                    value: 'compact',
-                    label: t('settings.plugins.hostPrefs.performanceUsage.compact'),
-                  },
-                  {
-                    value: 'detailed',
-                    label: t('settings.plugins.hostPrefs.performanceUsage.detailed'),
-                  },
-                ]}
-                onChange={next =>
-                  void runAction('perf-usage', () => adapter.plugins.setPerformanceUsage(next))
+              <SettingsSlider
+                id={compactionThresholdId}
+                compact
+                showNumberInput
+                numberSuffix="%"
+                numberInputAriaLabel={t('settings.memory.compaction.numberInputAria')}
+                numberInputTestId="settings-compaction-threshold-input"
+                data-testid="settings-compaction-threshold-slider"
+                min={MIN_COMPACTION_THRESHOLD_PCT}
+                max={MAX_COMPACTION_THRESHOLD_PCT}
+                step={1}
+                value={compactionDraftPct}
+                committedValue={committedCompactionPct}
+                disabled={compactionReadOnly || compactionBusy}
+                ariaLabel={t('settings.memory.compaction.threshold')}
+                onChange={handleCompactionDraftChange}
+                onCommit={commitCompactionPct}
+                onRawDraftDirtyChange={setHasRawNumberDraft}
+                trailing={
+                  <SettingsButton
+                    size="sm"
+                    variant="default"
+                    skipSliderBlurCommit
+                    data-testid="settings-compaction-reset-default"
+                    disabled={compactionReadOnly || compactionBusy || isDefaultCompaction}
+                    onClick={() => commitCompactionPct(DEFAULT_COMPACTION_THRESHOLD_PCT)}
+                  >
+                    {t('settings.memory.compaction.resetDefault')}
+                  </SettingsButton>
                 }
               />
             }
           />
         )}
       </SettingsCard>
-
-      {/* 2. Automatic Context Compaction */}
-      {memoryState.compactionAvailable && (
-        <SettingsCard
-          title={t('settings.memory.compaction.title')}
-          data-testid="settings-memory-compaction"
-        >
-          <SettingsRow
-            label={t('settings.memory.compaction.threshold')}
-            description={t('settings.memory.compaction.thresholdDesc')}
-            htmlFor={compactionThresholdId}
-            control={
-              <SettingsSlider
-                id={compactionThresholdId}
-                data-testid="settings-compaction-threshold-slider"
-                min={MIN_COMPACTION_THRESHOLD_PCT}
-                max={MAX_COMPACTION_THRESHOLD_PCT}
-                step={1}
-                value={compactionDraftPct}
-                displayValue={`${compactionDraftPct}%`}
-                disabled={compactionReadOnly || savingTarget === 'compaction-threshold'}
-                ariaLabel={t('settings.memory.compaction.threshold')}
-                onChange={handleCompactionDraftChange}
-                onCommit={commitCompactionPct}
-              />
-            }
-          />
-          <div className={opsCss.statusStrip}>
-            <span className={opsCss.metaMuted}>{t('settings.memory.compaction.rangeHint')}</span>
-            <SettingsButton
-              size="sm"
-              variant="ghost"
-              data-testid="settings-compaction-reset-default"
-              disabled={
-                compactionReadOnly ||
-                savingTarget === 'compaction-threshold' ||
-                (compactionDraftPct === DEFAULT_COMPACTION_THRESHOLD_PCT &&
-                  committedCompactionPct === DEFAULT_COMPACTION_THRESHOLD_PCT)
-              }
-              onClick={() => commitCompactionPct(DEFAULT_COMPACTION_THRESHOLD_PCT)}
-            >
-              {t('settings.memory.compaction.resetDefault')}
-            </SettingsButton>
-          </div>
-        </SettingsCard>
-      )}
-
-      {/* 3. Partner Defaults */}
-      {memoryState.agentDefaultsAvailable && (
-        <SettingsCard
-          title={t('settings.memory.agentDefaults.title')}
-          data-testid="settings-agent-defaults"
-        >
-          <SettingsRow
-            label={t('settings.memory.agentDefaults.autoApplyActive')}
-            htmlFor={autoApplyAgentId}
-            control={
-              <SettingsToggle
-                id={autoApplyAgentId}
-                checked={agentDefaults.autoApplyActiveAgentOnNewSession}
-                disabled={!memoryState.agentDefaultsWritable}
-                ariaLabel={t('settings.memory.agentDefaults.autoApplyActive')}
-                onChange={next =>
-                  void runAction('agent-auto-apply', () =>
-                    adapter.memory.updateAgentDefaultField('autoApplyActiveAgentOnNewSession', next),
-                  )
-                }
-              />
-            }
-          />
-
-          <SettingsDisclosure
-            label={t('settings.common.advancedToggle')}
-            data-testid="settings-agent-defaults-advanced"
-          >
-            <SettingsRow
-              label={t('settings.memory.agentDefaults.allowUnc')}
-              htmlFor={allowUncId}
-              control={
-                <SettingsToggle
-                  id={allowUncId}
-                  checked={agentDefaults.allowUncExternalPersona}
-                  disabled={!memoryState.agentDefaultsWritable}
-                  ariaLabel={t('settings.memory.agentDefaults.allowUnc')}
-                  onChange={next =>
-                    void runAction('agent-allow-unc', () =>
-                      adapter.memory.updateAgentDefaultField('allowUncExternalPersona', next),
-                    )
-                  }
-                />
-              }
-            />
-          </SettingsDisclosure>
-        </SettingsCard>
-      )}
-
-      {/* 4. Lounge Defaults */}
-      {memoryState.groupDefaultsAvailable && (
-        <SettingsCard
-          title={t('settings.memory.loungeDefaults.title')}
-          data-testid="settings-lounge-defaults"
-        >
-          <SettingsRow
-            label={t('settings.memory.loungeDefaults.routingMode')}
-            control={
-              <SettingsSegment<SettingsGroupRoutingMode>
-                compact
-                value={groupDefaults.defaultRoutingMode}
-                disabled={!memoryState.groupDefaultsWritable}
-                ariaLabel={t('settings.memory.loungeDefaults.routingMode')}
-                options={[
-                  {
-                    value: 'mention_and_judge',
-                    label: t('settings.memory.loungeDefaults.routing.mentionAndJudge'),
-                  },
-                  {
-                    value: 'round_robin',
-                    label: t('settings.memory.loungeDefaults.routing.roundRobin'),
-                  },
-                  {
-                    value: 'mention_only',
-                    label: t('settings.memory.loungeDefaults.routing.mentionOnly'),
-                  },
-                ]}
-                onChange={next =>
-                  void runAction('lounge-routing', () =>
-                    adapter.memory.updateGroupDefaultField('defaultRoutingMode', next),
-                  )
-                }
-              />
-            }
-          />
-
-          <SettingsRow
-            label={t('settings.memory.loungeDefaults.humanName')}
-            description={t('settings.memory.loungeDefaults.humanNameDesc')}
-            htmlFor={loungeHumanNameId}
-            control={
-              <SettingsInput
-                id={loungeHumanNameId}
-                disabled={!memoryState.groupDefaultsWritable || savingTarget === 'lounge-human-name'}
-                className={opsCss.compactInput}
-                value={humanNameDraft}
-                onChange={e => setHumanNameDraft(e.target.value)}
-                onBlur={commitHumanName}
-                onKeyDown={e => {
-                  const nativeEv = e.nativeEvent as KeyboardEvent & { readonly keyCode?: number }
-                  if (nativeEv.isComposing || nativeEv.keyCode === 229) return
-                  if (e.key === 'Enter') {
-                    e.currentTarget.blur()
-                  }
-                }}
-              />
-            }
-          />
-
-          <SettingsRow
-            label={t('settings.memory.loungeDefaults.interruptStream')}
-            htmlFor={loungeInterruptId}
-            control={
-              <SettingsToggle
-                id={loungeInterruptId}
-                checked={groupDefaults.interruptActiveStreamOnUserMessage}
-                disabled={!memoryState.groupDefaultsWritable}
-                ariaLabel={t('settings.memory.loungeDefaults.interruptStream')}
-                onChange={next =>
-                  void runAction('lounge-interrupt', () =>
-                    adapter.memory.updateGroupDefaultField(
-                      'interruptActiveStreamOnUserMessage',
-                      next,
-                    ),
-                  )
-                }
-              />
-            }
-          />
-
-          <SettingsDisclosure
-            label={t('settings.common.advancedToggle')}
-            data-testid="settings-lounge-defaults-advanced"
-          >
-            <SettingsRow
-              label={t('settings.memory.loungeDefaults.perTurnRecall')}
-              htmlFor={loungePerTurnRecallId}
-              control={
-                <SettingsToggle
-                  id={loungePerTurnRecallId}
-                  checked={groupDefaults.enablePerTurnMemoryRecall !== false}
-                  disabled={!memoryState.groupDefaultsWritable}
-                  ariaLabel={t('settings.memory.loungeDefaults.perTurnRecall')}
-                  onChange={next =>
-                    void runAction('lounge-per-turn', () =>
-                      adapter.memory.updateGroupDefaultField('enablePerTurnMemoryRecall', next),
-                    )
-                  }
-                />
-              }
-            />
-            <SettingsRow
-              label={t('settings.memory.loungeDefaults.sharePublicFacts')}
-              htmlFor={loungeShareFactsId}
-              control={
-                <SettingsToggle
-                  id={loungeShareFactsId}
-                  checked={groupDefaults.sharePublicFactsInGroup !== false}
-                  disabled={!memoryState.groupDefaultsWritable}
-                  ariaLabel={t('settings.memory.loungeDefaults.sharePublicFacts')}
-                  onChange={next =>
-                    void runAction('lounge-share-facts', () =>
-                      adapter.memory.updateGroupDefaultField('sharePublicFactsInGroup', next),
-                    )
-                  }
-                />
-              }
-            />
-          </SettingsDisclosure>
-        </SettingsCard>
-      )}
     </div>
   )
 }

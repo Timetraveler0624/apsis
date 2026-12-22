@@ -2271,6 +2271,7 @@ export function useSpatialShellBridge({
             zCounter: savedPrefs.zCounter,
             isTiled: savedPrefs.isTiled,
             preTileSnapshot: savedPrefs.preTileSnapshot,
+            preferredWindowSize: savedPrefs.preferredWindowSize ?? null,
           }
         })()
       const targetGeom = resolveTargetAtlasWindowGeometry(

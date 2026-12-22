@@ -73,10 +73,14 @@ body[data-apsis-root-active='true'] > :not(#root) * {
 
 /* 2d. Native ConversationContent active scrollport top fade (`ConversationRoot.module.css:485-500`,
  *     `ConversationContent.tsx:197-205`):
- *     softly fades scrolled messages below the header (`--apsis-scroll-top-fade` = 40px) instead of hard-clipping;
- *     excludes views with `[data-conversation-composer-overlay]` (e.g. Trajectory) that own fixed headers,
- *     and isolates the scroll layer (`will-change: scroll-position`) to avoid full-document repaints on 100+ step logs. */
+ *     - Locks `overflow-x: hidden` alongside upstream `overflow-y: auto` so `ApsisBorderBeam` outer glow
+ *       (`.haloFar`, `inset: -33px`) inside `[data-composer-card]` never expands the scrollport's horizontal
+ *       range when side clearance is < 33px (embedded Atlas floating windows, `/btw` rightbar, narrow Focus).
+ *     - Softly fades scrolled messages below the header (`--apsis-scroll-top-fade` = 40px) instead of hard-clipping;
+ *       excludes views with `[data-conversation-composer-overlay]` (e.g. Trajectory) that own fixed headers,
+ *       and isolates the scroll layer (`will-change: scroll-position`) to avoid full-document repaints on 100+ step logs. */
 [data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll] {
+  overflow-x: hidden;
   will-change: scroll-position;
 }
 
@@ -1023,7 +1027,9 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 [data-apsis-root-shell] [data-composer-dock]:not(:empty) {
   position: relative;
   z-index: var(--apsis-z-room);
-  gap: var(--apsis-space-3);
+  flex-wrap: wrap;
+  row-gap: var(--apsis-space-1);
+  column-gap: var(--apsis-space-3);
   padding: var(--apsis-space-2) 0 var(--apsis-space-3);
   color: var(--apsis-text-faint);
   font-size: var(--apsis-type-xs);

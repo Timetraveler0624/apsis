@@ -14,11 +14,15 @@ import {
   ApsisAtlasInspector,
   clampAnchorPreservingGeometry,
   clampWindowGeometry,
+  closeAllAtlasWindows,
   computeDefaultAtlasWindowGeometry,
   createInitialWindowsLayout,
   focusAtlasWindow,
+  loadAtlasPreferences,
   openOrFocusAtlasWindow,
   rebaseAtlasZStackWithInspector,
+  resolveTargetAtlasWindowGeometry,
+  saveAtlasPreferences,
   toggleTileAtlasWindows,
   updateAtlasWindowGeometry,
   type AtlasFloatingWindowState,
@@ -2592,5 +2596,125 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
     expect(onClose).not.toHaveBeenCalled()
     expect(activeDom.container.textContent).toContain('Room is currently running a relay')
     expect(activeDom.container.querySelector('[data-atlas-delete-retry="true"]')).not.toBeNull()
+  })
+
+  it('persists manually resized floating-window dimensions across close & restart without being clobbered by drags or tiling', () => {
+    const vp2k = { width: 2560, height: 1440, leftInsetPx: 82 }
+    const localMap = new Map<string, string>()
+    const sessionMap = new Map<string, string>()
+    const makeStore = (m: Map<string, string>) => ({
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        m.set(k, v)
+      },
+      removeItem: (k: string) => {
+        m.delete(k)
+      },
+    })
+    const localStore = makeStore(localMap)
+    const sessionStore = makeStore(sessionMap)
+
+    // 1. Open window and manually resize beyond default 840x920 cap -> records preferredWindowSize
+    let layout = createInitialWindowsLayout()
+    layout = openOrFocusAtlasWindow(layout, 's-1', vp2k, { alignRight: true }).state
+    const winId = layout.windows[0]!.id ?? layout.windows[0]!.sessionId
+    layout = updateAtlasWindowGeometry(
+      layout,
+      winId,
+      { x: 1400, y: 80, w: 1020, h: 980 },
+      vp2k,
+    )
+    expect(layout.preferredWindowSize).toEqual({ w: 1020, h: 980 })
+
+    // 2. Pure drag-move (no w/h) and Tile/Restore MUST NOT overwrite preferredWindowSize
+    layout = updateAtlasWindowGeometry(layout, winId, { x: 1320, y: 110 }, vp2k)
+    expect(layout.preferredWindowSize).toEqual({ w: 1020, h: 980 })
+    layout = openOrFocusAtlasWindow(layout, 's-2', vp2k, {
+      alignRight: true,
+      openInNewWindow: true,
+    }).state
+    expect(layout.windows[1]?.w).toBe(1020)
+    expect(layout.windows[1]?.h).toBe(980)
+
+    const tiled = toggleTileAtlasWindows(layout, vp2k)
+    expect(tiled.state.preferredWindowSize).toEqual({ w: 1020, h: 980 })
+    const restored = toggleTileAtlasWindows(tiled.state, vp2k)
+    expect(restored.state.preferredWindowSize).toEqual({ w: 1020, h: 980 })
+
+    // 3. Close all windows, persist, then wipe sessionStorage (simulating app quit + PC reboot)
+    const closedAll = closeAllAtlasWindows(restored.state)
+    expect(closedAll.windows).toHaveLength(0)
+    expect(closedAll.preferredWindowSize).toEqual({ w: 1020, h: 980 })
+
+    saveAtlasPreferences(
+      {
+        version: 1,
+        lens: 'partner',
+        kuiperDepth: 48,
+        starStyle: 'volumetric',
+        preferredWindowSize: closedAll.preferredWindowSize,
+        windows: closedAll.windows,
+        focusedWindowId: closedAll.focusedWindowId,
+        focusedSessionId: closedAll.focusedSessionId,
+        zCounter: closedAll.zCounter,
+        isTiled: closedAll.isTiled,
+        preTileSnapshot: closedAll.preTileSnapshot,
+      },
+      localStore,
+      sessionStore,
+    )
+
+    // Wipe sessionStorage completely to emulate fresh Electron launch after reboot
+    sessionMap.clear()
+    const rebootedPrefs = loadAtlasPreferences(localStore, sessionStore)
+    expect(rebootedPrefs.windows).toHaveLength(0)
+    expect(rebootedPrefs.preferredWindowSize).toEqual({ w: 1020, h: 980 })
+
+    // 4. Fresh window & FLIP target after reboot both reuse 1020x980 on 2K
+    const rebootedLayout = {
+      ...createInitialWindowsLayout(),
+      preferredWindowSize: rebootedPrefs.preferredWindowSize,
+    }
+    const target2k = resolveTargetAtlasWindowGeometry(rebootedLayout, 's-new', vp2k, {
+      alignRight: true,
+    })
+    const opened2k = openOrFocusAtlasWindow(rebootedLayout, 's-new', vp2k, {
+      alignRight: true,
+    }).state
+    expect({ w: target2k.w, h: target2k.h }).toEqual({ w: 1020, h: 980 })
+    expect({ w: opened2k.windows[0]!.w, h: opened2k.windows[0]!.h }).toEqual({ w: 1020, h: 980 })
+
+    // 5. On a smaller viewport with pinned drawer, clamps safely without clobbering preferredWindowSize
+    const smallVp = { width: 1180, height: 760, leftInsetPx: 376 }
+    const openedSmall = openOrFocusAtlasWindow(rebootedLayout, 's-small', smallVp, {
+      alignRight: true,
+    }).state
+    expect(openedSmall.windows[0]!.w).toBeLessThanOrEqual(smallVp.width - (smallVp.leftInsetPx + 4) - 16)
+    expect(openedSmall.windows[0]!.y + openedSmall.windows[0]!.h).toBeLessThanOrEqual(
+      smallVp.height - ATLAS_WINDOW_BOTTOM_SAFE_PX,
+    )
+    expect(openedSmall.preferredWindowSize).toEqual({ w: 1020, h: 980 })
+
+    // 6. Corrupt preferredWindowSize in localStorage degrades gracefully to null
+    localStore.setItem(
+      'apsis.ui-shell.atlas3d.v1',
+      JSON.stringify({ version: 1, lens: 'partner', kuiperDepth: 48, preferredWindowSize: { w: -50, h: null } }),
+    )
+    expect(loadAtlasPreferences(localStore, sessionStore).preferredWindowSize).toBeNull()
+  })
+
+  it('prevents stray horizontal scrollbars on embedded single-chat scrollports and wraps composer dock stats', () => {
+    const embeddedCss = readFileSync(
+      resolve(PKG_ROOT, 'src/client/wing/ApsisEmbeddedConversation.module.css'),
+      'utf8',
+    )
+    const hostCss = readFileSync(
+      resolve(PKG_ROOT, 'src/client/theme/host-overrides.css'),
+      'utf8',
+    )
+    expect(embeddedCss).toMatch(/\.root\s+:global\(\[data-conversation-scroll\]\)\s*\{[^}]*overflow-x:\s*hidden/s)
+    expect(embeddedCss).toMatch(/\.root\s+:global\(\[data-composer-dock\]:not\(:empty\)\)\s*\{[^}]*flex-wrap:\s*wrap/s)
+    expect(hostCss).toMatch(/\[data-content-phase='active'\]\s+\[data-conversation-scroll\]\s*\{[^}]*overflow-x:\s*hidden/s)
+    expect(hostCss).toMatch(/\[data-composer-dock\]:not\(:empty\)\s*\{[^}]*flex-wrap:\s*wrap/s)
   })
 })

@@ -567,6 +567,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     zCounter: initialPrefs.zCounter,
     isTiled: initialPrefs.isTiled,
     preTileSnapshot: initialPrefs.preTileSnapshot,
+    preferredWindowSize: initialPrefs.preferredWindowSize ?? null,
   }))
   const windowsStateRef = useRef(windowsState)
   windowsStateRef.current = windowsState
@@ -1002,12 +1003,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     })
   }, [allCatalogsReady, validActiveSessionIds])
 
-  // Persist user preferences & floating windows layout (debounced + guaranteed unmount flush)
+  // Persist user preferences & floating windows layout (debounced + immediate resize flush + guaranteed unmount flush)
   const latestPrefsRef = useRef({
     version: 1 as const,
     lens,
     kuiperDepth,
     starStyle,
+    preferredWindowSize: windowsState.preferredWindowSize ?? null,
     windows: windowsState.windows,
     focusedWindowId: windowsState.focusedWindowId ?? null,
     focusedSessionId: windowsState.focusedSessionId,
@@ -1020,6 +1022,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     lens,
     kuiperDepth,
     starStyle,
+    preferredWindowSize: windowsState.preferredWindowSize ?? null,
     windows: windowsState.windows,
     focusedWindowId: windowsState.focusedWindowId ?? null,
     focusedSessionId: windowsState.focusedSessionId,
@@ -1028,7 +1031,16 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     preTileSnapshot: windowsState.preTileSnapshot,
   }
 
+  const lastSavedPreferredSizeRef = useRef(initialPrefs.preferredWindowSize ?? null)
   useEffect(() => {
+    const nextSize = windowsState.preferredWindowSize ?? null
+    const prevSize = lastSavedPreferredSizeRef.current
+    if (nextSize?.w !== prevSize?.w || nextSize?.h !== prevSize?.h) {
+      lastSavedPreferredSizeRef.current = nextSize
+      // Flush immediately after a manual resize commit so even an instant app quit persists the new size.
+      saveAtlasPreferences(latestPrefsRef.current)
+      return
+    }
     const timer = setTimeout(() => {
       saveAtlasPreferences(latestPrefsRef.current)
     }, 200)

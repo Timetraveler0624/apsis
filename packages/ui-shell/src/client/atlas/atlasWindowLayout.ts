@@ -6,12 +6,14 @@ import type {
   AtlasStarStyle,
   AtlasTileSnapshot,
   AtlasWindowGeometry,
+  AtlasWindowSize,
   AtlasWindowsLayoutState,
 } from './atlasTypes.js'
 
 export const ATLAS_MAX_OPEN_WINDOWS = 6
 export const ATLAS_MIN_WINDOW_W = 320
 export const ATLAS_MIN_WINDOW_H = 280
+export const ATLAS_MAX_PERSISTED_WINDOW_DIM = 4096
 export const ATLAS_DEFAULT_WIN_TOP_Y = 66
 export const ATLAS_DEFAULT_WIN_BOTTOM_GAP = 64
 export const ATLAS_WINDOW_BOTTOM_SAFE_PX = 64
@@ -29,12 +31,32 @@ export interface AtlasPersistedPreferences {
   readonly lens: AtlasLens
   readonly kuiperDepth: number
   readonly starStyle?: AtlasStarStyle
+  readonly preferredWindowSize?: AtlasWindowSize | null
   readonly windows: readonly AtlasFloatingWindowState[]
   readonly focusedWindowId?: string | null
   readonly focusedSessionId: string | null
   readonly zCounter: number
   readonly isTiled: boolean
   readonly preTileSnapshot: AtlasTileSnapshot | null
+}
+
+function normalizeAtlasWindowSize(raw: unknown): AtlasWindowSize | null {
+  if (!raw || typeof raw !== 'object') return null
+  const candidate = raw as { readonly w?: unknown; readonly h?: unknown }
+  if (
+    typeof candidate.w !== 'number' ||
+    !Number.isFinite(candidate.w) ||
+    candidate.w <= 0 ||
+    typeof candidate.h !== 'number' ||
+    !Number.isFinite(candidate.h) ||
+    candidate.h <= 0
+  ) {
+    return null
+  }
+  return {
+    w: clamp(Math.round(candidate.w), ATLAS_MIN_WINDOW_W, ATLAS_MAX_PERSISTED_WINDOW_DIM),
+    h: clamp(Math.round(candidate.h), ATLAS_MIN_WINDOW_H, ATLAS_MAX_PERSISTED_WINDOW_DIM),
+  }
 }
 
 export interface AtlasViewportBounds {
@@ -519,6 +541,7 @@ export function createInitialWindowsLayout(): AtlasWindowsLayoutState {
     zCounter: 20,
     isTiled: false,
     preTileSnapshot: null,
+    preferredWindowSize: null,
   }
 }
 
@@ -551,7 +574,10 @@ export function clampWindowGeometry(
 export function computeDefaultAtlasWindowGeometry(
   visibleWindowCount: number,
   viewport: AtlasViewportBounds,
-  options?: { readonly alignRight?: boolean },
+  options?: {
+    readonly alignRight?: boolean
+    readonly preferredSize?: AtlasWindowSize | null
+  },
 ): Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'> {
   const topInset = resolveAtlasTopInsetPx(viewport)
   const defaultTopY = ATLAS_DEFAULT_WIN_TOP_Y + topInset
@@ -565,14 +591,6 @@ export function computeDefaultAtlasWindowGeometry(
     Math.round(viewport.width - Math.max(74, viewport.leftInsetPx) - 8),
   )
   const maxAllowedW = Math.max(ATLAS_MIN_WINDOW_W, Math.min(availW, maxClampW))
-  const idealW = Math.max(360, Math.round(viewport.width * ATLAS_DEFAULT_WIN_WIDTH_RATIO))
-  // Keep comfortable room for the left-framed planet & moons when a pinned drawer narrows the stage
-  const cosmosFriendlyMaxW = Math.max(Math.min(380, availW), Math.round(availW * 0.64))
-  const w = clamp(
-    Math.min(ATLAS_DEFAULT_WIN_MAX_W, idealW, cosmosFriendlyMaxW),
-    ATLAS_MIN_WINDOW_W,
-    maxAllowedW,
-  )
 
   const maxClampH = Math.max(
     ATLAS_MIN_WINDOW_H,
@@ -582,7 +600,26 @@ export function computeDefaultAtlasWindowGeometry(
     ATLAS_MIN_WINDOW_H,
     Math.round(viewport.height - defaultTopY - ATLAS_DEFAULT_WIN_BOTTOM_GAP),
   )
-  const h = clamp(Math.min(ATLAS_DEFAULT_WIN_MAX_H, safeAvailH), ATLAS_MIN_WINDOW_H, maxClampH)
+  const maxAllowedH = Math.max(ATLAS_MIN_WINDOW_H, Math.min(safeAvailH, maxClampH))
+
+  const preferred = normalizeAtlasWindowSize(options?.preferredSize)
+  let w: number
+  let h: number
+  if (preferred) {
+    // Honor the user's explicit manually resized dimensions while keeping them safely inside HUD bounds.
+    w = clamp(preferred.w, ATLAS_MIN_WINDOW_W, maxAllowedW)
+    h = clamp(preferred.h, ATLAS_MIN_WINDOW_H, maxAllowedH)
+  } else {
+    const idealW = Math.max(360, Math.round(viewport.width * ATLAS_DEFAULT_WIN_WIDTH_RATIO))
+    // Keep comfortable room for the left-framed planet & moons when a pinned drawer narrows the stage
+    const cosmosFriendlyMaxW = Math.max(Math.min(380, availW), Math.round(availW * 0.64))
+    w = clamp(
+      Math.min(ATLAS_DEFAULT_WIN_MAX_W, idealW, cosmosFriendlyMaxW),
+      ATLAS_MIN_WINDOW_W,
+      maxAllowedW,
+    )
+    h = clamp(Math.min(ATLAS_DEFAULT_WIN_MAX_H, safeAvailH), ATLAS_MIN_WINDOW_H, maxClampH)
+  }
 
   const cascadeIdx = visibleWindowCount % 4
   const offsetX = cascadeIdx * 28
@@ -602,7 +639,11 @@ export function resolveTargetAtlasWindowGeometry(
   prev: AtlasWindowsLayoutState,
   sessionId: string,
   viewport: AtlasViewportBounds,
-  options?: { readonly alignRight?: boolean; readonly openInNewWindow?: boolean },
+  options?: {
+    readonly alignRight?: boolean
+    readonly openInNewWindow?: boolean
+    readonly preferredSize?: AtlasWindowSize | null
+  },
 ): Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'> {
   const existing = findAtlasWindowContainingSession(prev.windows, sessionId)
   if (existing) {
@@ -617,7 +658,12 @@ export function resolveTargetAtlasWindowGeometry(
     }
   }
   const visibleWins = prev.windows.filter(w => !w.minimized)
-  return computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, options)
+  const effectivePreferredSize =
+    options?.preferredSize !== undefined ? options.preferredSize : prev.preferredWindowSize
+  return computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, {
+    ...options,
+    preferredSize: effectivePreferredSize,
+  })
 }
 
 export function openOrFocusAtlasWindow(
@@ -628,6 +674,7 @@ export function openOrFocusAtlasWindow(
     readonly alignRight?: boolean
     readonly skipSpawnAnim?: boolean
     readonly openInNewWindow?: boolean
+    readonly preferredSize?: AtlasWindowSize | null
   },
 ): { readonly state: AtlasWindowsLayoutState; readonly autoMinimizedId: string | null } {
   const existing = findAtlasWindowContainingSession(prev.windows, sessionId)
@@ -732,7 +779,12 @@ export function openOrFocusAtlasWindow(
     }
   }
 
-  const { x, y, w, h } = computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, options)
+  const effectivePreferredSize =
+    options?.preferredSize !== undefined ? options.preferredSize : prev.preferredWindowSize
+  const { x, y, w, h } = computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, {
+    ...options,
+    preferredSize: effectivePreferredSize,
+  })
   const newWinId = allocateAtlasWindowId(prev.windows)
 
   const spawned: AtlasFloatingWindowState = {
@@ -1351,7 +1403,9 @@ export function updateAtlasWindowGeometry(
 ): AtlasWindowsLayoutState {
   const targetIdx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
   if (targetIdx < 0) return prev
+  const isResizeIntent = nextRect.w !== undefined || nextRect.h !== undefined
   let changed = false
+  let nextPreferredSize = prev.preferredWindowSize ?? null
   const nextWindows = prev.windows.map((win, idx) => {
     if (idx !== targetIdx) return win
     const clamped = clampAnchorPreservingGeometry(win, nextRect, viewport)
@@ -1364,6 +1418,9 @@ export function updateAtlasWindowGeometry(
       return win
     }
     changed = true
+    if (isResizeIntent && (clamped.w !== win.w || clamped.h !== win.h)) {
+      nextPreferredSize = { w: clamped.w, h: clamped.h }
+    }
     return {
       ...win,
       ...clamped,
@@ -1377,6 +1434,7 @@ export function updateAtlasWindowGeometry(
     windows: nextWindows,
     isTiled: false,
     preTileSnapshot: null,
+    preferredWindowSize: nextPreferredSize,
   }
 }
 
@@ -1740,6 +1798,7 @@ export function loadAtlasPreferences(
     lens: 'partner',
     kuiperDepth: 48,
     starStyle: 'volumetric',
+    preferredWindowSize: null,
     windows: [],
     focusedWindowId: null,
     focusedSessionId: null,
@@ -1751,6 +1810,7 @@ export function loadAtlasPreferences(
   let lens: AtlasLens = 'partner'
   let kuiperDepth = 48
   let starStyle: AtlasStarStyle = 'volumetric'
+  let preferredWindowSize: AtlasWindowSize | null = null
   let legacyParsed: Partial<AtlasPersistedPreferences> | null = null
 
   if (sharedStore) {
@@ -1765,6 +1825,7 @@ export function loadAtlasPreferences(
               ? clamp(Math.round(parsed.kuiperDepth), 0, 100)
               : 48
           starStyle = parsed.starStyle === 'classic' ? 'classic' : 'volumetric'
+          preferredWindowSize = normalizeAtlasWindowSize(parsed.preferredWindowSize)
           legacyParsed = parsed
         }
       }
@@ -1798,6 +1859,7 @@ export function loadAtlasPreferences(
     lens,
     kuiperDepth,
     starStyle,
+    preferredWindowSize,
     ...winState,
   }
 }
@@ -1835,6 +1897,7 @@ export function saveAtlasPreferences(
 
   if (sharedStore) {
     try {
+      const cleanPreferredSize = normalizeAtlasWindowSize(prefs.preferredWindowSize)
       sharedStore.setItem(
         ATLAS_PERSIST_STORAGE_KEY,
         JSON.stringify({
@@ -1842,6 +1905,7 @@ export function saveAtlasPreferences(
           lens: prefs.lens,
           kuiperDepth: prefs.kuiperDepth,
           starStyle: prefs.starStyle === 'classic' ? 'classic' : 'volumetric',
+          preferredWindowSize: cleanPreferredSize,
         }),
       )
     } catch {

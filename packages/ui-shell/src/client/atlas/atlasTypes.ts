@@ -230,6 +230,11 @@ export interface AtlasPlanetSnapBackState {
   elapsed: number
 }
 
+export interface AtlasWindowSize {
+  readonly w: number
+  readonly h: number
+}
+
 export interface AtlasWindowGeometry {
   readonly x: number
   readonly y: number
@@ -261,6 +266,8 @@ export interface AtlasWindowsLayoutState {
   readonly zCounter: number
   readonly isTiled: boolean
   readonly preTileSnapshot: AtlasTileSnapshot | null
+  /** User's last manually resized floating-window dimensions (persisted across closes & restarts). */
+  readonly preferredWindowSize?: AtlasWindowSize | null
 }
 
 export interface AtlasTabDragPreview {

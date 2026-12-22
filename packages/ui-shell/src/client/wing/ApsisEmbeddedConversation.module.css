@@ -130,8 +130,25 @@
   }
 }
 
-/* Unlayered override (beats upstream unlayered `.bOPqQW_anchor { display: flex }`):
-   Below 420px (26.25rem), hide verbose secondary turn/token/speed stats so context vial % & model picker stay legible with zero orphaned icons. */
+/* Unlayered overrides (beat upstream unlayered DSH `.scrollBody` / `.bOPqQW_anchor`):
+   1. Keep embedded conversation scrollports free of horizontal scrollbars (e.g. `ApsisBorderBeam` `.haloFar` outer glow).
+   2. Allow `[data-composer-dock]` stats to wrap smoothly in compact panes (`<= 460px`), and below `420px` (`26.25rem`)
+      hide verbose secondary turn/token/speed stats so context vial % & model picker stay legible with zero orphaned icons. */
+.root :global([data-conversation-scroll]) {
+  overflow-x: hidden;
+}
+
+.root :global([data-composer-dock]:not(:empty)) {
+  flex-wrap: wrap;
+  row-gap: var(--apsis-space-1);
+}
+
+@container (max-width: 28.75rem) {
+  .root :global([data-composer-dock]:not(:empty)) {
+    column-gap: var(--apsis-space-2);
+  }
+}
+
 @container (max-width: 26.25rem) {
   .root :global([data-composer-dock] [data-composer-stat]) {
     display: none;

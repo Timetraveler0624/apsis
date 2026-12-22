@@ -918,6 +918,48 @@ export function resolveRightbarEscapeAction(
 }
 
 /**
+ * Lounge Rightbar Escape ruling:
+ * - Docked (desktop persistent settings panel) -> `false`
+ * - Float / fullscreen -> `true` ONLY when unmodified, un-prevented, not IME-composing,
+ *   and no higher modal dialog, tooltip, or `@mention` popover is currently open.
+ */
+export function shouldCloseLoungeRightbarOnEscape(
+  event: Pick<
+    KeyboardEventLike,
+    'key' | 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey' | 'repeat' | 'defaultPrevented' | 'isComposing'
+  > & {
+    readonly keyCode?: number
+  },
+  options: {
+    readonly rightbarOpen: boolean
+    readonly rightbarMode: RightbarMode
+    readonly doc?: { querySelector?(selector: string): unknown } | null
+  },
+): boolean {
+  if (
+    event.key !== 'Escape' ||
+    event.ctrlKey ||
+    event.altKey ||
+    event.metaKey ||
+    event.shiftKey ||
+    event.repeat ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229
+  ) {
+    return false
+  }
+  if (!options.rightbarOpen) return false
+  if (options.rightbarMode !== 'float' && options.rightbarMode !== 'fullscreen') return false
+  const overlayQuery =
+    '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="tooltip"][data-apsis-lounge-portal="true"], [data-testid="lounge-mention-popover"]'
+  if (options.doc?.querySelector?.(overlayQuery)) {
+    return false
+  }
+  return true
+}
+
+/**
  * §7 C #4 `Ctrl+B` / `Cmd+B` fallback guard (yields whenever `ctx.shortcuts` already handled the event
  * or the user unbound/rebound `sidebar.left.toggle` in Settings).
  */

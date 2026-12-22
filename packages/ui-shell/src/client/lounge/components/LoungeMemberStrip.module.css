@@ -1,13 +1,13 @@
 @layer apsis-base {
   .strip {
     position: absolute;
-    left: var(--apsis-space-4);
-    top: calc(var(--apsis-head-h) + var(--apsis-space-4));
-    bottom: calc(var(--apsis-space-12) * 2);
+    right: calc(100% + var(--apsis-space-3));
+    bottom: 0;
+    max-height: calc(100vh - var(--apsis-head-h) - var(--apsis-space-12) * 2);
     z-index: var(--apsis-z-sticky);
     display: flex;
     flex-direction: column;
-    justify-content: flex-start;
+    justify-content: flex-end;
     pointer-events: none;
     -webkit-app-region: no-drag;
   }
@@ -15,11 +15,11 @@
   .list {
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    align-items: flex-end;
     gap: var(--apsis-space-2);
     max-height: 100%;
     overflow-y: auto;
-    padding: var(--apsis-space-1) var(--apsis-space-4) var(--apsis-space-1) 0;
+    padding: var(--apsis-space-1) var(--apsis-space-1) var(--apsis-space-1) var(--apsis-space-4);
     scrollbar-width: none;
     pointer-events: none;
   }
@@ -71,6 +71,7 @@
     color: var(--apsis-text);
     font-family: var(--apsis-font-sans);
     display: inline-flex;
+    flex-direction: row-reverse;
     align-items: center;
     gap: 0;
     cursor: pointer;
@@ -167,7 +168,7 @@
 
   .item:hover .nameInner,
   .item:focus-within .nameInner {
-    padding: var(--apsis-home-capsule-info-pad);
+    padding: var(--apsis-home-capsule-info-pad-reverse);
   }
 
   .memberName {
@@ -177,8 +178,8 @@
     color: var(--apsis-text-strong);
   }
 
-  /* apsis-token-allow: stage container query hides floating left member rail before it can overlap centered prose when sidebars are docked */
-  @container (max-width: 820px) {
+  /* apsis-token-allow: stage container query hides floating composer-side member rail before it clips past the left edge when sidebars are docked */
+  @container (max-width: 840px) {
     .strip {
       display: none;
     }

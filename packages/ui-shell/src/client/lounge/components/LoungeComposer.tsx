@@ -70,6 +70,7 @@ export interface LoungeComposerProps {
   readonly autoCompactionThresholdRatio?: number
   readonly compacting?: boolean
   readonly pendingMention?: LoungePendingMentionRequest | null
+  readonly memberStrip?: ReactNode
   readonly onRequestCompact?: () => void
   readonly onSend: (text: string, attachments: readonly LoungeAttachmentDraft[]) => Promise<void>
   readonly onStopRelay: () => Promise<void>
@@ -181,6 +182,7 @@ export function LoungeComposer({
   autoCompactionThresholdRatio,
   compacting = false,
   pendingMention = null,
+  memberStrip = null,
   onRequestCompact,
   onSend,
   onStopRelay,
@@ -891,6 +893,7 @@ export function LoungeComposer({
         }
         if (event.key === 'Escape') {
           event.preventDefault()
+          event.stopPropagation()
           setMentionDismissed(true)
           return
         }
@@ -996,6 +999,7 @@ export function LoungeComposer({
       data-pending-attachments={String(pendingAttachmentCount)}
     >
       <div ref={composerWrapRef} className={css.composerWrap}>
+        {memberStrip}
         {attachErrors.length > 0 && (
           <div className={css.attachErrorBar} role="alert" data-testid="lounge-attach-error">
             <span>{attachErrors.join(' · ')}</span>

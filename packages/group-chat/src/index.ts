@@ -9423,12 +9423,16 @@ export function apply(ctx: Context, config: Config = {}): void {
           // R2-P1-02: Always schedule idle wakeup even when retry throws so queued human messages never strand
           groupPreStepWakeCandidates.add(rec.sessionId)
         }
-        return { kind: 'enter', messages: [] }
+        // Return `reject` (NOT `{ kind: 'enter', messages: [] }`) so outer DSH `agent/pre-step`
+        // middleware (notably `dsh-time-context` / `dsh-tmux-context` / `dsh-tool-skill` / `chat-skills`)
+        // short-circuits immediately instead of appending context messages and triggering a native
+        // single-chat `ReactLoopAgent` step that injects a mid-log `system/message` (violating DSH V4).
+        return { kind: 'reject' }
       }
 
       const userMsgs = payload.messages.filter(m => m.source.kind === 'user')
       if (userMsgs.length === 0) {
-        return { kind: 'enter', messages: [] }
+        return { kind: 'reject' }
       }
 
       const waiters: Array<{
@@ -9497,7 +9501,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         groupPreStepWakeCandidates.add(rec.sessionId)
       }
-      return { kind: 'enter', messages: [] }
+      return { kind: 'reject' }
     },
     { prepend: true },
   )

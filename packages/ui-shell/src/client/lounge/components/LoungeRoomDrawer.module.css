@@ -71,11 +71,94 @@
     color: var(--apsis-text-strong);
   }
 
+  .drawerHeaderActions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
   .saveStatus {
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
     white-space: nowrap;
+  }
+
+  .saveStatusErrorWrap {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    white-space: nowrap;
+  }
+
+  .saveStatusError {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-warn);
+    white-space: nowrap;
+  }
+
+  .saveRetryBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0 var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-strong);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    cursor: pointer;
+    transition: background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .saveRetryBtn:hover {
+    background: var(--apsis-hover);
+  }
+
+  .saveRetryBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .closeBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-action-btn);
+    height: var(--apsis-action-btn);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .closeBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .closeBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .closeIconSvg {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    display: block;
   }
 
   .drawerBody {
@@ -206,31 +289,229 @@
     color: var(--apsis-text-muted);
   }
 
-  .scenarioCollapseBtn {
+  .scenarioHeaderActions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
+  .scenarioActionBtn {
     appearance: none;
     border: 0;
     margin: 0;
-    padding: 0 var(--apsis-space-1);
+    padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-1);
     border-radius: var(--apsis-radius-xs);
     background: transparent;
     color: var(--apsis-text-muted);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
+    display: inline-flex;
+    align-items: center;
+    gap: calc(var(--apsis-space-1) / 2);
     cursor: pointer;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
       color var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .scenarioCollapseBtn:hover {
+  .scenarioActionBtn:hover {
     background: var(--apsis-hover);
     color: var(--apsis-text-strong);
   }
 
-  .scenarioCollapseBtn:focus-visible {
+  .scenarioActionBtn:focus-visible {
     outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
     outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .scenarioActionIcon {
+    width: 1em;
+    height: 1em;
+    display: block;
+    flex: none;
+  }
+
+  .scenarioTextarea {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    min-height: var(--apsis-lounge-scenario-inline-min-h);
+    max-height: var(--apsis-lounge-scenario-inline-max-h);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text);
+    caret-color: var(--apsis-caret);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    resize: none;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+    box-sizing: border-box;
+    outline: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .scenarioTextarea::placeholder {
+    color: var(--apsis-text-faint);
+  }
+
+  .scenarioTextarea:focus {
+    background: var(--apsis-fill-2);
+    box-shadow: var(--apsis-settings-card-ring-active);
+  }
+
+  /* ── Floating Crystal-Glass Scenario Editor Modal (portaled directly into document.body) ── */
+  .scenarioModalBackdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--apsis-z-dialog);
+    background: var(--apsis-dialog-backdrop);
+    display: grid;
+    place-items: center;
+    padding: var(--apsis-space-4);
+    box-sizing: border-box;
+    animation: loungeBackdropEnter var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .scenarioModalCard {
+    position: relative;
+    isolation: isolate;
+    width: min(var(--apsis-lounge-scenario-modal-w), calc(100vw - var(--apsis-space-8)));
+    max-width: 100%;
+    max-height: calc(100vh - var(--apsis-space-8));
+    padding: var(--apsis-space-5);
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-gooey-popover-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .scenarioModalCard {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  .scenarioModalCard::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    padding: var(--apsis-line-width);
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
+  .scenarioModalHeader {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex: none;
+  }
+
+  .scenarioModalTitleBlock {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+  }
+
+  .scenarioModalTitleRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .scenarioModalTitle {
+    margin: 0;
+    font-size: var(--apsis-type-lg);
+    font-weight: var(--apsis-weight-strong);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+  }
+
+  .scenarioCharCount {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    padding: var(--apsis-badge-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    font-size: var(--apsis-type-xs);
+    line-height: 1;
+    color: var(--apsis-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .scenarioModalHint {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .scenarioModalTextarea {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    min-height: var(--apsis-lounge-scenario-modal-min-h);
+    max-height: var(--apsis-lounge-scenario-modal-max-h);
+    padding: var(--apsis-space-3) var(--apsis-space-4);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text);
+    caret-color: var(--apsis-caret);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-body);
+    line-height: var(--apsis-leading-body);
+    resize: none;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+    box-sizing: border-box;
+    outline: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .scenarioModalTextarea::placeholder {
+    color: var(--apsis-text-faint);
+  }
+
+  .scenarioModalTextarea:focus {
+    background: var(--apsis-fill-2);
+    box-shadow: var(--apsis-settings-card-ring-active);
   }
 
   /* ── Roster Editor (Drag-to-Reorder Cards) ── */
@@ -528,7 +809,8 @@
     .drawer,
     .rosterRow,
     .routingCard,
-    .scenarioSummaryBtn {
+    .scenarioSummaryBtn,
+    .scenarioModalBackdrop {
       animation: none;
       transition: none;
     }

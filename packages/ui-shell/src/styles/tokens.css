@@ -597,6 +597,7 @@
   --apsis-home-avatar:       48px;
   --apsis-home-avatar-font:  19px;
   --apsis-home-capsule-info-pad: 0 14px 0 11px;
+  --apsis-home-capsule-info-pad-reverse: 0 11px 0 14px;
   --apsis-home-capsule-info-pad-badge: 0 8px 0 11px;
   --apsis-rail-indicator-w:  3px;
   --apsis-rail-indicator-h:  18px;
@@ -883,6 +884,11 @@
   --apsis-lounge-help-btn:           18px;
   --apsis-lounge-quote-border-w:     2px;
   --apsis-lounge-md-list-indent:     20px;
+  --apsis-lounge-scenario-inline-min-h: 76px;
+  --apsis-lounge-scenario-inline-max-h: 320px;
+  --apsis-lounge-scenario-modal-w:      640px;
+  --apsis-lounge-scenario-modal-min-h:  280px;
+  --apsis-lounge-scenario-modal-max-h:  62vh;
 
   /* ── 第 5B 批 定时触发与 /btw 旁路追问浮卡 ── */
   --apsis-btw-card-w:                384px;

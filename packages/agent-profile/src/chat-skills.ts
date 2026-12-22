@@ -291,6 +291,16 @@ function isSessionStartedFallback(session: Session): boolean {
   return events.some(ev => ev.type === 'turn/start')
 }
 
+function isSharedGroupSession(session: Session): boolean {
+  const origin = (session.header as { origin?: string } | undefined)?.origin
+  if (origin === 'group-chat' || origin === 'group') return true
+  const events = readSessionEventsSafe(session)
+  return events.some(ev => {
+    const rec = pluginRecordOf(ev)
+    return (rec as { type?: string } | undefined)?.type === 'plugin:apsis-group-chat/session'
+  })
+}
+
 function lastPublishedCatalogDigest(agent: Agent): { visibleDigest?: string; published: boolean } {
   const visible = new Set(agent.session.surface?.nodes ?? [])
   let published = false
@@ -414,7 +424,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const profileSvc = (
       ctx as unknown as { get(k: 'apsisAgentProfile'): AgentProfileLookup | undefined }
     ).get('apsisAgentProfile')
-    if (!agent || !profileSvc) {
+    if (!agent || !profileSvc || isSharedGroupSession(agent.session)) {
       return { allowed: new Set(), blocked: new Set() }
     }
 

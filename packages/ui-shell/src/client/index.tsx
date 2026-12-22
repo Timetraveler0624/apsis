@@ -26,6 +26,7 @@ import {
   resolveRightbarEscapeAction,
   resolveShellGeometry,
   RIGHTBAR_MIN_WIDTH,
+  shouldCloseLoungeRightbarOnEscape,
   shouldHandleDrawerSearchKeydown,
   shouldHandleSidebarToggleKeydown,
   type ApsisLayoutStore,
@@ -814,22 +815,20 @@ function ConnectedApsisShellBody({
     [layoutStore],
   )
 
-  // §7 C #4 Rightbar Esc handler (single-chat: float -> close, fullscreen -> exit fullscreen, docked -> ignore;
-  // Lounge: Esc closes the settings rightbar whenever no modal/tooltip sits above).
+  // §7 C #4 Rightbar Esc handler (single-chat & Lounge share docked persistence:
+  // docked -> ignore Esc so users never accidentally dismiss persistent settings while chatting;
+  // float / fullscreen -> Esc closes when no higher modal or tooltip sits above).
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onKeyDown = (event: KeyboardEvent): void => {
       if (layoutStore.getState().posture === 'atlas') return
       if (isLoungeActive && loungeRightbarBridge) {
-        if (event.key !== 'Escape') return
-        const kev = event as KeyboardEvent & { readonly keyCode?: number }
-        if (kev.isComposing || kev.keyCode === 229) return
-        if (!loungeRightbarBridge.getState().open) return
         if (
-          typeof document !== 'undefined' &&
-          document.querySelector(
-            '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="tooltip"][data-apsis-lounge-portal="true"]',
-          )
+          !shouldCloseLoungeRightbarOnEscape(event, {
+            rightbarOpen: loungeRightbarBridge.getState().open,
+            rightbarMode: geometryRef.current.rightbarMode,
+            doc: typeof document !== 'undefined' ? document : null,
+          })
         ) {
           return
         }
@@ -868,45 +867,6 @@ function ConnectedApsisShellBody({
       window.removeEventListener('keydown', onKeyDown)
     }
   }, [getSidebarRight, isLoungeActive, layoutStore, loungeRightbarBridge])
-
-  // Lounge Rightbar outside-click dismissal: clicking ANY region outside the settings panel
-  // (excluding resize handle, gear trigger, dialogs, tooltips, and menus) cleanly closes settings.
-  useEffect(() => {
-    if (
-      !isLoungeActive ||
-      !loungeRightbarBridge ||
-      !loungeRightbarState.open ||
-      typeof document === 'undefined'
-    ) {
-      return
-    }
-    const onPointerDown = (event: PointerEvent): void => {
-      // P2-03: Pause outside-click close while any top-level modal dialog (e.g. compact/delete confirm) is open.
-      if (
-        document.querySelector(
-          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
-        )
-      ) {
-        return
-      }
-      const target = event.target as HTMLElement | null
-      if (!target) return
-      if (rightbarRef.current?.contains(target)) return
-      if (
-        typeof target.closest === 'function' &&
-        target.closest(
-          '[data-apsis-resize-handle="rightbar"], [data-apsis-lounge-settings-trigger="true"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="tooltip"], [data-apsis-drawer-menu="true"]',
-        )
-      ) {
-        return
-      }
-      loungeRightbarBridge.requestClose()
-    }
-    document.addEventListener('pointerdown', onPointerDown, true)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true)
-    }
-  }, [isLoungeActive, loungeRightbarBridge, loungeRightbarState.open])
 
   const conversationCrash =
     slotCrashes.main &&

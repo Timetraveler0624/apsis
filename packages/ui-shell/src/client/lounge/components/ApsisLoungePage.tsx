@@ -1481,14 +1481,6 @@ export function ApsisLoungePage({
               t={t}
             />
 
-            <LoungeMemberStrip
-              members={activeRoom.members}
-              activeSpeakerAgentId={activeRoom.relay.thinkingAgentId}
-              disabled={!snapshot.available}
-              onMentionMember={handleMentionMember}
-              t={t}
-            />
-
             <LoungeMessageStream
               room={activeRoom}
               timeline={activeTimeline}
@@ -1519,6 +1511,15 @@ export function ApsisLoungePage({
               autoCompactionThresholdRatio={snapshot.autoCompactionThresholdRatio}
               compacting={compacting}
               pendingMention={pendingMention}
+              memberStrip={
+                <LoungeMemberStrip
+                  members={activeRoom.members}
+                  activeSpeakerAgentId={activeRoom.relay.thinkingAgentId}
+                  disabled={!snapshot.available}
+                  onMentionMember={handleMentionMember}
+                  t={t}
+                />
+              }
               onRequestCompact={handleOpenCompactModal}
               onSend={handleSendMessage}
               onStopRelay={handleStopRelay}

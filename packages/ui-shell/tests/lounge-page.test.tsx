@@ -709,7 +709,12 @@ function createInteractiveDom() {
 
   const valueSetter = Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')!.set!
 
-  function changeInputValue(el: FakeElement, nextValue: string, caret?: number): void {
+  function changeInputValue(
+    el: FakeElement,
+    nextValue: string,
+    caret?: number,
+    init?: FakeEventInit,
+  ): void {
     el.focus()
     const tracker = (el as unknown as { _valueTracker?: { setValue(v: string): void } })
       ._valueTracker
@@ -719,8 +724,8 @@ function createInteractiveDom() {
     el.setSelectionRange(pos, pos)
     if (tracker) tracker.setValue(prev)
     el.emitPropertyChange('value')
-    el.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
-    el.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+    el.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true, ...init }))
+    el.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true, ...init }))
   }
 
   function changeSelectValue(el: FakeElement, nextValue: string): void {
@@ -5198,6 +5203,292 @@ describe('UX-5 Batch 2 — Single-Chat Shell Unification (Focus Stage, Unified D
         pendingCalls[2]!.resolve()
         await flushMicrotasks()
       })
+    })
+  })
+
+  it('UX-5 Polish: anchors member strip beside composer, supports Option C scenario expand modal with instant-save, protects in-flight edits/newlines/focus trap, and guards persistent settings Escape/outside clicks', async () => {
+    await withMountedDom(
+      async ({
+        doc,
+        container,
+        root,
+        changeInputValue,
+        dispatchKeyDown,
+        dispatchDocumentPointerDown,
+        dispatchWindowKeyDown,
+      }) => {
+      const { shouldCloseLoungeRightbarOnEscape } = await import('../src/client/shell/layout-store.js')
+      const base = makeAdapter({ scenario: 'active-chat' })
+      const baseSnap = base.state.getSnapshot()
+      const activeRoomId = baseSnap.activeRoomId!
+      const listeners = new Set<() => void>()
+      let snap: LoungeSnapshot = {
+        ...baseSnap,
+        rooms: baseSnap.rooms.map(r =>
+          r.sessionId === activeRoomId ? { ...r, topic: '初始情景A' } : r,
+        ),
+      }
+      const pendingUpdates: Array<{
+        readonly input: Parameters<LoungeAdapter['updateRoom']>[0]
+        readonly resolve: () => void
+        readonly reject: (err: Error) => void
+      }> = []
+      const updateRoom = vi.fn((input: Parameters<LoungeAdapter['updateRoom']>[0]) => {
+        return new Promise<LoungeRoomSummary>((resolve, reject) => {
+          pendingUpdates.push({
+            input,
+            resolve: () => {
+              snap = {
+                ...snap,
+                rooms: snap.rooms.map(r =>
+                  r.sessionId === input.sessionId
+                    ? {
+                        ...r,
+                        ...(input.title !== undefined ? { title: input.title } : {}),
+                        ...(input.topic !== undefined ? { topic: input.topic } : {}),
+                      }
+                    : r,
+                ),
+              }
+              for (const fn of listeners) fn()
+              resolve(snap.rooms.find(r => r.sessionId === input.sessionId)!)
+            },
+            reject,
+          })
+        })
+      })
+      const adapter: LoungeAdapter = {
+        ...base,
+        state: {
+          getSnapshot: () => snap,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        updateRoom,
+      }
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            hideRoomList: true,
+            rightbarBridge,
+            draftStore: createApsisDraftStore(),
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // 1. Member strip is anchored inside the composer wrapper beside the input box
+      const composerDock = container.querySelector('[data-apsis-lounge-composer="true"]')!
+      const stripInComposer = composerDock.querySelector('[data-testid="lounge-member-strip"]')
+      expect(stripInComposer).not.toBeNull()
+      act(() => {
+        stripInComposer!.querySelector('[data-testid="lounge-member-strip-architect"]')!.click()
+      })
+      const composerInput = container.querySelector('[data-testid="lounge-composer-input"]')!
+      expect(composerInput.value).toContain('@')
+
+      // 2. Open persistent Rightbar settings panel -> has × close button and ignores outside clicks
+      act(() => {
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+      })
+      expect(rightbarBridge.getState().open).toBe(true)
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-close-btn"]')).not.toBeNull()
+
+      // Clicking outside the settings card MUST NOT auto-dismiss the persistent settings panel
+      act(() => {
+        dispatchDocumentPointerDown(composerInput)
+      })
+      expect(rightbarBridge.getState().open).toBe(true)
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+
+      // P2-04 & P2-05: Shell Escape helper ignores docked mode, defaultPrevented, and open @mention popover,
+      // while composer @mention Escape stops propagation & prevents default.
+      expect(
+        shouldCloseLoungeRightbarOnEscape(
+          { key: 'Escape', defaultPrevented: false },
+          { rightbarOpen: true, rightbarMode: 'docked', doc },
+        ),
+      ).toBe(false)
+      expect(
+        shouldCloseLoungeRightbarOnEscape(
+          { key: 'Escape', defaultPrevented: false },
+          { rightbarOpen: true, rightbarMode: 'float', doc },
+        ),
+      ).toBe(true)
+
+      act(() => {
+        changeInputValue(composerInput, '@', 1)
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-mention-popover"]')).not.toBeNull()
+      expect(
+        shouldCloseLoungeRightbarOnEscape(
+          { key: 'Escape', defaultPrevented: false },
+          { rightbarOpen: true, rightbarMode: 'float', doc },
+        ),
+      ).toBe(false)
+      act(() => {
+        dispatchKeyDown(composerInput, { key: 'Escape' })
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-mention-popover"]')).toBeNull()
+      expect(
+        shouldCloseLoungeRightbarOnEscape(
+          { key: 'Escape', defaultPrevented: true },
+          { rightbarOpen: true, rightbarMode: 'float', doc },
+        ),
+      ).toBe(false)
+      // R2-P2-03: Repeat & modified Escape MUST NOT cascade-close the float/fullscreen rightbar
+      expect(
+        shouldCloseLoungeRightbarOnEscape(
+          { key: 'Escape', repeat: true, defaultPrevented: false },
+          { rightbarOpen: true, rightbarMode: 'float', doc },
+        ),
+      ).toBe(false)
+      expect(
+        shouldCloseLoungeRightbarOnEscape(
+          { key: 'Escape', shiftKey: true, defaultPrevented: false },
+          { rightbarOpen: true, rightbarMode: 'float', doc },
+        ),
+      ).toBe(false)
+
+      // 3. R2-P2-01: Inline edit '情景B\n\n' -> blur while moving focus to 「放大」 -> resolve in handoff gap -> modal keeps '\n\n'!
+      act(() => {
+        rightbarHost.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+      })
+      const inlineTextarea = rightbarHost.querySelector('[data-testid="lounge-drawer-topic-input"]')!
+      const expandBtn = rightbarHost.querySelector('[data-testid="lounge-drawer-scenario-modal-open"]')!
+      act(() => {
+        changeInputValue(inlineTextarea, '情景B\n\n')
+        inlineTextarea.blur()
+        expandBtn.focus()
+      })
+      expect(pendingUpdates).toHaveLength(1)
+      expect(pendingUpdates[0]!.input.topic).toBe('情景B')
+      // Resolve while focus sits on the 「放大」 button (neither textarea focused yet)
+      await act(async () => {
+        pendingUpdates[0]!.resolve()
+        await flushMicrotasks()
+      })
+      act(() => {
+        expandBtn.click()
+      })
+      const modal = doc.body.querySelector('[data-testid="lounge-scenario-modal"]')!
+      expect(modal).not.toBeNull()
+      expect(modal.getAttribute('aria-modal')).toBe('true')
+      const modalTextarea = doc.body.querySelector('[data-testid="lounge-scenario-modal-textarea"]')!
+      const modalCloseBtn = doc.body.querySelector('[data-testid="lounge-scenario-modal-close"]')!
+      expect(modalTextarea.value).toBe('情景B\n\n')
+
+      // P2-03 (R1): Shift+Tab from close button wraps focus cleanly inside the modal to textarea (never escapes)
+      act(() => {
+        modalCloseBtn.focus()
+        dispatchWindowKeyDown({ key: 'Tab', shiftKey: true })
+      })
+      expect(doc.activeElement).toBe(modalTextarea)
+
+      // R2-P1-01: Save B2 (in-flight) -> type C while B2 is in-flight -> B2 resolves MUST NOT show '已保存' ->
+      // C submits & fails -> C draft MUST NOT be wiped AND modal shows inline error + Retry!
+      act(() => {
+        changeInputValue(modalTextarea, '情景B2')
+        modalTextarea.blur()
+      })
+      expect(pendingUpdates).toHaveLength(2)
+      expect(pendingUpdates[1]!.input.topic).toBe('情景B2')
+
+      act(() => {
+        changeInputValue(modalTextarea, '情景C\n\n')
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-scenario-modal-count"]')?.textContent).toContain('5 字')
+
+      // Resolve superseded B2 while C is already typed locally -> MUST NOT flash '已保存' or overwrite C!
+      await act(async () => {
+        pendingUpdates[1]!.resolve()
+        await flushMicrotasks()
+      })
+      expect(modalTextarea.value).toBe('情景C\n\n')
+      expect(doc.body.querySelector('[data-testid="lounge-scenario-modal-save-status"]')).toBeNull()
+
+      // Submit C and fail -> draft '情景C\n\n' stays intact, modal surfaces error + retry button!
+      act(() => {
+        modalTextarea.blur()
+      })
+      expect(pendingUpdates).toHaveLength(3)
+      expect(pendingUpdates[2]!.input.topic).toBe('情景C')
+      await act(async () => {
+        pendingUpdates[2]!.reject(new Error('transient save failure'))
+        await flushMicrotasks()
+      })
+      expect(modalTextarea.value).toBe('情景C\n\n')
+      expect(doc.body.querySelector('[data-testid="lounge-scenario-modal-save-error"]')).not.toBeNull()
+      expect(doc.body.querySelector('[data-testid="lounge-scenario-modal-save-status"]')).toBeNull()
+
+      // Clicking Retry re-submits C and succeeds while preserving trailing newlines
+      act(() => {
+        doc.body.querySelector('[data-testid="lounge-scenario-modal-retry"]')!.click()
+      })
+      expect(pendingUpdates).toHaveLength(4)
+      expect(pendingUpdates[3]!.input.topic).toBe('情景C')
+      await act(async () => {
+        pendingUpdates[3]!.resolve()
+        await flushMicrotasks()
+      })
+      expect(modalTextarea.value).toBe('情景C\n\n')
+      expect(doc.body.querySelector('[data-testid="lounge-scenario-modal-save-error"]')).toBeNull()
+      expect(doc.body.querySelector('[data-testid="lounge-scenario-modal-save-status"]')?.textContent).toBe('已保存')
+
+      // R2-P2-02: CJK IME composition pre-edit MUST NOT autosave while composing (both isComposing and compositionstart/end); commits after compositionend
+      vi.useFakeTimers()
+      try {
+        const reactPropsKey = Object.keys(modalTextarea).find(k => k.startsWith('__reactProps$'))!
+        const modalProps = (modalTextarea as unknown as Record<string, Record<string, (e: unknown) => void>>)[reactPropsKey]!
+        act(() => {
+          modalProps.onCompositionStart?.({})
+          changeInputValue(modalTextarea, '情景C qingjing', undefined, { isComposing: true })
+        })
+        act(() => {
+          vi.advanceTimersByTime(1000)
+        })
+        expect(pendingUpdates).toHaveLength(4)
+
+        act(() => {
+          modalProps.onCompositionEnd?.({ currentTarget: { value: '情景C 中文' } })
+        })
+        act(() => {
+          vi.advanceTimersByTime(700)
+        })
+        expect(pendingUpdates).toHaveLength(5)
+        expect(pendingUpdates[4]!.input.topic).toBe('情景C 中文')
+        await act(async () => {
+          pendingUpdates[4]!.resolve()
+          await flushMicrotasks()
+        })
+      } finally {
+        vi.useRealTimers()
+      }
+
+      // Pressing Escape closes ONLY the scenario modal and keeps settings drawer open
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+        await flushMicrotasks()
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-scenario-modal"]')).toBeNull()
+      expect(rightbarBridge.getState().open).toBe(true)
+
+      // Clicking × closes the persistent settings panel cleanly
+      act(() => {
+        rightbarHost.querySelector('[data-testid="lounge-drawer-close-btn"]')!.click()
+      })
+      expect(rightbarBridge.getState().open).toBe(false)
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
     })
   })
 })

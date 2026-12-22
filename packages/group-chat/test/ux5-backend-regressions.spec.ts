@@ -7666,4 +7666,162 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('P0-REGRESSION: outer dsh-time-context-style agent/pre-step middleware cannot trigger native ReactLoopAgent step or mid-log system/message on a resumed group room (V4 restart safe)', async () => {
+    const root = makeTempDir('apsis-ux5-time-context-v4-')
+    const sessionsDir = join(root, 'sessions')
+    const dshHomeDir = join(root, 'dsh')
+    const infraDir = join(root, 'infra')
+    let nativeSingleChatLlmCalls = 0
+    let groupAlphaLlmCalls = 0
+
+    const boot = async (mountOuterTimeContext: boolean) => {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(Projections)
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(JsonlPersistence, { root: sessionsDir })
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(AgentLoop, { agents: [] })
+
+      class TrackingAdapter extends LlmAdapter {
+        override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+          return Promise.resolve({ provider, id: model, name: model })
+        }
+        override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+          const payloadText = JSON.stringify({
+            system: (options as { system?: unknown }).system ?? null,
+            messages: options.messages,
+          })
+          const isGroupCall = payloadText.includes('You are Alpha.')
+          if (isGroupCall) {
+            groupAlphaLlmCalls += 1
+          } else {
+            nativeSingleChatLlmCalls += 1
+          }
+          const reply = isGroupCall ? 'Alpha group reply.' : 'ROGUE NATIVE SINGLE-CHAT REPLY'
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: reply }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new TrackingAdapter()))
+      await ctx.plugin(CoreInfraPlugin, { storageDir: infraDir })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir })
+      await ctx.plugin(GroupChatPlugin, {
+        defaultRoutingMode: 'mention_only',
+        defaultMaxRelayHops: 2,
+      })
+
+      if (mountOuterTimeContext) {
+        // Faithfully mirrors `@deepseek-ai/dsh-time-context`: registered AFTER `group-chat` with
+        // `{ prepend: true }` so it wraps `group-chat`, short-circuiting ONLY on `decision.kind === 'reject'`
+        // and otherwise appending a `time-context` user message onto `decision.messages`.
+        ctx.on(
+          'agent/pre-step',
+          async (_payload, next) => {
+            const decision = await next()
+            if (decision.kind === 'reject') return decision
+            return {
+              ...decision,
+              messages: [
+                ...decision.messages,
+                createUserMessage({
+                  content: [{ type: 'text', text: 'Time sampled while preparing turn' }],
+                  source: {
+                    kind: 'time-context',
+                    form: 'snapshot',
+                    sections: [{ name: 'time-context', text: 'Time sampled' }],
+                  } as never,
+                }),
+              ],
+            }
+          },
+          { prepend: true },
+        )
+      }
+
+      return ctx
+    }
+
+    let sid = ''
+    // Boot 1: create room and complete Turn 1 cleanly
+    const ctx1 = await boot(false)
+    try {
+      await ctx1.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        initialPersonaContent: 'You are Alpha.',
+        primaryModel: { provider: 'mock', model: 'alpha-m' },
+      })
+      await ctx1.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        initialPersonaContent: 'You are Beta.',
+        primaryModel: { provider: 'mock', model: 'beta-m' },
+      })
+      const room = await ctx1.apsisGroupChat.createGroupSession({
+        title: 'Time-Context Guard Room',
+        memberAgentIds: ['alpha', 'beta'],
+        routingMode: 'mention_only',
+      })
+      sid = room.sessionId
+      const t1 = await ctx1.apsisGroupChat.sendGroupMessage(sid, '@alpha Hello turn 1')
+      expect(t1.spokenAgentIds).toEqual(['alpha'])
+    } finally {
+      await ctx1.fiber.dispose()
+    }
+
+    // Boot 2: resume room NATIVELY as `ReactLoopAgent` with outer `time-context` middleware active
+    const ctx2 = await boot(true)
+    try {
+      const resumed = await ctx2.agents.resume({
+        resumeSessionId: sid as SessionId,
+        agentOptions: { provider: 'mock', model: 'alpha-m' },
+      })
+      try {
+        // Turn 2: mention_only with NO @mention (0 speakers — exact trigger of the prod vanishing-room bug!)
+        const t2 = await ctx2.apsisGroupChat.sendGroupMessage(sid, 'No mention here!')
+        expect(t2.spokenAgentIds).toEqual([])
+
+        // Turn 3: mention_only WITH @alpha (1 speaker)
+        const t3 = await ctx2.apsisGroupChat.sendGroupMessage(sid, '@alpha Still alive?')
+        expect(t3.spokenAgentIds).toEqual(['alpha'])
+
+        const events = resumed.agent.session.snapshotEvents()
+        expect(events.some(e => e.type === 'system/message')).toBe(false)
+        expect(
+          events.some(
+            e =>
+              e.type === 'user/message' &&
+              (e.data.source as { kind?: string } | undefined)?.kind === 'time-context',
+          ),
+        ).toBe(false)
+        expect(groupAlphaLlmCalls).toBe(2)
+        expect(nativeSingleChatLlmCalls).toBe(0)
+      } finally {
+        await resumed.dispose()
+      }
+    } finally {
+      await ctx2.fiber.dispose()
+    }
+
+    // Boot 3: fresh restart MUST pass full DSH V4 `JsonlPersistence` validation and re-index the room!
+    const ctx3 = await boot(true)
+    try {
+      await ctx3.apsisGroupChat.refreshPersistedGroups()
+      const snap = ctx3.apsisGroupChat.getSnapshot()
+      expect(snap.indexReady).toBe(true)
+      const indexed = snap.groups.find(g => g.sessionId === sid)
+      expect(indexed).toBeDefined()
+      expect(indexed?.title).toBe('Time-Context Guard Room')
+    } finally {
+      await ctx3.fiber.dispose()
+    }
+  })
 })

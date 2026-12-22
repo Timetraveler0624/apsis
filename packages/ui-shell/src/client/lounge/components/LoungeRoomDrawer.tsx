@@ -15,7 +15,6 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import type { ShellTranslate } from '../../i18n.js'
-import { MemoryTextarea } from '../../memory-page/components/MemoryPageShared.js'
 import {
   SettingsInput,
   SettingsSelect,
@@ -74,7 +73,38 @@ const MISSING_PERSONA_SENTINEL = '__apsis_missing_persona__'
 const TOPIC_AUTOSAVE_DEBOUNCE_MS = 650
 const SAVED_BADGE_DURATION_MS = 1600
 const DRAG_THRESHOLD_PX = 6
+const SCENARIO_INLINE_MIN_HEIGHT_PX = 76
+const SCENARIO_INLINE_MAX_HEIGHT_PX = 320
+const SCENARIO_MODAL_MIN_HEIGHT_PX = 280
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+function syncAutoGrowTextareaHeight(
+  el: HTMLTextAreaElement | null,
+  fallbackMinPx: number,
+  fallbackMaxPx: number,
+): void {
+  if (!el) return
+  let minPx = fallbackMinPx
+  let maxPx = fallbackMaxPx
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const computed = window.getComputedStyle(el)
+    const parsedMin = Number.parseFloat(computed.minHeight)
+    const parsedMax = Number.parseFloat(computed.maxHeight)
+    if (Number.isFinite(parsedMin) && parsedMin > 0) minPx = parsedMin
+    if (Number.isFinite(parsedMax) && parsedMax > 0) maxPx = parsedMax
+  }
+  el.style.height = 'auto'
+  const measured = el.scrollHeight
+  if (!Number.isFinite(measured) || measured <= 0) {
+    el.style.height = ''
+    el.style.overflowY = ''
+    return
+  }
+  const clamped = Math.min(Math.max(measured, minPx), maxPx)
+  // apsis-token-allow: dynamic auto-grow height measured from textarea scrollHeight
+  el.style.height = `${String(Math.ceil(clamped))}px`
+  el.style.overflowY = measured > maxPx ? 'auto' : 'hidden'
+}
 
 interface DrawerAnchorRect {
   readonly top: number
@@ -95,12 +125,13 @@ interface RosterDragState {
 
 interface FieldTracker<T> {
   rev: number
+  localRev: number
   inFlight: number
   lastQueued: T | null
 }
 
 function createFieldTracker<T>(): FieldTracker<T> {
-  return { rev: 0, inFlight: 0, lastQueued: null }
+  return { rev: 0, localRev: 0, inFlight: 0, lastQueued: null }
 }
 
 function renderRoutingModeIcon(mode: LoungeRoutingMode): ReactNode {
@@ -195,19 +226,39 @@ export function LoungeRoomDrawer({
   const [title, setTitle] = useState(room.title)
   const [topic, setTopic] = useState(room.topic)
   const [scenarioExpanded, setScenarioExpanded] = useState(false)
+  const [scenarioModalOpen, setScenarioModalOpen] = useState(false)
   const [memberIds, setMemberIds] = useState<readonly string[]>(() => [...room.memberAgentIds])
   const [routingMode, setRoutingMode] = useState<LoungeRoutingMode>(room.routingMode)
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>(initialPersonaValue)
   const [justSaved, setJustSaved] = useState(false)
+  const [topicSaveError, setTopicSaveError] = useState(false)
   const [dragState, setDragState] = useState<RosterDragState | null>(null)
   const [anchorRect, setAnchorRect] = useState<DrawerAnchorRect | null>(null)
   const [portalTheme, setPortalTheme] = useState<string>(() => resolveActiveApsisTheme(null))
 
   const panelRef = useRef<HTMLElement | null>(null)
+  const inlineScenarioRef = useRef<HTMLTextAreaElement | null>(null)
+  const modalCardRef = useRef<HTMLDivElement | null>(null)
+  const modalScenarioRef = useRef<HTMLTextAreaElement | null>(null)
+  const modalTriggerBtnRef = useRef<HTMLButtonElement | null>(null)
   const rosterRowRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const routingBtnRefs = useRef<Map<LoungeRoutingMode, HTMLButtonElement>>(new Map())
+
+  const titleId = useId()
+  const nameInputId = useId()
+  const topicInputId = useId()
+  const scenarioModalTitleId = useId()
+  const scenarioModalInputId = useId()
+  const routingGroupId = useId()
+  const userPersonaSelectId = useId()
+  const addSelectId = useId()
   const mountedRef = useRef(true)
   const topicDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const topicComposingRef = useRef(false)
+  const scenarioExpandedRef = useRef(scenarioExpanded)
+  scenarioExpandedRef.current = scenarioExpanded
+  const scenarioModalOpenRef = useRef(scenarioModalOpen)
+  scenarioModalOpenRef.current = scenarioModalOpen
   const savedBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const titleRef = useRef(title)
   titleRef.current = title
@@ -265,6 +316,16 @@ export function LoungeRoomDrawer({
     }
   }, [])
 
+  const clearSavedBadge = useCallback(() => {
+    if (savedBadgeTimerRef.current !== null) {
+      clearTimeout(savedBadgeTimerRef.current)
+      savedBadgeTimerRef.current = null
+    }
+    if (mountedRef.current) {
+      setJustSaved(false)
+    }
+  }, [])
+
   const flashSavedBadge = useCallback(() => {
     if (!mountedRef.current) return
     setJustSaved(true)
@@ -292,8 +353,10 @@ export function LoungeRoomDrawer({
         tracker.inFlight > 0 && tracker.lastQueued !== null ? tracker.lastQueued : serverCanonical
       if (nextCanonical === baseline) return
 
+      clearSavedBadge()
       const targetSessionId = roomRef.current.sessionId
       const myRev = ++tracker.rev
+      const capturedLocalRev = tracker.localRev
       tracker.inFlight += 1
       tracker.lastQueued = nextCanonical
 
@@ -307,8 +370,12 @@ export function LoungeRoomDrawer({
             tracker.lastQueued = null
           }
           if (!mountedRef.current || roomRef.current.sessionId !== targetSessionId) return
-          flashSavedBadge()
-          if (tracker.inFlight === 0 && tracker.rev === myRev) {
+          if (
+            tracker.inFlight === 0 &&
+            tracker.rev === myRev &&
+            tracker.localRev === capturedLocalRev
+          ) {
+            flashSavedBadge()
             onSettledSuccess?.()
           }
         })
@@ -318,12 +385,13 @@ export function LoungeRoomDrawer({
             tracker.lastQueued = null
           }
           if (!mountedRef.current || roomRef.current.sessionId !== targetSessionId) return
-          if (tracker.rev === myRev) {
+          clearSavedBadge()
+          if (tracker.rev === myRev && tracker.localRev === capturedLocalRev) {
             onRollback()
           }
         })
     },
-    [onSave, flashSavedBadge],
+    [onSave, clearSavedBadge, flashSavedBadge],
   )
 
   const commitTitleIfChanged = useCallback(
@@ -339,14 +407,21 @@ export function LoungeRoomDrawer({
           setTitle(roomRef.current.title)
         },
         () => {
-          if (titleRef.current.trim() === next && roomRef.current.title !== titleRef.current) {
+          const isEditingTitle =
+            typeof document !== 'undefined' &&
+            (document.activeElement as HTMLElement | null)?.id === nameInputId
+          if (
+            !isEditingTitle &&
+            titleRef.current.trim() === next &&
+            roomRef.current.title !== titleRef.current
+          ) {
             titleRef.current = roomRef.current.title
             setTitle(roomRef.current.title)
           }
         },
       )
     },
-    [persistTrackedField],
+    [persistTrackedField, nameInputId],
   )
 
   const clearTopicDebounce = useCallback(() => {
@@ -360,17 +435,39 @@ export function LoungeRoomDrawer({
     (rawTopic?: string) => {
       clearTopicDebounce()
       const next = (rawTopic ?? topicRef.current).trim()
+      const tracker = fieldTrackersRef.current.topic
+      const serverCanonical = roomRef.current.topic.trim()
+      const baseline =
+        tracker.inFlight > 0 && tracker.lastQueued !== null ? tracker.lastQueued : serverCanonical
+      if (next === baseline) {
+        if (next === serverCanonical) {
+          setTopicSaveError(false)
+        }
+        return
+      }
+      setTopicSaveError(false)
       persistTrackedField(
-        fieldTrackersRef.current.topic,
+        tracker,
         next,
-        roomRef.current.topic.trim(),
+        serverCanonical,
         { topic: next },
         () => {
-          topicRef.current = roomRef.current.topic
-          setTopic(roomRef.current.topic)
+          // Preserve the user's long scenario draft on transient failure instead of wiping it.
+          setTopicSaveError(true)
         },
         () => {
-          if (topicRef.current.trim() === next && roomRef.current.topic !== topicRef.current) {
+          setTopicSaveError(false)
+          const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+          const isEditingScenario =
+            scenarioExpandedRef.current ||
+            scenarioModalOpenRef.current ||
+            (activeEl !== null &&
+              (activeEl === inlineScenarioRef.current || activeEl === modalScenarioRef.current))
+          if (
+            !isEditingScenario &&
+            topicRef.current.trim() === next &&
+            roomRef.current.topic !== topicRef.current
+          ) {
             topicRef.current = roomRef.current.topic
             setTopic(roomRef.current.topic)
           }
@@ -410,7 +507,10 @@ export function LoungeRoomDrawer({
   const prevOpenRef = useRef(open)
   useEffect(() => {
     if (prevOpenRef.current && !open) {
+      topicComposingRef.current = false
+      scenarioModalOpenRef.current = false
       flushPendingTextEditsRef.current()
+      setScenarioModalOpen(false)
     }
     prevOpenRef.current = open
   }, [open])
@@ -469,13 +569,6 @@ export function LoungeRoomDrawer({
     }
   }, [open, embeddedInRightbar, anchorRef, computeAnchorRect])
 
-  const titleId = useId()
-  const nameInputId = useId()
-  const topicInputId = useId()
-  const routingGroupId = useId()
-  const userPersonaSelectId = useId()
-  const addSelectId = useId()
-
   // Sync incoming server updates field-by-field while preserving active local text edits and in-flight optimistic states.
   const nextMemberKey = room.memberAgentIds.join(',')
   useEffect(() => {
@@ -495,7 +588,13 @@ export function LoungeRoomDrawer({
       titleRef.current = room.title
       setTopic(room.topic)
       topicRef.current = room.topic
+      topicComposingRef.current = false
+      setTopicSaveError(false)
+      clearSavedBadge()
+      scenarioExpandedRef.current = false
       setScenarioExpanded(false)
+      scenarioModalOpenRef.current = false
+      setScenarioModalOpen(false)
       const nextIds = [...room.memberAgentIds]
       memberIdsRef.current = nextIds
       setMemberIds(nextIds)
@@ -557,6 +656,7 @@ export function LoungeRoomDrawer({
     room.routingMode,
     initialPersonaValue,
     clearTopicDebounce,
+    clearSavedBadge,
   ])
 
   const requestClose = useCallback(() => {
@@ -570,7 +670,7 @@ export function LoungeRoomDrawer({
   // Standalone (non-Rightbar) Escape listener.
   // When `embeddedInRightbar` is true, the shell host owns the single global Escape listener.
   useEffect(() => {
-    if (!open || embeddedInRightbar || hasTopModalOpen) return
+    if (!open || embeddedInRightbar || hasTopModalOpen || scenarioModalOpen) return
     const handleKeyDown = (event: KeyboardEvent): void => {
       const kev = event as KeyboardEvent & { readonly keyCode?: number }
       if (kev.isComposing || kev.keyCode === 229) return
@@ -590,30 +690,7 @@ export function LoungeRoomDrawer({
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
     }
-  }, [open, embeddedInRightbar, hasTopModalOpen])
-
-  // Standalone (non-Rightbar) click-outside-anywhere dismissal.
-  useEffect(() => {
-    if (!open || embeddedInRightbar || hasTopModalOpen || typeof document === 'undefined') return
-    const onPointerDown = (event: PointerEvent): void => {
-      const target = event.target as HTMLElement | null
-      if (!target) return
-      if (panelRef.current?.contains(target)) return
-      if (
-        typeof target.closest === 'function' &&
-        target.closest(
-          '[data-apsis-lounge-settings-trigger="true"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="tooltip"], [data-apsis-drawer-menu="true"]',
-        )
-      ) {
-        return
-      }
-      requestCloseRef.current()
-    }
-    document.addEventListener('pointerdown', onPointerDown, true)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true)
-    }
-  }, [open, embeddedInRightbar, hasTopModalOpen])
+  }, [open, embeddedInRightbar, hasTopModalOpen, scenarioModalOpen])
 
   const profileById = useMemo(() => {
     const map = new Map<string, LoungeMember>()
@@ -924,10 +1001,8 @@ export function LoungeRoomDrawer({
     [persistTrackedField],
   )
 
-  const handleTopicChange = useCallback(
+  const scheduleTopicAutosave = useCallback(
     (nextValue: string) => {
-      topicRef.current = nextValue
-      setTopic(nextValue)
       clearTopicDebounce()
       topicDebounceRef.current = setTimeout(() => {
         topicDebounceRef.current = null
@@ -937,13 +1012,54 @@ export function LoungeRoomDrawer({
     [clearTopicDebounce, commitTopicIfChanged],
   )
 
+  const handleTopicChange = useCallback(
+    (nextValue: string, isComposing = false) => {
+      fieldTrackersRef.current.topic.localRev += 1
+      topicRef.current = nextValue
+      setTopic(nextValue)
+      clearSavedBadge()
+      setTopicSaveError(false)
+      clearTopicDebounce()
+      if (topicComposingRef.current || isComposing) return
+      scheduleTopicAutosave(nextValue)
+    },
+    [clearSavedBadge, clearTopicDebounce, scheduleTopicAutosave],
+  )
+
+  const handleTopicCompositionStart = useCallback(() => {
+    topicComposingRef.current = true
+    clearTopicDebounce()
+  }, [clearTopicDebounce])
+
+  const handleTopicCompositionEnd = useCallback(
+    (nextValue: string) => {
+      topicComposingRef.current = false
+      fieldTrackersRef.current.topic.localRev += 1
+      topicRef.current = nextValue
+      setTopic(nextValue)
+      clearSavedBadge()
+      setTopicSaveError(false)
+      scheduleTopicAutosave(nextValue)
+    },
+    [clearSavedBadge, scheduleTopicAutosave],
+  )
+
+  const handleTopicBlur = useCallback(() => {
+    topicComposingRef.current = false
+    commitTopicIfChanged()
+  }, [commitTopicIfChanged])
+
   const handleExpandScenario = useCallback(() => {
+    scenarioExpandedRef.current = true
     setScenarioExpanded(true)
     const focusTextarea = () => {
-      const el = panelRef.current?.querySelector<HTMLTextAreaElement>(
-        '[data-testid="lounge-drawer-topic-input"]',
-      )
+      const el =
+        inlineScenarioRef.current ??
+        panelRef.current?.querySelector<HTMLTextAreaElement>(
+          '[data-testid="lounge-drawer-topic-input"]',
+        )
       if (!el) return
+      syncAutoGrowTextareaHeight(el, SCENARIO_INLINE_MIN_HEIGHT_PX, SCENARIO_INLINE_MAX_HEIGHT_PX)
       el.focus()
       if (typeof el.setSelectionRange === 'function') {
         const len = el.value.length
@@ -958,9 +1074,125 @@ export function LoungeRoomDrawer({
   }, [])
 
   const handleCollapseScenario = useCallback(() => {
+    topicComposingRef.current = false
+    scenarioExpandedRef.current = false
     commitTopicIfChanged()
     setScenarioExpanded(false)
   }, [commitTopicIfChanged])
+
+  const handleOpenScenarioModal = useCallback(() => {
+    scenarioModalOpenRef.current = true
+    setScenarioModalOpen(true)
+    const focusModalTextarea = () => {
+      const el = modalScenarioRef.current
+      if (!el) return
+      const modalMaxPx =
+        typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+          ? Math.round(window.innerHeight * 0.62)
+          : 520
+      syncAutoGrowTextareaHeight(el, SCENARIO_MODAL_MIN_HEIGHT_PX, modalMaxPx)
+      el.focus()
+      if (typeof el.setSelectionRange === 'function') {
+        const len = el.value.length
+        el.setSelectionRange(len, len)
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(focusModalTextarea)
+    } else {
+      focusModalTextarea()
+    }
+  }, [])
+
+  const handleCloseScenarioModal = useCallback(() => {
+    topicComposingRef.current = false
+    scenarioModalOpenRef.current = false
+    commitTopicIfChanged()
+    setScenarioModalOpen(false)
+    const restoreFocus = () => {
+      modalTriggerBtnRef.current?.focus()
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(restoreFocus)
+    } else {
+      restoreFocus()
+    }
+  }, [commitTopicIfChanged])
+
+  // Auto-grow inline scenario textarea to fit content up to comfortable cap (and reflow on Rightbar width drag).
+  useIsomorphicLayoutEffect(() => {
+    if (!open || !scenarioExpanded) return
+    const el = inlineScenarioRef.current
+    if (!el) return
+    const sync = (): void => {
+      syncAutoGrowTextareaHeight(el, SCENARIO_INLINE_MIN_HEIGHT_PX, SCENARIO_INLINE_MAX_HEIGHT_PX)
+    }
+    sync()
+    if (typeof ResizeObserver !== 'function') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+    }
+  }, [open, scenarioExpanded, topic])
+
+  // Auto-grow floating scenario modal textarea and handle Escape-to-close cleanly.
+  useIsomorphicLayoutEffect(() => {
+    if (!open || !scenarioModalOpen) return
+    const el = modalScenarioRef.current
+    if (!el) return
+    const sync = (): void => {
+      const modalMaxPx =
+        typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+          ? Math.round(window.innerHeight * 0.62)
+          : 520
+      syncAutoGrowTextareaHeight(el, SCENARIO_MODAL_MIN_HEIGHT_PX, modalMaxPx)
+    }
+    sync()
+    window.addEventListener('resize', sync)
+    return () => {
+      window.removeEventListener('resize', sync)
+    }
+  }, [open, scenarioModalOpen, topic])
+
+  useEffect(() => {
+    if (!open || !scenarioModalOpen || typeof window === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const kev = event as KeyboardEvent & { readonly keyCode?: number }
+      if (kev.isComposing || kev.keyCode === 229) return
+      if (event.key === 'Escape') {
+        if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
+        event.preventDefault()
+        event.stopPropagation()
+        handleCloseScenarioModal()
+        return
+      }
+      if (event.key === 'Tab') {
+        const card = modalCardRef.current
+        if (!card) return
+        const focusables = Array.from(
+          card.querySelectorAll<HTMLElement>('button, textarea, input, [tabindex]'),
+        ).filter(el => !el.hasAttribute('disabled') && el.getAttribute('tabindex') !== '-1')
+        if (focusables.length === 0) return
+        const first = focusables[0]!
+        const last = focusables[focusables.length - 1]!
+        const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+        if (event.shiftKey) {
+          if (!active || !card.contains(active) || active === first) {
+            event.preventDefault()
+            last.focus()
+          }
+        } else if (!active || !card.contains(active) || active === last) {
+          event.preventDefault()
+          first.focus()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [open, scenarioModalOpen, handleCloseScenarioModal])
 
   const handleTitleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -1007,7 +1239,7 @@ export function LoungeRoomDrawer({
       : t('lounge.stream.youLabel')
 
   const resolvedPortalTheme = open
-    ? resolveActiveApsisTheme(anchorRef?.current ?? null) || portalTheme
+    ? resolveActiveApsisTheme(panelRef.current ?? anchorRef?.current ?? null) || portalTheme
     : portalTheme
   const canPortal = typeof document !== 'undefined' && Boolean(document.body)
 
@@ -1060,11 +1292,55 @@ export function LoungeRoomDrawer({
         <h3 id={titleId} className={css.drawerTitle}>
           {t('lounge.drawer.title')}
         </h3>
-        {statusText && (
-          <span className={css.saveStatus} role="status" data-testid="lounge-drawer-save-status">
-            {statusText}
-          </span>
-        )}
+        <div className={css.drawerHeaderActions}>
+          {saving || savingHideHuman ? (
+            <span className={css.saveStatus} role="status" data-testid="lounge-drawer-save-status">
+              {t('lounge.common.saving')}
+            </span>
+          ) : topicSaveError ? (
+            <span
+              className={css.saveStatusErrorWrap}
+              role="alert"
+              data-testid="lounge-drawer-save-error"
+            >
+              <span className={css.saveStatusError}>{t('lounge.drawer.saveFailedNotice')}</span>
+              <button
+                type="button"
+                className={css.saveRetryBtn}
+                data-testid="lounge-drawer-topic-retry"
+                onClick={() => commitTopicIfChanged()}
+              >
+                {t('lounge.drawer.retrySave')}
+              </button>
+            </span>
+          ) : statusText ? (
+            <span className={css.saveStatus} role="status" data-testid="lounge-drawer-save-status">
+              {statusText}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className={css.closeBtn}
+            aria-label={t('lounge.drawer.close')}
+            title={t('lounge.drawer.close')}
+            data-testid="lounge-drawer-close-btn"
+            onClick={requestClose}
+          >
+            <svg
+              className={css.closeIconSvg}
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
       </header>
 
       <div className={css.drawerBody}>
@@ -1082,8 +1358,10 @@ export function LoungeRoomDrawer({
               placeholder={t('lounge.common.untitledRoom')}
               data-testid="lounge-drawer-title-input"
               onChange={event => {
+                fieldTrackersRef.current.title.localRev += 1
                 titleRef.current = event.target.value
                 setTitle(event.target.value)
+                clearSavedBadge()
               }}
               onBlur={() => commitTitleIfChanged()}
               onKeyDown={handleTitleKeyDown}
@@ -1096,26 +1374,61 @@ export function LoungeRoomDrawer({
                 {t('lounge.drawer.topicLabel')}
               </label>
               {scenarioExpanded && (
-                <button
-                  type="button"
-                  className={css.scenarioCollapseBtn}
-                  data-testid="lounge-drawer-scenario-collapse"
-                  onClick={handleCollapseScenario}
-                >
-                  {t('lounge.drawer.topicCollapse')}
-                </button>
+                <div className={css.scenarioHeaderActions}>
+                  <button
+                    ref={modalTriggerBtnRef}
+                    type="button"
+                    className={css.scenarioActionBtn}
+                    title={t('lounge.drawer.topicExpandModalTitle')}
+                    aria-label={t('lounge.drawer.topicExpandModalTitle')}
+                    data-testid="lounge-drawer-scenario-modal-open"
+                    onClick={handleOpenScenarioModal}
+                  >
+                    <svg
+                      className={css.scenarioActionIcon}
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M15 3h6v6" />
+                      <path d="M9 21H3v-6" />
+                      <path d="m21 3-7 7" />
+                      <path d="m3 21 7-7" />
+                    </svg>
+                    <span>{t('lounge.drawer.topicExpandModal')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={css.scenarioActionBtn}
+                    data-testid="lounge-drawer-scenario-collapse"
+                    onClick={handleCollapseScenario}
+                  >
+                    {t('lounge.drawer.topicCollapse')}
+                  </button>
+                </div>
               )}
             </div>
 
             {scenarioExpanded ? (
-              <MemoryTextarea
+              <textarea
+                ref={inlineScenarioRef}
                 id={topicInputId}
-                rows={5}
+                rows={3}
+                className={css.scenarioTextarea}
                 value={topic}
                 placeholder={t('lounge.drawer.topicEmpty')}
                 data-testid="lounge-drawer-topic-input"
-                onChange={event => handleTopicChange(event.target.value)}
-                onBlur={() => commitTopicIfChanged()}
+                onChange={event => {
+                  const nativeEv = event.nativeEvent as Event & { readonly isComposing?: boolean }
+                  handleTopicChange(event.target.value, Boolean(nativeEv?.isComposing))
+                }}
+                onCompositionStart={handleTopicCompositionStart}
+                onCompositionEnd={event => handleTopicCompositionEnd(event.currentTarget.value)}
+                onBlur={handleTopicBlur}
               />
             ) : (
               <button
@@ -1406,8 +1719,130 @@ export function LoungeRoomDrawer({
     </aside>
   )
 
+  const scenarioModalNode = scenarioModalOpen ? (
+    <div
+      className={css.scenarioModalBackdrop}
+      data-apsis-theme={resolvedPortalTheme}
+      data-apsis-lounge-portal={canPortal ? 'true' : undefined}
+      data-testid="lounge-scenario-modal-backdrop"
+      onMouseDown={event => {
+        if (event.target === event.currentTarget) {
+          handleCloseScenarioModal()
+        }
+      }}
+    >
+      <div
+        ref={modalCardRef}
+        className={css.scenarioModalCard}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={scenarioModalTitleId}
+        data-testid="lounge-scenario-modal"
+      >
+        <header className={css.scenarioModalHeader}>
+          <div className={css.scenarioModalTitleBlock}>
+            <div className={css.scenarioModalTitleRow}>
+              <h3 id={scenarioModalTitleId} className={css.scenarioModalTitle}>
+                {t('lounge.drawer.topicLabel')}
+              </h3>
+              <span className={css.scenarioCharCount} data-testid="lounge-scenario-modal-count">
+                {t('lounge.drawer.topicCharCount', { count: topic.length })}
+              </span>
+            </div>
+            <p className={css.scenarioModalHint}>{t('lounge.drawer.topicModalHint')}</p>
+          </div>
+          <div className={css.drawerHeaderActions}>
+            {saving ? (
+              <span
+                className={css.saveStatus}
+                role="status"
+                data-testid="lounge-scenario-modal-save-status"
+              >
+                {t('lounge.common.saving')}
+              </span>
+            ) : topicSaveError ? (
+              <span
+                className={css.saveStatusErrorWrap}
+                role="alert"
+                data-testid="lounge-scenario-modal-save-error"
+              >
+                <span className={css.saveStatusError}>{t('lounge.drawer.saveFailedNotice')}</span>
+                <button
+                  type="button"
+                  className={css.saveRetryBtn}
+                  data-testid="lounge-scenario-modal-retry"
+                  onClick={() => commitTopicIfChanged()}
+                >
+                  {t('lounge.drawer.retrySave')}
+                </button>
+              </span>
+            ) : statusText ? (
+              <span
+                className={css.saveStatus}
+                role="status"
+                data-testid="lounge-scenario-modal-save-status"
+              >
+                {statusText}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className={css.closeBtn}
+              aria-label={t('lounge.common.close')}
+              title={t('lounge.common.close')}
+              data-testid="lounge-scenario-modal-close"
+              onClick={handleCloseScenarioModal}
+            >
+              <svg
+                className={css.closeIconSvg}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
+        </header>
+
+        <textarea
+          ref={modalScenarioRef}
+          id={scenarioModalInputId}
+          aria-labelledby={scenarioModalTitleId}
+          className={css.scenarioModalTextarea}
+          value={topic}
+          placeholder={t('lounge.drawer.topicEmpty')}
+          data-testid="lounge-scenario-modal-textarea"
+          onChange={event => {
+            const nativeEv = event.nativeEvent as Event & { readonly isComposing?: boolean }
+            handleTopicChange(event.target.value, Boolean(nativeEv?.isComposing))
+          }}
+          onCompositionStart={handleTopicCompositionStart}
+          onCompositionEnd={event => handleTopicCompositionEnd(event.currentTarget.value)}
+          onBlur={handleTopicBlur}
+        />
+      </div>
+    </div>
+  ) : null
+
+  const scenarioModalPortal = scenarioModalNode
+    ? canPortal
+      ? createPortal(scenarioModalNode, document.body)
+      : scenarioModalNode
+    : null
+
   if (embeddedInRightbar) {
-    return drawerPanel
+    return (
+      <>
+        {drawerPanel}
+        {scenarioModalPortal}
+      </>
+    )
   }
 
   const drawerTree = (
@@ -1424,5 +1859,10 @@ export function LoungeRoomDrawer({
     </>
   )
 
-  return canPortal ? createPortal(drawerTree, document.body) : drawerTree
+  return (
+    <>
+      {canPortal ? createPortal(drawerTree, document.body) : drawerTree}
+      {scenarioModalPortal}
+    </>
+  )
 }

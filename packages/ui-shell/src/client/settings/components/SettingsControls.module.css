@@ -1037,30 +1037,44 @@
     background: var(--apsis-progress-fill-danger);
   }
 
-  /* ── Keyboard keycaps ── */
+  /* ── Keyboard shortcuts (borderless monospace combo, clearly distinct from bordered action buttons) ── */
   .kbdGroup {
     display: inline-flex;
     align-items: center;
     gap: var(--apsis-space-1);
     flex-wrap: wrap;
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+  }
+
+  .kbdGroupSequence {
+    gap: var(--apsis-space-2);
   }
 
   .kbd {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    min-width: var(--apsis-kbd-min-w);
-    height: var(--apsis-kbd-h);
-    padding: var(--apsis-kbd-pad);
-    border-radius: var(--apsis-kbd-radius);
-    background: var(--apsis-kbd-fill);
-    box-shadow: var(--apsis-kbd-ring);
+    padding: 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
     color: var(--apsis-text);
-    font-family: var(--apsis-font-mono);
-    font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-regular);
-    line-height: 1;
-    box-sizing: border-box;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    line-height: inherit;
+  }
+
+  .kbdSep {
+    color: var(--apsis-text-faint);
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    line-height: inherit;
+    user-select: none;
   }
 
   .kbdEmpty {

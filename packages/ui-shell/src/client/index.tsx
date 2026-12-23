@@ -2448,8 +2448,18 @@ export function apply(ctx: ClientContextLike): void {
             },
     })
 
+    const onSpotlightOpenCapture = (event: Event): void => {
+      const doc = typeof document !== 'undefined' ? document : null
+      if (doc?.documentElement?.getAttribute?.('data-apsis-shortcut-recording') === 'true') {
+        event.preventDefault()
+        event.stopPropagation()
+        event.stopImmediatePropagation?.()
+      }
+    }
+
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onCaptureKeyDown, true)
+      window.addEventListener('dsh:spotlight:open', onSpotlightOpenCapture, true)
     }
 
     // Batch 2/3 (v0.3): Unified Window-Sill Hero HOC, Right Wing Accordion & Prism Composer/Reading Slots
@@ -2720,6 +2730,7 @@ export function apply(ctx: ClientContextLike): void {
       disposeHeroFrame()
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onCaptureKeyDown, true)
+        window.removeEventListener('dsh:spotlight:open', onSpotlightOpenCapture, true)
       }
       disposeSettingsShortcut()
       disposeShortcut()

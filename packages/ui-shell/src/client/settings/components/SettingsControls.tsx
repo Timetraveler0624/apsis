@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
@@ -9,6 +10,7 @@ import {
   type InputHTMLAttributes,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type Ref,
   type SelectHTMLAttributes,
   type SyntheticEvent,
 } from 'react'
@@ -385,11 +387,17 @@ export function SettingsButton({
 export interface SettingsInputProps
   extends Omit<InputHTMLAttributes<HTMLInputElement>, 'className'> {
   readonly mono?: boolean
+  readonly inputRef?: Ref<HTMLInputElement>
   readonly className?: string
 }
 
-export function SettingsInput({ mono = false, className, ...rest }: SettingsInputProps): ReactNode {
-  return <input className={cx(css.input, mono && css.inputMono, className)} {...rest} />
+export function SettingsInput({
+  mono = false,
+  inputRef,
+  className,
+  ...rest
+}: SettingsInputProps): ReactNode {
+  return <input ref={inputRef} className={cx(css.input, mono && css.inputMono, className)} {...rest} />
 }
 
 export interface SettingsCheckboxProps {
@@ -970,22 +978,120 @@ export function SettingsProgressBar({
   )
 }
 
+export type SettingsKbdMode = 'auto' | 'combo' | 'or' | 'sequence'
+
 export interface SettingsKbdProps {
   readonly keys: readonly string[]
+  readonly mode?: SettingsKbdMode
   readonly emptyLabel?: string
+  readonly ariaLabel?: string
   readonly className?: string
 }
 
-export function SettingsKbd({ keys, emptyLabel, className }: SettingsKbdProps): ReactNode {
-  if (keys.length === 0) {
+const ARROW_ALTERNATIVE_KEYS = new Set(['↑', '↓', '←', '→'])
+
+function extractKbdParts(
+  keys: readonly string[],
+  explicitMode: SettingsKbdMode = 'auto',
+): { readonly tokens: readonly string[]; readonly resolvedMode: 'combo' | 'or' | 'sequence' } {
+  const nonEmpty: string[] = []
+  for (const raw of keys) {
+    const token = raw.trim()
+    if (token) nonEmpty.push(token)
+  }
+
+  let sawPlusSep = false
+  let sawSlashSep = false
+  const tokens: string[] = []
+  let expectingKey = true
+
+  for (let i = 0; i < nonEmpty.length; i += 1) {
+    const token = nonEmpty[i]!
+    const hasNext = i < nonEmpty.length - 1
+    if (token === '+' && !expectingKey && hasNext) {
+      sawPlusSep = true
+      expectingKey = true
+      continue
+    }
+    if (
+      token === '/' &&
+      !expectingKey &&
+      hasNext &&
+      (explicitMode === 'or' || explicitMode === 'auto')
+    ) {
+      sawSlashSep = true
+      expectingKey = true
+      continue
+    }
+    tokens.push(token)
+    expectingKey = false
+  }
+
+  if (explicitMode !== 'auto') {
+    return { tokens, resolvedMode: explicitMode }
+  }
+  if (tokens.length <= 1) {
+    return { tokens, resolvedMode: 'combo' }
+  }
+  if (sawSlashSep && !sawPlusSep) {
+    return { tokens, resolvedMode: 'or' }
+  }
+  if (sawPlusSep) {
+    return { tokens, resolvedMode: 'combo' }
+  }
+  if (tokens.every(tok => tok === tokens[0])) {
+    return { tokens, resolvedMode: 'sequence' }
+  }
+  if (tokens.every(tok => ARROW_ALTERNATIVE_KEYS.has(tok))) {
+    return { tokens, resolvedMode: 'or' }
+  }
+  return { tokens, resolvedMode: 'combo' }
+}
+
+export function SettingsKbd({
+  keys,
+  mode = 'auto',
+  emptyLabel,
+  ariaLabel,
+  className,
+}: SettingsKbdProps): ReactNode {
+  const { tokens, resolvedMode } = extractKbdParts(keys, mode)
+  if (tokens.length === 0) {
     return emptyLabel ? <span className={css.kbdEmpty}>{emptyLabel}</span> : null
   }
+  const computedAriaLabel =
+    ariaLabel ??
+    (resolvedMode === 'or'
+      ? tokens.join(' / ')
+      : resolvedMode === 'sequence'
+        ? tokens.join(' ')
+        : tokens.join(' + '))
+
   return (
-    <span className={cx(css.kbdGroup, className)}>
-      {keys.map((key, idx) => (
-        <kbd key={`${key}-${String(idx)}`} className={css.kbd}>
-          {key}
-        </kbd>
+    <span
+      className={cx(
+        css.kbdGroup,
+        resolvedMode === 'sequence' && css.kbdGroupSequence,
+        className,
+      )}
+      aria-label={computedAriaLabel}
+      data-apsis-kbd-group=""
+      data-apsis-kbd-mode={resolvedMode}
+    >
+      {tokens.map((key, idx) => (
+        <Fragment key={`${key}-${String(idx)}`}>
+          {idx > 0 && resolvedMode === 'combo' && (
+            <span className={css.kbdSep} aria-hidden="true" data-apsis-kbd-sep="+">
+              +
+            </span>
+          )}
+          {idx > 0 && resolvedMode === 'or' && (
+            <span className={css.kbdSep} aria-hidden="true" data-apsis-kbd-sep="/">
+              /
+            </span>
+          )}
+          <kbd className={css.kbd}>{key}</kbd>
+        </Fragment>
       ))}
     </span>
   )

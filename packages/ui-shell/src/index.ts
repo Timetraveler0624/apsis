@@ -189,6 +189,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   let lastSeenVolatile = readWeatherConfigSnapshot(config)
+  const pendingSelfPersists: RealWeatherConfigSnapshot[] = []
   let ssePublisher: (() => void) | undefined
 
   const profileCtx = ctxAny.get('profileContext') as HostProfileContextLike | undefined
@@ -207,11 +208,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (patch.city !== undefined) persistedPatch.realWeatherCity = patch.city
       if (patch.provider !== undefined) persistedPatch.realWeatherProvider = patch.provider
       if (Object.keys(persistedPatch).length === 0) return
-      await settingsSvc.update(entryId, persistedPatch)
-      lastSeenVolatile = {
-        enabled: patch.enabled ?? lastSeenVolatile.enabled,
-        city: patch.city ?? lastSeenVolatile.city,
+      const expectedSnapshot: RealWeatherConfigSnapshot = {
+        enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : lastSeenVolatile.enabled,
+        city: patch.city !== undefined ? patch.city.trim() : lastSeenVolatile.city,
         provider: patch.provider ?? lastSeenVolatile.provider,
+      }
+      pendingSelfPersists.push(expectedSnapshot)
+      try {
+        await settingsSvc.update(entryId, persistedPatch)
+        lastSeenVolatile = expectedSnapshot
+      } finally {
+        const idx = pendingSelfPersists.indexOf(expectedSnapshot)
+        if (idx !== -1) pendingSelfPersists.splice(idx, 1)
       }
     },
     onStateChange: () => {
@@ -222,6 +230,16 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Sync volatile config changes written externally via `configForms`
   ctxAny.on('loader/volatile-update', () => {
     const next = readWeatherConfigSnapshot(config)
+    const isSelfEcho = pendingSelfPersists.some(
+      (snap) =>
+        snap.enabled === next.enabled &&
+        snap.city === next.city &&
+        snap.provider === next.provider,
+    )
+    if (isSelfEcho) {
+      lastSeenVolatile = next
+      return
+    }
     if (
       next.enabled === lastSeenVolatile.enabled &&
       next.city === lastSeenVolatile.city &&

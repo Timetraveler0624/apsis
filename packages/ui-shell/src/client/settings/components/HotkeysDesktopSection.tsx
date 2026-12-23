@@ -2,13 +2,16 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
 import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
 import type {
+  ApsisSettingsAdapter,
   SettingsFixedShortcutRow,
   SettingsShortcutBinding,
   SettingsShortcutModifier,
@@ -30,7 +33,15 @@ import {
   type SettingsSectionProps,
 } from './SettingsControls.js'
 
-const DEFAULT_FALLBACK_HOTKEY = 'Alt+Shift+S'
+const useIsomorphicLayoutEffect =
+  typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+/**
+ * Adapter-scoped memory of the most recently enabled desktop global hotkey so
+ * disabling a custom hotkey, switching to another Settings section, and returning
+ * to click "Enable" still restores that exact hotkey (P2-5) without cross-adapter leakage.
+ */
+const rememberedDesktopHotkeys = new WeakMap<ApsisSettingsAdapter['hotkeys'], string>()
 
 const MODIFIER_ONLY_KEYS = new Set([
   'Control',
@@ -78,6 +89,7 @@ interface KeyLikeEvent {
   readonly metaKey?: boolean
   preventDefault(): void
   stopPropagation(): void
+  stopImmediatePropagation?(): void
 }
 
 function splitAccelerator(accelerator: string | null | undefined): readonly string[] {
@@ -245,6 +257,8 @@ function resolveFixedGroupLabelKey(group: SettingsFixedShortcutRow['group']): Ap
 export function HotkeysDesktopSection({
   adapter,
   t: explicitT,
+  onSaved,
+  onClearSaved,
 }: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
   const state = useSettingsObservable(adapter.hotkeys.state)
@@ -259,11 +273,82 @@ export function HotkeysDesktopSection({
   const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({})
   const [inAppError, setInAppError] = useState<string | null>(null)
 
+  const mountedRef = useRef(true)
+  const savedSeqRef = useRef(0)
+  const targetSeqRef = useRef<Record<string, number>>({})
+  const hotkeysApiRef = useRef(adapter.hotkeys)
+  hotkeysApiRef.current = adapter.hotkeys
+
   const searchId = useId()
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const currentDesktopHotkey = state.desktopHotkey?.hotkey ?? null
+  const defaultDesktopHotkey = state.desktopHotkey ? state.desktopHotkey.defaultHotkey : null
+  const hasDesktopHotkey = Boolean(currentDesktopHotkey)
+  const isDesktopHotkeyDefault = currentDesktopHotkey === defaultDesktopHotkey
+
+  if (currentDesktopHotkey) {
+    rememberedDesktopHotkeys.set(adapter.hotkeys, currentDesktopHotkey)
+  }
+
+  useEffect(() => {
+    if (currentDesktopHotkey) {
+      rememberedDesktopHotkeys.set(adapter.hotkeys, currentDesktopHotkey)
+    }
+  }, [adapter.hotkeys, currentDesktopHotkey])
+
+  const beginAction = useCallback(
+    (target: string): { readonly targetSeq: number; readonly savedSeq: number } => {
+      const targetSeq = (targetSeqRef.current[target] ?? 0) + 1
+      targetSeqRef.current[target] = targetSeq
+      const savedSeq = ++savedSeqRef.current
+      onClearSaved?.()
+      return { targetSeq, savedSeq }
+    },
+    [onClearSaved],
+  )
+
+  const finishSuccess = useCallback(
+    (savedSeq: number): void => {
+      if (!mountedRef.current) return
+      if (savedSeqRef.current === savedSeq) {
+        onSaved?.()
+      }
+    },
+    [onSaved],
+  )
+
+  const failTargetValidation = useCallback(
+    (target?: string): void => {
+      if (target) {
+        targetSeqRef.current[target] = (targetSeqRef.current[target] ?? 0) + 1
+        if (target.startsWith('inapp:')) {
+          targetSeqRef.current['inapp-all'] = (targetSeqRef.current['inapp-all'] ?? 0) + 1
+        }
+      }
+      savedSeqRef.current += 1
+      onClearSaved?.()
+    },
+    [onClearSaved],
+  )
+
+  const isCurrentTarget = useCallback(
+    (target: string, targetSeq: number, hotkeysApi: ApsisSettingsAdapter['hotkeys']): boolean =>
+      mountedRef.current &&
+      hotkeysApiRef.current === hotkeysApi &&
+      targetSeqRef.current[target] === targetSeq,
+    [],
+  )
 
   const isAnyRecording = recordingDesktop || recordingCommandId !== null
 
-  useEffect(() => {
+  useIsomorphicLayoutEffect(() => {
     void adapter.hotkeys.setRecording(isAnyRecording).catch(() => {})
     const docEl = typeof document !== 'undefined' ? document.documentElement : null
     if (docEl) {
@@ -273,7 +358,24 @@ export function HotkeysDesktopSection({
         docEl.removeAttribute('data-apsis-shortcut-recording')
       }
     }
+    const blockSpotlightDuringRecording =
+      isAnyRecording && typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+        ? (event: Event): void => {
+            event.preventDefault()
+            event.stopPropagation()
+            event.stopImmediatePropagation?.()
+            if (typeof CustomEvent === 'function') {
+              window.dispatchEvent(new CustomEvent('dsh:spotlight:close'))
+            }
+          }
+        : null
+    if (blockSpotlightDuringRecording) {
+      window.addEventListener('dsh:spotlight:open', blockSpotlightDuringRecording, true)
+    }
     return () => {
+      if (blockSpotlightDuringRecording && typeof window !== 'undefined') {
+        window.removeEventListener('dsh:spotlight:open', blockSpotlightDuringRecording, true)
+      }
       if (docEl) {
         docEl.removeAttribute('data-apsis-shortcut-recording')
       }
@@ -287,6 +389,7 @@ export function HotkeysDesktopSection({
     (event: KeyLikeEvent): void => {
       event.preventDefault()
       event.stopPropagation()
+      event.stopImmediatePropagation?.()
 
       if (event.key === 'Escape') {
         setRecordingDesktop(false)
@@ -297,6 +400,7 @@ export function HotkeysDesktopSection({
       const formatted = formatEventToElectronAccelerator(event, state.platform)
       if ('error' in formatted) {
         if (formatted.error === 'modifier-only') return
+        failTargetValidation('desktop')
         setDesktopFeedbackError(
           formatted.error === 'need-modifier'
             ? t('settings.hotkeys.desktop.needModifier')
@@ -305,35 +409,58 @@ export function HotkeysDesktopSection({
         return
       }
 
+      const hotkeysApi = adapter.hotkeys
+      const { targetSeq, savedSeq } = beginAction('desktop')
       setRecordingDesktop(false)
       setDesktopFeedbackError(null)
       setDesktopBusy(true)
-      void adapter.hotkeys
+      void hotkeysApi
         .setGlobalHotkey(formatted.accelerator)
         .then(res => {
+          if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
           if (!res.ok) {
+            failTargetValidation()
             setDesktopFeedbackError(res.error ?? t('settings.common.errorPrefix'))
+            return
           }
+          rememberedDesktopHotkeys.set(hotkeysApi, res.hotkey ?? formatted.accelerator)
+          finishSuccess(savedSeq)
         })
         .catch(err => {
+          if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
+          failTargetValidation()
           setDesktopFeedbackError(err instanceof Error ? err.message : String(err))
         })
         .finally(() => {
-          setDesktopBusy(false)
+          if (isCurrentTarget('desktop', targetSeq, hotkeysApi)) {
+            setDesktopBusy(false)
+          }
         })
     },
-    [adapter.hotkeys, state.platform, t],
+    [
+      adapter.hotkeys,
+      beginAction,
+      failTargetValidation,
+      finishSuccess,
+      isCurrentTarget,
+      state.platform,
+      t,
+    ],
   )
 
   const processInAppKey = useCallback(
     (commandId: string, event: KeyLikeEvent): void => {
       event.preventDefault()
       event.stopPropagation()
+      event.stopImmediatePropagation?.()
 
       if (event.key === 'Escape') {
         setRecordingCommandId(null)
         return
       }
+
+      const targetKey = `inapp:${commandId}`
+      const hotkeysApi = adapter.hotkeys
 
       if (
         (event.key === 'Backspace' || event.key === 'Delete') &&
@@ -342,11 +469,14 @@ export function HotkeysDesktopSection({
         !event.shiftKey &&
         !event.metaKey
       ) {
+        const { targetSeq, savedSeq } = beginAction(targetKey)
         setRecordingCommandId(null)
-        void adapter.hotkeys
+        void hotkeysApi
           .setShortcutBinding(commandId, null)
           .then(res => {
+            if (!isCurrentTarget(targetKey, targetSeq, hotkeysApi)) return
             if (res.status !== 'saved') {
+              failTargetValidation()
               setRowErrors(prev => ({
                 ...prev,
                 [commandId]: t('settings.hotkeys.inApp.editError', { status: res.status }),
@@ -357,9 +487,12 @@ export function HotkeysDesktopSection({
                 delete next[commandId]
                 return next
               })
+              finishSuccess(savedSeq)
             }
           })
           .catch(err => {
+            if (!isCurrentTarget(targetKey, targetSeq, hotkeysApi)) return
+            failTargetValidation()
             setRowErrors(prev => ({
               ...prev,
               [commandId]: err instanceof Error ? err.message : String(err),
@@ -372,6 +505,7 @@ export function HotkeysDesktopSection({
       if (!candidate) return
 
       if (!isSupportedDshShortcutCode(candidate.code)) {
+        failTargetValidation(targetKey)
         setRowErrors(prev => ({
           ...prev,
           [commandId]: t('settings.hotkeys.inApp.issue.unsupportedKey'),
@@ -381,8 +515,9 @@ export function HotkeysDesktopSection({
 
       let desc: ReturnType<typeof adapter.hotkeys.describeBinding>
       try {
-        desc = adapter.hotkeys.describeBinding(candidate)
+        desc = hotkeysApi.describeBinding(candidate)
       } catch {
+        failTargetValidation(targetKey)
         setRowErrors(prev => ({
           ...prev,
           [commandId]: t('settings.hotkeys.inApp.issue.unsupportedKey'),
@@ -391,6 +526,7 @@ export function HotkeysDesktopSection({
       }
 
       if (desc.issue) {
+        failTargetValidation(targetKey)
         const msg = resolveShortcutIssueLabel(desc.issue, t) ?? desc.issue
         setRowErrors(prev => ({ ...prev, [commandId]: msg }))
         return
@@ -399,6 +535,7 @@ export function HotkeysDesktopSection({
       // Exclude the currently edited command's own binding so re-pressing it does not self-conflict
       const externalConflicts = desc.conflicts.filter(id => id !== commandId)
       if (externalConflicts.length > 0) {
+        failTargetValidation(targetKey)
         setRowErrors(prev => ({
           ...prev,
           [commandId]: t('settings.hotkeys.inApp.conflict', { ids: externalConflicts.join(', ') }),
@@ -406,18 +543,22 @@ export function HotkeysDesktopSection({
         return
       }
 
+      const { targetSeq, savedSeq } = beginAction(targetKey)
       setRecordingCommandId(null)
-      void adapter.hotkeys
+      void hotkeysApi
         .setShortcutBinding(commandId, candidate)
         .then(res => {
+          if (!isCurrentTarget(targetKey, targetSeq, hotkeysApi)) return
           if (res.status === 'saved') {
             setRowErrors(prev => {
               const next = { ...prev }
               delete next[commandId]
               return next
             })
+            finishSuccess(savedSeq)
             return
           }
+          failTargetValidation()
           const saveConflicts = (res.conflicts ?? []).filter(id => id !== commandId)
           const conflictText =
             saveConflicts.length > 0
@@ -427,13 +568,23 @@ export function HotkeysDesktopSection({
           setRowErrors(prev => ({ ...prev, [commandId]: conflictText }))
         })
         .catch(err => {
+          if (!isCurrentTarget(targetKey, targetSeq, hotkeysApi)) return
+          failTargetValidation()
           setRowErrors(prev => ({
             ...prev,
             [commandId]: err instanceof Error ? err.message : String(err),
           }))
         })
     },
-    [adapter.hotkeys, state.platform, t],
+    [
+      adapter.hotkeys,
+      beginAction,
+      failTargetValidation,
+      finishSuccess,
+      isCurrentTarget,
+      state.platform,
+      t,
+    ],
   )
 
   useEffect(() => {
@@ -495,56 +646,132 @@ export function HotkeysDesktopSection({
   }, [hasSearchQuery])
   const fixedExpanded = fixedOpenOverride ?? (hasSearchQuery && totalFixedMatches > 0)
 
-  const defaultHotkey = state.desktopHotkey
-    ? state.desktopHotkey.defaultHotkey
-    : DEFAULT_FALLBACK_HOTKEY
-  const defaultHotkeyLabel = defaultHotkey ?? t('settings.hotkeys.desktop.unbound')
   const hasAnyModified = state.catalog.some(row => row.modified)
   const combinedDesktopError = desktopFeedbackError ?? state.desktopError
 
   const handleDesktopDisable = (): void => {
+    const hotkeysApi = adapter.hotkeys
+    if (currentDesktopHotkey) {
+      rememberedDesktopHotkeys.set(hotkeysApi, currentDesktopHotkey)
+    }
+    const { targetSeq, savedSeq } = beginAction('desktop')
     setRecordingDesktop(false)
     setDesktopFeedbackError(null)
     setDesktopBusy(true)
-    void adapter.hotkeys
+    void hotkeysApi
       .setGlobalHotkey(null)
       .then(res => {
-        if (!res.ok) setDesktopFeedbackError(res.error ?? t('settings.common.errorPrefix'))
+        if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
+        if (!res.ok) {
+          failTargetValidation()
+          setDesktopFeedbackError(res.error ?? t('settings.common.errorPrefix'))
+          return
+        }
+        finishSuccess(savedSeq)
       })
       .catch(err => {
+        if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
+        failTargetValidation()
         setDesktopFeedbackError(err instanceof Error ? err.message : String(err))
       })
-      .finally(() => setDesktopBusy(false))
+      .finally(() => {
+        if (isCurrentTarget('desktop', targetSeq, hotkeysApi)) {
+          setDesktopBusy(false)
+        }
+      })
+  }
+
+  const handleDesktopEnable = (): void => {
+    const hotkeysApi = adapter.hotkeys
+    const restoreTarget = rememberedDesktopHotkeys.get(hotkeysApi) ?? defaultDesktopHotkey
+    if (!restoreTarget) {
+      setRecordingCommandId(null)
+      setDesktopFeedbackError(null)
+      onClearSaved?.()
+      setRecordingDesktop(true)
+      return
+    }
+    const { targetSeq, savedSeq } = beginAction('desktop')
+    setRecordingDesktop(false)
+    setDesktopFeedbackError(null)
+    setDesktopBusy(true)
+    void hotkeysApi
+      .setGlobalHotkey(restoreTarget)
+      .then(res => {
+        if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
+        if (!res.ok) {
+          failTargetValidation()
+          setDesktopFeedbackError(res.error ?? t('settings.common.errorPrefix'))
+          return
+        }
+        rememberedDesktopHotkeys.set(hotkeysApi, res.hotkey ?? restoreTarget)
+        finishSuccess(savedSeq)
+      })
+      .catch(err => {
+        if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
+        failTargetValidation()
+        setDesktopFeedbackError(err instanceof Error ? err.message : String(err))
+      })
+      .finally(() => {
+        if (isCurrentTarget('desktop', targetSeq, hotkeysApi)) {
+          setDesktopBusy(false)
+        }
+      })
   }
 
   const handleDesktopReset = (): void => {
+    if (isDesktopHotkeyDefault) return
+    const hotkeysApi = adapter.hotkeys
+    const { targetSeq, savedSeq } = beginAction('desktop')
     setRecordingDesktop(false)
     setDesktopFeedbackError(null)
     setDesktopBusy(true)
-    void adapter.hotkeys
+    void hotkeysApi
       .resetGlobalHotkey()
       .then(res => {
-        if (!res.ok) setDesktopFeedbackError(res.error ?? t('settings.common.errorPrefix'))
+        if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
+        if (!res.ok) {
+          failTargetValidation()
+          setDesktopFeedbackError(res.error ?? t('settings.common.errorPrefix'))
+          return
+        }
+        if (res.hotkey) {
+          rememberedDesktopHotkeys.set(hotkeysApi, res.hotkey)
+        }
+        finishSuccess(savedSeq)
       })
       .catch(err => {
+        if (!isCurrentTarget('desktop', targetSeq, hotkeysApi)) return
+        failTargetValidation()
         setDesktopFeedbackError(err instanceof Error ? err.message : String(err))
       })
-      .finally(() => setDesktopBusy(false))
+      .finally(() => {
+        if (isCurrentTarget('desktop', targetSeq, hotkeysApi)) {
+          setDesktopBusy(false)
+        }
+      })
   }
 
   const handleResetAllInApp = (): void => {
+    const hotkeysApi = adapter.hotkeys
+    const { targetSeq, savedSeq } = beginAction('inapp-all')
     setRecordingCommandId(null)
     setInAppError(null)
-    void adapter.hotkeys
+    void hotkeysApi
       .resetAllShortcuts()
       .then(res => {
+        if (!isCurrentTarget('inapp-all', targetSeq, hotkeysApi)) return
         if (res.status !== 'saved') {
+          failTargetValidation()
           setInAppError(t('settings.hotkeys.inApp.editError', { status: res.status }))
         } else {
           setRowErrors({})
+          finishSuccess(savedSeq)
         }
       })
       .catch(err => {
+        if (!isCurrentTarget('inapp-all', targetSeq, hotkeysApi)) return
+        failTargetValidation()
         setInAppError(err instanceof Error ? err.message : String(err))
       })
   }
@@ -567,14 +794,9 @@ export function HotkeysDesktopSection({
             className={opsCss.hotkeyStage}
             data-testid="settings-desktop-hotkey-browser-fallback"
           >
-            <div className={opsCss.hotkeyValueGroup}>
-              <SettingsKbd keys={splitAccelerator(DEFAULT_FALLBACK_HOTKEY)} />
-              <span className={opsCss.subtleNote}>
-                {t('settings.hotkeys.desktop.browserOnlyHint', {
-                  hotkey: DEFAULT_FALLBACK_HOTKEY,
-                })}
-              </span>
-            </div>
+            <span className={opsCss.subtleNote}>
+              {t('settings.hotkeys.desktop.browserOnlyHint')}
+            </span>
           </div>
         ) : state.desktopStatus === 'loading' && !state.desktopHotkey ? (
           <SettingsEmptyState message={t('settings.common.loading')} />
@@ -602,11 +824,12 @@ export function HotkeysDesktopSection({
                   </span>
                 ) : (
                   <SettingsKbd
-                    keys={splitAccelerator(state.desktopHotkey?.hotkey)}
+                    mode="combo"
+                    keys={splitAccelerator(currentDesktopHotkey)}
                     emptyLabel={t('settings.hotkeys.desktop.unbound')}
                   />
                 )}
-                {!recordingDesktop && state.desktopHotkey?.hotkey && (
+                {!recordingDesktop && currentDesktopHotkey && state.desktopHotkey && (
                   <SettingsBadge
                     tone={state.desktopHotkey.registered ? 'success' : 'warn'}
                     dot
@@ -636,21 +859,23 @@ export function HotkeysDesktopSection({
                 </SettingsButton>
                 <SettingsButton
                   size="sm"
-                  variant="ghost"
-                  disabled={desktopBusy || !state.desktopHotkey?.hotkey}
+                  variant="default"
+                  disabled={desktopBusy}
                   data-testid="settings-desktop-hotkey-disable-btn"
-                  onClick={handleDesktopDisable}
+                  onClick={hasDesktopHotkey ? handleDesktopDisable : handleDesktopEnable}
                 >
-                  {t('settings.hotkeys.desktop.disable')}
+                  {hasDesktopHotkey
+                    ? t('settings.hotkeys.desktop.disable')
+                    : t('settings.hotkeys.desktop.enable')}
                 </SettingsButton>
                 <SettingsButton
                   size="sm"
-                  variant="ghost"
-                  disabled={desktopBusy}
+                  variant="default"
+                  disabled={desktopBusy || isDesktopHotkeyDefault}
                   data-testid="settings-desktop-hotkey-reset-btn"
                   onClick={handleDesktopReset}
                 >
-                  {t('settings.hotkeys.desktop.reset', { hotkey: defaultHotkeyLabel })}
+                  {t('settings.hotkeys.desktop.reset')}
                 </SettingsButton>
               </div>
             </div>
@@ -675,7 +900,7 @@ export function HotkeysDesktopSection({
         actions={
           <SettingsButton
             size="sm"
-            variant="ghost"
+            variant="default"
             disabled={!state.shortcutsAvailable || !hasAnyModified}
             data-testid="settings-shortcuts-reset-all"
             onClick={handleResetAllInApp}
@@ -721,14 +946,15 @@ export function HotkeysDesktopSection({
                 >
                   <div className={opsCss.shortcutInfo}>
                     <div className={opsCss.shortcutTitleLine}>
-                      <span className={opsCss.shortcutName}>{row.label}</span>
+                      <span className={opsCss.shortcutName} title={row.id}>
+                        {row.label}
+                      </span>
                       {row.modified && (
                         <SettingsBadge tone="neutral">
                           {t('settings.hotkeys.inApp.modified')}
                         </SettingsBadge>
                       )}
                     </div>
-                    <span className={opsCss.shortcutId}>{row.id}</span>
                     {rowIssue && <span className={opsCss.shortcutError}>{rowIssue}</span>}
                   </div>
 
@@ -765,14 +991,19 @@ export function HotkeysDesktopSection({
                     {row.modified && (
                       <SettingsButton
                         size="sm"
-                        variant="ghost"
+                        variant="default"
                         data-testid={`settings-shortcut-reset-${row.id}`}
                         onClick={() => {
+                          const targetKey = `inapp:${row.id}`
+                          const hotkeysApi = adapter.hotkeys
+                          const { targetSeq, savedSeq } = beginAction(targetKey)
                           setRecordingCommandId(null)
-                          void adapter.hotkeys
+                          void hotkeysApi
                             .resetShortcutBinding(row.id)
                             .then(res => {
+                              if (!isCurrentTarget(targetKey, targetSeq, hotkeysApi)) return
                               if (res.status !== 'saved') {
+                                failTargetValidation()
                                 setRowErrors(prev => ({
                                   ...prev,
                                   [row.id]: t('settings.hotkeys.inApp.editError', {
@@ -785,9 +1016,12 @@ export function HotkeysDesktopSection({
                                   delete next[row.id]
                                   return next
                                 })
+                                finishSuccess(savedSeq)
                               }
                             })
                             .catch(err => {
+                              if (!isCurrentTarget(targetKey, targetSeq, hotkeysApi)) return
+                              failTargetValidation()
                               setRowErrors(prev => ({
                                 ...prev,
                                 [row.id]: err instanceof Error ? err.message : String(err),
@@ -823,10 +1057,10 @@ export function HotkeysDesktopSection({
                     <div key={item.id} role="listitem" className={opsCss.shortcutRow}>
                       <div className={opsCss.shortcutInfo}>
                         <div className={opsCss.shortcutTitleLine}>
-                          <span className={opsCss.shortcutName}>{item.label}</span>
-                          <SettingsBadge>{t('settings.hotkeys.inApp.fixedBadge')}</SettingsBadge>
+                          <span className={opsCss.shortcutName} title={item.id}>
+                            {item.label}
+                          </span>
                         </div>
-                        <span className={opsCss.shortcutId}>{item.id}</span>
                       </div>
                       <div className={opsCss.shortcutActions}>
                         <SettingsKbd keys={item.keys} />

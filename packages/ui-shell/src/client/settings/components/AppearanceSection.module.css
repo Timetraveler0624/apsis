@@ -225,6 +225,13 @@
     white-space: nowrap;
   }
 
+  .comboboxChevron {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    color: var(--apsis-text-muted);
+    flex: none;
+  }
+
   .comboboxMenu {
     position: absolute;
     top: calc(100% + var(--apsis-space-1));
@@ -233,15 +240,34 @@
     z-index: var(--apsis-z-popover);
     padding: var(--apsis-space-2);
     border-radius: var(--apsis-radius-md);
-    background: var(--apsis-surface-2);
+    background: var(--apsis-lounge-overlay-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float), inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-2);
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .comboboxMenuPortaled {
+    position: fixed;
+    top: auto;
+    right: auto;
+    bottom: auto;
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .comboboxMenu {
+      background: var(--apsis-surface-2);
+    }
   }
 
   .comboboxList {
     max-height: var(--apsis-settings-dropdown-max-h);
+    min-height: 0;
+    flex: 0 1 auto;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -281,6 +307,11 @@
     background: var(--apsis-hover);
   }
 
+  .comboboxOptionHighlighted {
+    background: var(--apsis-hover);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
   .comboboxOptionActive {
     background: var(--apsis-selected);
     color: var(--apsis-text-strong);
@@ -301,16 +332,10 @@
     text-align: center;
   }
 
-  .fontToolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
-  }
-
   .fontHint {
+    margin: 0;
     font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
   }
 
@@ -348,33 +373,27 @@
     overflow-x: auto;
   }
 
-  /* ── Window Environment & Reference City Weather ── */
-  .mediaControls {
+  /* ── Live Weather (Settings-only reference city & data source) ── */
+  .weatherProviderControl {
     display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: var(--apsis-space-2);
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    min-width: 0;
+    max-width: 100%;
   }
 
-  .hiddenFileInput {
-    display: none;
+  .weatherProviderSelect {
+    flex: 0 1 var(--apsis-settings-field-min-w);
+    width: min(var(--apsis-settings-field-min-w), 100%);
+    min-width: 0;
   }
 
-  .weatherBox {
-    padding: var(--apsis-space-3);
-    border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-settings-input-fill);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-3);
-  }
-
-  .cityInputRow {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    width: 100%;
+  @media (max-width: 768px) {
+    .weatherProviderControl {
+      flex-wrap: wrap;
+    }
   }
 
   .weatherStatusRow {
@@ -383,6 +402,8 @@
     justify-content: space-between;
     gap: var(--apsis-space-2);
     flex-wrap: wrap;
+    padding-top: var(--apsis-space-2);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text-muted);
   }

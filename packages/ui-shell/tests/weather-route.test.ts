@@ -748,6 +748,574 @@ describe('weather-route HTTP auth, validation & plugin lifecycle', () => {
     ctrl.dispose()
   })
 
+  it('[UX-7.2 P2-1/P2-2] never mutates runtime city/provider or broadcasts unpersisted city on persist failure during disable/clear', async () => {
+    const fetchMock = vi.fn<FetchLike>(async () =>
+      jsonResponse({
+        properties: { timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'rain' } } } }] },
+      }),
+    )
+    let failPersist = false
+    const persistedSnapshots: Array<{ enabled: boolean; city: string; provider: string }> = []
+    const emittedSnapshots: Array<{ enabled: boolean; city: string; provider: string }> = []
+
+    const ctrl = createRealWeatherController({
+      initialConfig: { enabled: true, city: 'Berlin', provider: 'met-norway' },
+      cacheDir: null,
+      fetchImpl: fetchMock,
+      random: () => 0,
+      persistConfig: async (patch) => {
+        if (failPersist) throw new Error('disk full')
+        persistedSnapshots.push({ ...patch })
+      },
+    })
+    const unsub = ctrl.subscribe((s) => {
+      emittedSnapshots.push({ enabled: s.enabled, city: s.city, provider: s.provider })
+    })
+
+    // 1. Failing joint `{ enabled: false, city: 'Paris', provider: 'open-meteo' }`:
+    //    polling halts immediately (`enabled: false`), while `city` stays 'Berlin' & `provider` stays 'met-norway'
+    //    and NO listener ever sees unpersisted 'Paris' or 'open-meteo'!
+    failPersist = true
+    await expect(
+      ctrl.configure({ enabled: false, city: 'Paris', provider: 'open-meteo' }),
+    ).rejects.toThrow(/disk full/)
+
+    expect(ctrl.getState().enabled).toBe(false)
+    expect(ctrl.getState().city).toBe('Berlin')
+    expect(ctrl.getState().provider).toBe('met-norway')
+    expect(emittedSnapshots).toEqual([{ enabled: false, city: 'Berlin', provider: 'met-norway' }])
+    expect(emittedSnapshots.some((s) => s.city === 'Paris' || s.provider === 'open-meteo')).toBe(false)
+
+    // 2. Failing city update while already disabled (`enabled: false`): zero runtime mutation & zero SSE push!
+    const emittedBefore = emittedSnapshots.length
+    await expect(ctrl.configure({ city: 'Paris' })).rejects.toThrow(/disk full/)
+    expect(ctrl.getState().city).toBe('Berlin')
+    expect(emittedSnapshots).toHaveLength(emittedBefore)
+
+    // 3. Subsequent provider update once disk recovers merges clean 'Berlin' (NEVER unpersisted 'Paris')
+    failPersist = false
+    const afterProvider = await ctrl.configure({ provider: 'open-meteo' })
+    expect(afterProvider.city).toBe('Berlin')
+    expect(afterProvider.provider).toBe('open-meteo')
+    expect(persistedSnapshots.at(-1)).toEqual({
+      enabled: false,
+      city: 'Berlin',
+      provider: 'open-meteo',
+    })
+
+    // 4. Succeeding joint `{ enabled: false, city: 'Paris' }` from enabled state commits 'Paris' cleanly after persist
+    await ctrl.configure({ enabled: true, city: 'Berlin', provider: 'met-norway' })
+    const afterJointOk = await ctrl.configure({ enabled: false, city: 'Paris' })
+    expect(afterJointOk.enabled).toBe(false)
+    expect(afterJointOk.city).toBe('Paris')
+    expect(persistedSnapshots.at(-1)).toEqual({
+      enabled: false,
+      city: 'Paris',
+      provider: 'met-norway',
+    })
+
+    // 5. Blank initial city + failing joint disable with 'Paris' -> re-enabling later keeps blank city & makes ZERO fetch
+    const blankFetch = vi.fn<FetchLike>()
+    let blankFailPersist = true
+    const blankPersisted: Array<{ enabled: boolean; city: string; provider: string }> = []
+    const blankCtrl = createRealWeatherController({
+      initialConfig: { enabled: true, city: '', provider: 'met-norway' },
+      cacheDir: null,
+      fetchImpl: blankFetch,
+      random: () => 0,
+      persistConfig: async (patch) => {
+        if (blankFailPersist) throw new Error('disk full')
+        blankPersisted.push({ ...patch })
+      },
+    })
+    await expect(blankCtrl.configure({ enabled: false, city: 'Paris' })).rejects.toThrow(/disk full/)
+    expect(blankCtrl.getState().enabled).toBe(false)
+    expect(blankCtrl.getState().city).toBe('')
+
+    blankFailPersist = false
+    const reEnabled = await blankCtrl.configure({ enabled: true })
+    expect(reEnabled.enabled).toBe(true)
+    expect(reEnabled.city).toBe('')
+    expect(blankPersisted.at(-1)).toEqual({ enabled: true, city: '', provider: 'met-norway' })
+    expect(blankFetch).not.toHaveBeenCalled()
+
+    unsub()
+    blankCtrl.dispose()
+    ctrl.dispose()
+  })
+
+  it('[UX-7.2 R5 P1-1/P2-1/P2-2] suppresses self-persist volatile-update echo, aborts mid-geocode immediately on disable, and keeps runtime fetch suppressed on failed city clear', async () => {
+    // 1. P1-1: Host `loader/volatile-update` fired BEFORE `settings.update()` resolves must NOT re-enable a disabled controller!
+    const cleanups: Array<() => void> = []
+    const events = new Map<string, Array<(...args: unknown[]) => void>>()
+    const sseTopics = new Map<string, () => unknown>()
+    let routeHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
+
+    let volatileEnabled = true
+    let volatileCity = 'Berlin'
+    const volatileProvider = 'met-norway' as const
+    const config = {
+      realWeatherEnabled: { get: () => volatileEnabled },
+      realWeatherCity: { get: () => volatileCity },
+      realWeatherProvider: { get: () => volatileProvider },
+    }
+
+    const updateQueue: Array<{
+      readonly patch: Record<string, unknown>
+      readonly resolve: () => void
+      readonly reject: (err: Error) => void
+    }> = []
+
+    const services: Record<string, unknown> = {
+      settings: {
+        configure: vi.fn(),
+        update: vi.fn(
+          (_entryId: string, patch: Record<string, unknown>) =>
+            new Promise<void>((resolve, reject) => {
+              updateQueue.push({ patch, resolve, reject })
+            }),
+        ),
+      },
+      apsisCoreInfra: {
+        registerStreamTopic: (topic: string, getSnap: () => unknown) => {
+          sseTopics.set(topic, getSnap)
+          return () => sseTopics.delete(topic)
+        },
+        publishStreamTopic: vi.fn(),
+      },
+      webServer: {
+        register: (entry: { path: string; handler?: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) => {
+          if (entry.path === APSIS_WEATHER_ROUTE_PATH && entry.handler) {
+            routeHandler = entry.handler
+          }
+          return () => {}
+        },
+      },
+      connection: {
+        requestRejection: () => undefined,
+      },
+    }
+
+    const fakeCtx = {
+      fiber: { entry: { options: { id: 'apsis-ui-shell' } } },
+      webServer: services.webServer,
+      get: (k: string) => services[k],
+      inject: (deps: readonly string[], cb: (child: unknown) => void) => {
+        if (deps.every((d) => services[d] !== undefined)) {
+          cb(fakeCtx)
+        }
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const td = fn()
+        if (typeof td === 'function') cleanups.push(td)
+      },
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = events.get(event) ?? []
+        list.push(listener)
+        events.set(event, list)
+        return () => {}
+      },
+    }
+
+    const origFetch = globalThis.fetch
+    const globalFetchSpy = vi.fn<FetchLike>(async () =>
+      jsonResponse({
+        properties: { timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'clearsky_day' } } } }] },
+      }),
+    )
+    globalThis.fetch = globalFetchSpy as unknown as typeof fetch
+
+    try {
+      applyUiShell(fakeCtx as never, config as never)
+      expect(routeHandler).toBeDefined()
+      // Clear initial startup fetch for seeded Berlin so assertions verify zero post-disable / Tokyo fetches.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      globalFetchSpy.mockClear()
+
+      const invokePost = async (body: unknown) => {
+        const req = Readable.from([Buffer.from(JSON.stringify(body))]) as unknown as IncomingMessage
+        Object.assign(req, {
+          method: 'POST',
+          url: APSIS_WEATHER_ROUTE_PATH,
+          headers: { 'content-type': 'application/json' },
+        })
+        const mockRes = {
+          statusCode: 0,
+          body: '',
+          writeHead(status: number) {
+            this.statusCode = status
+            return this
+          },
+          end(b?: string) {
+            this.body = String(b ?? '')
+          },
+        }
+        await routeHandler!(req, mockRes as unknown as ServerResponse)
+        return { status: mockRes.statusCode, body: JSON.parse(mockRes.body) as Record<string, unknown> }
+      }
+
+      const waitForUpdateQueue = async (minLen: number): Promise<void> => {
+        for (let i = 0; i < 40 && updateQueue.length < minLen; i += 1) {
+          await new Promise<void>((resolve) => setImmediate(resolve))
+        }
+      }
+
+      // Start Tokyo save (paused inside settings.update), then immediately submit disable BEFORE Tokyo finishes persisting
+      const tokyoPromise = invokePost({ action: 'configure', city: 'Tokyo' })
+      await waitForUpdateQueue(1)
+      expect(updateQueue).toHaveLength(1)
+
+      const disablePromise = invokePost({ action: 'configure', enabled: false })
+      for (let i = 0; i < 5; i += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+
+      // DSH updates volatile state & emits `loader/volatile-update` BEFORE settings.update() resolves
+      volatileEnabled = true
+      volatileCity = 'Tokyo'
+      for (const fn of events.get('loader/volatile-update') ?? []) fn()
+      updateQueue[0]!.resolve()
+
+      const tokyoRes = await tokyoPromise
+      expect(tokyoRes.status).toBe(200)
+
+      // Wait for disable persist to enter updateQueue, then fail disable persist with disk full
+      await waitForUpdateQueue(2)
+      expect(updateQueue).toHaveLength(2)
+      updateQueue[1]!.reject(new Error('disk full'))
+
+      const disableRes = await disablePromise
+      expect(disableRes.status).toBe(500)
+
+      await Promise.resolve()
+      await Promise.resolve()
+      const finalState = sseTopics.get(APSIS_WEATHER_STREAM_TOPIC)!() as {
+        enabled: boolean
+        city: string
+        nextRefreshAtMs: number | null
+      }
+      // Must remain disabled with zero polling restart and ZERO extra weather fetch!
+      expect(finalState.enabled).toBe(false)
+      expect(finalState.city).toBe('Tokyo')
+      expect(finalState.nextRefreshAtMs).toBeNull()
+      expect(globalFetchSpy).not.toHaveBeenCalled()
+
+      // External volatile-update AFTER self-persist completes still syncs normally
+      volatileCity = 'Kyoto'
+      for (const fn of events.get('loader/volatile-update') ?? []) fn()
+      await Promise.resolve()
+      await Promise.resolve()
+      const afterExternal = sseTopics.get(APSIS_WEATHER_STREAM_TOPIC)!() as { city: string }
+      expect(afterExternal.city).toBe('Kyoto')
+    } finally {
+      for (const fn of cleanups) fn()
+      globalThis.fetch = origFetch
+    }
+
+    // 2. P2-1: Disabling while an unlisted city's geocode is in flight aborts geocode IMMEDIATELY and never calls forecast API!
+    let geocodeSignal: AbortSignal | undefined
+    let resolveGeocode!: (res: Response) => void
+    const requestedUrls: string[] = []
+    const p21Fetch = vi.fn<FetchLike>((url, init) => {
+      requestedUrls.push(url)
+      if (url.startsWith('https://nominatim.openstreetmap.org/search')) {
+        geocodeSignal = init?.signal ?? undefined
+        return new Promise<Response>((resolve) => {
+          resolveGeocode = resolve
+        })
+      }
+      return Promise.resolve(
+        jsonResponse({
+          properties: { timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'rain' } } } }] },
+        }),
+      )
+    })
+
+    const p21Ctrl = createRealWeatherController({
+      initialConfig: { enabled: true, city: 'Berlin', provider: 'met-norway' },
+      cacheDir: null,
+      fetchImpl: p21Fetch,
+      random: () => 0,
+      persistConfig: async () => {},
+    })
+    const hallstattPromise = p21Ctrl.configure({ city: 'Hallstatt' })
+    for (let i = 0; i < 6 && !geocodeSignal; i += 1) {
+      await Promise.resolve()
+    }
+    expect(geocodeSignal).toBeDefined()
+    expect(geocodeSignal?.aborted).toBe(false)
+
+    // Disable arrives mid-geocode -> aborts geocode synchronously and resolves WITHOUT waiting for geocode!
+    const disabledState = await p21Ctrl.configure({ enabled: false })
+    expect(geocodeSignal?.aborted).toBe(true)
+    expect(disabledState.enabled).toBe(false)
+
+    // Settling the aborted geocode never triggers a coordinate forecast fetch
+    resolveGeocode(jsonResponse([{ lat: '47.56', lon: '13.65', display_name: 'Hallstatt' }]))
+    await hallstattPromise
+    expect(requestedUrls.some((u) => u.includes('api.met.no'))).toBe(false)
+    p21Ctrl.dispose()
+
+    // 3. P2-2: Clearing city `{ city: '' }` while enabled suppresses runtime fetches during persist AND after persist failure!
+    let releaseClearPersist!: () => void
+    let failClearPersist = true
+    const p22Fetch = vi.fn<FetchLike>(async () =>
+      jsonResponse({
+        properties: { timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'rain' } } } }] },
+      }),
+    )
+    const p22Ctrl = createRealWeatherController({
+      initialConfig: { enabled: true, city: 'Berlin', provider: 'met-norway' },
+      cacheDir: null,
+      fetchImpl: p22Fetch,
+      random: () => 0,
+      persistConfig: async () => {
+        await new Promise<void>((resolve) => {
+          releaseClearPersist = resolve
+        })
+        if (failClearPersist) throw new Error('disk full')
+      },
+    })
+
+    const clearPromise = p22Ctrl.configure({ city: '' })
+    // Even synchronously BEFORE configureQueue microtask runs, refresh() must make ZERO fetch for Berlin!
+    await p22Ctrl.refresh({ force: true })
+    expect(p22Fetch).not.toHaveBeenCalled()
+
+    // While persistConfig is actively awaiting, refresh() STILL makes ZERO fetch!
+    await Promise.resolve()
+    await p22Ctrl.refresh({ force: true })
+    expect(p22Fetch).not.toHaveBeenCalled()
+
+    // Fail persistConfig -> runtime keeps persisted 'Berlin' (never broadcasts ''), yet refresh() and provider switch make ZERO fetch!
+    releaseClearPersist()
+    await expect(clearPromise).rejects.toThrow(/disk full/)
+    expect(p22Ctrl.getState().city).toBe('Berlin')
+    await p22Ctrl.refresh({ force: true })
+    expect(p22Fetch).not.toHaveBeenCalled()
+
+    failClearPersist = false
+    const providerPromise = p22Ctrl.configure({ provider: 'open-meteo' })
+    await Promise.resolve()
+    await Promise.resolve()
+    releaseClearPersist()
+    const afterProvider = await providerPromise
+    expect(afterProvider.provider).toBe('open-meteo')
+    expect(afterProvider.city).toBe('Berlin')
+    expect(p22Fetch).not.toHaveBeenCalled()
+
+    // Explicitly setting a non-empty city resumes weather fetching cleanly
+    const resumePromise = p22Ctrl.configure({ city: 'Tokyo' })
+    await Promise.resolve()
+    await Promise.resolve()
+    releaseClearPersist()
+    await resumePromise
+    expect(p22Fetch).toHaveBeenCalledTimes(1)
+    p22Ctrl.dispose()
+  })
+
+  it('[UX-7.2 R6 P1-1/P2-1] preserves real external disable during pending self-persist and keeps pending refresh across duplicate or failed follow-up configure', async () => {
+    // 1. P1-1: Real external disable (`enabled: false`) emitted during a pending `Tokyo` self-persist must NOT be swallowed!
+    const cleanups: Array<() => void> = []
+    const events = new Map<string, Array<(...args: unknown[]) => void>>()
+    const sseTopics = new Map<string, () => unknown>()
+    let routeHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
+
+    let volatileEnabled = true
+    let volatileCity = 'Berlin'
+    const config = {
+      realWeatherEnabled: { get: () => volatileEnabled },
+      realWeatherCity: { get: () => volatileCity },
+      realWeatherProvider: { get: () => 'met-norway' as const },
+    }
+
+    let rejectPendingUpdate!: (err: Error) => void
+    let updateStarted = false
+    const services: Record<string, unknown> = {
+      settings: {
+        configure: vi.fn(),
+        update: vi.fn(
+          () =>
+            new Promise<void>((_resolve, reject) => {
+              updateStarted = true
+              rejectPendingUpdate = reject
+            }),
+        ),
+      },
+      apsisCoreInfra: {
+        registerStreamTopic: (topic: string, getSnap: () => unknown) => {
+          sseTopics.set(topic, getSnap)
+          return () => sseTopics.delete(topic)
+        },
+        publishStreamTopic: vi.fn(),
+      },
+      webServer: {
+        register: (entry: { path: string; handler?: (req: IncomingMessage, res: ServerResponse) => Promise<void> }) => {
+          if (entry.path === APSIS_WEATHER_ROUTE_PATH && entry.handler) {
+            routeHandler = entry.handler
+          }
+          return () => {}
+        },
+      },
+      connection: {
+        requestRejection: () => undefined,
+      },
+    }
+
+    const fakeCtx = {
+      fiber: { entry: { options: { id: 'apsis-ui-shell' } } },
+      webServer: services.webServer,
+      get: (k: string) => services[k],
+      inject: (deps: readonly string[], cb: (child: unknown) => void) => {
+        if (deps.every((d) => services[d] !== undefined)) {
+          cb(fakeCtx)
+        }
+      },
+      effect: (fn: () => (() => void) | void) => {
+        const td = fn()
+        if (typeof td === 'function') cleanups.push(td)
+      },
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = events.get(event) ?? []
+        list.push(listener)
+        events.set(event, list)
+        return () => {}
+      },
+    }
+
+    const origFetch = globalThis.fetch
+    const fetchSpy = vi.fn<FetchLike>(async () =>
+      jsonResponse({
+        properties: { timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'clearsky_day' } } } }] },
+      }),
+    )
+    globalThis.fetch = fetchSpy as unknown as typeof fetch
+
+    try {
+      applyUiShell(fakeCtx as never, config as never)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      fetchSpy.mockClear()
+
+      const req = Readable.from([
+        Buffer.from(JSON.stringify({ action: 'configure', city: 'Tokyo' })),
+      ]) as unknown as IncomingMessage
+      Object.assign(req, {
+        method: 'POST',
+        url: APSIS_WEATHER_ROUTE_PATH,
+        headers: { 'content-type': 'application/json' },
+      })
+      const mockRes = {
+        statusCode: 0,
+        body: '',
+        writeHead(status: number) {
+          this.statusCode = status
+          return this
+        },
+        end(b?: string) {
+          this.body = String(b ?? '')
+        },
+      }
+      const tokyoPost = routeHandler!(req, mockRes as unknown as ServerResponse)
+      for (let i = 0; i < 40 && !updateStarted; i += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      expect(updateStarted).toBe(true)
+
+      // Host emits a REAL external disable while Tokyo's self-persist is pending, then Tokyo persist fails
+      volatileEnabled = false
+      for (const fn of events.get('loader/volatile-update') ?? []) fn()
+      rejectPendingUpdate(new Error('disk full'))
+      await tokyoPost
+      await new Promise<void>((resolve) => setImmediate(resolve))
+
+      expect(mockRes.statusCode).toBe(500)
+      const snap = sseTopics.get(APSIS_WEATHER_STREAM_TOPIC)!() as {
+        enabled: boolean
+        nextRefreshAtMs: number | null
+      }
+      expect(snap.enabled).toBe(false)
+      expect(snap.nextRefreshAtMs).toBeNull()
+      expect(fetchSpy).not.toHaveBeenCalled()
+    } finally {
+      for (const fn of cleanups) fn()
+      globalThis.fetch = origFetch
+    }
+
+    // 2. P2-1a: Duplicate `Tokyo` queued while first `Tokyo` is persisting STILL runs 1 fetch & schedules polling!
+    const dupPersists: Array<() => void> = []
+    const dupFetch = vi.fn<FetchLike>(async () =>
+      jsonResponse({
+        properties: { timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'rain' } } } }] },
+      }),
+    )
+    const dupCtrl = createRealWeatherController({
+      initialConfig: { enabled: true, city: 'Berlin', provider: 'met-norway' },
+      cacheDir: null,
+      fetchImpl: dupFetch,
+      random: () => 0,
+      persistConfig: async () => {
+        await new Promise<void>((resolve) => {
+          dupPersists.push(resolve)
+        })
+      },
+    })
+    const t1 = dupCtrl.configure({ city: 'Tokyo' })
+    const t2 = dupCtrl.configure({ city: 'Tokyo' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(dupPersists).toHaveLength(1)
+    dupPersists.shift()!()
+    for (let i = 0; i < 6 && dupPersists.length === 0; i += 1) {
+      await Promise.resolve()
+    }
+    dupPersists.shift()!()
+    const [r1, r2] = await Promise.all([t1, t2])
+    expect(r1.city).toBe('Tokyo')
+    expect(r2.city).toBe('Tokyo')
+    expect(dupFetch).toHaveBeenCalledTimes(1)
+    expect(dupCtrl.getState().nextRefreshAtMs).not.toBeNull()
+    dupCtrl.dispose()
+
+    // 3. P2-1b: Failed provider switch queued behind successful `Tokyo` persist STILL triggers Tokyo's fetch & polling!
+    const failQueue: Array<{ resolve: () => void; reject: (err: Error) => void }> = []
+    const failFetch = vi.fn<FetchLike>(async () =>
+      jsonResponse({
+        properties: { timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'rain' } } } }] },
+      }),
+    )
+    const failCtrl = createRealWeatherController({
+      initialConfig: { enabled: true, city: 'Berlin', provider: 'met-norway' },
+      cacheDir: null,
+      fetchImpl: failFetch,
+      random: () => 0,
+      persistConfig: async () => {
+        await new Promise<void>((resolve, reject) => {
+          failQueue.push({ resolve, reject })
+        })
+      },
+    })
+    const tokyoOk = failCtrl.configure({ city: 'Tokyo' })
+    const providerFail = failCtrl.configure({ provider: 'open-meteo' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(failQueue).toHaveLength(1)
+    failQueue.shift()!.resolve()
+    for (let i = 0; i < 6 && failQueue.length === 0; i += 1) {
+      await Promise.resolve()
+    }
+    failQueue.shift()!.reject(new Error('disk full'))
+
+    await tokyoOk
+    await expect(providerFail).rejects.toThrow(/disk full/)
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve()
+    }
+    expect(failFetch).toHaveBeenCalledTimes(1)
+    expect(failCtrl.getState().city).toBe('Tokyo')
+    expect(failCtrl.getState().nextRefreshAtMs).not.toBeNull()
+    failCtrl.dispose()
+  })
+
   it('[P1-5] enforces fetchTimeoutMs through res.json() body read and prevents stale/late geocode from polluting cache', async () => {
     // Part A: Hanging res.json() body read must time out via fetchTimeoutMs
     const hangingBodyFetch = vi.fn<FetchLike>(async () => {

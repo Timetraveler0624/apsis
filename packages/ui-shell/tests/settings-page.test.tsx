@@ -14,6 +14,7 @@ import {
   SettingsButton,
   SettingsCheckbox,
   SettingsEmptyState,
+  SettingsKbd,
   SettingsSelect,
   SettingsSlider,
   SettingsStatLabel,
@@ -25,7 +26,12 @@ import {
   FieldHelpTip,
 } from '../src/client/shared/FieldHelpTip.js'
 import { ApsisSettingsPage } from '../src/client/settings/components/ApsisSettingsPage.js'
-import { AppearanceSection } from '../src/client/settings/components/AppearanceSection.js'
+import {
+  AppearanceSection,
+  computeComboboxMenuCoords,
+} from '../src/client/settings/components/AppearanceSection.js'
+import { createWeatherClient } from '../src/client/settings/weather-client.js'
+import { createRealWeatherController } from '../src/weather-route.js'
 import { BrowserSection } from '../src/client/settings/components/BrowserSection.js'
 import { BudgetLedgerSection } from '../src/client/settings/components/BudgetLedgerSection.js'
 import { GeneralSection } from '../src/client/settings/components/GeneralSection.js'
@@ -79,6 +85,7 @@ interface FakeEvent {
   readonly cancelable: boolean
   defaultPrevented: boolean
   propagationStopped: boolean
+  immediatePropagationStopped: boolean
   target: unknown
   currentTarget: unknown
   relatedTarget: unknown
@@ -91,6 +98,7 @@ interface FakeEvent {
   isComposing: boolean
   preventDefault(): void
   stopPropagation(): void
+  stopImmediatePropagation(): void
 }
 
 function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
@@ -100,6 +108,7 @@ function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
     cancelable: init?.cancelable ?? false,
     defaultPrevented: false,
     propagationStopped: false,
+    immediatePropagationStopped: false,
     target: init?.target ?? null,
     currentTarget: null,
     relatedTarget: init?.relatedTarget ?? null,
@@ -115,6 +124,10 @@ function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
     },
     stopPropagation() {
       evt.propagationStopped = true
+    },
+    stopImmediatePropagation() {
+      evt.propagationStopped = true
+      evt.immediatePropagationStopped = true
     },
   }
   return evt
@@ -560,12 +573,18 @@ function createInteractiveDom() {
         dispatchEvent(evt: FakeEvent) {
           const captureSet = winCaptureListeners.get(evt.type)
           if (captureSet) {
-            for (const fn of [...captureSet]) fn(evt)
+            for (const fn of [...captureSet]) {
+              fn(evt)
+              if (evt.immediatePropagationStopped) break
+            }
           }
           if (!evt.propagationStopped) {
             const bubbleSet = winListeners.get(evt.type)
             if (bubbleSet) {
-              for (const fn of [...bubbleSet]) fn(evt)
+              for (const fn of [...bubbleSet]) {
+                fn(evt)
+                if (evt.immediatePropagationStopped) break
+              }
             }
           }
           return !evt.defaultPrevented
@@ -839,12 +858,13 @@ describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
 // ---------------------------------------------------------------------------
 
 describe('Settings Section 1 — AppearanceSection', () => {
-  it('mounts data-apsis-theme on all 10 theme swatches, reveals Reference City only for real weather, and loads local fonts', async () => {
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
+  it('mounts data-apsis-theme on all 10 theme swatches, renders Live Weather directly without home window duplicates, and loads local fonts', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
       const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
 
       act(() => {
-        root.render(createElement(AppearanceSection, { adapter, t: tZh }))
+        root.render(createElement(AppearanceSection, { adapter, t: tZh, onSaved }))
       })
 
       // 1. All 10 theme swatches mount data-apsis-theme={theme.id}
@@ -855,23 +875,17 @@ describe('Settings Section 1 — AppearanceSection', () => {
         expect(ids).toContain(theme.id)
       }
 
-      // Clicking a theme option updates appearanceStore
+      // Clicking a theme option updates appearanceStore and triggers onSaved
       act(() => {
         container.querySelector('[data-apsis-theme-option="warm-charcoal"]')!.click()
       })
       expect(adapter.appearance.appearanceStore.getState().themeId).toBe('warm-charcoal')
+      expect(onSaved).toHaveBeenCalledTimes(1)
 
-      // 2. Reference City console is hidden by default when weatherMode !== 'real'
-      expect(container.querySelector('[data-testid="reference-city-console"]')).toBeNull()
-
-      // Selecting 'real' weather reveals Reference City console + autocomplete
-      const realWeatherBtn = container
-        .querySelectorAll('button[role="radio"]')
-        .find(btn => btn.textContent === tZh('home.env.weather.real'))
-      expect(realWeatherBtn).toBeDefined()
-      act(() => {
-        realWeatherBtn!.click()
-      })
+      // 2. Live Weather card is directly visible (no expand button, no Apply button, no duplicated home window controls)
+      expect(container.querySelector('[data-testid="expand-reference-city-btn"]')).toBeNull()
+      expect(container.querySelector('[data-testid="apply-reference-city-btn"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-window-finetune-disclosure"]')).toBeNull()
 
       const cityConsole = container.querySelector('[data-testid="reference-city-console"]')
       expect(cityConsole).not.toBeNull()
@@ -882,11 +896,13 @@ describe('Settings Section 1 — AppearanceSection', () => {
         cityInput.focus()
         changeInputValue(cityInput, 'Tokyo')
       })
-      const options = cityConsole!.querySelectorAll('button[role="option"]')
+      const cityMenu = doc.body.querySelector('[data-apsis-combobox-menu="reference-city-menu"]')!
+      expect(cityMenu).not.toBeNull()
+      const options = cityMenu.querySelectorAll('button[role="option"]')
       expect(options.length).toBeGreaterThan(0)
       expect(options.some(o => o.textContent.includes('Tokyo'))).toBe(true)
 
-      // 3. Load local system fonts button populates local families in dropdown
+      // 3. Load local system fonts button lives in Typography header and populates local families in portaled dropdown
       const loadFontsBtn = container.querySelector('[data-testid="load-local-fonts-btn"]')!
       expect(loadFontsBtn).not.toBeNull()
       await act(async () => {
@@ -896,22 +912,22 @@ describe('Settings Section 1 — AppearanceSection', () => {
       expect(adapter.appearance.appearanceStore.getState().localFontsStatus).toBe('loaded')
       expect(adapter.appearance.appearanceStore.getState().localFontFamilies.length).toBeGreaterThan(0)
 
-      // Open Sans combobox and confirm local fonts group renders
+      // Open Sans combobox and confirm local fonts group renders inside document.body portal
       const sansTrigger = container
         .querySelector('[data-testid="sans-font-combobox"]')!
         .querySelector('button')!
       act(() => {
         sansTrigger.click()
       })
-      const fontOptions = container
-        .querySelector('[data-testid="sans-font-combobox"]')!
-        .querySelectorAll('button[role="option"]')
+      const sansMenu = doc.body.querySelector('[data-apsis-combobox-menu="sans-font-combobox"]')!
+      expect(sansMenu).not.toBeNull()
+      const fontOptions = sansMenu.querySelectorAll('button[role="option"]')
       expect(fontOptions.some(o => o.textContent.includes('Sarasa Gothic SC'))).toBe(true)
     })
   })
 
   it('[P1-3] editing reference city or switching weather provider does not re-enable disabled weather sync', async () => {
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
       const adapter = makeAdapter('default')
       await adapter.appearance.weatherClient.configure({
         enabled: false,
@@ -921,21 +937,25 @@ describe('Settings Section 1 — AppearanceSection', () => {
       expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
 
       const configureSpy = vi.spyOn(adapter.appearance.weatherClient, 'configure')
+      const onSaved = vi.fn()
 
       act(() => {
-        root.render(createElement(AppearanceSection, { adapter, t: tEn }))
+        root.render(createElement(AppearanceSection, { adapter, t: tEn, onSaved }))
       })
 
-      // Expand reference city console manually without enabling sync
-      act(() => {
-        container.querySelector('[data-testid="expand-reference-city-btn"]')!.click()
-      })
+      // Sync OFF must never show amber no-city warning banner
+      expect(container.querySelector('[data-testid="live-weather-warn-banner"]')).toBeNull()
+      expect(container.querySelector('[data-testid="apply-reference-city-btn"]')).toBeNull()
+
+      // Editing reference city and pressing Enter commits immediately without enabling sync
       const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
       act(() => {
         changeInputValue(cityInput, 'Tokyo')
       })
       await act(async () => {
-        container.querySelector('[data-testid="apply-reference-city-btn"]')!.click()
+        cityInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
         await flushMicrotasks()
       })
 
@@ -944,15 +964,13 @@ describe('Settings Section 1 — AppearanceSection', () => {
       expect(applyCall?.city).toBe('Tokyo')
       expect(applyCall?.enabled).not.toBe(true)
       expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(1)
 
-      // Switching weather provider while sync is off must also preserve enabled === false
-      const openMeteoBtn = container
-        .querySelector('[data-testid="reference-city-console"]')!
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('settings.appearance.weather.provider.openMeteo'))!
-      expect(openMeteoBtn).toBeDefined()
+      // Switching weather provider via SettingsSelect while sync is off also preserves enabled === false
+      const providerSelect = container.querySelector('[data-testid="live-weather-provider-select"]')!
+      expect(providerSelect).not.toBeNull()
       await act(async () => {
-        openMeteoBtn.click()
+        changeSelectValue(providerSelect, 'open-meteo')
         await flushMicrotasks()
       })
 
@@ -960,6 +978,7 @@ describe('Settings Section 1 — AppearanceSection', () => {
       expect(providerCall?.provider).toBe('open-meteo')
       expect(providerCall?.enabled).not.toBe(true)
       expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(2)
     })
   })
 })
@@ -1519,7 +1538,7 @@ describe('Settings Section 6 — HotkeysDesktopSection', () => {
       // Fixed shortcuts card renders read-only bindings
       expect(container.querySelector('[data-testid="settings-fixed-shortcuts-card"]')).not.toBeNull()
 
-      // Clean-mode nullable defaultHotkey renders unbound label on Reset button instead of Alt+Shift+S (R2-#16)
+      // Clean-mode nullable defaultHotkey renders plain "Reset default" (no parens/hotkey) and disables it while null === null
       const cleanDesktopAdapter = makeAdapter('desktop')
       const cleanHotkeysSnapshot = {
         ...cleanDesktopAdapter.hotkeys.state.getSnapshot(),
@@ -1535,22 +1554,22 @@ describe('Settings Section 6 — HotkeysDesktopSection', () => {
       act(() => {
         root.render(createElement(HotkeysDesktopSection, { adapter: cleanDesktopAdapter, t: tEn }))
       })
-      const cleanResetBtnEn = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')
-      expect(cleanResetBtnEn?.textContent).toBe(
-        tEn('settings.hotkeys.desktop.reset', { hotkey: tEn('settings.hotkeys.desktop.unbound') }),
-      )
-      expect(cleanResetBtnEn?.textContent).not.toContain('Alt+Shift+S')
+      const cleanResetBtnEn = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')!
+      expect(cleanResetBtnEn.textContent).toBe('Reset default')
+      expect(cleanResetBtnEn.textContent).not.toContain('(')
+      expect(cleanResetBtnEn.textContent).not.toContain('Alt+Shift+S')
+      expect(cleanResetBtnEn.disabled).toBe(true)
 
       act(() => {
         root.render(createElement(HotkeysDesktopSection, { adapter: cleanDesktopAdapter, t: tZh }))
       })
-      const cleanResetBtnZh = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')
-      expect(cleanResetBtnZh?.textContent).toBe(
-        tZh('settings.hotkeys.desktop.reset', { hotkey: tZh('settings.hotkeys.desktop.unbound') }),
-      )
-      expect(cleanResetBtnZh?.textContent).not.toContain('Alt+Shift+S')
+      const cleanResetBtnZh = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')!
+      expect(cleanResetBtnZh.textContent).toBe('恢复默认')
+      expect(cleanResetBtnZh.textContent).not.toContain('(')
+      expect(cleanResetBtnZh.textContent).not.toContain('Alt+Shift+S')
+      expect(cleanResetBtnZh.disabled).toBe(true)
 
-      // Browser scenario: streamlined calm read-only row with zero broken buttons
+      // Browser scenario: calm read-only hint with zero misleading default hotkey preview
       const browserAdapter = makeAdapter('browser')
       act(() => {
         root.render(createElement(HotkeysDesktopSection, { adapter: browserAdapter, t: tEn }))
@@ -1560,10 +1579,9 @@ describe('Settings Section 6 — HotkeysDesktopSection', () => {
       )
       expect(browserFallback).not.toBeNull()
       expect(container.querySelector('[data-testid="settings-desktop-hotkey-record-btn"]')).toBeNull()
-      expect(browserFallback?.textContent).toContain('Alt')
-      expect(browserFallback?.textContent).toContain(
-        tEn('settings.hotkeys.desktop.browserOnlyHint', { hotkey: 'Alt+Shift+S' }),
-      )
+      expect(browserFallback?.querySelectorAll('kbd')).toHaveLength(0)
+      expect(browserFallback?.textContent).not.toContain('Alt+Shift+S')
+      expect(browserFallback?.textContent).toContain(tEn('settings.hotkeys.desktop.browserOnlyHint'))
     })
   })
 
@@ -2661,15 +2679,11 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       })
       expect(switchNativeSpy).toHaveBeenCalledTimes(1)
 
-      // 2. AppearanceSection collapses low-frequency window fine-tuning by default
+      // 2. AppearanceSection omits deduplicated home window controls (including fine-tune disclosure)
       act(() => {
         root.render(createElement(AppearanceSection, { adapter, t: tZh }))
       })
-      expect(
-        container
-          .querySelector('[data-testid="settings-window-finetune-disclosure"]')
-          ?.getAttribute('aria-expanded'),
-      ).toBe('false')
+      expect(container.querySelector('[data-testid="settings-window-finetune-disclosure"]')).toBeNull()
 
       // 3. HotkeysDesktopSection collapses fixed shortcuts by default and auto-expands on search match
       act(() => {
@@ -3983,6 +3997,1976 @@ describe('UX-7.0 Shared Controls Infrastructure & UX-7.1 General Section', () =>
       })
       expect(savedPill.getAttribute('data-visible')).toBe('true')
       expect(container.textContent).not.toContain('stale link error')
+    })
+  })
+})
+
+describe('UX-7.2 Appearance & UX-7.3 Shortcuts', () => {
+  it('UX-7.2: removes all 12 duplicated home window controls, cleans 4 compound titles, prunes stale nav keywords, and portals frosted glass combobox menus into document.body', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'appearance', t: tZh }))
+      })
+
+      // 1. Clean single-concept titles in ZH
+      expect(container.querySelector('[data-testid="settings-appearance-interface"] h3')?.textContent).toBe('界面')
+      expect(container.querySelector('[data-testid="settings-appearance-typography"] h3')?.textContent).toBe('排版')
+      expect(container.textContent).toContain('正文字体')
+      expect(container.textContent).not.toContain('语言与动效')
+      expect(container.textContent).not.toContain('字体与字号')
+      expect(container.textContent).not.toContain('界面与正文字体')
+
+      // Open sans combobox -> portaled into document.body with curated group title "精选字体" (no "内置与精选字体")
+      const sansBtn = container
+        .querySelector('[data-testid="sans-font-combobox"]')!
+        .querySelector('button')!
+      act(() => {
+        sansBtn.click()
+      })
+      const sansMenuZh = doc.body.querySelector('[data-apsis-combobox-menu="sans-font-combobox"]')!
+      expect(sansMenuZh).not.toBeNull()
+      expect(sansMenuZh.parentNode).toBe(doc.body)
+      expect(sansMenuZh.getAttribute('data-apsis-theme')).toBeTruthy()
+      expect(sansMenuZh.textContent).toContain('精选字体')
+      expect(sansMenuZh.textContent).not.toContain('内置与精选字体')
+
+      // 2. All 12 duplicated Home Window controls are absent from AppearanceSection
+      expect(container.querySelector('input[type="file"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-window-finetune-disclosure"]')).toBeNull()
+      expect(container.querySelector('[data-testid="expand-reference-city-btn"]')).toBeNull()
+      expect(container.querySelector('[data-testid="apply-reference-city-btn"]')).toBeNull()
+      for (const removedControlLabel of [
+        tZh('home.env.section.time'),
+        tZh('home.env.section.weather'),
+        tZh('home.env.section.backdrop'),
+        tZh('home.env.section.quality'),
+        tZh('home.env.glassClarity'),
+        tZh('home.env.themeTint'),
+        tZh('home.env.dayCeiling'),
+        tZh('home.env.density'),
+        tZh('home.env.hideAwayWhenEmpty'),
+      ]) {
+        expect(
+          container.querySelector(`[aria-label="${removedControlLabel}"]`),
+          `removed home window control "${removedControlLabel}" should not render`,
+        ).toBeNull()
+      }
+      // Live Weather card shows title + accurate top-right hint + SettingsSelect chevron + helpTip on Reference City (and no home window reset button)
+      const weatherCard = container.querySelector('[data-testid="reference-city-console"]')!
+      expect(weatherCard.textContent).not.toContain(tZh('home.env.reset'))
+      expect(weatherCard.querySelector('h3')?.textContent).toBe('实时天气')
+      expect(weatherCard.textContent).toContain('首屏右上角')
+      expect(weatherCard.textContent).not.toContain('右下角')
+      expect(weatherCard.querySelector('[data-testid="settings-weather-city-help"]')).not.toBeNull()
+      const providerWrap = weatherCard.querySelector('[data-apsis-select-wrap]')!
+      expect(providerWrap).not.toBeNull()
+      expect(providerWrap.querySelector('svg')).not.toBeNull()
+
+      // 3. Stale appearance search keywords no longer match 'appearance'; valid keywords still match
+      const navSearch = container.querySelector('[data-testid="settings-nav-search"]')!
+      for (const stale of ['画质', '玻璃', '窗景', '雨窗', 'backdrop', 'glass', 'window', 'rain']) {
+        act(() => {
+          changeInputValue(navSearch, stale)
+        })
+        const matchedIds = container
+          .querySelectorAll('[data-apsis-settings-nav-item]')
+          .map(el => el.getAttribute('data-apsis-settings-nav-item'))
+        expect(matchedIds, `stale keyword "${stale}" should not match appearance`).not.toContain('appearance')
+      }
+      for (const valid of ['外观', '主题', '排版', '实时天气', 'typography', 'weather', 'interface']) {
+        act(() => {
+          changeInputValue(navSearch, valid)
+        })
+        const matchedIds = container
+          .querySelectorAll('[data-apsis-settings-nav-item]')
+          .map(el => el.getAttribute('data-apsis-settings-nav-item'))
+        expect(matchedIds, `valid keyword "${valid}" should match appearance`).toContain('appearance')
+      }
+
+      // 4. Clean single-concept titles & top-right hint in EN
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tEn }))
+      })
+      expect(container.querySelector('[data-testid="settings-appearance-interface"] h3')?.textContent).toBe('Interface')
+      expect(container.querySelector('[data-testid="settings-appearance-typography"] h3')?.textContent).toBe('Typography')
+      expect(container.textContent).toContain('Body font')
+      expect(container.textContent).not.toContain('Language & Motion')
+      expect(container.textContent).not.toContain('Interface & reading font')
+      expect(container.querySelector('[data-testid="reference-city-console"] h3')?.textContent).toBe('Live Weather')
+      expect(container.querySelector('[data-testid="reference-city-console"]')?.textContent).toContain('top-right')
+      expect(container.querySelector('[data-testid="reference-city-console"]')?.textContent).not.toContain('bottom-right')
+
+      const enSansBtn = container
+        .querySelector('[data-testid="sans-font-combobox"]')!
+        .querySelector('button')!
+      act(() => {
+        enSansBtn.click()
+      })
+      const sansMenuEn = doc.body.querySelector('[data-apsis-combobox-menu="sans-font-combobox"]')!
+      expect(sansMenuEn.textContent).toContain('Curated fonts')
+      expect(sansMenuEn.textContent).not.toContain('Bundled & curated fonts')
+
+      // 5. Frosted glass portal CSS + single-row weather provider CSS contract
+      const appearanceCss = readFileSync(
+        resolve(__dirname, '../src/client/settings/components/AppearanceSection.module.css'),
+        'utf8',
+      )
+      expect(appearanceCss).toMatch(/\.comboboxMenu\s*\{[^}]*background:\s*var\(--apsis-lounge-overlay-fill\)/u)
+      expect(appearanceCss).toMatch(
+        /\.comboboxMenu\s*\{[^}]*-webkit-backdrop-filter:\s*var\(--apsis-glass-filter\);[^}]*backdrop-filter:\s*var\(--apsis-glass-filter\);/u,
+      )
+      expect(appearanceCss).toMatch(/\.comboboxMenuPortaled\s*\{[^}]*position:\s*fixed;/u)
+      expect(appearanceCss).toMatch(/\.weatherProviderControl\s*\{[^}]*flex-wrap:\s*nowrap;/u)
+      expect(appearanceCss).toContain('@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)))')
+    })
+  })
+
+  it('UX-7.2: Live Weather suppresses amber warning when sync is off, warns only when sync is on without city, and commits city on pick/Enter/blur with IME & Escape guards', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      await adapter.appearance.weatherClient.configure({
+        enabled: false,
+        city: '',
+        provider: 'met-norway',
+      })
+
+      const configureSpy = vi.spyOn(adapter.appearance.weatherClient, 'configure')
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tZh, onSaved, onClearSaved }))
+      })
+
+      // 1. Sync OFF + empty city -> ZERO amber warning banner & Sync Now disabled
+      expect(container.querySelector('[data-testid="live-weather-warn-banner"]')).toBeNull()
+      expect(container.textContent).not.toContain(tZh('home.env.realWeather.noCity'))
+      expect(container.querySelector('[data-testid="live-weather-refresh-btn"]')!.disabled).toBe(true)
+
+      // 2. Turn sync ON while city is still empty -> amber warning appears & Sync Now stays disabled
+      await act(async () => {
+        container.querySelector('[data-testid="live-weather-sync-toggle"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="live-weather-warn-banner"]')?.textContent).toContain(
+        tZh('home.env.realWeather.noCity'),
+      )
+      expect(container.querySelector('[data-testid="live-weather-refresh-btn"]')!.disabled).toBe(true)
+      expect(onSaved).toHaveBeenCalledTimes(1)
+
+      // 3. Pick a suggestion from portaled autocomplete -> commits immediately, clears amber warning, enables Sync Now
+      const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, '杭州')
+      })
+      const cityMenu = doc.body.querySelector('[data-apsis-combobox-menu="reference-city-menu"]')!
+      expect(cityMenu).not.toBeNull()
+      expect(cityMenu.parentNode).toBe(doc.body)
+      const hangzhouOpt = cityMenu
+        .querySelectorAll('button[role="option"]')
+        .find(opt => opt.textContent.includes('杭州'))!
+      expect(hangzhouOpt).toBeDefined()
+      await act(async () => {
+        hangzhouOpt.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.appearance.weatherClient.getState().serverState?.city).toBe('杭州')
+      expect(container.querySelector('[data-testid="live-weather-warn-banner"]')).toBeNull()
+      expect(container.querySelector('[data-testid="live-weather-refresh-btn"]')!.disabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // 4. IME isComposing Enter does NOT commit; Escape reverts draft without calling configure
+      const callsBeforeDraft = configureSpy.mock.calls.length
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'shanghai')
+        cityInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
+        )
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeDraft)
+
+      act(() => {
+        cityInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        )
+      })
+      expect(cityInput.value).toBe('杭州')
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeDraft)
+
+      // 5. Clearing input and blurring reverts to last committed city without calling configure
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, '   ')
+        cityInput.blur()
+      })
+      expect(cityInput.value).toBe('杭州')
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeDraft)
+
+      // 6. Changing city and blurring commits once and fires onSaved
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'London')
+      })
+      await act(async () => {
+        cityInput.blur()
+        await flushMicrotasks()
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeDraft + 1)
+      expect(configureSpy.mock.calls.at(-1)?.[0]).toEqual({ city: 'London' })
+      expect(onSaved).toHaveBeenCalledTimes(3)
+
+      // 7. Weather write failure clears saved notice and shows error banner
+      configureSpy.mockRejectedValueOnce(new Error('weather endpoint offline'))
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Paris')
+      })
+      await act(async () => {
+        cityInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain(
+        'weather endpoint offline',
+      )
+      expect(onSaved).toHaveBeenCalledTimes(3)
+      expect(onClearSaved).toHaveBeenCalled()
+    })
+  })
+
+  it('UX-7.2: Typography disables Reset at default, commits custom fonts on Enter/blur (not per keystroke) with IME/Escape safety, and fires onSaved', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const setTypoSpy = vi.spyOn(adapter.appearance.appearanceStore, 'setTypography')
+      const onSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tZh, onSaved }))
+      })
+
+      // 1. Reset default button starts disabled while typography is at default
+      const resetBtn = container.querySelector('[data-testid="typography-reset-default"]')!
+      expect(resetBtn).not.toBeNull()
+      expect(resetBtn.disabled).toBe(true)
+
+      // 2. Select 'custom' sans font from portaled menu -> enables Reset default & shows custom input
+      const sansTrigger = container
+        .querySelector('[data-testid="sans-font-combobox"]')!
+        .querySelector('button')!
+      act(() => {
+        sansTrigger.click()
+      })
+      const customSansOpt = doc.body
+        .querySelector('[data-apsis-combobox-menu="sans-font-combobox"]')!
+        .querySelectorAll('button[role="option"]')
+        .find(o => o.textContent.includes(tZh('settings.appearance.font.sans.custom')))!
+      act(() => {
+        customSansOpt.click()
+      })
+      expect(resetBtn.disabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(1)
+
+      // Typing into custom sans input does NOT call setTypography per keystroke
+      const callsAfterSelect = setTypoSpy.mock.calls.length
+      const customSansInput = container.querySelector('[data-testid="custom-sans-font-input"]')!
+      expect(customSansInput).not.toBeNull()
+      act(() => {
+        changeInputValue(customSansInput, 'I')
+        changeInputValue(customSansInput, 'IB')
+        changeInputValue(customSansInput, 'IBM Plex Sans')
+      })
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsAfterSelect)
+
+      // IME Enter does not commit
+      act(() => {
+        customSansInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
+        )
+      })
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsAfterSelect)
+
+      // Escape reverts draft without writing
+      act(() => {
+        customSansInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        )
+      })
+      expect(customSansInput.value).toBe('')
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsAfterSelect)
+
+      // Typing again and blurring commits ONCE and triggers onSaved
+      act(() => {
+        customSansInput.focus()
+        changeInputValue(customSansInput, 'IBM Plex Sans')
+        customSansInput.blur()
+      })
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsAfterSelect + 1)
+      expect(adapter.appearance.appearanceStore.getState().typography.customSansFamily).toBe('IBM Plex Sans')
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // P3-1: Switching back to default preset while customSansFamily is still stored keeps Reset enabled!
+      act(() => {
+        sansTrigger.click()
+      })
+      const defaultSansOpt = doc.body
+        .querySelector('[data-apsis-combobox-menu="sans-font-combobox"]')!
+        .querySelectorAll('button[role="option"]')
+        .find(o => o.textContent.includes(tZh('settings.appearance.font.sans.noto-sans-sc')))!
+      act(() => {
+        defaultSansOpt.click()
+      })
+      expect(resetBtn.disabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(3)
+
+      // Custom mono font commits via Enter (not per keystroke)
+      const monoTrigger = container
+        .querySelector('[data-testid="mono-font-combobox"]')!
+        .querySelector('button')!
+      act(() => {
+        monoTrigger.click()
+      })
+      const customMonoOpt = doc.body
+        .querySelector('[data-apsis-combobox-menu="mono-font-combobox"]')!
+        .querySelectorAll('button[role="option"]')
+        .find(o => o.textContent.includes(tZh('settings.appearance.font.mono.custom')))!
+      act(() => {
+        customMonoOpt.click()
+      })
+      expect(onSaved).toHaveBeenCalledTimes(4)
+      const callsBeforeMonoType = setTypoSpy.mock.calls.length
+      const customMonoInput = container.querySelector('[data-testid="custom-mono-font-input"]')!
+      act(() => {
+        changeInputValue(customMonoInput, 'Maple Mono')
+      })
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsBeforeMonoType)
+      act(() => {
+        customMonoInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+      })
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsBeforeMonoType + 1)
+      expect(adapter.appearance.appearanceStore.getState().typography.customMonoFamily).toBe('Maple Mono')
+      expect(onSaved).toHaveBeenCalledTimes(5)
+
+      // Body size slider commits on release and triggers onSaved
+      const bodySlider = container.querySelector('[data-testid="typography-body-size-slider"]')!
+      act(() => {
+        changeInputValue(bodySlider, '18')
+      })
+      act(() => {
+        bodySlider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
+      })
+      expect(adapter.appearance.appearanceStore.getState().typography.bodyFontSize).toBe(18)
+      expect(onSaved).toHaveBeenCalledTimes(6)
+
+      // Clicking Reset default restores defaults (including clearing custom families), disables Reset again, and triggers onSaved
+      act(() => {
+        resetBtn.click()
+      })
+      expect(adapter.appearance.appearanceStore.getState().typography.sansFontId).toBe('noto-sans-sc')
+      expect(adapter.appearance.appearanceStore.getState().typography.customSansFamily).toBe('')
+      expect(adapter.appearance.appearanceStore.getState().typography.monoFontId).toBe('jetbrains-mono')
+      expect(adapter.appearance.appearanceStore.getState().typography.customMonoFamily).toBe('')
+      expect(adapter.appearance.appearanceStore.getState().typography.bodyFontSize).toBe(16)
+      expect(resetBtn.disabled).toBe(true)
+      expect(onSaved).toHaveBeenCalledTimes(7)
+    })
+  })
+
+  it('UX-7.3: Hotkeys supports Edit, Disable <-> Enable round-trip (remembering prior hotkey), clean-mode Enable -> record, borderless SettingsKbd, hidden row.id, and single-concept group titles', async () => {
+    await withMountedDom(async ({ container, root, dispatchWindowKeyDown }) => {
+      // 1. SettingsKbd handles both '+'-delimited and plain key arrays cleanly, with zero button-like border CSS
+      act(() => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(SettingsKbd, {
+              keys: ['Ctrl', '+', 'Alt', '+', 'Shift', '+', 'U'],
+              className: 'kbd-win',
+            }),
+            createElement(SettingsKbd, {
+              keys: ['Ctrl', 'Alt', 'Shift', 'U'],
+              className: 'kbd-plain',
+            }),
+            createElement(SettingsKbd, {
+              keys: ['Ctrl', '+', '+'],
+              className: 'kbd-plus',
+            }),
+            createElement(SettingsKbd, {
+              keys: ['Esc'],
+              className: 'kbd-single',
+            }),
+          ),
+        )
+      })
+      const kbdWin = container.querySelector('.kbd-win')!
+      const kbdPlain = container.querySelector('.kbd-plain')!
+      const kbdPlus = container.querySelector('.kbd-plus')!
+      const kbdSingle = container.querySelector('.kbd-single')!
+
+      expect(kbdWin.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Ctrl', 'Alt', 'Shift', 'U'])
+      expect(kbdWin.querySelectorAll('[data-apsis-kbd-sep]')).toHaveLength(3)
+      expect(kbdPlain.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Ctrl', 'Alt', 'Shift', 'U'])
+      expect(kbdPlain.querySelectorAll('[data-apsis-kbd-sep]')).toHaveLength(3)
+      expect(kbdPlus.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Ctrl', '+'])
+      expect(kbdPlus.querySelectorAll('[data-apsis-kbd-sep]')).toHaveLength(1)
+      expect(kbdSingle.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Esc'])
+      expect(kbdSingle.querySelectorAll('[data-apsis-kbd-sep]')).toHaveLength(0)
+
+      const controlsCss = readFileSync(
+        resolve(__dirname, '../src/client/settings/components/SettingsControls.module.css'),
+        'utf8',
+      )
+      expect(controlsCss).toMatch(/\.kbd\s*\{[^}]*border:\s*0;[^}]*background:\s*transparent;[^}]*box-shadow:\s*none;/u)
+      expect(controlsCss).not.toContain('--apsis-kbd-fill')
+      expect(controlsCss).not.toContain('--apsis-kbd-ring')
+
+      // 2. Desktop global hotkey: Edit label, Disable <-> Enable round-trip, Reset without parens & disabled when default
+      const desktopAdapter = makeAdapter('desktop')
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter: desktopAdapter, t: tZh, onSaved, onClearSaved }))
+      })
+
+      const editBtn = container.querySelector('[data-testid="settings-desktop-hotkey-record-btn"]')!
+      const toggleBtn = container.querySelector('[data-testid="settings-desktop-hotkey-disable-btn"]')!
+      const resetBtn = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')!
+
+      expect(editBtn.textContent).toBe('编辑')
+      expect(toggleBtn.textContent).toBe('禁用')
+      expect(toggleBtn.disabled).toBe(false)
+      expect(resetBtn.textContent).toBe('恢复默认')
+      expect(resetBtn.textContent).not.toContain('(')
+      expect(resetBtn.disabled).toBe(true)
+
+      // Hidden internal command IDs in visible text (preserved only on title attribute)
+      const inAppCard = container.querySelector('[data-testid="settings-inapp-shortcuts-card"]')!
+      expect(inAppCard.textContent).not.toContain('apsis.ui.toggle')
+      expect(inAppCard.textContent).not.toContain('sidebar.left.toggle')
+      expect(inAppCard.textContent).not.toContain('settings.open')
+      expect(inAppCard.querySelector('[title="apsis.ui.toggle"]')).not.toBeNull()
+      expect(inAppCard.querySelector('[title="sidebar.left.toggle"]')).not.toBeNull()
+
+      // Fixed shortcuts: hidden row.id + single-concept group titles ("输入" / "菜单")
+      act(() => {
+        container.querySelector('[data-testid="settings-fixed-shortcuts-disclosure"]')!.click()
+      })
+      const fixedCard = container.querySelector('[data-testid="settings-fixed-shortcuts-card"]')!
+      expect(fixedCard.textContent).not.toContain('conversation.stop')
+      expect(fixedCard.textContent).not.toContain('outline.jump')
+      expect(fixedCard.querySelector('[title="conversation.stop"]')).not.toBeNull()
+      expect(fixedCard.textContent).toContain('输入')
+      expect(fixedCard.textContent).not.toContain('输入与编辑')
+      expect(tZh('settings.hotkeys.inApp.group.menus')).toBe('菜单')
+      expect(tEn('settings.hotkeys.inApp.group.input')).toBe('Input')
+      expect(tEn('settings.hotkeys.inApp.group.menus')).toBe('Menus')
+
+      // Record custom hotkey Ctrl+Shift+K -> enables Reset default & fires onSaved
+      act(() => {
+        editBtn.click()
+      })
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true })
+        await flushMicrotasks()
+      })
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('CommandOrControl+Shift+K')
+      expect(resetBtn.disabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(1)
+
+      // Click Disable -> sets null, button stays clickable and switches to "启用"
+      await act(async () => {
+        toggleBtn.click()
+        await flushMicrotasks()
+      })
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBeNull()
+      expect(toggleBtn.disabled).toBe(false)
+      expect(toggleBtn.textContent).toBe('启用')
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // Click Enable -> restores remembered CommandOrControl+Shift+K (NOT Alt+Shift+S!)
+      await act(async () => {
+        toggleBtn.click()
+        await flushMicrotasks()
+      })
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('CommandOrControl+Shift+K')
+      expect(toggleBtn.textContent).toBe('禁用')
+      expect(onSaved).toHaveBeenCalledTimes(3)
+
+      // Click Reset default -> restores Alt+Shift+S and disables Reset button again
+      await act(async () => {
+        resetBtn.click()
+        await flushMicrotasks()
+      })
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('Alt+Shift+S')
+      expect(resetBtn.disabled).toBe(true)
+      expect(onSaved).toHaveBeenCalledTimes(4)
+
+      // In-app edit + Reset all defaults triggers onSaved and disables Reset all afterward
+      const resetAllBtn = container.querySelector('[data-testid="settings-shortcuts-reset-all"]')!
+      expect(resetAllBtn.disabled).toBe(true)
+      act(() => {
+        container.querySelector('[data-testid="settings-shortcut-edit-sidebar.left.toggle"]')!.click()
+      })
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'l', code: 'KeyL', ctrlKey: true, altKey: true })
+        await flushMicrotasks()
+      })
+      expect(resetAllBtn.disabled).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(5)
+
+      await act(async () => {
+        resetAllBtn.click()
+        await flushMicrotasks()
+      })
+      expect(resetAllBtn.disabled).toBe(true)
+      expect(onSaved).toHaveBeenCalledTimes(6)
+
+      // 3. Clean mode (hotkey: null, defaultHotkey: null): clicking Enable enters recording without passing null to setGlobalHotkey
+      const cleanListeners = new Set<() => void>()
+      let cleanState = {
+        ...makeAdapter('desktop').hotkeys.state.getSnapshot(),
+        desktopHotkey: {
+          hotkey: null as string | null,
+          registered: false,
+          defaultHotkey: null as string | null,
+          overriddenByFlag: false,
+          platform: 'win32',
+        },
+      }
+      const cleanSetSpy = vi.fn(async (next: string | null) => {
+        const info = {
+          ok: true,
+          hotkey: next,
+          registered: next !== null,
+          defaultHotkey: null,
+          overriddenByFlag: false,
+          platform: 'win32',
+        }
+        cleanState = { ...cleanState, desktopHotkey: info }
+        for (const fn of [...cleanListeners]) fn()
+        return info
+      })
+      const baseClean = makeAdapter('desktop')
+      const cleanAdapter: ApsisSettingsAdapter = {
+        ...baseClean,
+        hotkeys: {
+          ...baseClean.hotkeys,
+          state: {
+            getSnapshot: () => cleanState,
+            subscribe(fn) {
+              cleanListeners.add(fn)
+              return () => {
+                cleanListeners.delete(fn)
+              }
+            },
+          },
+          setGlobalHotkey: cleanSetSpy,
+        },
+      }
+
+      const cleanOnSaved = vi.fn()
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter: cleanAdapter, t: tEn, onSaved: cleanOnSaved }))
+      })
+
+      const cleanToggle = container.querySelector('[data-testid="settings-desktop-hotkey-disable-btn"]')!
+      const cleanReset = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')!
+      expect(cleanToggle.textContent).toBe('Enable')
+      expect(cleanToggle.disabled).toBe(false)
+      expect(cleanReset.disabled).toBe(true)
+
+      // Click Enable when both lastEnabled & defaultHotkey are null -> enters recording mode, never calls setGlobalHotkey(null)
+      act(() => {
+        cleanToggle.click()
+      })
+      expect(cleanSetSpy).not.toHaveBeenCalled()
+      expect(container.querySelector('[data-testid="settings-desktop-hotkey-recorder"]')).not.toBeNull()
+
+      // Press Ctrl+Alt+P -> records and saves, enables Reset default
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'p', code: 'KeyP', ctrlKey: true, altKey: true })
+        await flushMicrotasks()
+      })
+      expect(cleanSetSpy).toHaveBeenCalledWith('CommandOrControl+Alt+P')
+      expect(cleanOnSaved).toHaveBeenCalledTimes(1)
+      expect(cleanReset.disabled).toBe(false)
+
+      // Disable then re-Enable in clean mode -> restores remembered CommandOrControl+Alt+P directly!
+      await act(async () => {
+        cleanToggle.click()
+        await flushMicrotasks()
+      })
+      expect(cleanSetSpy).toHaveBeenLastCalledWith(null)
+      expect(cleanToggle.textContent).toBe('Enable')
+      expect(cleanReset.disabled).toBe(true)
+
+      await act(async () => {
+        cleanToggle.click()
+        await flushMicrotasks()
+      })
+      expect(cleanSetSpy).toHaveBeenLastCalledWith('CommandOrControl+Alt+P')
+      expect(cleanToggle.textContent).toBe('Disable')
+      expect(cleanOnSaved).toHaveBeenCalledTimes(3)
+
+      // 4. Freshly mounted disabled state with non-null defaultHotkey ('Alt+Shift+S'): Enable falls back to defaultHotkey
+      const preDisabledBase = makeAdapter('desktop')
+      await preDisabledBase.hotkeys.setGlobalHotkey(null)
+      const preDisabledSetSpy = vi.spyOn(preDisabledBase.hotkeys, 'setGlobalHotkey')
+      const preDisabledOnSaved = vi.fn()
+      act(() => {
+        root.render(
+          createElement(HotkeysDesktopSection, {
+            adapter: preDisabledBase,
+            t: tEn,
+            onSaved: preDisabledOnSaved,
+          }),
+        )
+      })
+      const preDisabledToggle = container.querySelector('[data-testid="settings-desktop-hotkey-disable-btn"]')!
+      expect(preDisabledToggle.textContent).toBe('Enable')
+      await act(async () => {
+        preDisabledToggle.click()
+        await flushMicrotasks()
+      })
+      expect(preDisabledSetSpy).toHaveBeenLastCalledWith('Alt+Shift+S')
+      expect(preDisabledBase.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('Alt+Shift+S')
+      expect(preDisabledOnSaved).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('UX-7.2/7.3 Round-2 Codex & Live-Audit regressions: SettingsKbd or/sequence/literal-slash/plus, spotlight interception, row borderless CSS, no Fixed badge, section-switch hotkey memory, and row error version guard', async () => {
+    await withMountedDom(async ({ container, doc, win, root, dispatchWindowKeyDown }) => {
+      // 1. SettingsKbd distinguishes combo (+), alternatives (/), sequence (space), and preserves trailing '/' or '+'
+      act(() => {
+        root.render(
+          createElement(
+            'div',
+            null,
+            createElement(SettingsKbd, { keys: ['↑', '↓'], className: 'kbd-arrows' }),
+            createElement(SettingsKbd, { keys: ['Esc', 'Esc'], className: 'kbd-double-esc' }),
+            createElement(SettingsKbd, { keys: ['Ctrl', '/'], className: 'kbd-slash' }),
+            createElement(SettingsKbd, { keys: ['Ctrl', '+'], className: 'kbd-trailing-plus' }),
+            createElement(SettingsKbd, { keys: ['Shift', '+', 'Enter'], className: 'kbd-shift-enter' }),
+          ),
+        )
+      })
+      const kbdArrows = container.querySelector('.kbd-arrows')!
+      expect(kbdArrows.getAttribute('data-apsis-kbd-mode')).toBe('or')
+      expect(kbdArrows.getAttribute('aria-label')).toBe('↑ / ↓')
+      expect(kbdArrows.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['↑', '↓'])
+      expect(kbdArrows.querySelectorAll('[data-apsis-kbd-sep="/"]')).toHaveLength(1)
+      expect(kbdArrows.querySelectorAll('[data-apsis-kbd-sep="+"]')).toHaveLength(0)
+
+      const kbdDoubleEsc = container.querySelector('.kbd-double-esc')!
+      expect(kbdDoubleEsc.getAttribute('data-apsis-kbd-mode')).toBe('sequence')
+      expect(kbdDoubleEsc.getAttribute('aria-label')).toBe('Esc Esc')
+      expect(kbdDoubleEsc.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Esc', 'Esc'])
+      expect(kbdDoubleEsc.querySelectorAll('[data-apsis-kbd-sep]')).toHaveLength(0)
+
+      const kbdSlash = container.querySelector('.kbd-slash')!
+      expect(kbdSlash.getAttribute('data-apsis-kbd-mode')).toBe('combo')
+      expect(kbdSlash.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Ctrl', '/'])
+      expect(kbdSlash.querySelectorAll('[data-apsis-kbd-sep="+"]')).toHaveLength(1)
+
+      const kbdTrailingPlus = container.querySelector('.kbd-trailing-plus')!
+      expect(kbdTrailingPlus.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Ctrl', '+'])
+      expect(kbdTrailingPlus.querySelectorAll('[data-apsis-kbd-sep="+"]')).toHaveLength(1)
+
+      const kbdShiftEnter = container.querySelector('.kbd-shift-enter')!
+      expect(kbdShiftEnter.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Shift', 'Enter'])
+      expect(kbdShiftEnter.querySelectorAll('[data-apsis-kbd-sep="+"]')).toHaveLength(1)
+
+      // 2. Micro-polish CSS: no border-top between shortcut rows
+      const opsCss = readFileSync(
+        resolve(__dirname, '../src/client/settings/components/OpsSections.module.css'),
+        'utf8',
+      )
+      expect(opsCss).not.toMatch(/\.shortcutRow\s*\{[^}]*border-top:/u)
+
+      // 3. P2-5: Disabling custom global hotkey persists restore target across Settings section switches
+      const adapter = makeAdapter('desktop')
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, defaultSection: 'hotkeys', t: tZh }))
+      })
+
+      // Fixed shortcuts omit redundant per-row "固定" badge (only the outer disclosure title mentions 固定)
+      act(() => {
+        container.querySelector('[data-testid="settings-fixed-shortcuts-disclosure"]')!.click()
+      })
+      const fixedRows = container
+        .querySelector('[data-testid="settings-fixed-shortcuts-card"]')!
+        .querySelectorAll('[role="listitem"]')
+      expect(fixedRows.length).toBeGreaterThan(0)
+      for (const row of fixedRows) {
+        expect(row.textContent).not.toContain(tZh('settings.hotkeys.inApp.fixedBadge'))
+      }
+
+      // Record Ctrl+Shift+K, disable it, switch to Appearance, return to Hotkeys, click Enable -> restores Ctrl+Shift+K!
+      act(() => {
+        container.querySelector('[data-testid="settings-desktop-hotkey-record-btn"]')!.click()
+      })
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true })
+        await flushMicrotasks()
+      })
+      expect(adapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('CommandOrControl+Shift+K')
+
+      await act(async () => {
+        container.querySelector('[data-testid="settings-desktop-hotkey-disable-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBeNull()
+
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-appearance"]')!.click()
+      })
+      expect(container.querySelector('[data-apsis-settings-section="appearance"]')).not.toBeNull()
+
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-hotkeys"]')!.click()
+      })
+      const enableAfterReturn = container.querySelector('[data-testid="settings-desktop-hotkey-disable-btn"]')!
+      expect(enableAfterReturn.textContent).toBe('启用')
+      await act(async () => {
+        enableAfterReturn.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('CommandOrControl+Shift+K')
+
+      // 4. Recording calls stopImmediatePropagation() blocking sibling window capture listeners & suppresses dsh:spotlight:open
+      const laterCaptureSpy = vi.fn()
+      const spotlightCloseSpy = vi.fn()
+      ;(win.addEventListener as (t: string, fn: (e: unknown) => void, cap?: boolean) => void)(
+        'dsh:spotlight:close',
+        spotlightCloseSpy,
+      )
+      act(() => {
+        container.querySelector('[data-testid="settings-shortcut-edit-sidebar.left.toggle"]')!.click()
+      })
+      expect(doc.documentElement.getAttribute('data-apsis-shortcut-recording')).toBe('true')
+      ;(win.addEventListener as (t: string, fn: (e: unknown) => void, cap?: boolean) => void)(
+        'keydown',
+        laterCaptureSpy,
+        true,
+      )
+      const openEvt = createFakeEvent('dsh:spotlight:open', { cancelable: true })
+      ;(win.dispatchEvent as (e: FakeEvent) => boolean)(openEvt)
+      expect(openEvt.defaultPrevented).toBe(true)
+      expect(spotlightCloseSpy).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'k', code: 'KeyK', ctrlKey: true, altKey: true, shiftKey: true })
+        await flushMicrotasks()
+      })
+      expect(laterCaptureSpy).not.toHaveBeenCalled()
+      ;(win.removeEventListener as (t: string, fn: (e: unknown) => void, cap?: boolean) => void)(
+        'keydown',
+        laterCaptureSpy,
+        true,
+      )
+      ;(win.removeEventListener as (t: string, fn: (e: unknown) => void, cap?: boolean) => void)(
+        'dsh:spotlight:close',
+        spotlightCloseSpy,
+      )
+
+      // 5. P3-4: Stale in-flight setShortcutBinding success does NOT wipe a newer validation error on the same row
+      let resolveSlowSet: ((res: { readonly status: 'saved' }) => void) | null = null
+      vi.spyOn(adapter.hotkeys, 'setShortcutBinding').mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            resolveSlowSet = resolve
+          }),
+      )
+      act(() => {
+        container.querySelector('[data-testid="settings-shortcut-edit-sidebar.left.toggle"]')!.click()
+      })
+      act(() => {
+        dispatchWindowKeyDown({ key: 'm', code: 'KeyM', ctrlKey: true, altKey: true })
+      })
+      // Re-open recorder while slow save is still pending and press unsupported key 'Home'
+      act(() => {
+        container.querySelector('[data-testid="settings-shortcut-edit-sidebar.left.toggle"]')!.click()
+      })
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Home', code: 'Home', ctrlKey: true })
+      })
+      expect(
+        container.querySelector('[data-apsis-shortcut-row="sidebar.left.toggle"]')?.textContent,
+      ).toContain(tZh('settings.hotkeys.inApp.issue.unsupportedKey'))
+
+      await act(async () => {
+        resolveSlowSet?.({ status: 'saved' })
+        await flushMicrotasks()
+      })
+      expect(
+        container.querySelector('[data-apsis-shortcut-row="sidebar.left.toggle"]')?.textContent,
+      ).toContain(tZh('settings.hotkeys.inApp.issue.unsupportedKey'))
+    })
+  })
+
+  it('UX-7.2 Round-2 Codex regressions: city race safety (P2-1), blur-to-toggle coordination (P2-2), per-field weather errors (P2-3), IME blur deferral (P2-4), and Escape on portaled city option (P3-2)', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      await adapter.appearance.weatherClient.configure({
+        enabled: true,
+        city: 'Berlin',
+        provider: 'met-norway',
+      })
+      const origConfigure = adapter.appearance.weatherClient.configure.bind(adapter.appearance.weatherClient)
+      const resolvers: Array<{
+        readonly input: { readonly enabled?: boolean; readonly city?: string; readonly provider?: 'met-norway' | 'open-meteo' }
+        readonly resolve: (opts?: { readonly staleOnly?: boolean }) => void
+        readonly reject: (err: Error) => void
+      }> = []
+
+      const configureSpy = vi.spyOn(adapter.appearance.weatherClient, 'configure').mockImplementation(
+        input =>
+          new Promise((resolve, reject) => {
+            resolvers.push({
+              input,
+              resolve: opts => {
+                if (opts?.staleOnly) {
+                  // Simulates an out-of-order late HTTP response arriving after a newer server state already landed.
+                  resolve(adapter.appearance.weatherClient.getState().serverState)
+                  return
+                }
+                void origConfigure(input).then(resolve, reject)
+              },
+              reject,
+            })
+          }),
+      )
+
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tEn, onSaved, onClearSaved }))
+      })
+
+      const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+      expect(cityInput.value).toBe('Berlin')
+
+      // P2-1a & P2-1b: Submit Tokyo (req 0), while in-flight type London -> resolving req 0 MUST NOT clobber London!
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Tokyo')
+      })
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(resolvers).toHaveLength(1)
+      expect(resolvers[0]!.input).toEqual({ city: 'Tokyo' })
+
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'London')
+      })
+      await act(async () => {
+        resolvers[0]!.resolve()
+        await flushMicrotasks()
+      })
+      expect(cityInput.value).toBe('London')
+
+      // P2-1c: Submit London (req 1), then while in-flight re-submit Tokyo (req 2) -> req 2 MUST NOT be falsely deduped; out-of-order resolution keeps Tokyo!
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(resolvers).toHaveLength(2)
+      expect(resolvers[1]!.input).toEqual({ city: 'London' })
+
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Tokyo')
+      })
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(resolvers).toHaveLength(3)
+      expect(resolvers[2]!.input).toEqual({ city: 'Tokyo' })
+
+      await act(async () => {
+        resolvers[2]!.resolve()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        resolvers[1]!.resolve({ staleOnly: true })
+        await flushMicrotasks()
+      })
+      expect(cityInput.value).toBe('Tokyo')
+      // Escape revert baseline must also be Tokyo (never overwritten by stale London response)
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'TempDraft')
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(cityInput.value).toBe('Tokyo')
+
+      // P2-3: City commit fails -> switching provider succeeds -> city error stays visible & onSaved does NOT fire!
+      const savedBeforeFail = onSaved.mock.calls.length
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'InvalidPlace')
+      })
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      await act(async () => {
+        resolvers[3]!.reject(new Error('geocode failed'))
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain('geocode failed')
+
+      const providerSelect = container.querySelector('[data-testid="live-weather-provider-select"]')!
+      act(() => {
+        changeSelectValue(providerSelect, 'open-meteo')
+      })
+      await act(async () => {
+        resolvers[4]!.resolve()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain('geocode failed')
+      expect(onSaved).toHaveBeenCalledTimes(savedBeforeFail)
+
+      // P3-2: Focus portaled city suggestion and press Escape -> closes menu, reverts to Tokyo, clears city error, blur does NOT commit!
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Tok')
+      })
+      const cityMenu = doc.body.querySelector('[data-apsis-combobox-menu="reference-city-menu"]')!
+      expect(cityMenu).not.toBeNull()
+      const firstOption = cityMenu.querySelector('button[role="option"]')!
+      act(() => {
+        firstOption.focus()
+        firstOption.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(doc.body.querySelector('[data-apsis-combobox-menu="reference-city-menu"]')).toBeNull()
+      expect(cityInput.value).toBe('Tokyo')
+      expect(container.querySelector('[data-testid="live-weather-error-banner"]')).toBeNull()
+
+      // P2-2: Edit city while sync ON, then mousedown + blur + click Toggle OFF -> toggle NOT disabled, sends atomic { enabled: false, city: 'Paris' }!
+      const callsBeforeToggle = configureSpy.mock.calls.length
+      const syncToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Paris')
+      })
+      act(() => {
+        syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+        syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+        cityInput.blur()
+        expect(syncToggle.disabled).toBe(false)
+        syncToggle.click()
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeToggle + 1)
+      expect(configureSpy.mock.calls.at(-1)?.[0]).toEqual({ enabled: false, city: 'Paris' })
+      await act(async () => {
+        resolvers.at(-1)!.resolve()
+        await flushMicrotasks()
+      })
+      expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
+      expect(adapter.appearance.weatherClient.getState().serverState?.city).toBe('Paris')
+
+      // P2-4: IME blur deferral on reference city AND custom font inputs (compositionstart -> pinyin -> blur -> compositionend)
+      const callsBeforeImeCity = configureSpy.mock.calls.length
+      act(() => {
+        cityInput.focus()
+        cityInput.dispatchEvent(createFakeEvent('compositionstart', { bubbles: true }))
+        changeInputValue(cityInput, 'dongjing')
+        cityInput.blur()
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeImeCity)
+
+      act(() => {
+        cityInput.value = '东京'
+        cityInput.dispatchEvent(createFakeEvent('compositionend', { bubbles: true }))
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeImeCity + 1)
+      expect(configureSpy.mock.calls.at(-1)?.[0]).toEqual({ city: '东京' })
+      await act(async () => {
+        resolvers.at(-1)!.resolve()
+        await flushMicrotasks()
+      })
+
+      // Same IME blur deferral for custom sans font input
+      const setTypoSpy = vi.spyOn(adapter.appearance.appearanceStore, 'setTypography')
+      const sansBtn = container.querySelector('[data-testid="sans-font-combobox"] button')!
+      act(() => {
+        sansBtn.click()
+      })
+      const customSansOpt = doc.body
+        .querySelector('[data-apsis-combobox-menu="sans-font-combobox"]')!
+        .querySelectorAll('button[role="option"]')
+        .find(o => o.textContent.includes(tEn('settings.appearance.font.sans.custom')))!
+      act(() => {
+        customSansOpt.click()
+      })
+      const callsBeforeImeSans = setTypoSpy.mock.calls.length
+      const customSansInput = container.querySelector('[data-testid="custom-sans-font-input"]')!
+      act(() => {
+        customSansInput.focus()
+        customSansInput.dispatchEvent(createFakeEvent('compositionstart', { bubbles: true }))
+        changeInputValue(customSansInput, 'siyuan')
+        customSansInput.blur()
+      })
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsBeforeImeSans)
+      act(() => {
+        customSansInput.value = '思源黑体'
+        customSansInput.dispatchEvent(createFakeEvent('compositionend', { bubbles: true }))
+      })
+      expect(setTypoSpy).toHaveBeenCalledTimes(callsBeforeImeSans + 1)
+      expect(adapter.appearance.appearanceStore.getState().typography.customSansFamily).toBe('思源黑体')
+    })
+  })
+
+  it('UX-7.2 Round-3 regressions: omit stale provider on toggle (P2-2), city keyboard navigation (P2-5), portal non-overlap flip & maxHeight (P3-1), Escape/partial-failure/blank-toggle (P2-1 & P3-2), IME+toggle both orders & joint failure SSE/remount safety (P2-3 & P2-4)', async () => {
+    // 1. P3-1: computeComboboxMenuCoords flips above trigger & caps maxHeight so menu NEVER overlaps trigger
+    await withMountedDom(async ({ win }) => {
+      ;(win as { innerWidth: number; innerHeight: number }).innerWidth = 1360
+      ;(win as { innerWidth: number; innerHeight: number }).innerHeight = 860
+
+      const makeFakeRectEl = (rect: {
+        readonly left: number
+        readonly top: number
+        readonly width: number
+        readonly height: number
+      }) =>
+        ({
+          getBoundingClientRect: () => ({
+            ...rect,
+            right: rect.left + rect.width,
+            bottom: rect.top + rect.height,
+          }),
+        }) as unknown as HTMLElement
+
+      // 860px viewport, trigger at 594..626 (218px below, 578px above), 320px tall menu -> MUST flip above
+      const lowerTrigger = makeFakeRectEl({ left: 420, top: 594, width: 320, height: 32 })
+      const tallMenu = makeFakeRectEl({ left: 420, top: 0, width: 320, height: 320 })
+      const coordsAbove = computeComboboxMenuCoords(lowerTrigger, tallMenu)!
+      expect(coordsAbove.placement).toBe('above')
+      expect(coordsAbove.bottom).toBe(860 - (594 - 4))
+      expect(860 - coordsAbove.bottom).toBeLessThanOrEqual(594 - 4)
+      expect(coordsAbove.maxHeight).toBe(594 - 4 - 12)
+      expect(coordsAbove.top).toBeGreaterThanOrEqual(12)
+
+      // First frame before menuEl mounts (estimated 280px) -> also flips above cleanly
+      const coordsEstimatedAbove = computeComboboxMenuCoords(lowerTrigger, null)!
+      expect(coordsEstimatedAbove.placement).toBe('above')
+      expect(860 - coordsEstimatedAbove.bottom).toBeLessThanOrEqual(594 - 4)
+
+      // Short filtered list (84px) fits below cleanly without unnecessary flip
+      const shortMenu = makeFakeRectEl({ left: 420, top: 0, width: 320, height: 84 })
+      const coordsShortBelow = computeComboboxMenuCoords(lowerTrigger, shortMenu)!
+      expect(coordsShortBelow.placement).toBe('below')
+      expect(coordsShortBelow.top).toBe(626 + 4)
+      expect(coordsShortBelow.maxHeight).toBe(860 - 12 - 630)
+
+      // Tight viewport (400px tall) where neither side fits 320px -> picks roomier side & clamps maxHeight without covering trigger
+      ;(win as { innerHeight: number }).innerHeight = 400
+      const midTrigger = makeFakeRectEl({ left: 420, top: 220, width: 320, height: 32 })
+      const coordsTight = computeComboboxMenuCoords(midTrigger, tallMenu)!
+      expect(coordsTight.placement).toBe('above')
+      expect(coordsTight.maxHeight).toBe(220 - 4 - 12)
+      expect(400 - coordsTight.bottom).toBeLessThanOrEqual(220 - 4)
+      expect(coordsTight.top).toBeGreaterThanOrEqual(12)
+    })
+
+    // 2. P2-2 + P2-5 + P3-1 DOM placement + P2-1 + P3-2
+    await withMountedDom(async ({ container, doc, win, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      await adapter.appearance.weatherClient.configure({
+        enabled: false,
+        city: 'Berlin',
+        provider: 'met-norway',
+      })
+      const origConfigure = adapter.appearance.weatherClient.configure.bind(adapter.appearance.weatherClient)
+      const queue: Array<{
+        readonly input: { readonly enabled?: boolean; readonly city?: string; readonly provider?: 'met-norway' | 'open-meteo' }
+        readonly resolve: () => void
+        readonly reject: (err: Error) => void
+      }> = []
+
+      const configureSpy = vi.spyOn(adapter.appearance.weatherClient, 'configure').mockImplementation(
+        input =>
+          new Promise((resolve, reject) => {
+            queue.push({
+              input,
+              resolve: () => {
+                void origConfigure(input).then(resolve, reject)
+              },
+              reject,
+            })
+          }),
+      )
+
+      const onSaved = vi.fn()
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tEn, onSaved }))
+      })
+
+      // P2-2: Switch provider to open-meteo, then immediately toggle sync ON -> toggle payload MUST omit `provider`!
+      const providerSelect = container.querySelector('[data-testid="live-weather-provider-select"]')!
+      const syncToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+      act(() => {
+        changeSelectValue(providerSelect, 'open-meteo')
+      })
+      act(() => {
+        syncToggle.click()
+      })
+      expect(queue).toHaveLength(2)
+      expect(queue[0]!.input).toEqual({ provider: 'open-meteo' })
+      expect(queue[1]!.input).toEqual({ enabled: true })
+      expect(Object.prototype.hasOwnProperty.call(queue[1]!.input, 'provider')).toBe(false)
+
+      await act(async () => {
+        queue[0]!.resolve()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        queue[1]!.resolve()
+        await flushMicrotasks()
+      })
+      expect(adapter.appearance.weatherClient.getState().serverState?.provider).toBe('open-meteo')
+      expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(true)
+
+      // P3-1 DOM: Position reference-city-input near bottom of 860px viewport -> portaled menu flips above with bottom & maxHeight
+      const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+      cityInput.getBoundingClientRect = () => ({
+        left: 420,
+        top: 594,
+        width: 320,
+        height: 32,
+        right: 740,
+        bottom: 626,
+      })
+
+      // P2-5: Keyboard ArrowDown / ArrowUp / wrap / aria-activedescendant / Enter selects highlighted suggestion
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, '')
+      })
+      const cityMenu = doc.body.querySelector('[data-apsis-combobox-menu="reference-city-menu"]')!
+      expect(cityMenu).not.toBeNull()
+      // Give the mounted portaled menu a realistic 12-item height (320px) and trigger resize re-measurement
+      cityMenu.getBoundingClientRect = () => ({
+        left: 420,
+        top: 0,
+        width: 320,
+        height: 320,
+        right: 740,
+        bottom: 320,
+      })
+      act(() => {
+        ;(win.dispatchEvent as (e: FakeEvent) => boolean)(createFakeEvent('resize'))
+      })
+      expect(cityMenu.getAttribute('data-apsis-combobox-placement')).toBe('above')
+      expect(cityMenu.style.getPropertyValue('bottom')).toBe('270px')
+      expect(cityMenu.style.getPropertyValue('maxHeight')).toBe('578px')
+      expect(cityMenu.style.getPropertyValue('top')).toBe('')
+
+      expect(cityInput.getAttribute('role')).toBe('combobox')
+      expect(cityInput.getAttribute('aria-expanded')).toBe('true')
+      expect(cityInput.getAttribute('aria-controls')).toBe(cityMenu.id)
+      expect(cityInput.getAttribute('aria-activedescendant')).toBeNull()
+
+      const options = cityMenu.querySelectorAll('button[role="option"]')
+      expect(options.length).toBeGreaterThan(2)
+
+      // ArrowDown highlights first option
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      })
+      expect(cityInput.getAttribute('aria-activedescendant')).toBe(options[0]!.id)
+      expect(options[0]!.getAttribute('data-active')).toBe('true')
+
+      // ArrowDown again moves to second option
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      })
+      expect(cityInput.getAttribute('aria-activedescendant')).toBe(options[1]!.id)
+      expect(options[1]!.getAttribute('data-active')).toBe('true')
+
+      // ArrowUp twice wraps from index 0 to last option
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+      })
+      expect(cityInput.getAttribute('aria-activedescendant')).toBe(options[options.length - 1]!.id)
+
+      // ArrowDown wraps back to index 0, then Enter picks option 0
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      })
+      expect(cityInput.getAttribute('aria-activedescendant')).toBe(options[0]!.id)
+      const callsBeforePick = configureSpy.mock.calls.length
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforePick + 1)
+      const pickedCityName = queue.at(-1)!.input.city!
+      expect(pickedCityName.length).toBeGreaterThan(0)
+      expect(doc.body.querySelector('[data-apsis-combobox-menu="reference-city-menu"]')).toBeNull()
+      await act(async () => {
+        queue.at(-1)!.resolve()
+        await flushMicrotasks()
+      })
+      expect(cityInput.value).toBe(pickedCityName)
+
+      // P2-1a: Escape while an in-flight city save is running does NOT block the confirmed save from syncing back into the input!
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Tokyo')
+      })
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      const tokyoReq = queue.at(-1)!
+      expect(tokyoReq.input).toEqual({ city: 'Tokyo' })
+
+      // User types temp draft and hits Escape while Tokyo save is still in flight
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'TempScratch')
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(cityInput.value).toBe(pickedCityName)
+
+      // Now Tokyo save finishes -> input MUST sync to Tokyo (not remain stuck on old pickedCityName!)
+      await act(async () => {
+        tokyoReq.resolve()
+        await flushMicrotasks()
+      })
+      expect(cityInput.value).toBe('Tokyo')
+
+      // P2-1b: Req 1 (Osaka) succeeds, Req 2 (InvalidCity) fails -> Escape reverts to Osaka (not stale Tokyo)!
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Osaka')
+      })
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      const osakaReq = queue.at(-1)!
+
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'InvalidCity')
+      })
+      act(() => {
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      const invalidReq = queue.at(-1)!
+
+      await act(async () => {
+        osakaReq.resolve()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        invalidReq.reject(new Error('unknown city'))
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain('unknown city')
+      expect(cityInput.value).toBe('InvalidCity')
+
+      act(() => {
+        cityInput.focus()
+        cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(cityInput.value).toBe('Osaka')
+
+      // P3-2: Clearing city input to blank and clicking sync toggle directly reverts input visibly back to Osaka!
+      const callsBeforeBlankToggle = configureSpy.mock.calls.length
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, '   ')
+      })
+      act(() => {
+        syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+        syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+        cityInput.blur()
+        syncToggle.click()
+      })
+      expect(cityInput.value).toBe('Osaka')
+      expect(configureSpy).toHaveBeenCalledTimes(callsBeforeBlankToggle + 1)
+      expect(queue.at(-1)!.input).toEqual({ enabled: false })
+      await act(async () => {
+        queue.at(-1)!.resolve()
+        await flushMicrotasks()
+      })
+    })
+
+    // 3. P2-3 (IME + Toggle BOTH orders) & P2-4 (Joint failure + SSE push + Escape + remount retry)
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      await adapter.appearance.weatherClient.configure({
+        enabled: true,
+        city: 'Berlin',
+        provider: 'met-norway',
+      })
+      const origConfigure = adapter.appearance.weatherClient.configure.bind(adapter.appearance.weatherClient)
+      const pending: Array<{
+        readonly input: { readonly enabled?: boolean; readonly city?: string; readonly provider?: 'met-norway' | 'open-meteo' }
+        readonly resolve: () => void
+        readonly reject: (err: Error) => void
+      }> = []
+
+      const configureSpy = vi.spyOn(adapter.appearance.weatherClient, 'configure').mockImplementation(
+        input =>
+          new Promise((resolve, reject) => {
+            pending.push({
+              input,
+              resolve: () => {
+                void origConfigure(input).then(resolve, reject)
+              },
+              reject,
+            })
+          }),
+      )
+
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tZh }))
+      })
+
+      const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+      const syncToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+
+      // P2-3 Order 1: pointerdown -> blur -> compositionend -> click (NO intermediate commitCity!)
+      const callsOrder1 = configureSpy.mock.calls.length
+      act(() => {
+        cityInput.focus()
+        cityInput.dispatchEvent(createFakeEvent('compositionstart', { bubbles: true }))
+        changeInputValue(cityInput, 'dongjing')
+        syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+        syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+        cityInput.blur()
+        cityInput.value = '东京'
+        cityInput.dispatchEvent(createFakeEvent('compositionend', { bubbles: true }))
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsOrder1)
+
+      act(() => {
+        syncToggle.click()
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsOrder1 + 1)
+      expect(pending.at(-1)!.input).toEqual({ enabled: false, city: '东京' })
+      await act(async () => {
+        pending.at(-1)!.resolve()
+        await flushMicrotasks()
+      })
+      expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
+      expect(adapter.appearance.weatherClient.getState().serverState?.city).toBe('东京')
+
+      // P2-3 Order 2: pointerdown -> blur -> click (while composing!) -> compositionend (NEVER submits raw pinyin!)
+      const callsOrder2 = configureSpy.mock.calls.length
+      act(() => {
+        cityInput.focus()
+        cityInput.dispatchEvent(createFakeEvent('compositionstart', { bubbles: true }))
+        changeInputValue(cityInput, 'balix')
+        syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+        syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+        cityInput.blur()
+        syncToggle.click()
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsOrder2)
+
+      act(() => {
+        cityInput.value = '巴黎'
+        cityInput.dispatchEvent(createFakeEvent('compositionend', { bubbles: true }))
+      })
+      expect(configureSpy).toHaveBeenCalledTimes(callsOrder2 + 1)
+      expect(pending.at(-1)!.input).toEqual({ enabled: true, city: '巴黎' })
+      await act(async () => {
+        pending.at(-1)!.resolve()
+        await flushMicrotasks()
+      })
+      expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(true)
+      expect(adapter.appearance.weatherClient.getState().serverState?.city).toBe('巴黎')
+    })
+
+    // 4. Real createRealWeatherController + createWeatherClient Round-4 end-to-end regressions (P2-1, P2-2, P2-3, P3-1)
+    const createRealWeatherHarness = (initial: {
+      readonly enabled: boolean
+      readonly city: string
+      readonly provider: 'met-norway' | 'open-meteo'
+    }) => {
+      let failPersist = false
+      const persisted: Array<{ enabled: boolean; city: string; provider: string }> = []
+      const fetchCalls: string[] = []
+      let holdWeatherFetch = false
+      const pendingWeatherFetches: Array<() => void> = []
+
+      const ctrl = createRealWeatherController({
+        initialConfig: initial,
+        cacheDir: null,
+        random: () => 0,
+        fetchImpl: async (url) => {
+          fetchCalls.push(url)
+          if (holdWeatherFetch) {
+            await new Promise<void>(resolve => {
+              pendingWeatherFetches.push(resolve)
+            })
+          }
+          return new Response(
+            JSON.stringify({
+              properties: {
+                timeseries: [{ data: { next_1_hours: { summary: { symbol_code: 'clearsky_day' } } } }],
+              },
+              current: { weather_code: 0 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+        persistConfig: async (patch) => {
+          if (failPersist) throw new Error('disk full')
+          persisted.push({ ...patch })
+        },
+      })
+
+      let sseDelayMode = false
+      let topicSnap = ctrl.getState()
+      const sseListeners = new Set<() => void>()
+      const queuedSseSnapshots: Array<ReturnType<typeof ctrl.getState>> = []
+
+      const unsubCtrl = ctrl.subscribe(next => {
+        if (sseDelayMode) {
+          queuedSseSnapshots.push(next)
+          return
+        }
+        topicSnap = next
+        for (const fn of [...sseListeners]) fn()
+      })
+
+      const flushDelayedSse = () => {
+        while (queuedSseSnapshots.length > 0) {
+          topicSnap = queuedSseSnapshots.shift()!
+          for (const fn of [...sseListeners]) fn()
+        }
+      }
+
+      const weatherClient = createWeatherClient({
+        autoConnect: true,
+        coreInfraClient: {
+          topicStore: () => ({
+            getSnapshot: () => topicSnap,
+            subscribe: fn => {
+              sseListeners.add(fn)
+              return () => {
+                sseListeners.delete(fn)
+              }
+            },
+          }),
+        } as never,
+        fetchImpl: async (_url, init) => {
+          const method = init?.method ?? 'GET'
+          if (method === 'GET') {
+            return new Response(JSON.stringify(ctrl.getState()), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            action?: string
+            enabled?: boolean
+            city?: string
+            provider?: 'met-norway' | 'open-meteo'
+          }
+          try {
+            const state =
+              body.action === 'refresh'
+                ? await ctrl.refresh({ force: true })
+                : await ctrl.configure({
+                    ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+                    ...(body.city !== undefined ? { city: body.city } : {}),
+                    ...(body.provider !== undefined ? { provider: body.provider } : {}),
+                  })
+            return new Response(JSON.stringify({ ok: true, state }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            return new Response(JSON.stringify({ ok: false, error: msg }), {
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+            })
+          }
+        },
+      })
+
+      const base = makeAdapter('default')
+      const adapter: ApsisSettingsAdapter = {
+        ...base,
+        appearance: {
+          ...base.appearance,
+          weatherClient,
+        },
+      }
+
+      return {
+        adapter,
+        ctrl,
+        weatherClient,
+        persisted,
+        fetchCalls,
+        pendingWeatherFetches,
+        setFailPersist(v: boolean) {
+          failPersist = v
+        },
+        setSseDelayMode(v: boolean) {
+          sseDelayMode = v
+        },
+        setHoldWeatherFetch(v: boolean) {
+          holdWeatherFetch = v
+        },
+        flushDelayedSse,
+        dispose() {
+          unsubCtrl()
+          weatherClient.dispose()
+          ctrl.dispose()
+        },
+      }
+    }
+
+    // 4a. P2-1 + P3-1: HTTP 500 before throttled SSE, remount keeps Berlin baseline, and Enter retry clears linked joint error & fires onSaved!
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const h = createRealWeatherHarness({ enabled: true, city: 'Berlin', provider: 'met-norway' })
+      const onSaved = vi.fn()
+      const configureSpy = vi.spyOn(h.weatherClient, 'configure')
+      try {
+        act(() => {
+          root.render(createElement(AppearanceSection, { adapter: h.adapter, t: tEn, onSaved }))
+        })
+        const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+        const syncToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+
+        // Hold SSE (simulating 150ms bridge throttle) so HTTP 500 arrives BEFORE SSE
+        h.setFailPersist(true)
+        h.setSseDelayMode(true)
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Paris')
+        })
+        await act(async () => {
+          syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+          syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+          cityInput.blur()
+          syncToggle.click()
+          await flushMicrotasks()
+        })
+        // Error banner renders once (deduplicated)
+        const errText = container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent ?? ''
+        expect(errText).toContain('disk full')
+        expect(errText.split('disk full')).toHaveLength(2)
+
+        // Now throttled SSE flushes AFTER HTTP 500: SSE carries clean 'Berlin', NOT 'Paris'!
+        act(() => {
+          h.flushDelayedSse()
+        })
+        h.setSseDelayMode(false)
+        expect(h.weatherClient.getState().serverState?.enabled).toBe(false)
+        expect(h.weatherClient.getState().serverState?.city).toBe('Berlin')
+
+        // P3-1: Disk recovers; user presses Enter directly on 'Paris' -> persists { enabled: false, city: 'Paris' },
+        // clears linked joint error completely, AND fires onSaved!
+        h.setFailPersist(false)
+        const savedBeforeRetry = onSaved.mock.calls.length
+        await act(async () => {
+          cityInput.focus()
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+          await flushMicrotasks()
+        })
+        expect(h.persisted.at(-1)).toEqual({ enabled: false, city: 'Paris', provider: 'met-norway' })
+        expect(container.querySelector('[data-testid="live-weather-error-banner"]')).toBeNull()
+        expect(onSaved).toHaveBeenCalledTimes(savedBeforeRetry + 1)
+
+        // Contrast for P2-1 remount: Fail another joint disable to 'Madrid' with delayed SSE, switch tabs & return ->
+        // remounted input is 'Paris' (clean persisted baseline), Escape stays 'Paris', and submitting 'Madrid' is NOT deduped!
+        await act(async () => {
+          await h.ctrl.configure({ enabled: true, city: 'Paris' })
+          await flushMicrotasks()
+        })
+        h.setFailPersist(true)
+        h.setSseDelayMode(true)
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Madrid')
+        })
+        await act(async () => {
+          syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+          syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+          cityInput.blur()
+          syncToggle.click()
+          await flushMicrotasks()
+        })
+        act(() => {
+          h.flushDelayedSse()
+        })
+        h.setSseDelayMode(false)
+
+        act(() => {
+          root.render(createElement(GeneralSection, { adapter: h.adapter, t: tEn }))
+        })
+        act(() => {
+          root.render(createElement(AppearanceSection, { adapter: h.adapter, t: tEn, onSaved }))
+        })
+        const remountedInput = container.querySelector('[data-testid="reference-city-input"]')!
+        expect(remountedInput.value).toBe('Paris')
+
+        h.setFailPersist(false)
+        const callsBeforeMadrid = configureSpy.mock.calls.length
+        act(() => {
+          remountedInput.focus()
+          changeInputValue(remountedInput, 'Madrid')
+        })
+        await act(async () => {
+          remountedInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+          await flushMicrotasks()
+        })
+        expect(configureSpy).toHaveBeenCalledTimes(callsBeforeMadrid + 1)
+        expect(h.persisted.at(-1)).toEqual({ enabled: false, city: 'Madrid', provider: 'met-norway' })
+
+        // P3-1 contrast: Failing joint ENABLE ({ enabled: true, city: 'Rome' }) -> Enter retry on 'Rome' saves city
+        // while keeping `enabled` error visible because sync is still OFF!
+        h.setFailPersist(true)
+        const remountedToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+        act(() => {
+          remountedInput.focus()
+          changeInputValue(remountedInput, 'Rome')
+        })
+        await act(async () => {
+          remountedToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+          remountedToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+          remountedInput.blur()
+          remountedToggle.click()
+          await flushMicrotasks()
+        })
+        expect(h.ctrl.getState().enabled).toBe(false)
+
+        h.setFailPersist(false)
+        const savedBeforeRomeRetry = onSaved.mock.calls.length
+        await act(async () => {
+          remountedInput.focus()
+          remountedInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+          await flushMicrotasks()
+        })
+        expect(h.ctrl.getState().city).toBe('Rome')
+        expect(h.ctrl.getState().enabled).toBe(false)
+        expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain('disk full')
+        expect(onSaved).toHaveBeenCalledTimes(savedBeforeRomeRetry)
+      } finally {
+        h.dispose()
+      }
+    })
+
+    // 4b. P2-2 both paths: Cancelled failed city NEVER leaks into subsequent enable-sync or provider-change saves!
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      // Path 1: Blank initial city -> failed disable with Paris -> Escape restores '' -> enable sync keeps '' & 0 weather fetches
+      const blankHarness = createRealWeatherHarness({ enabled: true, city: '', provider: 'met-norway' })
+      try {
+        act(() => {
+          root.render(createElement(AppearanceSection, { adapter: blankHarness.adapter, t: tEn }))
+        })
+        const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+        const syncToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+
+        blankHarness.setFailPersist(true)
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Paris')
+        })
+        await act(async () => {
+          syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+          syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+          cityInput.blur()
+          syncToggle.click()
+          await flushMicrotasks()
+        })
+
+        act(() => {
+          cityInput.focus()
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        expect(cityInput.value).toBe('')
+
+        blankHarness.setFailPersist(false)
+        await act(async () => {
+          syncToggle.click()
+          await flushMicrotasks()
+        })
+        expect(blankHarness.persisted.at(-1)).toEqual({ enabled: true, city: '', provider: 'met-norway' })
+        expect(blankHarness.fetchCalls).toHaveLength(0)
+      } finally {
+        blankHarness.dispose()
+      }
+
+      // Path 2: Berlin (disabled) -> failed city Paris -> Escape restores Berlin -> switch provider saves Berlin (NEVER Paris)!
+      const providerHarness = createRealWeatherHarness({ enabled: false, city: 'Berlin', provider: 'met-norway' })
+      try {
+        act(() => {
+          root.render(createElement(AppearanceSection, { adapter: providerHarness.adapter, t: tEn }))
+        })
+        const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+        const providerSelect = container.querySelector('[data-testid="live-weather-provider-select"]')!
+
+        providerHarness.setFailPersist(true)
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Paris')
+        })
+        await act(async () => {
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+          await flushMicrotasks()
+        })
+
+        act(() => {
+          cityInput.focus()
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        expect(cityInput.value).toBe('Berlin')
+
+        providerHarness.setFailPersist(false)
+        await act(async () => {
+          changeSelectValue(providerSelect, 'open-meteo')
+          await flushMicrotasks()
+        })
+        expect(providerHarness.persisted.at(-1)).toEqual({
+          enabled: false,
+          city: 'Berlin',
+          provider: 'open-meteo',
+        })
+        expect(cityInput.value).toBe('Berlin')
+      } finally {
+        providerHarness.dispose()
+      }
+    })
+
+    // 4c. P2-3: Clean Escape-reverted draft does NOT overwrite in-flight 'Tokyo' on blur or toggle OFF,
+    // while actively re-typing 'Berlin' DOES allow intentional override!
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const h = createRealWeatherHarness({ enabled: true, city: 'Berlin', provider: 'met-norway' })
+      const configureSpy = vi.spyOn(h.weatherClient, 'configure')
+      try {
+        act(() => {
+          root.render(createElement(AppearanceSection, { adapter: h.adapter, t: tEn }))
+        })
+        const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+        const syncToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+
+        // Hold outbound weather fetch so Tokyo's configure stays in flight
+        h.setHoldWeatherFetch(true)
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Tokyo')
+        })
+        act(() => {
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        })
+        await act(async () => {
+          await flushMicrotasks()
+        })
+        expect(configureSpy).toHaveBeenCalledTimes(1)
+        expect(configureSpy.mock.calls[0]?.[0]).toEqual({ city: 'Tokyo' })
+
+        // Type temp scratch and press Escape while Tokyo is in flight -> input shows 'Berlin' (clean)
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'TempScratch')
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        expect(cityInput.value).toBe('Berlin')
+
+        // Re-focusing and blurring without editing MUST NOT submit Berlin!
+        act(() => {
+          cityInput.focus()
+          cityInput.blur()
+        })
+        expect(configureSpy).toHaveBeenCalledTimes(1)
+
+        // Clicking Toggle OFF after Escape MUST send `{ enabled: false }` ONLY (NEVER `{ enabled: false, city: 'Berlin' }`)!
+        await act(async () => {
+          syncToggle.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }))
+          syncToggle.dispatchEvent(createFakeEvent('mousedown', { bubbles: true, cancelable: true }))
+          syncToggle.click()
+          while (h.pendingWeatherFetches.length > 0) {
+            h.pendingWeatherFetches.shift()!()
+          }
+          await flushMicrotasks()
+        })
+        expect(configureSpy).toHaveBeenCalledTimes(2)
+        expect(configureSpy.mock.calls[1]?.[0]).toEqual({ enabled: false })
+        expect(h.persisted.at(-1)).toEqual({ enabled: false, city: 'Tokyo', provider: 'met-norway' })
+        expect(cityInput.value).toBe('Tokyo')
+
+        // Contrast: When user explicitly re-edits back to 'Berlin' while a newer city is in flight, intentional commit works!
+        h.setHoldWeatherFetch(false)
+        await act(async () => {
+          await h.ctrl.configure({ enabled: true, city: 'Berlin' })
+          await flushMicrotasks()
+        })
+        h.setHoldWeatherFetch(true)
+        const callsBeforeOverride = configureSpy.mock.calls.length
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Tokyo')
+        })
+        act(() => {
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+        })
+        await act(async () => {
+          await flushMicrotasks()
+        })
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Temp')
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        expect(cityInput.value).toBe('Berlin')
+        // User actively edits text back to Berlin and blurs -> intentional commit overrides Tokyo
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Berli')
+        })
+        act(() => {
+          changeInputValue(cityInput, 'Berlin')
+        })
+        h.setHoldWeatherFetch(false)
+        await act(async () => {
+          cityInput.blur()
+          while (h.pendingWeatherFetches.length > 0) {
+            h.pendingWeatherFetches.shift()!()
+          }
+          await flushMicrotasks()
+        })
+        expect(configureSpy).toHaveBeenCalledTimes(callsBeforeOverride + 2)
+        expect(configureSpy.mock.calls.at(-1)?.[0]).toEqual({ city: 'Berlin' })
+        expect(h.persisted.at(-1)?.city).toBe('Berlin')
+      } finally {
+        h.dispose()
+      }
+    })
+
+    // 4d. Round-5 P2-3 (external SSE city update during local city failure updates Escape baseline without clobbering failed draft)
+    //     & Round-5 P3-1 (standalone disable failure cleared by subsequent city/provider save confirming enabled: false)
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const h = createRealWeatherHarness({ enabled: false, city: 'Berlin', provider: 'met-norway' })
+      const onSaved = vi.fn()
+      const configureSpy = vi.spyOn(h.weatherClient, 'configure')
+      try {
+        act(() => {
+          root.render(createElement(AppearanceSection, { adapter: h.adapter, t: tEn, onSaved }))
+        })
+        const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+
+        // P2-3: Fail saving Paris -> external update commits Tokyo via SSE -> failed draft stays 'Paris',
+        // Escape reverts to authoritative 'Tokyo' (NOT stale 'Berlin'), and re-typing 'Berlin' is NOT deduped!
+        h.setFailPersist(true)
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Paris')
+        })
+        await act(async () => {
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain('disk full')
+
+        h.setFailPersist(false)
+        await act(async () => {
+          await h.ctrl.configure({ city: 'Tokyo' })
+          await flushMicrotasks()
+        })
+        expect(cityInput.value).toBe('Paris')
+
+        act(() => {
+          cityInput.focus()
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        })
+        expect(cityInput.value).toBe('Tokyo')
+
+        // Actively re-typing Berlin is NOT falsely deduped against stale Berlin baseline -> persists Berlin!
+        const callsBeforeBerlin = configureSpy.mock.calls.length
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Berlin')
+        })
+        await act(async () => {
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+          await flushMicrotasks()
+        })
+        expect(configureSpy).toHaveBeenCalledTimes(callsBeforeBerlin + 1)
+        expect(h.persisted.at(-1)?.city).toBe('Berlin')
+
+        // P3-1: Standalone disable failure ({ enabled: false }) -> disk recovers -> switching provider or editing city
+        // confirms persisted `enabled: false`, clears stale `disk full` banner, AND fires onSaved!
+        await act(async () => {
+          await h.ctrl.configure({ enabled: true, city: 'Berlin' })
+          await flushMicrotasks()
+        })
+        const syncToggle = container.querySelector('[data-testid="live-weather-sync-toggle"]')!
+        const providerSelect = container.querySelector('[data-testid="live-weather-provider-select"]')!
+
+        h.setFailPersist(true)
+        await act(async () => {
+          syncToggle.click()
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain('disk full')
+        expect(h.ctrl.getState().enabled).toBe(false)
+
+        h.setFailPersist(false)
+        const savedBeforeProvider = onSaved.mock.calls.length
+        await act(async () => {
+          changeSelectValue(providerSelect, 'open-meteo')
+          await flushMicrotasks()
+        })
+        expect(h.persisted.at(-1)).toEqual({
+          enabled: false,
+          city: 'Berlin',
+          provider: 'open-meteo',
+        })
+        expect(container.querySelector('[data-testid="live-weather-error-banner"]')).toBeNull()
+        expect(onSaved).toHaveBeenCalledTimes(savedBeforeProvider + 1)
+
+        // Repeat P3-1 with city edit clearing standalone disable failure
+        await act(async () => {
+          await h.ctrl.configure({ enabled: true, city: 'Berlin' })
+          await flushMicrotasks()
+        })
+        h.setFailPersist(true)
+        await act(async () => {
+          syncToggle.click()
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-testid="live-weather-error-banner"]')?.textContent).toContain('disk full')
+
+        h.setFailPersist(false)
+        const savedBeforeCity = onSaved.mock.calls.length
+        act(() => {
+          cityInput.focus()
+          changeInputValue(cityInput, 'Osaka')
+        })
+        await act(async () => {
+          cityInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+          await flushMicrotasks()
+        })
+        expect(h.persisted.at(-1)).toEqual({
+          enabled: false,
+          city: 'Osaka',
+          provider: 'open-meteo',
+        })
+        expect(container.querySelector('[data-testid="live-weather-error-banner"]')).toBeNull()
+        expect(onSaved).toHaveBeenCalledTimes(savedBeforeCity + 1)
+      } finally {
+        h.dispose()
+      }
     })
   })
 })

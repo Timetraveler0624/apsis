@@ -970,11 +970,12 @@ export function createRealWeatherController(
 
   const refresh = async (refreshOpts?: { readonly force?: boolean }): Promise<RealWeatherServerState> => {
     if (disposed) return getState()
-    // Strict §9.1 privacy invariant: ZERO outbound HTTP requests when disabled or city is blank.
-    if (!enabled || !city) {
+    // Strict §9.1 privacy invariant: ZERO outbound HTTP requests when disabled, blank, or fetch-suppressed.
+    if (!enabled || !city || runtimeFetchSuppressed || pendingStopOps > 0) {
       clearPollTimer()
       return getState()
     }
+    pendingRefresh = false
 
     if (!refreshOpts?.force) {
       const sample = getMatchingSample()
@@ -1022,6 +1023,11 @@ export function createRealWeatherController(
     return runPromise
   }
 
+  let configRequestSeq = 0
+  let runtimeFetchSuppressed = false
+  let pendingStopOps = 0
+  let pendingRefresh = false
+
   const serializeConfigOp = <T>(op: () => Promise<T>): Promise<T> => {
     const nextOp = configureQueue.then(op, op)
     configureQueue = nextOp.then(
@@ -1031,11 +1037,16 @@ export function createRealWeatherController(
     return nextOp
   }
 
+  interface AppliedConfigResult {
+    readonly state: RealWeatherServerState
+    readonly epoch: number
+  }
+
   const applyConfigState = async (
     next: RealWeatherConfigSnapshot,
-    optionsInternal: { readonly persist: boolean },
-  ): Promise<RealWeatherServerState> => {
-    if (disposed) return getState()
+    optionsInternal: { readonly persist: boolean; readonly resumeFetch: boolean },
+  ): Promise<AppliedConfigResult> => {
+    if (disposed) return { state: getState(), epoch: configEpoch }
     const nextEnabled = Boolean(next.enabled)
     const nextCity = next.city.trim()
     const nextProvider: RealWeatherProvider = isValidProvider(next.provider) ? next.provider : provider
@@ -1044,8 +1055,64 @@ export function createRealWeatherController(
     const disablingOrClearing = !nextEnabled || !nextCity
 
     if (disablingOrClearing) {
+      pendingRefresh = false
+      if (!optionsInternal.persist || !options.persistConfig) {
+        runtimeFetchSuppressed = false
+        if (changed) {
+          configEpoch += 1
+          abortInFlight()
+          clearPollTimer()
+          enabled = nextEnabled
+          city = nextCity
+          provider = nextProvider
+          lastFetchError = null
+          hydrateResolvedCityName()
+          notifyListeners()
+        } else {
+          clearPollTimer()
+        }
+        return { state: getState(), epoch: configEpoch }
+      }
+
       // Stop polling and abort in-flight requests IMMEDIATELY when disabling or clearing city (`P1-4`).
+      // For privacy, disabling from an enabled state immediately flips runtime `enabled = false`,
+      // and clearing city while enabled suppresses further runtime fetches without mutating or
+      // broadcasting unpersisted `city` / `provider` before `persistConfig` succeeds.
       if (changed) {
+        configEpoch += 1
+        abortInFlight()
+        clearPollTimer()
+        if (!nextEnabled && enabled) {
+          enabled = false
+          runtimeFetchSuppressed = false
+          lastFetchError = null
+          notifyListeners()
+        } else if (!nextCity && enabled && city) {
+          runtimeFetchSuppressed = true
+        }
+      } else {
+        clearPollTimer()
+      }
+
+      try {
+        await options.persistConfig({
+          enabled: nextEnabled,
+          city: nextCity,
+          provider: nextProvider,
+        })
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        throw new WeatherHttpError(
+          500,
+          `Failed to persist weather configuration: ${message}`,
+          'APSIS_WEATHER_PERSIST_FAILED',
+        )
+      }
+
+      if (disposed) return { state: getState(), epoch: configEpoch }
+
+      runtimeFetchSuppressed = false
+      if (enabled !== nextEnabled || city !== nextCity || provider !== nextProvider) {
         configEpoch += 1
         abortInFlight()
         clearPollTimer()
@@ -1055,23 +1122,8 @@ export function createRealWeatherController(
         lastFetchError = null
         hydrateResolvedCityName()
         notifyListeners()
-      } else {
-        clearPollTimer()
       }
-
-      if (optionsInternal.persist && options.persistConfig) {
-        try {
-          await options.persistConfig({ enabled, city, provider })
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err)
-          throw new WeatherHttpError(
-            500,
-            `Failed to persist weather configuration: ${message}`,
-            'APSIS_WEATHER_PERSIST_FAILED',
-          )
-        }
-      }
-      return getState()
+      return { state: getState(), epoch: configEpoch }
     }
 
     // Enabling or updating active city/provider: await persistence BEFORE mutating runtime state or fetching outbound (`P1-4`)!
@@ -1092,9 +1144,14 @@ export function createRealWeatherController(
       }
     }
 
-    if (disposed) return getState()
+    if (disposed) return { state: getState(), epoch: configEpoch }
 
-    if (changed) {
+    const wasSuppressed = runtimeFetchSuppressed
+    if (optionsInternal.resumeFetch) {
+      runtimeFetchSuppressed = false
+    }
+
+    if (changed || (wasSuppressed && !runtimeFetchSuppressed)) {
       configEpoch += 1
       abortInFlight()
       clearPollTimer()
@@ -1104,28 +1161,91 @@ export function createRealWeatherController(
       lastFetchError = null
       hydrateResolvedCityName()
       notifyListeners()
-      return refresh({ force: true })
+      if (!runtimeFetchSuppressed) {
+        pendingRefresh = true
+      }
+      return {
+        state: getState(),
+        epoch: configEpoch,
+      }
     }
 
-    return getState()
+    return { state: getState(), epoch: configEpoch }
   }
 
-  const configure = async (patch: RealWeatherConfigPatch): Promise<RealWeatherServerState> =>
-    serializeConfigOp(() => {
-      const next: RealWeatherConfigSnapshot = {
-        enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : enabled,
-        city: patch.city !== undefined ? patch.city.trim() : city,
-        provider: patch.provider !== undefined ? patch.provider : provider,
+  const configure = async (patch: RealWeatherConfigPatch): Promise<RealWeatherServerState> => {
+    const reqSeq = ++configRequestSeq
+    const wantsImmediateStop =
+      patch.enabled === false ||
+      (patch.city !== undefined && patch.city.trim() === '')
+    if (wantsImmediateStop) {
+      pendingStopOps += 1
+      pendingRefresh = false
+      configEpoch += 1
+      abortInFlight()
+      clearPollTimer()
+    }
+    const resumeFetch =
+      patch.enabled === true ||
+      (patch.city !== undefined && patch.city.trim().length > 0)
+    let applied: AppliedConfigResult
+    try {
+      applied = await serializeConfigOp(async () => {
+        try {
+          const next: RealWeatherConfigSnapshot = {
+            enabled: patch.enabled !== undefined ? Boolean(patch.enabled) : enabled,
+            city: patch.city !== undefined ? patch.city.trim() : city,
+            provider: patch.provider !== undefined ? patch.provider : provider,
+          }
+          return await applyConfigState(next, { persist: true, resumeFetch })
+        } finally {
+          if (wantsImmediateStop) {
+            pendingStopOps = Math.max(0, pendingStopOps - 1)
+          }
+        }
+      })
+    } catch (err) {
+      if (pendingRefresh && reqSeq === configRequestSeq && !disposed) {
+        void refresh({ force: true })
       }
-      return applyConfigState(next, { persist: true })
-    })
+      throw err
+    }
+    if (pendingRefresh && reqSeq === configRequestSeq && applied.epoch === configEpoch) {
+      return refresh({ force: true })
+    }
+    return applied.state
+  }
 
-  const syncExternalConfig = async (next: RealWeatherConfigSnapshot): Promise<RealWeatherServerState> =>
-    serializeConfigOp(() => applyConfigState(next, { persist: false }))
+  const syncExternalConfig = async (
+    next: RealWeatherConfigSnapshot,
+  ): Promise<RealWeatherServerState> => {
+    const reqSeq = ++configRequestSeq
+    const wantsImmediateStop = !next.enabled || !next.city.trim()
+    if (wantsImmediateStop) {
+      pendingStopOps += 1
+      pendingRefresh = false
+      configEpoch += 1
+      abortInFlight()
+      clearPollTimer()
+    }
+    const applied = await serializeConfigOp(async () => {
+      try {
+        return await applyConfigState(next, { persist: false, resumeFetch: true })
+      } finally {
+        if (wantsImmediateStop) {
+          pendingStopOps = Math.max(0, pendingStopOps - 1)
+        }
+      }
+    })
+    if (pendingRefresh && reqSeq === configRequestSeq && applied.epoch === configEpoch) {
+      return refresh({ force: true })
+    }
+    return applied.state
+  }
 
   const start = (): void => {
     if (disposed) return
-    if (!enabled || !city) {
+    if (!enabled || !city || runtimeFetchSuppressed || pendingStopOps > 0) {
       clearPollTimer()
       return
     }
@@ -1151,6 +1271,7 @@ export function createRealWeatherController(
   const dispose = (): void => {
     if (disposed) return
     disposed = true
+    pendingRefresh = false
     configEpoch += 1
     clearPollTimer()
     abortInFlight()

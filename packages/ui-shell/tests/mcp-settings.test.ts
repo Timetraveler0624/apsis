@@ -5410,4 +5410,132 @@ describe('Codex Round 5 micro-P2 regressions (4 items)', () => {
       vi.useRealTimers()
     }
   })
+
+  it('UX-7.6c: renders split Add Server CTA defaulting to Create in a session (task mode + prompt), with dropdown menu for manual creation and graceful fallback', () => {
+    let uiState: SettingsMcpState = {
+      available: true,
+      status: 'ready',
+      writable: true,
+      streamConnected: true,
+      streamStatus: 'connected',
+      streamError: null,
+      error: null,
+      credentialError: null,
+      revision: 1,
+      refreshSuccessSeq: 1,
+      busyCredentialRefs: [],
+      servers: [],
+      credentials: {},
+    }
+    const customMcp: SettingsMcpSectionAdapter = {
+      state: {
+        getSnapshot: () => uiState,
+        subscribe: () => () => {},
+      },
+      refresh: vi.fn(async () => {}),
+      saveServer: vi.fn(async () => {}),
+      toggleServer: vi.fn(async () => {}),
+      removeOrResetServer: vi.fn(async () => {}),
+      restartServer: vi.fn(async () => {}),
+      probeServer: vi.fn(
+        async (): Promise<SettingsMcpProbeResult> => ({
+          ok: true as const,
+          toolNames: [],
+          truncated: false,
+          durationMs: 1,
+          closeConfirmed: true,
+        }),
+      ),
+      setCredential: vi.fn(async () => {}),
+      unsetCredential: vi.fn(async () => {}),
+      dispose: vi.fn(),
+    }
+
+    const onStartSessionInHome = vi.fn(() => true)
+    const { container } = mountSection(
+      createElement(McpServersSection, {
+        adapter: { mcp: customMcp },
+        t: createShellTranslator('zh'),
+        onStartSessionInHome,
+      }),
+    )
+
+    // 1. Primary half of split button defaults to Create in a session (apsis-task + guided prompt)
+    const primaryBtn = container.querySelector('[data-testid="settings-mcp-add-btn"]')!
+    const caretBtn = container.querySelector('[data-testid="settings-mcp-add-menu-btn"]')!
+    expect(primaryBtn.getAttribute('data-variant')).toBe('primary')
+    expect(caretBtn.getAttribute('aria-haspopup')).toBe('menu')
+    expect(caretBtn.getAttribute('aria-expanded')).toBe('false')
+    // Must not contain search words in aria-label (dsh-spotlight safety)
+    expect(caretBtn.getAttribute('aria-label') ?? '').not.toMatch(/搜索|search|buscar/iu)
+
+    act(() => {
+      primaryBtn.click()
+    })
+    expect(onStartSessionInHome).toHaveBeenCalledTimes(1)
+    expect(onStartSessionInHome).toHaveBeenCalledWith({
+      prompt: MCP_SETTINGS_ZH['settings.mcp.createInSessionPrompt'],
+      agentPreset: 'apsis-task',
+    })
+    expect(container.querySelector('[data-testid="settings-mcp-add-panel"]')).toBeNull()
+
+    // 2. Empty state also exposes secondary "Create in a session" button
+    const emptyChatBtn = container.querySelector('[data-testid="settings-mcp-empty-add-chat"]')!
+    expect(emptyChatBtn).not.toBeNull()
+    expect(emptyChatBtn.className).not.toContain('buttonPrimary')
+    act(() => {
+      emptyChatBtn.click()
+    })
+    expect(onStartSessionInHome).toHaveBeenCalledTimes(2)
+
+    // 3. Dropdown opens with both options, Escape closes without bubbling, and "Create manually" opens manual form
+    act(() => {
+      caretBtn.click()
+    })
+    expect(caretBtn.getAttribute('aria-expanded')).toBe('true')
+    const menu = container.querySelector('[data-testid="settings-mcp-add-menu"]')!
+    expect(menu).not.toBeNull()
+    expect(container.querySelector('[data-testid="settings-mcp-add-in-session"]')).not.toBeNull()
+    expect(container.querySelector('[data-testid="settings-mcp-add-manual"]')).not.toBeNull()
+
+    act(() => {
+      menu.dispatchEvent(
+        createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' }),
+      )
+    })
+    expect(container.querySelector('[data-testid="settings-mcp-add-menu"]')).toBeNull()
+    expect(caretBtn.getAttribute('aria-expanded')).toBe('false')
+
+    act(() => {
+      caretBtn.click()
+    })
+    act(() => {
+      container.querySelector('[data-testid="settings-mcp-add-manual"]')?.click()
+    })
+    expect(container.querySelector('[data-testid="settings-mcp-add-panel"]')).not.toBeNull()
+    // When manual form is open, header split button yields primary champagne CTA to form Save
+    expect(
+      container.querySelector('[data-testid="settings-mcp-add-btn"]')?.getAttribute('data-variant'),
+    ).toBe('default')
+
+    // 4. If host callback returns false (uiWorkspace unavailable), gracefully falls back to manual form
+    const failingStart = vi.fn(() => false)
+    const fallbackMount = mountSection(
+      createElement(McpServersSection, {
+        adapter: { mcp: customMcp },
+        t: createShellTranslator('en'),
+        onStartSessionInHome: failingStart,
+      }),
+    )
+    act(() => {
+      fallbackMount.container.querySelector('[data-testid="settings-mcp-add-btn"]')?.click()
+    })
+    expect(failingStart).toHaveBeenCalledWith({
+      prompt: MCP_SETTINGS_EN['settings.mcp.createInSessionPrompt'],
+      agentPreset: 'apsis-task',
+    })
+    expect(
+      fallbackMount.container.querySelector('[data-testid="settings-mcp-add-panel"]'),
+    ).not.toBeNull()
+  })
 })

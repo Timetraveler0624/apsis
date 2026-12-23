@@ -2241,6 +2241,32 @@ export function apply(ctx: ClientContextLike): void {
       layoutStore.setPosture(resolveReturnPostureFromHost(ctx))
       layout.selectPanel(null)
     }
+    const startHomeSessionWithPrompt = (options: {
+      readonly prompt: string
+      readonly agentPreset?: string
+    }): boolean => {
+      const uiWorkspace = safeGetService<{
+        readonly startSession?: (
+          workspaceId?: string,
+          opts?: {
+            readonly prompt?: string
+            readonly whenDraftExists?: 'keep' | 'replace' | 'append'
+            readonly agentPreset?: string
+          },
+        ) => void
+      }>('uiWorkspace')
+      if (typeof uiWorkspace?.startSession !== 'function') return false
+      settingsDeepLink.clearPending()
+      layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.setPosture('home')
+      layout.selectPanel(null)
+      uiWorkspace.startSession(undefined, {
+        prompt: options.prompt,
+        whenDraftExists: 'append',
+        ...(options.agentPreset ? { agentPreset: options.agentPreset } : {}),
+      })
+      return true
+    }
     const ApsisSettingsMainPanel = (props: {
       readonly t?: (key: string, params?: Record<string, unknown>) => string
     }): ReactNode => (
@@ -2255,6 +2281,7 @@ export function apply(ctx: ClientContextLike): void {
           deepLink={settingsDeepLink.observable}
           onConsumeDeepLink={settingsDeepLink.consume}
           onClose={closeSettingsPanel}
+          onStartSessionInHome={startHomeSessionWithPrompt}
         />
       </SlotErrorBoundary>
     )

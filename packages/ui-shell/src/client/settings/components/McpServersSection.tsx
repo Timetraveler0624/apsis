@@ -13,6 +13,7 @@ import {
 } from 'react'
 import type { HostObservable } from '../../chat/apsis-stores.js'
 import { detectDocumentLocale, type ShellTranslate } from '../../i18n.js'
+import { AiCreateSplitButton } from '../../shared/AiCreateSplitButton.js'
 import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
 import { canPickLocalDirectory, pickLocalDirectory } from '../../shared/local-path-picker.js'
 import {
@@ -114,6 +115,10 @@ export interface McpServersSectionProps {
   readonly t?: ShellTranslate | McpTranslate
   readonly onSaved?: (label?: string) => void
   readonly onClearSaved?: () => void
+  readonly onStartSessionInHome?: (options: {
+    readonly prompt: string
+    readonly agentPreset?: string
+  }) => boolean
 }
 
 function suggestCredentialRefName(key: string, transport: SettingsMcpTransport): string {
@@ -2648,6 +2653,7 @@ export function McpServersSection({
   t: explicitT,
   onSaved,
   onClearSaved,
+  onStartSessionInHome,
 }: McpServersSectionProps): ReactNode {
   const localeObservable = adapter.appearance?.locale ?? FALLBACK_LOCALE_OBSERVABLE
   const localeState = useSyncExternalStore(
@@ -2681,6 +2687,7 @@ export function McpServersSection({
       t={t}
       onSaved={onSaved}
       onClearSaved={onClearSaved}
+      onStartSessionInHome={onStartSessionInHome}
     />
   )
 }
@@ -2705,6 +2712,10 @@ interface McpServersSectionInnerProps {
   readonly t: McpTranslate
   readonly onSaved?: (label?: string) => void
   readonly onClearSaved?: () => void
+  readonly onStartSessionInHome?: (options: {
+    readonly prompt: string
+    readonly agentPreset?: string
+  }) => boolean
 }
 
 function McpServersSectionInner({
@@ -2712,6 +2723,7 @@ function McpServersSectionInner({
   t,
   onSaved,
   onClearSaved,
+  onStartSessionInHome,
 }: McpServersSectionInnerProps): ReactNode {
   const state = useSettingsObservable(mcp.state)
 
@@ -3188,6 +3200,19 @@ function McpServersSectionInner({
     }
   }
 
+  const handleCreateInSession = (): void => {
+    setActionError(null)
+    clearActionNotice()
+    onClearSaved?.()
+    const started = onStartSessionInHome?.({
+      prompt: t('settings.mcp.createInSessionPrompt'),
+      agentPreset: 'apsis-task',
+    })
+    if (!started) {
+      openAddForm('stdio')
+    }
+  }
+
   const showStreamBanner =
     state.streamStatus === 'reconnecting' || state.streamStatus === 'ended'
 
@@ -3198,15 +3223,44 @@ function McpServersSectionInner({
         subtitle={t('settings.mcp.subtitle')}
         actions={
           state.available && !readOnly ? (
-            <SettingsButton
-              size="sm"
-              variant={isAnyFormOpen ? 'default' : 'primary'}
-              disabled={isAdding}
-              data-testid="settings-mcp-add-btn"
-              onClick={() => openAddForm('stdio')}
-            >
-              {t('settings.mcp.addServer')}
-            </SettingsButton>
+            onStartSessionInHome ? (
+              <AiCreateSplitButton
+                label={t('settings.mcp.addServer')}
+                variant={isAnyFormOpen ? 'default' : 'primary'}
+                menuAriaLabel={t('settings.mcp.addMethodAria')}
+                primaryTestId="settings-mcp-add-btn"
+                menuButtonTestId="settings-mcp-add-menu-btn"
+                menuTestId="settings-mcp-add-menu"
+                onPrimaryClick={handleCreateInSession}
+                items={[
+                  {
+                    id: 'in-session',
+                    label: t('settings.mcp.addInSession'),
+                    icon: 'chat',
+                    testId: 'settings-mcp-add-in-session',
+                    onSelect: handleCreateInSession,
+                  },
+                  {
+                    id: 'manual',
+                    label: t('settings.mcp.addManual'),
+                    icon: 'manual',
+                    disabled: isAdding,
+                    testId: 'settings-mcp-add-manual',
+                    onSelect: () => openAddForm('stdio'),
+                  },
+                ]}
+              />
+            ) : (
+              <SettingsButton
+                size="sm"
+                variant={isAnyFormOpen ? 'default' : 'primary'}
+                disabled={isAdding}
+                data-testid="settings-mcp-add-btn"
+                onClick={() => openAddForm('stdio')}
+              >
+                {t('settings.mcp.addServer')}
+              </SettingsButton>
+            )
           ) : undefined
         }
       />
@@ -3350,6 +3404,16 @@ function McpServersSectionInner({
               action={
                 !readOnly ? (
                   <div className={css.emptyActions}>
+                    {onStartSessionInHome && (
+                      <SettingsButton
+                        size="sm"
+                        variant="default"
+                        data-testid="settings-mcp-empty-add-chat"
+                        onClick={handleCreateInSession}
+                      >
+                        {t('settings.mcp.emptyAddInSession')}
+                      </SettingsButton>
+                    )}
                     <SettingsButton
                       size="sm"
                       variant="default"

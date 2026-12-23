@@ -41,6 +41,11 @@ import {
 import { WebSearchSection } from './WebSearchSection.js'
 import css from './ApsisSettingsPage.module.css'
 
+export interface StartSessionInHomeOptions {
+  readonly prompt: string
+  readonly agentPreset?: string
+}
+
 export interface ApsisSettingsPageProps {
   readonly adapter: ApsisSettingsAdapter
   readonly defaultSection?: SettingsSectionId
@@ -49,6 +54,7 @@ export interface ApsisSettingsPageProps {
   readonly onConsumeDeepLink?: (seq: number) => void
   readonly onSectionChange?: (section: SettingsSectionId) => void
   readonly onClose?: () => void
+  readonly onStartSessionInHome?: (options: StartSessionInHomeOptions) => boolean
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -513,6 +519,7 @@ export function ApsisSettingsPage({
   onConsumeDeepLink,
   onSectionChange,
   onClose,
+  onStartSessionInHome,
   t: explicitT,
   className,
 }: ApsisSettingsPageProps): ReactNode {
@@ -676,7 +683,15 @@ export function ApsisSettingsPage({
       case 'browser':
         return <BrowserSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'mcp':
-        return <McpServersSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
+        return (
+          <McpServersSection
+            adapter={adapter}
+            t={t}
+            onSaved={onSaved}
+            onClearSaved={onClearSaved}
+            onStartSessionInHome={onStartSessionInHome}
+          />
+        )
       case 'memory':
         return <MemoryDefaultsSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'triggers':

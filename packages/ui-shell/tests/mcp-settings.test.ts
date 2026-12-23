@@ -5078,4 +5078,336 @@ describe('Codex Round 5 micro-P2 regressions (4 items)', () => {
     expect(container.querySelector('[data-testid="settings-mcp-save-as-new-alpha"]')).toBeNull()
     expect(container.querySelector('[data-testid="settings-mcp-form-save"]')?.disabled).toBe(true)
   })
+
+  it('UX-7.6b: enforces single primary CTA in empty state, shared FieldHelpTip, inline credential picker (with Bearer helper, ARIA, Escape/IME & configured-only filtering), clear multiline arg control, default action affordances, HTTP OAuth tip, and non-duplicated transient notice', async () => {
+    vi.useFakeTimers()
+    try {
+      const listeners = new Set<() => void>()
+      const makeInitialState = (): SettingsMcpState => ({
+        available: true,
+        status: 'ready',
+        writable: true,
+        streamConnected: true,
+        streamStatus: 'connected',
+        streamError: null,
+        error: null,
+        credentialError: null,
+        revision: 1,
+        refreshSuccessSeq: 1,
+        busyCredentialRefs: [],
+        servers: [],
+        credentials: {
+          EXISTING_API_KEY: {
+            ref: 'EXISTING_API_KEY',
+            status: 'ready',
+            configured: true,
+            source: 'store',
+            writable: true,
+            masked: 'sk-****1234',
+          },
+          MISSING_REF: {
+            ref: 'MISSING_REF',
+            status: 'ready',
+            configured: false,
+            writable: true,
+          },
+          LOADING_REF: {
+            ref: 'LOADING_REF',
+            status: 'loading',
+            configured: false,
+            writable: false,
+          },
+          ERROR_REF: {
+            ref: 'ERROR_REF',
+            status: 'error',
+            configured: false,
+            writable: false,
+            error: 'lookup failed',
+          },
+        },
+      })
+      let uiState: SettingsMcpState = makeInitialState()
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+      const customMcp: SettingsMcpSectionAdapter = {
+        state: {
+          getSnapshot: () => uiState,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        refresh: vi.fn(async () => {}),
+        saveServer: vi.fn(async (name, draft) => {
+          uiState = {
+            ...uiState,
+            revision: (uiState.revision ?? 1) + 1,
+            servers: [
+              ...uiState.servers,
+              {
+                name,
+                source: 'user',
+                configured: true,
+                editable: true,
+                removable: true,
+                resettable: false,
+                enabled: true,
+                transport: draft.transport,
+                config: {
+                  transport: draft.transport,
+                  command: draft.command ?? '',
+                  args: draft.args ?? [],
+                  env: draft.env ?? {},
+                  cwd: draft.cwd ?? '',
+                  url: draft.url ?? '',
+                  headers: draft.headers ?? {},
+                  enabled: true,
+                  startupTimeoutMs: 15_000,
+                  reconnect: MCP_DEFAULT_RECONNECT,
+                },
+                status: { state: 'connected', toolCount: 2, connectedAt: Date.now() },
+                referencedCredentials: [],
+                revision: (uiState.revision ?? 1) + 1,
+                probing: false,
+                busy: false,
+              },
+            ],
+          }
+          for (const l of listeners) l()
+        }),
+        toggleServer: vi.fn(async () => {}),
+        removeOrResetServer: vi.fn(async () => {}),
+        restartServer: vi.fn(async () => {}),
+        probeServer: vi.fn(
+          async (): Promise<SettingsMcpProbeResult> => ({
+            ok: true as const,
+            toolNames: ['ping'],
+            truncated: false,
+            durationMs: 5,
+            closeConfirmed: true,
+          }),
+        ),
+        setCredential: vi.fn(async () => {}),
+        unsetCredential: vi.fn(async () => {}),
+        dispose: vi.fn(),
+      }
+
+      const { container, setInputValue } = mountSection(
+        createElement(McpServersSection, {
+          adapter: { mcp: customMcp },
+          t: createShellTranslator('zh'),
+          onSaved,
+          onClearSaved,
+        }),
+      )
+
+      // 1. Empty state quick-start buttons use secondary default affordance (no dual-primary clash with header)
+      const headerAddBtn = container.querySelector('[data-testid="settings-mcp-add-btn"]')!
+      const emptyStdioBtn = container.querySelector('[data-testid="settings-mcp-empty-add-stdio"]')!
+      const emptyHttpBtn = container.querySelector('[data-testid="settings-mcp-empty-add-http"]')!
+      expect(headerAddBtn.className).toContain('buttonPrimary')
+      expect(emptyStdioBtn.className).not.toContain('buttonPrimary')
+      expect(emptyHttpBtn.className).not.toContain('buttonPrimary')
+
+      // 2. Open stdio form: + add arg / + add pair use default affordance; arg multiline has title & clear text (not bare ↵)
+      act(() => {
+        emptyStdioBtn.click()
+      })
+      const addArgBtn = container.querySelector('[data-testid="settings-mcp-add-arg"]')!
+      const addPairBtn = container.querySelector('[data-testid="settings-mcp-add-pair"]')!
+      expect(addArgBtn.className).not.toContain('buttonGhost')
+      expect(addPairBtn.className).not.toContain('buttonGhost')
+
+      act(() => {
+        addArgBtn.click()
+      })
+      const multilineBtn = container.querySelector('[data-testid="settings-mcp-arg-multiline-0"]')!
+      expect(multilineBtn.textContent?.trim()).not.toBe('↵')
+      expect(multilineBtn.getAttribute('title')).toBeTruthy()
+      const removeArgBtn = container.querySelector('[data-testid="settings-mcp-arg-remove-0"]')!
+      expect(removeArgBtn.getAttribute('title')).toBeTruthy()
+
+      // 3. Inline credential picker: only ready+configured creds listed (P2-07), ARIA wired, Escape & IME guarded (P1-03, P2-08)
+      act(() => {
+        addPairBtn.click()
+      })
+      const keyInput = container.querySelector('[data-testid="settings-mcp-pair-key-0"]')!
+      act(() => {
+        setInputValue(keyInput, 'GITHUB_TOKEN')
+      })
+      const insertCredBtn = container.querySelector('[data-testid="settings-mcp-pair-insert-cred-0"]')!
+      expect(insertCredBtn.getAttribute('aria-expanded')).toBe('false')
+      act(() => {
+        insertCredBtn.click()
+      })
+      expect(insertCredBtn.getAttribute('aria-expanded')).toBe('true')
+      expect(insertCredBtn.getAttribute('aria-controls')).toBeTruthy()
+      expect(container.querySelector('[data-testid="settings-mcp-pair-cred-panel-0"]')).not.toBeNull()
+      // Only EXISTING_API_KEY is ready+configured; missing/loading/error refs must be excluded (P2-07)
+      expect(
+        container.querySelector('[data-testid="settings-mcp-pair-cred-chip-0-EXISTING_API_KEY"]'),
+      ).not.toBeNull()
+      expect(
+        container.querySelector('[data-testid="settings-mcp-pair-cred-chip-0-MISSING_REF"]'),
+      ).toBeNull()
+      expect(
+        container.querySelector('[data-testid="settings-mcp-pair-cred-chip-0-LOADING_REF"]'),
+      ).toBeNull()
+      expect(
+        container.querySelector('[data-testid="settings-mcp-pair-cred-chip-0-ERROR_REF"]'),
+      ).toBeNull()
+
+      const credNameInput = container.querySelector('[data-testid="settings-mcp-pair-cred-name-0"]')!
+      expect(credNameInput.value).toBe('GITHUB_TOKEN')
+
+      // IME composing Enter/Escape must NOT commit or close picker (P2-08)
+      act(() => {
+        const imeEvt = Object.assign(
+          createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }),
+          { isComposing: true, keyCode: 229 },
+        )
+        credNameInput.dispatchEvent(imeEvt)
+      })
+      expect(container.querySelector('[data-testid="settings-mcp-pair-cred-panel-0"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="settings-mcp-pair-val-0"]')?.value).toBe('')
+
+      // Pressing Escape on trigger/container closes picker and prevents bubbling to parent Escape listener (P1-03)
+      const parentEscapeSpy = vi.fn()
+      container.addEventListener('keydown', (e: FakeEvent) => {
+        if (e.key === 'Escape' && !e.defaultPrevented) parentEscapeSpy()
+      })
+      act(() => {
+        insertCredBtn.dispatchEvent(
+          createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' }),
+        )
+      })
+      expect(container.querySelector('[data-testid="settings-mcp-pair-cred-panel-0"]')).toBeNull()
+      expect(parentEscapeSpy).not.toHaveBeenCalled()
+
+      // Re-open and verify Escape on an unrelated input (e.g. name input) is NOT hijacked by picker (R2 P2-04)
+      act(() => {
+        insertCredBtn.click()
+      })
+      const nameInput = container.querySelector('[data-testid="settings-mcp-input-name"]')!
+      act(() => {
+        nameInput.focus()
+        const unrelatedEsc = createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' })
+        nameInput.dispatchEvent(unrelatedEsc)
+        expect(unrelatedEsc.defaultPrevented).toBe(false)
+      })
+      expect(container.querySelector('[data-testid="settings-mcp-pair-cred-panel-0"]')).not.toBeNull()
+
+      // Click existing credential chip -> populates ${credential:EXISTING_API_KEY} and wakes CredentialAssistantStrip
+      act(() => {
+        container.querySelector('[data-testid="settings-mcp-pair-cred-chip-0-EXISTING_API_KEY"]')?.click()
+      })
+      const valInput = container.querySelector('[data-testid="settings-mcp-pair-val-0"]')!
+      expect(valInput.value).toBe('${credential:EXISTING_API_KEY}')
+      expect(container.querySelector('[data-testid="settings-mcp-credentials-strip"]')).not.toBeNull()
+
+      // 4. Switch to streamable-http: OAuth 2.1 FieldHelpTip + Authorization Bearer preservation (P2-09)
+      act(() => {
+        container.querySelector('[data-segment-value="streamable-http"]')?.click()
+      })
+      expect(container.querySelector('[data-testid="settings-mcp-http-url-help"]')).not.toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="settings-mcp-add-pair"]')?.click()
+      })
+      act(() => {
+        setInputValue(container.querySelector('[data-testid="settings-mcp-pair-key-0"]')!, 'Authorization')
+        setInputValue(
+          container.querySelector('[data-testid="settings-mcp-pair-val-0"]')!,
+          'Bearer ${credential:OLD_TOKEN}',
+        )
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-mcp-pair-insert-cred-0"]')?.click()
+      })
+      // Clicking existing chip when Authorization already has Bearer prefix preserves Bearer (P2-09)
+      act(() => {
+        container.querySelector('[data-testid="settings-mcp-pair-cred-chip-0-EXISTING_API_KEY"]')?.click()
+      })
+      expect(container.querySelector('[data-testid="settings-mcp-pair-val-0"]')?.value).toBe(
+        'Bearer ${credential:EXISTING_API_KEY}',
+      )
+
+      // When Authorization has no Bearer prefix yet, clicking chip prefills name input so user can choose Bearer button
+      act(() => {
+        setInputValue(container.querySelector('[data-testid="settings-mcp-pair-val-0"]')!, '')
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-mcp-pair-insert-cred-0"]')?.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-mcp-pair-cred-chip-0-EXISTING_API_KEY"]')?.click()
+      })
+      expect(container.querySelector('[data-testid="settings-mcp-pair-cred-panel-0"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="settings-mcp-pair-cred-name-0"]')?.value).toBe(
+        'EXISTING_API_KEY',
+      )
+      const bearerBtn = container.querySelector('[data-testid="settings-mcp-pair-cred-confirm-bearer-0"]')!
+      expect(bearerBtn).not.toBeNull()
+      act(() => {
+        bearerBtn.click()
+      })
+      expect(container.querySelector('[data-testid="settings-mcp-pair-val-0"]')?.value).toBe(
+        'Bearer ${credential:EXISTING_API_KEY}',
+      )
+
+      // 5. Save server with parent onSaved -> delegates to parent without duplicating local role="status" (P2-10)
+      act(() => {
+        setInputValue(container.querySelector('[data-testid="settings-mcp-input-name"]')!, 'remote_demo')
+        setInputValue(container.querySelector('[data-testid="settings-mcp-input-url"]')!, 'https://mcp.example.com/sse')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-mcp-form-save"]')?.click()
+        await flushMicrotasks()
+      })
+      expect(onSaved).toHaveBeenCalled()
+      expect(container.querySelector('[data-testid="settings-mcp-action-notice"]')).toBeNull()
+
+      // Card row actions use default variant (not ghost)
+      const editBtn = container.querySelector('[data-testid="settings-mcp-expand-remote_demo"]')!
+      const testBtn = container.querySelector('[data-testid="settings-mcp-test-remote_demo"]')!
+      const restartBtn = container.querySelector('[data-testid="settings-mcp-restart-remote_demo"]')!
+      expect(editBtn.className).not.toContain('buttonGhost')
+      expect(testBtn.className).not.toContain('buttonGhost')
+      expect(restartBtn.className).not.toContain('buttonGhost')
+
+      // 6. Standalone mount (without parent onSaved) shows local transient notice and auto-dismisses after timeout
+      uiState = makeInitialState()
+      const standalone = mountSection(
+        createElement(McpServersSection, {
+          adapter: { mcp: customMcp },
+          t: createShellTranslator('zh'),
+        }),
+      )
+      act(() => {
+        standalone.container.querySelector('[data-testid="settings-mcp-empty-add-http"]')?.click()
+      })
+      act(() => {
+        standalone.setInputValue(
+          standalone.container.querySelector('[data-testid="settings-mcp-input-name"]')!,
+          'standalone_demo',
+        )
+        standalone.setInputValue(
+          standalone.container.querySelector('[data-testid="settings-mcp-input-url"]')!,
+          'https://mcp.example.com/sse',
+        )
+      })
+      await act(async () => {
+        standalone.container.querySelector('[data-testid="settings-mcp-form-save"]')?.click()
+        await flushMicrotasks()
+      })
+      expect(
+        standalone.container.querySelector('[data-testid="settings-mcp-action-notice"]'),
+      ).not.toBeNull()
+      act(() => {
+        vi.advanceTimersByTime(3000)
+      })
+      expect(standalone.container.querySelector('[data-testid="settings-mcp-action-notice"]')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

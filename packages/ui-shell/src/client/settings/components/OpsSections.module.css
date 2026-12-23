@@ -589,4 +589,23 @@
     flex-shrink: 0;
     font-variant-numeric: tabular-nums;
   }
+
+  /* ── Browser master-switch linkage & inline validation (UX-7.6a) ── */
+  .browserSectionDisabled {
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .browserFieldControlStack {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .browserFieldError {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-danger);
+  }
 }

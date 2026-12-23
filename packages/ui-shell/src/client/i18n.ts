@@ -1036,6 +1036,7 @@ export const APSIS_SHELL_ZH = {
   'settings.browser.title': '浏览器',
   'settings.browser.subtitle': '按需冷启动独立浏览器，支持无头运行、空闲自动退出与远程 CDP 附着',
   'settings.browser.core.title': '独立浏览器',
+  'settings.browser.status.disabled': '已停用',
   'settings.browser.status.idle': '休眠中',
   'settings.browser.status.starting': '启动中',
   'settings.browser.status.running': '运行中',
@@ -1065,6 +1066,13 @@ export const APSIS_SHELL_ZH = {
   'settings.browser.testCdpFailed': '连接失败：{error}',
   'settings.browser.invalidCdpUrl': '远程 CDP 地址需为合法的 http://、https://、ws:// 或 wss:// URL',
   'settings.browser.invalidNumber': '请输入有效数字',
+  'settings.browser.invalidRange': '请输入 {min}–{max} 之间的整数',
+  'settings.browser.error.connectionRefused': '无法连接到远程浏览器调试地址，请确认浏览器已带远程调试端口启动且地址可访问',
+  'settings.browser.error.hostNotFound': '无法解析远程浏览器地址的主机名，请检查地址拼写与网络连接',
+  'settings.browser.error.timeout': '连接远程浏览器超时，请检查目标端口是否响应或放行了本地防火墙',
+  'settings.browser.error.invalidUrl': '远程浏览器调试地址格式无效，请使用合法的 http://、https://、ws:// 或 wss:// 地址',
+  'settings.browser.error.unauthorized': '远程浏览器拒绝了此次访问（401/403），请检查调试端点的认证凭据或允许的来源配置',
+  'settings.browser.error.notFound': '未找到远程浏览器调试接口（404），请确认地址指向正确的调试端口根路径（如 http://127.0.0.1:9222）',
   'settings.browser.detectedExecutable': '当前检测内核：{label}',
 
   // Batch 4: Section 4 — Memory & Embedding
@@ -3551,6 +3559,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'settings.browser.title': 'Browser',
   'settings.browser.subtitle': 'Lazy-launch standalone browser with headless execution, idle auto-close, and optional remote CDP attach',
   'settings.browser.core.title': 'Standalone browser',
+  'settings.browser.status.disabled': 'Disabled',
   'settings.browser.status.idle': 'Idle',
   'settings.browser.status.starting': 'Starting',
   'settings.browser.status.running': 'Running',
@@ -3580,6 +3589,13 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'settings.browser.testCdpFailed': 'Connection failed: {error}',
   'settings.browser.invalidCdpUrl': 'Remote CDP URL must be a valid http://, https://, ws://, or wss:// URL',
   'settings.browser.invalidNumber': 'Please enter a valid number',
+  'settings.browser.invalidRange': 'Please enter an integer between {min} and {max}',
+  'settings.browser.error.connectionRefused': 'Unable to connect to the remote browser debugging address. Make sure the browser was launched with a remote debugging port and the address is reachable',
+  'settings.browser.error.hostNotFound': 'Could not resolve the remote browser host name. Check the address spelling and network connection',
+  'settings.browser.error.timeout': 'Connection to the remote browser timed out. Check whether the debugging port is responding and allowed by the firewall',
+  'settings.browser.error.invalidUrl': 'Invalid remote browser debugging URL. Use a valid http://, https://, ws://, or wss:// address',
+  'settings.browser.error.unauthorized': 'Remote browser denied access (401/403). Check authentication credentials or allowed origin settings on the debugging endpoint',
+  'settings.browser.error.notFound': 'Remote browser debugging endpoint was not found (404). Make sure the URL points to the debugging port root (e.g. http://127.0.0.1:9222)',
   'settings.browser.detectedExecutable': 'Detected browser: {label}',
 
   // Batch 4: Section 4 — Memory & Embedding

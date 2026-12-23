@@ -33,7 +33,10 @@ import {
 } from '../src/client/settings/components/AppearanceSection.js'
 import { createWeatherClient } from '../src/client/settings/weather-client.js'
 import { createRealWeatherController } from '../src/weather-route.js'
-import { BrowserSection } from '../src/client/settings/components/BrowserSection.js'
+import {
+  BrowserSection,
+  formatBrowserErrorMessage,
+} from '../src/client/settings/components/BrowserSection.js'
 import { BudgetLedgerSection } from '../src/client/settings/components/BudgetLedgerSection.js'
 import { GeneralSection } from '../src/client/settings/components/GeneralSection.js'
 import {
@@ -3158,13 +3161,17 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
   it('exercises BrowserSection fields, collapsed Advanced CDP settings, test connection, and close running instance', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
 
       act(() => {
-        root.render(createElement(BrowserSection, { adapter, t: tZh }))
+        root.render(createElement(BrowserSection, { adapter, t: tZh, onSaved, onClearSaved }))
       })
 
       expect(container.querySelector('[data-apsis-settings-section="browser"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="settings-browser-core"]')).not.toBeNull()
+      // Save buttons removed in UX-7.6a
+      expect(container.querySelector('[data-testid="settings-browser-idle-save"]')).toBeNull()
 
       // Toggle defaultHeadless
       const headlessToggle = container.querySelector('[data-testid="settings-browser-headless"]')!
@@ -3173,17 +3180,34 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         await flushMicrotasks()
       })
       expect(adapter.browser.state.getSnapshot().formValues.defaultHeadless).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(1)
 
-      // Save idleTimeoutMinutes with out-of-range clamp (999 -> 240)
+      // Save idleTimeoutMinutes immediately on blur (focusout)
       const idleInput = container.querySelector('[data-testid="settings-browser-idle-timeout"]')!
       act(() => {
+        changeInputValue(idleInput, '45')
+      })
+      await act(async () => {
+        idleInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      expect(adapter.browser.state.getSnapshot().formValues.idleTimeoutMinutes).toBe(45)
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // Out-of-range idleTimeoutMinutes (999) rolls back cleanly with inline error
+      act(() => {
+        idleInput.focus()
         changeInputValue(idleInput, '999')
       })
       await act(async () => {
-        container.querySelector('[data-testid="settings-browser-idle-save"]')!.click()
+        idleInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
         await flushMicrotasks()
       })
-      expect(adapter.browser.state.getSnapshot().formValues.idleTimeoutMinutes).toBe(240)
+      expect(adapter.browser.state.getSnapshot().formValues.idleTimeoutMinutes).toBe(45)
+      expect(idleInput.value).toBe('45')
+      expect(container.querySelector('[data-testid="settings-browser-idle-timeout-error"]')).not.toBeNull()
 
       // Advanced disclosure starts collapsed
       const advToggle = container.querySelector('[data-testid="settings-browser-advanced"]')!
@@ -3192,6 +3216,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       act(() => {
         advToggle.click()
       })
+      expect(container.querySelector('[data-testid="settings-browser-advanced-save"]')).toBeNull()
 
       // Test valid & invalid CDP URLs inline
       const cdpInput = container.querySelector('[data-testid="settings-browser-cdp-url"]')!
@@ -3216,15 +3241,29 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       const errBanner = container.querySelector('[data-testid="settings-browser-cdp-result"]')!
       expect(errBanner.textContent).toContain('http')
 
-      // Save viewport & executable path
+      // Save viewport, executable path, and CDP URL immediately via blur / Enter
+      const widthInput = container.querySelector('[data-testid="settings-browser-viewport-width"]')!
+      const heightInput = container.querySelector('[data-testid="settings-browser-viewport-height"]')!
+      const execInput = container.querySelector('[data-testid="settings-browser-executable-path"]')!
       act(() => {
-        changeInputValue(container.querySelector('[data-testid="settings-browser-viewport-width"]')!, '1440')
-        changeInputValue(container.querySelector('[data-testid="settings-browser-viewport-height"]')!, '900')
-        changeInputValue(container.querySelector('[data-testid="settings-browser-executable-path"]')!, '/usr/bin/chromium')
+        changeInputValue(widthInput, '1440')
+        changeInputValue(heightInput, '900')
+        changeInputValue(execInput, '/usr/bin/chromium')
         changeInputValue(cdpInput, 'http://127.0.0.1:9222')
       })
       await act(async () => {
-        container.querySelector('[data-testid="settings-browser-advanced-save"]')!.click()
+        widthInput.focus()
+        widthInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+        heightInput.focus()
+        heightInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+        execInput.focus()
+        execInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+        cdpInput.focus()
+        cdpInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
         await flushMicrotasks()
       })
       expect(adapter.browser.state.getSnapshot().formValues).toMatchObject({
@@ -3233,6 +3272,481 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         executablePath: '/usr/bin/chromium',
         customCdpUrl: 'http://127.0.0.1:9222',
       })
+    })
+  })
+
+  it('UX-7.6a BrowserSection regressions: disabled state linkage, blur/Enter instant save & rollback, friendly network errors, and transient onSaved without permanent banner', async () => {
+    // 1. formatBrowserErrorMessage maps raw network/HTTP errors to friendly bilingual hints
+    expect(formatBrowserErrorMessage('fetch failed', tZh)).toBe(
+      tZh('settings.browser.error.connectionRefused'),
+    )
+    expect(formatBrowserErrorMessage('connect ECONNREFUSED 127.0.0.1:9222', tEn)).toBe(
+      tEn('settings.browser.error.connectionRefused'),
+    )
+    expect(formatBrowserErrorMessage('getaddrinfo ENOTFOUND cdp.local', tZh)).toBe(
+      tZh('settings.browser.error.hostNotFound'),
+    )
+    expect(formatBrowserErrorMessage('fetch failed: getaddrinfo EAI_AGAIN cdp.local', tEn)).toBe(
+      tEn('settings.browser.error.hostNotFound'),
+    )
+    expect(formatBrowserErrorMessage('connect ETIMEDOUT 10.0.0.1:9222', tZh)).toBe(
+      tZh('settings.browser.error.timeout'),
+    )
+    expect(formatBrowserErrorMessage('AbortError: The operation was aborted', tEn)).toBe(
+      tEn('settings.browser.error.timeout'),
+    )
+    expect(formatBrowserErrorMessage('TypeError: Invalid URL', tZh)).toBe(
+      tZh('settings.browser.error.invalidUrl'),
+    )
+    expect(formatBrowserErrorMessage('ERR_INVALID_URL', tEn)).toBe(
+      tEn('settings.browser.error.invalidUrl'),
+    )
+    expect(formatBrowserErrorMessage('HTTP 401 Unauthorized', tZh)).toBe(
+      tZh('settings.browser.error.unauthorized'),
+    )
+    expect(formatBrowserErrorMessage('403 Forbidden', tEn)).toBe(
+      tEn('settings.browser.error.unauthorized'),
+    )
+    expect(formatBrowserErrorMessage('HTTP 404 Not Found', tZh)).toBe(
+      tZh('settings.browser.error.notFound'),
+    )
+    expect(formatBrowserErrorMessage('Unexpected browser bridge fault', tEn)).toBe(
+      'Unexpected browser bridge fault',
+    )
+
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+      const updateFieldSpy = vi.spyOn(adapter.browser, 'updateField')
+
+      act(() => {
+        root.render(createElement(BrowserSection, { adapter, t: tZh, onSaved, onClearSaved }))
+      })
+
+      // 2. Refresh button uses default affordance (not ghost) and no permanent green saved banner exists
+      const refreshBtn = container.querySelector('[data-testid="settings-browser-refresh-btn"]')!
+      expect(refreshBtn.className).not.toContain('buttonGhost')
+
+      const idleInput = container.querySelector('[data-testid="settings-browser-idle-timeout"]')!
+      act(() => {
+        idleInput.focus()
+        changeInputValue(idleInput, '60')
+      })
+      expect(onClearSaved).toHaveBeenCalled()
+      await act(async () => {
+        idleInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+        await flushMicrotasks()
+      })
+      expect(adapter.browser.state.getSnapshot().formValues.idleTimeoutMinutes).toBe(60)
+      expect(onSaved).toHaveBeenCalledTimes(1)
+      expect(updateFieldSpy).toHaveBeenCalledTimes(1)
+      // Repeated blur with unchanged value must not issue duplicate writes
+      await act(async () => {
+        idleInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).toHaveBeenCalledTimes(1)
+      // No permanent green "已保存" banner inside BrowserSection
+      const statusBanners = container.querySelectorAll('[role="status"]')
+      expect(statusBanners.some(el => el.textContent?.includes(tZh('settings.common.saved')))).toBe(
+        false,
+      )
+
+      // 3. Advanced field validation rollback + friendly CDP fetch failed error
+      act(() => {
+        container.querySelector('[data-testid="settings-browser-advanced"]')!.click()
+      })
+      const cdpInput = container.querySelector('[data-testid="settings-browser-cdp-url"]')!
+      const prevCdp = adapter.browser.state.getSnapshot().formValues.customCdpUrl
+      act(() => {
+        changeInputValue(cdpInput, 'not-a-url')
+      })
+      await act(async () => {
+        cdpInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      expect(cdpInput.value).toBe(prevCdp)
+      expect(adapter.browser.state.getSnapshot().formValues.customCdpUrl).toBe(prevCdp)
+      expect(container.querySelector('[data-testid="settings-browser-cdp-url-error"]')).not.toBeNull()
+
+      vi.spyOn(adapter.browser, 'testRemoteCdp').mockResolvedValueOnce({
+        ok: false,
+        error: 'fetch failed',
+      })
+      act(() => {
+        changeInputValue(cdpInput, 'http://127.0.0.1:9229')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-test-cdp"]')!.click()
+        await flushMicrotasks()
+      })
+      const cdpErr = container.querySelector('[data-testid="settings-browser-cdp-result"]')!
+      expect(cdpErr.textContent).toContain(tZh('settings.browser.error.connectionRefused'))
+      expect(cdpErr.textContent).not.toContain('fetch failed')
+
+      // 4. Master switch OFF: status badge shows "已停用" / "Disabled", refresh & close & all Advanced controls disabled
+      const baseSnap = adapter.browser.state.getSnapshot()
+      const disabledRunningState = {
+        ...baseSnap,
+        formValues: { ...baseSnap.formValues, enabled: false, customCdpUrl: 'http://127.0.0.1:9222' },
+        snapshot: baseSnap.snapshot ? { ...baseSnap.snapshot, status: 'running' as const } : null,
+      }
+      const disabledAdapter: ApsisSettingsAdapter = {
+        ...adapter,
+        browser: {
+          ...adapter.browser,
+          state: {
+            getSnapshot: () => disabledRunningState,
+            subscribe: () => () => {},
+          },
+        },
+      }
+      act(() => {
+        root.render(createElement(BrowserSection, { adapter: disabledAdapter, t: tZh }))
+      })
+
+      const badgeZh = container.querySelector('[data-testid="settings-browser-status-badge"]')!
+      expect(badgeZh.textContent).toBe(tZh('settings.browser.status.disabled'))
+      expect(badgeZh.textContent).not.toContain(tZh('settings.browser.status.idle'))
+
+      const isElDisabled = (selector: string): boolean => {
+        const el = container.querySelector(selector) as
+          | (HTMLElement & { readonly disabled?: boolean })
+          | null
+        return Boolean(el && (el.disabled || el.getAttribute('disabled') !== null))
+      }
+      expect(isElDisabled('[data-testid="settings-browser-refresh-btn"]')).toBe(true)
+      expect(isElDisabled('[data-testid="settings-browser-close-btn"]')).toBe(true)
+      expect(
+        container.querySelector('[data-testid="settings-browser-close-btn"]')!.className,
+      ).not.toContain('buttonGhost')
+
+      const advContainer = container.querySelector(
+        '[data-apsis-disclosure="settings-browser-advanced"]',
+      )!
+      expect(advContainer.className).toContain('browserSectionDisabled')
+      expect(isElDisabled('[data-testid="settings-browser-viewport-width"]')).toBe(true)
+      expect(isElDisabled('[data-testid="settings-browser-viewport-height"]')).toBe(true)
+      expect(isElDisabled('[data-testid="settings-browser-executable-path"]')).toBe(true)
+      expect(isElDisabled('[data-testid="settings-browser-cdp-url"]')).toBe(true)
+      expect(isElDisabled('[data-testid="settings-browser-test-cdp"]')).toBe(true)
+
+      act(() => {
+        root.render(createElement(BrowserSection, { adapter: disabledAdapter, t: tEn }))
+      })
+      const badgeEn = container.querySelector('[data-testid="settings-browser-status-badge"]')!
+      expect(badgeEn.textContent).toBe(tEn('settings.browser.status.disabled'))
+      expect(badgeEn.textContent).not.toContain(tEn('settings.browser.status.idle'))
+    })
+  })
+
+  it('UX-7.6a Codex R1 regressions (P1-01/02, P2-01..06): cross-remount FIFO ordering, external-update resync, stale error/draft isolation, disable guard, CDP invalid-blur & context-scoped HTTP errors', async () => {
+    // P2-06 & R2 P2-03: real cdp-client "responded with HTTP 401/403/404." translates in 'cdp' context;
+    // general context never mislabels "idleTimeoutMinutes" or host network errors as CDP faults
+    expect(
+      formatBrowserErrorMessage('CDP endpoint responded with HTTP 401.', tZh, 'cdp'),
+    ).toBe(tZh('settings.browser.error.unauthorized'))
+    expect(
+      formatBrowserErrorMessage('CDP endpoint responded with HTTP 403.', tEn, 'cdp'),
+    ).toBe(tEn('settings.browser.error.unauthorized'))
+    expect(
+      formatBrowserErrorMessage('CDP endpoint responded with HTTP 404.', tZh, 'cdp'),
+    ).toBe(tZh('settings.browser.error.notFound'))
+    expect(formatBrowserErrorMessage('Forbidden', tZh, 'general')).toBe('Forbidden')
+    expect(
+      formatBrowserErrorMessage('Failed to update browser field "idleTimeoutMinutes"', tZh, 'general'),
+    ).toBe('Failed to update browser field "idleTimeoutMinutes"')
+    expect(
+      formatBrowserErrorMessage('Failed to update browser field "idleTimeoutMinutes"', tZh, 'cdp'),
+    ).toBe('Failed to update browser field "idleTimeoutMinutes"')
+    expect(formatBrowserErrorMessage('fetch failed', tZh, 'general')).toBe('fetch failed')
+
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let snap = baseAdapter.browser.state.getSnapshot()
+      const listeners = new Set<() => void>()
+      const emit = (next: typeof snap): void => {
+        snap = next
+        for (const fn of listeners) fn()
+      }
+
+      const writeLog: string[] = []
+      const deferredWrites: Array<{
+        readonly field: string
+        readonly value: unknown
+        readonly resolve: () => void
+        readonly reject: (err: Error) => void
+      }> = []
+
+      const controlledBrowser: typeof baseAdapter.browser = {
+        ...baseAdapter.browser,
+        state: {
+          getSnapshot: () => snap,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        updateField: vi.fn((field, value) => {
+          writeLog.push(`${String(field)}=${String(value)}`)
+          return new Promise<void>((resolve, reject) => {
+            deferredWrites.push({
+              field: String(field),
+              value,
+              resolve: () => {
+                emit({
+                  ...snap,
+                  formValues: { ...snap.formValues, [field]: value },
+                })
+                resolve()
+              },
+              reject,
+            })
+          })
+        }),
+        testRemoteCdp: vi.fn(async (url?: string) => ({
+          ok: true,
+          browser: `Chrome(${url ?? ''})`,
+        })),
+      }
+      const controlledAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        browser: controlledBrowser,
+      }
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+
+      // 1. P1-01: cross-unmount/remount FIFO queue preserves strict order (1440 -> 900 -> 1024)
+      act(() => {
+        root.render(
+          createElement(BrowserSection, { adapter: controlledAdapter, t: tZh, onSaved, onClearSaved }),
+        )
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-browser-advanced"]')!.click()
+      })
+      const widthInput1 = container.querySelector('[data-testid="settings-browser-viewport-width"]')!
+      const heightInput1 = container.querySelector('[data-testid="settings-browser-viewport-height"]')!
+      act(() => {
+        changeInputValue(widthInput1, '1440')
+      })
+      act(() => {
+        widthInput1.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      act(() => {
+        changeInputValue(heightInput1, '900')
+      })
+      act(() => {
+        heightInput1.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      expect(writeLog).toEqual(['viewportWidth=1440'])
+
+      // Unmount and remount BrowserSection while first write is still in-flight
+      act(() => {
+        root.render(null)
+      })
+      act(() => {
+        root.render(
+          createElement(BrowserSection, { adapter: controlledAdapter, t: tZh, onSaved, onClearSaved }),
+        )
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-browser-advanced"]')!.click()
+      })
+      const heightInput2 = container.querySelector('[data-testid="settings-browser-viewport-height"]')!
+      expect(heightInput2.value).toBe('900')
+      act(() => {
+        changeInputValue(heightInput2, '1024')
+        heightInput2.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      // Must NOT jump ahead of queued 900!
+      expect(writeLog).toEqual(['viewportWidth=1440'])
+
+      while (deferredWrites.length > 0) {
+        const next = deferredWrites.shift()!
+        await act(async () => {
+          next.resolve()
+          await flushMicrotasks()
+        })
+      }
+      expect(writeLog).toEqual(['viewportWidth=1440', 'viewportHeight=900', 'viewportHeight=1024'])
+      expect(snap.formValues.viewportHeight).toBe(1024)
+
+      // 2. P1-02: mid-write external update (60) resyncs draft after write settles, and unedited blur never re-writes
+      const idleInput = container.querySelector('[data-testid="settings-browser-idle-timeout"]')!
+      act(() => {
+        changeInputValue(idleInput, '30')
+        idleInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      expect(deferredWrites).toHaveLength(1)
+      // External window updates idleTimeoutMinutes to 60 before write settles
+      act(() => {
+        emit({
+          ...snap,
+          formValues: { ...snap.formValues, idleTimeoutMinutes: 60 },
+        })
+      })
+      // Resolve original write without overwriting authoritative 60 in store
+      const origIdleWrite = deferredWrites.shift()!
+      await act(async () => {
+        // Simulate server returning/keeping authoritative 60 on refresh
+        origIdleWrite.resolve()
+        emit({
+          ...snap,
+          formValues: { ...snap.formValues, idleTimeoutMinutes: 60 },
+        })
+        await flushMicrotasks()
+      })
+      expect(idleInput.value).toBe('60')
+      const countBeforeUneditedBlur = writeLog.length
+      await act(async () => {
+        idleInput.focus()
+        idleInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      expect(writeLog.length).toBe(countBeforeUneditedBlur)
+
+      // 3. P2-01 & P2-02: older write failure does NOT clobber newer draft or pollute newer success
+      act(() => {
+        changeInputValue(idleInput, '35')
+        idleInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      // User immediately edits to 45 before 35 fails
+      act(() => {
+        changeInputValue(idleInput, '45')
+      })
+      const failWrite = deferredWrites.shift()!
+      await act(async () => {
+        failWrite.reject(new Error('transient write failure'))
+        await flushMicrotasks()
+      })
+      // Newer draft '45' must remain intact and stale error must not overwrite feedback
+      expect(idleInput.value).toBe('45')
+      expect(container.querySelector('[data-testid="settings-browser-action-error"]')).toBeNull()
+
+      // 3b. R2 P2-01: failure on field A (width) is preserved even when field B (height) succeeds right after
+      const widthInputErr = container.querySelector('[data-testid="settings-browser-viewport-width"]')!
+      const heightInputOk = container.querySelector('[data-testid="settings-browser-viewport-height"]')!
+      act(() => {
+        changeInputValue(widthInputErr, '1500')
+      })
+      act(() => {
+        widthInputErr.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      act(() => {
+        changeInputValue(heightInputOk, '920')
+      })
+      act(() => {
+        heightInputOk.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      const failWidthWrite = deferredWrites.shift()!
+      await act(async () => {
+        failWidthWrite.reject(new Error('width rejected'))
+        await flushMicrotasks()
+      })
+      const okHeightWrite = deferredWrites.shift()!
+      await act(async () => {
+        okHeightWrite.resolve()
+        await flushMicrotasks()
+      })
+      expect(
+        container.querySelector('[data-testid="settings-browser-action-error"]')?.textContent,
+      ).toContain('width rejected')
+
+      // 4. P2-04 & P2-05: invalid CDP URL blur blocks stale probe of old address A; disabling clears cdpResult
+      act(() => {
+        emit({
+          ...snap,
+          formValues: { ...snap.formValues, customCdpUrl: 'http://127.0.0.1:9222' },
+        })
+      })
+      const cdpInput = container.querySelector('[data-testid="settings-browser-cdp-url"]')!
+      const testBtn = container.querySelector('[data-testid="settings-browser-test-cdp"]')!
+      // Valid test succeeds first
+      await act(async () => {
+        testBtn.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="settings-browser-cdp-result"]')).not.toBeNull()
+      // Type invalid URL, trigger blur (rolls back to old A), then immediately click Test -> must NOT probe old A!
+      const callsBeforeInvalidTest = (controlledBrowser.testRemoteCdp as ReturnType<typeof vi.fn>).mock
+        .calls.length
+      act(() => {
+        changeInputValue(cdpInput, 'not-a-valid-url')
+        cdpInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      expect(container.querySelector('[data-testid="settings-browser-cdp-url-error"]')).not.toBeNull()
+      await act(async () => {
+        testBtn.click()
+        await flushMicrotasks()
+      })
+      expect((controlledBrowser.testRemoteCdp as ReturnType<typeof vi.fn>).mock.calls.length).toBe(
+        callsBeforeInvalidTest,
+      )
+      expect(container.querySelector('[data-testid="settings-browser-cdp-result"]')).toBeNull()
+
+      // Typing a valid new URL B -> blur starts in-flight save -> clicking Test shows B result cleanly;
+      // if that save then rejects and rolls back to A, stale B result auto-clears (P2-05)
+      act(() => {
+        changeInputValue(cdpInput, 'http://127.0.0.1:9333')
+      })
+      act(() => {
+        cdpInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      await act(async () => {
+        testBtn.click()
+        await flushMicrotasks()
+      })
+      expect(
+        container.querySelector('[data-testid="settings-browser-cdp-result"]')?.textContent,
+      ).toContain('9333')
+      const cdpSaveWrite = deferredWrites.shift()!
+      await act(async () => {
+        cdpSaveWrite.reject(new Error('save rejected'))
+        await flushMicrotasks()
+      })
+      expect(cdpInput.value).toBe('http://127.0.0.1:9222')
+      expect(container.querySelector('[data-testid="settings-browser-cdp-result"]')).toBeNull()
+
+      // 5. P2-03 & R2 P1-01: clicking disable immediately locks controls (optimistic effectiveEnabled),
+      // while preserving any earlier queued valid edit before enabled=false executes!
+      const widthInputNow = container.querySelector('[data-testid="settings-browser-viewport-width"]')!
+      const heightInputNow = container.querySelector('[data-testid="settings-browser-viewport-height"]')!
+      act(() => {
+        changeInputValue(widthInputNow, '1600')
+      })
+      act(() => {
+        widthInputNow.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      act(() => {
+        changeInputValue(heightInputNow, '960')
+      })
+      act(() => {
+        heightInputNow.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-browser-enabled"]')!.click()
+      })
+      const widthAfterDisable = container.querySelector(
+        '[data-testid="settings-browser-viewport-width"]',
+      )!
+      expect(Boolean(widthAfterDisable.disabled)).toBe(true)
+      while (deferredWrites.length > 0) {
+        const next = deferredWrites.shift()!
+        await act(async () => {
+          next.resolve()
+          await flushMicrotasks()
+        })
+      }
+      expect(writeLog.slice(-3)).toEqual([
+        'viewportWidth=1600',
+        'viewportHeight=960',
+        'enabled=false',
+      ])
+      expect(snap.formValues.viewportHeight).toBe(960)
     })
   })
 
@@ -3389,13 +3903,13 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         changeInputValue(cdpInput, 'http://127.0.0.1:9333')
       })
 
-      // Saving idleTimeoutMinutes MUST NOT wipe unsaved customCdpUrl draft
+      // Saving idleTimeoutMinutes on blur MUST NOT wipe unsaved customCdpUrl draft
       const idleInput = container.querySelector('[data-testid="settings-browser-idle-timeout"]')!
       act(() => {
         changeInputValue(idleInput, '25')
       })
       await act(async () => {
-        container.querySelector('[data-testid="settings-browser-idle-save"]')!.click()
+        idleInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
         await flushMicrotasks()
       })
       expect(adapter.browser.state.getSnapshot().formValues.idleTimeoutMinutes).toBe(25)
@@ -3412,17 +3926,18 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       expect(cdpBanner.textContent).toBe('Connected: Chrome/134.0')
       expect(cdpBanner.textContent).not.toContain('target')
 
-      // Finding #9: Clearing viewportWidth and clicking Save MUST NOT silently persist 360
+      // Finding #9: Clearing viewportWidth and blurring MUST NOT silently persist 360
       const widthInput = container.querySelector('[data-testid="settings-browser-viewport-width"]')!
       const prevWidth = adapter.browser.state.getSnapshot().formValues.viewportWidth
       act(() => {
         changeInputValue(widthInput, '')
       })
       await act(async () => {
-        container.querySelector('[data-testid="settings-browser-advanced-save"]')!.click()
+        widthInput.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
         await flushMicrotasks()
       })
       expect(adapter.browser.state.getSnapshot().formValues.viewportWidth).toBe(prevWidth)
+      expect(widthInput.value).toBe(String(prevWidth))
 
       // Finding #16: Deep-link clears stale nav search filter so target section is visible in left nav
       let deepLinkSnap: { readonly seq: number; readonly target: { readonly section: 'triggers' } } | null = null

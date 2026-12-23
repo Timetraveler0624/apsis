@@ -13,6 +13,7 @@ import {
 } from 'react'
 import type { HostObservable } from '../../chat/apsis-stores.js'
 import { detectDocumentLocale, type ShellTranslate } from '../../i18n.js'
+import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
 import { canPickLocalDirectory, pickLocalDirectory } from '../../shared/local-path-picker.js'
 import {
   applyNormalizedArgChange,
@@ -25,6 +26,7 @@ import {
   isMcpProbeSilentCancellation,
   isValidMcpHttpUrl,
   isValidMcpServerName,
+  MCP_CREDENTIAL_REF_PATTERN,
   MCP_DEFAULT_RECONNECT,
   MCP_DEFAULT_STARTUP_TIMEOUT_MS,
   isForbiddenMcpObjectKey,
@@ -61,6 +63,7 @@ import {
 
 const SEARCH_BAR_THRESHOLD = 6
 const MAX_VISIBLE_PROBE_TOOLS = 12
+const ACTION_NOTICE_DURATION_MS = 2400
 
 const FALLBACK_LOCALE_SNAPSHOT: SettingsLocaleState = Object.freeze({
   active: 'zh',
@@ -113,44 +116,22 @@ export interface McpServersSectionProps {
   readonly onClearSaved?: () => void
 }
 
-// ---------------------------------------------------------------------------
-// Compact `?` Help Tooltip (UX Ruler #3 — explanations surface on demand)
-// ---------------------------------------------------------------------------
-
-interface HelpTipProps {
-  readonly ariaLabel: string
-  readonly content: string
-  readonly testId?: string
-}
-
-function HelpTip({ ariaLabel, content, testId }: HelpTipProps): ReactNode {
-  const [open, setOpen] = useState(false)
-  const tooltipId = useId()
-  return (
-    <span
-      className={css.helpWrap}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-    >
-      <button
-        type="button"
-        className={css.helpBtn}
-        aria-label={ariaLabel}
-        aria-describedby={open ? tooltipId : undefined}
-        data-testid={testId}
-        onFocus={() => setOpen(true)}
-        onBlur={() => setOpen(false)}
-        onClick={() => setOpen(prev => !prev)}
-      >
-        ?
-      </button>
-      {open && (
-        <span id={tooltipId} role="tooltip" className={css.helpTooltip}>
-          {content}
-        </span>
-      )}
-    </span>
-  )
+function suggestCredentialRefName(key: string, transport: SettingsMcpTransport): string {
+  const trimmed = key.trim()
+  if (!trimmed) return ''
+  if (transport === 'streamable-http' && trimmed.toLowerCase() === 'authorization') {
+    return 'MCP_API_TOKEN'
+  }
+  if (MCP_CREDENTIAL_REF_PATTERN.test(trimmed)) {
+    return trimmed
+  }
+  const normalized = trimmed
+    .replace(/[^A-Za-z0-9_]+/gu, '_')
+    .replace(/^_+|_+$/gu, '')
+    .toUpperCase()
+  if (!normalized) return ''
+  const prefixed = /^[0-9]/u.test(normalized) ? `CRED_${normalized}` : normalized
+  return MCP_CREDENTIAL_REF_PATTERN.test(prefixed) ? prefixed : ''
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +465,7 @@ interface CredentialAssistantStripProps {
   readonly onRetryDescribe?: (ref: string) => void
   readonly onSetCredential: (ref: string, value: string) => Promise<void>
   readonly onUnsetCredential: (ref: string) => Promise<void>
+  readonly suppressLocalSuccessNotice?: boolean
   readonly t: McpTranslate
 }
 
@@ -508,6 +490,7 @@ function CredentialAssistantStrip({
   onRetryDescribe,
   onSetCredential,
   onUnsetCredential,
+  suppressLocalSuccessNotice = false,
   t,
 }: CredentialAssistantStripProps): ReactNode {
   const [draftValues, setDraftValues] = useState<ReadonlyMap<string, string>>(() => new Map())
@@ -522,17 +505,68 @@ function CredentialAssistantStrip({
     readonly tone: 'success' | 'danger'
     readonly text: string
   } | null>(null)
+  const [credErrors, setCredErrors] = useState<Readonly<Record<string, string>>>(() =>
+    Object.create(null) as Record<string, string>,
+  )
 
   const credentialsRef = useRef(credentials)
   credentialsRef.current = credentials
   const busyCredentialRefsRef = useRef(busyCredentialRefs)
   busyCredentialRefsRef.current = busyCredentialRefs
 
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mountedRef = useRef(true)
+
+  const clearFeedbackTimer = (): void => {
+    if (feedbackTimerRef.current !== null) {
+      clearTimeout(feedbackTimerRef.current)
+      feedbackTimerRef.current = null
+    }
+  }
+
+  const clearCredError = (ref: string): void => {
+    setCredErrors(prev => {
+      if (!hasOwn(prev, ref)) return prev
+      const next = Object.create(null) as Record<string, string>
+      for (const k of Object.keys(prev)) {
+        if (k !== ref) defineOwn(next, k, prev[k]!)
+      }
+      return next
+    })
+  }
+
+  const setCredError = (ref: string, message: string): void => {
+    setCredErrors(prev => {
+      if (readOwn(prev, ref) === message) return prev
+      const next = Object.create(null) as Record<string, string>
+      for (const k of Object.keys(prev)) {
+        defineOwn(next, k, prev[k]!)
+      }
+      defineOwn(next, ref, message)
+      return next
+    })
+  }
+
+  const showCredSuccessFeedback = (text: string): void => {
+    clearFeedbackTimer()
+    if (suppressLocalSuccessNotice) {
+      setCredFeedback(prev => (prev?.tone === 'success' ? null : prev))
+      return
+    }
+    setCredFeedback({ tone: 'success', text })
+    feedbackTimerRef.current = setTimeout(() => {
+      feedbackTimerRef.current = null
+      if (mountedRef.current) {
+        setCredFeedback(prev => (prev?.tone === 'success' ? null : prev))
+      }
+    }, ACTION_NOTICE_DURATION_MS)
+  }
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      clearFeedbackTimer()
     }
   }, [])
 
@@ -604,25 +638,25 @@ function CredentialAssistantStrip({
 
     if (!acquireRefLock(ref)) return
     setPendingConfirm(prev => (prev?.ref === ref ? null : prev))
-    setCredFeedback(null)
+    clearFeedbackTimer()
+    clearCredError(ref)
+    setCredFeedback(prev => (prev?.tone === 'success' ? null : prev))
     try {
       await onSetCredential(ref, val)
       if (!mountedRef.current) return
+      clearCredError(ref)
       setDraftValues(prev => {
         const next = new Map(prev)
         next.delete(ref)
         return next
       })
-      setCredFeedback({
-        tone: 'success',
-        text: t('settings.mcp.credentials.savedNotice', { ref }),
-      })
+      showCredSuccessFeedback(t('settings.mcp.credentials.savedNotice', { ref }))
     } catch (err) {
       if (mountedRef.current) {
-        setCredFeedback({
-          tone: 'danger',
-          text: `${t('settings.common.errorPrefix')}: ${sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err))}`,
-        })
+        setCredError(
+          ref,
+          `${t('settings.common.errorPrefix')}: ${sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+        )
       }
     } finally {
       releaseRefLock(ref)
@@ -639,21 +673,20 @@ function CredentialAssistantStrip({
     }
     if (!acquireRefLock(ref)) return
     setPendingConfirm(prev => (prev?.ref === ref ? null : prev))
-    setCredFeedback(null)
+    clearFeedbackTimer()
+    clearCredError(ref)
+    setCredFeedback(prev => (prev?.tone === 'success' ? null : prev))
     try {
       await onUnsetCredential(ref)
-      if (mountedRef.current) {
-        setCredFeedback({
-          tone: 'success',
-          text: t('settings.mcp.credentials.clearedNotice', { ref }),
-        })
-      }
+      if (!mountedRef.current) return
+      clearCredError(ref)
+      showCredSuccessFeedback(t('settings.mcp.credentials.clearedNotice', { ref }))
     } catch (err) {
       if (mountedRef.current) {
-        setCredFeedback({
-          tone: 'danger',
-          text: `${t('settings.common.errorPrefix')}: ${sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err))}`,
-        })
+        setCredError(
+          ref,
+          `${t('settings.common.errorPrefix')}: ${sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err))}`,
+        )
       }
     } finally {
       releaseRefLock(ref)
@@ -751,7 +784,7 @@ function CredentialAssistantStrip({
                     {canClear && (
                       <SettingsButton
                         size="sm"
-                        variant="ghost"
+                        variant="default"
                         disabled={disabled || isBusy}
                         data-testid={`settings-mcp-cred-clear-${ref}`}
                         onClick={() => {
@@ -834,7 +867,19 @@ function CredentialAssistantStrip({
           )
         })}
       </div>
-      {credFeedback && <SettingsBanner tone={credFeedback.tone}>{credFeedback.text}</SettingsBanner>}
+      {Object.keys(credErrors)
+        .filter(errRef => refs.includes(errRef))
+        .map(errRef => (
+          <SettingsBanner key={errRef} tone="danger">
+            {`${errRef} · ${readOwn(credErrors, errRef)}`}
+          </SettingsBanner>
+        ))}
+      {credFeedback && credFeedback.tone === 'success' && (
+        <div className={css.transientNotice} role="status" aria-live="polite">
+          <span className={css.transientNoticeDot} aria-hidden="true" />
+          <span>{credFeedback.text}</span>
+        </div>
+      )}
     </div>
   )
 }
@@ -879,6 +924,7 @@ interface McpServerFormProps {
   readonly onDescribeCredentials?: (refs: readonly string[]) => Promise<void>
   readonly onSetCredential: (ref: string, value: string) => Promise<void>
   readonly onUnsetCredential: (ref: string) => Promise<void>
+  readonly suppressLocalSuccessNotice?: boolean
   readonly onSubmit: (
     name: string,
     draft: SettingsMcpServerDraft,
@@ -919,6 +965,7 @@ function McpServerForm({
   onDescribeCredentials,
   onSetCredential,
   onUnsetCredential,
+  suppressLocalSuccessNotice = false,
   onSubmit,
   onRemoveOrReset,
   onCancel,
@@ -985,9 +1032,15 @@ function McpServerForm({
   const [removing, setRemoving] = useState(false)
   const [retryingRefresh, setRetryingRefresh] = useState(false)
   const [dangerConfirm, setDangerConfirm] = useState<DangerConfirmSnapshot | null>(null)
+  const credPickerBaseId = useId()
+  const credPickerInputRef = useRef<HTMLInputElement | null>(null)
+  const credPickerTriggerRefs = useRef<Map<number, HTMLButtonElement | null>>(new Map())
   const [useLatestRevisionOnRetry, setUseLatestRevisionOnRetry] = useState(false)
   const [conflictRefreshFailed, setConflictRefreshFailed] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
+  const [credPickerPairId, setCredPickerPairId] = useState<number | null>(null)
+  const [credPickerName, setCredPickerName] = useState('')
+  const [credPickerError, setCredPickerError] = useState<string | null>(null)
 
   const conflictFailedMarkerRef = useRef<{
     readonly revision: number | undefined
@@ -1630,6 +1683,114 @@ function McpServerForm({
   const activePairSetter = transport === 'stdio' ? setEnvPairs : setHeaderPairs
   const formDisabled = readOnly || saving || removing
 
+  const availableCredentialRefs = useMemo(() => {
+    const seen = new Set<string>()
+    const refs: string[] = []
+    for (const ref of Object.keys(credentials)) {
+      if (!MCP_CREDENTIAL_REF_PATTERN.test(ref) || seen.has(ref)) continue
+      const info = readOwn(credentials, ref)
+      if (!info || info.status !== 'ready' || !info.configured) continue
+      seen.add(ref)
+      refs.push(ref)
+    }
+    return refs
+  }, [credentials])
+
+  const closeCredPicker = (restoreFocus = false): void => {
+    const closingPairId = credPickerPairId
+    setCredPickerPairId(null)
+    setCredPickerName('')
+    setCredPickerError(null)
+    if (restoreFocus && closingPairId !== null) {
+      credPickerTriggerRefs.current.get(closingPairId)?.focus()
+    }
+  }
+
+  useEffect(() => {
+    if (formDisabled && credPickerPairId !== null) {
+      setCredPickerPairId(null)
+      setCredPickerName('')
+      setCredPickerError(null)
+    }
+  }, [formDisabled, credPickerPairId])
+
+  useEffect(() => {
+    if (credPickerPairId !== null && !formDisabled) {
+      credPickerInputRef.current?.focus()
+    }
+  }, [credPickerPairId, formDisabled])
+
+  useEffect(() => {
+    if (credPickerPairId === null || formDisabled) return
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const handleWindowKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      if (
+        event.isComposing ||
+        (event as globalThis.KeyboardEvent & { readonly keyCode?: number }).keyCode === 229
+      ) {
+        return
+      }
+      // Only handle body-level Escape here so the page Escape listener does not close Settings
+      // when the user clicked blank space while the credential picker is open. Yield Escape to
+      // all other inputs, sidebar search, rightbar, and external overlays (R2 P2-04).
+      // Focus inside the trigger button or picker panel is already handled on `.pairItem`.
+      const doc = typeof document !== 'undefined' ? document : undefined
+      const isBlankTarget =
+        !event.target || event.target === doc?.body || event.target === doc?.documentElement
+      const isBlankActive =
+        !doc?.activeElement ||
+        doc.activeElement === doc.body ||
+        doc.activeElement === doc.documentElement
+      if (!isBlankTarget || !isBlankActive) return
+      event.preventDefault()
+      event.stopPropagation()
+      const closingId = credPickerPairId
+      setCredPickerPairId(null)
+      setCredPickerName('')
+      setCredPickerError(null)
+      credPickerTriggerRefs.current.get(closingId)?.focus()
+    }
+    window.addEventListener('keydown', handleWindowKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown, true)
+    }
+  }, [credPickerPairId, formDisabled])
+
+  const toggleCredPicker = (pair: KeyValuePairDraft): void => {
+    if (formDisabled) return
+    if (credPickerPairId === pair.id) {
+      closeCredPicker(false)
+      return
+    }
+    setCredPickerPairId(pair.id)
+    setCredPickerName(suggestCredentialRefName(pair.key, transport))
+    setCredPickerError(null)
+  }
+
+  const insertCredentialValue = (
+    pairId: number,
+    rawRef: string,
+    withBearer: boolean,
+  ): void => {
+    if (formDisabled) return
+    const trimmed = rawRef.trim()
+    if (!MCP_CREDENTIAL_REF_PATTERN.test(trimmed)) {
+      setCredPickerError(t('settings.mcp.form.credPickerInvalidName'))
+      return
+    }
+    const token = `\${credential:${trimmed}}`
+    updatePair(activePairSetter, pairId, 'value', withBearer ? `Bearer ${token}` : token)
+    closeCredPicker(true)
+  }
+
+  const isImeComposingKey = (event: KeyboardEvent<HTMLElement>): boolean => {
+    const nativeEv = event.nativeEvent as
+      | (globalThis.KeyboardEvent & { readonly keyCode?: number })
+      | undefined
+    return Boolean(nativeEv?.isComposing || nativeEv?.keyCode === 229)
+  }
+
   return (
     <form
       className={css.formStack}
@@ -1717,10 +1878,10 @@ function McpServerForm({
               {t('settings.mcp.form.name')}
             </label>
             {mode === 'create' && (
-              <HelpTip
+              <FieldHelpTip
                 ariaLabel={t('settings.mcp.form.nameHelpAria')}
-                content={t('settings.mcp.form.nameHelp')}
-                testId="settings-mcp-name-help"
+                text={t('settings.mcp.form.nameHelp')}
+                data-testid="settings-mcp-name-help"
               />
             )}
           </div>
@@ -1754,7 +1915,10 @@ function McpServerForm({
               { value: 'stdio', label: t('settings.mcp.form.transportStdio') },
               { value: 'streamable-http', label: t('settings.mcp.form.transportHttp') },
             ]}
-            onChange={setTransport}
+            onChange={nextTransport => {
+              closeCredPicker()
+              setTransport(nextTransport)
+            }}
           />
         </div>
       </div>
@@ -1783,15 +1947,15 @@ function McpServerForm({
                 <span className={settingsControlsCss.fieldCellLabel}>
                   {t('settings.mcp.form.args')}
                 </span>
-                <HelpTip
+                <FieldHelpTip
                   ariaLabel={t('settings.mcp.form.argsHelpAria')}
-                  content={t('settings.mcp.form.argsHelp')}
-                  testId="settings-mcp-args-help"
+                  text={t('settings.mcp.form.argsHelp')}
+                  data-testid="settings-mcp-args-help"
                 />
               </div>
               <SettingsButton
                 size="sm"
-                variant="ghost"
+                variant="default"
                 disabled={formDisabled}
                 data-testid="settings-mcp-add-arg"
                 onClick={addArgItem}
@@ -1807,6 +1971,16 @@ function McpServerForm({
                   const displayVal = item.multiline
                     ? item.rawValue.replace(/\r\n|\r/gu, '\n')
                     : item.rawValue
+                  const multilineAria = item.multiline
+                    ? t('settings.mcp.form.argSingleLineAria', { index: idx + 1 })
+                    : t('settings.mcp.form.argMultilineAria', { index: idx + 1 })
+                  const multilineTitle =
+                    item.multiline && hasNewlines
+                      ? t('settings.mcp.form.argMultilineLockedTitle')
+                      : multilineAria
+                  const moveUpTitle = t('settings.mcp.form.moveArgUpAria', { index: idx + 1 })
+                  const moveDownTitle = t('settings.mcp.form.moveArgDownAria', { index: idx + 1 })
+                  const removeArgTitle = t('settings.mcp.form.removeArgAria', { index: idx + 1 })
                   return (
                     <div key={item.id} className={css.argRow}>
                       <div className={css.argInputWrap}>
@@ -1852,20 +2026,19 @@ function McpServerForm({
                         <button
                           type="button"
                           className={cx(
-                            css.orderIconBtn,
-                            item.multiline && css.orderIconBtnActive,
+                            css.argModeBtn,
+                            item.multiline && css.argModeBtnActive,
                           )}
                           disabled={formDisabled || (item.multiline && hasNewlines)}
                           aria-pressed={item.multiline}
-                          aria-label={
-                            item.multiline
-                              ? t('settings.mcp.form.argSingleLineAria', { index: idx + 1 })
-                              : t('settings.mcp.form.argMultilineAria', { index: idx + 1 })
-                          }
+                          aria-label={multilineAria}
+                          title={multilineTitle}
                           data-testid={`settings-mcp-arg-multiline-${String(idx)}`}
                           onClick={() => toggleArgMultiline(item.id)}
                         >
-                          ↵
+                          {item.multiline && !hasNewlines
+                            ? t('settings.mcp.form.argSingleLineLabel')
+                            : t('settings.mcp.form.argMultilineLabel')}
                         </button>
                         {argItems.length > 1 && (
                           <>
@@ -1873,7 +2046,8 @@ function McpServerForm({
                               type="button"
                               className={css.orderIconBtn}
                               disabled={formDisabled || idx === 0}
-                              aria-label={t('settings.mcp.form.moveArgUpAria', { index: idx + 1 })}
+                              aria-label={moveUpTitle}
+                              title={moveUpTitle}
                               data-testid={`settings-mcp-arg-up-${String(idx)}`}
                               onClick={() => moveArgItem(idx, -1)}
                             >
@@ -1883,9 +2057,8 @@ function McpServerForm({
                               type="button"
                               className={css.orderIconBtn}
                               disabled={formDisabled || idx === argItems.length - 1}
-                              aria-label={t('settings.mcp.form.moveArgDownAria', {
-                                index: idx + 1,
-                              })}
+                              aria-label={moveDownTitle}
+                              title={moveDownTitle}
                               data-testid={`settings-mcp-arg-down-${String(idx)}`}
                               onClick={() => moveArgItem(idx, 1)}
                             >
@@ -1897,7 +2070,8 @@ function McpServerForm({
                           type="button"
                           className={css.removeIconBtn}
                           disabled={formDisabled}
-                          aria-label={t('settings.mcp.form.removeArgAria', { index: idx + 1 })}
+                          aria-label={removeArgTitle}
+                          title={removeArgTitle}
                           data-testid={`settings-mcp-arg-remove-${String(idx)}`}
                           onClick={() => removeArgItem(item.id)}
                         >
@@ -1913,9 +2087,16 @@ function McpServerForm({
         </>
       ) : (
         <div className={settingsControlsCss.fieldCell}>
-          <label className={settingsControlsCss.fieldCellLabel} htmlFor={urlId}>
-            {t('settings.mcp.form.url')}
-          </label>
+          <div className={css.fieldLabelRow}>
+            <label className={settingsControlsCss.fieldCellLabel} htmlFor={urlId}>
+              {t('settings.mcp.form.url')}
+            </label>
+            <FieldHelpTip
+              ariaLabel={t('settings.mcp.form.httpUrlHelpAria')}
+              text={t('settings.mcp.form.httpUrlHelp')}
+              data-testid="settings-mcp-http-url-help"
+            />
+          </div>
           <SettingsInput
             id={urlId}
             mono
@@ -1935,15 +2116,15 @@ function McpServerForm({
             <span className={settingsControlsCss.fieldCellLabel}>
               {transport === 'stdio' ? t('settings.mcp.form.env') : t('settings.mcp.form.headers')}
             </span>
-            <HelpTip
+            <FieldHelpTip
               ariaLabel={t('settings.mcp.form.templateHelpAria')}
-              content={t('settings.mcp.form.templateHelp')}
-              testId="settings-mcp-template-help"
+              text={t('settings.mcp.form.templateHelp')}
+              data-testid="settings-mcp-template-help"
             />
           </div>
           <SettingsButton
             size="sm"
-            variant="ghost"
+            variant="default"
             disabled={formDisabled}
             data-testid="settings-mcp-add-pair"
             onClick={() => addPair(activePairSetter)}
@@ -1954,40 +2135,206 @@ function McpServerForm({
 
         {activePairs.length > 0 && (
           <div className={css.pairList}>
-            {activePairs.map((pair, idx) => (
-              <div key={pair.id} className={css.pairRow}>
-                <SettingsInput
-                  mono
-                  disabled={formDisabled}
-                  placeholder={
-                    transport === 'stdio'
-                      ? t('settings.mcp.form.keyPlaceholder')
-                      : t('settings.mcp.form.headerKeyPlaceholder')
-                  }
-                  data-testid={`settings-mcp-pair-key-${String(idx)}`}
-                  value={pair.key}
-                  onChange={e => updatePair(activePairSetter, pair.id, 'key', e.target.value)}
-                />
-                <SettingsInput
-                  mono
-                  disabled={formDisabled}
-                  placeholder={t('settings.mcp.form.valuePlaceholder')}
-                  data-testid={`settings-mcp-pair-val-${String(idx)}`}
-                  value={pair.value}
-                  onChange={e => updatePair(activePairSetter, pair.id, 'value', e.target.value)}
-                />
-                <button
-                  type="button"
-                  className={css.removeIconBtn}
-                  disabled={formDisabled}
-                  aria-label={t('settings.mcp.form.removePairAria')}
-                  data-testid={`settings-mcp-pair-remove-${String(idx)}`}
-                  onClick={() => removePair(activePairSetter, pair.id)}
+            {activePairs.map((pair, idx) => {
+              const isPickerOpen = credPickerPairId === pair.id && !formDisabled
+              const pickerPanelId = `${credPickerBaseId}-pair-${String(pair.id)}`
+              const isAuthHeader =
+                transport === 'streamable-http' &&
+                pair.key.trim().toLowerCase() === 'authorization'
+              const hasExistingBearerPrefix = /^\s*bearer\s+/iu.test(pair.value)
+              return (
+                <div
+                  key={pair.id}
+                  className={css.pairItem}
+                  onKeyDown={e => {
+                    if (!isPickerOpen || isImeComposingKey(e)) return
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      closeCredPicker(true)
+                    }
+                  }}
                 >
-                  ×
-                </button>
-              </div>
-            ))}
+                  <div className={css.pairRow}>
+                    <SettingsInput
+                      mono
+                      disabled={formDisabled}
+                      placeholder={
+                        transport === 'stdio'
+                          ? t('settings.mcp.form.keyPlaceholder')
+                          : t('settings.mcp.form.headerKeyPlaceholder')
+                      }
+                      data-testid={`settings-mcp-pair-key-${String(idx)}`}
+                      value={pair.key}
+                      onChange={e => updatePair(activePairSetter, pair.id, 'key', e.target.value)}
+                    />
+                    <SettingsInput
+                      mono
+                      disabled={formDisabled}
+                      placeholder={t('settings.mcp.form.valuePlaceholder')}
+                      data-testid={`settings-mcp-pair-val-${String(idx)}`}
+                      value={pair.value}
+                      onChange={e => updatePair(activePairSetter, pair.id, 'value', e.target.value)}
+                    />
+                    <div className={css.pairRowActions}>
+                      <SettingsButton
+                        size="sm"
+                        variant="default"
+                        disabled={formDisabled}
+                        ariaExpanded={isPickerOpen}
+                        ariaControls={isPickerOpen ? pickerPanelId : undefined}
+                        buttonRef={el => {
+                          if (el) {
+                            credPickerTriggerRefs.current.set(pair.id, el)
+                          } else {
+                            credPickerTriggerRefs.current.delete(pair.id)
+                          }
+                        }}
+                        data-testid={`settings-mcp-pair-insert-cred-${String(idx)}`}
+                        onClick={() => toggleCredPicker(pair)}
+                      >
+                        {t('settings.mcp.form.insertCredential')}
+                      </SettingsButton>
+                      <button
+                        type="button"
+                        className={css.removeIconBtn}
+                        disabled={formDisabled}
+                        aria-label={t('settings.mcp.form.removePairAria')}
+                        title={t('settings.mcp.form.removePairAria')}
+                        data-testid={`settings-mcp-pair-remove-${String(idx)}`}
+                        onClick={() => {
+                          if (credPickerPairId === pair.id) closeCredPicker(false)
+                          removePair(activePairSetter, pair.id)
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+
+                  {isPickerOpen && (
+                    <div
+                      id={pickerPanelId}
+                      className={css.credPickerPanel}
+                      data-testid={`settings-mcp-pair-cred-panel-${String(idx)}`}
+                    >
+                      {availableCredentialRefs.length > 0 && (
+                        <div className={css.credPickerSection}>
+                          <span className={css.credPickerLabel}>
+                            {t('settings.mcp.form.credPickerExisting')}
+                          </span>
+                          <div className={css.credPickerChips}>
+                            {availableCredentialRefs.map(ref => (
+                              <button
+                                key={ref}
+                                type="button"
+                                className={css.credChipBtn}
+                                disabled={formDisabled}
+                                data-testid={`settings-mcp-pair-cred-chip-${String(idx)}-${ref}`}
+                                onClick={() => {
+                                  if (isAuthHeader) {
+                                    if (hasExistingBearerPrefix) {
+                                      insertCredentialValue(pair.id, ref, true)
+                                    } else {
+                                      setCredPickerName(ref)
+                                      if (credPickerError) setCredPickerError(null)
+                                      credPickerInputRef.current?.focus()
+                                    }
+                                    return
+                                  }
+                                  insertCredentialValue(pair.id, ref, false)
+                                }}
+                              >
+                                {ref}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className={css.credPickerSection}>
+                        <span className={css.credPickerLabel}>
+                          {t('settings.mcp.form.credPickerNameLabel')}
+                        </span>
+                        <div className={css.credPickerFormRow}>
+                          <SettingsInput
+                            mono
+                            inputRef={credPickerInputRef}
+                            className={css.credPickerInput}
+                            disabled={formDisabled}
+                            placeholder={t('settings.mcp.form.credPickerPlaceholder')}
+                            aria-label={t('settings.mcp.form.credPickerNameLabel')}
+                            data-testid={`settings-mcp-pair-cred-name-${String(idx)}`}
+                            value={credPickerName}
+                            onChange={e => {
+                              setCredPickerName(e.target.value)
+                              if (credPickerError) setCredPickerError(null)
+                            }}
+                            onKeyDown={e => {
+                              if (isImeComposingKey(e)) return
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                e.stopPropagation()
+                                insertCredentialValue(
+                                  pair.id,
+                                  credPickerName,
+                                  isAuthHeader && hasExistingBearerPrefix,
+                                )
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault()
+                                e.stopPropagation()
+                                closeCredPicker(true)
+                              }
+                            }}
+                          />
+                          <div className={css.credPickerActions}>
+                            <SettingsButton
+                              size="sm"
+                              variant="default"
+                              disabled={formDisabled}
+                              data-testid={`settings-mcp-pair-cred-confirm-${String(idx)}`}
+                              onClick={() => insertCredentialValue(pair.id, credPickerName, false)}
+                            >
+                              {t('settings.mcp.form.credPickerInsert')}
+                            </SettingsButton>
+                            {isAuthHeader && (
+                              <SettingsButton
+                                size="sm"
+                                variant="default"
+                                disabled={formDisabled}
+                                data-testid={`settings-mcp-pair-cred-confirm-bearer-${String(idx)}`}
+                                onClick={() => insertCredentialValue(pair.id, credPickerName, true)}
+                              >
+                                {t('settings.mcp.form.credPickerInsertBearer')}
+                              </SettingsButton>
+                            )}
+                            <SettingsButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={formDisabled}
+                              data-testid={`settings-mcp-pair-cred-cancel-${String(idx)}`}
+                              onClick={() => closeCredPicker(true)}
+                            >
+                              {t('settings.common.cancel')}
+                            </SettingsButton>
+                          </div>
+                        </div>
+                      </div>
+
+                      {credPickerError && (
+                        <div
+                          className={css.credPickerError}
+                          role="alert"
+                          data-testid={`settings-mcp-pair-cred-error-${String(idx)}`}
+                        >
+                          {credPickerError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
           </div>
         )}
       </div>
@@ -2001,6 +2348,7 @@ function McpServerForm({
         onRetryDescribe={onDescribeCredentials ? handleRetryDescribeCredential : undefined}
         onSetCredential={onSetCredential}
         onUnsetCredential={onUnsetCredential}
+        suppressLocalSuccessNotice={suppressLocalSuccessNotice}
         t={t}
       />
 
@@ -2298,6 +2646,8 @@ export function McpServersSection({
   adapter,
   mcpAdapter,
   t: explicitT,
+  onSaved,
+  onClearSaved,
 }: McpServersSectionProps): ReactNode {
   const localeObservable = adapter.appearance?.locale ?? FALLBACK_LOCALE_OBSERVABLE
   const localeState = useSyncExternalStore(
@@ -2325,7 +2675,14 @@ export function McpServersSection({
     )
   }
 
-  return <McpServersSectionInner mcp={mcp} t={t} />
+  return (
+    <McpServersSectionInner
+      mcp={mcp}
+      t={t}
+      onSaved={onSaved}
+      onClearSaved={onClearSaved}
+    />
+  )
 }
 
 interface AddFormSession {
@@ -2346,9 +2703,16 @@ interface ExpandedEditSession {
 interface McpServersSectionInnerProps {
   readonly mcp: SettingsMcpSectionAdapter
   readonly t: McpTranslate
+  readonly onSaved?: (label?: string) => void
+  readonly onClearSaved?: () => void
 }
 
-function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactNode {
+function McpServersSectionInner({
+  mcp,
+  t,
+  onSaved,
+  onClearSaved,
+}: McpServersSectionInnerProps): ReactNode {
   const state = useSettingsObservable(mcp.state)
 
   const addSessionSeqRef = useRef(0)
@@ -2369,12 +2733,45 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
   const [actionNotice, setActionNotice] = useState<string | null>(null)
 
   const requestedInitialLoadRef = useRef(false)
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const actionNoticeSeqRef = useRef(0)
   const mountedRef = useRef(true)
+
+  const clearActionNoticeTimer = (): void => {
+    if (noticeTimerRef.current !== null) {
+      clearTimeout(noticeTimerRef.current)
+      noticeTimerRef.current = null
+    }
+  }
+
+  const clearActionNotice = (): void => {
+    clearActionNoticeTimer()
+    setActionNotice(null)
+  }
+
+  const hasParentSavedNotice = Boolean(onSaved)
+
+  const showTransientNotice = (message: string, notifyParentSaved = true): void => {
+    clearActionNoticeTimer()
+    if (notifyParentSaved && onSaved) {
+      setActionNotice(null)
+      onSaved(message)
+      return
+    }
+    setActionNotice(message)
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null
+      if (mountedRef.current) {
+        setActionNotice(null)
+      }
+    }, ACTION_NOTICE_DURATION_MS)
+  }
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      clearActionNoticeTimer()
     }
   }, [])
 
@@ -2520,7 +2917,8 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
 
   const openAddForm = (initialTransport: SettingsMcpTransport): void => {
     setActionError(null)
-    setActionNotice(null)
+    clearActionNotice()
+    onClearSaved?.()
     closeEditSession()
     const nextId = ++addSessionSeqRef.current
     setAddSession({ sessionId: nextId, initialTransport })
@@ -2556,11 +2954,14 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
   const handleRefresh = (): void => {
     if (refreshing) return
     setActionError(null)
+    clearActionNotice()
     setRefreshing(true)
     void mcp
       .refresh()
       .catch(err => {
         if (mountedRef.current) {
+          clearActionNotice()
+          onClearSaved?.()
           setActionError(sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err)))
         }
       })
@@ -2579,41 +2980,90 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
     }
   }
 
-  const handleToggleServer = (row: SettingsMcpServerRow, nextEnabled: boolean): void => {
-    setActionError(null)
-    setActionNotice(null)
-    void mcp.toggleServer(row.name, nextEnabled).catch(err => {
-      if (mountedRef.current) {
-        setActionError(sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err)))
+  const handleSetCredential = async (ref: string, value: string): Promise<void> => {
+    const seq = ++actionNoticeSeqRef.current
+    onClearSaved?.()
+    try {
+      await mcp.setCredential(ref, value)
+      if (mountedRef.current && actionNoticeSeqRef.current === seq) {
+        onSaved?.(t('settings.mcp.credentials.savedNotice', { ref }))
       }
-    })
+    } catch (err) {
+      actionNoticeSeqRef.current += 1
+      if (mountedRef.current) onClearSaved?.()
+      throw err
+    }
+  }
+
+  const handleUnsetCredential = async (ref: string): Promise<void> => {
+    const seq = ++actionNoticeSeqRef.current
+    onClearSaved?.()
+    try {
+      await mcp.unsetCredential(ref)
+      if (mountedRef.current && actionNoticeSeqRef.current === seq) {
+        onSaved?.(t('settings.mcp.credentials.clearedNotice', { ref }))
+      }
+    } catch (err) {
+      actionNoticeSeqRef.current += 1
+      if (mountedRef.current) onClearSaved?.()
+      throw err
+    }
+  }
+
+  const handleToggleServer = (row: SettingsMcpServerRow, nextEnabled: boolean): void => {
+    const seq = ++actionNoticeSeqRef.current
+    setActionError(null)
+    clearActionNotice()
+    onClearSaved?.()
+    void mcp
+      .toggleServer(row.name, nextEnabled)
+      .then(() => {
+        if (mountedRef.current && actionNoticeSeqRef.current === seq) {
+          showTransientNotice(t('settings.common.saved'), true)
+        }
+      })
+      .catch(err => {
+        actionNoticeSeqRef.current += 1
+        if (mountedRef.current) {
+          clearActionNotice()
+          onClearSaved?.()
+          setActionError(sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err)))
+        }
+      })
   }
 
   const handleProbeServer = (row: SettingsMcpServerRow): void => {
     setActionError(null)
-    setActionNotice(null)
+    clearActionNotice()
     void mcp.probeServer(row.name).catch(err => {
       // Silently ignore our own active cancellations (superseded / config-changed / disposed) (P2-06).
       if (isMcpProbeSilentCancellation(err)) return
       if (mountedRef.current) {
+        clearActionNotice()
+        onClearSaved?.()
         setActionError(sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err)))
       }
     })
   }
 
   const handleRestartServer = (row: SettingsMcpServerRow): void => {
+    const seq = ++actionNoticeSeqRef.current
     setActionError(null)
-    setActionNotice(null)
+    clearActionNotice()
+    onClearSaved?.()
     setRestartingName(row.name)
     void mcp
       .restartServer(row.name)
       .then(() => {
-        if (mountedRef.current) {
-          setActionNotice(t('settings.mcp.restartedNotice', { name: row.name }))
+        if (mountedRef.current && actionNoticeSeqRef.current === seq) {
+          showTransientNotice(t('settings.mcp.restartedNotice', { name: row.name }), true)
         }
       })
       .catch(err => {
+        actionNoticeSeqRef.current += 1
         if (mountedRef.current) {
+          clearActionNotice()
+          onClearSaved?.()
           setActionError(sanitizeMcpDiagnosticText(err instanceof Error ? err.message : String(err)))
         }
       })
@@ -2629,12 +3079,22 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
     serverName: string,
     draft: SettingsMcpServerDraft,
   ): Promise<void> => {
-    await mcp.saveServer(serverName, draft, { isNew: true })
+    const seq = ++actionNoticeSeqRef.current
+    onClearSaved?.()
+    try {
+      await mcp.saveServer(serverName, draft, { isNew: true })
+    } catch (err) {
+      actionNoticeSeqRef.current += 1
+      if (mountedRef.current) onClearSaved?.()
+      throw err
+    }
     if (mountedRef.current) {
       // Only close Add panel if this exact add session is still active (P2-01).
       setAddSession(prev => (prev?.sessionId === session.sessionId ? null : prev))
-      setActionError(null)
-      setActionNotice(t('settings.common.saved'))
+      if (actionNoticeSeqRef.current === seq) {
+        setActionError(null)
+        showTransientNotice(t('settings.common.saved'), true)
+      }
     }
   }
 
@@ -2644,10 +3104,18 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
     expectedRevision?: number,
     submitDraftVersion?: number,
   ): Promise<void> => {
-    await mcp.saveServer(session.name, draft, {
-      isNew: false,
-      expectedRevision: expectedRevision ?? session.startRevision ?? state.revision,
-    })
+    const seq = ++actionNoticeSeqRef.current
+    onClearSaved?.()
+    try {
+      await mcp.saveServer(session.name, draft, {
+        isNew: false,
+        expectedRevision: expectedRevision ?? session.startRevision ?? state.revision,
+      })
+    } catch (err) {
+      actionNoticeSeqRef.current += 1
+      if (mountedRef.current) onClearSaved?.()
+      throw err
+    }
     if (mountedRef.current) {
       // Only close Edit session if sessionId matches AND no newer draft edit occurred after submit (P2-01).
       const latestVersion = editDraftVersionRef.current.get(session.sessionId) ?? 0
@@ -2657,8 +3125,10 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
       ) {
         closeEditSession(session.sessionId)
       }
-      setActionError(null)
-      setActionNotice(t('settings.common.saved'))
+      if (actionNoticeSeqRef.current === seq) {
+        setActionError(null)
+        showTransientNotice(t('settings.common.saved'), true)
+      }
     }
   }
 
@@ -2667,11 +3137,21 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
     serverName: string,
     draft: SettingsMcpServerDraft,
   ): Promise<void> => {
-    await mcp.saveServer(serverName, draft, { isNew: true })
+    const seq = ++actionNoticeSeqRef.current
+    onClearSaved?.()
+    try {
+      await mcp.saveServer(serverName, draft, { isNew: true })
+    } catch (err) {
+      actionNoticeSeqRef.current += 1
+      if (mountedRef.current) onClearSaved?.()
+      throw err
+    }
     if (mountedRef.current) {
       closeEditSession(session.sessionId)
-      setActionError(null)
-      setActionNotice(t('settings.common.saved'))
+      if (actionNoticeSeqRef.current === seq) {
+        setActionError(null)
+        showTransientNotice(t('settings.common.saved'), true)
+      }
     }
   }
 
@@ -2680,18 +3160,27 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
     session: ExpandedEditSession,
     expectedRevision?: number,
   ): Promise<void> => {
+    const seq = ++actionNoticeSeqRef.current
+    onClearSaved?.()
     selfDeletingSessionIdRef.current = session.sessionId
     try {
       await mcp.removeOrResetServer(row.name, expectedRevision)
       if (mountedRef.current) {
         closeEditSession(session.sessionId)
-        setActionError(null)
-        setActionNotice(
-          row.removable
-            ? t('settings.mcp.removedNotice', { name: row.name })
-            : t('settings.mcp.resetNotice', { name: row.name }),
-        )
+        if (actionNoticeSeqRef.current === seq) {
+          setActionError(null)
+          showTransientNotice(
+            row.removable
+              ? t('settings.mcp.removedNotice', { name: row.name })
+              : t('settings.mcp.resetNotice', { name: row.name }),
+            true,
+          )
+        }
       }
+    } catch (err) {
+      actionNoticeSeqRef.current += 1
+      if (mountedRef.current) onClearSaved?.()
+      throw err
     } finally {
       if (selfDeletingSessionIdRef.current === session.sessionId) {
         selfDeletingSessionIdRef.current = null
@@ -2768,9 +3257,15 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
       )}
 
       {actionNotice && !actionError && (
-        <SettingsBanner tone="success" data-testid="settings-mcp-action-notice">
-          {actionNotice}
-        </SettingsBanner>
+        <div
+          className={css.transientNotice}
+          role="status"
+          aria-live="polite"
+          data-testid="settings-mcp-action-notice"
+        >
+          <span className={css.transientNoticeDot} aria-hidden="true" />
+          <span>{actionNotice}</span>
+        </div>
       )}
 
       {state.status === 'loading' && !state.available && state.servers.length === 0 ? (
@@ -2816,8 +3311,9 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
                 credentials={state.credentials}
                 busyCredentialRefs={state.busyCredentialRefs}
                 onDescribeCredentials={mcp.describeCredentials}
-                onSetCredential={mcp.setCredential}
-                onUnsetCredential={mcp.unsetCredential}
+                onSetCredential={handleSetCredential}
+                onUnsetCredential={handleUnsetCredential}
+                suppressLocalSuccessNotice={hasParentSavedNotice}
                 onSubmit={(serverName, draft) =>
                   handleCreateSubmit(addSession, serverName, draft)
                 }
@@ -2856,7 +3352,7 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
                   <div className={css.emptyActions}>
                     <SettingsButton
                       size="sm"
-                      variant="primary"
+                      variant="default"
                       data-testid="settings-mcp-empty-add-stdio"
                       onClick={() => openAddForm('stdio')}
                     >
@@ -2943,8 +3439,9 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
                           credentials={state.credentials}
                           busyCredentialRefs={state.busyCredentialRefs}
                           onDescribeCredentials={mcp.describeCredentials}
-                          onSetCredential={mcp.setCredential}
-                          onUnsetCredential={mcp.unsetCredential}
+                          onSetCredential={handleSetCredential}
+                          onUnsetCredential={handleUnsetCredential}
+                          suppressLocalSuccessNotice={hasParentSavedNotice}
                           onSubmit={async () => {}}
                           onCancel={() => closeEditSession(session.sessionId)}
                           t={t}
@@ -3033,7 +3530,7 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
                         {!isOrphaned && (
                           <SettingsButton
                             size="sm"
-                            variant="ghost"
+                            variant="default"
                             disabled={!canProbe || row.probing || row.busy}
                             data-testid={`settings-mcp-test-${row.name}`}
                             onClick={() => handleProbeServer(row)}
@@ -3047,7 +3544,7 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
                         {!isOrphaned && (
                           <SettingsButton
                             size="sm"
-                            variant="ghost"
+                            variant="default"
                             disabled={!canRestart || row.busy || isRestarting}
                             data-testid={`settings-mcp-restart-${row.name}`}
                             onClick={() => handleRestartServer(row)}
@@ -3060,7 +3557,7 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
 
                         <SettingsButton
                           size="sm"
-                          variant="ghost"
+                          variant="default"
                           data-testid={`settings-mcp-expand-${row.name}`}
                           onClick={() => toggleExpandRow(row)}
                         >
@@ -3124,8 +3621,9 @@ function McpServersSectionInner({ mcp, t }: McpServersSectionInnerProps): ReactN
                             credentials={state.credentials}
                             busyCredentialRefs={state.busyCredentialRefs}
                             onDescribeCredentials={mcp.describeCredentials}
-                            onSetCredential={mcp.setCredential}
-                            onUnsetCredential={mcp.unsetCredential}
+                            onSetCredential={handleSetCredential}
+                            onUnsetCredential={handleUnsetCredential}
+                            suppressLocalSuccessNotice={hasParentSavedNotice}
                             onSubmit={(_, draft, expectedRev, submitDraftVer) =>
                               handleEditSubmit(activeEdit, draft, expectedRev, submitDraftVer)
                             }

@@ -285,7 +285,7 @@ const CRITICAL_GLASS_STYLESHEET_IDS = [
   '@apsis-ai/ui-shell/src/client/artifacts/ArtifactCanvasTab.module.css',
   '@apsis-ai/ui-shell/src/client/chat/ApsisEditPromptAction.module.css',
   '@apsis-ai/ui-shell/src/client/chat/ComposerFxBridge.module.css',
-  '@apsis-ai/ui-shell/src/client/settings/components/McpServersSection.module.css',
+  '@apsis-ai/ui-shell/src/client/shared/FieldHelpTip.module.css',
   '@apsis-ai/ui-shell/src/client/settings/components/ModelsSection.module.css',
   '@apsis-ai/ui-shell/src/client/wing/ApsisBtwCard.module.css',
   '@apsis-ai/ui-shell/src/client/wing/ApsisRightbarGuide.module.css',

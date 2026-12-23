@@ -347,9 +347,13 @@ export interface SettingsButtonProps {
   readonly disabled?: boolean
   readonly type?: 'button' | 'submit'
   readonly onClick?: () => void
+  readonly onMouseDown?: () => void
   readonly skipSliderBlurCommit?: boolean
   readonly title?: string
   readonly ariaLabel?: string
+  readonly ariaExpanded?: boolean
+  readonly ariaControls?: string
+  readonly buttonRef?: Ref<HTMLButtonElement>
   readonly children: ReactNode
   readonly className?: string
   readonly 'data-testid'?: string
@@ -361,19 +365,26 @@ export function SettingsButton({
   disabled = false,
   type = 'button',
   onClick,
+  onMouseDown,
   skipSliderBlurCommit = false,
   title,
   ariaLabel,
+  ariaExpanded,
+  ariaControls,
+  buttonRef,
   children,
   className,
   'data-testid': testId,
 }: SettingsButtonProps): ReactNode {
   return (
     <button
+      ref={buttonRef}
       type={type}
       disabled={disabled}
       title={title}
       aria-label={ariaLabel}
+      aria-expanded={ariaExpanded}
+      aria-controls={ariaControls}
       data-testid={testId}
       data-apsis-slider-skip-blur={skipSliderBlurCommit ? 'true' : undefined}
       className={cx(
@@ -385,6 +396,7 @@ export function SettingsButton({
         className,
       )}
       onClick={onClick}
+      onMouseDown={onMouseDown}
     >
       {children}
     </button>

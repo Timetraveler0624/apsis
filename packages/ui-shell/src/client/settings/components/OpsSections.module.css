@@ -52,6 +52,33 @@
     flex-wrap: wrap;
   }
 
+  .statusStripMuted {
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .remoteEmbeddingGrid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--apsis-space-3);
+    min-width: 0;
+  }
+
+  @media (max-width: 768px) {
+    .remoteEmbeddingGrid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .remoteApiKeyCell {
+    grid-column: 1 / -1;
+  }
+
+  .fieldError {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-danger);
+  }
+
   .metaMuted {
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);

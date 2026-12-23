@@ -337,6 +337,7 @@ export interface ApsisMemoryEmbeddingRuntimeStatusLike {
   readonly privateVectorizedCount?: number
   readonly activeCount: number
   readonly coverageRatio: number
+  readonly mixedModelKeys?: boolean
 }
 
 export interface ApsisMemoryIndexStatsLike {

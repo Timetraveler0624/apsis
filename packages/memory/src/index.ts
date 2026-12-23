@@ -650,6 +650,7 @@ const SelfModelRefSchema = z.object({
 
 const EmbeddingConfigSchema = z.object({
   mode: z.union(['local', 'openai_compatible', 'gemini', 'disabled']).default('local'),
+  apiProvider: z.union(['', 'openai_compatible', 'gemini']).default('').hidden(),
   localModel: z.string().default(DEFAULT_LOCAL_EMBEDDING_MODEL),
   hfEndpoint: z.string().default('https://huggingface.co'),
   apiBaseUrl: z.string().default('https://api.openai.com/v1'),

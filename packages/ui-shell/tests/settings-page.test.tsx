@@ -1619,48 +1619,88 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
     })
   })
 
-  it('omits empty apiKey when saving remote embedding fields so redacted secrets are never wiped', async () => {
+  it('stages remote embedding mode as pending apply, hides stale coverage, omits empty apiKey, and calls onSaved', async () => {
     await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
       const adapter = makeAdapter('default')
       const updateSpy = vi.spyOn(adapter.memory, 'updateEmbeddingConfig')
+      const onSaved = vi.fn()
 
       act(() => {
-        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn, onSaved }))
       })
 
-      // Switch embedding mode to openai_compatible
+      // Switch embedding mode to openai_compatible -> staged locally without calling adapter
       const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
       await act(async () => {
         changeSelectValue(modeSelect, 'openai_compatible')
         await flushMicrotasks()
       })
-      expect(updateSpy).toHaveBeenLastCalledWith({ mode: 'openai_compatible' })
+      expect(updateSpy).not.toHaveBeenCalled()
 
-      // Save with empty apiKey -> patch MUST NOT include apiKey
-      const saveBtn = container.querySelector('[data-testid="settings-embedding-remote-save"]')!
+      // Status strip shows Pending apply and hides stale local coverage
+      const statusStrip = container.querySelector('[data-testid="settings-embedding-status"]')!
+      expect(statusStrip.textContent).toContain(
+        tEn('settings.memory.embedding.status.pendingApply'),
+      )
+      expect(statusStrip.textContent).not.toContain('Vector coverage')
+
+      // Cross-provider switch (local -> openai_compatible) with empty apiKey -> sends apiKey: '' to clear stale key
+      const applyBtn = container.querySelector('[data-testid="settings-embedding-remote-save"]')!
+      expect(applyBtn.textContent).toBe(tEn('settings.common.apply'))
       await act(async () => {
-        saveBtn.click()
+        applyBtn.click()
         await flushMicrotasks()
       })
-      const lastPatch = updateSpy.mock.calls.at(-1)?.[0]
-      expect(lastPatch).toBeDefined()
-      expect(Object.prototype.hasOwnProperty.call(lastPatch, 'apiKey')).toBe(false)
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      const switchPatch = updateSpy.mock.calls.at(-1)?.[0]
+      expect(switchPatch).toMatchObject({
+        mode: 'openai_compatible',
+        apiBaseUrl: 'https://api.openai.com/v1',
+        apiModel: 'text-embedding-3-small',
+        apiKey: '',
+      })
+      expect(onSaved).toHaveBeenCalledTimes(1)
 
-      // Save with non-empty apiKey -> patch includes apiKey and clears draft input afterward
+      // Same-provider re-apply with empty apiKey omits apiKey to preserve stored secret
+      const modelInput = container.querySelector('[data-testid="settings-embedding-api-model"]')!
+      act(() => {
+        changeInputValue(modelInput, 'text-embedding-3-large')
+      })
+      await act(async () => {
+        applyBtn.click()
+        await flushMicrotasks()
+      })
+      const sameProviderPatch = updateSpy.mock.calls.at(-1)?.[0]
+      expect(sameProviderPatch).toMatchObject({
+        mode: 'openai_compatible',
+        apiModel: 'text-embedding-3-large',
+      })
+      expect(Object.prototype.hasOwnProperty.call(sameProviderPatch, 'apiKey')).toBe(false)
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // Apply with non-empty apiKey -> shows Pending apply while dirty, commits apiKey, clears input
       const keyInput = container.querySelector('[data-testid="settings-embedding-apikey"]')!
       act(() => {
         changeInputValue(keyInput, 'sk-new-secret-key')
       })
+      expect(
+        container.querySelector('[data-testid="settings-embedding-status"]')?.textContent,
+      ).toContain(tEn('settings.memory.embedding.status.pendingApply'))
+
       await act(async () => {
-        saveBtn.click()
+        applyBtn.click()
         await flushMicrotasks()
       })
-      expect(updateSpy.mock.calls.at(-1)?.[0]).toMatchObject({ apiKey: 'sk-new-secret-key' })
+      expect(updateSpy.mock.calls.at(-1)?.[0]).toMatchObject({
+        mode: 'openai_compatible',
+        apiKey: 'sk-new-secret-key',
+      })
       expect(container.querySelector('[data-testid="settings-embedding-apikey"]')?.value).toBe('')
+      expect(onSaved).toHaveBeenCalledTimes(3)
     })
   })
 
-  it('toggles memory defaults in MemorySection, switches self-cognition slot in ModelsSection, and updates agent/lounge defaults in GeneralSection', async () => {
+  it('toggles memory defaults in MemorySection without duplicate organizer row, switches self-cognition slot in ModelsSection, and updates agent/lounge defaults in GeneralSection', async () => {
     await withMountedDom(async ({ container, root, changeSelectValue }) => {
       const adapter = makeAdapter('default')
 
@@ -1684,42 +1724,14 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
       // M2: Auto-dreaming description states ~30-minute idle cadence without extra frequency knobs
       expect(container.textContent).toContain('30 分钟')
 
-      // M2: Organizer model selector lives inline in MemoryDefaultsSection and stays in sync with ModelsSection
-      const memoryOrganizerSelect = container.querySelector(
-        '[data-testid="settings-memory-organizer-model"]',
-      )!
-      expect(memoryOrganizerSelect).not.toBeNull()
-      expect(memoryOrganizerSelect.options.find(o => o.selected)?.value).toBe(
-        'deepseek-official::deepseek-chat',
-      )
-
-      // Switch to follow-default -> empty option displays effective fallback model name cleanly
-      await act(async () => {
-        changeSelectValue(memoryOrganizerSelect, '')
-        await flushMicrotasks()
-      })
-      expect(adapter.models.state.getSnapshot().auxiliarySlots.organizer.configured).toBeNull()
-      const defaultOpt = memoryOrganizerSelect.querySelector('option[value=""]')!
-      expect(defaultOpt.textContent).toContain('跟随默认主模型')
-      expect(defaultOpt.textContent).toContain('DeepSeek Chat')
-
-      // Switch to explicit lightweight model -> updates shared organizer slot
-      await act(async () => {
-        changeSelectValue(memoryOrganizerSelect, 'openai::gpt-4.1-mini')
-        await flushMicrotasks()
-      })
-      expect(adapter.models.state.getSnapshot().auxiliarySlots.organizer.configured).toEqual({
-        provider: 'openai',
-        model: 'gpt-4.1-mini',
-      })
+      // UX-7.7a: Duplicate organizer model selector is removed from MemoryDefaultsSection
+      expect(container.querySelector('[data-testid="settings-memory-organizer-model"]')).toBeNull()
 
       // Self-cognition & unified auxiliary model live in ModelsSection with clean single-row selects
       act(() => {
         root.render(createElement(ModelsSection, { adapter, t: tZh }))
       })
-      // Shared unified auxiliary slot reflects the exact selection made on the Memory tab
-      const modelsAuxSelect = container.querySelector('[data-testid="aux-slot-auxiliary"]')!
-      expect(modelsAuxSelect.options.find(o => o.selected)?.value).toBe('openai::gpt-4.1-mini')
+      expect(container.querySelector('[data-testid="aux-slot-auxiliary"]')).not.toBeNull()
 
       const modelSelect = container.querySelector('[data-testid="settings-memory-self-model-select"]')!
       expect(modelSelect).not.toBeNull()
@@ -1751,6 +1763,1204 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
       expect(container.querySelector('[data-testid="settings-agent-defaults"]')).toBeNull()
       expect(container.querySelector('[data-testid="settings-lounge-defaults"]')).toBeNull()
       expect(container.querySelector('[data-testid="settings-host-prefs"]')).not.toBeNull()
+    })
+  })
+
+  it('UX-7.7a: shows paused badges on embedding status and both disclosures when master memory toggle is off', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter('downloading')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      expect(
+        container.querySelector('[data-testid="settings-embedding-download-progress"]'),
+      ).not.toBeNull()
+
+      // Toggle master switch off
+      const masterToggle = container.querySelector('[data-testid="settings-memory-enabled"]')!
+      await act(async () => {
+        masterToggle.click()
+        await flushMicrotasks()
+      })
+
+      expect(adapter.memory.state.getSnapshot().formValues.enabled).toBe(false)
+      const statusStrip = container.querySelector('[data-testid="settings-embedding-status"]')!
+      expect(statusStrip.textContent).toContain(tEn('settings.memory.embedding.status.paused'))
+      expect(
+        container.querySelector('[data-testid="settings-embedding-download-progress"]'),
+      ).toBeNull()
+      expect(
+        container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')?.textContent,
+      ).toContain(tEn('settings.memory.status.paused'))
+      expect(
+        container.querySelector('[data-testid="settings-memory-maintenance-disclosure"]')
+          ?.textContent,
+      ).toContain(tEn('settings.memory.status.paused'))
+    })
+  })
+
+  it('UX-7.7a: auto-saves advanced numeric fields on blur/Enter, rolls back invalid values, and reverts on Escape', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const updateFieldSpy = vi.spyOn(adapter.memory, 'updateMemoryField')
+      const onSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn, onSaved }))
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')!.click()
+      })
+
+      // 1. Blur auto-save on journalRolloverHour
+      const rolloverInput = container.querySelector(
+        '[data-testid="settings-memory-rollover-hour"]',
+      )!
+      act(() => {
+        changeInputValue(rolloverInput, '6')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).toHaveBeenCalledWith('journalRolloverHour', 6)
+      expect(onSaved).toHaveBeenCalledTimes(1)
+
+      // 2. Enter auto-save on recallTimeoutMs
+      const timeoutInput = container.querySelector(
+        '[data-testid="settings-memory-recall-timeout"]',
+      )!
+      act(() => {
+        changeInputValue(timeoutInput, '1200')
+      })
+      await act(async () => {
+        timeoutInput.focus()
+        timeoutInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).toHaveBeenCalledWith('recallTimeoutMs', 1200)
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // 3. Invalid value rolls back maxRecalledItems without calling adapter
+      const prevMaxRecalled = adapter.memory.state.getSnapshot().formValues.maxRecalledItems
+      const maxRecalledInput = container.querySelector(
+        '[data-testid="settings-memory-max-recalled"]',
+      )!
+      act(() => {
+        changeInputValue(maxRecalledInput, '999')
+      })
+      await act(async () => {
+        maxRecalledInput.focus()
+        maxRecalledInput.blur()
+        await flushMicrotasks()
+      })
+      expect(maxRecalledInput.value).toBe(String(prevMaxRecalled))
+      expect(updateFieldSpy).not.toHaveBeenCalledWith('maxRecalledItems', 999)
+      expect(container.querySelectorAll('[role="alert"]').length).toBeGreaterThan(0)
+
+      // 4. Escape reverts archiveInvalidatedAfterDays without calling adapter
+      const prevArchiveDays =
+        adapter.memory.state.getSnapshot().formValues.archiveInvalidatedAfterDays
+      const archiveInput = container.querySelector('[data-testid="settings-memory-archive-days"]')!
+      act(() => {
+        changeInputValue(archiveInput, '180')
+      })
+      await act(async () => {
+        archiveInput.focus()
+        archiveInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        )
+        await flushMicrotasks()
+      })
+      expect(archiveInput.value).toBe(String(prevArchiveDays))
+      expect(updateFieldSpy).not.toHaveBeenCalledWith('archiveInvalidatedAfterDays', 180)
+    })
+  })
+
+  it('UX-7.7a: auto-saves local embedding fields on blur/Enter, rolls back invalid URL, renders default-variant copy buttons, and switches instantly to disabled', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      const updateEmbSpy = vi.spyOn(adapter.memory, 'updateEmbeddingConfig')
+      const onSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn, onSaved }))
+      })
+
+      // Copy buttons use default variant (not ghost)
+      act(() => {
+        container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')!.click()
+      })
+      const copyRootBtn = container.querySelector('[data-testid="settings-memory-copy-root"]')!
+      const copyIndexBtn = container.querySelector('[data-testid="settings-memory-copy-index"]')!
+      expect(copyRootBtn.className.toLowerCase()).not.toContain('ghost')
+      expect(copyIndexBtn.className.toLowerCase()).not.toContain('ghost')
+
+      // Expand local embedding advanced disclosure
+      act(() => {
+        container
+          .querySelector('[data-testid="settings-embedding-local-advanced-disclosure"]')!
+          .click()
+      })
+
+      // 1. Valid localModel saves on blur
+      const localModelInput = container.querySelector(
+        '[data-testid="settings-embedding-local-model"]',
+      )!
+      act(() => {
+        changeInputValue(localModelInput, 'Xenova/bge-m3')
+      })
+      await act(async () => {
+        localModelInput.focus()
+        localModelInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateEmbSpy).toHaveBeenCalledWith({ localModel: 'Xenova/bge-m3' })
+      expect(onSaved).toHaveBeenCalledTimes(1)
+
+      // 2. Invalid hfEndpoint URL rolls back without calling adapter
+      const prevHf = adapter.memory.state.getSnapshot().formValues.embedding.hfEndpoint
+      const hfInput = container.querySelector('[data-testid="settings-embedding-hf-endpoint"]')!
+      act(() => {
+        changeInputValue(hfInput, 'ftp://invalid-mirror')
+      })
+      await act(async () => {
+        hfInput.focus()
+        hfInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+        await flushMicrotasks()
+      })
+      expect(hfInput.value).toBe(prevHf)
+      expect(updateEmbSpy).not.toHaveBeenCalledWith({ hfEndpoint: 'ftp://invalid-mirror' })
+
+      // 3. Valid hfEndpoint URL saves on Enter
+      act(() => {
+        changeInputValue(hfInput, 'https://hf-mirror.com')
+      })
+      await act(async () => {
+        hfInput.focus()
+        hfInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+        await flushMicrotasks()
+      })
+      expect(updateEmbSpy).toHaveBeenCalledWith({ hfEndpoint: 'https://hf-mirror.com' })
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // 4. Instant switch to disabled commits immediately and hides coverage
+      const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      await act(async () => {
+        changeSelectValue(modeSelect, 'disabled')
+        await flushMicrotasks()
+      })
+      expect(updateEmbSpy).toHaveBeenLastCalledWith({ mode: 'disabled' })
+      expect(onSaved).toHaveBeenCalledTimes(3)
+      const statusStrip = container.querySelector('[data-testid="settings-embedding-status"]')!
+      expect(statusStrip.textContent).toContain(tEn('settings.memory.embedding.status.disabled'))
+      expect(statusStrip.textContent).not.toContain('Vector coverage')
+    })
+  })
+
+  it('[P1-01] queues disable behind in-flight remote Apply so final disable intent wins', async () => {
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      const origUpdate = adapter.memory.updateEmbeddingConfig.bind(adapter.memory)
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      // First move to disabled so committed mode is disabled
+      const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      await act(async () => {
+        changeSelectValue(modeSelect, 'disabled')
+        await flushMicrotasks()
+      })
+      expect(adapter.memory.state.getSnapshot().formValues.embedding.mode).toBe('disabled')
+
+      // Defer the next updateEmbeddingConfig (Gemini Apply)
+      let resolveGemini!: () => void
+      const calls: Array<Partial<Record<string, unknown>>> = []
+      vi.spyOn(adapter.memory, 'updateEmbeddingConfig').mockImplementation(async patch => {
+        calls.push({ ...patch })
+        if (patch.mode === 'gemini') {
+          await new Promise<void>(resolve => {
+            resolveGemini = () => {
+              void origUpdate(patch).then(resolve)
+            }
+          })
+          return
+        }
+        await origUpdate(patch)
+      })
+
+      // Stage Gemini and click Apply (in-flight)
+      act(() => {
+        changeSelectValue(modeSelect, 'gemini')
+      })
+      const applyBtn = container.querySelector('[data-testid="settings-embedding-remote-save"]')!
+      await act(async () => {
+        applyBtn.click()
+        await flushMicrotasks()
+      })
+
+      // While Gemini Apply is still in-flight, user switches back to disabled
+      await act(async () => {
+        changeSelectValue(modeSelect, 'disabled')
+        await flushMicrotasks()
+      })
+
+      // Flush deferred Gemini Apply and queued disabled write
+      await act(async () => {
+        resolveGemini()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+
+      expect(calls.length).toBe(2)
+      expect(calls[0]?.mode).toBe('gemini')
+      expect(calls[1]).toEqual({ mode: 'disabled' })
+      expect(adapter.memory.state.getSnapshot().formValues.embedding.mode).toBe('disabled')
+    })
+  })
+
+  it('[P1-02] isolates per-provider remote drafts, sends explicit Gemini endpoint, clears cross-provider key, and omits empty same-provider key', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      const updateSpy = vi.spyOn(adapter.memory, 'updateEmbeddingConfig')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      act(() => {
+        changeSelectValue(modeSelect, 'openai_compatible')
+      })
+
+      // Configure custom OpenAI-compatible URL, model, and key
+      const baseUrlInput = container.querySelector(
+        '[data-testid="settings-embedding-api-base-url"]',
+      )!
+      const modelInput = container.querySelector('[data-testid="settings-embedding-api-model"]')!
+      const keyInput = container.querySelector('[data-testid="settings-embedding-apikey"]')!
+      act(() => {
+        changeInputValue(baseUrlInput, 'https://custom-proxy.example.com/v1')
+      })
+      act(() => {
+        changeInputValue(modelInput, 'custom-openai-embed')
+      })
+      act(() => {
+        changeInputValue(keyInput, 'sk-openai-only')
+      })
+
+      const applyBtn = container.querySelector('[data-testid="settings-embedding-remote-save"]')!
+      await act(async () => {
+        applyBtn.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenLastCalledWith({
+        mode: 'openai_compatible',
+        apiProvider: 'openai_compatible',
+        apiBaseUrl: 'https://custom-proxy.example.com/v1',
+        apiModel: 'custom-openai-embed',
+        apiKey: 'sk-openai-only',
+      })
+
+      // Switch to Gemini -> draft must NOT leak OpenAI custom model or key
+      act(() => {
+        changeSelectValue(modeSelect, 'gemini')
+      })
+      expect(container.querySelector('[data-testid="settings-embedding-api-model"]')?.value).toBe(
+        'gemini-embedding-001',
+      )
+      expect(container.querySelector('[data-testid="settings-embedding-apikey"]')?.value).toBe('')
+
+      // Apply Gemini -> sends explicit Gemini apiBaseUrl and clears cross-provider apiKey
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenLastCalledWith({
+        mode: 'gemini',
+        apiProvider: 'gemini',
+        apiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiModel: 'gemini-embedding-001',
+        apiKey: '',
+      })
+
+      // Same-provider Gemini re-apply with empty key omits apiKey
+      const geminiModelInput = container.querySelector(
+        '[data-testid="settings-embedding-api-model"]',
+      )!
+      act(() => {
+        changeInputValue(geminiModelInput, 'gemini-embedding-exp')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      const sameGeminiPatch = updateSpy.mock.calls.at(-1)?.[0]
+      expect(sameGeminiPatch).toEqual({
+        mode: 'gemini',
+        apiProvider: 'gemini',
+        apiModel: 'gemini-embedding-exp',
+      })
+      expect(Object.prototype.hasOwnProperty.call(sameGeminiPatch, 'apiBaseUrl')).toBe(false)
+      expect(Object.prototype.hasOwnProperty.call(sameGeminiPatch, 'apiKey')).toBe(false)
+
+      // Switching back to OpenAI preserves its isolated draft URL and model
+      act(() => {
+        changeSelectValue(modeSelect, 'openai_compatible')
+      })
+      expect(
+        container.querySelector('[data-testid="settings-embedding-api-base-url"]')?.value,
+      ).toBe('https://custom-proxy.example.com/v1')
+      expect(container.querySelector('[data-testid="settings-embedding-api-model"]')?.value).toBe(
+        'custom-openai-embed',
+      )
+    })
+  })
+
+  it('[P2-01] enforces exact backend numeric bounds (0-12 rollover, 100-5000 recallTimeout, 1-8 maxRecalled)', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const updateFieldSpy = vi.spyOn(adapter.memory, 'updateMemoryField')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')!.click()
+      })
+
+      const rolloverInput = container.querySelector(
+        '[data-testid="settings-memory-rollover-hour"]',
+      )!
+      const timeoutInput = container.querySelector(
+        '[data-testid="settings-memory-recall-timeout"]',
+      )!
+      const maxRecalledInput = container.querySelector(
+        '[data-testid="settings-memory-max-recalled"]',
+      )!
+
+      // Reject 13 (rollover), 50 & 5001 (recallTimeout), 9 (maxRecalled)
+      act(() => {
+        changeInputValue(rolloverInput, '13')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).not.toHaveBeenCalledWith('journalRolloverHour', 13)
+
+      act(() => {
+        changeInputValue(timeoutInput, '50')
+      })
+      await act(async () => {
+        timeoutInput.focus()
+        timeoutInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).not.toHaveBeenCalledWith('recallTimeoutMs', 50)
+
+      act(() => {
+        changeInputValue(timeoutInput, '5001')
+      })
+      await act(async () => {
+        timeoutInput.focus()
+        timeoutInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).not.toHaveBeenCalledWith('recallTimeoutMs', 5001)
+
+      act(() => {
+        changeInputValue(maxRecalledInput, '9')
+      })
+      await act(async () => {
+        maxRecalledInput.focus()
+        maxRecalledInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).not.toHaveBeenCalledWith('maxRecalledItems', 9)
+
+      // Accept boundary values 12, 5000, 8
+      act(() => {
+        changeInputValue(rolloverInput, '12')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).toHaveBeenCalledWith('journalRolloverHour', 12)
+
+      act(() => {
+        changeInputValue(timeoutInput, '5000')
+      })
+      await act(async () => {
+        timeoutInput.focus()
+        timeoutInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).toHaveBeenCalledWith('recallTimeoutMs', 5000)
+
+      act(() => {
+        changeInputValue(maxRecalledInput, '8')
+      })
+      await act(async () => {
+        maxRecalledInput.focus()
+        maxRecalledInput.blur()
+        await flushMicrotasks()
+      })
+      expect(updateFieldSpy).toHaveBeenCalledWith('maxRecalledItems', 8)
+    })
+  })
+
+  it('[P2-02/P2-04/P2-07] handles A->B->A rapid edits, master disable ordering, cross-remount error retention, and feedbackSeq ordering', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const origUpdateField = adapter.memory.updateMemoryField.bind(adapter.memory)
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn, onSaved, onClearSaved }))
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')!.click()
+      })
+
+      // 1. P2-02: 4 -> 6 -> 4 rapid blur while 6 is in-flight writes 4 last
+      let resolveSix!: () => void
+      const fieldCalls: Array<[string, unknown]> = []
+      const fieldSpy = vi
+        .spyOn(adapter.memory, 'updateMemoryField')
+        .mockImplementation(async (field, value) => {
+          fieldCalls.push([field, value])
+          if (field === 'journalRolloverHour' && value === 6) {
+            await new Promise<void>(resolve => {
+              resolveSix = () => {
+                void origUpdateField(field, value).then(resolve)
+              }
+            })
+            return
+          }
+          await origUpdateField(field, value)
+        })
+
+      const rolloverInput = container.querySelector(
+        '[data-testid="settings-memory-rollover-hour"]',
+      )!
+      act(() => {
+        changeInputValue(rolloverInput, '6')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+      act(() => {
+        changeInputValue(rolloverInput, '4')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+
+      await act(async () => {
+        resolveSix()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(fieldCalls).toEqual([
+        ['journalRolloverHour', 6],
+        ['journalRolloverHour', 4],
+      ])
+      expect(adapter.memory.state.getSnapshot().formValues.journalRolloverHour).toBe(4)
+
+      // 2. P2-07 feedbackSeq: earlier resolved write after newer validation error must NOT call onSaved
+      onSaved.mockClear()
+      onClearSaved.mockClear()
+      let resolveDelayed!: () => void
+      fieldSpy.mockImplementation(async (field, value) => {
+        if (field === 'journalRolloverHour' && value === 5) {
+          await new Promise<void>(resolve => {
+            resolveDelayed = () => {
+              void origUpdateField(field, value).then(resolve)
+            }
+          })
+          return
+        }
+        await origUpdateField(field, value)
+      })
+
+      act(() => {
+        changeInputValue(rolloverInput, '5')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+
+      const maxRecalledInput = container.querySelector(
+        '[data-testid="settings-memory-max-recalled"]',
+      )!
+      act(() => {
+        changeInputValue(maxRecalledInput, '99')
+      })
+      act(() => {
+        maxRecalledInput.focus()
+        maxRecalledInput.blur()
+      })
+      expect(onClearSaved).toHaveBeenCalled()
+
+      await act(async () => {
+        resolveDelayed()
+        await flushMicrotasks()
+      })
+      expect(onSaved).not.toHaveBeenCalled()
+
+      // 3. P2-04: edit queued BEFORE master disable executes, while controls disable immediately when pending
+      let resolveBeforeDisable!: () => void
+      const disableOrderCalls: Array<[string, unknown]> = []
+      fieldSpy.mockImplementation(async (field, value) => {
+        disableOrderCalls.push([field, value])
+        if (field === 'journalRolloverHour' && value === 7) {
+          await new Promise<void>(resolve => {
+            resolveBeforeDisable = () => {
+              void origUpdateField(field, value).then(resolve)
+            }
+          })
+          return
+        }
+        await origUpdateField(field, value)
+      })
+
+      act(() => {
+        changeInputValue(rolloverInput, '7')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+
+      const masterToggle = container.querySelector('[data-testid="settings-memory-enabled"]')!
+      act(() => {
+        masterToggle.click()
+      })
+      // Immediately reflects pending disable in UI
+      expect(rolloverInput.disabled).toBe(true)
+
+      await act(async () => {
+        resolveBeforeDisable()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(disableOrderCalls).toEqual([
+        ['journalRolloverHour', 7],
+        ['enabled', false],
+      ])
+
+      // Re-enable for P2-07 cross-remount error retention test
+      fieldSpy.mockImplementation(origUpdateField)
+      await act(async () => {
+        masterToggle.click()
+        await flushMicrotasks()
+      })
+
+      let rejectWrite!: (err: Error) => void
+      fieldSpy.mockImplementation(async () => {
+        await new Promise<void>((_, reject) => {
+          rejectWrite = reject
+        })
+      })
+
+      act(() => {
+        changeInputValue(rolloverInput, '9')
+      })
+      await act(async () => {
+        rolloverInput.focus()
+        rolloverInput.blur()
+        await flushMicrotasks()
+      })
+
+      // Unmount before write rejects
+      act(() => {
+        root.render(null)
+      })
+      await act(async () => {
+        rejectWrite(new Error('Disk write failed while away'))
+        await flushMicrotasks()
+      })
+
+      // Remount and expand Advanced disclosure -> persisted error is still displayed
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn, onSaved, onClearSaved }))
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')!.click()
+      })
+      const alerts = container.querySelectorAll('[role="alert"]')
+      expect(alerts.some(a => a.textContent.includes('Disk write failed while away'))).toBe(true)
+    })
+  })
+
+  it('[P2-03] preserves newer remote draft edits made while an earlier Apply is in-flight', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      const origUpdate = adapter.memory.updateEmbeddingConfig.bind(adapter.memory)
+
+      let resolveFirstApply!: () => void
+      vi.spyOn(adapter.memory, 'updateEmbeddingConfig').mockImplementation(async patch => {
+        await new Promise<void>(resolve => {
+          resolveFirstApply = () => {
+            void origUpdate(patch).then(resolve)
+          }
+        })
+      })
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      act(() => {
+        changeSelectValue(modeSelect, 'openai_compatible')
+      })
+
+      const modelInput = container.querySelector('[data-testid="settings-embedding-api-model"]')!
+      const keyInput = container.querySelector('[data-testid="settings-embedding-apikey"]')!
+      act(() => {
+        changeInputValue(modelInput, 'text-embedding-3-large')
+      })
+      act(() => {
+        changeInputValue(keyInput, 'sk-first-key')
+      })
+
+      const applyBtn = container.querySelector('[data-testid="settings-embedding-remote-save"]')!
+      await act(async () => {
+        applyBtn.click()
+        await flushMicrotasks()
+      })
+
+      // Edit model and key while first Apply is still in-flight
+      act(() => {
+        changeInputValue(modelInput, 'text-embedding-v4-draft')
+      })
+      act(() => {
+        changeInputValue(keyInput, 'sk-second-key')
+      })
+
+      // Resolve first Apply -> newer draft MUST remain intact
+      await act(async () => {
+        resolveFirstApply()
+        await flushMicrotasks()
+      })
+
+      expect(container.querySelector('[data-testid="settings-embedding-api-model"]')?.value).toBe(
+        'text-embedding-v4-draft',
+      )
+      expect(container.querySelector('[data-testid="settings-embedding-apikey"]')?.value).toBe(
+        'sk-second-key',
+      )
+    })
+  })
+
+  it('[P2-05] hides stale coverage and shows idle when embeddingStatus.modelKey reflects an older model on the same backend', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const origUpdate = adapter.memory.updateEmbeddingConfig.bind(adapter.memory)
+
+      // Update formValues.embedding.localModel while keeping embeddingStatus.modelKey at the old model
+      vi.spyOn(adapter.memory, 'updateEmbeddingConfig').mockImplementation(async patch => {
+        const beforeStatus = adapter.memory.state.getSnapshot().embeddingStatus
+        await origUpdate(patch)
+        const snap = adapter.memory.state.getSnapshot()
+        if (beforeStatus && snap.embeddingStatus) {
+          ;(snap.embeddingStatus as { modelKey?: string }).modelKey =
+            'local:Xenova/paraphrase-multilingual-MiniLM-L12-v2'
+        }
+      })
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      // Expand local advanced disclosure and change localModel
+      act(() => {
+        container
+          .querySelector('[data-testid="settings-embedding-local-advanced-disclosure"]')!
+          .click()
+      })
+
+      const localModelInput = container.querySelector(
+        '[data-testid="settings-embedding-local-model"]',
+      )!
+      act(() => {
+        changeInputValue(localModelInput, 'Xenova/bge-m3')
+      })
+      await act(async () => {
+        localModelInput.focus()
+        localModelInput.blur()
+        await flushMicrotasks()
+      })
+
+      const statusStrip = container.querySelector('[data-testid="settings-embedding-status"]')!
+      expect(statusStrip.textContent).toContain(tEn('settings.memory.embedding.status.idle'))
+      expect(statusStrip.textContent).not.toContain(tEn('settings.memory.embedding.status.ready'))
+      expect(statusStrip.textContent).not.toContain('Vector coverage')
+    })
+  })
+
+  it('UX-7.7 R2 regressions (P1-01, P2-01..05, P3-01, P3-04, P3-05): endpoint/key ownership, disable-resume, optimistic maintenance lock, per-target errors, A->B->A filter race, and mixed multi-partner modelKey', async () => {
+    // 1. P1-01 & P2-01: Custom Gemini endpoint preserved on model update; cross-origin OpenAI clears key; disable -> remount -> re-enable preserves config & key
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      await adapter.memory.updateEmbeddingConfig({
+        mode: 'gemini',
+        apiBaseUrl: 'https://gemini-proxy.internal/v1beta',
+        apiModel: 'gemini-custom-v1',
+        apiKey: 'secret-gem-1',
+      })
+      const updateSpy = vi.spyOn(adapter.memory, 'updateEmbeddingConfig')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+      const modelInput = container.querySelector('[data-testid="settings-embedding-api-model"]')!
+      expect(modelInput.value).toBe('gemini-custom-v1')
+      act(() => {
+        changeInputValue(modelInput, 'gemini-custom-v2')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      const gemPatch = updateSpy.mock.calls.at(-1)?.[0]
+      expect(gemPatch).toEqual({
+        mode: 'gemini',
+        apiProvider: 'gemini',
+        apiModel: 'gemini-custom-v2',
+      })
+      expect(Object.prototype.hasOwnProperty.call(gemPatch, 'apiBaseUrl')).toBe(false)
+      expect(Object.prototype.hasOwnProperty.call(gemPatch, 'apiKey')).toBe(false)
+
+      // Pause via disabled -> unmount -> remount -> re-select gemini -> Apply preserves custom model & omits apiKey/apiBaseUrl
+      const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      await act(async () => {
+        changeSelectValue(modeSelect, 'disabled')
+        await flushMicrotasks()
+      })
+      act(() => {
+        root.render(null)
+      })
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+      const remountedSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      act(() => {
+        changeSelectValue(remountedSelect, 'gemini')
+      })
+      expect(
+        container.querySelector('[data-testid="settings-embedding-api-model"]')?.value,
+      ).toBe('gemini-custom-v2')
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      const resumePatch = updateSpy.mock.calls.at(-1)?.[0]
+      expect(resumePatch).toEqual({
+        mode: 'gemini',
+        apiProvider: 'gemini',
+        apiModel: 'gemini-custom-v2',
+      })
+
+      // Cross-origin OpenAI-compatible switch with blank key clears stale key explicitly
+      act(() => {
+        changeSelectValue(remountedSelect, 'openai_compatible')
+      })
+      const baseUrlInput = container.querySelector(
+        '[data-testid="settings-embedding-api-base-url"]',
+      )!
+      act(() => {
+        changeInputValue(baseUrlInput, 'https://provider-a.example/v1')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      act(() => {
+        changeInputValue(baseUrlInput, 'https://provider-b.example/v1')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy.mock.calls.at(-1)?.[0]).toMatchObject({
+        mode: 'openai_compatible',
+        apiBaseUrl: 'https://provider-b.example/v1',
+        apiKey: '',
+      })
+    })
+
+    // 2. P2-02 (optimistic master disable locks maintenance) + P2-03 (per-target error isolation) + P2-04 (A->B->A filter race)
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      const origUpdateField = adapter.memory.updateMemoryField.bind(adapter.memory)
+
+      // P2-03: embeddingMode failure survives an unrelated toggle succeeding
+      vi.spyOn(adapter.memory, 'updateEmbeddingConfig').mockRejectedValueOnce(
+        new Error('Disable embedding failed'),
+      )
+      let resolveDisable!: () => void
+      vi.spyOn(adapter.memory, 'updateMemoryField').mockImplementation(async (field, val) => {
+        if (field === 'enabled' && val === false) {
+          await new Promise<void>(resolve => {
+            resolveDisable = () => {
+              void origUpdateField(field, val).then(resolve)
+            }
+          })
+          return
+        }
+        await origUpdateField(field, val)
+      })
+
+      let resolveErrorFilter!: (val: unknown) => void
+      vi.spyOn(adapter.memory, 'readDiagnosticTraces').mockImplementation(async opts => {
+        if (opts?.kind === 'error') {
+          return new Promise(resolve => {
+            resolveErrorFilter = resolve
+          }) as never
+        }
+        return [
+          {
+            ts: '2026-12-23T21:00:00Z',
+            kind: 'recall',
+            action: 'recall_context',
+            outcome: 'completed',
+            queryPreview: 'cached-all-entry',
+          },
+        ]
+      })
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      // Trigger embeddingMode failure, then succeed on an unrelated toggle -> error must stay visible!
+      const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      await act(async () => {
+        changeSelectValue(modeSelect, 'disabled')
+        await flushMicrotasks()
+      })
+      expect(container.textContent).toContain('Disable embedding failed')
+
+      await act(async () => {
+        container.querySelector('[data-segment-value="readonly"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.textContent).toContain('Disable embedding failed')
+
+      // Expand maintenance & traces -> A ('all') loads, switch to B ('error', pending), switch back to A ('all')
+      await act(async () => {
+        container.querySelector('[data-testid="settings-memory-maintenance-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="maintenance-traces-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.textContent).toContain('cached-all-entry')
+
+      act(() => {
+        container.querySelector('[data-segment-value="error"]')!.click()
+      })
+      await act(async () => {
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-segment-value="all"]')!.click()
+        await flushMicrotasks()
+      })
+      // Late B response resolves -> MUST be ignored, cached A entry stays intact!
+      await act(async () => {
+        resolveErrorFilter([
+          {
+            ts: '2026-12-23T21:01:00Z',
+            kind: 'error',
+            action: 'run_dreaming',
+            outcome: 'failed',
+            queryPreview: 'late-error-entry',
+          },
+        ])
+        await flushMicrotasks()
+      })
+      expect(container.textContent).toContain('cached-all-entry')
+      expect(container.textContent).not.toContain('late-error-entry')
+
+      // P2-02: Click master toggle OFF (deferred) -> maintenance Run Dreaming button disables IMMEDIATELY
+      await act(async () => {
+        container.querySelector('[data-testid="settings-memory-enabled"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(
+        (container.querySelector('[data-testid="maintenance-run-dreaming-btn"]') as { disabled?: boolean })
+          ?.disabled,
+      ).toBe(true)
+      await act(async () => {
+        resolveDisable()
+        await flushMicrotasks()
+      })
+    })
+
+    // 3. P2-05: Multi-partner mixed modelKey withholds global ready/coverage
+    const mixedSnap = {
+      revision: 4,
+      enabled: true,
+      defaultAgentId: 'a',
+      agents: {
+        a: {
+          agentId: 'a',
+          indexStats: { activeItemCount: 2, sharedFactCount: 0 },
+          embeddingStatus: {
+            mode: 'openai_compatible' as const,
+            modelKey: 'openai:https://api.openai.com/v1:model-b',
+            state: 'ready' as const,
+            activeCount: 2,
+            vectorizedCount: 0,
+            coverageRatio: 0,
+          },
+        },
+        b: {
+          agentId: 'b',
+          indexStats: { activeItemCount: 8, sharedFactCount: 0 },
+          embeddingStatus: {
+            mode: 'openai_compatible' as const,
+            modelKey: 'openai:https://api.openai.com/v1:model-a',
+            state: 'ready' as const,
+            activeCount: 8,
+            vectorizedCount: 8,
+            coverageRatio: 1,
+          },
+        },
+      },
+    }
+    const mixedLive = createLiveSettingsAdapter({
+      ctx: {
+        get(name: string) {
+          if (name === 'apsisMemoryClient') {
+            return { store: { getSnapshot: () => mixedSnap, subscribe: () => () => {} } }
+          }
+          return undefined
+        },
+      },
+    })
+    try {
+      const emb = mixedLive.memory.state.getSnapshot().embeddingStatus
+      expect(emb?.state).toBe('idle')
+      expect(emb?.mixedModelKeys).toBe(true)
+      expect(emb?.vectorizedCount).toBe(0)
+    } finally {
+      mixedLive.dispose()
+    }
+
+    // 4. P3-05: Searching 'organizer' hits Models nav, not Memory nav
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter }))
+      })
+      const searchInput = container.querySelector('[data-testid="settings-nav-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'organizer')
+      })
+      expect(container.querySelector('[data-testid="settings-nav-models"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="settings-nav-memory"]')).toBeNull()
+    })
+
+    // 5. R3 P1-01 & P2-01 & P2-03: Explicit persisted apiProvider survives fresh adapter restart
+    // (OpenAI relay using 'google/gemini-embedding-001' resets apiBaseUrl when switching to Gemini;
+    // default OpenAI survives disabled+restart without wiping apiKey; in-flight cross-provider Apply + Disable never leaks draft).
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      // Simulate fresh adapter after restart: disabled OpenAI relay whose model name contains 'gemini'
+      const relayRestartAdapter = makeAdapter('default')
+      await relayRestartAdapter.memory.updateEmbeddingConfig({
+        mode: 'disabled',
+        apiProvider: 'openai_compatible',
+        apiBaseUrl: 'https://relay.example/v1',
+        apiModel: 'google/gemini-embedding-001',
+      })
+      const relaySpy = vi.spyOn(relayRestartAdapter.memory, 'updateEmbeddingConfig')
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter: relayRestartAdapter, t: tEn }))
+      })
+      const sel1 = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      act(() => {
+        changeSelectValue(sel1, 'gemini')
+      })
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="settings-embedding-apikey"]')!,
+          'AIza-new-key',
+        )
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(relaySpy.mock.calls.at(-1)?.[0]).toEqual({
+        mode: 'gemini',
+        apiProvider: 'gemini',
+        apiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiModel: 'gemini-embedding-001',
+        apiKey: 'AIza-new-key',
+      })
+
+      // Simulate fresh adapter after restart: default OpenAI config paused via disabled -> resume omits apiKey
+      const defaultOpenAiRestart = makeAdapter('default')
+      await defaultOpenAiRestart.memory.updateEmbeddingConfig({
+        mode: 'disabled',
+        apiProvider: 'openai_compatible',
+        apiBaseUrl: 'https://api.openai.com/v1',
+        apiModel: 'text-embedding-3-small',
+      })
+      const openAiSpy = vi.spyOn(defaultOpenAiRestart.memory, 'updateEmbeddingConfig')
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter: defaultOpenAiRestart, t: tEn }))
+      })
+      act(() => {
+        changeSelectValue(
+          container.querySelector('[data-testid="settings-embedding-mode"]')!,
+          'openai_compatible',
+        )
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      const resumeDefaultPatch = openAiSpy.mock.calls.at(-1)?.[0]
+      expect(resumeDefaultPatch).toEqual({
+        mode: 'openai_compatible',
+        apiProvider: 'openai_compatible',
+        apiBaseUrl: 'https://api.openai.com/v1',
+        apiModel: 'text-embedding-3-small',
+      })
+      expect(Object.prototype.hasOwnProperty.call(resumeDefaultPatch, 'apiKey')).toBe(false)
+
+      // P2-03: In-flight cross-provider Apply (custom OpenAI -> Gemini) followed immediately by Disable does NOT overwrite OpenAI draft
+      const raceAdapter = makeAdapter('default')
+      await raceAdapter.memory.updateEmbeddingConfig({
+        mode: 'openai_compatible',
+        apiProvider: 'openai_compatible',
+        apiBaseUrl: 'https://my-openai.example/v1',
+        apiModel: 'my-embed-v1',
+      })
+      const origRaceUpdate = raceAdapter.memory.updateEmbeddingConfig.bind(raceAdapter.memory)
+      let resolveGemApply!: () => void
+      vi.spyOn(raceAdapter.memory, 'updateEmbeddingConfig').mockImplementation(async patch => {
+        if (patch.mode === 'gemini') {
+          await new Promise<void>(resolve => {
+            resolveGemApply = () => {
+              void origRaceUpdate(patch).then(resolve)
+            }
+          })
+          return
+        }
+        await origRaceUpdate(patch)
+      })
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter: raceAdapter, t: tEn }))
+      })
+      const raceSel = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      act(() => {
+        changeSelectValue(raceSel, 'gemini')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        changeSelectValue(raceSel, 'disabled')
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        resolveGemApply()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      act(() => {
+        changeSelectValue(raceSel, 'openai_compatible')
+      })
+      expect(
+        container.querySelector('[data-testid="settings-embedding-api-base-url"]')?.value,
+      ).toBe('https://my-openai.example/v1')
+      expect(container.querySelector('[data-testid="settings-embedding-api-model"]')?.value).toBe(
+        'my-embed-v1',
+      )
+
+      // R4 P2-01: Legacy untagged OpenAI -> cross-provider Gemini Apply fails -> queued Disable still tags apiProvider from live committed snapshot
+      const legacyFailAdapter = makeAdapter('default')
+      await legacyFailAdapter.memory.updateEmbeddingConfig({
+        mode: 'openai_compatible',
+        apiProvider: '',
+        apiBaseUrl: 'https://legacy-openai.example/v1',
+        apiModel: 'legacy-embed-v1',
+      })
+      const origLegacyUpdate = legacyFailAdapter.memory.updateEmbeddingConfig.bind(
+        legacyFailAdapter.memory,
+      )
+      let rejectLegacyGem!: (err: Error) => void
+      const legacySpy = vi
+        .spyOn(legacyFailAdapter.memory, 'updateEmbeddingConfig')
+        .mockImplementation(async patch => {
+          if (patch.mode === 'gemini') {
+            await new Promise<void>((_, reject) => {
+              rejectLegacyGem = reject
+            })
+            return
+          }
+          await origLegacyUpdate(patch)
+        })
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter: legacyFailAdapter, t: tEn }))
+      })
+      const legSel = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      act(() => {
+        changeSelectValue(legSel, 'gemini')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-embedding-remote-save"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        changeSelectValue(legSel, 'disabled')
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        rejectLegacyGem(new Error('Gemini save failed'))
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(legacySpy.mock.calls.at(-1)?.[0]).toEqual({
+        mode: 'disabled',
+        apiProvider: 'openai_compatible',
+      })
+      expect(legacyFailAdapter.memory.state.getSnapshot().formValues.embedding.apiProvider).toBe(
+        'openai_compatible',
+      )
     })
   })
 
@@ -4040,9 +5250,11 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
     }
   })
 
-  it('folds maintenance tools into Advanced Maintenance with newest-first traces, plain Forgotten Records wording, and non-contradictory disabled state', async () => {
+  it('folds maintenance tools into Advanced Maintenance with lazy-loaded cards, polished 6-card layout, newest-first traces, plain Forgotten Records wording, and non-contradictory disabled state', async () => {
     const adapter = createMockSettingsAdapter('default', { initialLocale: 'zh' })
     activeAdapters.push(adapter)
+    const listTombstonesSpy = vi.spyOn(adapter.memory, 'listTombstones')
+    const readTracesSpy = vi.spyOn(adapter.memory, 'readDiagnosticTraces')
 
     await withMountedDom(async ({ container, root }) => {
       await act(async () => {
@@ -4053,7 +5265,7 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
       // Maintenance disclosure is collapsed by default
       expect(container.querySelector('[data-testid="settings-memory-maintenance-panel"]')).toBeNull()
 
-      // Expand Advanced Maintenance
+      // Expand Advanced Maintenance — Forgotten Records & Runtime Logs must remain lazy (not fetched yet)
       const maintDisclosure = container.querySelector(
         '[data-testid="settings-memory-maintenance-disclosure"]',
       )!
@@ -4064,24 +5276,44 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
 
       const panel = container.querySelector('[data-testid="settings-memory-maintenance-panel"]')!
       expect(panel).not.toBeNull()
+      expect(listTombstonesSpy).not.toHaveBeenCalled()
+      expect(readTracesSpy).not.toHaveBeenCalled()
+      expect(panel.querySelector('[data-testid="maintenance-forgotten-records-card"]')).toBeNull()
+      expect(panel.querySelector('[data-testid="maintenance-traces-card"]')).toBeNull()
+
+      // Target partner selector hides internal (default) suffix
+      const partnerSelect = panel.querySelector('[data-testid="maintenance-partner-select"]')!
+      expect(partnerSelect).not.toBeNull()
+      expect(partnerSelect.textContent).not.toContain('(default)')
+
       // No abstract tombstone wording in ZH UI
       expect(panel.textContent).not.toContain('墓碑')
       expect(panel.textContent).toContain('已遗忘记录')
 
-      // Traces must be sorted newest-first and display localized action/outcome labels (raw names preserved in title)
-      const firstTrace = panel.querySelector('[data-testid="maintenance-trace-row-0"]')!
-      const secondTrace = panel.querySelector('[data-testid="maintenance-trace-row-1"]')!
-      expect(firstTrace.textContent).toContain(tZh('memoryPage.dreaming.traces.action.recall'))
-      expect(secondTrace.textContent).toContain(
-        tZh('memoryPage.dreaming.traces.action.run_dreaming'),
-      )
-      expect(secondTrace.textContent).toContain(
-        tZh('memoryPage.dreaming.traces.outcome.completed'),
-      )
-      expect(firstTrace.querySelector('[title="recall_context"]')).not.toBeNull()
-      expect(secondTrace.querySelector('[title="run_dreaming"]')).not.toBeNull()
+      // Card 1: hides duplicate autoIdle pill when memory is enabled, uses non-primary Run Now button
+      const dreamingCard = panel.querySelector('[data-testid="maintenance-dreaming-card"]')!
+      expect(dreamingCard.textContent).not.toContain(tZh('memoryPage.dreaming.status.autoIdleOn'))
+      expect(dreamingCard.textContent).not.toContain(tZh('memoryPage.dreaming.status.autoIdleOff'))
+      const runBtn = panel.querySelector('[data-testid="maintenance-run-dreaming-btn"]')!
+      expect(runBtn.className).not.toContain('Primary')
+      expect(runBtn.className).not.toContain('primary')
+
+      // Card 3: SettingsCheckbox controls and FieldHelpTip icons render cleanly
+      expect(panel.querySelector('[data-testid="bundle-export-overwrite-checkbox"]')).not.toBeNull()
+      expect(
+        panel.querySelector('[data-testid="bundle-import-include-shared-checkbox"]'),
+      ).not.toBeNull()
+      expect(panel.querySelector('[data-testid="bundle-card-help-tip"]')).not.toBeNull()
+      expect(panel.querySelector('[data-testid="bundle-export-help-tip"]')).not.toBeNull()
+      expect(panel.querySelector('[data-testid="bundle-import-help-tip"]')).not.toBeNull()
+      expect(panel.querySelector('[data-testid="bundle-import-mode-help-tip"]')).not.toBeNull()
+
+      // Card 4: zero-conflict state collapses into compact single-line green status strip
+      expect(panel.querySelector('[data-testid="maintenance-conflicts-clean"]')).not.toBeNull()
+      expect(panel.querySelector('[data-testid="maintenance-conflicts-card"]')).toBeNull()
 
       // Manual runDreaming surfaces explicit feedback banner across real backend result shapes (#17)
+      // and must NOT eagerly fetch traces while Runtime Logs disclosure is closed
       const runDreamingSpy = vi
         .spyOn(adapter.memory, 'runDreaming')
         .mockResolvedValueOnce({
@@ -4115,6 +5347,7 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
         await flushMicrotasks()
       })
       expect(runDreamingSpy).toHaveBeenCalledTimes(1)
+      expect(readTracesSpy).not.toHaveBeenCalled()
       expect(panel.textContent).toContain(tZh('memoryPage.dreaming.runNoPending'))
 
       await act(async () => {
@@ -4132,6 +5365,55 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
       expect(panel.textContent).toContain(
         tZh('memoryPage.dreaming.runIncompleteNotice', { remaining: 2 }),
       )
+      expect(readTracesSpy).not.toHaveBeenCalled()
+
+      // Card 5: Expand Forgotten Records -> triggers listTombstones and hides engineering jargon
+      await act(async () => {
+        panel.querySelector('[data-testid="maintenance-forgotten-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(listTombstonesSpy).toHaveBeenCalledTimes(1)
+      const forgottenCard = panel.querySelector(
+        '[data-testid="maintenance-forgotten-records-card"]',
+      )!
+      expect(forgottenCard).not.toBeNull()
+      expect(forgottenCard.textContent).not.toContain('墓碑')
+      expect(forgottenCard.querySelector('code')).toBeNull()
+      const forgottenResult = await listTombstonesSpy.mock.results[0]?.value
+      if (forgottenResult && forgottenResult.entries.length > 0) {
+        const firstEntry = forgottenResult.entries[0]!
+        for (const tok of firstEntry.tokenFingerprint) {
+          expect(forgottenCard.textContent).not.toContain(tok)
+        }
+        if (firstEntry.itemId) {
+          expect(forgottenCard.textContent).not.toContain(firstEntry.itemId)
+        }
+        if (firstEntry.tombstoneId) {
+          expect(forgottenCard.textContent).not.toContain(firstEntry.tombstoneId)
+        }
+      }
+
+      // Card 6: Expand Runtime Logs -> triggers readDiagnosticTraces, newest-first localized traces, default Refresh button
+      await act(async () => {
+        panel.querySelector('[data-testid="maintenance-traces-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(readTracesSpy).toHaveBeenCalledTimes(1)
+      const firstTrace = panel.querySelector('[data-testid="maintenance-trace-row-0"]')!
+      const secondTrace = panel.querySelector('[data-testid="maintenance-trace-row-1"]')!
+      expect(firstTrace.textContent).toContain(tZh('memoryPage.dreaming.traces.action.recall'))
+      expect(secondTrace.textContent).toContain(
+        tZh('memoryPage.dreaming.traces.action.run_dreaming'),
+      )
+      expect(secondTrace.textContent).toContain(
+        tZh('memoryPage.dreaming.traces.outcome.completed'),
+      )
+      expect(firstTrace.querySelector('[title="recall_context"]')).not.toBeNull()
+      expect(secondTrace.querySelector('[title="run_dreaming"]')).not.toBeNull()
+      const refreshBtn = panel.querySelector('[data-testid="maintenance-traces-refresh"]')!
+      expect(refreshBtn).not.toBeNull()
+      expect(refreshBtn.className).not.toContain('Ghost')
+      expect(refreshBtn.className).not.toContain('ghost')
 
       // Toggle global memory OFF -> disables embedding backend select AND reflects paused state in maintenance
       await act(async () => {
@@ -4143,6 +5425,141 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
         container.querySelector('[data-testid="maintenance-run-dreaming-btn"]')!.disabled,
       ).toBe(true)
       expect(panel.textContent).toContain('空闲自动整理：总开关已关闭')
+    })
+  })
+
+  it('UX-7.7 R1 Maintenance regressions (P2-06, P3-01, P3-03): reactive filter refresh without stale closure overwrite, export invalidates traces, and non-empty forgotten records hide raw IDs & title', async () => {
+    const adapter = createMockSettingsAdapter('default', { initialLocale: 'zh' })
+    activeAdapters.push(adapter)
+
+    const listTombstonesSpy = vi.spyOn(adapter.memory, 'listTombstones').mockResolvedValue({
+      entries: [
+        {
+          tombstoneId: 'tmb_secret_99',
+          itemId: 'mem_internal_42',
+          reason: '用户手动移除了旧地址',
+          createdAt: '2026-12-23T20:00:00Z',
+          tokenFingerprint: ['fp_alpha', 'fp_beta'],
+        },
+      ],
+      total: 1,
+    })
+
+    const readTracesSpy = vi
+      .spyOn(adapter.memory, 'readDiagnosticTraces')
+      .mockImplementation(async opts => {
+        if (opts?.kind === 'error') {
+          return [
+            {
+              ts: '2026-12-23T20:10:00Z',
+              kind: 'error',
+              action: 'run_dreaming',
+              outcome: 'failed',
+              queryPreview: 'only-error-entry',
+            },
+          ]
+        }
+        return [
+          {
+            ts: '2026-12-23T20:05:00Z',
+            kind: 'recall',
+            action: 'recall_context',
+            outcome: 'completed',
+            queryPreview: 'all-recall-entry',
+          },
+        ]
+      })
+
+    let resolveDreaming!: (val: unknown) => void
+    vi.spyOn(adapter.memory, 'runDreaming').mockImplementation(
+      () =>
+        new Promise(resolve => {
+          resolveDreaming = resolve
+        }),
+    )
+    const exportSpy = vi.spyOn(adapter.memory, 'exportBundle').mockResolvedValue({
+      destinationDir: 'D:/backups/mem',
+      exportedFiles: ['facts.md'],
+    } as never)
+
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      await act(async () => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tZh }))
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-memory-maintenance-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      const panel = container.querySelector('[data-testid="settings-memory-maintenance-panel"]')!
+
+      // P3-03: Non-empty forgotten record renders plain reason with zero raw IDs or title attribute
+      await act(async () => {
+        panel.querySelector('[data-testid="maintenance-forgotten-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(listTombstonesSpy).toHaveBeenCalledTimes(1)
+      const forgottenRow = panel.querySelector('[data-testid="maintenance-forgotten-row"]')!
+      expect(forgottenRow).not.toBeNull()
+      expect(forgottenRow.textContent).toContain('用户手动移除了旧地址')
+      expect(forgottenRow.textContent).not.toContain('mem_internal_42')
+      expect(forgottenRow.textContent).not.toContain('tmb_secret_99')
+      expect(forgottenRow.textContent).not.toContain('fp_alpha')
+      expect(forgottenRow.querySelector('[title="mem_internal_42"]')).toBeNull()
+      expect(forgottenRow.querySelector('[title="tmb_secret_99"]')).toBeNull()
+
+      // P2-06: Open traces on 'all', start dreaming, switch filter to 'error' before dreaming resolves
+      await act(async () => {
+        panel.querySelector('[data-testid="maintenance-traces-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(panel.textContent).toContain('all-recall-entry')
+
+      act(() => {
+        panel.querySelector('[data-testid="maintenance-run-dreaming-btn"]')!.click()
+      })
+      const errorFilterBtn = panel.querySelector('[data-segment-value="error"]')!
+      await act(async () => {
+        errorFilterBtn.click()
+        await flushMicrotasks()
+      })
+      expect(panel.textContent).toContain('only-error-entry')
+      const callsBeforeResolve = readTracesSpy.mock.calls.length
+
+      await act(async () => {
+        resolveDreaming({ processedSessions: 0, addedCount: 0 })
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      // Refresh triggered by dreaming completion MUST preserve the active 'error' filter (never revert to 'all')
+      const callsAfterResolve = readTracesSpy.mock.calls.slice(callsBeforeResolve)
+      expect(callsAfterResolve.length).toBeGreaterThanOrEqual(1)
+      expect(callsAfterResolve.every(c => c[0]?.kind === 'error')).toBe(true)
+      expect(panel.textContent).toContain('only-error-entry')
+      expect(panel.textContent).not.toContain('all-recall-entry')
+
+      // P3-01: Collapse traces, export bundle, re-open traces -> must refetch fresh logs
+      await act(async () => {
+        panel.querySelector('[data-testid="maintenance-traces-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      const callsBeforeExport = readTracesSpy.mock.calls.length
+      const exportInput = panel.querySelector('[data-testid="bundle-export-dir-input"]')!
+      act(() => {
+        changeInputValue(exportInput, 'D:/backups/mem')
+      })
+      await act(async () => {
+        panel.querySelector('[data-testid="bundle-export-submit-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(exportSpy).toHaveBeenCalledTimes(1)
+      expect(readTracesSpy.mock.calls.length).toBe(callsBeforeExport)
+
+      await act(async () => {
+        panel.querySelector('[data-testid="maintenance-traces-disclosure"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(readTracesSpy.mock.calls.length).toBe(callsBeforeExport + 1)
     })
   })
 
@@ -8965,9 +10382,9 @@ describe('UX-7.4 — ModelsSection & ModelCatalogPickerModal', () => {
       act(() => {
         root.render(createElement(MemoryDefaultsSection, { adapter, t: tZh }))
       })
-      expect(container.textContent).toContain(tZh('settings.memory.core.organizerModel'))
-      expect(container.textContent).toContain(tZh('settings.memory.core.organizerModelDesc'))
-      expect(container.querySelector('[data-testid="settings-memory-organizer-legacy-split"]')).not.toBeNull()
+      // UX-7.7a unified auxiliary model solely under Settings -> Models; MemoryDefaultsSection no longer duplicates it
+      expect(container.querySelector('[data-testid="settings-memory-organizer-model"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-memory-organizer-legacy-split"]')).toBeNull()
     })
   })
 

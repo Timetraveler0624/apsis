@@ -22,6 +22,7 @@ export const DEFAULT_HF_ENDPOINT = 'https://huggingface.co'
 
 export const DEFAULT_MEMORY_EMBEDDING_CONFIG: MemoryEmbeddingConfig = Object.freeze({
   mode: 'local',
+  apiProvider: '',
   localModel: DEFAULT_LOCAL_EMBEDDING_MODEL,
   hfEndpoint: DEFAULT_HF_ENDPOINT,
   apiBaseUrl: 'https://api.openai.com/v1',
@@ -48,11 +49,20 @@ export function normalizeEmbeddingConfig(
   raw?: Partial<MemoryEmbeddingConfig> | null,
 ): MemoryEmbeddingConfig {
   const mode = raw?.mode ?? 'local'
+  const normalizedMode =
+    mode === 'local' || mode === 'openai_compatible' || mode === 'gemini' || mode === 'disabled'
+      ? mode
+      : 'local'
+  const rawApiProvider = raw?.apiProvider
+  const apiProvider: '' | 'openai_compatible' | 'gemini' =
+    normalizedMode === 'openai_compatible' || normalizedMode === 'gemini'
+      ? normalizedMode
+      : rawApiProvider === 'openai_compatible' || rawApiProvider === 'gemini'
+        ? rawApiProvider
+        : ''
   return {
-    mode:
-      mode === 'local' || mode === 'openai_compatible' || mode === 'gemini' || mode === 'disabled'
-        ? mode
-        : 'local',
+    mode: normalizedMode,
+    apiProvider,
     localModel: (raw?.localModel ?? '').trim() || DEFAULT_LOCAL_EMBEDDING_MODEL,
     hfEndpoint: ((raw?.hfEndpoint ?? '').trim() || DEFAULT_HF_ENDPOINT).replace(/\/+$/, ''),
     apiBaseUrl: ((raw?.apiBaseUrl ?? '').trim() || 'https://api.openai.com/v1').replace(/\/+$/, ''),
@@ -72,6 +82,38 @@ export function computeEmbeddingModelKey(cfg: MemoryEmbeddingConfig): string {
     case 'gemini':
       return `gemini:${cfg.apiModel || 'gemini-embedding-001'}`
   }
+}
+
+function isLoopbackEmbeddingEndpoint(apiBaseUrl: string): boolean {
+  try {
+    const host = new URL(apiBaseUrl).hostname.toLowerCase()
+    if (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '0.0.0.0'
+    ) {
+      return true
+    }
+    const ipv4 = host.match(/^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+    if (ipv4) {
+      return Number(ipv4[1]) <= 255 && Number(ipv4[2]) <= 255 && Number(ipv4[3]) <= 255
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+function isRemoteEmbeddingConfigured(cfg: MemoryEmbeddingConfig): boolean {
+  if (cfg.mode === 'gemini') {
+    return Boolean(cfg.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY)
+  }
+  if (cfg.mode === 'openai_compatible') {
+    if (cfg.apiKey || process.env.OPENAI_API_KEY) return true
+    return isLoopbackEmbeddingEndpoint(cfg.apiBaseUrl)
+  }
+  return false
 }
 
 export function l2NormalizeInPlace(vec: Float32Array): Float32Array {
@@ -453,6 +495,8 @@ export class WorkerEmbeddingEngine {
   private disposed = false
   private readonly nativeIdleWaiters: Array<() => void> = []
   private readonly backoffByKey = new Map<string, DownloadBackoffEntry>()
+  /** P2-02: Only tracks OpenAI-compatible endpoints verified to succeed WITHOUT an API key (e.g. LAN Ollama). */
+  private readonly verifiedKeylessOpenAiModelKeys = new Set<string>()
 
   constructor(
     private readonly modelsCacheRootDir: string,
@@ -586,10 +630,12 @@ export class WorkerEmbeddingEngine {
     }
 
     if (cfg.mode !== 'local') {
+      const verifiedKeyless =
+        cfg.mode === 'openai_compatible' && this.verifiedKeylessOpenAiModelKeys.has(modelKey)
       return {
         mode: cfg.mode,
         modelKey,
-        state: 'ready',
+        state: isRemoteEmbeddingConfigured(cfg) || verifiedKeyless ? 'ready' : 'idle',
         downloadedBytes: 0,
         totalBytes: 0,
       }
@@ -1008,6 +1054,11 @@ export class WorkerEmbeddingEngine {
       const vectors = sorted.map(item => l2NormalizeInPlace(Float32Array.from(item.embedding ?? [])))
       const dim = vectors[0]?.length ?? 0
       if (dim === 0) return null
+
+      if (!apiKey && !this.verifiedKeylessOpenAiModelKeys.has(modelKey)) {
+        this.verifiedKeylessOpenAiModelKeys.add(modelKey)
+        this.emitStatusChanged()
+      }
 
       const estTokens = texts.reduce((acc, s) => acc + Math.max(1, Math.ceil(s.length / 2.5)), 0)
       const promptTokens = Number(json.usage?.total_tokens ?? json.usage?.prompt_tokens ?? estTokens)

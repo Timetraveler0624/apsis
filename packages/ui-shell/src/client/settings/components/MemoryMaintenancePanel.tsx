@@ -19,6 +19,7 @@ import {
   extractAmbiguousBundleSlugs,
   isAmbiguousBundleAgentError,
 } from '../../memory-page/types.js'
+import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
 import {
   canPickLocalDirectory,
   pickLocalDirectory,
@@ -32,6 +33,8 @@ import {
   SettingsBanner,
   SettingsButton,
   SettingsCard,
+  SettingsCheckbox,
+  SettingsDisclosure,
   SettingsEmptyState,
   SettingsInput,
   SettingsProgressBar,
@@ -152,19 +155,17 @@ function formatTraceOutcomeLabel(raw: string, t: ShellTranslate): string {
 export interface MemoryMaintenancePanelProps {
   readonly memoryAdapter: SettingsMemorySectionAdapter
   readonly state: SettingsMemoryState
+  readonly effectiveEnabled?: boolean
   readonly t: ShellTranslate
 }
 
 export function MemoryMaintenancePanel({
   memoryAdapter,
   state,
+  effectiveEnabled,
   t,
 }: MemoryMaintenancePanelProps): ReactNode {
-  const { snapshot, formValues, agents } = state
-  const memoryEnabled = formValues.enabled
-  const autoDreamOnIdle = formValues.autoDreamOnIdle
-  const revision = snapshot?.revision ?? 0
-  const lastMemoryError = snapshot?.lastError ?? null
+  const { snapshot, agents } = state
 
   const partnerOptions = useMemo(() => {
     const out: Array<{ readonly agentId: string; readonly displayName: string }> = []
@@ -185,6 +186,15 @@ export function MemoryMaintenancePanel({
     }
     return out
   }, [agents, snapshot?.agents, snapshot?.defaultAgentId])
+
+  const partnerNameCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const p of partnerOptions) {
+      const name = p.displayName.trim() || p.agentId
+      counts.set(name, (counts.get(name) ?? 0) + 1)
+    }
+    return counts
+  }, [partnerOptions])
 
   const defaultPartnerId = useMemo(
     () =>
@@ -222,11 +232,18 @@ export function MemoryMaintenancePanel({
               data-testid="maintenance-partner-select"
               onChange={e => setSelectedAgentId(e.target.value)}
             >
-              {partnerOptions.map(p => (
-                <option key={p.agentId} value={p.agentId}>
-                  {p.displayName === p.agentId ? p.agentId : `${p.displayName} (${p.agentId})`}
-                </option>
-              ))}
+              {partnerOptions.map(p => {
+                const cleanName = p.displayName.trim() || p.agentId
+                const needsDisambiguation =
+                  (partnerNameCounts.get(cleanName) ?? 0) > 1 &&
+                  p.agentId !== 'default' &&
+                  cleanName !== p.agentId
+                return (
+                  <option key={p.agentId} value={p.agentId}>
+                    {needsDisambiguation ? `${cleanName} (${p.agentId})` : cleanName}
+                  </option>
+                )
+              })}
             </SettingsSelect>
           }
         />
@@ -236,6 +253,7 @@ export function MemoryMaintenancePanel({
         key={selectedAgentId}
         memoryAdapter={memoryAdapter}
         state={state}
+        effectiveEnabled={effectiveEnabled}
         selectedAgentId={selectedAgentId}
         selectedPartnerLabel={selectedPartnerLabel}
         t={t}
@@ -247,6 +265,7 @@ export function MemoryMaintenancePanel({
 interface PartnerMaintenanceBodyProps {
   readonly memoryAdapter: SettingsMemorySectionAdapter
   readonly state: SettingsMemoryState
+  readonly effectiveEnabled?: boolean
   readonly selectedAgentId: string
   readonly selectedPartnerLabel: string
   readonly t: ShellTranslate
@@ -255,13 +274,13 @@ interface PartnerMaintenanceBodyProps {
 function PartnerMaintenanceBody({
   memoryAdapter,
   state,
+  effectiveEnabled,
   selectedAgentId,
   selectedPartnerLabel,
   t,
 }: PartnerMaintenanceBodyProps): ReactNode {
   const { snapshot, formValues } = state
-  const memoryEnabled = formValues.enabled
-  const autoDreamOnIdle = formValues.autoDreamOnIdle
+  const memoryEnabled = effectiveEnabled ?? formValues.enabled
   const revision = snapshot?.revision ?? 0
   const lastMemoryError = snapshot?.lastError ?? null
   const agentView = snapshot?.agents?.[selectedAgentId]
@@ -300,23 +319,31 @@ function PartnerMaintenanceBody({
   const [importNotice, setImportNotice] = useState<NoticeState | null>(null)
   const [replaceModalOpen, setReplaceModalOpen] = useState(false)
 
-  // 4. Conflicts & Forgotten Records (formerly Tombstones)
+  // 4. Conflicts & Forgotten Records (formerly Tombstones, lazy-loaded on expand)
   const [conflictDrawerPath, setConflictDrawerPath] = useState<string | null>(null)
   const [conflictFileContent, setConflictFileContent] =
     useState<ApsisMemoryFileReadResultLike | null>(null)
   const [conflictFileLoading, setConflictFileLoading] = useState(false)
   const [conflictFileError, setConflictFileError] = useState<string | null>(null)
+  const [forgottenOpen, setForgottenOpen] = useState(false)
+  const [forgottenLoadedOnce, setForgottenLoadedOnce] = useState(false)
   const [forgottenScope, setForgottenScope] = useState<'shared' | 'agent'>('shared')
+  const [forgottenEpoch, setForgottenEpoch] = useState(0)
   const [forgottenEntries, setForgottenEntries] = useState<
     readonly ApsisMemoryTombstoneEntryLike[]
   >([])
   const [forgottenTotal, setForgottenTotal] = useState(0)
+  const [forgottenResultScope, setForgottenResultScope] = useState<string | null>(null)
   const [forgottenLoading, setForgottenLoading] = useState(false)
   const [forgottenError, setForgottenError] = useState<string | null>(null)
 
-  // 5. Diagnostic Traces (sorted newest-first)
+  // 5. Diagnostic Traces (sorted newest-first, lazy-loaded on expand)
+  const [tracesOpen, setTracesOpen] = useState(false)
+  const [tracesLoadedOnce, setTracesLoadedOnce] = useState(false)
   const [traceFilter, setTraceFilter] = useState<TraceKindFilter>('all')
+  const [tracesEpoch, setTracesEpoch] = useState(0)
   const [traces, setTraces] = useState<readonly ApsisMemoryTraceEntryLike[]>([])
+  const [tracesResultScope, setTracesResultScope] = useState<string | null>(null)
   const [tracesLoading, setTracesLoading] = useState(false)
   const [tracesError, setTracesError] = useState<string | null>(null)
 
@@ -324,6 +351,8 @@ function PartnerMaintenanceBody({
   const histReqRef = useRef(0)
   const forgottenReqRef = useRef(0)
   const traceReqRef = useRef(0)
+  const forgottenLoadedKeyRef = useRef<string | null>(null)
+  const tracesLoadedKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -332,61 +361,122 @@ function PartnerMaintenanceBody({
     }
   }, [])
 
-  const loadForgottenRecords = useCallback(async () => {
-    if (!memoryAdapter.listTombstones) return
-    const reqId = ++forgottenReqRef.current
-    setForgottenLoading(true)
-    setForgottenError(null)
-    try {
-      const res = await memoryAdapter.listTombstones({
-        scope: forgottenScope,
-        ...(forgottenScope === 'agent' ? { agentId: selectedAgentId } : {}),
-        limit: TOMBSTONES_LIMIT,
-      })
-      if (!mountedRef.current || reqId !== forgottenReqRef.current) return
-      setForgottenEntries(res.entries)
-      setForgottenTotal(res.total)
-    } catch (err) {
-      if (!mountedRef.current || reqId !== forgottenReqRef.current) return
-      setForgottenError(formatErrorMessage(err))
-    } finally {
-      if (mountedRef.current && reqId === forgottenReqRef.current) {
-        setForgottenLoading(false)
-      }
-    }
-  }, [forgottenScope, memoryAdapter, selectedAgentId])
+  const handleToggleForgotten = useCallback((nextOpen: boolean): void => {
+    setForgottenOpen(nextOpen)
+  }, [])
 
-  const loadTraces = useCallback(async () => {
-    if (!memoryAdapter.readDiagnosticTraces) return
-    const reqId = ++traceReqRef.current
-    setTracesLoading(true)
-    setTracesError(null)
-    try {
-      const list = await memoryAdapter.readDiagnosticTraces({
-        agentId: selectedAgentId,
-        ...(traceFilter === 'all' ? {} : { kind: traceFilter }),
-        limit: TRACES_LIMIT,
-      })
-      if (!mountedRef.current || reqId !== traceReqRef.current) return
-      // Display newest traces first (readRecent returns chronological oldest -> newest).
-      setTraces([...list].reverse())
-    } catch (err) {
-      if (!mountedRef.current || reqId !== traceReqRef.current) return
-      setTracesError(formatErrorMessage(err))
-    } finally {
-      if (mountedRef.current && reqId === traceReqRef.current) {
-        setTracesLoading(false)
+  const handleToggleTraces = useCallback((nextOpen: boolean): void => {
+    setTracesOpen(nextOpen)
+  }, [])
+
+  const currentForgottenScope = `${selectedAgentId}:${forgottenScope}`
+  const currentTracesScope = `${selectedAgentId}:${traceFilter}`
+  const forgottenFetchKey = `${currentForgottenScope}:${String(revision)}:${String(forgottenEpoch)}`
+  const tracesFetchKey = `${currentTracesScope}:${String(revision)}:${String(tracesEpoch)}`
+
+  const loadForgottenRecords = useCallback(
+    async (fetchKey: string, resultScope: string) => {
+      if (!memoryAdapter.listTombstones) return
+      const reqId = ++forgottenReqRef.current
+      setForgottenLoading(true)
+      setForgottenError(null)
+      try {
+        const res = await memoryAdapter.listTombstones({
+          scope: forgottenScope,
+          ...(forgottenScope === 'agent' ? { agentId: selectedAgentId } : {}),
+          limit: TOMBSTONES_LIMIT,
+        })
+        if (!mountedRef.current || reqId !== forgottenReqRef.current) return
+        forgottenLoadedKeyRef.current = fetchKey
+        setForgottenEntries(res.entries)
+        setForgottenTotal(res.total)
+        setForgottenResultScope(resultScope)
+        setForgottenLoadedOnce(true)
+      } catch (err) {
+        if (!mountedRef.current || reqId !== forgottenReqRef.current) return
+        if (forgottenLoadedKeyRef.current === fetchKey) {
+          forgottenLoadedKeyRef.current = null
+        }
+        setForgottenError(formatErrorMessage(err))
+      } finally {
+        if (mountedRef.current && reqId === forgottenReqRef.current) {
+          setForgottenLoading(false)
+        }
       }
-    }
-  }, [memoryAdapter, selectedAgentId, traceFilter])
+    },
+    [forgottenScope, memoryAdapter, selectedAgentId],
+  )
+
+  const loadTraces = useCallback(
+    async (fetchKey: string, resultScope: string) => {
+      if (!memoryAdapter.readDiagnosticTraces) return
+      const reqId = ++traceReqRef.current
+      setTracesLoading(true)
+      setTracesError(null)
+      try {
+        const list = await memoryAdapter.readDiagnosticTraces({
+          agentId: selectedAgentId,
+          ...(traceFilter === 'all' ? {} : { kind: traceFilter }),
+          limit: TRACES_LIMIT,
+        })
+        if (!mountedRef.current || reqId !== traceReqRef.current) return
+        // Display newest traces first (readRecent returns chronological oldest -> newest).
+        tracesLoadedKeyRef.current = fetchKey
+        setTraces([...list].reverse())
+        setTracesResultScope(resultScope)
+        setTracesLoadedOnce(true)
+      } catch (err) {
+        if (!mountedRef.current || reqId !== traceReqRef.current) return
+        if (tracesLoadedKeyRef.current === fetchKey) {
+          tracesLoadedKeyRef.current = null
+        }
+        setTracesError(formatErrorMessage(err))
+      } finally {
+        if (mountedRef.current && reqId === traceReqRef.current) {
+          setTracesLoading(false)
+        }
+      }
+    },
+    [memoryAdapter, selectedAgentId, traceFilter],
+  )
 
   useEffect(() => {
-    void loadForgottenRecords()
-  }, [loadForgottenRecords, revision])
+    if (!forgottenOpen) {
+      forgottenReqRef.current += 1
+      setForgottenLoading(false)
+      return
+    }
+    if (forgottenLoadedKeyRef.current === forgottenFetchKey) {
+      // P2-04: Invalidate any in-flight request from another scope (A -> B -> A) before honoring cache hit.
+      forgottenReqRef.current += 1
+      setForgottenLoading(false)
+      setForgottenError(null)
+      return
+    }
+    void loadForgottenRecords(forgottenFetchKey, currentForgottenScope)
+  }, [forgottenOpen, forgottenFetchKey, currentForgottenScope, loadForgottenRecords])
 
   useEffect(() => {
-    void loadTraces()
-  }, [loadTraces, revision])
+    if (!tracesOpen) {
+      traceReqRef.current += 1
+      setTracesLoading(false)
+      return
+    }
+    if (tracesLoadedKeyRef.current === tracesFetchKey) {
+      // P2-04: Invalidate any in-flight request from another filter (A -> B -> A) before honoring cache hit.
+      traceReqRef.current += 1
+      setTracesLoading(false)
+      setTracesError(null)
+      return
+    }
+    void loadTraces(tracesFetchKey, currentTracesScope)
+  }, [tracesOpen, tracesFetchKey, currentTracesScope, loadTraces])
+
+  const visibleForgottenEntries =
+    forgottenResultScope === currentForgottenScope ? forgottenEntries : []
+  const visibleForgottenTotal =
+    forgottenResultScope === currentForgottenScope ? forgottenTotal : 0
+  const visibleTraces = tracesResultScope === currentTracesScope ? traces : []
 
   // Load conflict file content when drawer opens
   useEffect(() => {
@@ -430,8 +520,8 @@ function PartnerMaintenanceBody({
     setRunNotice(null)
     try {
       const rawRes = await memoryAdapter.runDreaming(selectedAgentId)
-      await loadTraces()
       if (!mountedRef.current) return
+      setTracesEpoch(prev => prev + 1)
       const rec =
         rawRes && typeof rawRes === 'object' ? (rawRes as Record<string, unknown>) : null
       const num = (key: string): number => (typeof rec?.[key] === 'number' ? (rec[key] as number) : 0)
@@ -612,11 +702,12 @@ function PartnerMaintenanceBody({
       }
 
       setConsolidateNotice(nextNotice)
+      setTracesEpoch(prev => prev + 1)
       const retain = remainingTotal > 0 || stoppedByBudget || failedCount > 0 ? new Set(allSelected) : undefined
-      await Promise.all([
-        handleScanHistorical(false, { keepNotice: true, ...(retain ? { retainSelectionIds: retain } : {}) }),
-        loadTraces(),
-      ])
+      await handleScanHistorical(false, {
+        keepNotice: true,
+        ...(retain ? { retainSelectionIds: retain } : {}),
+      })
     } catch (err) {
       if (mountedRef.current) setHistError(formatErrorMessage(err))
     } finally {
@@ -678,6 +769,7 @@ function PartnerMaintenanceBody({
         overwrite: exportOverwrite,
       })
       if (!mountedRef.current) return
+      setTracesEpoch(prev => prev + 1)
       setExportNotice({
         tone: 'success',
         message: t('memoryPage.bundle.exportSuccess', {
@@ -732,7 +824,8 @@ function PartnerMaintenanceBody({
               count: res.importedFiles.length,
             }),
       })
-      await Promise.all([loadForgottenRecords(), loadTraces()])
+      setForgottenEpoch(prev => prev + 1)
+      setTracesEpoch(prev => prev + 1)
     } catch (err) {
       if (!mountedRef.current) return
       setReplaceModalOpen(false)
@@ -823,7 +916,7 @@ function PartnerMaintenanceBody({
         actions={
           <SettingsButton
             size="sm"
-            variant="primary"
+            variant="default"
             disabled={!memoryEnabled || runBusy || dreamingState === 'running' || !memoryAdapter.runDreaming}
             data-testid="maintenance-run-dreaming-btn"
             onClick={() => void handleRunDreamingNow()}
@@ -853,13 +946,11 @@ function PartnerMaintenanceBody({
                 : t('memoryPage.dreaming.status.idle')}
           </SettingsBadge>
 
-          <SettingsBadge tone={memoryEnabled && autoDreamOnIdle ? 'success' : 'neutral'}>
-            {!memoryEnabled
-              ? t('settings.memory.maintenance.autoIdlePausedByMaster')
-              : autoDreamOnIdle
-                ? t('memoryPage.dreaming.status.autoIdleOn')
-                : t('memoryPage.dreaming.status.autoIdleOff')}
-          </SettingsBadge>
+          {!memoryEnabled && (
+            <SettingsBadge tone="neutral">
+              {t('settings.memory.maintenance.autoIdlePausedByMaster')}
+            </SettingsBadge>
+          )}
 
           <span className={css.metaMuted} data-testid="maintenance-last-completed">
             {dreaming?.lastCompletedAt
@@ -934,7 +1025,7 @@ function PartnerMaintenanceBody({
               <div className={css.inlineActions}>
                 <SettingsButton
                   size="sm"
-                  variant="ghost"
+                  variant="default"
                   onClick={() =>
                     setSelectedSessionIds(prev =>
                       prev.size === histItems.length
@@ -949,7 +1040,7 @@ function PartnerMaintenanceBody({
                 </SettingsButton>
                 <SettingsButton
                   size="sm"
-                  variant="primary"
+                  variant="default"
                   disabled={!memoryEnabled || consolidating || selectedSessionIds.size === 0}
                   data-testid="maintenance-consolidate-btn"
                   onClick={() => void handleConsolidateSelected()}
@@ -979,21 +1070,23 @@ function PartnerMaintenanceBody({
             {histItems.map(item => {
               const checked = selectedSessionIds.has(item.sessionId)
               return (
-                <label key={item.sessionId} className={css.sessionRow}>
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    disabled={consolidating}
-                    onChange={() =>
-                      setSelectedSessionIds(prev => {
-                        const next = new Set(prev)
-                        if (next.has(item.sessionId)) next.delete(item.sessionId)
-                        else next.add(item.sessionId)
-                        return next
-                      })
-                    }
-                  />
-                  <span className={css.sessionTitle}>{item.title || item.sessionId}</span>
+                <div key={item.sessionId} className={css.sessionRow}>
+                  <div className={css.sessionCheckWrap}>
+                    <SettingsCheckbox
+                      checked={checked}
+                      disabled={consolidating}
+                      label={item.title || item.sessionId}
+                      data-testid={`maintenance-historical-session-${item.sessionId}`}
+                      onChange={() =>
+                        setSelectedSessionIds(prev => {
+                          const next = new Set(prev)
+                          if (next.has(item.sessionId)) next.delete(item.sessionId)
+                          else next.add(item.sessionId)
+                          return next
+                        })
+                      }
+                    />
+                  </div>
                   <span className={css.metaMuted}>
                     {t('memoryPage.dreaming.historical.turnCount', { count: item.turnCount })}
                     {' · '}
@@ -1001,7 +1094,7 @@ function PartnerMaintenanceBody({
                       tokens: formatCompactNumber(item.estimatedInputTokens),
                     })}
                   </span>
-                </label>
+                </div>
               )
             })}
             {histHasMore && (
@@ -1023,218 +1116,258 @@ function PartnerMaintenanceBody({
       {/* 3. Memory Bundle Export / Import */}
       <SettingsCard
         title={t('settings.memory.maintenance.bundleTitle')}
-        description={t('memoryPage.bundle.subtitle')}
+        actions={
+          <FieldHelpTip
+            text={t('memoryPage.bundle.subtitle')}
+            data-testid="bundle-card-help-tip"
+          />
+        }
         data-testid="maintenance-bundle-card"
       >
-        {/* Export */}
-        <div className={css.subSection}>
-          <h4 className={css.subHeading}>{t('memoryPage.bundle.exportSection')}</h4>
-          <SettingsRow
-            label={t('memoryPage.bundle.dirLabel')}
-            description={!canPickDir ? t('memoryPage.bundle.browseHint') : undefined}
-            htmlFor={exportDirId}
-            stacked
-            control={
-              <div className={css.pathRow}>
-                <SettingsInput
-                  id={exportDirId}
-                  mono
-                  disabled={exportBusy}
-                  value={exportDir}
-                  placeholder={
-                    canPickDir
-                      ? t('memoryPage.bundle.dirPlaceholder')
-                      : t('memoryPage.bundle.dirPlaceholderManual')
-                  }
-                  className={css.flexInput}
-                  data-testid="bundle-export-dir-input"
-                  onChange={e => {
-                    setExportDir(e.target.value)
-                    if (exportNotice) setExportNotice(null)
-                  }}
+        <div className={css.bundleStack}>
+          {/* Export */}
+          <div className={css.bundleSubCard}>
+            <div className={css.bundleSubCardHeader}>
+              <div className={css.subHeadingRow}>
+                <h4 className={css.subHeading}>{t('memoryPage.bundle.exportSection')}</h4>
+                <FieldHelpTip
+                  text={t('settings.memory.maintenance.bundleExportTip')}
+                  data-testid="bundle-export-help-tip"
                 />
-                {canPickDir && (
-                  <SettingsButton
-                    size="sm"
-                    variant="default"
-                    disabled={exportBusy}
-                    data-testid="bundle-export-browse-btn"
-                    onClick={() => void handlePickDir('export')}
-                  >
-                    {t('memoryPage.bundle.browseBtn')}
-                  </SettingsButton>
-                )}
               </div>
-            }
-          />
-          <label className={css.checkboxRow}>
-            <input
-              type="checkbox"
-              checked={exportOverwrite}
-              disabled={exportBusy}
-              data-testid="bundle-export-overwrite-checkbox"
-              onChange={e => setExportOverwrite(e.target.checked)}
-            />
-            <span>{t('memoryPage.bundle.overwriteLabel')}</span>
-          </label>
-          {exportNotice && (
-            <SettingsBanner tone={exportNotice.tone} data-testid="bundle-export-notice">
-              {exportNotice.message}
-            </SettingsBanner>
-          )}
-          <div className={css.rightActions}>
-            <SettingsButton
-              size="sm"
-              variant="default"
-              disabled={exportBusy || !exportDir.trim() || !memoryAdapter.exportBundle}
-              data-testid="bundle-export-submit-btn"
-              onClick={() => void handleExportBundle()}
-            >
-              {exportBusy ? t('memoryPage.bundle.exporting') : t('memoryPage.bundle.exportBtn')}
-            </SettingsButton>
-          </div>
-        </div>
-
-        {/* Import */}
-        <div className={css.subSection}>
-          <h4 className={css.subHeading}>{t('memoryPage.bundle.importSection')}</h4>
-          {!memoryEnabled && (
-            <SettingsBanner tone="warn" data-testid="bundle-import-disabled-notice">
-              {t('memoryPage.bundle.disabledNotice')}
-            </SettingsBanner>
-          )}
-          <SettingsRow
-            label={t('memoryPage.bundle.sourceDirLabel')}
-            description={!canPickDir ? t('memoryPage.bundle.browseHint') : undefined}
-            htmlFor={importDirId}
-            stacked
-            control={
-              <div className={css.pathRow}>
-                <SettingsInput
-                  id={importDirId}
-                  mono
-                  disabled={!memoryEnabled || importBusy}
-                  value={importDir}
-                  placeholder={
-                    canPickDir
-                      ? t('memoryPage.bundle.sourceDirPlaceholder')
-                      : t('memoryPage.bundle.sourceDirPlaceholderManual')
-                  }
-                  className={css.flexInput}
-                  data-testid="bundle-import-dir-input"
-                  onChange={e => {
-                    setImportDir(e.target.value)
-                    setAmbiguousSlugs([])
-                    setImportSourceAgentId('')
-                    setImportNotice(null)
-                  }}
-                />
-                {canPickDir && (
-                  <SettingsButton
-                    size="sm"
-                    variant="default"
-                    disabled={!memoryEnabled || importBusy}
-                    data-testid="bundle-import-browse-btn"
-                    onClick={() => void handlePickDir('import')}
-                  >
-                    {t('memoryPage.bundle.browseBtn')}
-                  </SettingsButton>
-                )}
-              </div>
-            }
-          />
-          <SettingsRow
-            label={t('memoryPage.bundle.modeLabel')}
-            description={
-              importMode === 'replace'
-                ? t('memoryPage.bundle.modeReplaceHint')
-                : t('memoryPage.bundle.modeMergeHint')
-            }
-            control={
-              <SettingsSegment<'merge' | 'replace'>
-                compact
-                disabled={!memoryEnabled || importBusy}
-                value={importMode}
-                ariaLabel={t('memoryPage.bundle.modeLabel')}
-                options={[
-                  { value: 'merge', label: t('memoryPage.bundle.modeMerge') },
-                  { value: 'replace', label: t('memoryPage.bundle.modeReplace') },
-                ]}
-                onChange={next => setImportMode(next)}
-              />
-            }
-          />
-          <label className={css.checkboxRow}>
-            <input
-              type="checkbox"
-              checked={importIncludeShared}
-              disabled={!memoryEnabled || importBusy}
-              data-testid="bundle-import-include-shared-checkbox"
-              onChange={e => setImportIncludeShared(e.target.checked)}
-            />
-            <span>{t('memoryPage.bundle.includeSharedLabel')}</span>
-          </label>
-          {(ambiguousSlugs.length > 0 || importSourceAgentId.trim().length > 0) && (
+            </div>
             <SettingsRow
-              label={t('memoryPage.bundle.sourceSlugLabel')}
-              htmlFor={importSourceId}
+              label={t('memoryPage.bundle.dirLabel')}
+              description={!canPickDir ? t('memoryPage.bundle.browseHint') : undefined}
+              htmlFor={exportDirId}
               stacked
               control={
-                ambiguousSlugs.length > 0 ? (
-                  <SettingsSelect
-                    id={importSourceId}
-                    disabled={!memoryEnabled || importBusy}
-                    value={importSourceAgentId}
-                    data-testid="bundle-import-source-slug-select"
-                    onChange={e => setImportSourceAgentId(e.target.value)}
-                  >
-                    {ambiguousSlugs.map(slug => (
-                      <option key={slug} value={slug}>
-                        {slug}
-                      </option>
-                    ))}
-                  </SettingsSelect>
-                ) : (
+                <div className={css.pathRow}>
                   <SettingsInput
-                    id={importSourceId}
+                    id={exportDirId}
                     mono
-                    disabled={!memoryEnabled || importBusy}
-                    value={importSourceAgentId}
-                    placeholder={t('memoryPage.bundle.sourceSlugPlaceholder')}
-                    data-testid="bundle-import-source-slug-input"
-                    onChange={e => setImportSourceAgentId(e.target.value)}
+                    disabled={exportBusy}
+                    value={exportDir}
+                    placeholder={
+                      canPickDir
+                        ? t('memoryPage.bundle.dirPlaceholder')
+                        : t('memoryPage.bundle.dirPlaceholderManual')
+                    }
+                    className={css.flexInput}
+                    data-testid="bundle-export-dir-input"
+                    onChange={e => {
+                      setExportDir(e.target.value)
+                      if (exportNotice) setExportNotice(null)
+                    }}
                   />
-                )
+                  {canPickDir && (
+                    <SettingsButton
+                      size="sm"
+                      variant="default"
+                      disabled={exportBusy}
+                      data-testid="bundle-export-browse-btn"
+                      onClick={() => void handlePickDir('export')}
+                    >
+                      {t('memoryPage.bundle.browseBtn')}
+                    </SettingsButton>
+                  )}
+                </div>
               }
             />
-          )}
-          {importNotice && (
-            <SettingsBanner tone={importNotice.tone} data-testid="bundle-import-notice">
-              {importNotice.message}
-            </SettingsBanner>
-          )}
-          <div className={css.rightActions}>
-            <SettingsButton
-              size="sm"
-              variant={importMode === 'replace' ? 'danger' : 'primary'}
-              disabled={!memoryEnabled || importBusy || !importDir.trim() || !memoryAdapter.importBundle}
-              data-testid="bundle-import-submit-btn"
-              onClick={handleRequestImportBundle}
-            >
-              {importBusy ? t('memoryPage.bundle.importing') : t('memoryPage.bundle.importBtn')}
-            </SettingsButton>
+            <SettingsCheckbox
+              checked={exportOverwrite}
+              disabled={exportBusy}
+              label={t('memoryPage.bundle.overwriteLabel')}
+              data-testid="bundle-export-overwrite-checkbox"
+              onChange={setExportOverwrite}
+            />
+            {exportNotice && (
+              <SettingsBanner tone={exportNotice.tone} data-testid="bundle-export-notice">
+                {exportNotice.message}
+              </SettingsBanner>
+            )}
+            <div className={css.rightActions}>
+              <SettingsButton
+                size="sm"
+                variant="default"
+                disabled={exportBusy || !exportDir.trim() || !memoryAdapter.exportBundle}
+                data-testid="bundle-export-submit-btn"
+                onClick={() => void handleExportBundle()}
+              >
+                {exportBusy ? t('memoryPage.bundle.exporting') : t('memoryPage.bundle.exportBtn')}
+              </SettingsButton>
+            </div>
+          </div>
+
+          {/* Import */}
+          <div className={css.bundleSubCard}>
+            <div className={css.bundleSubCardHeader}>
+              <div className={css.subHeadingRow}>
+                <h4 className={css.subHeading}>{t('memoryPage.bundle.importSection')}</h4>
+                <FieldHelpTip
+                  text={t('settings.memory.maintenance.bundleImportTip')}
+                  data-testid="bundle-import-help-tip"
+                />
+              </div>
+            </div>
+            {!memoryEnabled && (
+              <SettingsBanner tone="warn" data-testid="bundle-import-disabled-notice">
+                {t('memoryPage.bundle.disabledNotice')}
+              </SettingsBanner>
+            )}
+            <SettingsRow
+              label={t('memoryPage.bundle.sourceDirLabel')}
+              description={!canPickDir ? t('memoryPage.bundle.browseHint') : undefined}
+              htmlFor={importDirId}
+              stacked
+              control={
+                <div className={css.pathRow}>
+                  <SettingsInput
+                    id={importDirId}
+                    mono
+                    disabled={!memoryEnabled || importBusy}
+                    value={importDir}
+                    placeholder={
+                      canPickDir
+                        ? t('memoryPage.bundle.sourceDirPlaceholder')
+                        : t('memoryPage.bundle.sourceDirPlaceholderManual')
+                    }
+                    className={css.flexInput}
+                    data-testid="bundle-import-dir-input"
+                    onChange={e => {
+                      setImportDir(e.target.value)
+                      setAmbiguousSlugs([])
+                      setImportSourceAgentId('')
+                      setImportNotice(null)
+                    }}
+                  />
+                  {canPickDir && (
+                    <SettingsButton
+                      size="sm"
+                      variant="default"
+                      disabled={!memoryEnabled || importBusy}
+                      data-testid="bundle-import-browse-btn"
+                      onClick={() => void handlePickDir('import')}
+                    >
+                      {t('memoryPage.bundle.browseBtn')}
+                    </SettingsButton>
+                  )}
+                </div>
+              }
+            />
+            <SettingsRow
+              label={t('memoryPage.bundle.modeLabel')}
+              control={
+                <div className={css.controlWithTip}>
+                  <FieldHelpTip
+                    text={
+                      importMode === 'replace'
+                        ? t('memoryPage.bundle.modeReplaceHint')
+                        : t('memoryPage.bundle.modeMergeHint')
+                    }
+                    data-testid="bundle-import-mode-help-tip"
+                  />
+                  <SettingsSegment<'merge' | 'replace'>
+                    compact
+                    disabled={!memoryEnabled || importBusy}
+                    value={importMode}
+                    ariaLabel={t('memoryPage.bundle.modeLabel')}
+                    options={[
+                      { value: 'merge', label: t('memoryPage.bundle.modeMerge') },
+                      { value: 'replace', label: t('memoryPage.bundle.modeReplace') },
+                    ]}
+                    onChange={next => setImportMode(next)}
+                  />
+                </div>
+              }
+            />
+            <SettingsCheckbox
+              checked={importIncludeShared}
+              disabled={!memoryEnabled || importBusy}
+              label={t('memoryPage.bundle.includeSharedLabel')}
+              data-testid="bundle-import-include-shared-checkbox"
+              onChange={setImportIncludeShared}
+            />
+            {(ambiguousSlugs.length > 0 || importSourceAgentId.trim().length > 0) && (
+              <SettingsRow
+                label={t('memoryPage.bundle.sourceSlugLabel')}
+                htmlFor={importSourceId}
+                stacked
+                control={
+                  <div className={css.pathRow}>
+                    {ambiguousSlugs.length > 0 ? (
+                      <SettingsSelect
+                        id={importSourceId}
+                        disabled={!memoryEnabled || importBusy}
+                        value={importSourceAgentId}
+                        className={css.flexInput}
+                        data-testid="bundle-import-source-slug-select"
+                        onChange={e => setImportSourceAgentId(e.target.value)}
+                      >
+                        {ambiguousSlugs.map(slug => (
+                          <option key={slug} value={slug}>
+                            {slug}
+                          </option>
+                        ))}
+                      </SettingsSelect>
+                    ) : (
+                      <SettingsInput
+                        id={importSourceId}
+                        mono
+                        disabled={!memoryEnabled || importBusy}
+                        value={importSourceAgentId}
+                        placeholder={t('memoryPage.bundle.sourceSlugPlaceholder')}
+                        className={css.flexInput}
+                        data-testid="bundle-import-source-slug-input"
+                        onChange={e => setImportSourceAgentId(e.target.value)}
+                      />
+                    )}
+                    <FieldHelpTip
+                      text={t('memoryPage.bundle.ambiguousHint')}
+                      data-testid="bundle-import-slug-help-tip"
+                    />
+                  </div>
+                }
+              />
+            )}
+            {importNotice && (
+              <SettingsBanner tone={importNotice.tone} data-testid="bundle-import-notice">
+                {importNotice.message}
+              </SettingsBanner>
+            )}
+            <div className={css.rightActions}>
+              <SettingsButton
+                size="sm"
+                variant={importMode === 'replace' ? 'danger' : 'default'}
+                disabled={!memoryEnabled || importBusy || !importDir.trim() || !memoryAdapter.importBundle}
+                data-testid="bundle-import-submit-btn"
+                onClick={handleRequestImportBundle}
+              >
+                {importBusy ? t('memoryPage.bundle.importing') : t('memoryPage.bundle.importBtn')}
+              </SettingsButton>
+            </div>
           </div>
         </div>
       </SettingsCard>
 
-      {/* 4. Sync Conflicts */}
-      <SettingsCard
-        title={t('settings.memory.maintenance.conflictsTitle')}
-        data-testid="maintenance-conflicts-card"
-      >
-        {conflictFiles.length === 0 && duplicateEntries.length === 0 ? (
-          <SettingsEmptyState message={t('memoryPage.shared.conflictsEmpty')} />
-        ) : (
+      {/* 4. Sync Conflicts (P3-04: only assert healthy status once a runtime snapshot is present) */}
+      {snapshot !== null && conflictFiles.length === 0 && duplicateEntries.length === 0 ? (
+        <div
+          className={css.cleanStatusStrip}
+          data-testid="maintenance-conflicts-clean"
+        >
+          <SettingsBadge tone="success" dot>
+            {t('settings.memory.maintenance.conflictsHealthy')}
+          </SettingsBadge>
+          <span className={css.cleanStatusText}>
+            {t('settings.memory.maintenance.conflictsClean')}
+          </span>
+        </div>
+      ) : conflictFiles.length > 0 || duplicateEntries.length > 0 ? (
+        <SettingsCard
+          title={t('settings.memory.maintenance.conflictsTitle')}
+          data-testid="maintenance-conflicts-card"
+        >
           <div className={css.list}>
             {conflictFiles.length > 0 && (
               <>
@@ -1262,143 +1395,163 @@ function PartnerMaintenanceBody({
               </SettingsBanner>
             ))}
           </div>
-        )}
-      </SettingsCard>
+        </SettingsCard>
+      ) : null}
 
-      {/* 5. Forgotten Records (plain-language replacement for Tombstones) */}
-      <SettingsCard
-        title={t('memoryPage.shared.tombstonesTitle')}
-        description={t('memoryPage.shared.tombstonesDesc')}
-        data-testid="maintenance-forgotten-records-card"
-      >
-        <div className={css.toolbarRow}>
-          <SettingsSegment<'shared' | 'agent'>
-            compact
-            value={forgottenScope}
-            ariaLabel={t('memoryPage.shared.tombstonesTitle')}
-            options={[
-              { value: 'shared', label: t('memoryPage.shared.tombstonesScopeShared') },
-              {
-                value: 'agent',
-                label: t('settings.memory.maintenance.forgottenScopePartner', {
-                  partner: selectedPartnerLabel,
-                }),
-              },
-            ]}
-            onChange={next => setForgottenScope(next)}
-          />
-          <span className={css.metaMuted}>
-            {t('memoryPage.common.count', { count: forgottenTotal })}
-          </span>
-        </div>
-
-        {forgottenError && <SettingsBanner tone="danger">{forgottenError}</SettingsBanner>}
-
-        {forgottenLoading && forgottenEntries.length === 0 ? (
-          <SettingsEmptyState message={t('memoryPage.common.loading')} />
-        ) : forgottenEntries.length === 0 ? (
-          <SettingsEmptyState message={t('memoryPage.shared.tombstonesEmpty')} />
-        ) : (
-          <div className={css.list}>
-            {forgottenEntries.map(entry => (
-              <div key={entry.tombstoneId} className={css.recordRow}>
-                <div className={css.recordTop}>
-                  <code className={css.monoText}>{entry.itemId || entry.tombstoneId}</code>
-                  <span className={css.metaMuted}>{formatMemoryTimestamp(entry.createdAt)}</span>
-                </div>
-                {entry.reason && <p className={css.recordReason}>{entry.reason}</p>}
-                {entry.tokenFingerprint.length > 0 && (
-                  <div className={css.tokenList}>
-                    {entry.tokenFingerprint.slice(0, 8).map(tok => (
-                      <code key={tok} className={css.tokenChip}>
-                        {tok}
-                      </code>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </SettingsCard>
-
-      {/* 6. Runtime Logs (Diagnostic Traces, newest-first) */}
-      <SettingsCard
-        title={t('settings.memory.maintenance.tracesTitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={tracesLoading || !memoryAdapter.readDiagnosticTraces}
-            data-testid="maintenance-traces-refresh"
-            onClick={() => void loadTraces()}
-          >
-            {t('memoryPage.common.refresh')}
-          </SettingsButton>
+      {/* 5. Forgotten Records (plain-language replacement for Tombstones, lazy-loaded on expand) */}
+      <SettingsDisclosure
+        label={t('memoryPage.shared.tombstonesTitle')}
+        open={forgottenOpen}
+        onToggle={handleToggleForgotten}
+        muted
+        badge={
+          <SettingsBadge tone="neutral">
+            {forgottenLoadedOnce && forgottenResultScope === currentForgottenScope
+              ? t('memoryPage.common.count', { count: visibleForgottenTotal })
+              : t('settings.memory.maintenance.expandToView')}
+          </SettingsBadge>
         }
-        data-testid="maintenance-traces-card"
+        data-testid="maintenance-forgotten-disclosure"
       >
-        <div className={css.toolbarRow}>
-          <SettingsSegment<TraceKindFilter>
-            compact
-            value={traceFilter}
-            ariaLabel={t('settings.memory.maintenance.tracesTitle')}
-            options={[
-              { value: 'all', label: t('memoryPage.dreaming.traces.filterAll') },
-              { value: 'recall', label: t('memoryPage.dreaming.traces.kind.recall') },
-              { value: 'dreaming', label: t('memoryPage.dreaming.traces.kind.dreaming') },
-              { value: 'governance', label: t('memoryPage.dreaming.traces.kind.governance') },
-              { value: 'error', label: t('memoryPage.dreaming.traces.kind.error') },
-            ]}
-            onChange={next => setTraceFilter(next)}
-          />
-        </div>
-
-        {tracesError && <SettingsBanner tone="danger">{tracesError}</SettingsBanner>}
-
-        {tracesLoading && traces.length === 0 ? (
-          <SettingsEmptyState message={t('memoryPage.common.loading')} />
-        ) : traces.length === 0 ? (
-          <SettingsEmptyState message={t('memoryPage.dreaming.traces.empty')} />
-        ) : (
-          <div className={css.list} data-testid="maintenance-traces-list">
-            {traces.map((trace, idx) => (
-              <div
-                key={`${trace.ts}-${trace.action ?? trace.kind}-${String(idx)}`}
-                className={css.recordRow}
-                data-testid={`maintenance-trace-row-${String(idx)}`}
-              >
-                <div className={css.recordTop}>
-                  <div className={css.inlineActions}>
-                    <SettingsBadge tone={trace.kind === 'error' ? 'danger' : 'neutral'}>
-                      {t(traceKindLabelKey(trace.kind))}
-                    </SettingsBadge>
-                    {trace.action && (
-                      <span className={css.metaMuted} title={trace.action}>
-                        {formatTraceActionLabel(trace.action, t)}
-                      </span>
-                    )}
-                    {trace.outcome && (
-                      <span className={css.metaMuted} title={trace.outcome}>
-                        {formatTraceOutcomeLabel(trace.outcome, t)}
-                      </span>
-                    )}
-                  </div>
-                  <div className={css.inlineActions}>
-                    {typeof trace.elapsedMs === 'number' && (
-                      <span className={css.metaMuted}>
-                        {t('memoryPage.dreaming.traces.elapsed', { ms: trace.elapsedMs })}
-                      </span>
-                    )}
-                    <span className={css.metaMuted}>{formatMemoryTimestamp(trace.ts)}</span>
-                  </div>
-                </div>
-                {trace.queryPreview && <p className={css.recordReason}>{trace.queryPreview}</p>}
-              </div>
-            ))}
+        <div className={css.disclosureCardBody} data-testid="maintenance-forgotten-records-card">
+          <p className={css.metaMuted}>{t('memoryPage.shared.tombstonesDesc')}</p>
+          <div className={css.toolbarRow}>
+            <SettingsSegment<'shared' | 'agent'>
+              compact
+              value={forgottenScope}
+              ariaLabel={t('memoryPage.shared.tombstonesTitle')}
+              options={[
+                { value: 'shared', label: t('memoryPage.shared.tombstonesScopeShared') },
+                {
+                  value: 'agent',
+                  label: t('settings.memory.maintenance.forgottenScopePartner', {
+                    partner: selectedPartnerLabel,
+                  }),
+                },
+              ]}
+              onChange={next => setForgottenScope(next)}
+            />
+            <span className={css.metaMuted}>
+              {t('memoryPage.common.count', { count: visibleForgottenTotal })}
+            </span>
           </div>
-        )}
-      </SettingsCard>
+
+          {forgottenError && <SettingsBanner tone="danger">{forgottenError}</SettingsBanner>}
+
+          {forgottenLoading && visibleForgottenEntries.length === 0 ? (
+            <SettingsEmptyState message={t('memoryPage.common.loading')} />
+          ) : visibleForgottenEntries.length === 0 ? (
+            <SettingsEmptyState message={t('memoryPage.shared.tombstonesEmpty')} />
+          ) : (
+            <div className={css.list} data-testid="maintenance-forgotten-list">
+              {visibleForgottenEntries.map(entry => {
+                const reasonText =
+                  entry.reason?.trim() || t('settings.memory.maintenance.forgottenFallbackReason')
+                return (
+                  <div
+                    key={entry.tombstoneId}
+                    className={css.recordRow}
+                    data-testid="maintenance-forgotten-row"
+                  >
+                    <div className={css.recordTop}>
+                      <span className={css.recordPrimary}>{reasonText}</span>
+                      <span className={css.metaMuted}>{formatMemoryTimestamp(entry.createdAt)}</span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </SettingsDisclosure>
+
+      {/* 6. Runtime Logs (Diagnostic Traces, newest-first, lazy-loaded on expand) */}
+      <SettingsDisclosure
+        label={t('settings.memory.maintenance.tracesTitle')}
+        open={tracesOpen}
+        onToggle={handleToggleTraces}
+        muted
+        badge={
+          <SettingsBadge tone="neutral">
+            {tracesLoadedOnce && tracesResultScope === currentTracesScope
+              ? t('memoryPage.common.count', { count: visibleTraces.length })
+              : t('settings.memory.maintenance.expandToView')}
+          </SettingsBadge>
+        }
+        data-testid="maintenance-traces-disclosure"
+      >
+        <div className={css.disclosureCardBody} data-testid="maintenance-traces-card">
+          <div className={css.toolbarRow}>
+            <SettingsSegment<TraceKindFilter>
+              compact
+              value={traceFilter}
+              ariaLabel={t('settings.memory.maintenance.tracesTitle')}
+              options={[
+                { value: 'all', label: t('memoryPage.dreaming.traces.filterAll') },
+                { value: 'recall', label: t('memoryPage.dreaming.traces.kind.recall') },
+                { value: 'dreaming', label: t('memoryPage.dreaming.traces.kind.dreaming') },
+                { value: 'governance', label: t('memoryPage.dreaming.traces.kind.governance') },
+                { value: 'error', label: t('memoryPage.dreaming.traces.kind.error') },
+              ]}
+              onChange={next => setTraceFilter(next)}
+            />
+            <SettingsButton
+              size="sm"
+              variant="default"
+              disabled={tracesLoading || !memoryAdapter.readDiagnosticTraces}
+              data-testid="maintenance-traces-refresh"
+              onClick={() => setTracesEpoch(prev => prev + 1)}
+            >
+              {t('memoryPage.common.refresh')}
+            </SettingsButton>
+          </div>
+
+          {tracesError && <SettingsBanner tone="danger">{tracesError}</SettingsBanner>}
+
+          {tracesLoading && visibleTraces.length === 0 ? (
+            <SettingsEmptyState message={t('memoryPage.common.loading')} />
+          ) : visibleTraces.length === 0 ? (
+            <SettingsEmptyState message={t('memoryPage.dreaming.traces.empty')} />
+          ) : (
+            <div className={css.list} data-testid="maintenance-traces-list">
+              {visibleTraces.map((trace, idx) => (
+                <div
+                  key={`${trace.ts}-${trace.action ?? trace.kind}-${String(idx)}`}
+                  className={css.recordRow}
+                  data-testid={`maintenance-trace-row-${String(idx)}`}
+                >
+                  <div className={css.recordTop}>
+                    <div className={css.inlineActions}>
+                      <SettingsBadge tone={trace.kind === 'error' ? 'danger' : 'neutral'}>
+                        {t(traceKindLabelKey(trace.kind))}
+                      </SettingsBadge>
+                      {trace.action && (
+                        <span className={css.metaMuted} title={trace.action}>
+                          {formatTraceActionLabel(trace.action, t)}
+                        </span>
+                      )}
+                      {trace.outcome && (
+                        <span className={css.metaMuted} title={trace.outcome}>
+                          {formatTraceOutcomeLabel(trace.outcome, t)}
+                        </span>
+                      )}
+                    </div>
+                    <div className={css.inlineActions}>
+                      {typeof trace.elapsedMs === 'number' && (
+                        <span className={css.metaMuted}>
+                          {t('memoryPage.dreaming.traces.elapsed', { ms: trace.elapsedMs })}
+                        </span>
+                      )}
+                      <span className={css.metaMuted}>{formatMemoryTimestamp(trace.ts)}</span>
+                    </div>
+                  </div>
+                  {trace.queryPreview && <p className={css.recordReason}>{trace.queryPreview}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </SettingsDisclosure>
 
       {/* Replace-mode Bundle Import Confirmation Modal */}
       <MemoryConfirmModal

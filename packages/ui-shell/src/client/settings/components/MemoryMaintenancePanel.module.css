@@ -52,24 +52,54 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .subSection {
+  .bundleStack {
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-3);
     min-width: 0;
   }
 
-  .subSection + .subSection {
-    padding-top: var(--apsis-space-3);
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  .bundleSubCard {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    min-width: 0;
+  }
+
+  .bundleSubCardHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding-bottom: var(--apsis-space-2);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    min-width: 0;
+  }
+
+  .subHeadingRow {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    min-width: 0;
   }
 
   .subHeading {
     margin: 0;
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-semibold, var(--apsis-weight-medium));
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-strong);
+  }
+
+  .controlWithTip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
   }
 
   .pathRow {
@@ -85,17 +115,6 @@
     min-width: 0;
   }
 
-  .checkboxRow {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-dim);
-    cursor: pointer;
-    user-select: none;
-  }
-
   .list {
     display: flex;
     flex-direction: column;
@@ -108,7 +127,6 @@
     justify-content: space-between;
     gap: var(--apsis-space-2);
     padding: var(--apsis-space-2) 0;
-    cursor: pointer;
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text);
     min-width: 0;
@@ -118,12 +136,9 @@
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
-  .sessionTitle {
+  .sessionCheckWrap {
     flex: 1 1 auto;
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   .recordRow {
@@ -154,10 +169,13 @@
     flex-wrap: wrap;
   }
 
-  .monoText {
-    font-family: var(--apsis-font-mono);
+  .recordPrimary {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-strong);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text);
+    overflow-wrap: anywhere;
   }
 
   .monoPath {
@@ -174,21 +192,26 @@
     overflow-wrap: anywhere;
   }
 
-  .tokenList {
+  .cleanStatusStrip {
     display: flex;
     align-items: center;
-    gap: var(--apsis-space-1);
-    flex-wrap: wrap;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    min-width: 0;
   }
 
-  .tokenChip {
-    font-family: var(--apsis-font-mono);
+  .cleanStatusText {
+    flex: 1 1 auto;
+    min-width: 0;
     font-size: var(--apsis-type-xs);
-    padding: var(--apsis-code-pad);
-    border-radius: var(--apsis-radius-xs);
-    background: var(--apsis-code-fill);
+    line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
-    overflow-wrap: anywhere;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .conflictBtn {
@@ -222,6 +245,12 @@
     justify-content: center;
     padding-top: var(--apsis-space-2);
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .disclosureCardBody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
   }
 
   .drawerPre {

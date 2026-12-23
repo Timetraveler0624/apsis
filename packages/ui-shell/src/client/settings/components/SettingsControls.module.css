@@ -435,9 +435,9 @@
 
   .buttonDanger:disabled {
     opacity: 1;
-    background: color-mix(in srgb, var(--apsis-danger) 8%, var(--apsis-fill-1));
-    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-danger) 26%, var(--apsis-line-1));
-    color: color-mix(in srgb, var(--apsis-danger) 55%, var(--apsis-text-muted));
+    background: color-mix(in srgb, var(--apsis-danger) 11%, var(--apsis-fill-1));
+    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-danger) 38%, var(--apsis-line-1));
+    color: color-mix(in srgb, var(--apsis-danger) 74%, var(--apsis-text-secondary));
   }
 
   /* ── Warm champagne custom checkbox ── */
@@ -961,7 +961,28 @@
     gap: var(--apsis-chip-gap);
     align-self: flex-start;
     cursor: pointer;
-    transition: color var(--apsis-dur-fast) var(--apsis-ease-out);
+    transition:
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .disclosureMuted .disclosureTrigger {
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .disclosureMuted .disclosureTrigger:hover {
+    opacity: 1;
+  }
+
+  .disclosureLabel {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .disclosureBadge {
+    display: inline-flex;
+    align-items: center;
+    margin-left: var(--apsis-space-1);
   }
 
   .disclosureTrigger:hover {

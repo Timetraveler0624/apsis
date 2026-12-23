@@ -97,6 +97,8 @@ export interface MemoryEmbeddingConfig {
    * - `'disabled'`: Pure Chinese/multilingual FTS5 keyword mode.
    */
   readonly mode: EmbeddingProviderMode
+  /** Explicit persisted owner of `apiBaseUrl`/`apiModel`/`apiKey` across disabled/local pauses & restarts. */
+  readonly apiProvider?: '' | 'openai_compatible' | 'gemini'
   readonly localModel: string
   readonly hfEndpoint: string
   readonly apiBaseUrl: string

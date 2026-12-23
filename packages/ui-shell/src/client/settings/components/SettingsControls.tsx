@@ -910,6 +910,8 @@ export interface SettingsDisclosureProps {
   readonly defaultOpen?: boolean
   readonly open?: boolean
   readonly onToggle?: (nextOpen: boolean) => void
+  readonly muted?: boolean
+  readonly badge?: ReactNode
   readonly children: ReactNode
   readonly className?: string
   readonly 'data-testid'?: string
@@ -920,6 +922,8 @@ export function SettingsDisclosure({
   defaultOpen = false,
   open: controlledOpen,
   onToggle,
+  muted,
+  badge,
   children,
   className,
   'data-testid': testId,
@@ -936,7 +940,10 @@ export function SettingsDisclosure({
   }
 
   return (
-    <div className={cx(css.disclosure, className)} data-apsis-disclosure={testId}>
+    <div
+      className={cx(css.disclosure, muted && css.disclosureMuted, className)}
+      data-apsis-disclosure={testId}
+    >
       <button
         type="button"
         className={css.disclosureTrigger}
@@ -950,7 +957,8 @@ export function SettingsDisclosure({
         >
           ▸
         </span>
-        <span>{label}</span>
+        <span className={css.disclosureLabel}>{label}</span>
+        {badge && <span className={css.disclosureBadge}>{badge}</span>}
       </button>
       {isOpen && <div className={css.disclosureBody}>{children}</div>}
     </div>

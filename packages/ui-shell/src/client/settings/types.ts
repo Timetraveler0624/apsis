@@ -622,6 +622,7 @@ export type SettingsEmbeddingMode = 'local' | 'openai_compatible' | 'gemini' | '
 
 export interface SettingsMemoryEmbeddingConfig {
   readonly mode: SettingsEmbeddingMode
+  readonly apiProvider?: '' | 'openai_compatible' | 'gemini'
   readonly localModel: string
   readonly hfEndpoint: string
   readonly apiBaseUrl: string

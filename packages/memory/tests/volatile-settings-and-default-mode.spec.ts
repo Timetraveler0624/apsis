@@ -12,6 +12,10 @@ import {
 } from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  normalizeEmbeddingConfig,
+  WorkerEmbeddingEngine,
+} from '../src/embedding/index.js'
+import {
   loadGovernanceMeta,
   loadSessionLineageLedger,
   upsertSessionLineageEntry,
@@ -515,4 +519,128 @@ describe('@apsis-ai/memory Batch 4 volatile settings, defaultSessionMemoryMode &
       await ctx.fiber.dispose()
     }
   }, 20_000)
+
+  it('[UX-7.7a] reports remote embedding getRuntimeStatus as idle when credentials are missing on non-loopback endpoints, and ready when configured or loopback', async () => {
+    const root = makeTempDir('apsis-memory-embed-status-')
+    const engine = new WorkerEmbeddingEngine(join(root, 'models'))
+    const savedEnv = {
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+    }
+    delete process.env.OPENAI_API_KEY
+    delete process.env.GEMINI_API_KEY
+    delete process.env.GOOGLE_API_KEY
+    try {
+      expect(
+        engine.getRuntimeStatus(
+          normalizeEmbeddingConfig({ mode: 'gemini', apiModel: 'gemini-embedding-001', apiKey: '' }),
+        ).state,
+      ).toBe('idle')
+
+      expect(
+        engine.getRuntimeStatus(
+          normalizeEmbeddingConfig({
+            mode: 'openai_compatible',
+            apiBaseUrl: 'https://api.openai.com/v1',
+            apiModel: 'text-embedding-3-small',
+            apiKey: '',
+          }),
+        ).state,
+      ).toBe('idle')
+
+      expect(
+        engine.getRuntimeStatus(
+          normalizeEmbeddingConfig({
+            mode: 'openai_compatible',
+            apiBaseUrl: 'http://127.0.0.1:11434/v1',
+            apiModel: 'nomic-embed-text',
+            apiKey: '',
+          }),
+        ).state,
+      ).toBe('ready')
+
+      expect(
+        engine.getRuntimeStatus(
+          normalizeEmbeddingConfig({
+            mode: 'openai_compatible',
+            apiBaseUrl: 'http://127.0.0.2:11434/v1',
+            apiModel: 'nomic-embed-text',
+            apiKey: '',
+          }),
+        ).state,
+      ).toBe('ready')
+
+      expect(
+        engine.getRuntimeStatus(
+          normalizeEmbeddingConfig({
+            mode: 'gemini',
+            apiModel: 'gemini-embedding-001',
+            apiKey: 'AIza-test-key',
+          }),
+        ).state,
+      ).toBe('ready')
+
+      expect(
+        engine.getRuntimeStatus(
+          normalizeEmbeddingConfig({
+            mode: 'openai_compatible',
+            apiBaseUrl: 'https://api.openai.com/v1',
+            apiModel: 'text-embedding-3-small',
+            apiKey: 'sk-test-key',
+          }),
+        ).state,
+      ).toBe('ready')
+
+      // P3-03: Keyless LAN Ollama starts idle until a real embedding call succeeds, then becomes ready
+      const lanCfg = normalizeEmbeddingConfig({
+        mode: 'openai_compatible',
+        apiBaseUrl: 'http://192.168.1.50:11434/v1',
+        apiModel: 'nomic-embed-text',
+        apiKey: '',
+      })
+      expect(engine.getRuntimeStatus(lanCfg).state).toBe('idle')
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ data: [{ index: 0, embedding: [0.6, 0.8] }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      try {
+        await engine.embedBatch(['hello'], lanCfg)
+      } finally {
+        fetchSpy.mockRestore()
+      }
+      expect(engine.getRuntimeStatus(lanCfg).state).toBe('ready')
+
+      // R3 P2-02: Keyed Gemini success must NOT poison cache when switching back to keyless Gemini
+      const keyedGem = normalizeEmbeddingConfig({
+        mode: 'gemini',
+        apiModel: 'gemini-embedding-001',
+        apiKey: 'AIza-live-key',
+      })
+      const keylessGem = normalizeEmbeddingConfig({
+        mode: 'gemini',
+        apiModel: 'gemini-embedding-001',
+        apiKey: '',
+      })
+      const gemFetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ embeddings: [{ values: [0.6, 0.8] }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      try {
+        await engine.embedBatch(['hello'], keyedGem)
+      } finally {
+        gemFetchSpy.mockRestore()
+      }
+      expect(engine.getRuntimeStatus(keylessGem).state).toBe('idle')
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    }
+  })
 })

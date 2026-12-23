@@ -497,6 +497,10 @@ function mergeMemoryForm(
     },
     embedding: {
       mode: embMode,
+      apiProvider:
+        rawEmb.apiProvider === 'openai_compatible' || rawEmb.apiProvider === 'gemini'
+          ? rawEmb.apiProvider
+          : '',
       localModel:
         typeof rawEmb.localModel === 'string'
           ? rawEmb.localModel
@@ -617,6 +621,25 @@ function extractEmbeddingStatus(snapshot: ApsisMemorySnapshotLike | null) {
       ? snapshot.agents[preferredId]?.embeddingStatus
       : undefined
   const base = preferred ?? views[0]!.embeddingStatus!
+
+  // P2-05: During multi-partner model transitions, workers may report mixed (mode, modelKey) pairs.
+  // Withhold aggregated global coverage and ready badge until all hydrated partners converge.
+  const baseMode = base.mode
+  const baseModelKey = base.modelKey?.trim() ?? ''
+  const hasMixedModels = views.some(v => {
+    const emb = v.embeddingStatus!
+    return emb.mode !== baseMode || (emb.modelKey?.trim() ?? '') !== baseModelKey
+  })
+  if (hasMixedModels) {
+    return {
+      ...base,
+      state: base.state === 'disabled' ? ('disabled' as const) : ('idle' as const),
+      activeCount: 0,
+      vectorizedCount: 0,
+      coverageRatio: 0,
+      mixedModelKeys: true,
+    }
+  }
 
   const stateRank = (state: string): number => {
     switch (state) {
@@ -6042,20 +6065,69 @@ export function createMockSettingsAdapter(
         }))
       },
       async updateEmbeddingConfig(patch) {
-        memoryBox.update(prev => ({
-          ...prev,
-          formValues: {
-            ...prev.formValues,
-            embedding: { ...prev.formValues.embedding, ...patch },
-          },
-          embeddingStatus: prev.embeddingStatus
-            ? {
-                ...prev.embeddingStatus,
-                mode: patch.mode ?? prev.embeddingStatus.mode,
-                state: patch.mode === 'disabled' ? 'disabled' : prev.embeddingStatus.state,
+        memoryBox.update(prev => {
+          const nextEmb = { ...prev.formValues.embedding, ...patch }
+          const isLoopback = (() => {
+            try {
+              const host = new URL(nextEmb.apiBaseUrl).hostname.toLowerCase()
+              if (
+                host === 'localhost' ||
+                host === '::1' ||
+                host === '[::1]' ||
+                host === '0.0.0.0'
+              ) {
+                return true
               }
-            : prev.embeddingStatus,
-        }))
+              const ipv4 = host.match(/^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+              return Boolean(
+                ipv4 &&
+                  Number(ipv4[1]) <= 255 &&
+                  Number(ipv4[2]) <= 255 &&
+                  Number(ipv4[3]) <= 255,
+              )
+            } catch {
+              return false
+            }
+          })()
+          const nextModelKey =
+            nextEmb.mode === 'disabled'
+              ? ''
+              : nextEmb.mode === 'local'
+                ? `local:${nextEmb.localModel.trim() || 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'}`
+                : nextEmb.mode === 'gemini'
+                  ? `gemini:${nextEmb.apiModel.trim() || 'gemini-embedding-001'}`
+                  : `openai:${(nextEmb.apiBaseUrl.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '')}:${nextEmb.apiModel.trim() || 'text-embedding-3-small'}`
+          const nextState =
+            nextEmb.mode === 'disabled'
+              ? ('disabled' as const)
+              : nextEmb.mode === 'gemini'
+                ? nextEmb.apiKey.trim()
+                  ? ('ready' as const)
+                  : ('idle' as const)
+                : nextEmb.mode === 'openai_compatible'
+                  ? nextEmb.apiKey.trim() || isLoopback
+                    ? ('ready' as const)
+                    : ('idle' as const)
+                  : prev.embeddingStatus?.state === 'disabled' ||
+                      prev.embeddingStatus?.mode !== 'local'
+                    ? ('ready' as const)
+                    : (prev.embeddingStatus?.state ?? ('ready' as const))
+          return {
+            ...prev,
+            formValues: {
+              ...prev.formValues,
+              embedding: nextEmb,
+            },
+            embeddingStatus: prev.embeddingStatus
+              ? {
+                  ...prev.embeddingStatus,
+                  mode: nextEmb.mode,
+                  modelKey: nextModelKey,
+                  state: nextState,
+                }
+              : prev.embeddingStatus,
+          }
+        })
       },
       async updateCompactionThresholdRatio(ratio) {
         const clamped = clampCompactionThresholdRatio(ratio)

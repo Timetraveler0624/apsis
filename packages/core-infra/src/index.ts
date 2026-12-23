@@ -29,6 +29,7 @@ import {
 } from './scheduler.js'
 import {
   mountNativePathPickerRoute,
+  mountOpenLocalDirectoryRoute,
   type HostDirectoryPickerLike,
 } from './native-path-picker.js'
 import {
@@ -732,11 +733,18 @@ export function apply(ctx: Context, config: Config = {}): void {
         onInternalError: err => reportError('core-infra:pick-path', err),
       })
 
+      const disposeOpenDirectoryRoute = mountOpenLocalDirectoryRoute({
+        webServer: child.webServer,
+        rejectUnauthorized,
+        onInternalError: err => reportError('core-infra:open-directory', err),
+      })
+
       for (const [topic, producer] of externalTopics.entries()) {
         bridgeDisposers.set(topic, sseBridge.registerTopic(topic, producer))
       }
 
       return () => {
+        disposeOpenDirectoryRoute()
         disposeNativePickerRoute()
         disposeUiModeRoute()
         bridgeDisposers.clear()

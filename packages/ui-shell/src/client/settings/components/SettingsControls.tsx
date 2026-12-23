@@ -152,7 +152,7 @@ export interface SettingsCardProps {
   readonly title?: string
   readonly description?: string
   readonly actions?: ReactNode
-  readonly children: ReactNode
+  readonly children?: ReactNode
   readonly className?: string
   readonly 'data-testid'?: string
 }
@@ -176,7 +176,7 @@ export function SettingsCard({
           {actions && <div className={css.sectionActions}>{actions}</div>}
         </div>
       )}
-      <div className={css.cardBody}>{children}</div>
+      {children != null && <div className={css.cardBody}>{children}</div>}
     </section>
   )
 }

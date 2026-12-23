@@ -2,9 +2,12 @@ import { EventEmitter } from 'node:events'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  APSIS_CORE_OPEN_DIRECTORY_ENDPOINT,
   APSIS_CORE_PICK_PATH_ENDPOINT,
   buildWin32FileFilter,
   mountNativePathPickerRoute,
+  mountOpenLocalDirectoryRoute,
+  normalizeOpenDirectoryRequest,
   normalizePickLocalPathRequest,
   pickNativeLocalPath,
   type NativePathPickerCommandRunner,
@@ -224,6 +227,49 @@ describe('native-path-picker', () => {
       abortRes.res.emit('close')
       await abortPromise
       expect(abortedSignal?.aborted).toBe(true)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('validates open-directory paths fail-closed (blocks UNC, relative, non-existent) and enforces route auth', async () => {
+    expect(() => normalizeOpenDirectoryRequest({ path: '\\\\server\\share' })).toThrow(
+      /UNC|device/i,
+    )
+    expect(() => normalizeOpenDirectoryRequest({ path: 'relative/dir' })).toThrow(/absolute/i)
+    expect(() => normalizeOpenDirectoryRequest({ path: '~/.apsis/memory' })).not.toThrow()
+
+    let openHandler:
+      | ((req: IncomingMessage, res: ServerResponse) => void | Promise<void>)
+      | undefined
+    const dispose = mountOpenLocalDirectoryRoute({
+      webServer: {
+        register(route) {
+          expect(route.path).toBe(APSIS_CORE_OPEN_DIRECTORY_ENDPOINT)
+          openHandler = route.handler
+          return () => {}
+        },
+      },
+      rejectUnauthorized: req => (req.headers['content-type'] === 'unauth' ? 401 : undefined),
+    })
+
+    try {
+      const unauthRes = createMockRes()
+      await openHandler!(
+        createMockReq({ contentType: 'unauth', body: { path: '~/.apsis/memory' } }),
+        unauthRes.res,
+      )
+      expect(unauthRes.getStatus()).toBe(401)
+
+      const missingRes = createMockRes()
+      await openHandler!(
+        createMockReq({
+          body: { path: 'D:/__apsis_definitely_missing_dir_xyz_999999__' },
+        }),
+        missingRes.res,
+      )
+      expect(missingRes.getStatus()).toBe(404)
+      expect(missingRes.getJson().code).toBe('APSIS_DIR_NOT_FOUND')
     } finally {
       dispose()
     }

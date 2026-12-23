@@ -7,6 +7,12 @@ import type {
 } from '../settings/types.js'
 
 export const APSIS_CORE_PICK_PATH_ENDPOINT = '/api/apsis/core-infra/pick-path'
+export const APSIS_CORE_OPEN_DIRECTORY_ENDPOINT = '/api/apsis/core-infra/open-directory'
+
+export interface OpenLocalDirectoryResult {
+  readonly ok: boolean
+  readonly error?: string
+}
 
 function getDesktopBridge(): ApsisDesktopBridgeLike | undefined {
   return (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
@@ -106,4 +112,36 @@ export async function pickLocalDirectory(
     return await bridge.pickDirectory(options)
   }
   return await requestHostNativePicker({ kind: 'directory', ...options })
+}
+
+export async function openLocalDirectory(targetPath: string): Promise<OpenLocalDirectoryResult> {
+  const fetchFn = getFetchImpl()
+  if (!fetchFn) {
+    return {
+      ok: false,
+      error: 'Opening local directory is unavailable in this environment.',
+    }
+  }
+  try {
+    const resp = await fetchFn(APSIS_CORE_OPEN_DIRECTORY_ENDPOINT, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: targetPath }),
+    })
+    const data = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+    if (resp.ok && data?.ok === true) {
+      return { ok: true }
+    }
+    const errMsg =
+      typeof data?.error === 'string' && data.error.trim().length > 0
+        ? data.error.trim()
+        : `Failed to open directory (HTTP ${String(resp.status)})`
+    return { ok: false, error: errMsg }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
 }

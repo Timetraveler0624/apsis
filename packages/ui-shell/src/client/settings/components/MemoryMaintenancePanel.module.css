@@ -7,11 +7,6 @@
     min-width: 0;
   }
 
-  .partnerBar {
-    padding-bottom: var(--apsis-space-3);
-    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
-  }
-
   .statusMetaRow {
     display: flex;
     align-items: center;

@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { dirname } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, resolve as resolvePath } from 'node:path'
 import {
   ApsisHttpError,
   enforceApsisAuth,
@@ -12,6 +13,14 @@ import {
 } from './http-action.js'
 
 export const APSIS_CORE_PICK_PATH_ENDPOINT = '/api/apsis/core-infra/pick-path'
+export const APSIS_CORE_OPEN_DIRECTORY_ENDPOINT = '/api/apsis/core-infra/open-directory'
+
+export interface OpenLocalDirectoryResult {
+  readonly ok: boolean
+  readonly path?: string
+  readonly code?: string
+  readonly error?: string
+}
 
 export interface NativePathPickerFilter {
   readonly name: string
@@ -488,6 +497,118 @@ export interface MountNativePathPickerRouteOptions {
   readonly onInternalError?: (err: unknown) => void
 }
 
+export function normalizeOpenDirectoryRequest(raw: unknown): string {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApsisHttpError(400, 'Request body must be a JSON object', 'APSIS_OPEN_DIR_BAD_REQUEST')
+  }
+  const rawPath = (raw as Record<string, unknown>).path
+  if (typeof rawPath !== 'string') {
+    throw new ApsisHttpError(400, 'Field "path" must be a string', 'APSIS_OPEN_DIR_BAD_REQUEST')
+  }
+  const trimmed = rawPath.trim()
+  if (!trimmed || trimmed.length > MAX_DEFAULT_PATH_LENGTH || trimmed.includes('\0')) {
+    throw new ApsisHttpError(400, 'Invalid directory path', 'APSIS_OPEN_DIR_BAD_REQUEST')
+  }
+  if (/^(\\\\|\/\/)/.test(trimmed)) {
+    throw new ApsisHttpError(
+      400,
+      'Network/UNC or Windows device paths are not allowed',
+      'APSIS_OPEN_DIR_FORBIDDEN',
+    )
+  }
+  const expanded =
+    trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+      ? resolvePath(homedir(), trimmed.slice(2))
+      : trimmed
+  if (!isAbsolute(expanded)) {
+    throw new ApsisHttpError(400, 'Directory path must be absolute', 'APSIS_OPEN_DIR_BAD_REQUEST')
+  }
+  return resolvePath(expanded)
+}
+
+export async function openNativeLocalDirectory(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<OpenLocalDirectoryResult> {
+  if (!existsSync(targetPath)) {
+    return {
+      ok: false,
+      code: 'APSIS_DIR_NOT_FOUND',
+      error: `Directory does not exist: ${targetPath}`,
+    }
+  }
+  let stat: ReturnType<typeof statSync>
+  try {
+    stat = statSync(targetPath)
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'APSIS_OPEN_DIR_FAILED',
+      error: err instanceof Error ? err.message : String(err),
+    }
+  }
+  if (!stat.isDirectory()) {
+    return {
+      ok: false,
+      code: 'APSIS_NOT_A_DIRECTORY',
+      error: `Path is not a directory: ${targetPath}`,
+    }
+  }
+
+  let command: string
+  let args: readonly string[]
+  if (platform === 'win32') {
+    command = 'explorer.exe'
+    args = [targetPath]
+  } else if (platform === 'darwin') {
+    command = 'open'
+    args = [targetPath]
+  } else if (platform === 'linux') {
+    command = 'xdg-open'
+    args = [targetPath]
+  } else {
+    return {
+      ok: false,
+      code: 'APSIS_UNSUPPORTED_PLATFORM',
+      error: `Opening local directories is unsupported on platform "${platform}".`,
+    }
+  }
+
+  return await new Promise<OpenLocalDirectoryResult>(resolve => {
+    let settled = false
+    const finish = (res: OpenLocalDirectoryResult): void => {
+      if (settled) return
+      settled = true
+      resolve(res)
+    }
+    try {
+      const child = spawn(command, args, {
+        detached: true,
+        stdio: 'ignore',
+        shell: false,
+        windowsHide: false,
+      })
+      child.once('error', err => {
+        finish({
+          ok: false,
+          code: 'APSIS_OPEN_DIR_FAILED',
+          error: err.message,
+        })
+      })
+      child.once('spawn', () => {
+        child.unref()
+        finish({ ok: true, path: targetPath })
+      })
+    } catch (err) {
+      finish({
+        ok: false,
+        code: 'APSIS_OPEN_DIR_FAILED',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  })
+}
+
 export function mountNativePathPickerRoute(
   options: MountNativePathPickerRouteOptions,
 ): () => void {
@@ -581,5 +702,68 @@ export function mountNativePathPickerRoute(
     activeAbort?.abort()
     activeAbort = null
     unregister()
+  }
+}
+
+export function mountOpenLocalDirectoryRoute(
+  options: Pick<
+    MountNativePathPickerRouteOptions,
+    'webServer' | 'rejectUnauthorized' | 'internals' | 'onInternalError'
+  >,
+): () => void {
+  const unregisterOpenDir = options.webServer.register({
+    kind: 'exact',
+    path: APSIS_CORE_OPEN_DIRECTORY_ENDPOINT,
+    async handler(req, res) {
+      if (!enforceApsisAuth(req, res, options.rejectUnauthorized)) return
+      if (!enforceApsisMethod(req, res, 'POST')) return
+      if (!enforceApsisJsonContentType(req, res)) return
+
+      let targetPath: string
+      try {
+        const rawBody = await readBoundedJsonBody(req, MAX_PICK_PATH_BODY_BYTES)
+        targetPath = normalizeOpenDirectoryRequest(rawBody)
+      } catch (err) {
+        if (err instanceof ApsisHttpError) {
+          sendApsisJson(res, err.statusCode, {
+            ok: false,
+            code: err.code,
+            error: err.message,
+          })
+          return
+        }
+        sendApsisJson(res, 400, {
+          ok: false,
+          code: 'APSIS_OPEN_DIR_BAD_REQUEST',
+          error: 'Invalid open-directory request payload',
+        })
+        return
+      }
+
+      try {
+        const result = await openNativeLocalDirectory(targetPath, options.internals?.platform)
+        if (res.writableEnded || res.destroyed) return
+        const statusCode = result.ok
+          ? 200
+          : result.code === 'APSIS_DIR_NOT_FOUND'
+            ? 404
+            : result.code === 'APSIS_NOT_A_DIRECTORY'
+              ? 400
+              : 500
+        sendApsisJson(res, statusCode, result)
+      } catch (err) {
+        if (res.writableEnded || res.destroyed) return
+        options.onInternalError?.(err)
+        sendApsisJson(res, 500, {
+          ok: false,
+          code: 'APSIS_OPEN_DIR_FAILED',
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    },
+  })
+
+  return () => {
+    unregisterOpenDir()
   }
 }

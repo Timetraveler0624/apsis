@@ -2988,17 +2988,17 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         })
 
         const copyRootBtn = container.querySelector('[data-testid="settings-memory-copy-root"]')!
-        expect(copyRootBtn.textContent).toBe(tEn('chat.message.copy'))
+        expect(copyRootBtn.textContent).toBe(tEn('settings.memory.paths.copyPath'))
 
-        // 1. Missing clipboard API -> stays "Copy", NEVER switches to "Copied"
+        // 1. Missing clipboard API -> stays "Copy path", NEVER switches to "Copied"
         setNavigatorClipboard(undefined)
         await act(async () => {
           copyRootBtn.click()
           await flushMicrotasks()
         })
-        expect(copyRootBtn.textContent).toBe(tEn('chat.message.copy'))
+        expect(copyRootBtn.textContent).toBe(tEn('settings.memory.paths.copyPath'))
 
-        // 2. Rejected writeText -> stays "Copy", NEVER switches to "Copied"
+        // 2. Rejected writeText -> stays "Copy path", NEVER switches to "Copied"
         const writeReject = vi.fn().mockRejectedValueOnce(new Error('Clipboard permission denied'))
         setNavigatorClipboard({ writeText: writeReject })
         await act(async () => {
@@ -3006,7 +3006,7 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
           await flushMicrotasks()
         })
         expect(writeReject).toHaveBeenCalledWith('~/.apsis/memory')
-        expect(copyRootBtn.textContent).toBe(tEn('chat.message.copy'))
+        expect(copyRootBtn.textContent).toBe(tEn('settings.memory.paths.copyPath'))
 
         // 3. Resolved writeText -> switches to "Copied"
         const writeResolve = vi.fn().mockResolvedValueOnce(undefined)
@@ -3017,6 +3017,50 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         })
         expect(writeResolve).toHaveBeenCalledWith('~/.apsis/memory')
         expect(copyRootBtn.textContent).toBe(tEn('chat.message.copied'))
+
+        // 4. Clicking the path link invokes POST /api/apsis/core-infra/open-directory
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+        try {
+          const rootPathBtn = container.querySelector('[data-testid="settings-memory-root-dir"]')!
+          expect(rootPathBtn.tagName).toBe('BUTTON')
+          await act(async () => {
+            rootPathBtn.click()
+            await flushMicrotasks()
+          })
+          expect(fetchSpy).toHaveBeenCalledWith(
+            '/api/apsis/core-infra/open-directory',
+            expect.objectContaining({
+              method: 'POST',
+              body: JSON.stringify({ path: '~/.apsis/memory' }),
+            }),
+          )
+        } finally {
+          fetchSpy.mockRestore()
+        }
+
+        // 5. Maintenance panel: Target Partner uses h3 card title; disabled Replace import button stays neutral until directory is provided
+        await act(async () => {
+          container.querySelector('[data-testid="settings-memory-maintenance-disclosure"]')!.click()
+          await flushMicrotasks()
+        })
+        const maintPanel = container.querySelector('[data-testid="settings-memory-maintenance-panel"]')!
+        const headings = maintPanel.querySelectorAll('h3').map(h => h.textContent)
+        expect(headings).toContain(tEn('settings.memory.maintenance.targetPartner'))
+        expect(headings).toContain(tEn('settings.memory.maintenance.dreamingTitle'))
+
+        const bundleCard = maintPanel.querySelector('[data-testid="maintenance-bundle-card"]')!
+        const replaceBtn = bundleCard.querySelector('[data-segment-value="replace"]')!
+        act(() => {
+          replaceBtn.click()
+        })
+        const importSubmit = bundleCard.querySelector('[data-testid="bundle-import-submit-btn"]')!
+        expect(importSubmit.disabled).toBe(true)
+        expect(importSubmit.className).not.toContain('buttonDanger')
       })
     } finally {
       if (navDesc) {

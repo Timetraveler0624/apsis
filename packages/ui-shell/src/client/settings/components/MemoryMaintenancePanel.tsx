@@ -218,36 +218,33 @@ export function MemoryMaintenancePanel({
 
   return (
     <div className={css.root} data-testid="settings-memory-maintenance-panel">
-      {/* Target partner selector */}
-      <div className={css.partnerBar}>
-        <SettingsRow
-          label={t('settings.memory.maintenance.targetPartner')}
-          description={t('settings.memory.maintenance.targetPartnerDesc')}
-          htmlFor={partnerSelectId}
-          control={
-            <SettingsSelect
-              id={partnerSelectId}
-              value={selectedAgentId}
-              aria-label={t('settings.memory.maintenance.targetPartner')}
-              data-testid="maintenance-partner-select"
-              onChange={e => setSelectedAgentId(e.target.value)}
-            >
-              {partnerOptions.map(p => {
-                const cleanName = p.displayName.trim() || p.agentId
-                const needsDisambiguation =
-                  (partnerNameCounts.get(cleanName) ?? 0) > 1 &&
-                  p.agentId !== 'default' &&
-                  cleanName !== p.agentId
-                return (
-                  <option key={p.agentId} value={p.agentId}>
-                    {needsDisambiguation ? `${cleanName} (${p.agentId})` : cleanName}
-                  </option>
-                )
-              })}
-            </SettingsSelect>
-          }
-        />
-      </div>
+      {/* Target partner selector — same card title hierarchy as Manual Consolidation & Historical Backfill */}
+      <SettingsCard
+        title={t('settings.memory.maintenance.targetPartner')}
+        description={t('settings.memory.maintenance.targetPartnerDesc')}
+        actions={
+          <SettingsSelect
+            id={partnerSelectId}
+            value={selectedAgentId}
+            aria-label={t('settings.memory.maintenance.targetPartner')}
+            data-testid="maintenance-partner-select"
+            onChange={e => setSelectedAgentId(e.target.value)}
+          >
+            {partnerOptions.map(p => {
+              const cleanName = p.displayName.trim() || p.agentId
+              const needsDisambiguation =
+                (partnerNameCounts.get(cleanName) ?? 0) > 1 &&
+                p.agentId !== 'default' &&
+                cleanName !== p.agentId
+              return (
+                <option key={p.agentId} value={p.agentId}>
+                  {needsDisambiguation ? `${cleanName} (${p.agentId})` : cleanName}
+                </option>
+              )
+            })}
+          </SettingsSelect>
+        }
+      />
 
       <PartnerMaintenanceBody
         key={selectedAgentId}
@@ -1336,15 +1333,21 @@ function PartnerMaintenanceBody({
               </SettingsBanner>
             )}
             <div className={css.rightActions}>
-              <SettingsButton
-                size="sm"
-                variant={importMode === 'replace' ? 'danger' : 'default'}
-                disabled={!memoryEnabled || importBusy || !importDir.trim() || !memoryAdapter.importBundle}
-                data-testid="bundle-import-submit-btn"
-                onClick={handleRequestImportBundle}
-              >
-                {importBusy ? t('memoryPage.bundle.importing') : t('memoryPage.bundle.importBtn')}
-              </SettingsButton>
+              {(() => {
+                const importDisabled =
+                  !memoryEnabled || importBusy || !importDir.trim() || !memoryAdapter.importBundle
+                return (
+                  <SettingsButton
+                    size="sm"
+                    variant={!importDisabled && importMode === 'replace' ? 'danger' : 'default'}
+                    disabled={importDisabled}
+                    data-testid="bundle-import-submit-btn"
+                    onClick={handleRequestImportBundle}
+                  >
+                    {importBusy ? t('memoryPage.bundle.importing') : t('memoryPage.bundle.importBtn')}
+                  </SettingsButton>
+                )
+              })()}
             </div>
           </div>
         </div>

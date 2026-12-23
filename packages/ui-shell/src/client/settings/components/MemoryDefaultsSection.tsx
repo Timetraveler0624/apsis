@@ -1,9 +1,11 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { FolderOpen } from 'lucide-react'
 import type {
   ApsisMemoryEmbeddingRuntimeStatusLike,
   ApsisSessionMemoryMode,
 } from '../../chat/apsis-stores.js'
 import type { ApsisShellLocaleKey } from '../../i18n.js'
+import { openLocalDirectory } from '../../shared/local-path-picker.js'
 import type {
   SettingsEmbeddingMode,
   SettingsMemoryEmbeddingConfig,
@@ -52,6 +54,7 @@ type ActionErrorKey =
   | 'embeddingMode'
   | 'embeddingRemote'
   | 'refresh'
+  | 'openDir'
 type MemoryErrorKey = AutoSaveFieldKey | ActionErrorKey
 
 const ACTION_ERROR_KEYS: readonly ActionErrorKey[] = [
@@ -63,6 +66,7 @@ const ACTION_ERROR_KEYS: readonly ActionErrorKey[] = [
   'embeddingMode',
   'embeddingRemote',
   'refresh',
+  'openDir',
 ]
 
 interface MemoryPendingFieldMap {
@@ -588,6 +592,15 @@ export function MemoryDefaultsSection({
       if (isMountedRef.current) {
         onClearSaved?.()
       }
+    }
+  }
+
+  const handleOpenStorageDir = async (targetPath: string): Promise<void> => {
+    clearQueueError('openDir')
+    const res = await openLocalDirectory(targetPath)
+    if (!res.ok) {
+      queue.errors.openDir = res.error || t('settings.memory.paths.openInExplorer')
+      queue.notify()
     }
   }
 
@@ -1378,9 +1391,23 @@ export function MemoryDefaultsSection({
                       label={t('settings.memory.paths.rootDir')}
                       control={
                         <div className={opsCss.pathRow}>
-                          <code className={opsCss.pathValue} data-testid="settings-memory-root-dir">
-                            {state.memoryRootDir}
-                          </code>
+                          <button
+                            type="button"
+                            className={opsCss.pathLinkBtn}
+                            title={t('settings.memory.paths.openInExplorer')}
+                            data-testid="settings-memory-root-dir"
+                            onClick={() => {
+                              void handleOpenStorageDir(state.memoryRootDir)
+                            }}
+                          >
+                            <FolderOpen
+                              size={14}
+                              strokeWidth={1.75}
+                              className={opsCss.pathLinkIcon}
+                              aria-hidden="true"
+                            />
+                            <span className={opsCss.pathLinkText}>{state.memoryRootDir}</span>
+                          </button>
                           <SettingsButton
                             size="sm"
                             variant="default"
@@ -1391,7 +1418,7 @@ export function MemoryDefaultsSection({
                           >
                             {copiedPath === 'root'
                               ? t('chat.message.copied')
-                              : t('chat.message.copy')}
+                              : t('settings.memory.paths.copyPath')}
                           </SettingsButton>
                         </div>
                       }
@@ -1403,9 +1430,23 @@ export function MemoryDefaultsSection({
                       label={t('settings.memory.paths.indexDir')}
                       control={
                         <div className={opsCss.pathRow}>
-                          <code className={opsCss.pathValue} data-testid="settings-memory-index-dir">
-                            {state.externalIndexDir}
-                          </code>
+                          <button
+                            type="button"
+                            className={opsCss.pathLinkBtn}
+                            title={t('settings.memory.paths.openInExplorer')}
+                            data-testid="settings-memory-index-dir"
+                            onClick={() => {
+                              void handleOpenStorageDir(state.externalIndexDir)
+                            }}
+                          >
+                            <FolderOpen
+                              size={14}
+                              strokeWidth={1.75}
+                              className={opsCss.pathLinkIcon}
+                              aria-hidden="true"
+                            />
+                            <span className={opsCss.pathLinkText}>{state.externalIndexDir}</span>
+                          </button>
                           <SettingsButton
                             size="sm"
                             variant="default"
@@ -1416,7 +1457,7 @@ export function MemoryDefaultsSection({
                           >
                             {copiedPath === 'index'
                               ? t('chat.message.copied')
-                              : t('chat.message.copy')}
+                              : t('settings.memory.paths.copyPath')}
                           </SettingsButton>
                         </div>
                       }

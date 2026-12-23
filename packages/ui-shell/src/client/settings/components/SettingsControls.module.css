@@ -434,10 +434,10 @@
   }
 
   .buttonDanger:disabled {
-    opacity: 1;
-    background: color-mix(in srgb, var(--apsis-danger) 11%, var(--apsis-fill-1));
-    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-danger) 38%, var(--apsis-line-1));
-    color: color-mix(in srgb, var(--apsis-danger) 74%, var(--apsis-text-secondary));
+    opacity: var(--apsis-disabled-opacity);
+    background: color-mix(in srgb, var(--apsis-danger) 7%, var(--apsis-fill-1));
+    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-danger) 24%, var(--apsis-line-1));
+    color: color-mix(in srgb, var(--apsis-danger) 48%, var(--apsis-text-muted));
   }
 
   /* ── Warm champagne custom checkbox ── */

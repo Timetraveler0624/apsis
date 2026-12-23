@@ -57,10 +57,12 @@ import {
   DEFAULT_GEMINI_BASE_URL,
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENROUTER_BASE_URL,
+  isGeminiGroundingRedirectUrl,
   mapClaudeWebSearchResponse,
   mapGeminiGroundingResponse,
   mapOpenAiWebSearchResponse,
   mapOpenRouterOnlineResponse,
+  resolveGeminiGroundingRedirectUrl,
   resolveGroundingModel,
   WEB_GROUNDING_LEDGER_CATEGORY,
 } from './providers/model-grounding.js'
@@ -101,6 +103,7 @@ export {
   classifyNativeLlmProvider,
   isAnthropicOAuthTokenValue,
   isDeepSeekApiKeyReady,
+  isGeminiGroundingRedirectUrl,
   mapBochaResponse,
   mapBraveResponse,
   mapClaudeWebSearchResponse,
@@ -110,6 +113,7 @@ export {
   mapOpenRouterOnlineResponse,
   mapSearxngResponse,
   mapTavilyResponse,
+  resolveGeminiGroundingRedirectUrl,
   resolveGroundingModel,
   WEB_GROUNDING_LEDGER_CATEGORY,
 }

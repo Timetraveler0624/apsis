@@ -729,6 +729,150 @@ export function mapOpenRouterOnlineResponse(payload: unknown): {
   }
 }
 
+const GEMINI_REDIRECT_HOST = 'vertexaisearch.cloud.google.com'
+const GEMINI_REDIRECT_PATH_PREFIX = '/grounding-api-redirect/'
+const GEMINI_REDIRECT_RESOLVE_TIMEOUT_MS = 2_500
+
+export function isGeminiGroundingRedirectUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname.toLowerCase() === GEMINI_REDIRECT_HOST &&
+      parsed.pathname.startsWith(GEMINI_REDIRECT_PATH_PREFIX)
+    )
+  } catch {
+    return false
+  }
+}
+
+function isDisallowedResolvedHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/gu, '')
+  if (
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower === '::' ||
+    lower === GEMINI_REDIRECT_HOST ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local')
+  ) {
+    return true
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(lower)
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1])
+    const b = Number(ipv4Match[2])
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true
+    }
+  }
+  // Reject IPv6 ULA (fc00::/7), link-local (fe80::/10), and IPv4-mapped loopback/private addresses
+  if (lower.includes(':')) {
+    if (/^(?:fc|fd|fe[89ab])/u.test(lower) || lower.startsWith('::ffff:')) {
+      return true
+    }
+  }
+  return false
+}
+
+function sanitizeResolvedRedirectLocation(location: string, baseUrl: string): string | undefined {
+  try {
+    const parsed = new URL(location, baseUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+    if (parsed.username || parsed.password) return undefined
+    if (isDisallowedResolvedHost(parsed.hostname)) return undefined
+    return parsed.toString()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Unwrap a single Google Vertex Grounding 302 redirect URL into its real landing URL
+ * without downloading the target page (`redirect: 'manual'`, no API key headers).
+ */
+export async function resolveGeminiGroundingRedirectUrl(
+  rawUrl: string,
+  options?: {
+    readonly fetchImpl?: FetchLike
+    readonly signal?: AbortSignal
+    readonly timeoutMs?: number
+  },
+): Promise<string> {
+  if (!isGeminiGroundingRedirectUrl(rawUrl)) return rawUrl
+  const fetcher: FetchLike = options?.fetchImpl ?? globalThis.fetch
+  const timeoutMs = Math.max(200, Math.min(GEMINI_REDIRECT_RESOLVE_TIMEOUT_MS, options?.timeoutMs ?? GEMINI_REDIRECT_RESOLVE_TIMEOUT_MS))
+  const timeoutController = new AbortController()
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs)
+  const combinedSignal = options?.signal
+    ? AbortSignal.any([options.signal, timeoutController.signal])
+    : timeoutController.signal
+
+  const probe = async (method: 'HEAD' | 'GET'): Promise<Response> =>
+    fetcher(rawUrl, {
+      method,
+      redirect: 'manual',
+      signal: combinedSignal,
+    })
+
+  try {
+    let resp = await probe('HEAD')
+    if (resp.status === 405 || resp.status === 501) {
+      await resp.body?.cancel().catch(() => {})
+      if (!combinedSignal.aborted) {
+        resp = await probe('GET')
+      }
+    }
+    const status = resp.status
+    const location = resp.headers.get('location')
+    await resp.body?.cancel().catch(() => {})
+    if ((status === 301 || status === 302 || status === 303 || status === 307 || status === 308) && location) {
+      const resolved = sanitizeResolvedRedirectLocation(location, rawUrl)
+      if (resolved) return resolved
+    }
+    return rawUrl
+  } catch {
+    return rawUrl
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function resolveGeminiGroundingSources(
+  sources: readonly WebSearchSource[],
+  options: {
+    readonly fetchImpl?: FetchLike
+    readonly signal?: AbortSignal
+    readonly remainingMs: number
+  },
+): Promise<WebSearchSource[]> {
+  if (options.remainingMs < 250 || !sources.some(s => isGeminiGroundingRedirectUrl(s.url))) {
+    return [...sources]
+  }
+  const perUrlTimeout = Math.min(GEMINI_REDIRECT_RESOLVE_TIMEOUT_MS, options.remainingMs)
+  const unwrapped = await Promise.all(
+    sources.map(async source => {
+      if (!isGeminiGroundingRedirectUrl(source.url)) return source
+      const resolvedUrl = await resolveGeminiGroundingRedirectUrl(source.url, {
+        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        timeoutMs: perUrlTimeout,
+      })
+      return resolvedUrl === source.url ? source : { ...source, url: resolvedUrl }
+    }),
+  )
+  return normalizeSources(unwrapped)
+}
+
 export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps): WebSearchProvider {
   const syncBase = (cfg: ModelGroundingRuntimeConfig): string => {
     const hints = readPiAiRouteHints(deps.ctx, ['google', 'gemini'])
@@ -825,7 +969,20 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
           providerLabel: 'gemini-grounding',
           fetchImpl: deps.fetchImpl,
         })
-        const { result, usage, searchFeeUsd } = mapGeminiGroundingResponse(resp.data)
+        const { result: mappedResult, usage, searchFeeUsd } = mapGeminiGroundingResponse(resp.data)
+        const remainingMs = Math.max(0, cfg.requestTimeoutMs - (Date.now() - startedAt))
+        const resolvedSources = await resolveGeminiGroundingSources(mappedResult.sources, {
+          ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
+          ...(signal !== undefined ? { signal } : {}),
+          remainingMs,
+        })
+        if (signal?.aborted) {
+          throw new WebError('gemini-grounding: request aborted', 'WEB_ABORTED')
+        }
+        const result: WebSearchResult = {
+          ...mappedResult,
+          sources: resolvedSources,
+        }
         const durationMs = Date.now() - startedAt
         recordGroundingUsage(deps.getLedger, {
           provider: 'google',

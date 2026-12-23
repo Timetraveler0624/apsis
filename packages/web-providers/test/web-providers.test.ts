@@ -1558,4 +1558,101 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       await ctx.fiber.dispose()
     }
   })
+
+  it('UX-7.5c: unwraps Google vertexaisearch grounding-api-redirect URLs to real landing URLs without leaking API keys, deduplicates targets, falls back on 405/errors, and blocks private-network targets', async () => {
+    const redirectCalls: Array<{ url: string; method: string; hasGoogleKey: boolean; redirect?: string }> = []
+    const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const headers = new Headers(init?.headers)
+
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return makeJsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: 'APOD & Xinhua live results.' }] },
+              groundingMetadata: {
+                groundingChunks: [
+                  { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/token-apod-1', title: 'nasa.gov' } },
+                  { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/token-apod-dup', title: 'nasa.gov' } },
+                  { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/token-xinhua-405', title: 'xinhuanet.com' } },
+                  { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/token-ssrf-loopback', title: 'bad.example' } },
+                  { web: { uri: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/token-network-fail', title: 'flaky.example' } },
+                  { web: { uri: 'https://example.org/direct-article', title: 'Direct' } },
+                ],
+              },
+            },
+          ],
+        })
+      }
+
+      if (url.startsWith('https://vertexaisearch.cloud.google.com/grounding-api-redirect/')) {
+        redirectCalls.push({
+          url,
+          method,
+          hasGoogleKey: headers.has('x-goog-api-key'),
+          ...(init?.redirect !== undefined ? { redirect: init.redirect } : {}),
+        })
+        if (url.endsWith('token-apod-1') || url.endsWith('token-apod-dup')) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://apod.nasa.gov/apod/ap261223.html' },
+          })
+        }
+        if (url.endsWith('token-xinhua-405')) {
+          if (method === 'HEAD') return new Response(null, { status: 405 })
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://www.xinhuanet.com/20261201/story.html' },
+          })
+        }
+        if (url.endsWith('token-ssrf-loopback')) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'http://127.0.0.1:8080/internal-admin' },
+          })
+        }
+        if (url.endsWith('token-network-fail')) {
+          throw new Error('simulated timeout')
+        }
+      }
+
+      throw new Error(`Unexpected fetch URL: ${url}`)
+    })
+
+    const ctx = new Context()
+    const creds = new MemoryCredentialProvider(ctx)
+    creds.seedRef('GEMINI_API_KEY', 'gem-secret-do-not-send-to-redirect')
+    ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('agents', {
+      currentInitiator: () => ({
+        session: {
+          requestContext: () => ({ provider: 'google', model: 'gemini-4-neon' }),
+        },
+      }),
+    })
+
+    ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    await flushTicks()
+
+    const result = await ctx.web.search({ query: 'NASA APOD 2026-12-23' })
+    const urls = result.sources.map(s => s.url)
+
+    // 1. Both APOD tokens resolved & deduplicated into one clean landing URL
+    expect(urls).toContain('https://apod.nasa.gov/apod/ap261223.html')
+    expect(urls.filter(u => u === 'https://apod.nasa.gov/apod/ap261223.html')).toHaveLength(1)
+    // 2. HEAD 405 cleanly fell back to GET manual redirect
+    expect(urls).toContain('https://www.xinhuanet.com/20261201/story.html')
+    // 3. Private-network target rejected; keeps original Google redirect URL
+    expect(urls).not.toContain('http://127.0.0.1:8080/internal-admin')
+    expect(urls).toContain('https://vertexaisearch.cloud.google.com/grounding-api-redirect/token-ssrf-loopback')
+    // 4. Network error gracefully falls back to original URL without failing search
+    expect(urls).toContain('https://vertexaisearch.cloud.google.com/grounding-api-redirect/token-network-fail')
+    // 5. Direct non-redirect URL untouched (never probed)
+    expect(urls).toContain('https://example.org/direct-article')
+    expect(redirectCalls.every(c => !c.hasGoogleKey && c.redirect === 'manual')).toBe(true)
+    expect(redirectCalls.some(c => c.url.includes('example.org'))).toBe(false)
+
+    await ctx.fiber.dispose()
+  })
 })

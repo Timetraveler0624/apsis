@@ -50,7 +50,7 @@ export const OPENAI_WEB_SEARCH_FEE_BY_CONTEXT_USD: Readonly<Record<'low' | 'medi
   high: 0.03,
 }
 
-const MAX_CLAUDE_PAUSE_TURN_CONTINUATIONS = 2
+export const MAX_CLAUDE_PAUSE_TURN_CONTINUATIONS = 4
 
 export interface ModelGroundingRuntimeConfig {
   readonly enableWebSearch: boolean
@@ -616,7 +616,7 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
       const model = nonEmptyString(cfg.geminiModel) ?? DEFAULT_GEMINI_MODEL
       const normalizedModel = model.replace(/^models\//u, '')
       const endpoint = `${resolved.baseURL}/models/${encodeURIComponent(normalizedModel)}:generateContent`
-      const maxResults = clampMaxResults(request.maxResults, 8, 20)
+      const maxResults = clampMaxResults(request.maxResults, 10, 20)
 
       try {
         const resp = await requestJson({
@@ -735,7 +735,7 @@ export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps):
 
       const model = nonEmptyString(cfg.openaiModel) ?? DEFAULT_OPENAI_MODEL
       const endpoint = resolved.baseURL.endsWith('/responses') ? resolved.baseURL : `${resolved.baseURL}/responses`
-      const maxResults = clampMaxResults(request.maxResults, 8, 20)
+      const maxResults = clampMaxResults(request.maxResults, 10, 20)
       const contextSize = cfg.openaiSearchContextSize || 'medium'
 
       try {
@@ -868,8 +868,12 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
         : resolved.baseURL.endsWith('/v1')
           ? `${resolved.baseURL}/messages`
           : `${resolved.baseURL}/v1/messages`
-      const maxResults = clampMaxResults(request.maxResults, 8, 20)
-      const maxUses = Math.max(1, Math.min(10, Math.floor(cfg.claudeMaxUses || 3)))
+      const maxResults = clampMaxResults(request.maxResults, 10, 20)
+      const rawMaxUses =
+        typeof cfg.claudeMaxUses === 'number' && Number.isFinite(cfg.claudeMaxUses)
+          ? Math.floor(cfg.claudeMaxUses)
+          : 0
+      const maxUses = rawMaxUses > 0 ? Math.min(20, rawMaxUses) : undefined
       const deadline = startedAt + Math.max(1_000, cfg.requestTimeoutMs)
 
       let totalUsage: Partial<TokenUsage> | undefined
@@ -899,13 +903,13 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
             },
             body: {
               model,
-              max_tokens: 2048,
+              max_tokens: 4096,
               messages,
               tools: [
                 {
                   type: 'web_search_20250305',
                   name: 'web_search',
-                  max_uses: maxUses,
+                  ...(maxUses !== undefined ? { max_uses: maxUses } : {}),
                 },
               ],
             },
@@ -1039,7 +1043,7 @@ export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps)
       const endpoint = resolved.baseURL.endsWith('/chat/completions')
         ? resolved.baseURL
         : `${resolved.baseURL}/chat/completions`
-      const maxResults = clampMaxResults(request.maxResults, 8, 20)
+      const maxResults = clampMaxResults(request.maxResults, 10, 20)
 
       try {
         const resp = await requestJson({

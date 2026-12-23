@@ -183,6 +183,7 @@ export function SettingsCard({
 
 export interface SettingsRowProps {
   readonly label: ReactNode
+  readonly labelId?: string
   readonly helpTip?: string
   readonly helpTipTestId?: string
   readonly description?: string
@@ -197,6 +198,7 @@ export interface SettingsRowProps {
 
 export function SettingsRow({
   label,
+  labelId,
   helpTip,
   helpTipTestId,
   description,
@@ -222,11 +224,13 @@ export function SettingsRow({
       <div className={css.rowMeta}>
         <div className={css.rowLabelLine}>
           {htmlFor ? (
-            <label className={css.rowLabel} htmlFor={htmlFor}>
+            <label id={labelId} className={css.rowLabel} htmlFor={htmlFor}>
               {label}
             </label>
           ) : (
-            <span className={css.rowLabel}>{label}</span>
+            <span id={labelId} className={css.rowLabel}>
+              {label}
+            </span>
           )}
           {helpTip && <FieldHelpTip text={helpTip} data-testid={helpTipTestId} />}
         </div>
@@ -247,6 +251,7 @@ export interface SettingsToggleProps {
   readonly disabled?: boolean
   readonly id?: string
   readonly ariaLabel?: string
+  readonly ariaLabelledBy?: string
   readonly 'data-testid'?: string
 }
 
@@ -256,6 +261,7 @@ export function SettingsToggle({
   disabled = false,
   id,
   ariaLabel,
+  ariaLabelledBy,
   'data-testid': testId,
 }: SettingsToggleProps): ReactNode {
   return (
@@ -264,7 +270,8 @@ export function SettingsToggle({
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-label={ariaLabel}
+      aria-label={ariaLabelledBy ? undefined : ariaLabel}
+      aria-labelledby={ariaLabelledBy}
       disabled={disabled}
       className={css.switchBtn}
       data-testid={testId}
@@ -821,6 +828,7 @@ export interface SettingsBadgeProps {
   readonly className?: string
   readonly title?: string
   readonly 'data-testid'?: string
+  readonly [dataAttr: `data-${string}`]: string | number | boolean | undefined
 }
 
 export function SettingsBadge({
@@ -830,9 +838,11 @@ export function SettingsBadge({
   className,
   title,
   'data-testid': testId,
+  ...rest
 }: SettingsBadgeProps): ReactNode {
   return (
     <span
+      {...rest}
       title={title}
       data-testid={testId}
       className={cx(

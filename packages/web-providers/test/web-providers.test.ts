@@ -19,7 +19,9 @@ import { WebError, WebRuntime, type WebFetchProvider } from '@deepseek-ai/dsh-we
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import {
   APSIS_AUTO_PROVIDER_ID,
+  Config,
   DEEPSEEK_SEARCH_API_PROVIDER_ID,
+  DEFAULT_REQUEST_TIMEOUT_MS,
   WEB_GROUNDING_LEDGER_CATEGORY,
   classifyNativeLlmProvider,
   createApsisWebProvidersPlugin,
@@ -870,5 +872,194 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
 
     offSub()
     await ctx.fiber.dispose()
+  })
+
+  it('UX-7.5: uses relaxed schema defaults (claudeMaxUses=0 unlimited, requestTimeoutMs=55000, max_tokens=4096, maxResults=10) and honors explicit overrides', async () => {
+    const readVal = <T,>(v: T | { get(): T }): T =>
+      v && typeof v === 'object' && 'get' in v && typeof v.get === 'function' ? v.get() : (v as T)
+    const parsedDefaults = Config({})
+    expect(readVal(parsedDefaults.claudeMaxUses)).toBe(0)
+    expect(readVal(parsedDefaults.requestTimeoutMs)).toBe(55_000)
+    expect(DEFAULT_REQUEST_TIMEOUT_MS).toBe(55_000)
+    expect(readVal(Config({ claudeMaxUses: 0 }).claudeMaxUses)).toBe(0)
+    expect(readVal(Config({ claudeMaxUses: 4 }).claudeMaxUses)).toBe(4)
+
+    const capturedBodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      capturedBodies.push({ url, body })
+
+      if (url.includes('api.anthropic.com/v1/messages')) {
+        return makeJsonResponse({
+          stop_reason: 'end_turn',
+          content: [
+            {
+              type: 'web_search_tool_result',
+              content: [{ type: 'web_search_result', url: 'https://ant.example/ux75', title: 'Ant' }],
+            },
+            { type: 'text', text: 'Claude unlimited search result.' },
+          ],
+          usage: { input_tokens: 50, output_tokens: 20 },
+        })
+      }
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return makeJsonResponse({
+          candidates: [
+            {
+              content: { parts: [{ text: 'Gemini 10 results default.' }] },
+              groundingMetadata: {
+                groundingChunks: [{ web: { uri: 'https://gem.example/ux75', title: 'Gem' } }],
+              },
+            },
+          ],
+        })
+      }
+      if (url.includes('api.openai.com/v1/responses')) {
+        return makeJsonResponse({
+          output: [
+            {
+              type: 'message',
+              content: [{ type: 'output_text', text: 'OpenAI 10 results default.' }],
+            },
+          ],
+        })
+      }
+      if (url.includes('openrouter.ai/api/v1/chat/completions')) {
+        return makeJsonResponse({
+          choices: [{ message: { content: 'OpenRouter 10 results default.' } }],
+        })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+
+    // 1. Default config: claudeMaxUses=0 omits max_uses, sends max_tokens=4096, and fallback maxResults=10
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('ANTHROPIC_API_KEY', 'sk-ant-api03-ux75')
+      creds.seedRef('GEMINI_API_KEY', 'gem-ux75')
+      creds.seedRef('OPENAI_API_KEY', 'oai-ux75')
+      creds.seedRef('OPENROUTER_API_KEY', 'or-ux75')
+
+      ctx.plugin(WebRuntime, { searchProvider: 'claude-web-search', fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+      await flushTicks()
+
+      await ctx.web.search({ query: 'claude default unlimited' })
+      const claudeBody = capturedBodies.at(-1)!.body
+      expect(claudeBody.max_tokens).toBe(4096)
+      const claudeTool = (claudeBody.tools as Array<Record<string, unknown>>)[0]!
+      expect(claudeTool.type).toBe('web_search_20250305')
+      expect('max_uses' in claudeTool).toBe(false)
+      const claudeMsg = (claudeBody.messages as Array<{ content: string }>)[0]!.content
+      expect(claudeMsg).toContain('up to 10 authoritative sources')
+      await ctx.fiber.dispose()
+    }
+
+    // 2. Explicit positive claudeMaxUses=4 sends max_uses: 4 and explicit maxResults=4 overrides default 10
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('ANTHROPIC_API_KEY', 'sk-ant-api03-ux75-explicit')
+      ctx.plugin(WebRuntime, { searchProvider: 'claude-web-search', fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), { claudeMaxUses: 4 })
+      await flushTicks()
+
+      await ctx.web.search({ query: 'claude explicit max uses', maxResults: 4 })
+      const claudeBody = capturedBodies.at(-1)!.body
+      const claudeTool = (claudeBody.tools as Array<Record<string, unknown>>)[0]!
+      expect(claudeTool.max_uses).toBe(4)
+      const claudeMsg = (claudeBody.messages as Array<{ content: string }>)[0]!.content
+      expect(claudeMsg).toContain('up to 4 authoritative sources')
+      await ctx.fiber.dispose()
+    }
+
+    // 3. Gemini, OpenAI, OpenRouter default fallback maxResults=10
+    for (const [providerId, check] of [
+      [
+        'gemini-grounding',
+        (b: Record<string, unknown>) => {
+          const text = ((b.contents as Array<{ parts: Array<{ text: string }> }>)[0]!.parts[0]!).text
+          expect(text).toContain('up to 10 authoritative sources')
+        },
+      ],
+      [
+        'openai-web-search',
+        (b: Record<string, unknown>) => {
+          expect(String(b.input)).toContain('up to 10 authoritative sources')
+        },
+      ],
+      [
+        'openrouter-online',
+        (b: Record<string, unknown>) => {
+          const plugin = (b.plugins as Array<{ id: string; max_results: number }>)[0]!
+          expect(plugin.max_results).toBe(10)
+        },
+      ],
+    ] as const) {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('GEMINI_API_KEY', 'gem-ux75')
+      creds.seedRef('OPENAI_API_KEY', 'oai-ux75')
+      creds.seedRef('OPENROUTER_API_KEY', 'or-ux75')
+      ctx.plugin(WebRuntime, { searchProvider: providerId, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+      await flushTicks()
+
+      await ctx.web.search({ query: `default max results for ${providerId}` })
+      check(capturedBodies.at(-1)!.body)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('UX-7.5: allows up to 4 Claude pause_turn continuations (5 total turns)', async () => {
+    let calls = 0
+    const fetchSpy = vi.fn<typeof fetch>(async () => {
+      calls += 1
+      if (calls <= 4) {
+        return makeJsonResponse({
+          stop_reason: 'pause_turn',
+          content: [
+            {
+              type: 'web_search_tool_result',
+              content: [
+                {
+                  type: 'web_search_result',
+                  url: `https://ant.example/step-${String(calls)}`,
+                  title: `Step ${String(calls)}`,
+                },
+              ],
+            },
+          ],
+          usage: { input_tokens: 20, output_tokens: 10 },
+        })
+      }
+      return makeJsonResponse({
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Completed after 4 continuations.' }],
+        usage: { input_tokens: 30, output_tokens: 15 },
+      })
+    })
+
+    const ctx = new Context()
+    const creds = new MemoryCredentialProvider(ctx)
+    creds.seedRef('ANTHROPIC_API_KEY', 'sk-ant-api03-cont4')
+    ctx.plugin(WebRuntime, { searchProvider: 'claude-web-search', fetchProvider: 'http' })
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    await flushTicks()
+
+    const result = await ctx.web.search({ query: 'deep multi-turn research' })
+    expect(calls).toBe(5)
+    expect(result.truncated).toBe(false)
+    expect(result.content).toContain('Completed after 4 continuations.')
+    expect(result.sources).toHaveLength(4)
+
+    await ctx.fiber.dispose()
+  })
+
+  it('UX-7.5: rejects fractional claudeMaxUses values in Config schema', () => {
+    expect(() => Config({ claudeMaxUses: 0.5 })).toThrow()
+    expect(() => Config({ claudeMaxUses: 1.5 })).toThrow()
   })
 })

@@ -109,6 +109,7 @@ export interface WebProvidersEditableSettings {
   claudeModel?: string
   claudeBaseURL?: string
   claudeApiKeyEnv?: string
+  /** Maximum web_search steps per Claude call; 0 means unlimited (omits max_uses). */
   claudeMaxUses?: number
   openrouterOnlineEnabled?: boolean
   openrouterModel?: string

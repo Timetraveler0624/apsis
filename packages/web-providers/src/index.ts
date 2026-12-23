@@ -193,7 +193,7 @@ export const Config = z.object({
     .number()
     .min(3_000)
     .max(180_000)
-    .default(45_000)
+    .default(55_000)
     .volatile()
     .extra(
       'apsisUi',
@@ -373,9 +373,10 @@ export const Config = z.object({
     ),
   claudeMaxUses: z
     .number()
-    .min(1)
+    .min(0)
     .max(10)
-    .default(3)
+    .step(1)
+    .default(0)
     .volatile()
     .extra(
       'apsisUi',
@@ -645,7 +646,7 @@ interface HostConnectionGate {
 }
 
 const MAX_RECENT_SEARCHES = 20
-const DEFAULT_REQUEST_TIMEOUT_MS = 45_000
+export const DEFAULT_REQUEST_TIMEOUT_MS = 55_000
 const MAX_WEB_ACTION_BODY_BYTES = 64 * 1024
 
 /** Standard credential references managed by `@apsis-ai/web-providers`. */
@@ -798,7 +799,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     claudeModel: readVolatile(config.claudeModel, DEFAULT_ANTHROPIC_MODEL),
     claudeBaseURL: readVolatile(config.claudeBaseURL, ''),
     claudeApiKeyEnv: readVolatile(config.claudeApiKeyEnv, ''),
-    claudeMaxUses: readVolatile(config.claudeMaxUses, 3),
+    claudeMaxUses: readVolatile(config.claudeMaxUses, 0),
     openrouterOnlineEnabled: readVolatile(config.openrouterOnlineEnabled, true),
     openrouterModel: readVolatile(config.openrouterModel, DEFAULT_OPENROUTER_MODEL),
     openrouterBaseURL: readVolatile(config.openrouterBaseURL, ''),

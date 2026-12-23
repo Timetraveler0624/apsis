@@ -865,18 +865,13 @@ describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
         model: 'gpt-4.1-mini',
       })
 
-      // Navigate to Section 3 (Web Search) and run Probe Route + Test Search
+      // Navigate to Section 3 (Web Search) and verify compact status bar + Test Search
       act(() => {
         container.querySelector('[data-testid="settings-nav-web"]')!.click()
       })
       expect(container.querySelector('[data-apsis-settings-section="web"]')).not.toBeNull()
-
-      await act(async () => {
-        container.querySelector('[data-testid="web-probe-route-btn"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="web-probe-result"]')?.textContent).toContain(
-        'gemini-grounding',
+      expect(container.querySelector('[data-testid="web-status-summary"]')?.textContent).toContain(
+        'Gemini',
       )
 
       await act(async () => {
@@ -884,7 +879,7 @@ describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="web-test-result"]')?.textContent).toContain(
-        'gemini-grounding',
+        'Gemini',
       )
     })
   })
@@ -1021,17 +1016,54 @@ describe('Settings Section 1 — AppearanceSection', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 1b. Section 3 — Web Search Regression (P2-14a)
+// 1b. Section 3 — Web Search Regressions & UX-7.5 Simplified Contract
 // ---------------------------------------------------------------------------
 
-describe('Settings Section 3 — WebSearchSection regressions', () => {
-  it('[P2-14a] keeps web search API key input populated when setCredential rejects', async () => {
+function makeWebFakeDomEvent(type: string, init: FakeEventInit = {}): FakeEvent {
+  const ev = {
+    type,
+    bubbles: init.bubbles ?? true,
+    cancelable: init.cancelable ?? true,
+    defaultPrevented: false,
+    propagationStopped: false,
+    immediatePropagationStopped: false,
+    target: init.target ?? null,
+    currentTarget: null,
+    relatedTarget: init.relatedTarget ?? null,
+    key: init.key ?? '',
+    code: init.code ?? '',
+    keyCode: init.key === 'Enter' ? 13 : 0,
+    ctrlKey: init.ctrlKey ?? false,
+    altKey: init.altKey ?? false,
+    shiftKey: init.shiftKey ?? false,
+    metaKey: init.metaKey ?? false,
+    isComposing: init.isComposing ?? false,
+    preventDefault() {
+      ev.defaultPrevented = true
+    },
+    stopPropagation() {
+      ev.propagationStopped = true
+    },
+    stopImmediatePropagation() {
+      ev.immediatePropagationStopped = true
+      ev.propagationStopped = true
+    },
+  }
+  return ev as unknown as FakeEvent
+}
+
+describe('Settings Section 3 — WebSearchSection regressions & UX-7.5', () => {
+  it('[P2-14a] keeps web search API key input populated when setCredential rejects, and triggers transient onSaved without permanent green banner on success', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter('default')
-      vi.spyOn(adapter.web, 'setCredential').mockRejectedValueOnce(new Error('Credential store locked'))
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+      const setCredSpy = vi
+        .spyOn(adapter.web, 'setCredential')
+        .mockRejectedValueOnce(new Error('Credential store locked'))
 
       act(() => {
-        root.render(createElement(WebSearchSection, { adapter, t: tEn }))
+        root.render(createElement(WebSearchSection, { adapter, t: tEn, onSaved, onClearSaved }))
       })
 
       const tavilyRow = container.querySelector('[data-apsis-web-engine="tavily"]')!
@@ -1052,6 +1084,404 @@ describe('Settings Section 3 — WebSearchSection regressions', () => {
       // Draft MUST remain populated when setCredential rejects, and error banner appears
       expect(tavilyRow.querySelector('input[type="password"]')?.value).toBe('tvly-keep-me-on-error')
       expect(container.textContent).toContain('Credential store locked')
+      expect(onSaved).not.toHaveBeenCalled()
+      expect(onClearSaved).toHaveBeenCalled()
+
+      // Subsequent save succeeds -> clears input, triggers transient onSaved, and renders no permanent saved banner
+      setCredSpy.mockResolvedValueOnce(undefined)
+      await act(async () => {
+        saveBtn.click()
+        await flushMicrotasks()
+      })
+      expect(tavilyRow.querySelector('input[type="password"]')?.value).toBe('')
+      expect(onSaved).toHaveBeenCalledTimes(1)
+      expect(container.textContent).not.toContain(tEn('settings.common.saved'))
+    })
+  })
+
+  it('[UX-7.5] disables test search and all third-party engine controls when master enableWebSearch toggle is off', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tZh, onSaved }))
+      })
+
+      const masterToggle = container.querySelector('[data-testid="web-enable-toggle"]')!
+      expect(masterToggle.getAttribute('aria-checked')).toBe('true')
+      expect(container.querySelector('[data-testid="web-test-search-btn"]')?.hasAttribute('disabled')).toBe(false)
+
+      await act(async () => {
+        masterToggle.click()
+        await flushMicrotasks()
+      })
+
+      expect(onSaved).toHaveBeenCalledTimes(1)
+      expect(container.querySelector('[data-testid="web-status-summary"]')?.textContent).toBe(
+        tZh('settings.web.status.disabled'),
+      )
+      expect(container.querySelector('[data-testid="web-test-search-btn"]')?.hasAttribute('disabled')).toBe(true)
+
+      const thirdPartyCard = container.querySelector('[data-testid="settings-web-third-party"]')!
+      expect(thirdPartyCard).not.toBeNull()
+      const inputs = thirdPartyCard.querySelectorAll('input')
+      const buttons = thirdPartyCard.querySelectorAll('button')
+      expect(inputs.length).toBeGreaterThanOrEqual(4)
+      expect(buttons.length).toBeGreaterThanOrEqual(7)
+      for (const input of inputs) {
+        expect(input.hasAttribute('disabled')).toBe(true)
+      }
+      for (const btn of buttons) {
+        expect(btn.hasAttribute('disabled')).toBe(true)
+      }
+    })
+  })
+
+  it('[UX-7.5] omits standalone SearXNG save button, auto-saves on blur/Enter, skips unchanged values, and validates invalid URLs', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const updateSpy = vi.spyOn(adapter.web, 'updateField')
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tZh, onSaved, onClearSaved }))
+      })
+
+      const searxngRow = container.querySelector('[data-apsis-web-engine="searxng"]')!
+      expect(searxngRow).not.toBeNull()
+      const rowButtons = searxngRow.querySelectorAll('button')
+      expect(rowButtons.some(btn => btn.textContent === tZh('settings.common.save'))).toBe(false)
+      expect(rowButtons.some(btn => btn.textContent === tZh('settings.web.route.test'))).toBe(true)
+
+      const urlInput = searxngRow.querySelector('input[type="url"]')!
+      expect(urlInput).not.toBeNull()
+
+      // Invalid URL marks aria-invalid="true", shows error, and does not call updateField
+      act(() => {
+        changeInputValue(urlInput, 'ftp://invalid-searx')
+      })
+      await act(async () => {
+        urlInput.dispatchEvent(makeWebFakeDomEvent('focusout', { bubbles: true }) as never)
+        await flushMicrotasks()
+      })
+      expect(updateSpy).not.toHaveBeenCalled()
+      expect(urlInput.getAttribute('aria-invalid')).toBe('true')
+      expect(urlInput.getAttribute('aria-describedby')).toBeTruthy()
+      expect(container.querySelector('[data-testid="web-searxng-error"]')?.textContent).toBe(
+        tZh('settings.web.thirdParty.searxngInvalidUrl'),
+      )
+
+      // Reverting back to original value clears aria-invalid and validation error immediately
+      act(() => {
+        changeInputValue(urlInput, '')
+      })
+      expect(urlInput.getAttribute('aria-invalid')).toBeNull()
+      expect(container.querySelector('[data-testid="web-searxng-error"]')).toBeNull()
+
+      // Valid URL saves on blur and triggers onSaved
+      act(() => {
+        changeInputValue(urlInput, 'http://127.0.0.1:8080')
+      })
+      await act(async () => {
+        urlInput.dispatchEvent(makeWebFakeDomEvent('focusout', { bubbles: true }) as never)
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledWith('searxngBaseURL', 'http://127.0.0.1:8080')
+      expect(onSaved).toHaveBeenCalledTimes(1)
+
+      // Blurring again without changing value does NOT fire redundant updateField
+      await act(async () => {
+        urlInput.dispatchEvent(makeWebFakeDomEvent('focusout', { bubbles: true }) as never)
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+
+      // Pressing Enter saves updated URL
+      act(() => {
+        changeInputValue(urlInput, 'https://searx.example.com')
+      })
+      await act(async () => {
+        urlInput.dispatchEvent(
+          makeWebFakeDomEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }) as never,
+        )
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledWith('searxngBaseURL', 'https://searx.example.com')
+      expect(onSaved).toHaveBeenCalledTimes(2)
+
+      // Invalid edit followed by reverting to the saved URL clears aria-invalid & error
+      act(() => {
+        changeInputValue(urlInput, 'not-a-url')
+      })
+      await act(async () => {
+        urlInput.dispatchEvent(makeWebFakeDomEvent('focusout', { bubbles: true }) as never)
+        await flushMicrotasks()
+      })
+      expect(urlInput.getAttribute('aria-invalid')).toBe('true')
+      act(() => {
+        changeInputValue(urlInput, 'https://searx.example.com')
+      })
+      expect(urlInput.getAttribute('aria-invalid')).toBeNull()
+      expect(container.querySelector('[data-testid="web-searxng-error"]')).toBeNull()
+    })
+  })
+
+  it('[UX-7.5 P2-1] does not swallow top test-search or master-toggle clicks during in-flight SearXNG blur save, and serializes save before follow-up action', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
+      const origUpdate = adapter.web.updateField.bind(adapter.web)
+      const origTest = adapter.web.testSearch.bind(adapter.web)
+      const callOrder: string[] = []
+      let resolveSearxngSave: (() => void) | null = null
+
+      vi.spyOn(adapter.web, 'updateField').mockImplementation(async (field, value) => {
+        callOrder.push(`start:${String(field)}`)
+        if (field === 'searxngBaseURL') {
+          await new Promise<void>(resolve => {
+            resolveSearxngSave = resolve
+          })
+        }
+        await origUpdate(field, value)
+        callOrder.push(`done:${String(field)}`)
+      })
+      vi.spyOn(adapter.web, 'testSearch').mockImplementation(async opts => {
+        callOrder.push('start:testSearch')
+        return origTest(opts)
+      })
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tZh, onSaved }))
+      })
+
+      const urlInput = container.querySelector('[data-apsis-web-engine="searxng"] input[type="url"]')!
+      const testBtn = container.querySelector('[data-testid="web-test-search-btn"]')!
+      const masterToggle = container.querySelector('[data-testid="web-enable-toggle"]')!
+
+      // 1. Edit SearXNG -> blur starts slow save -> top Test Search stays clickable & awaits save first
+      act(() => {
+        changeInputValue(urlInput, 'http://127.0.0.1:8080')
+        urlInput.dispatchEvent(makeWebFakeDomEvent('focusout', { bubbles: true }) as never)
+      })
+      expect(testBtn.hasAttribute('disabled')).toBe(false)
+      expect(masterToggle.hasAttribute('disabled')).toBe(false)
+
+      act(() => {
+        testBtn.click()
+      })
+      expect(callOrder).toEqual(['start:searxngBaseURL'])
+
+      await act(async () => {
+        resolveSearxngSave?.()
+        resolveSearxngSave = null
+        await flushMicrotasks()
+      })
+      expect(callOrder).toEqual(['start:searxngBaseURL', 'done:searxngBaseURL', 'start:testSearch'])
+
+      // 2. Edit SearXNG again -> blur starts slow save -> master toggle stays clickable & executes after save
+      callOrder.length = 0
+      act(() => {
+        changeInputValue(urlInput, 'http://127.0.0.1:9090')
+        urlInput.dispatchEvent(makeWebFakeDomEvent('focusout', { bubbles: true }) as never)
+      })
+      expect(masterToggle.hasAttribute('disabled')).toBe(false)
+
+      act(() => {
+        masterToggle.click()
+      })
+      expect(callOrder).toEqual(['start:searxngBaseURL'])
+
+      await act(async () => {
+        resolveSearxngSave?.()
+        resolveSearxngSave = null
+        await flushMicrotasks()
+      })
+      expect(callOrder).toEqual([
+        'start:searxngBaseURL',
+        'done:searxngBaseURL',
+        'start:enableWebSearch',
+        'done:enableWebSearch',
+      ])
+    })
+  })
+
+  it('[UX-7.5 P2-2] suppresses onSaved callback if WebSearchSection unmounts before a slow save resolves', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+      let resolveSlowSave: (() => void) | null = null
+
+      vi.spyOn(adapter.web, 'updateField').mockImplementation(
+        () =>
+          new Promise<void>(resolve => {
+            resolveSlowSave = resolve
+          }),
+      )
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tZh, onSaved, onClearSaved }))
+      })
+
+      const preferNativeToggle = container.querySelector('[data-testid="web-prefer-native-toggle"]')!
+      act(() => {
+        preferNativeToggle.click()
+      })
+
+      // Switch away (unmount section) while save is still in flight
+      act(() => {
+        root.render(null)
+      })
+
+      await act(async () => {
+        resolveSlowSave?.()
+        await flushMicrotasks()
+      })
+
+      expect(onSaved).not.toHaveBeenCalled()
+    })
+  })
+
+  it('[UX-7.5 P2-4 & P2-5] forwards explicit requestedProvider to top test search, filters out disabled native channels, and exposes unresolved route help tip', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const baseAdapter = makeAdapter('default')
+      const baseState = baseAdapter.web.state.getSnapshot()
+      const customState = {
+        ...baseState,
+        snapshot: {
+          ...baseState.snapshot!,
+          currentRoute: {
+            requestedProvider: 'claude-web-search',
+            llmProvider: 'anthropic',
+            resolvedProviderId: 'claude-web-search',
+            kind: 'explicit-provider' as const,
+            reason: 'Explicitly configured search provider "claude-web-search" is active.',
+          },
+          providers: baseState.snapshot!.providers!.map(p =>
+            p.id === 'openai-web-search' ? { ...p, enabled: false, ready: true } : p,
+          ),
+        },
+      }
+      const testSearchSpy = vi.fn(baseAdapter.web.testSearch)
+      const patchedAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        web: {
+          ...baseAdapter.web,
+          state: { getSnapshot: () => customState, subscribe: () => () => {} },
+          testSearch: testSearchSpy,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter: patchedAdapter, t: tZh }))
+      })
+
+      // Disabled channel with stale ready:true MUST NOT appear in ready native badges
+      expect(container.querySelector('[data-apsis-native-channel="openai-web-search"]')).toBeNull()
+      expect(container.querySelector('[data-apsis-native-channel="gemini-grounding"]')).not.toBeNull()
+
+      // Top test search forwards explicit requestedProvider instead of falling back to apsis-auto
+      await act(async () => {
+        container.querySelector('[data-testid="web-test-search-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(testSearchSpy).toHaveBeenCalledWith({ providerId: 'claude-web-search' })
+
+      // When route is unresolved while enabled, compact status bar attaches a FieldHelpTip explaining why
+      const unresolvedState = {
+        ...customState,
+        snapshot: {
+          ...customState.snapshot!,
+          currentRoute: {
+            requestedProvider: 'apsis-auto',
+            llmProvider: 'anthropic',
+            resolvedProviderId: null,
+            kind: 'unconfigured' as const,
+            reason: 'No ready native or third-party web search provider for "anthropic".',
+          },
+        },
+      }
+      const unresolvedAdapter: ApsisSettingsAdapter = {
+        ...patchedAdapter,
+        web: {
+          ...patchedAdapter.web,
+          state: { getSnapshot: () => unresolvedState, subscribe: () => () => {} },
+        },
+      }
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter: unresolvedAdapter, t: tZh }))
+      })
+      expect(container.querySelector('[data-testid="web-status-reason-help"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="web-status-summary"]')?.getAttribute('title')).toContain(
+        'anthropic',
+      )
+    })
+  })
+
+  it('UX-7.5 R3: serializes A->B->A SearXNG edits, preserves queued writes across unmount, guards failed auto-SearXNG test, and avoids dsh-spotlight aria-label hijack', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const onSaved = vi.fn()
+      const origUpdate = adapter.web.updateField.bind(adapter.web)
+      const persistedUrls: string[] = []
+      let releaseFirst: (() => void) | null = null
+      let firstCall = true
+
+      vi.spyOn(adapter.web, 'updateField').mockImplementation(async (field, value) => {
+        if (field === 'searxngBaseURL') {
+          if (firstCall) {
+            firstCall = false
+            await new Promise<void>(resolve => {
+              releaseFirst = resolve
+            })
+          }
+          persistedUrls.push(String(value))
+        }
+        return origUpdate(field, value)
+      })
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tZh, onSaved }))
+      })
+
+      // Spotlight immunity: buttons must not put "搜索"/"Search" in aria-label; toggle uses aria-labelledby
+      const masterToggle = container.querySelector('[data-testid="web-enable-toggle"]')!
+      const helpTrigger = container.querySelector('[data-testid="settings-web-enable-help"]')!
+      expect(masterToggle.getAttribute('aria-label')).toBeNull()
+      const labelId = masterToggle.getAttribute('aria-labelledby')
+      expect(labelId).toBeTruthy()
+      expect(container.querySelector(`[id="${labelId!}"]`)?.textContent).toBe(
+        tZh('settings.web.routing.enable'),
+      )
+      expect(helpTrigger.getAttribute('aria-label') ?? '').not.toMatch(/搜索|search/i)
+
+      // A -> B (Enter, in-flight) -> revert to A (blur) -> unmount: both writes still persist cleanly
+      const urlInput = container.querySelector('[data-apsis-web-engine="searxng"] input[type="url"]')!
+      act(() => {
+        changeInputValue(urlInput, 'http://127.0.0.1:8088')
+      })
+      act(() => {
+        urlInput.dispatchEvent(makeWebFakeDomEvent('keydown', { key: 'Enter', bubbles: true }) as never)
+      })
+      act(() => {
+        changeInputValue(urlInput, '')
+      })
+      act(() => {
+        urlInput.dispatchEvent(makeWebFakeDomEvent('focusout', { bubbles: true }) as never)
+      })
+      // Unmount while queued writes are in flight: persistence must still complete without calling onSaved
+      act(() => {
+        root.unmount()
+      })
+      await act(async () => {
+        releaseFirst?.()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(persistedUrls).toEqual(['http://127.0.0.1:8088', ''])
+      expect(onSaved).not.toHaveBeenCalled()
     })
   })
 })
@@ -2351,7 +2781,7 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
     })
   })
 
-  it('renders DeepSeek Search API first in WebSearchSection and localizes route diagnostics in Chinese', async () => {
+  it('UX-7.5: renders compact human-readable status bar and ready native badges without grounding card, advanced drawer, or raw provider IDs', async () => {
     expect(
       formatWebRouteReason(
         {
@@ -2384,18 +2814,35 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
         root.render(createElement(WebSearchSection, { adapter, t: tZh }))
       })
 
-      const groundingRows = container.querySelectorAll('[data-apsis-web-grounding]')
-      expect(groundingRows).toHaveLength(5)
-      expect(groundingRows[0]?.getAttribute('data-apsis-web-grounding')).toBe('deepseek-search-api')
-      expect(groundingRows[0]?.textContent).toContain(tZh('settings.web.grounding.deepseek'))
+      // Old grounding channel card & advanced disclosure drawer are completely removed
+      expect(container.querySelectorAll('[data-apsis-web-grounding]')).toHaveLength(0)
+      expect(container.querySelector('[data-testid="web-probe-route-btn"]')).toBeNull()
+      expect(container.textContent).not.toContain(tZh('settings.common.advancedToggle'))
 
-      // Both clarifying subtitles render cleanly
-      expect(container.textContent).toContain(tZh('settings.web.grounding.desc'))
+      // Compact status bar exposes human-readable active source and ready native channels
+      const statusSummary = container.querySelector('[data-testid="web-status-summary"]')
+      expect(statusSummary?.textContent).toBe(
+        tZh('settings.web.status.currentSource', { source: 'Gemini' }),
+      )
+      const nativeBadges = container.querySelectorAll('[data-apsis-native-channel]')
+      const nativeNames = nativeBadges.map(el => el.textContent)
+      expect(nativeNames).toContain('DeepSeek')
+      expect(nativeNames).toContain('Gemini')
+      expect(nativeNames).toContain('OpenAI')
+
+      // Never leaks raw technical IDs, fixed model names, or env var jargon
+      expect(container.textContent).not.toContain('apsis-auto')
+      expect(container.textContent).not.toContain('gemini-grounding')
+      expect(container.textContent).not.toContain('deepseek-search-api')
+      expect(container.textContent).not.toContain('DEEPSEEK_API_KEY')
+      expect(container.textContent).not.toContain('gemini-2.5-flash')
+
+      // Simplified third-party card copy & bottom subtle AI config hint render cleanly
+      expect(container.textContent).toContain(tZh('settings.web.thirdParty.title'))
       expect(container.textContent).toContain(tZh('settings.web.thirdParty.desc'))
-
-      // Resolved route explanation uses localized Chinese copy instead of raw English backend reason
-      expect(container.textContent).toContain('gemini-grounding')
-      expect(container.textContent).not.toContain('Matched native Gemini Grounding')
+      expect(container.querySelector('[data-testid="web-ai-config-hint"]')?.textContent).toBe(
+        tZh('settings.web.aiConfigHint'),
+      )
     })
   })
 
@@ -2742,7 +3189,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
           ?.getAttribute('aria-expanded'),
       ).toBe('true')
 
-      // 4. WebSearchSection localizes advanced enum options in ZH and hides empty recent searches card
+      // 4. WebSearchSection uses FieldHelpTip on core toggles, omits advanced drawer, and hides empty recent searches card
       const emptyWebAdapter = makeAdapter('default')
       const emptyWebSnap = {
         ...emptyWebAdapter.web.state.getSnapshot(),
@@ -2762,18 +3209,12 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         root.render(createElement(WebSearchSection, { adapter: patchedWebAdapter, t: tZh }))
       })
       expect(container.querySelector('[data-testid="settings-web-recent"]')).toBeNull()
-      // Open Web Advanced disclosure and check localized Chinese select options (no raw 'noLimit'/'basic')
+      expect(container.querySelector('[data-testid="settings-web-enable-help"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="settings-web-prefer-native-help"]')).not.toBeNull()
       const webAdvBtn = container
         .querySelectorAll('button[aria-expanded]')
-        .find(btn => btn.textContent.includes(tZh('settings.common.advancedToggle')))!
-      expect(webAdvBtn).toBeDefined()
-      act(() => {
-        webAdvBtn.click()
-      })
-      const optionTexts = container.querySelectorAll('option').map(o => o.textContent)
-      expect(optionTexts).toContain(tZh('settings.web.advanced.bochaFreshness.noLimit'))
-      expect(optionTexts).toContain(tZh('settings.web.advanced.tavilyDepth.basic'))
-      expect(optionTexts).not.toContain('noLimit')
+        .find(btn => btn.textContent.includes(tZh('settings.common.advancedToggle')))
+      expect(webAdvBtn).toBeUndefined()
 
       // 5. TriggersSection expands templates upfront at 0 rules and hides empty native schedules card
       const emptyTriggersBase = makeAdapter('default')

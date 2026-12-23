@@ -1,22 +1,30 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react'
 import type {
   ApsisWebProviderStatusLike,
   ApsisWebRouteResolutionLike,
   ApsisWebSearchTestResultLike,
 } from '../../chat/apsis-stores.js'
 import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
-import type { FallbackThirdPartyChoice, SettingsWebFormValues } from '../types.js'
+import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
+import type { SettingsWebFormValues } from '../types.js'
+import opsCss from './OpsSections.module.css'
 import {
   SettingsBadge,
   SettingsBanner,
   SettingsButton,
   SettingsCard,
-  SettingsDisclosure,
   SettingsEmptyState,
   SettingsInput,
   SettingsRow,
   SettingsSectionHeader,
-  SettingsSelect,
   SettingsToggle,
   settingsControlsCss as css,
   useSettingsObservable,
@@ -24,44 +32,17 @@ import {
   type SettingsSectionProps,
 } from './SettingsControls.js'
 
-interface GroundingChannelDef {
+interface NativeChannelDisplayDef {
   readonly id: string
-  readonly labelKey: ApsisShellLocaleKey
-  readonly toggleField:
-    | 'geminiGroundingEnabled'
-    | 'openaiWebSearchEnabled'
-    | 'claudeWebSearchEnabled'
-    | 'openrouterOnlineEnabled'
-  readonly defaultRef: string
-  readonly noteKey?: ApsisShellLocaleKey
+  readonly label: string
 }
 
-const GROUNDING_CHANNELS: readonly GroundingChannelDef[] = [
-  {
-    id: 'gemini-grounding',
-    labelKey: 'settings.web.grounding.gemini',
-    toggleField: 'geminiGroundingEnabled',
-    defaultRef: 'GEMINI_API_KEY',
-  },
-  {
-    id: 'openai-web-search',
-    labelKey: 'settings.web.grounding.openai',
-    toggleField: 'openaiWebSearchEnabled',
-    defaultRef: 'OPENAI_API_KEY',
-  },
-  {
-    id: 'claude-web-search',
-    labelKey: 'settings.web.grounding.claude',
-    toggleField: 'claudeWebSearchEnabled',
-    defaultRef: 'ANTHROPIC_API_KEY',
-    noteKey: 'settings.web.grounding.claudeApiOnly',
-  },
-  {
-    id: 'openrouter-online',
-    labelKey: 'settings.web.grounding.openrouter',
-    toggleField: 'openrouterOnlineEnabled',
-    defaultRef: 'OPENROUTER_API_KEY',
-  },
+const NATIVE_CHANNEL_ORDER: readonly NativeChannelDisplayDef[] = [
+  { id: 'deepseek-search-api', label: 'DeepSeek' },
+  { id: 'gemini-grounding', label: 'Gemini' },
+  { id: 'openai-web-search', label: 'OpenAI' },
+  { id: 'claude-web-search', label: 'Claude' },
+  { id: 'openrouter-online', label: 'OpenRouter' },
 ]
 
 interface ThirdPartyKeyEngineDef {
@@ -92,6 +73,15 @@ const THIRD_PARTY_KEY_ENGINES: readonly ThirdPartyKeyEngineDef[] = [
   },
 ]
 
+function isValidHttpUrlInput(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
 function formatShortTime(ts: number): string {
   if (!Number.isFinite(ts)) return ''
   try {
@@ -109,10 +99,43 @@ function findProviderStatus(
   return providers.find(p => p.id === id)
 }
 
+export function formatWebProviderName(
+  providerId: string | null | undefined,
+  t: ShellTranslate,
+): string {
+  switch (providerId) {
+    case 'deepseek-search-api':
+      return 'DeepSeek'
+    case 'gemini-grounding':
+      return 'Gemini'
+    case 'openai-web-search':
+      return 'OpenAI'
+    case 'claude-web-search':
+      return 'Claude'
+    case 'openrouter-online':
+      return 'OpenRouter'
+    case 'bocha':
+      return t('settings.web.thirdParty.bocha')
+    case 'tavily':
+      return t('settings.web.thirdParty.tavily')
+    case 'brave':
+      return t('settings.web.thirdParty.brave')
+    case 'searxng':
+      return 'SearXNG'
+    case 'apsis-auto':
+      return t('settings.web.status.autoRouter')
+    default:
+      return providerId && providerId.trim().length > 0
+        ? providerId
+        : t('settings.common.unconfigured')
+  }
+}
+
 export function formatWebRouteReason(
   route: ApsisWebRouteResolutionLike,
   t: ShellTranslate,
 ): string {
+  const providerName = formatWebProviderName(route.resolvedProviderId, t)
   switch (route.kind) {
     case 'disabled':
       return t('settings.web.route.reasonDisabled')
@@ -122,17 +145,19 @@ export function formatWebRouteReason(
       })
     case 'model-grounding':
       return t('settings.web.route.reasonModelGrounding', {
-        llm: route.llmProvider ?? route.resolvedProviderId ?? '',
-        provider: route.resolvedProviderId ?? '',
+        llm: route.llmProvider ?? providerName,
+        provider: providerName,
       })
     case 'third-party':
       return t('settings.web.route.reasonThirdParty', {
-        provider: route.resolvedProviderId ?? '',
+        provider: providerName,
       })
     case 'explicit-provider':
       return route.resolvedProviderId
-        ? t('settings.web.route.reasonExplicit', { provider: route.resolvedProviderId })
-        : t('settings.web.route.reasonExplicitNotReady', { provider: route.requestedProvider })
+        ? t('settings.web.route.reasonExplicit', { provider: providerName })
+        : t('settings.web.route.reasonExplicitNotReady', {
+            provider: formatWebProviderName(route.requestedProvider, t),
+          })
     case 'unconfigured':
       return route.llmProvider
         ? t('settings.web.route.reasonUnconfiguredForLlm', { llm: route.llmProvider })
@@ -146,6 +171,7 @@ interface ThirdPartyCredentialRowProps {
   readonly engine: ThirdPartyKeyEngineDef
   readonly status: ApsisWebProviderStatusLike | undefined
   readonly credentialRef: string
+  readonly disabled: boolean
   readonly busy: boolean
   readonly onSaveKey: (ref: string, value: string) => Promise<boolean>
   readonly onClearKey: (ref: string) => Promise<void>
@@ -157,6 +183,7 @@ function ThirdPartyCredentialRow({
   engine,
   status,
   credentialRef,
+  disabled,
   busy,
   onSaveKey,
   onClearKey,
@@ -165,8 +192,40 @@ function ThirdPartyCredentialRow({
 }: ThirdPartyCredentialRowProps): ReactNode {
   const inputId = useId()
   const [draft, setDraft] = useState('')
-  const ready = Boolean(status?.ready)
+  const draftRef = useRef('')
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const configured = Boolean(status?.configured)
+  const ready = !disabled && Boolean(status?.ready)
+  const controlDisabled = disabled || busy
+
+  const submitDraft = (): void => {
+    const submitted = draftRef.current.trim()
+    if (!submitted || controlDisabled) return
+    void onSaveKey(credentialRef, submitted).then(ok => {
+      if (!mountedRef.current) return
+      if (ok && draftRef.current.trim() === submitted) {
+        draftRef.current = ''
+        setDraft('')
+      }
+    })
+  }
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    const nativeEv = event.nativeEvent as KeyboardEvent & { readonly keyCode?: number }
+    if (nativeEv.isComposing || nativeEv.keyCode === 229) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      submitDraft()
+    }
+  }
 
   return (
     <div className={css.itemRow} data-apsis-web-engine={engine.id}>
@@ -184,16 +243,13 @@ function ThirdPartyCredentialRow({
                   : t('settings.common.unconfigured')}
             </SettingsBadge>
           </div>
-          <span className={css.itemSub}>
-            {t('settings.models.providers.apiKeyRef', { ref: credentialRef })}
-          </span>
         </div>
 
         <div className={css.itemActions}>
           <SettingsButton
             size="sm"
-            variant="ghost"
-            disabled={busy}
+            variant="default"
+            disabled={controlDisabled || !configured}
             onClick={() => {
               void onTest(engine.id)
             }}
@@ -211,29 +267,28 @@ function ThirdPartyCredentialRow({
           mono
           className={css.inlineGrow}
           value={draft}
-          disabled={busy}
+          disabled={controlDisabled}
           placeholder={t('settings.models.providers.apiKeyPlaceholder')}
-          onChange={e => setDraft(e.target.value)}
+          onChange={e => {
+            const nextVal = e.target.value
+            draftRef.current = nextVal
+            setDraft(nextVal)
+          }}
+          onKeyDown={handleKeyDown}
         />
         <SettingsButton
           size="sm"
-          variant="primary"
-          disabled={busy || !draft.trim()}
-          onClick={() => {
-            const trimmed = draft.trim()
-            if (!trimmed) return
-            void onSaveKey(credentialRef, trimmed).then(ok => {
-              if (ok) setDraft('')
-            })
-          }}
+          variant="default"
+          disabled={controlDisabled || !draft.trim()}
+          onClick={submitDraft}
         >
           {t('settings.models.providers.saveKey')}
         </SettingsButton>
         {configured && (
           <SettingsButton
             size="sm"
-            variant="ghost"
-            disabled={busy}
+            variant="default"
+            disabled={controlDisabled}
             onClick={() => {
               void onClearKey(credentialRef)
             }}
@@ -246,184 +301,278 @@ function ThirdPartyCredentialRow({
   )
 }
 
-export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps): ReactNode {
+export function WebSearchSection({
+  adapter,
+  t: explicitT,
+  onSaved,
+  onClearSaved,
+}: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
   const state = useSettingsObservable(adapter.web.state)
   const { snapshot, formValues } = state
 
-  const fallbackSelectId = useId()
   const searxngUrlId = useId()
-  const timeoutInputId = useId()
-  const openaiContextId = useId()
-  const claudeMaxUsesId = useId()
-  const bochaFreshnessId = useId()
-  const tavilyDepthId = useId()
-  const searxngLangId = useId()
-  const searxngCatId = useId()
-  const geminiModelId = useId()
-  const openaiModelId = useId()
-  const claudeModelId = useId()
-  const openrouterModelId = useId()
-  const geminiBaseUrlId = useId()
-  const openaiBaseUrlId = useId()
-  const claudeBaseUrlId = useId()
-  const openrouterBaseUrlId = useId()
+  const searxngErrorId = useId()
+  const enableLabelId = useId()
+  const preferNativeLabelId = useId()
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [probedRoute, setProbedRoute] = useState<ApsisWebRouteResolutionLike | null>(null)
+  const [searxngError, setSearxngError] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<ApsisWebSearchTestResultLike | null>(null)
-  const [savedNotice, setSavedNotice] = useState(false)
-
   const [searxngDraft, setSearxngDraft] = useState(formValues.searxngBaseURL ?? '')
-  const [timeoutDraft, setTimeoutDraft] = useState(String(formValues.requestTimeoutMs ?? 45000))
-  const [claudeMaxUsesDraft, setClaudeMaxUsesDraft] = useState(
-    String(formValues.claudeMaxUses ?? 3),
-  )
-  const [searxngLangDraft, setSearxngLangDraft] = useState(formValues.searxngLanguage ?? '')
-  const [searxngCatDraft, setSearxngCatDraft] = useState(formValues.searxngCategories ?? '')
-  const [geminiModelDraft, setGeminiModelDraft] = useState(formValues.geminiModel ?? '')
-  const [openaiModelDraft, setOpenaiModelDraft] = useState(formValues.openaiModel ?? '')
-  const [claudeModelDraft, setClaudeModelDraft] = useState(formValues.claudeModel ?? '')
-  const [openrouterModelDraft, setOpenrouterModelDraft] = useState(formValues.openrouterModel ?? '')
-  const [geminiBaseUrlDraft, setGeminiBaseUrlDraft] = useState(formValues.geminiBaseURL ?? '')
-  const [openaiBaseUrlDraft, setOpenaiBaseUrlDraft] = useState(formValues.openaiBaseURL ?? '')
-  const [claudeBaseUrlDraft, setClaudeBaseUrlDraft] = useState(formValues.claudeBaseURL ?? '')
-  const [openrouterBaseUrlDraft, setOpenrouterBaseUrlDraft] = useState(
-    formValues.openrouterBaseURL ?? '',
-  )
+
+  const mountedRef = useRef(true)
+  const busyActionRef = useRef<string | null>(null)
+  const savedSeqRef = useRef(0)
+  const searxngDraftRef = useRef(formValues.searxngBaseURL ?? '')
+  const searxngDirtyRef = useRef(false)
+  const prevCommittedSearxngRef = useRef((formValues.searxngBaseURL ?? '').trim())
+  const lastCommittedSearxngRef = useRef((formValues.searxngBaseURL ?? '').trim())
+  const inFlightSearxngCommitRef = useRef<Promise<boolean> | null>(null)
+  const inFlightSearxngValueRef = useRef<string | null>(null)
 
   useEffect(() => {
-    setSearxngDraft(formValues.searxngBaseURL ?? '')
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const setBusy = (next: string | null): void => {
+    busyActionRef.current = next
+    setBusyAction(next)
+  }
+
+  useEffect(() => {
+    const nextRaw = formValues.searxngBaseURL ?? ''
+    const nextTrimmed = nextRaw.trim()
+    if (nextTrimmed === prevCommittedSearxngRef.current) return
+    prevCommittedSearxngRef.current = nextTrimmed
+    lastCommittedSearxngRef.current = nextTrimmed
+    if (!searxngDirtyRef.current && !inFlightSearxngCommitRef.current) {
+      searxngDraftRef.current = nextRaw
+      setSearxngDraft(nextRaw)
+      setSearxngError(null)
+    }
   }, [formValues.searxngBaseURL])
-
-  useEffect(() => {
-    if (formValues.requestTimeoutMs !== undefined) {
-      setTimeoutDraft(String(formValues.requestTimeoutMs))
-    }
-  }, [formValues.requestTimeoutMs])
-
-  useEffect(() => {
-    if (formValues.claudeMaxUses !== undefined) {
-      setClaudeMaxUsesDraft(String(formValues.claudeMaxUses))
-    }
-  }, [formValues.claudeMaxUses])
-
-  useEffect(() => {
-    setSearxngLangDraft(formValues.searxngLanguage ?? '')
-  }, [formValues.searxngLanguage])
-
-  useEffect(() => {
-    setSearxngCatDraft(formValues.searxngCategories ?? '')
-  }, [formValues.searxngCategories])
-
-  useEffect(() => {
-    setGeminiModelDraft(formValues.geminiModel ?? '')
-    setOpenaiModelDraft(formValues.openaiModel ?? '')
-    setClaudeModelDraft(formValues.claudeModel ?? '')
-    setOpenrouterModelDraft(formValues.openrouterModel ?? '')
-    setGeminiBaseUrlDraft(formValues.geminiBaseURL ?? '')
-    setOpenaiBaseUrlDraft(formValues.openaiBaseURL ?? '')
-    setClaudeBaseUrlDraft(formValues.claudeBaseURL ?? '')
-    setOpenrouterBaseUrlDraft(formValues.openrouterBaseURL ?? '')
-  }, [
-    formValues.claudeBaseURL,
-    formValues.claudeModel,
-    formValues.geminiBaseURL,
-    formValues.geminiModel,
-    formValues.openaiBaseURL,
-    formValues.openaiModel,
-    formValues.openrouterBaseURL,
-    formValues.openrouterModel,
-  ])
 
   const enableWebSearch = formValues.enableWebSearch ?? snapshot?.enableWebSearch ?? true
   const preferNativeModelSearch =
     formValues.preferNativeModelSearch ?? snapshot?.preferNativeModelSearch ?? true
-  const fallbackChoice: FallbackThirdPartyChoice =
-    formValues.fallbackThirdPartyProvider ?? snapshot?.fallbackThirdPartyProvider ?? 'auto'
+  const thirdPartyDisabled = !state.writable || !enableWebSearch
+  const activeRoute: ApsisWebRouteResolutionLike | null = snapshot?.currentRoute ?? null
 
-  const runAction = async (name: string, fn: () => Promise<void>): Promise<boolean> => {
-    setBusyAction(name)
+  const waitForPendingSearxngCommit = async (): Promise<boolean> => {
+    const pending = inFlightSearxngCommitRef.current
+    if (!pending) return true
+    return pending
+  }
+
+  const runMutatingAction = async (
+    name: string,
+    fn: () => Promise<void>,
+    options?: { readonly awaitSearxngCommit?: boolean },
+  ): Promise<boolean> => {
+    if (busyActionRef.current !== null) return false
+    const seq = ++savedSeqRef.current
+    setBusy(name)
     setActionError(null)
-    setSavedNotice(false)
+    onClearSaved?.()
+    let searxngCommitFailed = false
     try {
+      if (options?.awaitSearxngCommit && inFlightSearxngCommitRef.current) {
+        const commitOk = await inFlightSearxngCommitRef.current.catch(() => false)
+        if (!commitOk) {
+          searxngCommitFailed = true
+        }
+      }
       await fn()
+      if (!mountedRef.current) return true
+      if (!searxngCommitFailed && savedSeqRef.current === seq) {
+        onSaved?.()
+      }
       return true
     } catch (err) {
+      if (!mountedRef.current) return false
+      savedSeqRef.current += 1
       setActionError(err instanceof Error ? err.message : String(err))
+      onClearSaved?.()
       return false
     } finally {
-      setBusyAction(null)
+      if (mountedRef.current && busyActionRef.current === name) {
+        setBusy(null)
+      }
     }
   }
 
   const updateField = async <K extends keyof SettingsWebFormValues>(
     field: K,
     value: SettingsWebFormValues[K],
-  ): Promise<void> => {
-    await runAction(`field:${String(field)}`, async () => {
-      await adapter.web.updateField(field, value)
-      setSavedNotice(true)
-    })
+  ): Promise<boolean> => {
+    if (field === 'enableWebSearch' && value === false) {
+      setTestResult(null)
+      setSearxngError(null)
+    }
+    return runMutatingAction(
+      `field:${String(field)}`,
+      async () => {
+        await adapter.web.updateField(field, value)
+      },
+      { awaitSearxngCommit: field !== 'searxngBaseURL' },
+    )
   }
 
-  const handleProbeRoute = async (): Promise<void> => {
-    await runAction('probe', async () => {
-      const route = await adapter.web.probeRoute()
-      setProbedRoute(route)
-    })
+  const handleRetryRefresh = async (): Promise<void> => {
+    if (busyActionRef.current !== null) return
+    setBusy('retry')
+    setActionError(null)
+    try {
+      await adapter.web.refresh()
+    } catch (err) {
+      if (!mountedRef.current) return
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mountedRef.current && busyActionRef.current === 'retry') {
+        setBusy(null)
+      }
+    }
   }
 
-  const handleTestSearch = async (providerId?: string): Promise<void> => {
-    await runAction(providerId ? `test:${providerId}` : 'test', async () => {
-      const result = await adapter.web.testSearch(providerId ? { providerId } : undefined)
+  const handleTestSearch = async (explicitProviderId?: string): Promise<void> => {
+    if (!enableWebSearch || busyActionRef.current !== null) return
+    const requestedProvider = activeRoute?.requestedProvider?.trim()
+    const targetProviderId =
+      explicitProviderId ??
+      (requestedProvider && requestedProvider !== 'apsis-auto' ? requestedProvider : undefined)
+    const actionKey = targetProviderId ? `test:${targetProviderId}` : 'test'
+    setBusy(actionKey)
+    setActionError(null)
+    setTestResult(null)
+    try {
+      const commitOk = await waitForPendingSearxngCommit()
+      if (!mountedRef.current) return
+      const targetsSearxng =
+        targetProviderId === 'searxng' ||
+        (!targetProviderId && activeRoute?.resolvedProviderId === 'searxng')
+      if (!commitOk && targetsSearxng) {
+        return
+      }
+      const result = await adapter.web.testSearch(
+        targetProviderId ? { providerId: targetProviderId } : undefined,
+      )
+      if (!mountedRef.current) return
       setTestResult(result)
-    })
+    } catch (err) {
+      if (!mountedRef.current) return
+      setActionError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (mountedRef.current && busyActionRef.current === actionKey) {
+        setBusy(null)
+      }
+    }
   }
 
   const handleSaveKey = async (ref: string, value: string): Promise<boolean> =>
-    runAction(`key:${ref}`, async () => {
+    runMutatingAction(`key:${ref}`, async () => {
       await adapter.web.setCredential(ref, value)
-      setSavedNotice(true)
     })
 
   const handleClearKey = async (ref: string): Promise<void> => {
-    await runAction(`unset:${ref}`, async () => {
+    await runMutatingAction(`unset:${ref}`, async () => {
       await adapter.web.unsetCredential(ref)
-      setSavedNotice(true)
     })
   }
 
-  const commitStringField = (
-    field: keyof SettingsWebFormValues,
-    draftValue: string,
-    currentValue: string | undefined,
-  ): void => {
-    const trimmed = draftValue.trim()
-    if (trimmed === (currentValue ?? '')) return
-    void updateField(field as never, trimmed as never)
+  const commitSearxngUrl = (rawValue = searxngDraftRef.current): Promise<boolean> => {
+    if (thirdPartyDisabled) return Promise.resolve(false)
+    const trimmed = rawValue.trim()
+
+    if (inFlightSearxngCommitRef.current && inFlightSearxngValueRef.current === trimmed) {
+      return inFlightSearxngCommitRef.current
+    }
+
+    if (!inFlightSearxngCommitRef.current && trimmed === lastCommittedSearxngRef.current) {
+      searxngDirtyRef.current = false
+      setSearxngError(null)
+      return Promise.resolve(true)
+    }
+
+    if (trimmed.length > 0 && !isValidHttpUrlInput(trimmed)) {
+      onClearSaved?.()
+      setSearxngError(t('settings.web.thirdParty.searxngInvalidUrl'))
+      return Promise.resolve(false)
+    }
+
+    const previousInFlight = inFlightSearxngCommitRef.current
+    const seq = ++savedSeqRef.current
+    setSearxngError(null)
+    setActionError(null)
+    onClearSaved?.()
+    if (searxngDraftRef.current === rawValue) {
+      searxngDraftRef.current = trimmed
+      setSearxngDraft(trimmed)
+    }
+
+    let promise: Promise<boolean> | null = null
+    promise = (async (): Promise<boolean> => {
+      try {
+        if (previousInFlight) {
+          await previousInFlight.catch(() => false)
+        }
+        if (trimmed === lastCommittedSearxngRef.current) {
+          if (searxngDraftRef.current.trim() === trimmed) {
+            searxngDirtyRef.current = false
+          }
+          return true
+        }
+        await adapter.web.updateField('searxngBaseURL', trimmed)
+        lastCommittedSearxngRef.current = trimmed
+        prevCommittedSearxngRef.current = trimmed
+        if (searxngDraftRef.current.trim() === trimmed) {
+          searxngDirtyRef.current = false
+        }
+        if (!mountedRef.current) return true
+        if (savedSeqRef.current === seq) {
+          onSaved?.()
+        }
+        return true
+      } catch (err) {
+        if (!mountedRef.current) return false
+        savedSeqRef.current += 1
+        setActionError(err instanceof Error ? err.message : String(err))
+        onClearSaved?.()
+        return false
+      } finally {
+        if (inFlightSearxngCommitRef.current === promise) {
+          inFlightSearxngCommitRef.current = null
+          inFlightSearxngValueRef.current = null
+        }
+      }
+    })()
+
+    inFlightSearxngCommitRef.current = promise
+    inFlightSearxngValueRef.current = trimmed
+    return promise
   }
 
-  const commitNumberField = (
-    field: 'requestTimeoutMs' | 'claudeMaxUses',
-    draftValue: string,
-    currentValue: number | undefined,
-    min: number,
-    max: number,
-  ): void => {
-    const parsed = Number(draftValue)
-    if (!Number.isFinite(parsed)) return
-    const clamped = Math.max(min, Math.min(max, Math.round(parsed)))
-    if (clamped === currentValue) return
-    void updateField(field, clamped)
+  const handleSearxngKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    const nativeEv = event.nativeEvent as KeyboardEvent & { readonly keyCode?: number }
+    if (nativeEv.isComposing || nativeEv.keyCode === 229) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      void commitSearxngUrl(searxngDraftRef.current)
+    }
   }
 
-  const activeRoute = probedRoute ?? snapshot?.currentRoute ?? null
-  const deepseekNativeStatus = useMemo(
-    () => findProviderStatus(snapshot?.providers, 'deepseek-search-api'),
-    [snapshot?.providers],
-  )
+  const readyNativeChannels = useMemo(() => {
+    if (!enableWebSearch || !snapshot?.providers) return []
+    return NATIVE_CHANNEL_ORDER.filter(ch => {
+      const st = findProviderStatus(snapshot.providers, ch.id)
+      return Boolean(st?.enabled && st?.ready)
+    })
+  }, [enableWebSearch, snapshot?.providers])
+
   const searxngStatus = useMemo(
     () => findProviderStatus(snapshot?.providers, 'searxng'),
     [snapshot?.providers],
@@ -442,6 +591,28 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
     )
   }
 
+  const statusTone = !enableWebSearch
+    ? 'neutral'
+    : activeRoute?.resolvedProviderId
+      ? 'success'
+      : 'warn'
+
+  const statusText = !enableWebSearch
+    ? t('settings.web.status.disabled')
+    : activeRoute?.resolvedProviderId
+      ? t('settings.web.status.currentSource', {
+          source: formatWebProviderName(activeRoute.resolvedProviderId, t),
+        })
+      : t('settings.web.status.unconfigured')
+
+  const activeRouteReason = activeRoute ? formatWebRouteReason(activeRoute, t) : undefined
+  const showUnresolvedRouteTip = Boolean(
+    enableWebSearch && !activeRoute?.resolvedProviderId && activeRoute?.reason,
+  )
+
+  const searxngConfigured = Boolean(searxngStatus?.configured)
+  const searxngReady = !thirdPartyDisabled && Boolean(searxngStatus?.ready)
+
   return (
     <div className={css.sectionStack} data-apsis-settings-section="web">
       <SettingsSectionHeader
@@ -459,8 +630,10 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
           action={
             <SettingsButton
               size="sm"
+              variant="default"
+              disabled={busyAction !== null}
               onClick={() => {
-                void runAction('retry', () => adapter.web.refresh())
+                void handleRetryRefresh()
               }}
             >
               {t('settings.common.retry')}
@@ -473,28 +646,26 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
 
       {actionError && (
         <SettingsBanner tone="danger">
-          {`${t('settings.common.errorPrefix')}: ${actionError}`}
+          {`${t('settings.common.errorPrefix')}:${actionError}`}
         </SettingsBanner>
-      )}
-
-      {savedNotice && !actionError && (
-        <SettingsBanner tone="success">{t('settings.common.saved')}</SettingsBanner>
       )}
 
       {state.status === 'ready' && !state.writable && (
         <SettingsBanner tone="info">{t('settings.common.readOnly')}</SettingsBanner>
       )}
 
-      {/* 1. Routing Policy */}
+      {/* Card 1: Search Policy + Compact Single-Line Status Bar */}
       <SettingsCard title={t('settings.web.routing.title')}>
         <SettingsRow
           label={t('settings.web.routing.enable')}
-          description={t('settings.web.routing.enableDesc')}
+          labelId={enableLabelId}
+          helpTip={t('settings.web.routing.enableDesc')}
+          helpTipTestId="settings-web-enable-help"
           control={
             <SettingsToggle
               checked={enableWebSearch}
               disabled={!state.writable || busyAction !== null}
-              ariaLabel={t('settings.web.routing.enable')}
+              ariaLabelledBy={enableLabelId}
               data-testid="web-enable-toggle"
               onChange={checked => {
                 void updateField('enableWebSearch', checked)
@@ -505,13 +676,16 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
 
         <SettingsRow
           label={t('settings.web.routing.preferNative')}
-          description={t('settings.web.routing.preferNativeDesc')}
+          labelId={preferNativeLabelId}
+          helpTip={t('settings.web.routing.preferNativeDesc')}
+          helpTipTestId="settings-web-prefer-native-help"
           muted={!enableWebSearch}
           control={
             <SettingsToggle
               checked={preferNativeModelSearch}
               disabled={!state.writable || !enableWebSearch || busyAction !== null}
-              ariaLabel={t('settings.web.routing.preferNative')}
+              ariaLabelledBy={preferNativeLabelId}
+              data-testid="web-prefer-native-toggle"
               onChange={checked => {
                 void updateField('preferNativeModelSearch', checked)
               }}
@@ -519,213 +693,80 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
           }
         />
 
-        <SettingsRow
-          label={t('settings.web.routing.fallback')}
-          htmlFor={fallbackSelectId}
-          muted={!enableWebSearch}
-          control={
-            <SettingsSelect
-              id={fallbackSelectId}
-              value={fallbackChoice}
-              disabled={!state.writable || !enableWebSearch || busyAction !== null}
-              onChange={e => {
-                void updateField(
-                  'fallbackThirdPartyProvider',
-                  e.target.value as FallbackThirdPartyChoice,
-                )
-              }}
-            >
-              <option value="auto">{t('settings.web.routing.fallbackAuto')}</option>
-              <option value="bocha">{t('settings.web.thirdParty.bocha')}</option>
-              <option value="tavily">{t('settings.web.thirdParty.tavily')}</option>
-              <option value="brave">{t('settings.web.thirdParty.brave')}</option>
-              <option value="searxng">{t('settings.web.thirdParty.searxng')}</option>
-            </SettingsSelect>
+        <div
+          className={
+            enableWebSearch
+              ? opsCss.webStatusBar
+              : `${opsCss.webStatusBar} ${opsCss.webStatusBarMuted}`
           }
-        />
-      </SettingsCard>
-
-      {/* 2. Resolved Route & Diagnostics */}
-      <SettingsCard
-        title={t('settings.web.route.title')}
-        actions={
-          <>
-            <SettingsButton
-              size="sm"
-              disabled={busyAction !== null}
-              data-testid="web-probe-route-btn"
-              onClick={() => {
-                void handleProbeRoute()
-              }}
+          data-testid="web-status-bar"
+        >
+          <div className={opsCss.webStatusMain}>
+            <SettingsBadge
+              tone={statusTone}
+              dot
+              title={activeRouteReason}
+              data-testid="web-status-summary"
             >
-              {t('settings.web.route.probe')}
-            </SettingsButton>
-            <SettingsButton
-              size="sm"
-              variant="default"
-              disabled={busyAction !== null}
-              data-testid="web-test-search-btn"
-              onClick={() => {
-                void handleTestSearch()
-              }}
-            >
-              {busyAction?.startsWith('test')
-                ? t('settings.web.route.testing')
-                : t('settings.web.route.test')}
-            </SettingsButton>
-          </>
-        }
-      >
-        <div className={css.kvGrid}>
-          <div className={css.kvCell}>
-            <span className={css.kvLabel}>{t('settings.web.route.searchProvider')}</span>
-            <span className={css.kvValue}>
-              <span className={css.inlineCode}>
-                {snapshot?.activeWebSearchProvider ?? t('settings.common.unconfigured')}
-              </span>
-            </span>
-          </div>
+              {statusText}
+            </SettingsBadge>
 
-          <div className={css.kvCell}>
-            <span className={css.kvLabel}>{t('settings.web.route.fetchProvider')}</span>
-            <span className={css.kvValue}>
-              <span className={css.inlineCode}>
-                {snapshot?.activeWebFetchProvider ?? t('settings.common.unconfigured')}
-              </span>
-              {snapshot && (
-                <SettingsBadge tone={snapshot.fetchHealthy ? 'success' : 'danger'} dot>
-                  {snapshot.fetchHealthy
-                    ? t('settings.web.route.fetchHealthy')
-                    : t('settings.web.route.fetchDegraded')}
-                </SettingsBadge>
-              )}
-            </span>
-          </div>
+            {showUnresolvedRouteTip && activeRouteReason && (
+              <FieldHelpTip
+                text={activeRouteReason}
+                data-testid="web-status-reason-help"
+              />
+            )}
 
-          <div className={css.kvCell}>
-            <span className={css.kvLabel}>{t('settings.web.route.resolved')}</span>
-            <span className={css.kvValue}>
-              <span className={css.inlineCode}>
-                {activeRoute?.resolvedProviderId ?? t('settings.common.unconfigured')}
-              </span>
-            </span>
-            {activeRoute && (
-              <span className={css.itemSub}>{formatWebRouteReason(activeRoute, t)}</span>
+            {readyNativeChannels.length > 0 && (
+              <div className={opsCss.webNativeList} data-testid="web-ready-native-channels">
+                <span className={opsCss.metaMuted}>{t('settings.web.status.nativeReady')}</span>
+                {readyNativeChannels.map(ch => (
+                  <SettingsBadge key={ch.id} tone="neutral" data-apsis-native-channel={ch.id}>
+                    {ch.label}
+                  </SettingsBadge>
+                ))}
+              </div>
             )}
           </div>
+
+          <SettingsButton
+            size="sm"
+            variant="default"
+            disabled={!enableWebSearch || busyAction !== null}
+            data-testid="web-test-search-btn"
+            onClick={() => {
+              void handleTestSearch()
+            }}
+          >
+            {busyAction?.startsWith('test')
+              ? t('settings.web.route.testing')
+              : t('settings.web.route.test')}
+          </SettingsButton>
         </div>
 
-        {probedRoute && (
-          <SettingsBanner tone={probedRoute.resolvedProviderId ? 'info' : 'warn'}>
-            <span data-testid="web-probe-result">
-              {t('settings.web.route.probedResult', {
-                provider: probedRoute.resolvedProviderId ?? t('settings.common.unconfigured'),
-                reason: formatWebRouteReason(probedRoute, t),
-              })}
-            </span>
-          </SettingsBanner>
-        )}
-
-        {testResult && (
-          <SettingsBanner tone="success">
-            <span data-testid="web-test-result">
+        {testResult && enableWebSearch && (
+          <div className={opsCss.webTestResultRow} role="status" data-testid="web-test-result">
+            <span>
               {t('settings.web.route.testSuccess', {
-                provider: testResult.resolvedProviderId ?? testResult.providerId,
+                provider: formatWebProviderName(
+                  testResult.resolvedProviderId ?? testResult.providerId,
+                  t,
+                ),
                 count: testResult.sourceCount,
                 duration: testResult.durationMs,
               })}
             </span>
-          </SettingsBanner>
+          </div>
         )}
       </SettingsCard>
 
-      {/* 3. Model-Native Grounding Channels */}
-      <SettingsCard
-        title={t('settings.web.grounding.title')}
-        description={t('settings.web.grounding.desc')}
-      >
-        <div className={css.itemList}>
-          {/* Built-in DeepSeek native search channel (follows preferNativeModelSearch policy) */}
-          <div className={css.itemRow} data-apsis-web-grounding="deepseek-search-api">
-            <div className={css.itemHeader}>
-              <div className={css.itemMain}>
-                <div className={css.itemTitleRow}>
-                  <span className={css.itemTitle}>{t('settings.web.grounding.deepseek')}</span>
-                  <SettingsBadge
-                    tone={deepseekNativeStatus?.ready ? 'success' : 'neutral'}
-                    dot
-                  >
-                    {deepseekNativeStatus?.ready
-                      ? t('settings.common.ready')
-                      : deepseekNativeStatus?.configured
-                        ? t('settings.common.configured')
-                        : t('settings.common.unconfigured')}
-                  </SettingsBadge>
-                </div>
-                <span className={css.itemSub}>{t('settings.web.grounding.deepseekSub')}</span>
-              </div>
-
-              <div className={css.itemActions}>
-                <SettingsBadge tone="neutral">
-                  {enableWebSearch && preferNativeModelSearch
-                    ? t('settings.web.grounding.followsNative')
-                    : t('settings.web.grounding.pausedByPolicy')}
-                </SettingsBadge>
-              </div>
-            </div>
-          </div>
-
-          {GROUNDING_CHANNELS.map(channel => {
-            const status = findProviderStatus(snapshot?.providers, channel.id)
-            const checked = formValues[channel.toggleField] ?? status?.enabled ?? true
-            const ready = Boolean(status?.ready)
-            const configured = Boolean(status?.configured)
-            const subParts = [
-              status?.model,
-              status?.credentialRef ?? channel.defaultRef,
-              channel.noteKey ? t(channel.noteKey) : undefined,
-            ].filter(Boolean)
-
-            return (
-              <div key={channel.id} className={css.itemRow} data-apsis-web-grounding={channel.id}>
-                <div className={css.itemHeader}>
-                  <div className={css.itemMain}>
-                    <div className={css.itemTitleRow}>
-                      <span className={css.itemTitle}>{t(channel.labelKey)}</span>
-                      <SettingsBadge tone={ready ? 'success' : 'neutral'} dot>
-                        {ready
-                          ? t('settings.common.ready')
-                          : configured
-                            ? t('settings.common.configured')
-                            : t('settings.common.unconfigured')}
-                      </SettingsBadge>
-                    </div>
-                    {subParts.length > 0 && (
-                      <span className={css.itemSub}>{subParts.join(' · ')}</span>
-                    )}
-                  </div>
-
-                  <div className={css.itemActions}>
-                    <SettingsToggle
-                      checked={checked}
-                      disabled={!state.writable || !enableWebSearch || busyAction !== null}
-                      ariaLabel={t(channel.labelKey)}
-                      onChange={next => {
-                        void updateField(channel.toggleField, next)
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </SettingsCard>
-
-      {/* 4. Third-Party Engines & Credentials + Advanced Drawer */}
+      {/* Card 2: Third-Party Search Engines (fully linked to master switch) */}
       <SettingsCard
         title={t('settings.web.thirdParty.title')}
         description={t('settings.web.thirdParty.desc')}
+        className={thirdPartyDisabled ? opsCss.webSectionDisabled : undefined}
+        data-testid="settings-web-third-party"
       >
         <div className={css.itemList}>
           {THIRD_PARTY_KEY_ENGINES.map(engine => {
@@ -738,6 +779,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                 engine={engine}
                 status={status}
                 credentialRef={credRef}
+                disabled={thirdPartyDisabled}
                 busy={busyAction !== null}
                 onSaveKey={handleSaveKey}
                 onClearKey={handleClearKey}
@@ -747,7 +789,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
             )
           })}
 
-          {/* Self-hosted SearXNG */}
+          {/* Self-hosted SearXNG (auto-save on blur / Enter) */}
           <div className={css.itemRow} data-apsis-web-engine="searxng">
             <div className={css.itemHeader}>
               <div className={css.itemMain}>
@@ -755,13 +797,10 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                   <label className={css.itemTitle} htmlFor={searxngUrlId}>
                     {t('settings.web.thirdParty.searxng')}
                   </label>
-                  <SettingsBadge
-                    tone={searxngStatus?.ready ? 'success' : 'neutral'}
-                    dot
-                  >
-                    {searxngStatus?.ready
+                  <SettingsBadge tone={searxngReady ? 'success' : 'neutral'} dot>
+                    {searxngReady
                       ? t('settings.common.ready')
-                      : searxngStatus?.configured
+                      : searxngConfigured
                         ? t('settings.common.configured')
                         : t('settings.common.unconfigured')}
                   </SettingsBadge>
@@ -770,10 +809,24 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
               <div className={css.itemActions}>
                 <SettingsButton
                   size="sm"
-                  variant="ghost"
-                  disabled={busyAction !== null}
+                  variant="default"
+                  disabled={
+                    thirdPartyDisabled ||
+                    busyAction !== null ||
+                    (!searxngConfigured && !searxngDraft.trim())
+                  }
                   onClick={() => {
-                    void handleTestSearch('searxng')
+                    void (async () => {
+                      const trimmed = searxngDraftRef.current.trim()
+                      if (
+                        trimmed !== lastCommittedSearxngRef.current ||
+                        inFlightSearxngCommitRef.current
+                      ) {
+                        const ok = await commitSearxngUrl(trimmed)
+                        if (!ok) return
+                      }
+                      await handleTestSearch('searxng')
+                    })()
                   }}
                 >
                   {t('settings.web.route.test')}
@@ -788,333 +841,50 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                 mono
                 className={css.inlineGrow}
                 value={searxngDraft}
-                disabled={!state.writable || busyAction !== null}
+                disabled={thirdPartyDisabled || busyAction !== null}
+                aria-invalid={searxngError ? true : undefined}
+                aria-describedby={searxngError ? searxngErrorId : undefined}
                 placeholder={t('settings.web.thirdParty.searxngPlaceholder')}
-                onChange={e => setSearxngDraft(e.target.value)}
-              />
-              <SettingsButton
-                size="sm"
-                disabled={!state.writable || busyAction !== null}
-                onClick={() => {
-                  void updateField('searxngBaseURL', searxngDraft.trim())
+                onChange={e => {
+                  const nextVal = e.target.value
+                  searxngDraftRef.current = nextVal
+                  searxngDirtyRef.current = true
+                  setSearxngDraft(nextVal)
+                  if (searxngError) {
+                    const nextTrimmed = nextVal.trim()
+                    if (
+                      nextTrimmed.length === 0 ||
+                      nextTrimmed === lastCommittedSearxngRef.current ||
+                      isValidHttpUrlInput(nextTrimmed)
+                    ) {
+                      setSearxngError(null)
+                    }
+                  }
                 }}
-              >
-                {t('settings.common.save')}
-              </SettingsButton>
+                onBlur={() => {
+                  if (!searxngDirtyRef.current) return
+                  void commitSearxngUrl()
+                }}
+                onKeyDown={handleSearxngKeyDown}
+              />
             </div>
+
+            {searxngError && (
+              <span
+                id={searxngErrorId}
+                role="alert"
+                className={opsCss.shortcutError}
+                data-testid="web-searxng-error"
+              >
+                {searxngError}
+              </span>
+            )}
           </div>
         </div>
-
-        <SettingsDisclosure label={t('settings.common.advancedToggle')}>
-          <div className={css.fieldGrid}>
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={timeoutInputId}>
-                {t('settings.web.routing.timeoutMs')}
-              </label>
-              <SettingsInput
-                id={timeoutInputId}
-                type="number"
-                mono
-                min={3000}
-                max={180000}
-                value={timeoutDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setTimeoutDraft(e.target.value)}
-                onBlur={() =>
-                  commitNumberField(
-                    'requestTimeoutMs',
-                    timeoutDraft,
-                    formValues.requestTimeoutMs,
-                    3000,
-                    180000,
-                  )
-                }
-              />
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={openaiContextId}>
-                {t('settings.web.advanced.openaiContext')}
-              </label>
-              <SettingsSelect
-                id={openaiContextId}
-                value={formValues.openaiSearchContextSize ?? 'medium'}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => {
-                  void updateField(
-                    'openaiSearchContextSize',
-                    e.target.value as 'low' | 'medium' | 'high',
-                  )
-                }}
-              >
-                <option value="low">{t('settings.web.advanced.openaiContext.low')}</option>
-                <option value="medium">{t('settings.web.advanced.openaiContext.medium')}</option>
-                <option value="high">{t('settings.web.advanced.openaiContext.high')}</option>
-              </SettingsSelect>
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={claudeMaxUsesId}>
-                {t('settings.web.advanced.claudeMaxUses')}
-              </label>
-              <SettingsInput
-                id={claudeMaxUsesId}
-                type="number"
-                mono
-                min={1}
-                max={10}
-                value={claudeMaxUsesDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setClaudeMaxUsesDraft(e.target.value)}
-                onBlur={() =>
-                  commitNumberField(
-                    'claudeMaxUses',
-                    claudeMaxUsesDraft,
-                    formValues.claudeMaxUses,
-                    1,
-                    10,
-                  )
-                }
-              />
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={bochaFreshnessId}>
-                {t('settings.web.advanced.bochaFreshness')}
-              </label>
-              <SettingsSelect
-                id={bochaFreshnessId}
-                value={formValues.bochaFreshness ?? 'noLimit'}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => {
-                  void updateField(
-                    'bochaFreshness',
-                    e.target.value as SettingsWebFormValues['bochaFreshness'],
-                  )
-                }}
-              >
-                <option value="noLimit">{t('settings.web.advanced.bochaFreshness.noLimit')}</option>
-                <option value="oneDay">{t('settings.web.advanced.bochaFreshness.oneDay')}</option>
-                <option value="oneWeek">{t('settings.web.advanced.bochaFreshness.oneWeek')}</option>
-                <option value="oneMonth">{t('settings.web.advanced.bochaFreshness.oneMonth')}</option>
-                <option value="oneYear">{t('settings.web.advanced.bochaFreshness.oneYear')}</option>
-              </SettingsSelect>
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={tavilyDepthId}>
-                {t('settings.web.advanced.tavilyDepth')}
-              </label>
-              <SettingsSelect
-                id={tavilyDepthId}
-                value={formValues.tavilySearchDepth ?? 'basic'}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => {
-                  void updateField('tavilySearchDepth', e.target.value as 'basic' | 'advanced')
-                }}
-              >
-                <option value="basic">{t('settings.web.advanced.tavilyDepth.basic')}</option>
-                <option value="advanced">{t('settings.web.advanced.tavilyDepth.advanced')}</option>
-              </SettingsSelect>
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={searxngLangId}>
-                {t('settings.web.advanced.searxngLang')}
-              </label>
-              <SettingsInput
-                id={searxngLangId}
-                mono
-                value={searxngLangDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setSearxngLangDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField(
-                    'searxngLanguage',
-                    searxngLangDraft,
-                    formValues.searxngLanguage,
-                  )
-                }
-              />
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={searxngCatId}>
-                {t('settings.web.advanced.searxngCategories')}
-              </label>
-              <SettingsInput
-                id={searxngCatId}
-                mono
-                value={searxngCatDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setSearxngCatDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField(
-                    'searxngCategories',
-                    searxngCatDraft,
-                    formValues.searxngCategories,
-                  )
-                }
-              />
-            </div>
-          </div>
-
-          <SettingsRow
-            label={t('settings.web.advanced.tavilyIncludeAnswer')}
-            control={
-              <SettingsToggle
-                checked={Boolean(formValues.tavilyIncludeAnswer)}
-                disabled={!state.writable || busyAction !== null}
-                ariaLabel={t('settings.web.advanced.tavilyIncludeAnswer')}
-                onChange={checked => {
-                  void updateField('tavilyIncludeAnswer', checked)
-                }}
-              />
-            }
-          />
-
-          <div className={css.fieldGrid}>
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={geminiModelId}>
-                {`${t('settings.web.grounding.gemini')} · ${t('settings.web.advanced.model')}`}
-              </label>
-              <SettingsInput
-                id={geminiModelId}
-                mono
-                value={geminiModelDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setGeminiModelDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField('geminiModel', geminiModelDraft, formValues.geminiModel)
-                }
-              />
-            </div>
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={geminiBaseUrlId}>
-                {`${t('settings.web.grounding.gemini')} · ${t('settings.web.advanced.baseUrl')}`}
-              </label>
-              <SettingsInput
-                id={geminiBaseUrlId}
-                type="url"
-                mono
-                value={geminiBaseUrlDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setGeminiBaseUrlDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField('geminiBaseURL', geminiBaseUrlDraft, formValues.geminiBaseURL)
-                }
-              />
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={openaiModelId}>
-                {`${t('settings.web.grounding.openai')} · ${t('settings.web.advanced.model')}`}
-              </label>
-              <SettingsInput
-                id={openaiModelId}
-                mono
-                value={openaiModelDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setOpenaiModelDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField('openaiModel', openaiModelDraft, formValues.openaiModel)
-                }
-              />
-            </div>
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={openaiBaseUrlId}>
-                {`${t('settings.web.grounding.openai')} · ${t('settings.web.advanced.baseUrl')}`}
-              </label>
-              <SettingsInput
-                id={openaiBaseUrlId}
-                type="url"
-                mono
-                value={openaiBaseUrlDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setOpenaiBaseUrlDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField('openaiBaseURL', openaiBaseUrlDraft, formValues.openaiBaseURL)
-                }
-              />
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={claudeModelId}>
-                {`${t('settings.web.grounding.claude')} · ${t('settings.web.advanced.model')}`}
-              </label>
-              <SettingsInput
-                id={claudeModelId}
-                mono
-                value={claudeModelDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setClaudeModelDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField('claudeModel', claudeModelDraft, formValues.claudeModel)
-                }
-              />
-            </div>
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={claudeBaseUrlId}>
-                {`${t('settings.web.grounding.claude')} · ${t('settings.web.advanced.baseUrl')}`}
-              </label>
-              <SettingsInput
-                id={claudeBaseUrlId}
-                type="url"
-                mono
-                value={claudeBaseUrlDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setClaudeBaseUrlDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField('claudeBaseURL', claudeBaseUrlDraft, formValues.claudeBaseURL)
-                }
-              />
-            </div>
-
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={openrouterModelId}>
-                {`${t('settings.web.grounding.openrouter')} · ${t('settings.web.advanced.model')}`}
-              </label>
-              <SettingsInput
-                id={openrouterModelId}
-                mono
-                value={openrouterModelDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setOpenrouterModelDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField(
-                    'openrouterModel',
-                    openrouterModelDraft,
-                    formValues.openrouterModel,
-                  )
-                }
-              />
-            </div>
-            <div className={css.fieldCell}>
-              <label className={css.fieldCellLabel} htmlFor={openrouterBaseUrlId}>
-                {`${t('settings.web.grounding.openrouter')} · ${t('settings.web.advanced.baseUrl')}`}
-              </label>
-              <SettingsInput
-                id={openrouterBaseUrlId}
-                type="url"
-                mono
-                value={openrouterBaseUrlDraft}
-                disabled={!state.writable || busyAction !== null}
-                onChange={e => setOpenrouterBaseUrlDraft(e.target.value)}
-                onBlur={() =>
-                  commitStringField(
-                    'openrouterBaseURL',
-                    openrouterBaseUrlDraft,
-                    formValues.openrouterBaseURL,
-                  )
-                }
-              />
-            </div>
-          </div>
-        </SettingsDisclosure>
       </SettingsCard>
 
-      {/* 5. Recent Searches (hidden when empty to avoid empty-card clutter) */}
-      {recentSearches.length > 0 && (
+      {/* Lightweight Recent Searches (only shown when enabled and non-empty) */}
+      {enableWebSearch && recentSearches.length > 0 && (
         <SettingsCard title={t('settings.web.recent.title')} data-testid="settings-web-recent">
           <div className={css.itemList}>
             {recentSearches.map((item, idx) => (
@@ -1142,7 +912,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                     </div>
                     <span className={css.itemSub}>
                       {t('settings.web.route.testSuccess', {
-                        provider: item.resolvedProviderId,
+                        provider: formatWebProviderName(item.resolvedProviderId, t),
                         count: item.sourceCount,
                         duration: item.durationMs,
                       })}
@@ -1156,6 +926,10 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
           </div>
         </SettingsCard>
       )}
+
+      <p className={opsCss.subtleNote} data-testid="web-ai-config-hint">
+        {t('settings.web.aiConfigHint')}
+      </p>
     </div>
   )
 }

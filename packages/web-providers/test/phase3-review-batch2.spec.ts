@@ -28,7 +28,10 @@ import {
 } from '../src/index.js'
 import { requestJson } from '../src/http.js'
 import { createDeepSeekNativeDelegate } from '../src/providers/apsis-auto.js'
-import { createClaudeWebSearchProvider } from '../src/providers/model-grounding.js'
+import {
+  createClaudeWebSearchProvider,
+  MAX_CLAUDE_PAUSE_TURN_CONTINUATIONS,
+} from '../src/providers/model-grounding.js'
 import { readPiAiRouteHints, resolveModelGroundingEndpointAndCredential } from '../src/credentials.js'
 
 class MemoryCredentialProvider extends CredentialProvider {
@@ -866,8 +869,14 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
         ctx: stubCtx,
         getConfig: () => ({ enableWebSearch: true, claudeWebSearchEnabled: true, requestTimeoutMs: 5_000 }) as never,
         getLedger: () => ({ record: (r: Record<string, unknown>) => records.push(r) }) as never,
-        fetchImpl: async () => {
+        fetchImpl: async (_url, init) => {
           reqs += 1
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            max_tokens?: number
+            tools?: Array<Record<string, unknown>>
+          }
+          expect(body.max_tokens).toBe(4096)
+          expect('max_uses' in (body.tools?.[0] ?? {})).toBe(false)
           if (reqs === 1) {
             return makeJsonResponse({
               stop_reason: 'pause_turn',
@@ -890,6 +899,34 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       expect((records[0]?.usage as { inputTokens?: number })?.inputTokens).toBe(100)
       expect((records[0]?.usage as { outputTokens?: number })?.outputTokens).toBe(40)
       expect(records[0]?.extraCostUsd).toBeGreaterThan(0.015)
+    }
+
+    // 4. UX-7.5: pause_turn caps cleanly at MAX_CLAUDE_PAUSE_TURN_CONTINUATIONS (4 continuations = 5 calls)
+    {
+      expect(MAX_CLAUDE_PAUSE_TURN_CONTINUATIONS).toBe(4)
+      let reqs = 0
+      const provider = createClaudeWebSearchProvider({
+        ctx: stubCtx,
+        getConfig: () =>
+          ({
+            enableWebSearch: true,
+            claudeWebSearchEnabled: true,
+            claudeMaxUses: 0,
+            requestTimeoutMs: 55_000,
+          }) as never,
+        getLedger: () => undefined,
+        fetchImpl: async () => {
+          reqs += 1
+          return makeJsonResponse({
+            stop_reason: 'pause_turn',
+            usage: firstTurnUsage,
+            content: [{ type: 'text', text: `Turn ${String(reqs)}.` }],
+          })
+        },
+      })
+      const res = await provider.search({ query: 'always-pause' })
+      expect(reqs).toBe(5)
+      expect(res.truncated).toBe(true)
     }
   })
 

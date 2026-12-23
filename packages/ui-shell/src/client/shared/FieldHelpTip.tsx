@@ -319,7 +319,7 @@ export function FieldHelpTip({
         ref={triggerRef}
         type="button"
         className={css.trigger}
-        aria-label={ariaLabel ?? text}
+        aria-label={ariaLabel ?? 'Help'}
         aria-describedby={open ? tipId : undefined}
         aria-expanded={open}
         data-testid={testId}

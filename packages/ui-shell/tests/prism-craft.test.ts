@@ -495,6 +495,7 @@ function createTestDom() {
     lastScrollIntoViewOptions: unknown = null
     private _value = ''
     private _classes = new Set<string>()
+    private ieListeners = new Map<string, Set<(e: FakeEvent & { propertyName?: string }) => void>>()
 
     classList: {
       add: (...cls: string[]) => void
@@ -625,6 +626,27 @@ function createTestDom() {
     }
     setPointerCapture() {}
     releasePointerCapture() {}
+    attachEvent(name: string, fn: (e: FakeEvent & { propertyName?: string }) => void): void {
+      let set = this.ieListeners.get(name)
+      if (!set) {
+        set = new Set()
+        this.ieListeners.set(name, set)
+      }
+      set.add(fn)
+    }
+    detachEvent(name: string, fn: (e: FakeEvent & { propertyName?: string }) => void): void {
+      this.ieListeners.get(name)?.delete(fn)
+    }
+    emitPropertyChange(propertyName: string): void {
+      const set = this.ieListeners.get('onpropertychange')
+      if (!set) return
+      const evt = Object.assign(createFakeEvent('propertychange', { bubbles: true }), {
+        propertyName,
+        target: this,
+        srcElement: this,
+      })
+      for (const fn of [...set]) fn(evt)
+    }
     getBoundingClientRect() {
       return {
         left: this.rectLeft,
@@ -1342,6 +1364,303 @@ describe('2. hysteresis-slider.ts & ApsisModelEffortPicker', () => {
     })
     const html = renderToStaticMarkup(createElement(UnavailableModelSlot, { sessionId: 'sub_1' }))
     expect(html).toBe('')
+  })
+
+  it('UX-7.4a: formats chat model selector group headers with unified friendly names across zh/en and supports searching by friendly name', () => {
+    withTestDom(({ doc }) => {
+      const multiGroups: readonly PrismModelProviderGroupLike[] = [
+        {
+          id: 'deepseek-account',
+          name: 'DeepSeek Account',
+          models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+        },
+        {
+          id: 'deepseek-official',
+          name: 'DeepSeek',
+          models: [{ id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' }],
+        },
+        {
+          id: 'google',
+          name: 'google',
+          models: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' }],
+        },
+        {
+          id: 'openrouter',
+          name: 'openrouter',
+          models: [{ id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5' }],
+        },
+        {
+          id: 'my-relay',
+          name: 'My Relay',
+          models: [{ id: 'relay-1', name: 'Relay 1' }],
+        },
+      ]
+
+      const container = doc.createElement('div')
+      doc.body.appendChild(container)
+      const root = createRoot(container as unknown as Element)
+
+      // 1. Chinese locale
+      act(() => {
+        root.render(
+          createElement(ApsisModelEffortPicker, {
+            sessionId: 's_friendly_zh',
+            groups: multiGroups,
+            current: { provider: 'deepseek-account', model: 'deepseek-chat' },
+            t: tZh,
+          }),
+        )
+      })
+      act(() => {
+        container.querySelector('[data-apsis-model-picker="true"]')!.click()
+      })
+      const popoverZh = doc.body.querySelector('[data-apsis-prism-popover="model-effort"]')!
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="deepseek-account"]')?.textContent,
+      ).toBe('DeepSeek（账号）')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="deepseek-official"]')?.textContent,
+      ).toBe('DeepSeek（API Key）')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="google"]')?.textContent,
+      ).toBe('Google Gemini')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="openrouter"]')?.textContent,
+      ).toBe('OpenRouter')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="my-relay"]')?.textContent,
+      ).toBe('My Relay')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group="google"]')?.getAttribute('aria-label'),
+      ).toBe('Google Gemini')
+
+      // 2. English locale
+      act(() => {
+        root.render(
+          createElement(ApsisModelEffortPicker, {
+            sessionId: 's_friendly_en',
+            groups: multiGroups,
+            current: { provider: 'deepseek-account', model: 'deepseek-chat' },
+            t: tEn,
+          }),
+        )
+      })
+      const popoverEn = doc.body.querySelector('[data-apsis-prism-popover="model-effort"]')!
+      expect(
+        popoverEn.querySelector('[data-apsis-model-group-header="deepseek-account"]')?.textContent,
+      ).toBe('DeepSeek (Account)')
+      expect(
+        popoverEn.querySelector('[data-apsis-model-group-header="deepseek-official"]')?.textContent,
+      ).toBe('DeepSeek (API Key)')
+      expect(
+        popoverEn.querySelector('[data-apsis-model-group-header="google"]')?.textContent,
+      ).toBe('Google Gemini')
+      expect(
+        popoverEn.querySelector('[data-apsis-model-group-header="openrouter"]')?.textContent,
+      ).toBe('OpenRouter')
+
+      // 3. Single DeepSeek Official route without Account renders concise "DeepSeek" (matches Settings)
+      act(() => {
+        root.render(
+          createElement(ApsisModelEffortPicker, {
+            sessionId: 's_friendly_single',
+            groups: [multiGroups[1]!, multiGroups[2]!],
+            current: { provider: 'deepseek-official', model: 'deepseek-reasoner' },
+            t: tZh,
+          }),
+        )
+      })
+      const popoverSingle = doc.body.querySelector('[data-apsis-prism-popover="model-effort"]')!
+      expect(
+        popoverSingle.querySelector('[data-apsis-model-group-header="deepseek-official"]')?.textContent,
+      ).toBe('DeepSeek')
+
+      act(() => {
+        root.unmount()
+      })
+    })
+  })
+
+  it('UX-7.4a P2-03: reads provider routing hints from modelsStateStore so DeepSeek Relay, custom declared IDs, aria-label, and Chinese relay search match Settings 1:1', () => {
+    withTestDom(({ doc, FakeElement, createFakeEvent }) => {
+      const relayGroups: readonly PrismModelProviderGroupLike[] = [
+        {
+          id: 'deepseek-official',
+          name: 'DeepSeek',
+          models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+        },
+        {
+          id: 'deepseek',
+          name: 'deepseek',
+          models: [{ id: 'deepseek-relay-chat', name: 'DeepSeek Relay Chat' }],
+        },
+        {
+          id: 'my-local-relay',
+          name: 'my-local-relay',
+          models: [{ id: 'llama-3', name: 'Llama 3' }],
+        },
+        {
+          id: 'siliconflow',
+          name: 'Lab Relay',
+          models: [{ id: 'lab-v1', name: 'Lab V1' }],
+        },
+      ]
+      const dirStore = createStaticStore<PrismModelDirectoryStateLike>({
+        current: { provider: 'deepseek-official', model: 'deepseek-chat' },
+        routable: true,
+        groups: relayGroups,
+        status: 'ready',
+        pending: null,
+        error: null,
+      })
+      const modelsStore = createMutableStore<{
+        readonly status: string
+        readonly providers: readonly {
+          readonly provider: string
+          readonly displayName?: string
+          readonly declared?: boolean
+          readonly active?: boolean
+          readonly configured?: boolean
+          readonly baseURL?: string
+          readonly defaultBaseURL?: string
+        }[]
+      }>({
+        status: 'idle',
+        providers: [],
+      })
+      const loadModelsState = vi.fn(() => {
+        modelsStore.set({
+          status: 'ready',
+          providers: [
+            {
+              provider: 'deepseek-official',
+              displayName: 'DeepSeek',
+              declared: false,
+              active: true,
+              configured: true,
+              defaultBaseURL: 'https://api.deepseek.com',
+            },
+            {
+              provider: 'deepseek',
+              displayName: 'deepseek',
+              declared: false,
+              active: true,
+              configured: true,
+              defaultBaseURL: 'https://api.deepseek.com',
+              baseURL: 'https://relay.example.com/v1',
+            },
+            {
+              provider: 'my-local-relay',
+              displayName: 'my-local-relay',
+              declared: true,
+              active: true,
+              configured: true,
+              baseURL: 'http://127.0.0.1:11434/v1',
+            },
+            {
+              provider: 'siliconflow',
+              displayName: 'Lab Relay',
+              declared: true,
+              active: true,
+              configured: true,
+              baseURL: 'https://lab-relay.example.com/v1',
+            },
+          ],
+        })
+      })
+
+      let activeT = tZh
+      const ModelSlot = createApsisModelEffortSlot({
+        resolveT: () => activeT,
+        getModelDirectory: () => ({
+          store: dirStore,
+          load: vi.fn(async () => dirStore.getSnapshot()),
+          select: vi.fn(async () => ({ ok: true })),
+        }),
+        modelsStateStore: modelsStore,
+        loadModelsState,
+      })
+
+      const container = doc.createElement('div')
+      doc.body.appendChild(container)
+      const root = createRoot(container as unknown as Element)
+
+      act(() => {
+        root.render(createElement(ModelSlot, { sessionId: 's_relay_zh', locked: false }))
+      })
+      // Lazy-load triggers when opening picker while modelsStateStore is `'idle'`
+      expect(loadModelsState).not.toHaveBeenCalled()
+      act(() => {
+        container.querySelector('[data-apsis-model-picker="true"]')!.click()
+      })
+      expect(loadModelsState).toHaveBeenCalledTimes(1)
+
+      const popoverZh = doc.body.querySelector('[data-apsis-prism-popover="model-effort"]')!
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="deepseek-official"]')?.textContent,
+      ).toBe('DeepSeek（API Key）')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="deepseek"]')?.textContent,
+      ).toBe('DeepSeek（中转）')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group="deepseek"]')?.getAttribute('aria-label'),
+      ).toBe('DeepSeek（中转）')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="my-local-relay"]')?.textContent,
+      ).toBe('my-local-relay')
+      // P2-03 Round 2: Custom declared provider colliding with a built-in brand slug preserves custom displayName
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group-header="siliconflow"]')?.textContent,
+      ).toBe('Lab Relay')
+      expect(
+        popoverZh.querySelector('[data-apsis-model-group="siliconflow"]')?.getAttribute('aria-label'),
+      ).toBe('Lab Relay')
+
+      // Searching "中转" in zh matches the relay group!
+      const searchInput = popoverZh.querySelector('[data-apsis-model-search="true"]')!
+      const rawValueSetter = Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')!.set!
+      const setSearchValue = (nextValue: string) => {
+        searchInput.focus()
+        const prev = searchInput.value
+        const tracker = (
+          searchInput as unknown as { _valueTracker?: { setValue(v: string): void } }
+        )._valueTracker
+        rawValueSetter.call(searchInput, nextValue)
+        if (tracker) tracker.setValue(prev)
+        searchInput.emitPropertyChange('value')
+        searchInput.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
+        searchInput.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+      }
+      act(() => {
+        setSearchValue('中转')
+      })
+      expect(
+        popoverZh.querySelector('[data-apsis-model-option="deepseek/deepseek-relay-chat"]'),
+      ).not.toBeNull()
+      expect(
+        popoverZh.querySelector('[data-apsis-model-option="deepseek-official/deepseek-chat"]'),
+      ).toBeNull()
+
+      // Switch to English -> DeepSeek (API Key) + DeepSeek (Relay)
+      act(() => {
+        setSearchValue('')
+      })
+      activeT = tEn
+      act(() => {
+        root.render(createElement(ModelSlot, { sessionId: 's_relay_en', locked: false }))
+      })
+      const popoverEn = doc.body.querySelector('[data-apsis-prism-popover="model-effort"]')!
+      expect(
+        popoverEn.querySelector('[data-apsis-model-group-header="deepseek-official"]')?.textContent,
+      ).toBe('DeepSeek (API Key)')
+      expect(
+        popoverEn.querySelector('[data-apsis-model-group-header="deepseek"]')?.textContent,
+      ).toBe('DeepSeek (Relay)')
+
+      act(() => {
+        root.unmount()
+      })
+    })
   })
 })
 

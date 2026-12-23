@@ -1820,8 +1820,8 @@ export function createLiveSettingsAdapter(
             ...view,
             value: cachedMutated.value,
             revision: cachedMutated.revision,
-            ...(cachedMutated.user !== undefined ? { user: cachedMutated.user } : {}),
-            ...(cachedMutated.base !== undefined ? { base: cachedMutated.base } : {}),
+            ...('user' in cachedMutated ? { user: cachedMutated.user } : {}),
+            ...('base' in cachedMutated ? { base: cachedMutated.base } : {}),
           })
         } else {
           if (
@@ -1878,6 +1878,8 @@ export function createLiveSettingsAdapter(
           entry.settingsPath.length > 0 &&
           hasPath(ns.user, entry.settingsPath) &&
           !hasPath(ns.base, entry.settingsPath)
+        const hasUserModelsOverride =
+          ns !== undefined && hasPath(ns.user, [...entry.settingsPath, 'models'])
         const apiKeyEnv = nonEmptyString(profileRec?.apiKeyEnv)
         const profileBaseUrl = nonEmptyString(profileRec?.baseURL)
         const customRelayOnBuiltin =
@@ -1907,6 +1909,7 @@ export function createLiveSettingsAdapter(
           profileRec,
           configured,
           removable,
+          hasUserModelsOverride,
           apiKeyEnv,
           derivedKeyRef,
           customRelayOnBuiltin,
@@ -1940,10 +1943,21 @@ export function createLiveSettingsAdapter(
         }
       }
 
-      const catalogGroups =
+      const rawServiceAccountSnapPre = getAccountUiService()?.getSnapshot?.()
+      const suppressSignedOutAccount =
+        (signedOutAtOpSeq > 0 && signedOutAtOpSeq === accountOpSeq) ||
+        (rawServiceAccountSnapPre?.view !== undefined &&
+          rawServiceAccountSnapPre.view.status !== 'credential-stored') ||
+        (latestAccountSnapshot?.view !== undefined &&
+          latestAccountSnapshot.view.status !== 'credential-stored' &&
+          !rawServiceAccountSnapPre?.view)
+      const baseCatalogGroups =
         catalogRes && catalogRes.ok && Array.isArray(catalogRes.value.groups)
           ? catalogRes.value.groups
           : modelsBox.get().catalogGroups
+      const catalogGroups = suppressSignedOutAccount
+        ? baseCatalogGroups.filter(g => g.id !== 'deepseek-account')
+        : baseCatalogGroups
       if (catalogRes && catalogRes.ok) {
         const catalogDefault = parseDefaultModelSelection(catalogRes.value.default)
         if (catalogDefault) {
@@ -2010,6 +2024,7 @@ export function createLiveSettingsAdapter(
             Object.keys(item.profileRec.modelOverrides).length > 0
               ? { hasModelOverrides: true }
               : {}),
+            ...(item.hasUserModelsOverride ? { hasUserModelsOverride: true } : {}),
             ...(item.entry.nativeAuthEnv.length > 0
               ? { nativeAuthEnv: [...item.entry.nativeAuthEnv] }
               : {}),
@@ -2194,7 +2209,14 @@ export function createLiveSettingsAdapter(
         value: effectiveSelectionMode,
       })
     }
-    if (patch.models !== undefined) {
+    if (
+      patch.resetModels === true ||
+      (ns === 'llm-deepseek' && patch.models !== undefined && patch.models.length === 0)
+    ) {
+      // Never write `models: []` to `llm-deepseek`: upstream `isBuiltInCatalog([]) === false`
+      // shuts off official `/models` auto-sync permanently. Unset user `models` instead.
+      ops.push({ op: 'unset', path: [...basePath, 'models'] })
+    } else if (patch.models !== undefined) {
       const existingProfile =
         ns === 'llm-pi-ai' ? getPath(latestNamespaces.get(ns)?.value, basePath) : undefined
       const existingOverrides =
@@ -2850,6 +2872,8 @@ export function createLiveSettingsAdapter(
     if (!disposed) {
       modelsBox.update(prev => ({
         ...prev,
+        catalogGroups: prev.catalogGroups.filter(g => g.id !== 'deepseek-account'),
+        providers: prev.providers.filter(p => p.provider !== 'deepseek-account'),
         deepSeekAccount: buildDeepSeekAccountState(latestAccountSnapshot, [], prev.deepSeekAccount),
       }))
       await loadModels()
@@ -5542,9 +5566,22 @@ export function createMockSettingsAdapter(
             .map(p => p.revision ?? 1),
         )
         const nextNsRev = currentNsRev + 1
+        const isDeepSeekReset =
+          targetNs === 'llm-deepseek' &&
+          (patch.resetModels === true || (patch.models !== undefined && patch.models.length === 0))
+        const defaultOfficialModels =
+          mockProviders.find(p => p.provider === 'deepseek-official')?.models ?? []
+        const defaultOfficialCatalogGroup = mockCatalogGroups.find(
+          g => g.id === 'deepseek-official',
+        )
         modelsBox.update(prev => ({
           ...prev,
           lastMutatedRevisions: { ...(prev.lastMutatedRevisions ?? {}), [targetNs]: nextNsRev },
+          ...(isDeepSeekReset &&
+          defaultOfficialCatalogGroup &&
+          !prev.catalogGroups.some(g => g.id === 'deepseek-official')
+            ? { catalogGroups: [defaultOfficialCatalogGroup, ...prev.catalogGroups] }
+            : {}),
           providers: prev.providers.map(p => {
             if (p.provider !== providerId) {
               return p.settingsNs === targetNs ? { ...p, revision: nextNsRev } : p
@@ -5573,7 +5610,18 @@ export function createMockSettingsAdapter(
                 ? { allowUnauthenticated: patch.allowUnauthenticated }
                 : {}),
               ...(nextSelectionMode !== undefined ? { modelSelectionMode: nextSelectionMode } : {}),
-              ...(patch.models !== undefined ? { models: patch.models } : {}),
+              ...(isDeepSeekReset
+                ? {
+                    models: defaultOfficialModels,
+                    hasUserModelsOverride: undefined,
+                    catalogModelCount: defaultOfficialModels.length,
+                  }
+                : patch.models !== undefined
+                  ? {
+                      models: patch.models,
+                      ...(targetNs === 'llm-deepseek' ? { hasUserModelsOverride: true } : {}),
+                    }
+                  : {}),
               ...(Object.keys(patch).length === 0 ? { active: true } : {}),
               revision: nextNsRev,
             }
@@ -5786,6 +5834,8 @@ export function createMockSettingsAdapter(
       async signOutDeepSeek() {
         modelsBox.update(prev => ({
           ...prev,
+          catalogGroups: prev.catalogGroups.filter(g => g.id !== 'deepseek-account'),
+          providers: prev.providers.filter(p => p.provider !== 'deepseek-account'),
           deepSeekAccount: {
             available: true,
             signedIn: false,

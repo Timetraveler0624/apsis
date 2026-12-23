@@ -13,6 +13,14 @@ import {
 } from 'react'
 import type { ApsisModelSlotViewLike } from '../../chat/apsis-stores.js'
 import type { ShellTranslate } from '../../i18n.js'
+import {
+  DEEPSEEK_OFFICIAL_DEFAULT_ORIGIN,
+  PROVIDER_DISPLAY_NAMES,
+  formatCatalogGroupLabel,
+  formatProviderDisplayName,
+  hasCustomRelayOrigin,
+  normalizeUrlOrigin,
+} from '../../shared/provider-display.js'
 import type {
   SettingsDeepSeekAccountState,
   SettingsDiscoveredModel,
@@ -41,113 +49,15 @@ import {
 } from './SettingsControls.js'
 import modelsCss from './ModelsSection.module.css'
 
+export {
+  PROVIDER_DISPLAY_NAMES,
+  formatCatalogGroupLabel,
+  formatProviderDisplayName,
+  hasCustomRelayOrigin,
+}
+
 const ROUTE_DELIMITER = '::'
 const SELECTED_MODELS_PREVIEW_LIMIT = 12
-const DEEPSEEK_OFFICIAL_DEFAULT_ORIGIN = 'https://api.deepseek.com'
-
-const BUILT_IN_PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = Object.freeze({
-  'amazon-bedrock': 'Amazon Bedrock',
-  'ant-ling': 'Ant Ling',
-  anthropic: 'Anthropic',
-  azure: 'Azure OpenAI',
-  baseten: 'Baseten',
-  cerebras: 'Cerebras',
-  'cloudflare-ai-gateway': 'Cloudflare AI Gateway',
-  'cloudflare-workers-ai': 'Cloudflare Workers AI',
-  cohere: 'Cohere',
-  deepseek: 'DeepSeek',
-  'deepseek-account': 'DeepSeek',
-  'deepseek-official': 'DeepSeek',
-  fireworks: 'Fireworks AI',
-  'github-copilot': 'GitHub Copilot',
-  google: 'Google Gemini',
-  'google-ai-ultra': 'Google AI Ultra',
-  'google-vertex': 'Google Vertex AI',
-  groq: 'Groq',
-  huggingface: 'Hugging Face',
-  'kimi-coding': 'Kimi Coding',
-  meta: 'Meta Llama',
-  'meta-llama': 'Meta Llama',
-  microsoft: 'Microsoft',
-  minimax: 'MiniMax',
-  'minimax-cn': 'MiniMax (CN)',
-  mistral: 'Mistral',
-  mistralai: 'Mistral AI',
-  moonshotai: 'Moonshot AI',
-  'moonshotai-cn': 'Moonshot AI (CN)',
-  nousresearch: 'Nous Research',
-  nvidia: 'NVIDIA NIM',
-  openai: 'OpenAI',
-  'openai-codex': 'OpenAI Codex',
-  opencode: 'OpenCode',
-  'opencode-go': 'OpenCode Go',
-  openrouter: 'OpenRouter',
-  perplexity: 'Perplexity',
-  qwen: 'Qwen',
-  'qwen-token-plan': 'Qwen Token Plan',
-  'qwen-token-plan-cn': 'Qwen Token Plan (CN)',
-  'qwen-token-plan-individual': 'Qwen Token Plan Individual',
-  'qwen-token-plan-individual-cn': 'Qwen Token Plan Individual (CN)',
-  radius: 'Radius',
-  siliconflow: 'SiliconFlow',
-  together: 'Together AI',
-  typesafe: 'TypeSafe',
-  'vercel-ai-gateway': 'Vercel AI Gateway',
-  xai: 'xAI',
-  'x-ai': 'xAI',
-  xiaomi: 'Xiaomi MiMo',
-  'xiaomi-token-plan-ams': 'Xiaomi Token Plan (AMS)',
-  'xiaomi-token-plan-cn': 'Xiaomi Token Plan (CN)',
-  'xiaomi-token-plan-sgp': 'Xiaomi Token Plan (SGP)',
-  zai: 'Z.ai',
-  'z-ai': 'Z.ai',
-  'zai-coding-cn': 'Z.ai Coding (CN)',
-})
-
-const ACRONYM_TOKENS: Readonly<Record<string, string>> = Object.freeze({
-  ai: 'AI',
-  ams: 'AMS',
-  api: 'API',
-  cn: 'CN',
-  llm: 'LLM',
-  nim: 'NIM',
-  sgp: 'SGP',
-  us: 'US',
-})
-
-function titleCaseProviderSlug(slug: string): string {
-  const parts = slug
-    .trim()
-    .split(/[-_\s]+/u)
-    .filter(Boolean)
-  if (parts.length === 0) return slug
-  return parts
-    .map(part => {
-      const lower = part.toLowerCase()
-      if (ACRONYM_TOKENS[lower]) return ACRONYM_TOKENS[lower]!
-      return part.charAt(0).toUpperCase() + part.slice(1)
-    })
-    .join(' ')
-}
-
-/**
- * Maps built-in provider slugs (including OpenRouter `~`-prefixed vendor prefixes) to clean
- * human-friendly display names while preserving custom provider names and title-casing unknowns.
- */
-export function formatProviderDisplayName(
-  providerId: string,
-  rawDisplayName?: string,
-  declared?: boolean,
-): string {
-  const cleaned = providerId.trim().replace(/^~+/u, '')
-  const key = cleaned.toLowerCase()
-  const mapped = BUILT_IN_PROVIDER_DISPLAY_NAMES[key]
-  if (mapped) return mapped
-  const trimmedRaw = rawDisplayName?.trim()
-  if (declared === true && trimmedRaw) return trimmedRaw
-  if (trimmedRaw && trimmedRaw.toLowerCase() !== key) return trimmedRaw
-  return titleCaseProviderSlug(trimmedRaw || cleaned || providerId)
-}
 
 /**
  * Collapses long runs of bullet/asterisk masking characters from full-length credential previews
@@ -156,16 +66,6 @@ export function formatProviderDisplayName(
  */
 export function formatCompactMaskedKey(masked: string): string {
   return masked.replace(/[•*]{5,}/gu, '••••')
-}
-
-function normalizeUrlOrigin(rawUrl: string | undefined): string | null {
-  const trimmed = rawUrl?.trim()
-  if (!trimmed) return null
-  try {
-    return new URL(trimmed).origin.toLowerCase()
-  } catch {
-    return trimmed.replace(/\/+$/u, '').toLowerCase()
-  }
 }
 
 function isLocalEndpointUrl(rawUrl: string | undefined): boolean {
@@ -190,21 +90,108 @@ function isLocalProviderSlug(providerId: string): boolean {
   )
 }
 
+export interface OfficialDeepSeekModelsView {
+  readonly isEmptyOverride: boolean
+  readonly isCustomOverride: boolean
+  readonly accountModels: readonly { readonly id: string; readonly name?: string }[]
+  readonly apiKeyModels: readonly { readonly id: string; readonly name?: string }[]
+  readonly syncedModels: readonly { readonly id: string; readonly name?: string }[]
+  readonly mergedCount: number
+}
+
 /**
- * Returns true only when `row.baseURL` explicitly points to a different origin than the
- * provider's official default endpoint (e.g. a genuine third-party relay / proxy URL).
+ * Resolves the deduplicated available models and count across the merged DeepSeek Account
+ * (`deepseek-account`) and Official DeepSeek API Key (`deepseek-official`) channels.
+ * Never counts unauthenticated DSH schema defaults as available models.
  */
-export function hasCustomRelayOrigin(row: Pick<SettingsProviderRow, 'provider' | 'baseURL' | 'defaultBaseURL'>): boolean {
-  const configuredOrigin = normalizeUrlOrigin(row.baseURL)
-  if (!configuredOrigin) return false
-  const officialDefault =
-    row.defaultBaseURL ||
-    (row.provider === 'deepseek' || row.provider === 'deepseek-official'
-      ? DEEPSEEK_OFFICIAL_DEFAULT_ORIGIN
-      : undefined)
-  const officialOrigin = normalizeUrlOrigin(officialDefault)
-  if (!officialOrigin) return true
-  return configuredOrigin !== officialOrigin
+export function resolveOfficialDeepSeekModels(
+  row: SettingsProviderRow,
+  catalogGroups: readonly SettingsModelCatalogGroup[],
+  accountRow?: SettingsProviderRow,
+  deepSeekAccount?: SettingsDeepSeekAccountState,
+  catalogLoaded?: boolean,
+): OfficialDeepSeekModelsView {
+  const accountCatalogGroup = catalogGroups.find(g => g.id === 'deepseek-account')
+  const officialCatalogGroup = catalogGroups.find(g => g.id === 'deepseek-official')
+  const isCustomOverride = Boolean(row.hasUserModelsOverride)
+  const isEmptyOverride = isCustomOverride && row.models.length === 0
+
+  const accountAuthenticated =
+    deepSeekAccount !== undefined
+      ? Boolean(deepSeekAccount.signedIn)
+      : Boolean(
+          accountRow?.accountAvailable ||
+            (accountCatalogGroup && accountCatalogGroup.models.length > 0),
+        )
+  const accountModels: readonly { readonly id: string; readonly name?: string }[] =
+    !accountAuthenticated
+      ? []
+      : accountCatalogGroup && accountCatalogGroup.models.length > 0
+        ? accountCatalogGroup.models
+        : accountRow && accountRow.models.length > 0
+          ? accountRow.models
+          : []
+  const accountFallbackCount =
+    accountAuthenticated && accountModels.length === 0 ? (accountRow?.catalogModelCount ?? 0) : 0
+
+  let apiKeyModels: readonly { readonly id: string; readonly name?: string }[]
+  if (!row.keyConfigured || isEmptyOverride) {
+    apiKeyModels = []
+  } else if (officialCatalogGroup && officialCatalogGroup.models.length > 0) {
+    apiKeyModels = officialCatalogGroup.models
+  } else if (catalogLoaded === true) {
+    apiKeyModels = []
+  } else {
+    apiKeyModels = row.models
+  }
+
+  const seen = new Set<string>()
+  const syncedModels: { readonly id: string; readonly name?: string }[] = []
+  for (const item of [...accountModels, ...apiKeyModels]) {
+    if (seen.has(item.id)) continue
+    seen.add(item.id)
+    syncedModels.push(item)
+  }
+
+  const mergedCount =
+    syncedModels.length > 0
+      ? syncedModels.length
+      : accountFallbackCount > 0
+        ? accountFallbackCount
+        : row.keyConfigured && !isEmptyOverride && catalogLoaded !== true
+          ? (row.catalogModelCount ?? 0)
+          : 0
+
+  return {
+    isEmptyOverride,
+    isCustomOverride,
+    accountModels,
+    apiKeyModels,
+    syncedModels,
+    mergedCount,
+  }
+}
+
+function serializeModelsSignature(models: readonly SettingsProviderModelEntry[]): string {
+  return JSON.stringify(
+    models.map(m => {
+      if (m.raw) {
+        const sorted: Record<string, unknown> = {}
+        for (const key of Object.keys(m.raw).sort()) {
+          sorted[key] = m.raw[key]
+        }
+        return sorted
+      }
+      return {
+        id: m.id,
+        ...(m.name !== undefined ? { name: m.name } : {}),
+        ...(m.reasoning !== undefined ? { reasoning: m.reasoning } : {}),
+        ...(m.input !== undefined ? { input: m.input } : {}),
+        ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
+        ...(m.maxTokens !== undefined ? { maxTokens: m.maxTokens } : {}),
+      }
+    }),
+  )
 }
 
 function findOfficialDeepSeekRow(
@@ -404,71 +391,6 @@ function isProviderReadyForGlobalSelect(
   return true
 }
 
-function formatBaseCatalogGroupLabel(
-  group: Pick<SettingsModelCatalogGroup, 'id' | 'name'>,
-  providers: readonly SettingsProviderRow[],
-  t: ShellTranslate,
-  catalogGroups?: readonly Pick<SettingsModelCatalogGroup, 'id' | 'name'>[],
-): string {
-  if (group.id === 'deepseek-account') {
-    return t('settings.models.route.deepseekAccount')
-  }
-  if (group.id === 'deepseek-official') {
-    const hasOtherDeepSeek =
-      providers.some(
-        row =>
-          row.provider === 'deepseek-account' ||
-          (row.provider === 'deepseek' && (row.active || row.configured)),
-      ) ||
-      Boolean(
-        catalogGroups?.some(g => g.id === 'deepseek-account' || g.id === 'deepseek'),
-      )
-    return hasOtherDeepSeek ? t('settings.models.route.deepseekApiKey') : 'DeepSeek'
-  }
-  if (group.id === 'deepseek') {
-    const row = providers.find(p => p.provider === 'deepseek')
-    if (row && hasCustomRelayOrigin(row)) {
-      return t('settings.models.route.deepseekRelay')
-    }
-    return t('settings.models.route.deepseekApiKey')
-  }
-  const row = providers.find(p => p.provider === group.id)
-  return formatProviderDisplayName(group.id, row?.displayName ?? group.name, row?.declared)
-}
-
-/**
- * P2-08 / P2-09: Formats clear, distinguishable provider labels inside global model selectors so
- * users with multiple DeepSeek billing routes (Account vs Official API Key vs independent API Key
- * vs third-party relay) always know which billing path a model selection targets.
- */
-export function formatCatalogGroupLabel(
-  group: Pick<SettingsModelCatalogGroup, 'id' | 'name'>,
-  providers: readonly SettingsProviderRow[],
-  t: ShellTranslate,
-  catalogGroups?: readonly Pick<SettingsModelCatalogGroup, 'id' | 'name'>[],
-): string {
-  const baseLabel = formatBaseCatalogGroupLabel(group, providers, t, catalogGroups)
-  if (!catalogGroups || catalogGroups.length < 2) return baseLabel
-
-  let collisionCount = 0
-  for (const candidate of catalogGroups) {
-    if (formatBaseCatalogGroupLabel(candidate, providers, t, catalogGroups) === baseLabel) {
-      collisionCount += 1
-      if (collisionCount > 1) break
-    }
-  }
-  if (collisionCount <= 1) return baseLabel
-
-  if (group.id === 'deepseek-official') {
-    return `${baseLabel} · ${t('settings.models.route.officialSuffix')}`
-  }
-  const row = providers.find(p => p.provider === group.id)
-  if (row?.apiKeyEnv) {
-    return `${baseLabel} · ${row.apiKeyEnv}`
-  }
-  return `${baseLabel} (${group.id})`
-}
-
 function matchesProviderQuery(row: SettingsProviderRow, normalizedQuery: string): boolean {
   if (!normalizedQuery) return true
   const friendlyName = formatProviderDisplayName(row.provider, row.displayName, row.declared)
@@ -562,10 +484,11 @@ type ProviderModelIntent =
   | { readonly kind: 'remove'; readonly modelId: string }
   | { readonly kind: 'batchAdd'; readonly models: readonly SettingsDiscoveredModel[] }
   | { readonly kind: 'clearAll' }
+  | { readonly kind: 'resetToDefault'; readonly expectedModelsSignature?: string }
 
 function applyProviderModelIntent(
   baseModels: readonly SettingsProviderModelEntry[],
-  intent: ProviderModelIntent,
+  intent: Exclude<ProviderModelIntent, { readonly kind: 'resetToDefault' }>,
 ): readonly SettingsProviderModelEntry[] | null {
   switch (intent.kind) {
     case 'add': {
@@ -597,6 +520,9 @@ function applyProviderModelIntent(
 interface ProviderRowEditorProps {
   readonly row: SettingsProviderRow
   readonly allProviders: readonly SettingsProviderRow[]
+  readonly catalogGroups: readonly SettingsModelCatalogGroup[]
+  readonly catalogLoaded?: boolean
+  readonly mergedAccountRow?: SettingsProviderRow
   readonly displayName: string
   readonly unconfiguredBuiltin: boolean
   readonly dormantDeepSeekClone: boolean
@@ -661,6 +587,9 @@ interface ProviderRowEditorProps {
 function ProviderRowEditor({
   row,
   allProviders,
+  catalogGroups,
+  catalogLoaded,
+  mergedAccountRow,
   displayName,
   unconfiguredBuiltin,
   dormantDeepSeekClone,
@@ -834,9 +763,10 @@ function ProviderRowEditor({
       isLocalProviderSlug(row.provider) ||
       isLocalEndpointUrl(baseUrlDraft || row.baseURL || row.defaultBaseURL))
   const supportsDiscovery = row.settingsNs === 'llm-pi-ai'
-  // Hide raw internal engineering ID (`deepseek-official`) on official DeepSeek card.
+  // Only show the raw internal provider ID monospace tag on custom-declared providers (`declared: true`);
+  // hide raw internal IDs on all built-in providers (such as `google`, `deepseek-official`, etc.).
   const showProviderIdTag =
-    !isDeepSeekOfficial && displayName.toLowerCase() !== row.provider.toLowerCase()
+    isCustomProvider && displayName.toLowerCase() !== row.provider.toLowerCase()
   const isFileStoredKey =
     row.keyConfigured &&
     (!row.keySource || row.keySource === 'file') &&
@@ -869,8 +799,24 @@ function ProviderRowEditor({
     row.settingsPath.length > 0
 
   const isCuratedMode = row.modelSelectionMode === 'curated'
-  const effectiveModelCount =
-    isCuratedMode || row.models.length > 0 ? row.models.length : (row.catalogModelCount ?? 0)
+  const officialDeepSeekModels = useMemo(
+    () =>
+      isDeepSeekOfficial
+        ? resolveOfficialDeepSeekModels(
+            row,
+            catalogGroups,
+            mergedAccountRow,
+            deepSeekAccount,
+            catalogLoaded,
+          )
+        : null,
+    [isDeepSeekOfficial, row, catalogGroups, mergedAccountRow, deepSeekAccount, catalogLoaded],
+  )
+  const effectiveModelCount = isDeepSeekOfficial
+    ? (officialDeepSeekModels?.mergedCount ?? 0)
+    : isCuratedMode || row.models.length > 0
+      ? row.models.length
+      : (row.catalogModelCount ?? 0)
 
   const currentDiscoveryCacheKey = buildDiscoveryCacheKey(
     row.provider,
@@ -1114,6 +1060,19 @@ function ProviderRowEditor({
     })
   }
 
+  const handleResetOfficialDeepSeekModels = async (): Promise<void> => {
+    const expectedModelsSignature = serializeModelsSignature(row.models)
+    await runAction('reset-default-models', async () => {
+      await onEnqueueModelIntent(row.provider, {
+        kind: 'resetToDefault',
+        expectedModelsSignature,
+      })
+      setConfirmClearModelsOpen(false)
+      setShowAllSelectedModels(false)
+      onSaved?.()
+    })
+  }
+
   const handleRemoveProvider = async (): Promise<void> => {
     await runAction('remove-provider', async () => {
       await onEnqueueRemoveProvider(row.provider)
@@ -1318,7 +1277,11 @@ function ProviderRowEditor({
               {t('settings.models.providers.customEndpointBadge')}
             </SettingsBadge>
           )}
-          {expanded && showProviderIdTag && <span className={css.inlineCode}>{row.provider}</span>}
+          {expanded && showProviderIdTag && (
+            <span className={css.inlineCode} data-testid={`provider-id-tag-${row.provider}`}>
+              {row.provider}
+            </span>
+          )}
         </div>
       )}
 
@@ -1708,149 +1671,347 @@ function ProviderRowEditor({
             </div>
           )}
 
-          {/* Manual model ID add */}
-          <form
-            className={css.inlineActionRow}
-            onSubmit={e => {
-              void handleAddModel(e)
-            }}
-          >
-            <SettingsInput
-              id={addModelInputId}
-              mono
-              className={css.inlineGrow}
-              value={newModelDraft}
-              disabled={!rowEditable || dormantDeepSeekBlocked}
-              placeholder={addModelPlaceholder}
-              aria-label={t('settings.models.providers.addModel')}
-              data-testid={`provider-add-model-input-${row.provider}`}
-              onChange={e => setNewModelDraft(e.target.value)}
-            />
-            <SettingsButton
-              size="sm"
-              variant="default"
-              type="submit"
-              disabled={!rowEditable || dormantDeepSeekBlocked || !newModelDraft.trim()}
-              data-testid={`provider-add-model-btn-${row.provider}`}
-            >
-              {t('settings.models.providers.addModel')}
-            </SettingsButton>
-          </form>
+          {isDeepSeekOfficial ? (
+            <>
+              <span className={css.itemSub} data-testid="deepseek-official-sync-note">
+                {t('settings.models.providers.officialDeepSeekAutoSync')}
+              </span>
 
-          {/* Selected models list with overflow collapse + two-step clear all */}
-          {row.models.length > 0 ? (
-            <div
-              className={modelsCss.selectedModelsBox}
-              data-testid={`provider-selected-models-${row.provider}`}
-            >
-              <div className={modelsCss.selectedModelsHead}>
-                <span className={modelsCss.selectedModelsTitle}>
-                  {t('settings.models.providers.selectedModelsHeading', {
-                    count: row.models.length,
-                  })}
-                </span>
-                <div className={modelsCss.selectedModelsActions}>
-                  {hasOverflowSelectedModels && (
-                    <SettingsButton
-                      size="sm"
-                      variant="default"
-                      data-testid={`provider-models-expand-${row.provider}`}
-                      onClick={() => setShowAllSelectedModels(prev => !prev)}
-                    >
-                      {showAllSelectedModels
-                        ? t('settings.models.providers.showFewerModels')
-                        : t('settings.models.providers.showAllModels', {
-                            count: row.models.length,
-                          })}
-                    </SettingsButton>
-                  )}
-                  {rowEditable && !confirmClearModelsOpen && (
-                    <SettingsButton
-                      size="sm"
-                      variant="default"
-                      data-testid={`provider-clear-models-${row.provider}`}
-                      onClick={() => setConfirmClearModelsOpen(true)}
-                    >
-                      {t('settings.models.providers.clearAllModels')}
-                    </SettingsButton>
-                  )}
-                  {rowEditable && confirmClearModelsOpen && (
-                    <div
-                      className={modelsCss.inlineConfirm}
-                      data-testid={`provider-clear-models-confirm-bar-${row.provider}`}
-                    >
-                      <span className={modelsCss.inlineConfirmText}>
-                        {t('settings.models.providers.clearAllConfirmPrompt', {
-                          count: row.models.length,
-                        })}
-                      </span>
+              {row.hasUserModelsOverride && (
+                <SettingsBanner
+                  tone={row.models.length === 0 ? 'warn' : 'info'}
+                  data-testid="deepseek-override-banner"
+                  action={
+                    rowEditable ? (
                       <SettingsButton
                         size="sm"
-                        variant="danger"
-                        className={modelsCss.inlineConfirmDangerBtn}
-                        disabled={busyAction === 'clear-all-models'}
-                        data-testid={`provider-clear-models-confirm-${row.provider}`}
+                        variant="default"
+                        disabled={busyAction !== null}
+                        data-testid="deepseek-reset-default-models-btn"
                         onClick={() => {
-                          void handleClearAllModels()
+                          void handleResetOfficialDeepSeekModels()
                         }}
                       >
-                        {t('settings.models.providers.clearAllConfirmYes')}
+                        {busyAction === 'reset-default-models'
+                          ? t('settings.common.saving')
+                          : t('settings.models.providers.restoreOfficialModels')}
                       </SettingsButton>
-                      <SettingsButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={busyAction === 'clear-all-models'}
-                        onClick={() => setConfirmClearModelsOpen(false)}
-                      >
-                        {t('settings.common.cancel')}
-                      </SettingsButton>
-                    </div>
-                  )}
-                </div>
-              </div>
+                    ) : undefined
+                  }
+                >
+                  {row.models.length === 0
+                    ? t('settings.models.providers.officialDeepSeekEmptyOverrideNotice')
+                    : t('settings.models.providers.officialDeepSeekCustomOverrideNotice')}
+                </SettingsBanner>
+              )}
 
-              <div
-                className={
-                  showAllSelectedModels ? modelsCss.selectedModelsScroll : undefined
-                }
-              >
-                <div className={css.chipList}>
-                  {visibleSelectedModels.map(model => (
-                    <span
-                      key={model.id}
-                      className={css.chip}
-                      data-selected-model={model.id}
-                    >
-                      <span>{model.id}</span>
-                      {rowEditable && (
-                        <button
-                          type="button"
-                          className={css.chipRemove}
-                          aria-label={t('settings.common.remove')}
-                          onClick={() => {
-                            void handleRemoveModel(model.id)
-                          }}
+              {/* Read-only synced official models when not overridden, or read-only account models alongside custom API Key overrides */}
+              {!row.hasUserModelsOverride &&
+                officialDeepSeekModels &&
+                officialDeepSeekModels.syncedModels.length > 0 && (
+                  <div
+                    className={modelsCss.selectedModelsBox}
+                    data-testid="deepseek-official-synced-models"
+                  >
+                    <div className={modelsCss.selectedModelsHead}>
+                      <span className={modelsCss.selectedModelsTitle}>
+                        {t('settings.models.providers.officialDeepSeekSyncedHeading', {
+                          count: officialDeepSeekModels.syncedModels.length,
+                        })}
+                      </span>
+                    </div>
+                    <div className={css.chipList}>
+                      {officialDeepSeekModels.syncedModels.map(model => (
+                        <span
+                          key={model.id}
+                          className={css.chip}
+                          data-synced-model={model.id}
                         >
-                          ×
-                        </button>
-                      )}
+                          <span>{model.id}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+              {row.hasUserModelsOverride &&
+                officialDeepSeekModels &&
+                officialDeepSeekModels.accountModels.length > 0 && (
+                  <div
+                    className={modelsCss.selectedModelsBox}
+                    data-testid="deepseek-account-synced-models"
+                  >
+                    <div className={modelsCss.selectedModelsHead}>
+                      <span className={modelsCss.selectedModelsTitle}>
+                        {t('settings.models.providers.officialDeepSeekAccountSyncedHeading', {
+                          count: officialDeepSeekModels.accountModels.length,
+                        })}
+                      </span>
+                    </div>
+                    <div className={css.chipList}>
+                      {officialDeepSeekModels.accountModels.map(model => (
+                        <span
+                          key={model.id}
+                          className={css.chip}
+                          data-synced-model={model.id}
+                        >
+                          <span>{model.id}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+              {/* Editable custom override chips ONLY when user has explicitly overridden `models` */}
+              {row.hasUserModelsOverride && row.models.length > 0 && (
+                <div
+                  className={modelsCss.selectedModelsBox}
+                  data-testid={`provider-selected-models-${row.provider}`}
+                >
+                  <div className={modelsCss.selectedModelsHead}>
+                    <span className={modelsCss.selectedModelsTitle}>
+                      {t('settings.models.providers.officialDeepSeekCustomModelsHeading', {
+                        count: row.models.length,
+                      })}
                     </span>
-                  ))}
+                    {hasOverflowSelectedModels && (
+                      <div className={modelsCss.selectedModelsActions}>
+                        <SettingsButton
+                          size="sm"
+                          variant="default"
+                          data-testid={`provider-models-expand-${row.provider}`}
+                          onClick={() => setShowAllSelectedModels(prev => !prev)}
+                        >
+                          {showAllSelectedModels
+                            ? t('settings.models.providers.showFewerModels')
+                            : t('settings.models.providers.showAllModels', {
+                                count: row.models.length,
+                              })}
+                        </SettingsButton>
+                      </div>
+                    )}
+                  </div>
+                  <div
+                    className={
+                      showAllSelectedModels ? modelsCss.selectedModelsScroll : undefined
+                    }
+                  >
+                    <div className={css.chipList}>
+                      {visibleSelectedModels.map(model => (
+                        <span
+                          key={model.id}
+                          className={css.chip}
+                          data-selected-model={model.id}
+                        >
+                          <span>{model.id}</span>
+                          {rowEditable && (
+                            <button
+                              type="button"
+                              className={css.chipRemove}
+                              disabled={
+                                busyAction === 'reset-default-models' ||
+                                busyAction === `remove-model:${model.id}`
+                              }
+                              aria-label={t('settings.common.remove')}
+                              onClick={() => {
+                                void handleRemoveModel(model.id)
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
                 </div>
+              )}
+
+              {/* Low-key optional manual override input at bottom */}
+              <div className={modelsCss.selectedModelsBox}>
+                <span className={css.itemSub} data-testid="deepseek-manual-override-hint">
+                  {t('settings.models.providers.officialDeepSeekManualHint')}
+                </span>
+                <form
+                  className={css.inlineActionRow}
+                  onSubmit={e => {
+                    void handleAddModel(e)
+                  }}
+                >
+                  <SettingsInput
+                    id={addModelInputId}
+                    mono
+                    className={css.inlineGrow}
+                    value={newModelDraft}
+                    disabled={!rowEditable || busyAction === 'reset-default-models'}
+                    placeholder={addModelPlaceholder}
+                    aria-label={t('settings.models.providers.addModel')}
+                    data-testid={`provider-add-model-input-${row.provider}`}
+                    onChange={e => setNewModelDraft(e.target.value)}
+                  />
+                  <SettingsButton
+                    size="sm"
+                    variant="default"
+                    type="submit"
+                    disabled={
+                      !rowEditable ||
+                      busyAction === 'reset-default-models' ||
+                      !newModelDraft.trim()
+                    }
+                    data-testid={`provider-add-model-btn-${row.provider}`}
+                  >
+                    {t('settings.models.providers.addModel')}
+                  </SettingsButton>
+                </form>
               </div>
-            </div>
+            </>
           ) : (
-            <span className={css.itemSub}>
-              {isCuratedMode
-                ? t('settings.models.providers.curatedEmptyHint')
-                : (row.catalogModelCount ?? 0) > 0
-                  ? t('settings.models.providers.catalogInheritedHint', {
-                      count: row.catalogModelCount ?? 0,
-                    })
-                  : supportsDiscovery
-                    ? t('settings.models.providers.noModels')
-                    : t('settings.models.providers.noModelsManualOnly')}
-            </span>
+            <>
+              {/* Manual model ID add */}
+              <form
+                className={css.inlineActionRow}
+                onSubmit={e => {
+                  void handleAddModel(e)
+                }}
+              >
+                <SettingsInput
+                  id={addModelInputId}
+                  mono
+                  className={css.inlineGrow}
+                  value={newModelDraft}
+                  disabled={!rowEditable || dormantDeepSeekBlocked}
+                  placeholder={addModelPlaceholder}
+                  aria-label={t('settings.models.providers.addModel')}
+                  data-testid={`provider-add-model-input-${row.provider}`}
+                  onChange={e => setNewModelDraft(e.target.value)}
+                />
+                <SettingsButton
+                  size="sm"
+                  variant="default"
+                  type="submit"
+                  disabled={!rowEditable || dormantDeepSeekBlocked || !newModelDraft.trim()}
+                  data-testid={`provider-add-model-btn-${row.provider}`}
+                >
+                  {t('settings.models.providers.addModel')}
+                </SettingsButton>
+              </form>
+
+              {/* Selected models list with overflow collapse + two-step clear all */}
+              {row.models.length > 0 ? (
+                <div
+                  className={modelsCss.selectedModelsBox}
+                  data-testid={`provider-selected-models-${row.provider}`}
+                >
+                  <div className={modelsCss.selectedModelsHead}>
+                    <span className={modelsCss.selectedModelsTitle}>
+                      {t('settings.models.providers.selectedModelsHeading', {
+                        count: row.models.length,
+                      })}
+                    </span>
+                    <div className={modelsCss.selectedModelsActions}>
+                      {hasOverflowSelectedModels && (
+                        <SettingsButton
+                          size="sm"
+                          variant="default"
+                          data-testid={`provider-models-expand-${row.provider}`}
+                          onClick={() => setShowAllSelectedModels(prev => !prev)}
+                        >
+                          {showAllSelectedModels
+                            ? t('settings.models.providers.showFewerModels')
+                            : t('settings.models.providers.showAllModels', {
+                                count: row.models.length,
+                              })}
+                        </SettingsButton>
+                      )}
+                      {rowEditable && !confirmClearModelsOpen && (
+                        <SettingsButton
+                          size="sm"
+                          variant="default"
+                          data-testid={`provider-clear-models-${row.provider}`}
+                          onClick={() => setConfirmClearModelsOpen(true)}
+                        >
+                          {t('settings.models.providers.clearAllModels')}
+                        </SettingsButton>
+                      )}
+                      {rowEditable && confirmClearModelsOpen && (
+                        <div
+                          className={modelsCss.inlineConfirm}
+                          data-testid={`provider-clear-models-confirm-bar-${row.provider}`}
+                        >
+                          <span className={modelsCss.inlineConfirmText}>
+                            {t('settings.models.providers.clearAllConfirmPrompt', {
+                              count: row.models.length,
+                            })}
+                          </span>
+                          <SettingsButton
+                            size="sm"
+                            variant="danger"
+                            className={modelsCss.inlineConfirmDangerBtn}
+                            disabled={busyAction === 'clear-all-models'}
+                            data-testid={`provider-clear-models-confirm-${row.provider}`}
+                            onClick={() => {
+                              void handleClearAllModels()
+                            }}
+                          >
+                            {t('settings.models.providers.clearAllConfirmYes')}
+                          </SettingsButton>
+                          <SettingsButton
+                            size="sm"
+                            variant="ghost"
+                            disabled={busyAction === 'clear-all-models'}
+                            onClick={() => setConfirmClearModelsOpen(false)}
+                          >
+                            {t('settings.common.cancel')}
+                          </SettingsButton>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    className={
+                      showAllSelectedModels ? modelsCss.selectedModelsScroll : undefined
+                    }
+                  >
+                    <div className={css.chipList}>
+                      {visibleSelectedModels.map(model => (
+                        <span
+                          key={model.id}
+                          className={css.chip}
+                          data-selected-model={model.id}
+                        >
+                          <span>{model.id}</span>
+                          {rowEditable && (
+                            <button
+                              type="button"
+                              className={css.chipRemove}
+                              aria-label={t('settings.common.remove')}
+                              onClick={() => {
+                                void handleRemoveModel(model.id)
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <span className={css.itemSub}>
+                  {isCuratedMode
+                    ? t('settings.models.providers.curatedEmptyHint')
+                    : (row.catalogModelCount ?? 0) > 0
+                      ? t('settings.models.providers.catalogInheritedHint', {
+                          count: row.catalogModelCount ?? 0,
+                        })
+                      : supportsDiscovery
+                        ? t('settings.models.providers.noModels')
+                        : t('settings.models.providers.noModelsManualOnly')}
+                </span>
+              )}
+            </>
           )}
         </div>
       )}
@@ -2323,6 +2484,83 @@ export function ModelsSection({
           const preRev = readLiveNamespaceRevision(ns)
           const preMutatedRev = preSnap.lastMutatedRevisions?.[ns]
 
+          if (intent.kind === 'resetToDefault') {
+            const expectedModelsSig =
+              intent.expectedModelsSignature ?? serializeModelsSignature(preRow?.models ?? [])
+            // P1-01: Guard BEFORE first write too — if an earlier queued task already cleared
+            // overrides or merged external models (advancing revision), never blindly unset!
+            if (!preRow?.hasUserModelsOverride) {
+              clearProviderError(providerId)
+              return
+            }
+            if (
+              intent.expectedModelsSignature !== undefined &&
+              serializeModelsSignature(preRow.models) !== expectedModelsSig
+            ) {
+              throw new Error(t('settings.models.providers.resetModelsConflict'))
+            }
+
+            const expectedRevision = nsBaselineRevisionRef.current.has(ns)
+              ? nsBaselineRevisionRef.current.get(ns)
+              : preRev
+
+            syntheticModelsByProviderRef.current.delete(providerId)
+            setOptimisticModelsByProvider(prev => {
+              if (!Object.prototype.hasOwnProperty.call(prev, providerId)) return prev
+              const next = { ...prev }
+              delete next[providerId]
+              return next
+            })
+
+            try {
+              await adapter.models.saveProviderConfig(providerId, {
+                resetModels: true,
+                ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+              })
+            } catch (err) {
+              if (allowConflictRetry && isRevisionConflictError(err)) {
+                await adapter.models.load()
+                syncNamespaceBaselineAfterSelfWrite(ns)
+                const latestRow = getLatestLiveRow(providerId)
+                // 1) Another window already restored official defaults -> treat as success.
+                if (!latestRow?.hasUserModelsOverride) {
+                  clearProviderError(providerId)
+                  return
+                }
+                // 2) Only retry unset when `models` itself was not modified externally (e.g. only baseURL changed).
+                if (serializeModelsSignature(latestRow.models) === expectedModelsSig) {
+                  await executeAttempt(false)
+                  return
+                }
+                // 3) External window edited `models` (e.g. added a model) -> preserve it and surface conflict.
+                throw err
+              }
+              throw err
+            }
+
+            syncNamespaceBaselineAfterSelfWrite(ns)
+            clearProviderError(providerId)
+            return
+          }
+
+          // P2-01: On official DeepSeek (`llm-deepseek`), never apply or retry a chip-removal
+          // intent once user overrides have already been cleared back to official auto-sync.
+          if (
+            intent.kind === 'remove' &&
+            (ns === 'llm-deepseek' || providerId === 'deepseek-official') &&
+            !preRow?.hasUserModelsOverride
+          ) {
+            syntheticModelsByProviderRef.current.delete(providerId)
+            setOptimisticModelsByProvider(prev => {
+              if (!Object.prototype.hasOwnProperty.call(prev, providerId)) return prev
+              const next = { ...prev }
+              delete next[providerId]
+              return next
+            })
+            clearProviderError(providerId)
+            return
+          }
+
           // Authoritative base: prefer latest confirmed snapshot models (including any external-window
           // additions), falling back to synthetic models ONLY when an adapter spy doesn't mutate state.
           const baseModels =
@@ -2540,6 +2778,14 @@ export function ModelsSection({
         row => row.provider === 'deepseek-official' || row.settingsNs === 'llm-deepseek',
       ),
     [state.providers],
+  )
+
+  const mergedDeepSeekAccountRow = useMemo(
+    () =>
+      hasOfficialDeepSeekRow
+        ? state.providers.find(row => row.provider === 'deepseek-account')
+        : undefined,
+    [hasOfficialDeepSeekRow, state.providers],
   )
 
   const effectiveProviders = useMemo(() => {
@@ -3562,6 +3808,13 @@ export function ModelsSection({
                     key={row.provider}
                     row={row}
                     allProviders={effectiveProviders}
+                    catalogGroups={state.catalogGroups}
+                    catalogLoaded={state.catalogLoaded}
+                    mergedAccountRow={
+                      row.provider === 'deepseek-official' || row.settingsNs === 'llm-deepseek'
+                        ? mergedDeepSeekAccountRow
+                        : undefined
+                    }
                     displayName={formatProviderDisplayName(row.provider, row.displayName, row.declared)}
                     unconfiguredBuiltin={false}
                     dormantDeepSeekClone={isDormantOfficialDeepSeekClone(row, effectiveProviders)}
@@ -3625,6 +3878,13 @@ export function ModelsSection({
                       key={row.provider}
                       row={row}
                       allProviders={effectiveProviders}
+                      catalogGroups={state.catalogGroups}
+                      catalogLoaded={state.catalogLoaded}
+                      mergedAccountRow={
+                        row.provider === 'deepseek-official' || row.settingsNs === 'llm-deepseek'
+                          ? mergedDeepSeekAccountRow
+                          : undefined
+                      }
                       displayName={formatProviderDisplayName(
                         row.provider,
                         row.displayName,

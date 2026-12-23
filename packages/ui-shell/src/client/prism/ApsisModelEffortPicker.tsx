@@ -21,6 +21,10 @@ import {
 } from '../i18n.js'
 import { isSharedGroupSessionId } from '../navigation/session-model.js'
 import type { ApsisOnboardingController } from '../onboarding/onboarding-store.js'
+import {
+  formatCatalogGroupLabel,
+  type ProviderDisplayHintLike,
+} from '../shared/provider-display.js'
 import type { HostObservable } from '../shell/layout-store.js'
 import {
   fuzzyMatchModelQuery,
@@ -204,6 +208,8 @@ export interface ModelDetailPaneBridgeHooks extends ModelOptionBridgeHooks {
 export interface ApsisModelEffortPickerProps {
   readonly sessionId?: string
   readonly groups: readonly PrismModelProviderGroupLike[]
+  /** Optional provider routing hints (`baseURL`, `defaultBaseURL`, `declared`, `apiKeyEnv`) so group labels match Settings 1:1. */
+  readonly providerHints?: readonly ProviderDisplayHintLike[]
   readonly current: PrismModelSelectionLike | null
   readonly retainedEffort?: string
   readonly status?: PrismModelDirectoryStateLike['status']
@@ -254,6 +260,7 @@ interface OptionFailureNotice {
 export function ApsisModelEffortPicker({
   sessionId,
   groups,
+  providerHints,
   current,
   retainedEffort,
   status = 'ready',
@@ -370,16 +377,26 @@ export function ApsisModelEffortPicker({
     selectedEntry && efforts.length > 0 && displayedEffortLabel,
   )
 
+  const groupLabelsById = useMemo(() => {
+    const map = new Map<string, string>()
+    const hints = providerHints ?? []
+    for (const group of groups) {
+      map.set(group.id, formatCatalogGroupLabel(group, hints, t, groups))
+    }
+    return map
+  }, [groups, providerHints, t])
+
   const filteredGroups = useMemo(() => {
     const trimmed = query.trim()
     if (!trimmed) return groups
 
     const out: PrismModelProviderGroupLike[] = []
     for (const group of groups) {
+      const displayGroupName = groupLabelsById.get(group.id) ?? group.name
       const scored = group.models
         .map((model, originalIndex) => {
           const match = fuzzyMatchModelQuery(
-            [model.name, model.id, group.name, group.id, model.description],
+            [model.name, model.id, displayGroupName, group.name, group.id, model.description],
             trimmed,
           )
           return { model, originalIndex, match }
@@ -395,7 +412,7 @@ export function ApsisModelEffortPicker({
       }
     }
     return out
-  }, [groups, query])
+  }, [groups, groupLabelsById, query])
 
   const busy = status === 'selecting'
   const modelListDisabled = locked || busy
@@ -1142,41 +1159,55 @@ export function ApsisModelEffortPicker({
                     {t('model.empty')}
                   </div>
                 ) : (
-                  filteredGroups.map(group => (
-                    <div key={group.id} className={styles.providerGroup} role="group" aria-label={group.name}>
-                      <div className={styles.providerHeader}>{group.name}</div>
-                      {group.models.map(model => {
-                        const isSelected =
-                          current?.provider === group.id && current?.model === model.id
-                        const supportsEffort = (model.reasoning?.efforts.length ?? 0) >= 2
-                        return (
-                          <button
-                            key={`${group.id}/${model.id}`}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={isSelected}
-                            data-apsis-model-option={`${group.id}/${model.id}`}
-                            data-selected={isSelected ? 'true' : 'false'}
-                            className={styles.modelItem}
-                            disabled={modelListDisabled}
-                            onClick={() => handlePickModel(group, model)}
-                          >
-                            <span className={styles.modelItemLeft}>
-                              <span className={styles.warmDot} aria-hidden="true" />
-                              <span className={styles.modelItemName}>
-                                {renderModelLabel
-                                  ? renderModelLabel(group, model, 'option', isSelected)
-                                  : model.name}
+                  filteredGroups.map(group => {
+                    const groupLabel = groupLabelsById.get(group.id) ?? group.name
+                    return (
+                      <div
+                        key={group.id}
+                        className={styles.providerGroup}
+                        role="group"
+                        aria-label={groupLabel}
+                        data-apsis-model-group={group.id}
+                      >
+                        <div
+                          className={styles.providerHeader}
+                          data-apsis-model-group-header={group.id}
+                        >
+                          {groupLabel}
+                        </div>
+                        {group.models.map(model => {
+                          const isSelected =
+                            current?.provider === group.id && current?.model === model.id
+                          const supportsEffort = (model.reasoning?.efforts.length ?? 0) >= 2
+                          return (
+                            <button
+                              key={`${group.id}/${model.id}`}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isSelected}
+                              data-apsis-model-option={`${group.id}/${model.id}`}
+                              data-selected={isSelected ? 'true' : 'false'}
+                              className={styles.modelItem}
+                              disabled={modelListDisabled}
+                              onClick={() => handlePickModel(group, model)}
+                            >
+                              <span className={styles.modelItemLeft}>
+                                <span className={styles.warmDot} aria-hidden="true" />
+                                <span className={styles.modelItemName}>
+                                  {renderModelLabel
+                                    ? renderModelLabel(group, model, 'option', isSelected)
+                                    : model.name}
+                                </span>
                               </span>
-                            </span>
-                            {supportsEffort ? (
-                              <span className={styles.modelItemBadge}>{t('chat.composer.reasoningPrefix')}</span>
-                            ) : null}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  ))
+                              {supportsEffort ? (
+                                <span className={styles.modelItemBadge}>{t('chat.composer.reasoningPrefix')}</span>
+                              ) : null}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )
+                  })
                 )}
               </div>
 
@@ -1309,6 +1340,13 @@ export interface ModelEffortSlotFactoryDeps {
   readonly onBridgedEntryError?: (slotKey: string, entryId: string, error: unknown) => void
   readonly storage?: MinimalModelEffortStorage | null
   readonly onboardingController?: ApsisOnboardingController
+  /** Optional settings models store supplying provider display hints (`baseURL`, `defaultBaseURL`, `declared`, `apiKeyEnv`). */
+  readonly modelsStateStore?: HostObservable<{
+    readonly status?: string
+    readonly providers: readonly ProviderDisplayHintLike[]
+  }>
+  /** Lazy loader invoked on picker open when `modelsStateStore` is still `'idle'`. */
+  readonly loadModelsState?: () => void | Promise<unknown>
 }
 
 const EMPTY_DIRECTORY_STATE: PrismModelDirectoryStateLike = Object.freeze({
@@ -1367,6 +1405,21 @@ export function createApsisModelEffortSlot(
       subscribeOnboarding,
       getOnboardingSnapshot,
       getOnboardingSnapshot,
+    )
+    const modelsStateStore = deps.modelsStateStore
+    const subscribeModelsState = useCallback(
+      (listener: () => void) =>
+        modelsStateStore ? modelsStateStore.subscribe(listener) : NOOP_SUBSCRIBE(),
+      [modelsStateStore],
+    )
+    const getModelsStateSnapshot = useCallback(
+      () => (modelsStateStore ? modelsStateStore.getSnapshot() : null),
+      [modelsStateStore],
+    )
+    const modelsState = useSyncExternalStore(
+      subscribeModelsState,
+      getModelsStateSnapshot,
+      getModelsStateSnapshot,
     )
     const directoryHasModels = useMemo(
       () => state.groups.some(group => group.models.length > 0),
@@ -1518,11 +1571,16 @@ export function createApsisModelEffortSlot(
     )
 
     const handleLoad = useCallback(() => {
+      if (modelsStateStore && deps.loadModelsState && modelsStateStore.getSnapshot().status === 'idle') {
+        void Promise.resolve(deps.loadModelsState()).catch(() => {
+          // Non-fatal: fallback display names remain usable without settings hints
+        })
+      }
       if (!directory) return
       void directory.load().catch(() => {
         // Error surfaced on directory.store
       })
-    }, [directory])
+    }, [directory, modelsStateStore])
 
     const handleSelect = useCallback(
       async (selection: PrismModelSelectionLike) => {
@@ -1677,6 +1735,7 @@ export function createApsisModelEffortSlot(
       <ApsisModelEffortPicker
         sessionId={sessionId}
         groups={state.groups}
+        providerHints={modelsState?.providers}
         current={state.current}
         retainedEffort={state.retainedEffort}
         status={state.status}

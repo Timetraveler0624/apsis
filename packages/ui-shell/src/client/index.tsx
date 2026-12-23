@@ -2621,6 +2621,8 @@ export function apply(ctx: ClientContextLike): void {
     const disposePrismSlots = registerBatch2PrismSlots(ctx, {
       resolveT,
       onboardingController,
+      modelsStateStore: settingsAdapter.models.state,
+      loadModelsState: () => settingsAdapter.models.load(),
     })
 
     const disposeSessionHeaderMenu = registerSessionHeaderContextMenu(ctx, {

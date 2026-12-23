@@ -7,6 +7,7 @@ import { buildProcessSummary } from '../src/client/chat/process-model.js'
 import { APSIS_SHELL_EN, APSIS_SHELL_ZH, createShellTranslator, type ApsisShellLocaleKey } from '../src/client/i18n.js'
 import {
   APSIS_THEME_CATALOG,
+  createAppearanceStore,
   createLiveSettingsAdapter,
   createMockSettingsAdapter,
   DEFAULT_SAVED_NOTICE_DURATION_MS,
@@ -8583,6 +8584,831 @@ describe('UX-7.4 — ModelsSection & ModelCatalogPickerModal', () => {
       expect(setApiKey).toHaveBeenCalledTimes(1)
       expect(setApiKey).toHaveBeenCalledWith('OPENROUTER_API_KEY', 'sk-valid-for-A', 'openrouter')
       expect(savedModelsLog).toEqual([])
+    })
+  })
+
+  it('UX-7.4a: rescues trapped llm-deepseek models: [] via unset, merges Account+API Key model counts, protects official models from destructive removal, and hides built-in raw ID tags', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      let deepSeekUser: Record<string, unknown> = { models: [] }
+      let deepSeekValue: Record<string, unknown> = { apiKeyEnv: 'DEEPSEEK_API_KEY', models: [] }
+      let deepSeekRev = 3
+      const mutateCalls: Array<{
+        ns: string
+        ops: readonly { op: string; path: readonly string[]; value?: unknown }[]
+        rev: number | undefined
+      }> = []
+      const onSaved = vi.fn()
+
+      const liveAdapter = createLiveSettingsAdapter({
+        ctx: {
+          get(name: string) {
+            if (name === 'accountUi') {
+              return {
+                getSnapshot: () => ({
+                  view: { status: 'credential-stored', attempt: null },
+                  details: {
+                    profile: { status: 'ready', value: { name: 'Liora', contact: null } },
+                  },
+                }),
+              }
+            }
+            return undefined
+          },
+          remote: {
+            account: {
+              startSignIn: vi.fn(async () => ({ ok: true as const, value: { status: 'credential-stored' } })),
+              signOut: vi.fn(async () => ({ ok: true as const, value: {} })),
+            },
+            llm: {
+              listProviders: vi.fn(async () => ({
+                ok: true as const,
+                value: [
+                  { id: 'deepseek-official', name: 'DeepSeek' },
+                  { id: 'deepseek-account', name: 'DeepSeek Account' },
+                  { id: 'google', name: 'google' },
+                  { id: 'corp-relay', name: 'Corp Gateway' },
+                ],
+              })),
+              listConfigurableProviders: vi.fn(async () => ({
+                ok: true as const,
+                value: [
+                  {
+                    provider: 'deepseek-official',
+                    displayName: 'DeepSeek',
+                    settingsNs: 'llm-deepseek',
+                    settingsPath: [],
+                    declared: false,
+                    defaultBaseURL: 'https://api.deepseek.com',
+                  },
+                  {
+                    provider: 'google',
+                    displayName: 'google',
+                    settingsNs: 'llm-pi-ai',
+                    settingsPath: ['providers', 'google'],
+                    declared: false,
+                    defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta',
+                  },
+                  {
+                    provider: 'corp-relay',
+                    displayName: 'Corp Gateway',
+                    settingsNs: 'llm-pi-ai',
+                    settingsPath: ['providers', 'corp-relay'],
+                    declared: true,
+                  },
+                ],
+              })),
+              discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+            },
+            session: {
+              modelCatalog: vi.fn(async () => ({
+                ok: true as const,
+                value: {
+                  groups: [
+                    {
+                      id: 'deepseek-account',
+                      name: 'DeepSeek Account',
+                      models: [
+                        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                      ],
+                    },
+                    ...(!Object.prototype.hasOwnProperty.call(deepSeekUser, 'models')
+                      ? [
+                          {
+                            id: 'deepseek-official',
+                            name: 'DeepSeek',
+                            models: [
+                              { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                              { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                              { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' },
+                            ],
+                          },
+                        ]
+                      : Array.isArray(deepSeekUser.models) && deepSeekUser.models.length > 0
+                        ? [
+                            {
+                              id: 'deepseek-official',
+                              name: 'DeepSeek',
+                              models: (deepSeekUser.models as Array<{ id: string }>).map(m => ({
+                                id: m.id,
+                                name: m.id,
+                              })),
+                            },
+                          ]
+                        : []),
+                    {
+                      id: 'google',
+                      name: 'google',
+                      models: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' }],
+                    },
+                  ],
+                },
+              })),
+            },
+            credentials: {
+              describe: vi.fn(async () => ({
+                ok: true as const,
+                value: {
+                  DEEPSEEK_API_KEY: { configured: true, source: 'file', masked: 'sk-••••1234', writable: true },
+                  GOOGLE_API_KEY: { configured: true, source: 'file', masked: 'AIza••••5678', writable: true },
+                  CORP_RELAY_API_KEY: { configured: true, source: 'file', masked: 'sk-••••9999', writable: true },
+                },
+              })),
+              set: vi.fn(async () => ({ ok: true as const, value: {} })),
+              unset: vi.fn(async () => ({ ok: true as const, value: {} })),
+            },
+            settings: {
+              describe: vi.fn(async () => ({
+                ok: true as const,
+                value: {
+                  writable: true,
+                  namespaces: [
+                    {
+                      ns: 'llm-deepseek',
+                      value: deepSeekValue,
+                      user: deepSeekUser,
+                      base: {
+                        apiKeyEnv: 'DEEPSEEK_API_KEY',
+                        models: [
+                          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                          { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                        ],
+                      },
+                      revision: deepSeekRev,
+                    },
+                    {
+                      ns: 'llm-pi-ai',
+                      value: {
+                        providers: {
+                          google: {
+                            apiKeyEnv: 'GOOGLE_API_KEY',
+                            modelSelectionMode: 'curated',
+                            models: [{ id: 'gemini-2.5-pro' }],
+                          },
+                          'corp-relay': {
+                            api: 'openai-completions',
+                            baseURL: 'https://corp.example.com/v1',
+                            apiKeyEnv: 'CORP_RELAY_API_KEY',
+                            models: [{ id: 'corp-model' }],
+                          },
+                        },
+                      },
+                      user: {
+                        providers: {
+                          google: {
+                            apiKeyEnv: 'GOOGLE_API_KEY',
+                            modelSelectionMode: 'curated',
+                            models: [{ id: 'gemini-2.5-pro' }],
+                          },
+                          'corp-relay': {
+                            api: 'openai-completions',
+                            baseURL: 'https://corp.example.com/v1',
+                            apiKeyEnv: 'CORP_RELAY_API_KEY',
+                            models: [{ id: 'corp-model' }],
+                          },
+                        },
+                      },
+                      base: { providers: {} },
+                      revision: 1,
+                    },
+                  ],
+                },
+              })),
+              mutate: vi.fn(
+                async (
+                  ns: string,
+                  ops: readonly { op: string; path: readonly string[]; value?: unknown }[],
+                  rev?: number,
+                ) => {
+                  mutateCalls.push({ ns, ops, rev })
+                  if (ns === 'llm-deepseek') {
+                    deepSeekRev += 1
+                    for (const op of ops) {
+                      if (op.op === 'unset' && op.path.length === 1 && op.path[0] === 'models') {
+                        deepSeekUser = {}
+                        deepSeekValue = {
+                          apiKeyEnv: 'DEEPSEEK_API_KEY',
+                          models: [
+                            { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                            { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                          ],
+                        }
+                      } else if (op.op === 'set' && op.path.length === 1 && op.path[0] === 'models') {
+                        deepSeekUser = { models: op.value }
+                        deepSeekValue = { apiKeyEnv: 'DEEPSEEK_API_KEY', models: op.value }
+                      }
+                    }
+                    return {
+                      ok: true as const,
+                      value: { ns, value: deepSeekValue, user: deepSeekUser, revision: deepSeekRev },
+                    }
+                  }
+                  return { ok: true as const, value: { ns, value: { providers: {} }, revision: 2 } }
+                },
+              ),
+            },
+          },
+        },
+        appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+      })
+
+      await liveAdapter.models.load()
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter: liveAdapter, t: tZh, onSaved }))
+      })
+
+      // 1. Merged official DeepSeek card counts Account models (2) instead of displaying 0 even while API Key has models: []
+      expect(container.querySelector('[data-apsis-provider-row="deepseek-account"]')).toBeNull()
+      const dsCard = container.querySelector('[data-apsis-provider-row="deepseek-official"]')!
+      expect(dsCard.textContent).toContain(tZh('settings.models.providers.modelsCount', { count: 2 }))
+      expect(dsCard.textContent).not.toContain(tZh('settings.models.providers.modelsCount', { count: 0 }))
+
+      // 2. Expanding official DeepSeek shows auto-sync note, empty-override warning banner + Restore button, read-only account models, and gentle bottom hint
+      act(() => {
+        dsCard.querySelector('[data-testid="provider-expand-deepseek-official"]')!.click()
+      })
+      const dsEditor = container.querySelector('[data-testid="provider-editor-deepseek-official"]')!
+      expect(dsEditor.querySelector('[data-testid="deepseek-official-sync-note"]')?.textContent).toBe(
+        tZh('settings.models.providers.officialDeepSeekAutoSync'),
+      )
+      expect(dsEditor.textContent).not.toContain(tZh('settings.models.providers.noModelsManualOnly'))
+      expect(dsEditor.querySelector('[data-testid="deepseek-manual-override-hint"]')?.textContent).toBe(
+        tZh('settings.models.providers.officialDeepSeekManualHint'),
+      )
+      const overrideBanner = dsEditor.querySelector('[data-testid="deepseek-override-banner"]')!
+      expect(overrideBanner.textContent).toContain(
+        tZh('settings.models.providers.officialDeepSeekEmptyOverrideNotice'),
+      )
+      const accountSyncedBox = dsEditor.querySelector('[data-testid="deepseek-account-synced-models"]')!
+      expect(accountSyncedBox.textContent).toContain('deepseek-chat')
+      expect(accountSyncedBox.textContent).toContain('deepseek-reasoner')
+      expect(accountSyncedBox.querySelectorAll('button')).toHaveLength(0)
+
+      // 3. Clicking "恢复官方默认模型" sends `{ op: 'unset', path: ['models'] }`, fires onSaved, and merges deduplicated Account + API Key models (3)
+      const restoreBtn = dsEditor.querySelector('[data-testid="deepseek-reset-default-models-btn"]')!
+      await act(async () => {
+        restoreBtn.click()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(mutateCalls).toEqual([
+        {
+          ns: 'llm-deepseek',
+          ops: [{ op: 'unset', path: ['models'] }],
+          rev: 3,
+        },
+      ])
+      expect(onSaved).toHaveBeenCalledTimes(1)
+      expect(dsEditor.querySelector('[data-testid="deepseek-override-banner"]')).toBeNull()
+      expect(dsCard.textContent).toContain(tZh('settings.models.providers.modelsCount', { count: 3 }))
+
+      // Read-only official synced models box exposes NO destructive `×` remove buttons
+      const syncedBox = dsEditor.querySelector('[data-testid="deepseek-official-synced-models"]')!
+      expect(syncedBox.textContent).toContain('deepseek-chat')
+      expect(syncedBox.textContent).toContain('deepseek-reasoner')
+      expect(syncedBox.textContent).toContain('deepseek-v4-pro')
+      expect(syncedBox.querySelectorAll('button')).toHaveLength(0)
+
+      // 4. Built-in Google Gemini hides bare `google` raw ID tag when expanded, while custom `corp-relay` keeps its raw ID tag
+      const googleCard = container.querySelector('[data-apsis-provider-row="google"]')!
+      act(() => {
+        googleCard.querySelector('[data-testid="provider-expand-google"]')!.click()
+      })
+      expect(googleCard.querySelector('[data-testid="provider-id-tag-google"]')).toBeNull()
+      expect(dsCard.querySelector('[data-testid="provider-id-tag-deepseek-official"]')).toBeNull()
+
+      const customCard = container.querySelector('[data-apsis-provider-row="corp-relay"]')!
+      act(() => {
+        customCard.querySelector('[data-testid="provider-expand-corp-relay"]')!.click()
+      })
+      expect(customCard.querySelector('[data-testid="provider-id-tag-corp-relay"]')?.textContent).toBe(
+        'corp-relay',
+      )
+
+      // 5. Removing the last custom override chip on llm-deepseek also unsets `models` instead of locking to `models: []`
+      deepSeekUser = { models: [{ id: 'deepseek-custom-only' }] }
+      deepSeekValue = { apiKeyEnv: 'DEEPSEEK_API_KEY', models: [{ id: 'deepseek-custom-only' }] }
+      await act(async () => {
+        await liveAdapter.models.load()
+      })
+      act(() => {
+        dsCard.querySelector('[data-testid="provider-expand-deepseek-official"]')!.click()
+      })
+      const customChipsBox = container.querySelector(
+        '[data-testid="provider-selected-models-deepseek-official"]',
+      )!
+      const removeLastChipBtn = customChipsBox.querySelector('button')!
+      await act(async () => {
+        removeLastChipBtn.click()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(mutateCalls.at(-1)).toEqual({
+        ns: 'llm-deepseek',
+        ops: [{ op: 'unset', path: ['models'] }],
+        rev: 4,
+      })
+
+      liveAdapter.dispose()
+    })
+  })
+
+  it('UX-7.4a Codex review fixes (P1-01, P2-01, P2-02): guards reset 409 conflicts, disables/aborts stale chip removals, and reports honest 0 models when unauthenticated', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      // --- P2-02: Unauthenticated official DeepSeek with 2 DSH schema default entries MUST show 0 models (not 2) ---
+      const baseAdapter = makeAdapter('default')
+      const unauthedState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        catalogLoaded: true,
+        catalogGroups: [],
+        deepSeekAccount: {
+          available: true,
+          signedIn: false,
+          phase: 'idle' as const,
+          authorizeUrl: null,
+          attemptId: null,
+          profileName: null,
+          profileContact: null,
+          error: null,
+        },
+        providers: [
+          {
+            provider: 'deepseek-official',
+            displayName: 'DeepSeek',
+            settingsNs: 'llm-deepseek',
+            settingsPath: [] as readonly string[],
+            active: true,
+            configured: true,
+            removable: false,
+            declared: false,
+            defaultBaseURL: 'https://api.deepseek.com',
+            derivedKeyRef: 'DEEPSEEK_API_KEY',
+            keyConfigured: false,
+            keyWritable: true,
+            models: [
+              { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+              { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+            ],
+            catalogModelCount: 0,
+          },
+        ],
+      }
+      const unauthedAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => unauthedState, subscribe: () => () => {} },
+        },
+      }
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter: unauthedAdapter, t: tZh }))
+      })
+      const unauthedCard = container.querySelector('[data-apsis-provider-row="deepseek-official"]')!
+      expect(unauthedCard.textContent).toContain(tZh('settings.models.providers.statusNeedsKey'))
+      expect(unauthedCard.textContent).toContain(
+        tZh('settings.models.providers.modelsCount', { count: 0 }),
+      )
+      expect(unauthedCard.textContent).not.toContain(
+        tZh('settings.models.providers.modelsCount', { count: 2 }),
+      )
+      act(() => {
+        unauthedCard.querySelector('[data-testid="provider-expand-deepseek-official"]')!.click()
+      })
+      expect(
+        container.querySelector('[data-testid="deepseek-official-synced-models"]'),
+      ).toBeNull()
+
+      // --- P1-01 & P2-01: Mutable store harness for 409 conflict & in-flight reset races ---
+      const listeners = new Set<() => void>()
+      let liveState = {
+        ...unauthedState,
+        catalogGroups: [
+          {
+            id: 'deepseek-official',
+            name: 'DeepSeek',
+            models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+          },
+        ],
+        providers: [
+          {
+            ...unauthedState.providers[0]!,
+            keyConfigured: true,
+            hasUserModelsOverride: true as boolean | undefined,
+            models: [] as readonly { readonly id: string; readonly name?: string }[],
+            revision: 3,
+          },
+        ],
+      }
+      const emitState = (next: typeof liveState) => {
+        liveState = next
+        for (const fn of [...listeners]) fn()
+      }
+      const saveCalls: Array<{ providerId: string; patch: Record<string, unknown> }> = []
+      let onSaveHandler: (
+        providerId: string,
+        patch: Record<string, unknown>,
+      ) => Promise<void> = async () => {}
+      let onLoadHandler: () => Promise<void> = async () => {}
+      const onSaved = vi.fn()
+
+      const raceAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => liveState,
+            subscribe(fn) {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          load: vi.fn(async () => {
+            await onLoadHandler()
+          }),
+          saveProviderConfig: vi.fn(async (providerId, patch) => {
+            saveCalls.push({ providerId, patch: patch as Record<string, unknown> })
+            await onSaveHandler(providerId, patch as Record<string, unknown>)
+          }),
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter: raceAdapter, t: tZh, onSaved }))
+      })
+
+      // 1 (P1-01 ③): Window A sees `models: []` (rev 3); Window B adds `deepseek-v4` (rev 4).
+      //    409 reload detects `models` changed -> MUST NOT retry unset & MUST surface conflict!
+      onSaveHandler = async () => {
+        throw new Error('409 revision conflict')
+      }
+      onLoadHandler = async () => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: true,
+              models: [{ id: 'deepseek-v4', name: 'DeepSeek V4' }],
+              revision: 4,
+            },
+          ],
+        })
+      }
+      await act(async () => {
+        container.querySelector('[data-testid="deepseek-reset-default-models-btn"]')!.click()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(saveCalls).toHaveLength(1)
+      expect(saveCalls[0]?.patch).toMatchObject({ resetModels: true, expectedRevision: 3 })
+      expect(liveState.providers[0]!.models.map(m => m.id)).toEqual(['deepseek-v4'])
+      expect(
+        container.querySelector('[data-testid="provider-error-deepseek-official"]')?.textContent,
+      ).toContain('409')
+      expect(onSaved).not.toHaveBeenCalled()
+
+      // Also verify P2-02 factual non-empty override banner wording (does not falsely claim auto-sync paused)
+      const customOverrideBannerText =
+        container.querySelector('[data-testid="deepseek-override-banner"]')?.textContent ?? ''
+      expect(customOverrideBannerText).toContain(
+        tZh('settings.models.providers.officialDeepSeekCustomOverrideNotice'),
+      )
+      expect(customOverrideBannerText).not.toContain('已暂停')
+
+      // 2 (P1-01 ②): Window B only changed baseURL (models still `[deepseek-v4]`, rev 5) ->
+      //    409 reload sees identical `models` -> retries unset once at rev 5 and succeeds!
+      saveCalls.length = 0
+      let attemptCount = 0
+      onSaveHandler = async (_id, patch) => {
+        attemptCount += 1
+        if (attemptCount === 1) throw new Error('409 revision conflict')
+        expect(patch).toMatchObject({ resetModels: true, expectedRevision: 5 })
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: undefined,
+              models: [
+                { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+              ],
+              revision: 6,
+            },
+          ],
+        })
+      }
+      onLoadHandler = async () => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              baseURL: 'https://api.deepseek.com',
+              hasUserModelsOverride: true,
+              models: [{ id: 'deepseek-v4', name: 'DeepSeek V4' }],
+              revision: 5,
+            },
+          ],
+        })
+      }
+      await act(async () => {
+        container.querySelector('[data-testid="deepseek-reset-default-models-btn"]')!.click()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(saveCalls).toHaveLength(2)
+      expect(onSaved).toHaveBeenCalledTimes(1)
+      expect(liveState.providers[0]!.hasUserModelsOverride).toBeUndefined()
+
+      // 2b (P1-01 ①): Window B already restored official defaults before Window A's reset ->
+      //    409 reload sees `!hasUserModelsOverride` -> completes cleanly with 0 redundant unset retries!
+      act(() => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: true,
+              models: [],
+              revision: 6,
+            },
+          ],
+        })
+      })
+      saveCalls.length = 0
+      onSaveHandler = async () => {
+        throw new Error('409 revision conflict')
+      }
+      onLoadHandler = async () => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: undefined,
+              models: [
+                { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+              ],
+              revision: 7,
+            },
+          ],
+        })
+      }
+      await act(async () => {
+        container.querySelector('[data-testid="deepseek-reset-default-models-btn"]')!.click()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(saveCalls).toHaveLength(1)
+      expect(onSaved).toHaveBeenCalledTimes(2)
+      expect(
+        container.querySelector('[data-testid="provider-error-deepseek-official"]'),
+      ).toBeNull()
+
+      // 3 (P2-01 UI): While reset is in flight, custom chip `×` buttons are disabled!
+      act(() => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: true,
+              models: [
+                { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+              ],
+              revision: 7,
+            },
+          ],
+        })
+      })
+      let releaseReset!: () => void
+      onSaveHandler = async () => {
+        await new Promise<void>(resolve => {
+          releaseReset = resolve
+        })
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: undefined,
+              revision: 8,
+            },
+          ],
+        })
+      }
+      await act(async () => {
+        container.querySelector('[data-testid="deepseek-reset-default-models-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      const chipRemoveButtons = container.querySelectorAll(
+        '[data-testid="provider-selected-models-deepseek-official"] button',
+      )
+      expect(chipRemoveButtons.length).toBe(2)
+      for (const btn of chipRemoveButtons) {
+        expect(btn.hasAttribute('disabled')).toBe(true)
+      }
+      await act(async () => {
+        releaseReset()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+
+      // 4 (P2-01 409 race): Window A clicks `×` on custom chip while Window B already restored
+      //    official defaults -> 409 reload sees `!hasUserModelsOverride` -> aborts with 0 retries!
+      act(() => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: true,
+              models: [
+                { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+              ],
+              revision: 9,
+            },
+          ],
+        })
+      })
+      saveCalls.length = 0
+      onSaveHandler = async () => {
+        throw new Error('409 revision conflict')
+      }
+      onLoadHandler = async () => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: undefined,
+              models: [
+                { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+              ],
+              revision: 10,
+            },
+          ],
+        })
+      }
+      const firstChipRemove = container.querySelector(
+        '[data-testid="provider-selected-models-deepseek-official"] button',
+      )!
+      await act(async () => {
+        firstChipRemove.click()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      // Only the initial stale write failed with 409; retry aborted cleanly without rewriting a crippled list!
+      expect(saveCalls).toHaveLength(1)
+      expect(liveState.providers[0]!.hasUserModelsOverride).toBeUndefined()
+      expect(liveState.providers[0]!.models.map(m => m.id)).toEqual([
+        'deepseek-chat',
+        'deepseek-reasoner',
+      ])
+
+      // 5 (P1-01 Round 2 pre-write guard): Queued reset behind a remove that 409-merges an external
+      //    model (`external-c`) MUST check `preRow.models` BEFORE first `unset` and abort with 0 unsets!
+      act(() => {
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: true,
+              models: [
+                { id: 'old-a', name: 'old-a' },
+                { id: 'old-b', name: 'old-b' },
+              ],
+              revision: 11,
+            },
+          ],
+        })
+      })
+      saveCalls.length = 0
+      let releaseRemove!: () => void
+      let removeCallCount = 0
+      onSaveHandler = async (_id, patch) => {
+        if (Array.isArray(patch.models)) {
+          removeCallCount += 1
+          if (removeCallCount === 1) {
+            await new Promise<void>(resolve => {
+              releaseRemove = resolve
+            })
+            throw new Error('409 revision conflict')
+          }
+          // Merged retry succeeds at rev 12 -> advances to rev 13 with [old-b, external-c]
+          emitState({
+            ...liveState,
+            providers: [
+              {
+                ...liveState.providers[0]!,
+                hasUserModelsOverride: true,
+                models: patch.models as readonly { readonly id: string; readonly name?: string }[],
+                revision: 13,
+              },
+            ],
+          })
+        }
+      }
+      onLoadHandler = async () => {
+        // Window B inserted `external-c` at rev 12
+        emitState({
+          ...liveState,
+          providers: [
+            {
+              ...liveState.providers[0]!,
+              hasUserModelsOverride: true,
+              models: [
+                { id: 'old-a', name: 'old-a' },
+                { id: 'old-b', name: 'old-b' },
+                { id: 'external-c', name: 'external-c' },
+              ],
+              revision: 12,
+            },
+          ],
+        })
+      }
+      // Step 1: Click `×` on `old-a` (optimistic UI now displays `[old-b]` while held in flight)
+      const removeOldABtn = container.querySelector(
+        '[data-selected-model="old-a"] button',
+      )!
+      await act(async () => {
+        removeOldABtn.click()
+        await flushMicrotasks()
+      })
+      // Step 2: Queue reset while remove is still in flight (captures optimistic clicked sig `[old-b]`)
+      // Simulate card remount via search filter so `busyAction` resets and Restore button is enabled
+      const searchBox = container.querySelector('[data-testid="settings-providers-search"]')!
+      const rawInputSetter = Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(searchBox),
+        'value',
+      )!.set!
+      const setFilter = (val: string) => {
+        searchBox.focus()
+        const prev = (searchBox as unknown as { value: string }).value
+        const tracker = (
+          searchBox as unknown as { _valueTracker?: { setValue(v: string): void } }
+        )._valueTracker
+        rawInputSetter.call(searchBox, val)
+        if (tracker) tracker.setValue(prev)
+        ;(searchBox as unknown as { emitPropertyChange(p: string): void }).emitPropertyChange('value')
+      }
+      act(() => {
+        setFilter('zzz-no-match')
+      })
+      act(() => {
+        setFilter('')
+      })
+      act(() => {
+        container.querySelector('[data-testid="deepseek-reset-default-models-btn"]')!.click()
+      })
+      // Step 3: Release remove -> 409 merges `external-c` -> queued reset checks `preRow.models` BEFORE unset and aborts!
+      await act(async () => {
+        releaseRemove()
+        await flushMicrotasks()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(saveCalls.some(c => c.patch.resetModels === true)).toBe(false)
+      expect(liveState.providers[0]!.models.map(m => m.id)).toEqual(['old-b', 'external-c'])
+      expect(
+        container.querySelector('[data-testid="provider-error-deepseek-official"]')?.textContent,
+      ).toContain(tZh('settings.models.providers.resetModelsConflict'))
+
+      // 6 (P2-02 Round 2): Even if a stale `deepseek-account` catalog group lingers while
+      //    `deepSeekAccount.signedIn === false` and `!keyConfigured`, official card shows 0 models!
+      const staleSignedOutState = {
+        ...unauthedState,
+        catalogGroups: [
+          {
+            id: 'deepseek-account',
+            name: 'DeepSeek Account',
+            models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+          },
+        ],
+      }
+      const staleSignedOutAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => staleSignedOutState, subscribe: () => () => {} },
+        },
+      }
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter: staleSignedOutAdapter, t: tZh }))
+      })
+      const signedOutCard = container.querySelector('[data-apsis-provider-row="deepseek-official"]')!
+      expect(signedOutCard.textContent).toContain(
+        tZh('settings.models.providers.modelsCount', { count: 0 }),
+      )
+      expect(
+        container.querySelector('[data-testid="deepseek-official-synced-models"]'),
+      ).toBeNull()
     })
   })
 })

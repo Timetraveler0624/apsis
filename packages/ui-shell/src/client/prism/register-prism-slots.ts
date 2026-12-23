@@ -15,6 +15,7 @@ import type { HostObservable } from '../shell/layout-store.js'
 import { createApsisContextVialSlot } from './ApsisContextVial.js'
 import {
   createApsisModelEffortSlot,
+  type ModelEffortSlotFactoryDeps,
   type PrismModelDirectoryLike,
 } from './ApsisModelEffortPicker.js'
 import {
@@ -113,6 +114,10 @@ export interface RegisterBatch2PrismSlotsDeps {
   readonly storage?: MinimalModelEffortStorage | null
   /** Optional zero-model onboarding controller for showing `Set up model` in the picker trigger. */
   readonly onboardingController?: ApsisOnboardingController
+  /** Optional settings models store supplying provider display hints (`baseURL`, `defaultBaseURL`, `declared`, `apiKeyEnv`). */
+  readonly modelsStateStore?: ModelEffortSlotFactoryDeps['modelsStateStore']
+  /** Lazy loader invoked on picker open when `modelsStateStore` is still `'idle'`. */
+  readonly loadModelsState?: ModelEffortSlotFactoryDeps['loadModelsState']
 }
 
 /** The 4 DSH slots registered by Phase 4 Batch 2 Prism composer & reading micro-widgets. */
@@ -394,6 +399,8 @@ export function registerBatch2PrismSlots(
     teamDisableModalTagger,
     storage: deps.storage,
     onboardingController: deps.onboardingController,
+    modelsStateStore: deps.modelsStateStore,
+    loadModelsState: deps.loadModelsState,
   })
 
   const ApsisPermissionShieldSlot = createApsisPermissionShieldSlot({

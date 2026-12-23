@@ -322,6 +322,8 @@ export interface SettingsProviderRow {
   readonly allowUnauthenticated?: boolean
   readonly modelSelectionMode?: SettingsModelSelectionMode
   readonly hasModelOverrides?: boolean
+  /** True when the user settings layer explicitly defines `models` for this provider. */
+  readonly hasUserModelsOverride?: boolean
   readonly nativeAuthEnv?: readonly string[]
   readonly derivedKeyRef: string
   readonly keyConfigured: boolean
@@ -416,6 +418,8 @@ export interface SettingsProviderConfigPatch {
   readonly allowUnauthenticated?: boolean
   readonly modelSelectionMode?: SettingsModelSelectionMode
   readonly models?: readonly SettingsProviderModelEntry[]
+  /** Unsets the user-level `models` override (e.g. restores official DeepSeek auto-sync defaults). */
+  readonly resetModels?: boolean
   readonly headers?: Readonly<Record<string, string>>
   readonly expectedRevision?: number
 }

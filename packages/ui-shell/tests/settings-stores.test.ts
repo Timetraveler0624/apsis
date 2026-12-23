@@ -3441,4 +3441,325 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
 
     adapter.dispose()
   })
+
+  it('UX-7.4a: exposes hasUserModelsOverride from ns.user and always unsets models on llm-deepseek instead of writing models: []', async () => {
+    let deepSeekUser: Record<string, unknown> = { models: [] }
+    let deepSeekValue: Record<string, unknown> = { apiKeyEnv: 'DEEPSEEK_API_KEY', models: [] }
+    let deepSeekRev = 4
+    let piAiRev = 2
+    const mutateLog: Array<{
+      ns: string
+      ops: readonly { op: string; path: readonly string[]; value?: unknown }[]
+      rev: number | undefined
+    }> = []
+
+    const adapter = createLiveSettingsAdapter({
+      ctx: {
+        remote: {
+          llm: {
+            listProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                { id: 'deepseek-official', name: 'DeepSeek' },
+                { id: 'openrouter', name: 'openrouter' },
+              ],
+            })),
+            listConfigurableProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                {
+                  provider: 'deepseek-official',
+                  displayName: 'DeepSeek',
+                  settingsNs: 'llm-deepseek',
+                  settingsPath: [],
+                  declared: false,
+                  defaultBaseURL: 'https://api.deepseek.com',
+                },
+                {
+                  provider: 'openrouter',
+                  displayName: 'openrouter',
+                  settingsNs: 'llm-pi-ai',
+                  settingsPath: ['providers', 'openrouter'],
+                  declared: false,
+                  defaultBaseURL: 'https://openrouter.ai/api/v1',
+                },
+              ],
+            })),
+            discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+          },
+          session: {
+            modelCatalog: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                groups: Object.prototype.hasOwnProperty.call(deepSeekUser, 'models')
+                  ? []
+                  : [
+                      {
+                        id: 'deepseek-official',
+                        name: 'DeepSeek',
+                        models: [
+                          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                          { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                        ],
+                      },
+                    ],
+              },
+            })),
+          },
+          credentials: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                DEEPSEEK_API_KEY: { configured: true, source: 'file', writable: true },
+                OPENROUTER_API_KEY: { configured: true, source: 'file', writable: true },
+              },
+            })),
+            set: vi.fn(async () => ({ ok: true as const, value: {} })),
+            unset: vi.fn(async () => ({ ok: true as const, value: {} })),
+          },
+          settings: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                writable: true,
+                namespaces: [
+                  {
+                    ns: 'llm-deepseek',
+                    value: deepSeekValue,
+                    user: deepSeekUser,
+                    base: {
+                      apiKeyEnv: 'DEEPSEEK_API_KEY',
+                      models: [
+                        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                      ],
+                    },
+                    revision: deepSeekRev,
+                  },
+                  {
+                    ns: 'llm-pi-ai',
+                    value: {
+                      providers: {
+                        openrouter: {
+                          modelSelectionMode: 'curated',
+                          models: [{ id: 'openai/gpt-4.1' }],
+                        },
+                      },
+                    },
+                    user: {
+                      providers: {
+                        openrouter: {
+                          modelSelectionMode: 'curated',
+                          models: [{ id: 'openai/gpt-4.1' }],
+                        },
+                      },
+                    },
+                    base: { providers: {} },
+                    revision: piAiRev,
+                  },
+                ],
+              },
+            })),
+            mutate: vi.fn(
+              async (
+                ns: string,
+                ops: readonly { op: string; path: readonly string[]; value?: unknown }[],
+                rev?: number,
+              ) => {
+                mutateLog.push({ ns, ops, rev })
+                if (ns === 'llm-deepseek') {
+                  deepSeekRev += 1
+                  for (const op of ops) {
+                    if (op.op === 'unset' && op.path.length === 1 && op.path[0] === 'models') {
+                      deepSeekUser = {}
+                      deepSeekValue = {
+                        apiKeyEnv: 'DEEPSEEK_API_KEY',
+                        models: [
+                          { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                          { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                        ],
+                      }
+                    } else if (op.op === 'set' && op.path.length === 1 && op.path[0] === 'models') {
+                      deepSeekUser = { models: op.value }
+                      deepSeekValue = { apiKeyEnv: 'DEEPSEEK_API_KEY', models: op.value }
+                    }
+                  }
+                  return {
+                    ok: true as const,
+                    value: { ns, value: deepSeekValue, user: deepSeekUser, revision: deepSeekRev },
+                  }
+                }
+                piAiRev += 1
+                return {
+                  ok: true as const,
+                  value: { ns, value: { providers: {} }, user: { providers: {} }, revision: piAiRev },
+                }
+              },
+            ),
+          },
+        },
+      },
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+
+    await adapter.models.load()
+    const trappedRow = adapter.models.state
+      .getSnapshot()
+      .providers.find(p => p.provider === 'deepseek-official')!
+    expect(trappedRow.hasUserModelsOverride).toBe(true)
+    expect(trappedRow.models).toEqual([])
+    expect(adapter.models.state.getSnapshot().catalogGroups).toEqual([])
+
+    // 1. Explicit resetModels: true sends `{ op: 'unset', path: ['models'] }` and revives official sync
+    await adapter.models.saveProviderConfig('deepseek-official', { resetModels: true })
+    expect(mutateLog[0]).toEqual({
+      ns: 'llm-deepseek',
+      ops: [{ op: 'unset', path: ['models'] }],
+      rev: 4,
+    })
+    const revivedRow = adapter.models.state
+      .getSnapshot()
+      .providers.find(p => p.provider === 'deepseek-official')!
+    expect(revivedRow.hasUserModelsOverride).toBeUndefined()
+    expect(revivedRow.models.map(m => m.id)).toEqual(['deepseek-chat', 'deepseek-reasoner'])
+    expect(adapter.models.state.getSnapshot().catalogGroups[0]?.models).toHaveLength(2)
+
+    // 2. Writing a custom model sets hasUserModelsOverride=true, and passing models: [] converts to unset!
+    await adapter.models.saveProviderConfig('deepseek-official', {
+      models: [{ id: 'deepseek-custom' }],
+    })
+    expect(
+      adapter.models.state.getSnapshot().providers.find(p => p.provider === 'deepseek-official')
+        ?.hasUserModelsOverride,
+    ).toBe(true)
+
+    await adapter.models.saveProviderConfig('deepseek-official', { models: [] })
+    expect(mutateLog.at(-1)).toEqual({
+      ns: 'llm-deepseek',
+      ops: [{ op: 'unset', path: ['models'] }],
+      rev: 6,
+    })
+    expect(
+      adapter.models.state.getSnapshot().providers.find(p => p.provider === 'deepseek-official')
+        ?.hasUserModelsOverride,
+    ).toBeUndefined()
+
+    // 3. Built-in llm-pi-ai provider STILL writes curated `models: []` untouched
+    await adapter.models.saveProviderConfig('openrouter', { models: [] })
+    expect(mutateLog.at(-1)).toEqual({
+      ns: 'llm-pi-ai',
+      ops: [
+        { op: 'set', path: ['providers', 'openrouter', 'modelSelectionMode'], value: 'curated' },
+        { op: 'set', path: ['providers', 'openrouter', 'models'], value: [] },
+      ],
+      rev: 2,
+    })
+
+    adapter.dispose()
+  })
+
+  it('UX-7.4a P2-02: clears deepseek-account catalog cache on sign-out even when subsequent modelCatalog() refresh fails', async () => {
+    let signedIn = true
+    let failCatalog = false
+    const adapter = createLiveSettingsAdapter({
+      ctx: {
+        get(name: string) {
+          if (name === 'accountUi') {
+            return {
+              getSnapshot: () => ({
+                view: { status: signedIn ? 'credential-stored' : 'signed-out', attempt: null },
+              }),
+            }
+          }
+          return undefined
+        },
+        remote: {
+          account: {
+            startSignIn: vi.fn(async () => ({ ok: true as const, value: { status: 'credential-stored' } })),
+            signOut: vi.fn(async () => {
+              signedIn = false
+              failCatalog = true
+              return { ok: true as const, value: {} }
+            }),
+          },
+          llm: {
+            listProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                { id: 'deepseek-official', name: 'DeepSeek' },
+                { id: 'deepseek-account', name: 'DeepSeek Account' },
+              ],
+            })),
+            listConfigurableProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                {
+                  provider: 'deepseek-official',
+                  displayName: 'DeepSeek',
+                  settingsNs: 'llm-deepseek',
+                  settingsPath: [],
+                  declared: false,
+                },
+              ],
+            })),
+            discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+          },
+          session: {
+            modelCatalog: vi.fn(async () => {
+              if (failCatalog) {
+                return { ok: false as const, error: { message: 'catalog offline' } }
+              }
+              return {
+                ok: true as const,
+                value: {
+                  groups: [
+                    {
+                      id: 'deepseek-account',
+                      name: 'DeepSeek Account',
+                      models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+                    },
+                  ],
+                },
+              }
+            }),
+          },
+          credentials: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: { DEEPSEEK_API_KEY: { configured: false, writable: true } },
+            })),
+            set: vi.fn(async () => ({ ok: true as const, value: {} })),
+            unset: vi.fn(async () => ({ ok: true as const, value: {} })),
+          },
+          settings: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                writable: true,
+                namespaces: [
+                  { ns: 'llm-deepseek', value: { models: [{ id: 'deepseek-chat' }] }, user: {}, revision: 1 },
+                ],
+              },
+            })),
+            mutate: vi.fn(async () => ({ ok: true as const, value: { ns: 'llm-deepseek', value: {}, revision: 2 } })),
+          },
+        },
+      },
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+
+    await adapter.models.load()
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.signedIn).toBe(true)
+    expect(
+      adapter.models.state.getSnapshot().catalogGroups.some(g => g.id === 'deepseek-account'),
+    ).toBe(true)
+
+    await adapter.models.signOutDeepSeek!()
+    const afterSignOut = adapter.models.state.getSnapshot()
+    expect(afterSignOut.deepSeekAccount?.signedIn).toBe(false)
+    expect(afterSignOut.catalogGroups.some(g => g.id === 'deepseek-account')).toBe(false)
+    expect(afterSignOut.providers.some(p => p.provider === 'deepseek-account')).toBe(false)
+
+    adapter.dispose()
+  })
 })

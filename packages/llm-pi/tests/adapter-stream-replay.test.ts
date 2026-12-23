@@ -1259,4 +1259,68 @@ describe('Cordis plugin lifecycle & hot catalog refresh without restart', () => 
       reason: { kind: 'error', failure: { code: 'AUTH' } },
     })
   })
+
+  it('(#119 P2-04) filters unauthenticated built-in curated routes out of ctx.llm.listModels until credentials exist while keeping keyless endpoints active', async () => {
+    const prevOpenRouterKey = process.env.OPENROUTER_API_KEY
+    delete process.env.OPENROUTER_API_KEY
+    try {
+      let storedOpenRouterKey: string | undefined
+      const ctx = new Context()
+      cleanups.push(() => ctx.fiber.dispose())
+      await ctx.plugin(LlmRuntime)
+      ctx.provide('credentials', {
+        async resolve(ref: string) {
+          if (ref === 'OPENROUTER_API_KEY' && storedOpenRouterKey) {
+            return { value: storedOpenRouterKey, source: 'file' }
+          }
+          return undefined
+        },
+        async readRecord() {
+          return undefined
+        },
+        async listRecords() {
+          return []
+        },
+      } as never)
+
+      const registry = new LlmPi.PiCatalogRegistry()
+      const sampleModel = [...registry.models('openrouter').values()][0]!
+      await ctx.plugin(LlmPi, {
+        providers: {
+          // Built-in curated OpenRouter with 1 selected model but NO apiKeyEnv & NO credential
+          openrouter: {
+            modelSelectionMode: 'curated',
+            models: [{ id: sampleModel.id }],
+          },
+          // Explicit keyless local endpoint remains available
+          'local-ollama': {
+            api: 'openai-completions',
+            baseURL: 'http://127.0.0.1:11434/v1',
+            allowUnauthenticated: true,
+            models: [{ id: 'llama3.3' }],
+          },
+          // P2-02 (Round 3): Custom declared provider with NO apiKeyEnv, NO stored record,
+          // and NO allowUnauthenticated MUST return [] from listModels()!
+          'unauthed-custom': {
+            api: 'openai-completions',
+            baseURL: 'https://custom.example.com/v1',
+            models: [{ id: 'custom-chat-1' }],
+          },
+        },
+      })
+
+      // Unauthenticated OpenRouter and unauthenticated custom provider MUST both return []
+      expect(await ctx.llm.listModels('openrouter')).toEqual([])
+      expect(await ctx.llm.listModels('unauthed-custom')).toEqual([])
+      expect((await ctx.llm.listModels('local-ollama')).map(m => m.id)).toEqual(['llama3.3'])
+
+      // Once native OPENROUTER_API_KEY credential exists, OpenRouter immediately surfaces its curated model
+      storedOpenRouterKey = 'sk-or-live-test'
+      expect((await ctx.llm.listModels('openrouter')).map(m => m.id)).toEqual([sampleModel.id])
+    } finally {
+      if (prevOpenRouterKey !== undefined) {
+        process.env.OPENROUTER_API_KEY = prevOpenRouterKey
+      }
+    }
+  })
 })

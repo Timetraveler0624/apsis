@@ -153,13 +153,14 @@ export interface ApsisResolvedModelRouteLike {
 }
 
 export interface ApsisModelSlotViewLike {
-  readonly slotId: 'organizer' | 'judge'
+  readonly slotId: 'auxiliary' | 'organizer' | 'judge'
   readonly configured: ApsisModelRouteConfigLike | null
   readonly effective: ApsisResolvedModelRouteLike | null
 }
 
 export interface ApsisModelSlotsSnapshotLike {
   readonly revision?: number
+  readonly auxiliary?: ApsisModelSlotViewLike
   readonly organizer: ApsisModelSlotViewLike
   readonly judge: ApsisModelSlotViewLike
 }
@@ -183,7 +184,7 @@ export interface ApsisUsageRecordLike {
   readonly timestamp: number
   readonly category: string
   readonly budgetClass?: 'background' | 'foreground'
-  readonly slot: 'organizer' | 'judge' | 'custom'
+  readonly slot: 'auxiliary' | 'organizer' | 'judge' | 'custom'
   readonly provider: string
   readonly model: string
   readonly scopeKey?: string

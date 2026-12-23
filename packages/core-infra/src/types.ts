@@ -32,7 +32,7 @@ export interface ModelRouteConfig {
   readonly model: string
 }
 
-export type AuxiliaryModelSlotId = 'organizer' | 'judge'
+export type AuxiliaryModelSlotId = 'auxiliary' | 'organizer' | 'judge'
 
 export interface ResolvedModelRoute {
   readonly provider: string
@@ -213,6 +213,7 @@ export interface ApsisCoreInfraSnapshot {
   readonly scheduler: SchedulerSnapshot
   readonly modelSlots: {
     readonly revision: number
+    readonly auxiliary: ModelSlotView
     readonly organizer: ModelSlotView
     readonly judge: ModelSlotView
   }
@@ -241,8 +242,9 @@ export type ApsisMultiplexSseFrame =
     }
 
 export interface CoreInfraEditableSettings {
-  organizerModel: ModelRouteConfig
-  judgeModel: ModelRouteConfig
+  auxiliaryModel?: ModelRouteConfig
+  organizerModel?: ModelRouteConfig
+  judgeModel?: ModelRouteConfig
   yieldCooldownMs: number
   maxConcurrentTasks: number
   dailyBackgroundTokenBudget?: number

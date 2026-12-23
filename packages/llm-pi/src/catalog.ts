@@ -644,10 +644,13 @@ export interface PiAiModelProfile {
 
 export type PiAiModelOverride = Omit<PiAiModelProfile, 'id'>
 
+export type PiAiModelSelectionMode = 'catalog' | 'curated'
+
 export interface RouteCatalogRequest {
   provider: string
   api?: string
   baseURL?: string
+  modelSelectionMode?: PiAiModelSelectionMode
   models?: readonly PiAiModelProfile[]
   modelOverrides?: Readonly<Record<string, PiAiModelOverride>>
   compat?: PiAiCompatProfile
@@ -781,6 +784,7 @@ export function resolveRouteModels(
   const providerBaseUrl = catalogProvider(provider, registry)?.baseUrl
   const configured = request.models ?? []
   const overrides = request.modelOverrides ?? {}
+  const curatedMode = request.modelSelectionMode === 'curated'
   const modelErrors = new Map<string, string>()
 
   for (const [id, override] of Object.entries(overrides)) {
@@ -792,7 +796,7 @@ export function resolveRouteModels(
           + ' a declared route spells every model out in its models list',
       )
     }
-    if (configured.length > 0) {
+    if (!curatedMode && configured.length > 0) {
       invalid(
         provider,
         `sets modelOverrides for "${id}" beside a models list; models already replaces the served`
@@ -809,15 +813,17 @@ export function resolveRouteModels(
     }
   }
 
-  const entries: readonly PiAiModelProfile[] = configured.length > 0
-    ? configured
-    : [...defaults.values()].map(model => ({ id: model.id, ...overrides[model.id] }))
+  const entries: readonly PiAiModelProfile[] = curatedMode
+    ? configured.map(entry => {
+        const override = overrides[entry.id]
+        return override ? { ...entry, ...override, id: entry.id } : entry
+      })
+    : configured.length > 0
+      ? configured
+      : [...defaults.values()].map(model => ({ id: model.id, ...overrides[model.id] }))
   if (entries.length === 0) {
-    invalid(
-      provider,
-      'resolves no models; the installed catalog does not describe this route, so its models'
-        + ' must be listed in configuration',
-    )
+    assertOfferedCompatFields(provider, 'route', request.compat)
+    return { models: [], configuredMaxTokens: new Map(), modelErrors }
   }
 
   const routeApi = sharedCatalogApi(defaults)

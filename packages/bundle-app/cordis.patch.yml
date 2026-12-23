@@ -121,6 +121,11 @@
 - id: ui-sidebar-browser
   disabled: true
 
+# UX-7.4: Disable upstream static `session-title-llm` (`@deepseek-ai/dsh-session-title-first-prompt-llm`);
+# `@apsis-ai/core-infra` registers the unified auxiliary-model title provider via `ctx.sessionTitle.register(...)`.
+- id: session-title-llm
+  disabled: true
+
 # Mount Apsis shared background infrastructure, long-term memory, multi-agent profiles, web providers, and vetted MIT community plugins.
 - insert:
     - id: apsis-core-infra

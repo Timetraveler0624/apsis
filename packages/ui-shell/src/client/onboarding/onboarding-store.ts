@@ -876,6 +876,78 @@ export function createApsisOnboardingController(
 
         await deps.modelsAdapter.setApiKey(keyRef, trimmed, providerId)
         if (disposed) return { ok: false, errorCode: 'error', errorMessage: 'disposed' }
+
+        // UX-7.4 P1-01: First-time built-in `llm-pi-ai` setup intentionally starts in `curated`
+        // mode with 0 models on the Settings page. In quick onboarding, explicitly discover the
+        // built-in catalog, select a single preferred model, and persist it before activation so
+        // onboarding completes smoothly without flooding 400+ models into the user's picker.
+        if (spec.settingsNs === 'llm-pi-ai') {
+          const postSnap = deps.modelsAdapter.state.getSnapshot()
+          const postRow = postSnap.providers.find(p => p.provider === providerId)
+          const hasProviderCatalogModels = postSnap.catalogGroups.some(
+            g => g.id === providerId && g.models.length > 0,
+          )
+          if (!hasProviderCatalogModels && (!postRow || postRow.models.length === 0)) {
+            try {
+              const startBaseURL = (postRow?.baseURL ?? '').trim()
+              const startApi = (postRow?.api ?? '').trim()
+              const discovered = await deps.modelsAdapter.discoverModels(spec.settingsNs, {
+                provider: providerId,
+                ...(postRow?.baseURL ? { baseURL: postRow.baseURL } : {}),
+                ...(postRow?.api ? { api: postRow.api } : {}),
+                apiKey: trimmed,
+              })
+              if (disposed) return { ok: false, errorCode: 'error', errorMessage: 'disposed' }
+              // P2-01 (Round 4): Re-check endpoint & protocol after async discovery so a
+              // cross-window relay change during discovery never writes stale endpoint models.
+              const latestRow = deps.modelsAdapter.state
+                .getSnapshot()
+                .providers.find(p => p.provider === providerId)
+              const endpointStillMatches =
+                !latestRow ||
+                ((latestRow.baseURL ?? '').trim() === startBaseURL &&
+                  (latestRow.api ?? '').trim() === startApi)
+              if (endpointStillMatches && Array.isArray(discovered) && discovered.length > 0) {
+                const picked = pickPreferredCatalogModel(
+                  [
+                    {
+                      id: providerId,
+                      name: providerId,
+                      models: discovered.map(item => ({
+                        id: item.id,
+                        name: item.name ?? item.id,
+                      })),
+                    },
+                  ],
+                  providerId,
+                  true,
+                )
+                const matched = picked
+                  ? discovered.find(item => item.id === picked.model) ?? discovered[0]
+                  : discovered[0]
+                if (matched) {
+                  const chosenEntry: SettingsProviderModelEntry = {
+                    id: matched.id,
+                    ...(matched.name ? { name: matched.name } : {}),
+                    ...(matched.reasoning !== undefined ? { reasoning: matched.reasoning } : {}),
+                    ...(matched.contextWindow !== undefined
+                      ? { contextWindow: matched.contextWindow }
+                      : {}),
+                    ...(matched.maxTokens !== undefined ? { maxTokens: matched.maxTokens } : {}),
+                  }
+                  await deps.modelsAdapter.saveProviderConfig(providerId, {
+                    modelSelectionMode: 'curated',
+                    models: [chosenEntry],
+                  })
+                  if (disposed) return { ok: false, errorCode: 'error', errorMessage: 'disposed' }
+                }
+              }
+            } catch {
+              // Fall through to activatePreferredModel which reports `no-models` cleanly
+            }
+          }
+        }
+
         const activated = await activatePreferredModel(providerId, originSessionId, true)
         if (!activated) {
           return { ok: false, errorCode: 'no-models' }

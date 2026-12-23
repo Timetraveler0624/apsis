@@ -1,0 +1,475 @@
+@layer apsis-base {
+  /* ── Inline two-step destructive confirmation strip ── */
+  .inlineConfirm {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+  }
+
+  .inlineConfirmDangerBtn {
+    background: color-mix(in srgb, var(--apsis-danger) 32%, transparent);
+    box-shadow: var(--apsis-danger-ring);
+    color: var(--apsis-text-strong);
+  }
+
+  .inlineConfirmDangerBtn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--apsis-danger) 46%, transparent);
+    color: var(--apsis-text-strong);
+  }
+
+  .inlineConfirmText {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-banner-danger-text);
+  }
+
+  /* ── DeepSeek account OAuth block inside official DeepSeek editor ── */
+  .accountBox {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    min-width: 0;
+  }
+
+  .accountRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .accountMeta {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .accountTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text);
+  }
+
+  .accountSub {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .accountActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    flex: none;
+  }
+
+  .accountLink {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-link);
+    text-decoration: underline;
+    text-decoration-color: var(--apsis-link-underline);
+    text-underline-offset: var(--apsis-space-1);
+  }
+
+  .accountLink:hover {
+    color: var(--apsis-text-strong);
+  }
+
+  /* ── Selected models list with overflow collapse & bounded scroll ── */
+  .selectedModelsBox {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .selectedModelsHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .selectedModelsTitle {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .selectedModelsActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .selectedModelsScroll {
+    max-height: var(--apsis-settings-dropdown-max-h);
+    overflow-y: auto;
+    padding-right: var(--apsis-space-1);
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  /* ── Unified capped-width model slot selects (prevents long model names from crushing row labels) ── */
+  .modelSlotSelect {
+    width: min(var(--apsis-lounge-drawer-w), 100%);
+    max-width: var(--apsis-lounge-drawer-w);
+  }
+
+  .legacySplitNotice {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  /* ── Portal Model Catalog Picker Modal (true glass, zero nested blur) ── */
+  .pickerBackdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--apsis-z-dialog);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--apsis-space-4);
+    background: var(--apsis-dialog-backdrop);
+    box-sizing: border-box;
+  }
+
+  .pickerPanel {
+    width: min(var(--apsis-lounge-scenario-modal-w), 100%);
+    max-height: min(78vh, var(--apsis-memory-file-drawer-w));
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-lounge-overlay-fill);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-shadow-float);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    box-sizing: border-box;
+    outline: none;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .pickerPanel {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  .pickerHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-4) var(--apsis-space-5) var(--apsis-space-3);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    flex: none;
+  }
+
+  .pickerTitleGroup {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .pickerTitle {
+    margin: 0;
+    font-size: var(--apsis-type-lg);
+    font-weight: var(--apsis-weight-strong);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pickerHeaderActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
+  .pickerToolbar {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-3) var(--apsis-space-5);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    flex: none;
+  }
+
+  .pickerSearchWrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .pickerSearchInput {
+    width: 100%;
+    padding-right: var(--apsis-space-8);
+  }
+
+  .pickerSearchClear {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    position: absolute;
+    right: var(--apsis-space-2);
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-sm);
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pickerSearchClear:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .pickerSearchClear:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .pickerFilterRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .pickerBody {
+    flex: 1 1 auto;
+    min-height: var(--apsis-settings-dropdown-max-h);
+    overflow-y: auto;
+    padding: var(--apsis-space-3) var(--apsis-space-5) var(--apsis-space-6);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .pickerGroup {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .pickerGroupHeader {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    text-align: left;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pickerGroupHeader:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .pickerGroupHeader:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .pickerGroupHeaderLeft {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .pickerGroupChevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    transition: transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pickerGroupChevronOpen {
+    transform: rotate(90deg);
+  }
+
+  .pickerGroupCount {
+    font-variant-numeric: tabular-nums;
+    color: var(--apsis-text-faint);
+  }
+
+  .pickerGroupList {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+  }
+
+  .pickerModelRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    min-width: 0;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pickerModelRow:hover {
+    background: var(--apsis-hover);
+  }
+
+  .pickerModelRowSelected {
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
+  .pickerModelRowSelected:hover {
+    background: var(--apsis-selected-hover);
+  }
+
+  .pickerModelInfo {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .pickerModelId {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pickerModelName {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pickerToggleBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    min-width: var(--apsis-icon-btn);
+    height: var(--apsis-action-btn);
+    padding: 0 var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-md);
+    font-weight: var(--apsis-weight-medium);
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pickerToggleBtn:hover:not(:disabled) {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+  }
+
+  .pickerToggleBtnSelected {
+    background: var(--apsis-selected);
+    box-shadow: var(--apsis-settings-card-ring-active);
+    color: var(--apsis-warm);
+  }
+
+  .pickerToggleBtnSelected:hover:not(:disabled) {
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+    color: var(--apsis-danger);
+  }
+
+  .pickerToggleBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .pickerToggleBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+}

@@ -7824,4 +7824,76 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       await ctx3.fiber.dispose()
     }
   })
+
+  it('UX-7.4: re-probes fallback rooms and broadcasts snapshot when agent-default-model changes via cross-fiber app-boot/config-reload', async () => {
+    const root = makeTempDir('apsis-ux74-default-reload-')
+    const ctx = new Context()
+    let currentDefault = { provider: 'mock', model: 'default-v1' }
+    const probedModels: string[] = []
+
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    ctx.provide('agentDefaultModel' as never, {
+      currentSelection: () => currentDefault,
+    })
+
+    class DynamicDefaultAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        probedModels.push(`${provider}/${model}`)
+        return Promise.resolve({
+          provider,
+          id: model,
+          name: model,
+          contextWindow: model === 'default-v2' ? 256_000 : 128_000,
+        })
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new DynamicDefaultAdapter()))
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(60)
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'fallback-partner-1',
+        displayName: 'Fallback Partner 1',
+        bio: 'Uses global default model',
+        initialPersonaContent: 'You follow the global default model.',
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'fallback-partner-2',
+        displayName: 'Fallback Partner 2',
+        bio: 'Also uses global default model',
+        initialPersonaContent: 'You also follow the global default model.',
+      })
+      ctx.apsisGroupChat.createGroupSession({
+        title: 'Global Default Sync Room',
+        memberAgentIds: ['fallback-partner-1', 'fallback-partner-2'],
+        routingMode: 'mention_only',
+      })
+
+      let changeCount = 0
+      const unsub = ctx.apsisGroupChat.subscribe(() => {
+        changeCount += 1
+      })
+      const revBefore = ctx.apsisGroupChat.getSnapshot().revision
+
+      currentDefault = { provider: 'mock', model: 'default-v2' }
+      ;(ctx as unknown as { emit(event: string): void }).emit('app-boot/config-reload')
+
+      await waitUntil(
+        () => probedModels.includes('mock/default-v2') && changeCount >= 1,
+        'group-chat re-probe on cross-fiber app-boot/config-reload',
+      )
+      expect(ctx.apsisGroupChat.getSnapshot().revision).toBeGreaterThan(revBefore)
+      expect(probedModels).toContain('mock/default-v2')
+      unsub()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })

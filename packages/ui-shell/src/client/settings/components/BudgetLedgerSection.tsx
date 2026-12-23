@@ -42,6 +42,7 @@ const USAGE_CATEGORY_LABEL_KEYS: Readonly<Record<string, ApsisShellLocaleKey>> =
   'group:router': 'settings.budget.category.groupRouter',
   'group:compaction': 'settings.budget.category.groupCompaction',
   'agent:handoff': 'settings.budget.category.agentHandoff',
+  'session:title': 'settings.budget.category.sessionTitle',
 }
 
 export function formatUsageCategoryLabel(category: string, t: ShellTranslate): string {

@@ -302,6 +302,8 @@ export interface SettingsProviderModelEntry {
   readonly raw?: Readonly<Record<string, unknown>>
 }
 
+export type SettingsModelSelectionMode = 'catalog' | 'curated'
+
 export interface SettingsProviderRow {
   readonly provider: string
   readonly displayName: string
@@ -317,6 +319,9 @@ export interface SettingsProviderRow {
   readonly baseURL?: string
   readonly api?: string
   readonly apiKeyEnv?: string
+  readonly allowUnauthenticated?: boolean
+  readonly modelSelectionMode?: SettingsModelSelectionMode
+  readonly hasModelOverrides?: boolean
   readonly nativeAuthEnv?: readonly string[]
   readonly derivedKeyRef: string
   readonly keyConfigured: boolean
@@ -336,10 +341,49 @@ export interface SettingsModelCatalogGroup {
   readonly models: readonly { readonly id: string; readonly name: string }[]
 }
 
+export interface SettingsDefaultModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+export type SettingsDeepSeekAccountPhase =
+  | 'idle'
+  | 'waiting'
+  | 'signed-in'
+  | 'failed'
+  | 'expired'
+
+export interface SettingsDeepSeekAccountState {
+  readonly available: boolean
+  readonly signedIn: boolean
+  readonly phase: SettingsDeepSeekAccountPhase
+  readonly authorizeUrl: string | null
+  readonly attemptId: string | null
+  readonly profileName: string | null
+  readonly profileContact: string | null
+  readonly error: string | null
+}
+
+export interface SettingsCatalogRefreshResult {
+  readonly ok: boolean
+  readonly status: 'updated' | 'not-modified' | 'skipped' | 'error'
+  readonly changedProviders: readonly string[]
+  readonly acceptedModels: number
+  readonly rejectedModels: number
+  readonly error?: string
+}
+
 export interface SettingsAuxiliarySlotsState {
   readonly writable: boolean
+  readonly auxiliary: ApsisModelSlotViewLike
   readonly organizer: ApsisModelSlotViewLike
   readonly judge: ApsisModelSlotViewLike
+  /** Present when legacy config has distinct non-empty `organizerModel` and `judgeModel` prior to unification. */
+  readonly legacySplit?: {
+    readonly organizer: ApsisModelRouteConfigLike
+    readonly judge: ApsisModelRouteConfigLike
+  } | null
 }
 
 export interface SettingsModelsState {
@@ -351,6 +395,15 @@ export interface SettingsModelsState {
   readonly catalogGroups: readonly SettingsModelCatalogGroup[]
   /** True once `remote.session.modelCatalog()` has returned a live response (false while session RPC is absent/failed). */
   readonly catalogLoaded?: boolean
+  /** Last namespace revision directly returned by this adapter's `remote.settings.mutate(...)` response. */
+  readonly lastMutatedRevisions?: Readonly<Record<string, number>>
+  /** Monotonic counter incremented when the host connection generation changes (resets client revision caches). */
+  readonly connectionGeneration?: number
+  readonly defaultModel?: SettingsDefaultModelSelection | null
+  readonly defaultModelWritable?: boolean
+  readonly defaultModelAvailable?: boolean
+  readonly deepSeekAccount?: SettingsDeepSeekAccountState
+  readonly catalogRefreshAvailable?: boolean
   readonly auxiliarySlots: SettingsAuxiliarySlotsState
   readonly protocolChoices: readonly string[]
 }
@@ -359,7 +412,9 @@ export interface SettingsProviderConfigPatch {
   readonly baseURL?: string
   readonly api?: string
   readonly apiKeyEnv?: string
+  readonly clearApiKeyEnv?: boolean
   readonly allowUnauthenticated?: boolean
+  readonly modelSelectionMode?: SettingsModelSelectionMode
   readonly models?: readonly SettingsProviderModelEntry[]
   readonly headers?: Readonly<Record<string, string>>
   readonly expectedRevision?: number
@@ -396,7 +451,15 @@ export interface SettingsModelsSectionAdapter {
     settingsNs: string,
     request: SettingsModelDiscoveryRequest,
   ): Promise<readonly SettingsDiscoveredModel[]>
-  setAuxiliarySlot(slot: 'organizer' | 'judge', route: ApsisModelRouteConfigLike): Promise<void>
+  setDefaultModel?(route: ApsisModelRouteConfigLike): Promise<void>
+  setAuxiliarySlot(
+    slot: 'auxiliary' | 'organizer' | 'judge',
+    route: ApsisModelRouteConfigLike,
+  ): Promise<void>
+  refreshCatalog?(): Promise<SettingsCatalogRefreshResult>
+  startDeepSeekSignIn?(): Promise<void>
+  cancelDeepSeekSignIn?(): Promise<void>
+  signOutDeepSeek?(): Promise<void>
 }
 
 // ---------------------------------------------------------------------------

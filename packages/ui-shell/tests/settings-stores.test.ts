@@ -748,6 +748,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     const memoryFormMutate = vi.fn(async () => true)
     const memoryFormSet = vi.fn(async () => true)
     const coreFormSet = vi.fn(async () => true)
+    const coreFormMutate = vi.fn(async () => true)
     const convFormSet = vi.fn(async () => true)
     const chatFormSet = vi.fn(async () => true)
 
@@ -771,7 +772,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     }
 
     const formsMap = new Map([
-      ['apsis-core-infra', makeForm({ dailyBackgroundTokenBudget: 500_000 }, coreFormSet)],
+      ['apsis-core-infra', makeForm({ dailyBackgroundTokenBudget: 500_000 }, coreFormSet, coreFormMutate)],
       ['apsis-memory', makeForm({ enabled: true, defaultSessionMemoryMode: 'write' }, memoryFormSet, memoryFormMutate)],
       ['apsis-web-providers', makeForm({ enableWebSearch: true })],
       ['apsis-agent-profile', makeForm({ autoApplyActiveAgentOnNewSession: true, allowUncExternalPersona: false })],
@@ -978,10 +979,15 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     await adapter.models.setApiKey('DEEPSEEK_API_KEY', 'sk-test-key')
     expect(credSet).toHaveBeenCalledWith('DEEPSEEK_API_KEY', 'sk-test-key')
     await adapter.models.setAuxiliarySlot('organizer', { provider: 'deepseek-official', model: 'deepseek-chat' })
-    expect(coreFormSet).toHaveBeenCalledWith('organizerModel', {
-      provider: 'deepseek-official',
-      model: 'deepseek-chat',
-    })
+    expect(coreFormMutate).toHaveBeenCalledWith([
+      {
+        op: 'set',
+        path: ['auxiliaryModel'],
+        value: { provider: 'deepseek-official', model: 'deepseek-chat' },
+      },
+      { op: 'unset', path: ['organizerModel'] },
+      { op: 'unset', path: ['judgeModel'] },
+    ])
     expect(coreRefresh).toHaveBeenCalledWith('core-infra')
 
     // Memory embedding update uses granular mutate ops (never overwriting redacted apiKey)
@@ -1677,20 +1683,28 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     expect(orRow.keySource).toBe('env')
     expect(orRow.configured).toBe(false)
 
-    // 1. One-click enable (saveProviderConfig with empty patch) materializes native profile `{}` for env-backed dormant provider
+    // 1 (P1-02): One-click enable (saveProviderConfig with empty patch) materializes curated empty profile
+    // for env-backed dormant built-in provider so it never dumps 400+ catalog models into global selects.
     await adapter.models.saveProviderConfig('openrouter', {})
     expect(mutateCalls[mutateCalls.length - 1]).toEqual({
       ns: 'llm-pi-ai',
-      ops: [{ op: 'set', path: ['providers', 'openrouter'], value: {} }],
+      ops: [
+        { op: 'set', path: ['providers', 'openrouter', 'modelSelectionMode'], value: 'curated' },
+        { op: 'set', path: ['providers', 'openrouter', 'models'], value: [] },
+      ],
       rev: 3,
     })
 
-    // 2. setApiKey on dormant built-in openrouter (whose ref IS in nativeAuthEnv) MUST still bind `apiKeyEnv` so llm-pi-ai activates it
+    // 2 (P1-02): setApiKey on dormant built-in openrouter binds `apiKeyEnv` AND initializes curated empty models
     await adapter.models.setApiKey('OPENROUTER_API_KEY', 'sk-or-v1-test-key', 'openrouter')
     expect(credSet).toHaveBeenCalledWith('OPENROUTER_API_KEY', 'sk-or-v1-test-key')
     expect(mutateCalls[mutateCalls.length - 1]).toEqual({
       ns: 'llm-pi-ai',
-      ops: [{ op: 'set', path: ['providers', 'openrouter', 'apiKeyEnv'], value: 'OPENROUTER_API_KEY' }],
+      ops: [
+        { op: 'set', path: ['providers', 'openrouter', 'apiKeyEnv'], value: 'OPENROUTER_API_KEY' },
+        { op: 'set', path: ['providers', 'openrouter', 'modelSelectionMode'], value: 'curated' },
+        { op: 'set', path: ['providers', 'openrouter', 'models'], value: [] },
+      ],
       rev: 3,
     })
 
@@ -2357,6 +2371,1073 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
       expect(adapter.models.state.getSnapshot().catalogGroups).toHaveLength(1)
       expect(adapter.models.state.getSnapshot().catalogLoaded).toBe(true)
     })
+
+    adapter.dispose()
+  })
+
+  it('UX-7.4: atomically persists default primary model (clearing reasoningEffort), supports allowUnauthenticated & builtin models unset, catalog refresh, and DeepSeek account OAuth', async () => {
+    const defaultFormMutate = vi.fn(async () => true)
+    const defaultFormObs = createTestObservable({
+      status: 'ready' as const,
+      value: { provider: 'openai', model: 'gpt-4.1', reasoningEffort: 'high' },
+      writable: true,
+      revision: 3,
+    })
+    const coreFormMutate = vi.fn(async () => true)
+    const coreFormObs = createTestObservable({
+      status: 'ready' as const,
+      value: { organizerModel: { provider: 'google', model: 'gemini-2.5-flash' } },
+      writable: true,
+      revision: 2,
+    })
+
+    const settingsMutate = vi.fn(async () => ({
+      ok: true as const,
+      value: { ns: 'llm-pi-ai', value: {}, revision: 2 },
+    }))
+    const accountListeners: Array<(snap: unknown) => void> = []
+    const startSignIn = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        status: 'unauthenticated' as const,
+        attempt: {
+          id: 'att-ux74',
+          phase: 'waiting-browser' as const,
+          authorizeUrl: 'https://auth.deepseek.test/login',
+        },
+      },
+    }))
+    const cancelSignIn = vi.fn(async () => ({ ok: true as const, value: undefined }))
+    const signOut = vi.fn(async () => ({ ok: true as const, value: undefined }))
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/apsis/llm-pi/catalog/refresh' && init?.method === 'POST') {
+        return createJsonResponse({
+          ok: true,
+          outcome: {
+            status: 'updated',
+            changedProviders: ['openrouter', 'google'],
+            acceptedModels: 42,
+            rejectedModels: 0,
+          },
+        })
+      }
+      return createJsonResponse({ ok: true })
+    })
+
+    const ctx: LiveSettingsContextLike = {
+      on(event: string, listener: (...args: unknown[]) => void) {
+        if (event === 'account-ui/change') {
+          accountListeners.push(listener as (snap: unknown) => void)
+          return () => {}
+        }
+        return () => {}
+      },
+      configForms: {
+        get(id: string) {
+          if (id === 'agent-default-model') {
+            return {
+              getSnapshot: defaultFormObs.getSnapshot,
+              subscribe: defaultFormObs.subscribe,
+              set: vi.fn(async () => true),
+              mutate: defaultFormMutate,
+            }
+          }
+          if (id === 'apsis-core-infra') {
+            return {
+              getSnapshot: coreFormObs.getSnapshot,
+              subscribe: coreFormObs.subscribe,
+              set: vi.fn(async () => true),
+              mutate: coreFormMutate,
+            }
+          }
+          return undefined as never
+        },
+      },
+      remote: {
+        $host: { isLoopback: true },
+        llm: {
+          listProviders: vi.fn(async () => ({
+            ok: true as const,
+            value: [{ id: 'openrouter', name: 'OpenRouter' }],
+          })),
+          listConfigurableProviders: vi.fn(async () => ({
+            ok: true as const,
+            value: [
+              {
+                provider: 'openrouter',
+                displayName: 'openrouter',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'openrouter'],
+                declared: false,
+                defaultBaseURL: 'https://openrouter.ai/api/v1',
+              },
+              {
+                provider: 'ollama-local',
+                displayName: 'ollama-local',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'ollama-local'],
+                declared: true,
+              },
+            ],
+          })),
+          discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+        },
+        session: {
+          modelCatalog: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              default: { provider: 'openai', model: 'gpt-4.1' },
+              groups: [
+                {
+                  id: 'openai',
+                  name: 'OpenAI',
+                  models: [{ id: 'gpt-4.1', name: 'GPT-4.1' }],
+                },
+                {
+                  id: 'deepseek-official',
+                  name: 'DeepSeek',
+                  models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+                },
+              ],
+            },
+          })),
+        },
+        credentials: {
+          describe: vi.fn(async () => ({ ok: true as const, value: {} })),
+          set: vi.fn(async () => ({ ok: true as const, value: undefined })),
+          unset: vi.fn(async () => ({ ok: true as const, value: undefined })),
+        },
+        settings: {
+          describe: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              writable: true,
+              hasDocument: true,
+              namespaces: [
+                {
+                  ns: 'llm-pi-ai',
+                  revision: 5,
+                  value: {
+                    providers: {
+                      openrouter: { models: [{ id: 'anthropic/claude-sonnet-4.5' }] },
+                      'ollama-local': {
+                        api: 'openai-completions',
+                        baseURL: 'http://127.0.0.1:11434/v1',
+                        allowUnauthenticated: true,
+                        models: [{ id: 'llama3.3' }],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          })),
+          mutate: settingsMutate,
+        },
+        account: {
+          startSignIn,
+          cancelSignIn,
+          signOut,
+        },
+      },
+    }
+
+    const adapter = createLiveSettingsAdapter({
+      ctx,
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    })
+
+    await adapter.models.load()
+    const snap = adapter.models.state.getSnapshot()
+    expect(snap.defaultModel).toEqual({
+      provider: 'openai',
+      model: 'gpt-4.1',
+      reasoningEffort: 'high',
+    })
+    expect(snap.auxiliarySlots.auxiliary.configured).toEqual({
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+    })
+    expect(snap.providers.find(p => p.provider === 'openrouter')?.declared).toBe(false)
+    expect(snap.providers.find(p => p.provider === 'ollama-local')?.declared).toBe(true)
+    expect(snap.providers.find(p => p.provider === 'ollama-local')?.allowUnauthenticated).toBe(true)
+
+    // 1. setDefaultModel atomically sets provider/model AND unsets stale reasoningEffort
+    await adapter.models.setDefaultModel!({
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+    })
+    expect(defaultFormMutate).toHaveBeenCalledWith([
+      { op: 'set', path: ['provider'], value: 'deepseek-official' },
+      { op: 'set', path: ['model'], value: 'deepseek-chat' },
+      { op: 'unset', path: ['reasoningEffort'] },
+    ])
+
+    // 2 (P1-02): Clearing models on built-in llm-pi-ai sets curated mode + models: [] (never unsets/rebounds to 400+ models)
+    await adapter.models.saveProviderConfig('openrouter', { models: [] })
+    expect(settingsMutate).toHaveBeenCalledWith(
+      'llm-pi-ai',
+      [
+        { op: 'set', path: ['providers', 'openrouter', 'modelSelectionMode'], value: 'curated' },
+        { op: 'set', path: ['providers', 'openrouter', 'models'], value: [] },
+      ],
+      5,
+    )
+    expect(adapter.models.state.getSnapshot().lastMutatedRevisions?.['llm-pi-ai']).toBe(2)
+    await adapter.models.saveProviderConfig('ollama-local', {
+      allowUnauthenticated: false,
+      models: [],
+    })
+    expect(settingsMutate).toHaveBeenCalledWith(
+      'llm-pi-ai',
+      [
+        { op: 'set', path: ['providers', 'ollama-local', 'allowUnauthenticated'], value: false },
+        { op: 'set', path: ['providers', 'ollama-local', 'models'], value: [] },
+      ],
+      5,
+    )
+
+    // 3. refreshCatalog hits POST /api/apsis/llm-pi/catalog/refresh
+    const refreshRes = await adapter.models.refreshCatalog!()
+    expect(refreshRes.ok).toBe(true)
+    expect(refreshRes.status).toBe('updated')
+    expect(refreshRes.changedProviders).toEqual(['openrouter', 'google'])
+
+    // 4. DeepSeek Account OAuth lifecycle (start -> waiting -> cancel -> signed-in event -> signOut)
+    await adapter.models.startDeepSeekSignIn!()
+    expect(startSignIn).toHaveBeenCalledTimes(1)
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.phase).toBe('waiting')
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.authorizeUrl).toBe(
+      'https://auth.deepseek.test/login',
+    )
+
+    await adapter.models.cancelDeepSeekSignIn!()
+    expect(cancelSignIn).toHaveBeenCalledWith('att-ux74')
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.phase).toBe('idle')
+
+    for (const listener of accountListeners) {
+      listener({
+        view: { status: 'credential-stored' },
+        details: { profile: { status: 'ready', value: { name: 'Dev User', contact: 'dev@example.com' } } },
+      })
+    }
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.signedIn).toBe(true)
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.profileName).toBe('Dev User')
+
+    await adapter.models.signOutDeepSeek!()
+    expect(signOut).toHaveBeenCalledTimes(1)
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.signedIn).toBe(false)
+
+    adapter.dispose()
+  })
+
+  it('(#109) enforces curated mode on built-in enable/setApiKey, unsets apiKeyEnv on keyless, merges+unsets modelOverrides, reports legacySplit, and hardens DeepSeek OAuth races', async () => {
+    const coreFormObs = createTestObservable({
+      status: 'ready' as const,
+      value: {
+        // Empty auxiliaryModel must NOT mask legacy organizerModel/judgeModel (P2-07)
+        auxiliaryModel: { provider: '', model: '' },
+        organizerModel: { provider: 'google', model: 'gemini-2.5-flash' },
+        judgeModel: { provider: 'openai', model: 'gpt-4.1-mini' },
+      },
+      writable: true,
+      revision: 1,
+    })
+
+    let liveNamespaceRev = 7
+    const mutateCalls: Array<{ ns: string; ops: readonly unknown[]; expectedRev?: number }> = []
+    const settingsMutate = vi.fn(
+      async (ns: string, ops: readonly unknown[], expectedRev?: number) => {
+        mutateCalls.push({ ns, ops, expectedRev })
+        liveNamespaceRev += 1
+        return {
+          ok: true as const,
+          value: { ns, value: {}, revision: liveNamespaceRev },
+        }
+      },
+    )
+    const credentialsSet = vi.fn(async () => ({ ok: true as const, value: undefined }))
+    const credentialsUnset = vi.fn(async () => ({ ok: true as const, value: undefined }))
+
+    const accountListeners: Array<(snap: unknown) => void> = []
+    let accountSnapshotFromService: unknown = { view: { status: 'unauthenticated' } }
+
+    let releaseStart1!: () => void
+    const start1Gate = new Promise<void>(resolve => {
+      releaseStart1 = resolve
+    })
+    let startCallIndex = 0
+    const startSignIn = vi.fn(async () => {
+      startCallIndex += 1
+      if (startCallIndex === 1) {
+        // Case A: Early SSE `waiting-browser` arrives before `startSignIn` resolves
+        await start1Gate
+        return {
+          ok: true as const,
+          value: {
+            status: 'unauthenticated' as const,
+            attempt: { id: 'att-early', phase: 'starting' as const },
+          },
+        }
+      }
+      if (startCallIndex === 2) {
+        // Case B: Slow attempt 2 superseded by attempt 3
+        await new Promise<void>(resolve => setTimeout(resolve, 25))
+        return {
+          ok: true as const,
+          value: {
+            status: 'unauthenticated' as const,
+            attempt: { id: 'att-stale', phase: 'waiting-browser' as const, authorizeUrl: 'https://auth.deepseek.test/stale' },
+          },
+        }
+      }
+      return {
+        ok: true as const,
+        value: {
+          status: 'unauthenticated' as const,
+          attempt: { id: 'att-fresh', phase: 'waiting-browser' as const, authorizeUrl: 'https://auth.deepseek.test/fresh' },
+        },
+      }
+    })
+    let failCancelOnce = true
+    const cancelSignIn = vi.fn(async () => {
+      if (failCancelOnce) {
+        failCancelOnce = false
+        return { ok: false as const, error: { message: 'cancel rejected' } }
+      }
+      return { ok: true as const, value: undefined }
+    })
+    const signOut = vi.fn(async () => {
+      // Simulate stale accountUi.getSnapshot() transiently returning credential-stored right after signOut
+      accountSnapshotFromService = { view: { status: 'credential-stored' } }
+      return { ok: true as const, value: undefined }
+    })
+
+    const openedPopups: Array<{
+      closed: boolean
+      location: { href: string; replace: ReturnType<typeof vi.fn> }
+      close: ReturnType<typeof vi.fn>
+      focus: ReturnType<typeof vi.fn>
+    }> = []
+    const origWindow = (globalThis as unknown as { window?: unknown }).window
+    ;(globalThis as unknown as { window: unknown }).window = {
+      location: { origin: 'http://127.0.0.1:4321' },
+      open: vi.fn(() => {
+        const loc = {
+          href: 'about:blank',
+          replace: vi.fn((url: string) => {
+            loc.href = url
+          }),
+        }
+        const p = {
+          closed: false,
+          location: loc,
+          close: vi.fn(() => {
+            p.closed = true
+          }),
+          focus: vi.fn(),
+        }
+        openedPopups.push(p)
+        return p
+      }),
+    }
+
+    const ctx: LiveSettingsContextLike = {
+      on(event: string, listener: (...args: unknown[]) => void) {
+        if (event === 'account-ui/change') {
+          accountListeners.push(listener as (snap: unknown) => void)
+          return () => {}
+        }
+        return () => {}
+      },
+      accountUi: {
+        getSnapshot: () => accountSnapshotFromService as never,
+      },
+      configForms: {
+        get(id: string) {
+          if (id === 'apsis-core-infra') {
+            return {
+              getSnapshot: coreFormObs.getSnapshot,
+              subscribe: coreFormObs.subscribe,
+              set: vi.fn(async () => true),
+              mutate: vi.fn(async () => true),
+            }
+          }
+          return undefined as never
+        },
+      },
+      remote: {
+        $host: { isLoopback: true },
+        llm: {
+          listProviders: vi.fn(async () => ({
+            ok: true as const,
+            value: [{ id: 'openrouter', name: 'OpenRouter' }],
+          })),
+          listConfigurableProviders: vi.fn(async () => ({
+            ok: true as const,
+            value: [
+              {
+                provider: 'openrouter',
+                displayName: 'openrouter',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'openrouter'],
+                declared: false,
+                defaultBaseURL: 'https://openrouter.ai/api/v1',
+              },
+              {
+                provider: 'groq',
+                displayName: 'groq',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'groq'],
+                declared: false,
+                defaultBaseURL: 'https://api.groq.com/openai/v1',
+              },
+              {
+                provider: 'ollama-local',
+                displayName: 'ollama-local',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'ollama-local'],
+                declared: true,
+              },
+            ],
+          })),
+          discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+        },
+        session: {
+          modelCatalog: vi.fn(async () => ({
+            ok: true as const,
+            value: { default: null, groups: [] },
+          })),
+        },
+        credentials: {
+          describe: vi.fn(async () => ({ ok: true as const, value: {} })),
+          set: credentialsSet,
+          unset: credentialsUnset,
+        },
+        settings: {
+          describe: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              writable: true,
+              hasDocument: true,
+              namespaces: [
+                {
+                  ns: 'llm-pi-ai',
+                  // Deliberately lag describe revision at 7 to prove lastMutatedRevisions tracks mutate response
+                  revision: 7,
+                  value: {
+                    providers: {
+                      openrouter: {
+                        models: [{ id: 'anthropic/claude-sonnet-4.5' }],
+                        modelOverrides: {
+                          'anthropic/claude-sonnet-4.5': {
+                            contextWindow: 200_000,
+                            reasoning: true,
+                          },
+                        },
+                      },
+                      'ollama-local': {
+                        api: 'openai-completions',
+                        baseURL: 'http://127.0.0.1:11434/v1',
+                        apiKeyEnv: 'OLLAMA_LOCAL_API_KEY',
+                        allowUnauthenticated: false,
+                        models: [{ id: 'llama3.3' }],
+                      },
+                    },
+                  },
+                },
+              ],
+            },
+          })),
+          mutate: settingsMutate,
+        },
+        account: {
+          startSignIn,
+          cancelSignIn,
+          signOut,
+        },
+      },
+    }
+
+    try {
+      const adapter = createLiveSettingsAdapter({
+        ctx,
+        appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+      })
+      await adapter.models.load()
+      const snap = adapter.models.state.getSnapshot()
+
+      // P2-07: Empty `{ provider: '', model: '' }` auxiliaryModel falls back to organizerModel & reports legacySplit
+      expect(snap.auxiliarySlots.auxiliary.configured).toEqual({
+        provider: 'google',
+        model: 'gemini-2.5-flash',
+      })
+      expect(snap.auxiliarySlots.legacySplit).toEqual({
+        organizer: { provider: 'google', model: 'gemini-2.5-flash' },
+        judge: { provider: 'openai', model: 'gpt-4.1-mini' },
+      })
+      expect(snap.providers.find(p => p.provider === 'openrouter')?.hasModelOverrides).toBe(true)
+
+      // P1-04 (lossless modelOverrides): Saving models in curated mode preserves user override
+      // fields OVER catalog defaults AND retains `modelOverrides` intact for unselected models.
+      await adapter.models.saveProviderConfig('openrouter', {
+        models: [
+          {
+            id: 'anthropic/claude-sonnet-4.5',
+            name: 'Catalog Default Name',
+            contextWindow: 1_000_000,
+          },
+        ],
+      })
+      const mergeCall = mutateCalls.at(-1)!
+      expect(mergeCall.ops).toEqual([
+        { op: 'set', path: ['providers', 'openrouter', 'modelSelectionMode'], value: 'curated' },
+        {
+          op: 'set',
+          path: ['providers', 'openrouter', 'models'],
+          value: [
+            {
+              id: 'anthropic/claude-sonnet-4.5',
+              name: 'Catalog Default Name',
+              contextWindow: 200_000,
+              reasoning: true,
+            },
+          ],
+        },
+      ])
+      // P1-03: lastMutatedRevisions reflects mutate return revision (8) even when describe lagged at 7
+      expect(adapter.models.state.getSnapshot().lastMutatedRevisions?.['llm-pi-ai']).toBe(8)
+
+      // P1-02: setApiKey on unconfigured built-in `groq` binds `apiKeyEnv` and initializes curated empty models
+      await adapter.models.setApiKey('GROQ_API_KEY', 'gsk-test-123', 'groq')
+      expect(credentialsSet).toHaveBeenCalledWith('GROQ_API_KEY', 'gsk-test-123')
+      expect(mutateCalls.at(-1)?.ops).toEqual([
+        { op: 'set', path: ['providers', 'groq', 'apiKeyEnv'], value: 'GROQ_API_KEY' },
+        { op: 'set', path: ['providers', 'groq', 'modelSelectionMode'], value: 'curated' },
+        { op: 'set', path: ['providers', 'groq', 'models'], value: [] },
+      ])
+
+      // P2-04: Enabling allowUnauthenticated with clearApiKeyEnv unsets apiKeyEnv without touching global credentials
+      await adapter.models.saveProviderConfig('ollama-local', {
+        allowUnauthenticated: true,
+        clearApiKeyEnv: true,
+      })
+      expect(credentialsUnset).not.toHaveBeenCalled()
+      expect(mutateCalls.at(-1)?.ops).toEqual([
+        { op: 'unset', path: ['providers', 'ollama-local', 'apiKeyEnv'] },
+        { op: 'set', path: ['providers', 'ollama-local', 'allowUnauthenticated'], value: true },
+      ])
+
+      // P2-06 (a): Early `waiting-browser` SSE event arriving before startSignIn resolves is buffered & replayed into popup
+      const start1Promise = adapter.models.startDeepSeekSignIn!()
+      for (const listener of accountListeners) {
+        listener({
+          view: {
+            status: 'unauthenticated',
+            attempt: {
+              id: 'att-early',
+              phase: 'waiting-browser',
+              authorizeUrl: 'https://auth.deepseek.test/early',
+            },
+          },
+        })
+      }
+      releaseStart1()
+      await start1Promise
+      expect(openedPopups[0]?.location.href).toContain('https://auth.deepseek.test/early')
+      expect(adapter.models.state.getSnapshot().deepSeekAccount?.phase).toBe('waiting')
+
+      // P2-06 (b): cancelDeepSeekSignIn checks cancelRes.ok and throws on server error (never silently claims idle)
+      await expect(adapter.models.cancelDeepSeekSignIn!()).rejects.toThrow('cancel rejected')
+
+      // P2-06 (c): Stale cancelled attempt closes ONLY its own popup and never closes newer retry's popup
+      const stalePromise = adapter.models.startDeepSeekSignIn!()
+      await adapter.models.cancelDeepSeekSignIn!()
+      const freshPromise = adapter.models.startDeepSeekSignIn!()
+      await Promise.all([stalePromise, freshPromise])
+      const stalePopup = openedPopups[1]!
+      const freshPopup = openedPopups[2]!
+      expect(stalePopup.close).toHaveBeenCalled()
+      expect(freshPopup.close).not.toHaveBeenCalled()
+      expect(freshPopup.location.href).toContain('https://auth.deepseek.test/fresh')
+
+      // P2-06 (d): Post-signout stale `credential-stored` snapshot from accountUi.getSnapshot() never flips signedIn back to true
+      await adapter.models.signOutDeepSeek!()
+      expect(adapter.models.state.getSnapshot().deepSeekAccount?.signedIn).toBe(false)
+      await adapter.models.load()
+      expect(adapter.models.state.getSnapshot().deepSeekAccount?.signedIn).toBe(false)
+
+      adapter.dispose()
+    } finally {
+      if (origWindow === undefined) {
+        delete (globalThis as unknown as { window?: unknown }).window
+      } else {
+        ;(globalThis as unknown as { window: unknown }).window = origWindow
+      }
+    }
+  })
+
+  it('(#119 P1-02/P1-03/P2-01/P2-03/P2-06) initializes curated on URL-first setup, isolates DeepSeek relay key ref, pairs mutate value+revision, clears allowUnauthenticated on setApiKey, and handles all 3 OAuth edge cases', async () => {
+    let describeRev = 5
+    let describeProviders: Record<string, unknown> = {
+      'ollama-keyless': {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:11434/v1',
+        allowUnauthenticated: true,
+        models: [{ id: 'llama3.3' }],
+      },
+      deepseek: {
+        baseURL: 'https://relay.example.com/v1',
+        modelSelectionMode: 'curated',
+        models: [],
+      },
+    }
+    const mutateCalls: Array<{ ns: string; ops: readonly unknown[]; expectedRev?: number }> = []
+    let lagDescribeOnNextMutate = false
+    const settingsMutate = vi.fn(
+      async (ns: string, ops: readonly unknown[], expectedRev?: number) => {
+        mutateCalls.push({ ns, ops, expectedRev })
+        const nextRev = describeRev + 1
+        const nextProviders = structuredClone(describeProviders)
+        if (lagDescribeOnNextMutate) {
+          lagDescribeOnNextMutate = false
+          nextProviders.openrouter = {
+            baseURL: 'https://or-relay.example.com/v1',
+            modelSelectionMode: 'curated',
+            models: [{ id: 'model-from-mutate' }],
+          }
+          // Intentionally DO NOT advance `describeRev` / `describeProviders` to simulate stale describe read!
+          return {
+            ok: true as const,
+            value: { ns, revision: nextRev, value: { providers: nextProviders } },
+          }
+        }
+        describeRev = nextRev
+        return {
+          ok: true as const,
+          value: { ns, revision: describeRev, value: { providers: nextProviders } },
+        }
+      },
+    )
+
+    const accountListeners: Array<(snap: unknown) => void> = []
+    let releaseFailStart!: () => void
+    const failStartGate = new Promise<void>(resolve => {
+      releaseFailStart = resolve
+    })
+    let releaseReused1!: () => void
+    const reused1Gate = new Promise<void>(resolve => {
+      releaseReused1 = resolve
+    })
+    let startCall = 0
+    const startSignIn = vi.fn(async () => {
+      startCall += 1
+      if (startCall === 1) {
+        await failStartGate
+        return {
+          ok: true as const,
+          value: {
+            status: 'unauthenticated' as const,
+            attempt: { id: 'att-early-fail', phase: 'initializing' as const },
+          },
+        }
+      }
+      if (startCall === 2) {
+        // Attempt 1 that will be cancelled & immediately retried with reused attemptId
+        await reused1Gate
+        return {
+          ok: true as const,
+          value: {
+            status: 'unauthenticated' as const,
+            attempt: { id: 'att-reused', phase: 'waiting-browser' as const, authorizeUrl: 'https://auth.deepseek.test/reused' },
+          },
+        }
+      }
+      return {
+        ok: true as const,
+        value: {
+          status: 'unauthenticated' as const,
+          attempt: { id: 'att-reused', phase: 'waiting-browser' as const, authorizeUrl: 'https://auth.deepseek.test/reused' },
+        },
+      }
+    })
+    const cancelSignIn = vi.fn(async () => ({
+      ok: true as const,
+      // Upstream committing race: cancelSignIn settles with credential-stored!
+      value: { status: 'credential-stored' as const, attempt: null },
+    }))
+
+    const ctx: LiveSettingsContextLike = {
+      on(event: string, listener: (...args: unknown[]) => void) {
+        if (event === 'account-ui/change') {
+          accountListeners.push(listener as (snap: unknown) => void)
+          return () => {}
+        }
+        return () => {}
+      },
+      remote: {
+        $host: { isLoopback: true },
+        llm: {
+          listProviders: vi.fn(async () => ({ ok: true as const, value: [] })),
+          listConfigurableProviders: vi.fn(async () => ({
+            ok: true as const,
+            value: [
+              {
+                provider: 'openrouter',
+                displayName: 'openrouter',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'openrouter'],
+                declared: false,
+                defaultBaseURL: 'https://openrouter.ai/api/v1',
+                nativeAuth: { env: ['OPENROUTER_API_KEY'] },
+              },
+              {
+                provider: 'deepseek',
+                displayName: 'deepseek',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'deepseek'],
+                declared: false,
+                defaultBaseURL: 'https://api.deepseek.com',
+                nativeAuth: { env: ['DEEPSEEK_API_KEY'] },
+              },
+              {
+                provider: 'ollama-keyless',
+                displayName: 'ollama-keyless',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'ollama-keyless'],
+                declared: true,
+              },
+            ],
+          })),
+          discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+        },
+        session: {
+          modelCatalog: vi.fn(async () => ({ ok: true as const, value: { default: null, groups: [] } })),
+        },
+        credentials: {
+          describe: vi.fn(async refs => {
+            const out: Record<string, { configured: boolean; source?: string; writable: boolean }> = {}
+            for (const ref of refs) {
+              out[ref] =
+                ref === 'DEEPSEEK_API_KEY'
+                  ? { configured: true, source: 'file', writable: true }
+                  : { configured: false, writable: true }
+            }
+            return { ok: true as const, value: out }
+          }),
+          set: vi.fn(async () => ({ ok: true as const, value: undefined })),
+          unset: vi.fn(async () => ({ ok: true as const, value: undefined })),
+        },
+        settings: {
+          describe: vi.fn(async () => ({
+            ok: true as const,
+            value: {
+              writable: true,
+              hasDocument: true,
+              namespaces: [
+                {
+                  ns: 'llm-pi-ai',
+                  revision: describeRev,
+                  value: { providers: structuredClone(describeProviders) },
+                },
+              ],
+            },
+          })),
+          mutate: settingsMutate,
+        },
+        account: {
+          startSignIn,
+          cancelSignIn,
+          signOut: vi.fn(async () => ({ ok: true as const, value: undefined })),
+        },
+      },
+    }
+
+    const adapter = createLiveSettingsAdapter({
+      ctx,
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+    await adapter.models.load()
+
+    // P1-03: PI deepseek with custom relay URL & no apiKeyEnv gets isolated DEEPSEEK_RELAY_API_KEY
+    // and does NOT show official DEEPSEEK_API_KEY as configured!
+    const dsRelayRow = adapter.models.state.getSnapshot().providers.find(p => p.provider === 'deepseek')!
+    expect(dsRelayRow.derivedKeyRef).toBe('DEEPSEEK_RELAY_API_KEY')
+    expect(dsRelayRow.keyConfigured).toBe(false)
+
+    // P1-02: First-time save of ONLY baseURL on unconfigured built-in `openrouter` MUST atomically
+    // write `modelSelectionMode: 'curated'` and `models: []` so subsequent key/keyless never dumps 412 models!
+    lagDescribeOnNextMutate = true
+    await adapter.models.saveProviderConfig('openrouter', {
+      baseURL: 'https://or-relay.example.com/v1',
+    })
+    expect(mutateCalls.at(-1)?.ops).toEqual([
+      { op: 'set', path: ['providers', 'openrouter', 'baseURL'], value: 'https://or-relay.example.com/v1' },
+      { op: 'set', path: ['providers', 'openrouter', 'modelSelectionMode'], value: 'curated' },
+      { op: 'set', path: ['providers', 'openrouter', 'models'], value: [] },
+    ])
+
+    // P2-01: Even though describe() lagged at rev 5, loadModels paired mutate()'s rev 6 + value!
+    const syncedOrRow = adapter.models.state.getSnapshot().providers.find(p => p.provider === 'openrouter')!
+    expect(syncedOrRow.revision).toBe(6)
+    expect(syncedOrRow.models.map(m => m.id)).toEqual(['model-from-mutate'])
+
+    // P2-03: Saving an API key on a keyless provider atomically binds `apiKeyEnv` AND resets `allowUnauthenticated: false`
+    await adapter.models.setApiKey('OLLAMA_KEYLESS_API_KEY', 'sk-ollama-key', 'ollama-keyless')
+    expect(mutateCalls.at(-1)?.ops).toEqual([
+      { op: 'set', path: ['providers', 'ollama-keyless', 'apiKeyEnv'], value: 'OLLAMA_KEYLESS_API_KEY' },
+      { op: 'set', path: ['providers', 'ollama-keyless', 'allowUnauthenticated'], value: false },
+    ])
+
+    // P2-06 (1): Early `failed` event arriving before `startSignIn` resolves with `initializing` stays `failed` (never regresses to `waiting`)
+    const failStartPromise = adapter.models.startDeepSeekSignIn!()
+    for (const listener of accountListeners) {
+      listener({
+        view: {
+          status: 'unauthenticated',
+          attempt: { id: 'att-early-fail', phase: 'failed', errorCode: 'protocol' },
+        },
+        failed: true,
+      })
+    }
+    releaseFailStart()
+    await failStartPromise
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.phase).toBe('failed')
+
+    // P2-06 (2): Cancel before resolve + immediate retry where host reuses same `att-reused`:
+    // stale Attempt 1 resolving MUST NOT cancel Attempt 2's reused attemptId!
+    const staleReusedPromise = adapter.models.startDeepSeekSignIn!()
+    await adapter.models.cancelDeepSeekSignIn!() // no attemptId yet -> does not call RPC
+    expect(cancelSignIn).not.toHaveBeenCalled()
+    const freshReusedPromise = adapter.models.startDeepSeekSignIn!()
+    await freshReusedPromise
+    releaseReused1()
+    await staleReusedPromise
+    expect(cancelSignIn).not.toHaveBeenCalled()
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.phase).toBe('waiting')
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.attemptId).toBe('att-reused')
+
+    // P2-06 (3): Cancelling an attempt that settled as `credential-stored` transitions honestly to `signed-in` (never `idle`)
+    await adapter.models.cancelDeepSeekSignIn!()
+    expect(cancelSignIn).toHaveBeenCalledWith('att-reused')
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.signedIn).toBe(true)
+    expect(adapter.models.state.getSnapshot().deepSeekAccount?.phase).toBe('signed-in')
+
+    adapter.dispose()
+  })
+
+  it('(#128/#135 P1-01/P2-08) atomically isolates explicit shared DEEPSEEK_API_KEY on relay save and publishes connectionGeneration atomically with reloaded providers on host restart', async () => {
+    let hostRev = 5
+    const genObs = createTestObservable<{ readonly id: number }>({ id: 1 })
+    let holdReconnectDescribe: (() => void) | null = null
+    const mutateOpsLog: Array<readonly unknown[]> = []
+    const ctx: LiveSettingsContextLike = {
+      get: (name: string) => (name === 'connection' ? { generation: genObs } : undefined),
+      remote: {
+        $host: { isLoopback: true },
+        llm: {
+          listProviders: vi.fn(async () => ({
+            ok: true as const,
+            value: [{ id: 'deepseek-official', name: 'DeepSeek' }],
+          })),
+          listConfigurableProviders: vi.fn(async () => ({
+            ok: true as const,
+            value: [
+              {
+                provider: 'deepseek-official',
+                displayName: 'DeepSeek',
+                settingsNs: 'llm-deepseek',
+                settingsPath: [],
+                declared: false,
+                defaultBaseURL: 'https://api.deepseek.com',
+              },
+              {
+                provider: 'deepseek',
+                displayName: 'deepseek',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'deepseek'],
+                declared: false,
+                defaultBaseURL: 'https://api.deepseek.com',
+              },
+              {
+                provider: 'openrouter',
+                displayName: 'openrouter',
+                settingsNs: 'llm-pi-ai',
+                settingsPath: ['providers', 'openrouter'],
+                declared: false,
+              },
+            ],
+          })),
+          discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+        },
+        session: {
+          modelCatalog: vi.fn(async () => ({ ok: true as const, value: { default: null, groups: [] } })),
+        },
+        credentials: {
+          describe: vi.fn(async () => ({
+            ok: true as const,
+            value: { DEEPSEEK_API_KEY: { configured: true, source: 'file', writable: true } },
+          })),
+          set: vi.fn(async () => ({ ok: true as const, value: undefined })),
+          unset: vi.fn(async () => ({ ok: true as const, value: undefined })),
+        },
+        settings: {
+          describe: vi.fn(async () => {
+            const capturedRev = hostRev
+            if (holdReconnectDescribe) {
+              await new Promise<void>(resolve => {
+                holdReconnectDescribe = resolve
+              })
+            }
+            return {
+              ok: true as const,
+              value: {
+                writable: true,
+                hasDocument: true,
+                namespaces: [
+                  { ns: 'llm-deepseek', revision: 1, value: {} },
+                  {
+                    ns: 'llm-pi-ai',
+                    revision: capturedRev,
+                    value: {
+                      providers: {
+                        deepseek: { apiKeyEnv: 'DEEPSEEK_API_KEY', modelSelectionMode: 'curated', models: [] },
+                        openrouter: { modelSelectionMode: 'curated', models: [] },
+                      },
+                    },
+                  },
+                ],
+              },
+            }
+          }),
+          mutate: vi.fn(async (ns: string, ops: readonly unknown[]) => {
+            mutateOpsLog.push(ops)
+            hostRev += 1
+            return {
+              ok: true as const,
+              value: {
+                ns,
+                revision: hostRev,
+                value: {
+                  providers: {
+                    deepseek: {
+                      baseURL: 'https://relay.example.com/v1',
+                      apiKeyEnv: 'DEEPSEEK_RELAY_API_KEY',
+                      modelSelectionMode: 'curated',
+                      models: [],
+                    },
+                    openrouter: { modelSelectionMode: 'curated', models: [{ id: 'm1' }] },
+                  },
+                },
+              },
+            }
+          }),
+        },
+      },
+    }
+
+    const adapter = createLiveSettingsAdapter({
+      ctx,
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+    await adapter.models.load()
+
+    // P1-01 (Round 4): Saving a third-party relay baseURL on PI `deepseek` that explicitly shared
+    // `apiKeyEnv: 'DEEPSEEK_API_KEY'` atomically migrates `apiKeyEnv` to `DEEPSEEK_RELAY_API_KEY`!
+    await adapter.models.saveProviderConfig('deepseek', { baseURL: 'https://relay.example.com/v1' })
+    expect(mutateOpsLog.at(-1)).toEqual([
+      { op: 'set', path: ['providers', 'deepseek', 'baseURL'], value: 'https://relay.example.com/v1' },
+      { op: 'set', path: ['providers', 'deepseek', 'apiKeyEnv'], value: 'DEEPSEEK_RELAY_API_KEY' },
+    ])
+
+    await adapter.models.saveProviderConfig('openrouter', { models: [{ id: 'm1' }] })
+    expect(adapter.models.state.getSnapshot().lastMutatedRevisions?.['llm-pi-ai']).toBe(7)
+    const genBefore = adapter.models.state.getSnapshot().connectionGeneration ?? 0
+
+    // P2-08 (Round 4): Simulate host restart while describe() is still in flight —
+    // `connectionGeneration` MUST NOT advance prematurely while stale rev-7 providers are still in state!
+    let releaseDescribe!: () => void
+    holdReconnectDescribe = () => {}
+    hostRev = 0
+    const observedDuringReconnect: Array<{ gen: number | undefined; rev: number | undefined }> = []
+    const unsub = adapter.models.state.subscribe(() => {
+      const s = adapter.models.state.getSnapshot()
+      observedDuringReconnect.push({
+        gen: s.connectionGeneration,
+        rev: s.providers.find(p => p.provider === 'openrouter')?.revision,
+      })
+    })
+    genObs.set({ id: 2 })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    // Before describe finishes, no snapshot published new connectionGeneration with old rev 7!
+    expect(
+      observedDuringReconnect.some(
+        item => (item.gen ?? 0) > genBefore && item.rev !== undefined && item.rev > 0,
+      ),
+    ).toBe(false)
+    releaseDescribe = holdReconnectDescribe
+    holdReconnectDescribe = null
+    releaseDescribe()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    unsub()
+
+    const snapAfterRestart = adapter.models.state.getSnapshot()
+    expect(snapAfterRestart.connectionGeneration).toBeGreaterThan(genBefore)
+    expect(snapAfterRestart.lastMutatedRevisions).toEqual({})
+    expect(snapAfterRestart.providers.find(p => p.provider === 'openrouter')?.revision).toBe(0)
+
+    // P2-08 (Round 5): If an older `loadModels()` (capturing pre-restart rev 7) is STILL in flight
+    // when `connection.generation` advances (host restarts to rev 0), the stale load MUST discard
+    // its result (never publishing `{ newEpoch, rev: 7 }`) and immediately chain the new-epoch load!
+    hostRev = 7
+    const genBeforeInFlight = snapAfterRestart.connectionGeneration ?? 0
+    const observedDuringInFlightRestart: Array<{
+      gen: number | undefined
+      rev: number | undefined
+      status: string
+    }> = []
+    const unsubInFlight = adapter.models.state.subscribe(() => {
+      const s = adapter.models.state.getSnapshot()
+      observedDuringInFlightRestart.push({
+        gen: s.connectionGeneration,
+        rev: s.providers.find(p => p.provider === 'openrouter')?.revision,
+        status: s.status,
+      })
+    })
+    holdReconnectDescribe = () => {}
+    const staleLoadPromise = adapter.models.load()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    // Host restarts mid-load: new generation id=3 & post-restart hostRev=0
+    hostRev = 0
+    genObs.set({ id: 3 })
+    // Release the stale in-flight describe() which captured rev=7!
+    const releaseStale = holdReconnectDescribe
+    holdReconnectDescribe = null
+    releaseStale()
+    await staleLoadPromise
+    await new Promise(resolve => setTimeout(resolve, 25))
+    unsubInFlight()
+
+    expect(
+      observedDuringInFlightRestart.some(
+        item =>
+          item.status === 'ready' &&
+          (item.gen ?? 0) > genBeforeInFlight &&
+          item.rev !== undefined &&
+          item.rev > 0,
+      ),
+    ).toBe(false)
+    expect(
+      observedDuringInFlightRestart.some(
+        item => item.status === 'ready' && item.rev === 7,
+      ),
+    ).toBe(false)
+    const finalSnap = adapter.models.state.getSnapshot()
+    expect(finalSnap.connectionGeneration).toBeGreaterThan(genBeforeInFlight)
+    expect(finalSnap.providers.find(p => p.provider === 'openrouter')?.revision).toBe(0)
 
     adapter.dispose()
   })

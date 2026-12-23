@@ -42,11 +42,19 @@ import {
 } from '../src/client/settings/components/HotkeysDesktopSection.js'
 import { MemoryDefaultsSection } from '../src/client/settings/components/MemoryDefaultsSection.js'
 import {
+  formatCatalogGroupLabel,
   formatCompactMaskedKey,
+  formatProviderDisplayName,
+  hasCustomRelayOrigin,
   isConfiguredOrCustomProvider,
+  isDormantOfficialDeepSeekClone,
+  isDuplicateOfficialDeepSeek,
   isShadowedByActiveOfficialProvider,
+  isSharingOfficialDeepSeekCredential,
   ModelsSection,
+  resolveEffectiveProviderKeyRef,
 } from '../src/client/settings/components/ModelsSection.js'
+import { groupPickerCandidates } from '../src/client/settings/components/ModelCatalogPickerModal.js'
 import {
   classifyPluginOrigin,
   PluginsAdvancedSection,
@@ -784,8 +792,8 @@ describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
     }
   })
 
-  it('exercises Section 2 (Models inline editor, discover & auxiliary slot save) and Section 3 (Web Search probe & test) inside ApsisSettingsPage', async () => {
-    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+  it('exercises Section 2 (Models inline editor, pure discover picker modal & unified auxiliary slot save) and Section 3 (Web Search probe & test) inside ApsisSettingsPage', async () => {
+    await withMountedDom(async ({ container, doc, root, changeSelectValue }) => {
       const adapter = makeAdapter('default')
 
       act(() => {
@@ -798,7 +806,7 @@ describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
         )
       })
 
-      // Expand OpenAI inline editor (no modal-in-modal)
+      // Expand OpenAI inline editor (no Save config button)
       const expandOpenAi = container.querySelector('[data-testid="provider-expand-openai"]')!
       expect(expandOpenAi).not.toBeNull()
       act(() => {
@@ -806,22 +814,50 @@ describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
       })
       expect(container.querySelector('[data-testid="provider-editor-openai"]')).not.toBeNull()
 
-      // Discover models updates provider's models list
+      // Discover models opens Portal picker modal WITHOUT auto-writing discovered models
       const discoverBtn = container.querySelector('[data-testid="provider-discover-openai"]')!
       await act(async () => {
         discoverBtn.click()
+        await flushMicrotasks()
+      })
+      const pickerModal = doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')!
+      expect(pickerModal).not.toBeNull()
+      expect(
+        adapter.models.state
+          .getSnapshot()
+          .providers.find(p => p.provider === 'openai')
+          ?.models.some(m => m.id === 'openai-default'),
+      ).toBe(false)
+
+      // Clicking `+` inside picker modal adds ONLY that model immediately
+      const addDiscoveredBtn = pickerModal.querySelector(
+        '[data-testid="picker-toggle-openai-default"]',
+      )!
+      await act(async () => {
+        addDiscoveredBtn.click()
         await flushMicrotasks()
       })
       const openAiRow = adapter.models.state
         .getSnapshot()
         .providers.find(p => p.provider === 'openai')
       expect(openAiRow?.models.some(m => m.id === 'openai-default')).toBe(true)
+      expect(openAiRow?.models.some(m => m.id === 'openai-fast')).toBe(false)
 
-      // Auxiliary model slot save (judge -> openai::gpt-4.1-mini)
-      const judgeSelect = container.querySelector('[data-testid="aux-slot-judge"]')!
+      // Close modal
+      act(() => {
+        pickerModal.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')).toBeNull()
+
+      // Unified auxiliary model slot save (auxiliary -> openai::gpt-4.1-mini)
+      const auxSelect = container.querySelector('[data-testid="aux-slot-auxiliary"]')!
       await act(async () => {
-        changeSelectValue(judgeSelect, 'openai::gpt-4.1-mini')
+        changeSelectValue(auxSelect, 'openai::gpt-4.1-mini')
         await flushMicrotasks()
+      })
+      expect(adapter.models.state.getSnapshot().auxiliarySlots.auxiliary.configured).toEqual({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
       })
       expect(adapter.models.state.getSnapshot().auxiliarySlots.judge.configured).toEqual({
         provider: 'openai',
@@ -1159,23 +1195,13 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         model: 'gpt-4.1-mini',
       })
 
-      // Self-cognition & growth model now lives in ModelsSection alongside organizer & judge
+      // Self-cognition & unified auxiliary model live in ModelsSection with clean single-row selects
       act(() => {
         root.render(createElement(ModelsSection, { adapter, t: tZh }))
       })
-      // Shared organizer slot reflects the exact selection made on the Memory tab
-      const modelsOrganizerSelect = container.querySelector('[data-testid="aux-slot-organizer"]')!
-      expect(modelsOrganizerSelect.options.find(o => o.selected)?.value).toBe(
-        'openai::gpt-4.1-mini',
-      )
-      const customModeBtn = container
-        .querySelector('[data-testid="settings-memory-self-model"]')!
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tZh('settings.memory.selfModel.custom'))!
-      await act(async () => {
-        customModeBtn.click()
-        await flushMicrotasks()
-      })
+      // Shared unified auxiliary slot reflects the exact selection made on the Memory tab
+      const modelsAuxSelect = container.querySelector('[data-testid="aux-slot-auxiliary"]')!
+      expect(modelsAuxSelect.options.find(o => o.selected)?.value).toBe('openai::gpt-4.1-mini')
 
       const modelSelect = container.querySelector('[data-testid="settings-memory-self-model-select"]')!
       expect(modelSelect).not.toBeNull()
@@ -1187,6 +1213,17 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         mode: 'custom',
         provider: 'openai',
         model: 'gpt-4.1-mini',
+      })
+
+      // Selecting empty value restores follow_agent_primary cleanly
+      await act(async () => {
+        changeSelectValue(modelSelect, '')
+        await flushMicrotasks()
+      })
+      expect(adapter.memory.state.getSnapshot().formValues.selfCognitionModel).toEqual({
+        mode: 'follow_agent_primary',
+        provider: '',
+        model: '',
       })
 
       // UX-7.1: Partner defaults & Lounge defaults blocks are removed from GeneralSection
@@ -1923,18 +1960,21 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
       ).toBe('true')
       expect(container.querySelector('[data-apsis-provider-row="anthropic"]')).not.toBeNull()
 
-      // Clear search and switch filter segment to 'configured' -> hides unconfigured built-ins disclosure
+      // UX-7.4: redundant All/Configured segment filter is removed; clearing search collapses built-in disclosure again
+      expect(container.querySelector('[data-testid="settings-providers-filter"]')).toBeNull()
       act(() => {
         changeInputValue(searchInput, '')
       })
-      const filterGroup = container.querySelector('[data-testid="settings-providers-filter"]')!
-      act(() => {
-        filterGroup.querySelector('[data-segment-value="configured"]')!.click()
-      })
       expect(
-        container.querySelector('[data-testid="settings-providers-builtin-disclosure"]'),
-      ).toBeNull()
-      expect(container.querySelectorAll('[data-apsis-provider-row]')).toHaveLength(3)
+        container
+          .querySelector('[data-testid="settings-providers-builtin-disclosure"]')
+          ?.getAttribute('aria-expanded'),
+      ).toBe('false')
+      expect(
+        container.querySelectorAll(
+          '[data-testid="settings-providers-configured-grid"] [data-apsis-provider-row]',
+        ),
+      ).toHaveLength(3)
     })
   })
 
@@ -2384,13 +2424,13 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
       })
       expect(container.textContent).not.toContain(tZh('settings.appearance.themes.desc'))
 
-      // 3. Models auxiliary slots omit noisy effectiveFallback copy and show concise role hints
+      // 3. Models auxiliary slots omit noisy effectiveFallback copy and show concise unified role hint
       act(() => {
         container.querySelector('[data-testid="settings-nav-models"]')!.click()
       })
       expect(container.textContent).not.toContain('当前生效回退')
-      expect(container.textContent).toContain(tZh('settings.models.slots.organizerHint'))
-      expect(container.textContent).toContain(tZh('settings.models.slots.judgeHint'))
+      expect(container.textContent).toContain(tZh('settings.models.slots.auxiliaryHint'))
+      expect(container.textContent).toContain(tZh('settings.memory.selfModel.hint'))
     })
 
     // 4. Plugins omit redundant active/disabled badges while keeping abnormal/transitional & external badges
@@ -5967,6 +6007,2582 @@ describe('UX-7.2 Appearance & UX-7.3 Shortcuts', () => {
       } finally {
         h.dispose()
       }
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// UX-7.4: Models Page Overhaul, Concurrency Safety & Portal Model Catalog Picker (#101)
+// ---------------------------------------------------------------------------
+
+describe('UX-7.4 — ModelsSection & ModelCatalogPickerModal', () => {
+  it('maps built-in provider slugs to human display names and classifies custom relays vs duplicate DeepSeek accurately', () => {
+    expect(formatProviderDisplayName('google', 'google', false)).toBe('Google Gemini')
+    expect(formatProviderDisplayName('openrouter', 'openrouter', false)).toBe('OpenRouter')
+    expect(formatProviderDisplayName('xai', 'xai', false)).toBe('xAI')
+    expect(formatProviderDisplayName('siliconflow', 'siliconflow', false)).toBe('SiliconFlow')
+    expect(formatProviderDisplayName('cloudflare-ai-gateway', 'cloudflare-ai-gateway', false)).toBe(
+      'Cloudflare AI Gateway',
+    )
+    expect(formatProviderDisplayName('my-local-relay', 'my-local-relay', true)).toBe(
+      'my-local-relay',
+    )
+    expect(formatProviderDisplayName('acme-ai-cn', 'acme-ai-cn', false)).toBe('Acme AI CN')
+
+    const officialDs = {
+      provider: 'deepseek-official',
+      displayName: 'DeepSeek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [] as readonly string[],
+      active: true,
+      configured: true,
+      removable: false,
+      declared: false,
+      defaultBaseURL: 'https://api.deepseek.com',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keyWritable: true,
+      models: [],
+    }
+    const nonRelayDuplicate = {
+      provider: 'deepseek',
+      displayName: 'deepseek',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'deepseek'] as readonly string[],
+      active: true,
+      configured: true,
+      removable: true,
+      declared: false,
+      defaultBaseURL: 'https://api.deepseek.com',
+      baseURL: 'https://api.deepseek.com/v1',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keyWritable: true,
+      models: [],
+    }
+    const thirdPartyRelay = {
+      ...nonRelayDuplicate,
+      baseURL: 'https://proxy.relay.example/v1',
+    }
+
+    expect(hasCustomRelayOrigin(nonRelayDuplicate)).toBe(false)
+    expect(hasCustomRelayOrigin(thirdPartyRelay)).toBe(true)
+    expect(isDuplicateOfficialDeepSeek(nonRelayDuplicate, [officialDs, nonRelayDuplicate])).toBe(
+      true,
+    )
+    expect(isDuplicateOfficialDeepSeek(thirdPartyRelay, [officialDs, thirdPartyRelay])).toBe(false)
+
+    // Grouping helper: flat when no `/`, vendor-grouped when `/` exists
+    const flat = groupPickerCandidates(
+      [{ id: 'gpt-4.1' }, { id: 'o3-mini' }],
+      'Other',
+      p => formatProviderDisplayName(p),
+    )
+    expect(flat.grouped).toBe(false)
+    expect(flat.groups).toHaveLength(1)
+
+    const grouped = groupPickerCandidates(
+      [
+        { id: 'openai/gpt-4.1' },
+        { id: 'anthropic/claude-sonnet-4.5' },
+        { id: 'anthropic/claude-haiku-4.5' },
+        { id: 'custom-flat-model' },
+      ],
+      'Other',
+      p => formatProviderDisplayName(p),
+    )
+    expect(grouped.grouped).toBe(true)
+    expect(grouped.groups.map(g => g.key)).toEqual(['anthropic', 'openai', '__other__'])
+    expect(grouped.groups[0]?.label).toBe('Anthropic')
+    expect(grouped.groups[0]?.items).toHaveLength(2)
+  })
+
+  it('renders Default Primary Model card with empty guidance, unavailable warning, live save, and omits orphan slotFilter', async () => {
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const baseAdapter = makeAdapter('default')
+      const onSaved = vi.fn()
+      const setDefaultModel = vi.fn(async () => {})
+
+      // 1. Empty catalog with no saved default -> shows friendly unconfigured guidance
+      const emptyState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        catalogGroups: [],
+        catalogLoaded: true,
+        defaultModel: null,
+      }
+      const emptyAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => emptyState, subscribe: () => () => {} },
+          setDefaultModel,
+        },
+      }
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter: emptyAdapter, t: tZh, onSaved }))
+      })
+      expect(container.querySelector('[data-testid="settings-default-model-card"]')?.textContent).toContain(
+        tZh('settings.models.defaultModel.noModelsHint'),
+      )
+
+      // 2. Stale/missing saved default model -> shows honest warning banner & disabled unavailable option (without redundant 3rd badge)
+      const staleState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        catalogLoaded: true,
+        defaultModel: { provider: 'removed-provider', model: 'ghost-model' },
+      }
+      const staleAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => staleState, subscribe: () => () => {} },
+          setDefaultModel,
+        },
+      }
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter: staleAdapter, t: tZh, onSaved }))
+      })
+      expect(
+        container.querySelector('[data-testid="settings-default-model-unavailable"]'),
+      ).toBeNull()
+      expect(
+        container.querySelector('[data-testid="settings-default-model-unavailable-banner"]'),
+      ).not.toBeNull()
+      expect(
+        container.querySelector('[data-testid="settings-default-model-select"]')?.textContent,
+      ).toContain(tZh('settings.models.defaultModel.unavailable'))
+      // Orphan slotFilter input ("筛选模型…") is permanently removed even when catalog has > 4 models
+      expect(
+        container
+          .querySelector('[data-testid="settings-auxiliary-models-card"]')
+          ?.querySelector('input[type="search"]'),
+      ).toBeNull()
+
+      // Selecting a valid model persists via setDefaultModel and calls transient onSaved
+      const defaultSelect = container.querySelector('[data-testid="settings-default-model-select"]')!
+      await act(async () => {
+        changeSelectValue(defaultSelect, 'openai::gpt-4.1')
+        await flushMicrotasks()
+      })
+      expect(setDefaultModel).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-4.1' })
+      expect(onSaved).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('fixes Custom badge (row.declared), Double DeepSeek (duplicate vs relay), Official DeepSeek Account OAuth, single Cancel on Add Custom, and hidden unconfigured triple badges', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const baseAdapter = makeAdapter('default')
+      const removeProviderConfig = vi.fn(async () => {})
+      const startDeepSeekSignIn = vi.fn(async () => {})
+      const signOutDeepSeek = vi.fn(async () => {})
+      const onSaved = vi.fn()
+
+      const customState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        deepSeekAccount: {
+          available: true,
+          signedIn: false,
+          phase: 'idle' as const,
+          authorizeUrl: null,
+          attemptId: null,
+          profileName: null,
+          profileContact: null,
+          error: null,
+        },
+        providers: [
+          {
+            provider: 'deepseek-official',
+            displayName: 'DeepSeek',
+            settingsNs: 'llm-deepseek',
+            settingsPath: [] as readonly string[],
+            active: true,
+            configured: true,
+            removable: false,
+            declared: false,
+            defaultBaseURL: 'https://api.deepseek.com',
+            derivedKeyRef: 'DEEPSEEK_API_KEY',
+            keyConfigured: false,
+            keyWritable: true,
+            models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+            catalogModelCount: 2,
+          },
+          {
+            // Standalone deepseek-account should be merged into official DeepSeek card
+            provider: 'deepseek-account',
+            displayName: 'DeepSeek Account',
+            settingsNs: 'llm-deepseek-account',
+            settingsPath: [] as readonly string[],
+            active: true,
+            configured: true,
+            removable: false,
+            editable: false,
+            derivedKeyRef: 'DEEPSEEK_ACCOUNT',
+            keyConfigured: true,
+            keyWritable: false,
+            models: [],
+          },
+          {
+            // Built-in Google with removable=true MUST NOT receive Custom badge because declared=false
+            provider: 'google',
+            displayName: 'google',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'google'] as readonly string[],
+            active: true,
+            configured: true,
+            removable: true,
+            declared: false,
+            defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta',
+            derivedKeyRef: 'GEMINI_API_KEY',
+            keyConfigured: true,
+            keyWritable: true,
+            models: [{ id: 'gemini-2.5-pro' }],
+          },
+          {
+            // Active non-relay duplicate llm-pi-ai/deepseek -> flagged Duplicate with one-click cleanup
+            provider: 'deepseek',
+            displayName: 'deepseek',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'deepseek'] as readonly string[],
+            active: true,
+            configured: true,
+            removable: true,
+            declared: false,
+            defaultBaseURL: 'https://api.deepseek.com',
+            derivedKeyRef: 'DEEPSEEK_API_KEY',
+            keyConfigured: true,
+            keyWritable: true,
+            models: [],
+          },
+          {
+            // Unconfigured built-in should hide noisy triple badges when disclosed
+            provider: 'mistral',
+            displayName: 'mistral',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'mistral'] as readonly string[],
+            active: false,
+            configured: false,
+            removable: false,
+            declared: false,
+            derivedKeyRef: 'MISTRAL_API_KEY',
+            keyConfigured: false,
+            keyWritable: true,
+            models: [],
+          },
+        ],
+      }
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => customState, subscribe: () => () => {} },
+          removeProviderConfig,
+          startDeepSeekSignIn,
+          signOutDeepSeek,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh, onSaved }))
+      })
+
+      // 1. Standalone deepseek-account card is merged (not duplicated)
+      expect(container.querySelector('[data-apsis-provider-row="deepseek-account"]')).toBeNull()
+
+      // 2. Official DeepSeek eliminates double "待配置密钥" + "未配置密钥" badges
+      const officialCard = container.querySelector('[data-apsis-provider-row="deepseek-official"]')!
+      expect(officialCard.textContent).toContain(tZh('settings.models.providers.statusNeedsKey'))
+      expect(officialCard.textContent).not.toContain(tZh('settings.models.providers.keyMissing'))
+
+      // Expanding Official DeepSeek exposes Sign In button and neutral/DeepSeek placeholders (never api.openai.com or gpt-4.1-mini)
+      act(() => {
+        officialCard.querySelector('[data-testid="provider-expand-deepseek-official"]')!.click()
+      })
+      const officialEditor = container.querySelector('[data-testid="provider-editor-deepseek-official"]')!
+      expect(officialEditor.querySelector('[data-testid="deepseek-account-signin-btn"]')).not.toBeNull()
+      expect(
+        officialEditor
+          .querySelector('[data-testid="provider-add-model-input-deepseek-official"]')
+          ?.getAttribute('placeholder'),
+      ).toContain('deepseek-chat')
+      expect(
+        officialEditor
+          .querySelector('[data-testid="provider-baseurl-deepseek-official"]')
+          ?.getAttribute('placeholder'),
+      ).not.toContain('openai.com')
+
+      await act(async () => {
+        officialEditor.querySelector('[data-testid="deepseek-account-signin-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(startDeepSeekSignIn).toHaveBeenCalledTimes(1)
+
+      // 3. Built-in Google renders "Google Gemini" and NEVER displays "自定义" badge despite removable=true
+      const googleCard = container.querySelector('[data-apsis-provider-row="google"]')!
+      expect(googleCard.textContent).toContain('Google Gemini')
+      expect(googleCard.textContent).not.toContain(tZh('settings.models.providers.customBadge'))
+
+      // 4 (P1-04): Unkeyed official DeepSeek MUST NOT falsely flag configured llm-pi-ai/deepseek as duplicate
+      expect(container.querySelector('[data-testid="provider-duplicate-badge-deepseek"]')).toBeNull()
+      expect(container.querySelector('[data-testid="provider-remove-duplicate-deepseek"]')).toBeNull()
+
+      // 5. Unconfigured built-in Mistral hides noisy triple badges ("未启用", "未配置密钥", "0 个模型")
+      act(() => {
+        container.querySelector('[data-testid="settings-providers-builtin-disclosure"]')!.click()
+      })
+      const mistralCard = container.querySelector('[data-apsis-provider-row="mistral"]')!
+      expect(mistralCard.textContent).toContain('Mistral')
+      expect(mistralCard.textContent).not.toContain(tZh('settings.models.providers.statusInactive'))
+      expect(mistralCard.textContent).not.toContain(tZh('settings.models.providers.keyMissing'))
+      expect(mistralCard.textContent).not.toContain('0 个模型')
+
+      // 6. Opening Add Custom Provider shows ONLY ONE Cancel button (header toggle hides while form is open)
+      act(() => {
+        container.querySelector('[data-testid="add-custom-provider-btn"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="add-custom-provider-btn"]')).toBeNull()
+      const cancelButtons = container
+        .querySelector('[data-testid="settings-providers-card"]')!
+        .querySelectorAll('button')
+        .filter(b => b.textContent.trim() === tZh('settings.common.cancel'))
+      expect(cancelButtons).toHaveLength(1)
+    })
+  })
+
+  it('auto-saves Base URL/protocol/allowUnauthenticated via serialized FIFO queue, syncs revision after clearKey, and uses inline two-step remove confirm', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let liveRev = 10
+      let liveRow = {
+        provider: 'ollama-custom',
+        displayName: 'ollama-custom',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'ollama-custom'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: true,
+        editable: true,
+        baseURL: 'http://127.0.0.1:11434/v1',
+        api: 'openai-completions',
+        allowUnauthenticated: false,
+        apiKeyEnv: 'OLLAMA_CUSTOM_API_KEY',
+        derivedKeyRef: 'OLLAMA_CUSTOM_API_KEY',
+        keyConfigured: true,
+        keySource: 'file',
+        keyMasked: 'sk-••••1234',
+        keyWritable: true,
+        models: [{ id: 'llama3.3' }],
+        revision: liveRev,
+      }
+      const listeners = new Set<() => void>()
+      let cachedSnap = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [liveRow],
+      }
+      const emit = () => {
+        cachedSnap = {
+          ...baseAdapter.models.state.getSnapshot(),
+          providers: [liveRow],
+        }
+        for (const fn of [...listeners]) fn()
+      }
+      const getSnapshot = () => cachedSnap
+
+      const callLog: string[] = []
+      const seenRevisions: Array<number | undefined> = []
+      let releaseClearKey!: () => void
+      const clearKeyGate = new Promise<void>(resolve => {
+        releaseClearKey = resolve
+      })
+
+      const unsetApiKey = vi.fn(async () => {
+        callLog.push('unsetApiKey:start')
+        await clearKeyGate
+        liveRev += 1
+        liveRow = { ...liveRow, keyConfigured: false, keySource: undefined, keyMasked: undefined, revision: liveRev }
+        callLog.push(`unsetApiKey:end@${liveRev}`)
+        emit()
+      })
+      const saveProviderConfig = vi.fn(
+        async (
+          _id: string,
+          patch: {
+            readonly baseURL?: string
+            readonly api?: string
+            readonly allowUnauthenticated?: boolean
+            readonly expectedRevision?: number
+          },
+        ) => {
+          callLog.push(`save:${Object.keys(patch).filter(k => k !== 'expectedRevision').join(',')}`)
+          seenRevisions.push(patch.expectedRevision)
+          liveRev += 1
+          liveRow = {
+            ...liveRow,
+            ...(patch.baseURL !== undefined ? { baseURL: patch.baseURL } : {}),
+            ...(patch.api !== undefined ? { api: patch.api } : {}),
+            ...(patch.allowUnauthenticated !== undefined
+              ? { allowUnauthenticated: patch.allowUnauthenticated }
+              : {}),
+            revision: liveRev,
+          }
+          emit()
+        },
+      )
+      const removeProviderConfig = vi.fn(async () => {
+        callLog.push('removeProvider')
+      })
+      const onSaved = vi.fn()
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot,
+            subscribe: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          unsetApiKey,
+          saveProviderConfig,
+          removeProviderConfig,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tEn, onSaved }))
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-ollama-custom"]')!.click()
+      })
+      const editor = container.querySelector('[data-testid="provider-editor-ollama-custom"]')!
+
+      // No "Save config" button exists anywhere
+      expect(editor.textContent).not.toContain('Save config')
+
+      // IME composing Enter on Base URL must NOT trigger save
+      const baseUrlInput = editor.querySelector('[data-testid="provider-baseurl-ollama-custom"]')!
+      act(() => {
+        changeInputValue(baseUrlInput, 'http://127.0.0.1:11435/v1')
+        baseUrlInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
+        )
+      })
+      expect(saveProviderConfig).not.toHaveBeenCalled()
+
+      // Concurrent race: click Clear Key (held in flight), THEN immediately blur Base URL, toggle allowUnauthenticated, and change protocol!
+      const clearKeyBtn = editor.querySelector('[data-testid="provider-clear-key-ollama-custom"]')!
+      const allowUnauthBtn = editor.querySelector('[data-testid="provider-allow-unauth-ollama-custom"]')!
+      const protocolSelect = editor.querySelector('[data-testid="provider-protocol-ollama-custom"]')!
+
+      await act(async () => {
+        clearKeyBtn.click()
+        baseUrlInput.focus()
+        baseUrlInput.blur()
+        allowUnauthBtn.click()
+        changeSelectValue(protocolSelect, 'openai-responses')
+        await flushMicrotasks()
+      })
+
+      // While clearKey is still in flight, queued saves MUST NOT have fired yet
+      expect(callLog).toEqual(['unsetApiKey:start'])
+
+      // Release clearKey -> entire FIFO chain executes strictly in order with fresh monotonically advancing revisions (11, 12, 13)!
+      await act(async () => {
+        releaseClearKey()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+
+      expect(callLog).toEqual([
+        'unsetApiKey:start',
+        'unsetApiKey:end@11',
+        'save:baseURL',
+        'save:allowUnauthenticated,clearApiKeyEnv',
+        'save:api',
+      ])
+      expect(seenRevisions).toEqual([11, 12, 13])
+      expect(onSaved).toHaveBeenCalledTimes(4)
+
+      // Inline two-step confirm for deleting custom provider
+      act(() => {
+        editor.querySelector('[data-testid="provider-remove-ollama-custom"]')!.click()
+      })
+      expect(removeProviderConfig).not.toHaveBeenCalled()
+      expect(
+        editor.querySelector('[data-testid="provider-remove-confirm-bar-ollama-custom"]'),
+      ).not.toBeNull()
+      await act(async () => {
+        editor.querySelector('[data-testid="provider-remove-confirm-ollama-custom"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(removeProviderConfig).toHaveBeenCalledWith('ollama-custom')
+    })
+  })
+
+  it('(#101) decouples discovery into Portal ModelCatalogPickerModal with search, vendor grouping/collapse, <=25 batch guard, serialized rapid +/- toggles, and legacy selected-models overflow protection', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let liveRev = 1
+      const initialLegacyModels = Array.from({ length: 18 }, (_, i) => ({
+        id: `legacy/model-${String(i + 1).padStart(2, '0')}`,
+      }))
+      let liveRow = {
+        provider: 'openrouter',
+        displayName: 'openrouter',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'openrouter'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        defaultBaseURL: 'https://openrouter.ai/api/v1',
+        derivedKeyRef: 'OPENROUTER_API_KEY',
+        keyConfigured: true,
+        keyWritable: true,
+        models: initialLegacyModels,
+        revision: liveRev,
+      }
+      const listeners = new Set<() => void>()
+      let cachedOpenRouterSnap = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [liveRow],
+      }
+      const emit = () => {
+        cachedOpenRouterSnap = {
+          ...baseAdapter.models.state.getSnapshot(),
+          providers: [liveRow],
+        }
+        for (const fn of [...listeners]) fn()
+      }
+
+      // 30 discovered models across anthropic (2) + google (28) -> total > 25 so "Add filtered" starts hidden!
+      const discoveredCatalog = [
+        { id: 'anthropic/claude-sonnet-4.5', name: 'Claude Sonnet 4.5' },
+        { id: 'anthropic/claude-haiku-4.5', name: 'Claude Haiku 4.5' },
+        ...Array.from({ length: 28 }, (_, i) => ({
+          id: `google/gemini-model-${String(i + 1).padStart(2, '0')}`,
+          name: `Gemini Model ${String(i + 1)}`,
+        })),
+      ]
+      const discoverModels = vi.fn(async () => discoveredCatalog)
+      const saveCalls: Array<{ models: readonly string[]; expectedRevision?: number }> = []
+      const saveProviderConfig = vi.fn(
+        async (
+          _id: string,
+          patch: {
+            readonly models?: readonly { readonly id: string }[]
+            readonly expectedRevision?: number
+          },
+        ) => {
+          saveCalls.push({
+            models: (patch.models ?? []).map(m => m.id),
+            expectedRevision: patch.expectedRevision,
+          })
+          liveRev += 1
+          liveRow = {
+            ...liveRow,
+            ...(patch.models !== undefined ? { models: [...patch.models] } : {}),
+            revision: liveRev,
+          }
+          emit()
+        },
+      )
+      const onSaved = vi.fn()
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => cachedOpenRouterSnap,
+            subscribe: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          discoverModels,
+          saveProviderConfig,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tEn, onSaved }))
+      })
+
+      // Expand OpenRouter -> legacy 18 models collapse to preview of 12 with Show all (18) + two-step Clear all
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-openrouter"]')!.click()
+      })
+      const editor = container.querySelector('[data-testid="provider-editor-openrouter"]')!
+      expect(editor.querySelectorAll('[data-selected-model]')).toHaveLength(12)
+      const showAllBtn = editor.querySelector('[data-testid="provider-models-expand-openrouter"]')!
+      expect(showAllBtn.textContent).toContain('18')
+      act(() => {
+        showAllBtn.click()
+      })
+      expect(editor.querySelectorAll('[data-selected-model]')).toHaveLength(18)
+
+      // Inline two-step Clear all models empties the 18 legacy models cleanly
+      act(() => {
+        editor.querySelector('[data-testid="provider-clear-models-openrouter"]')!.click()
+      })
+      expect(saveProviderConfig).not.toHaveBeenCalled()
+      await act(async () => {
+        editor.querySelector('[data-testid="provider-clear-models-confirm-openrouter"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(liveRow.models).toHaveLength(0)
+
+      // Click Discover models -> runs pure read-only discovery (NO extra saveProviderConfig call!) and opens Portal modal
+      const savesBeforeDiscover = saveProviderConfig.mock.calls.length
+      await act(async () => {
+        editor.querySelector('[data-testid="provider-discover-openrouter"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverModels).toHaveBeenCalledTimes(1)
+      expect(saveProviderConfig).toHaveBeenCalledTimes(savesBeforeDiscover)
+
+      const modal = doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')!
+      expect(modal).not.toBeNull()
+      expect(modal.getAttribute('role')).toBe('dialog')
+      expect(modal.getAttribute('aria-modal')).toBe('true')
+      expect(
+        doc.body
+          .querySelector('[data-testid="model-catalog-picker-backdrop"]')
+          ?.getAttribute('data-apsis-modal-portal'),
+      ).toBe('true')
+
+      // 30 filtered models (> 25) -> restrained "Add filtered" button MUST be hidden
+      expect(modal.querySelector('[data-testid="model-picker-add-filtered"]')).toBeNull()
+
+      // Vendor groups auto-grouped into anthropic & google; clicking group header collapses & expands
+      const anthropicToggle = modal.querySelector('[data-testid="picker-group-toggle-anthropic"]')!
+      expect(anthropicToggle.getAttribute('aria-expanded')).toBe('true')
+      act(() => {
+        anthropicToggle.click()
+      })
+      expect(anthropicToggle.getAttribute('aria-expanded')).toBe('false')
+      expect(modal.querySelector('[data-picker-model="anthropic/claude-sonnet-4.5"]')).toBeNull()
+      act(() => {
+        anthropicToggle.click()
+      })
+      expect(modal.querySelector('[data-picker-model="anthropic/claude-sonnet-4.5"]')).not.toBeNull()
+
+      // Search narrows to 2 Anthropic models (<= 25) -> restrained "Add filtered (2)" appears
+      const searchInput = modal.querySelector('[data-testid="model-picker-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'claude')
+      })
+      expect(modal.querySelectorAll('[data-picker-model]')).toHaveLength(2)
+      expect(modal.querySelector('[data-testid="model-picker-add-filtered"]')).not.toBeNull()
+
+      // Rapid back-to-back `+` clicks persist serially without losing either model
+      const plusSonnet = modal.querySelector('[data-testid="picker-toggle-anthropic/claude-sonnet-4.5"]')!
+      const plusHaiku = modal.querySelector('[data-testid="picker-toggle-anthropic/claude-haiku-4.5"]')!
+      await act(async () => {
+        plusSonnet.click()
+        plusHaiku.click()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(liveRow.models.map(m => m.id)).toEqual([
+        'anthropic/claude-sonnet-4.5',
+        'anthropic/claude-haiku-4.5',
+      ])
+      expect(saveCalls.at(-2)?.models).toEqual(['anthropic/claude-sonnet-4.5'])
+      expect(saveCalls.at(-1)?.models).toEqual([
+        'anthropic/claude-sonnet-4.5',
+        'anthropic/claude-haiku-4.5',
+      ])
+      expect(saveCalls.at(-1)?.expectedRevision).toBe((saveCalls.at(-2)?.expectedRevision ?? 0) + 1)
+
+      // Switch to Selected filter -> shows only the 2 selected models; clicking `−` removes Haiku
+      act(() => {
+        modal.querySelector('[data-testid="model-picker-search-clear"]')!.click()
+      })
+      act(() => {
+        modal.querySelector('[data-segment-value="selected"]')!.click()
+      })
+      expect(modal.querySelectorAll('[data-picker-model]')).toHaveLength(2)
+
+      await act(async () => {
+        modal.querySelector('[data-testid="picker-toggle-anthropic/claude-haiku-4.5"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(liveRow.models.map(m => m.id)).toEqual(['anthropic/claude-sonnet-4.5'])
+      expect(modal.querySelectorAll('[data-picker-model]')).toHaveLength(1)
+    })
+  })
+
+  it('(#109 P1-02/P2-07/P2-09) filters unauthenticated providers out of global selects, renders curated empty hint, shows legacySplit notice, distinguishes DeepSeek billing routes, and splits remove vs delete wording', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const baseAdapter = makeAdapter('default')
+      const customState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        deepSeekAccount: {
+          available: true,
+          signedIn: true,
+          phase: 'signed-in' as const,
+          authorizeUrl: null,
+          attemptId: null,
+          profileName: 'Dev',
+          profileContact: null,
+          error: null,
+        },
+        auxiliarySlots: {
+          ...baseAdapter.models.state.getSnapshot().auxiliarySlots,
+          legacySplit: {
+            organizer: { provider: 'google', model: 'gemini-2.5-flash' },
+            judge: { provider: 'deepseek-official', model: 'deepseek-chat' },
+          },
+        },
+        catalogGroups: [
+          {
+            id: 'deepseek-account',
+            name: 'DeepSeek Account',
+            models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+          },
+          {
+            id: 'deepseek-official',
+            name: 'DeepSeek',
+            models: [{ id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' }],
+          },
+          {
+            id: 'deepseek',
+            name: 'DeepSeek Relay',
+            models: [{ id: 'deepseek-v3-relay', name: 'DeepSeek Relay' }],
+          },
+          {
+            id: 'unauthed-cloud',
+            name: 'Unauthed Cloud',
+            models: [{ id: 'unusable-model', name: 'Unusable Model' }],
+          },
+          {
+            id: 'local-keyless',
+            name: 'Local Keyless',
+            models: [{ id: 'llama3.3', name: 'Llama 3.3' }],
+          },
+        ],
+        providers: [
+          {
+            provider: 'deepseek-official',
+            displayName: 'DeepSeek',
+            settingsNs: 'llm-deepseek',
+            settingsPath: [] as readonly string[],
+            active: true,
+            configured: true,
+            removable: false,
+            declared: false,
+            defaultBaseURL: 'https://api.deepseek.com',
+            derivedKeyRef: 'DEEPSEEK_API_KEY',
+            keyConfigured: true,
+            keyWritable: true,
+            models: [{ id: 'deepseek-reasoner' }],
+          },
+          {
+            provider: 'deepseek',
+            displayName: 'deepseek',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'deepseek'] as readonly string[],
+            active: true,
+            configured: true,
+            removable: true,
+            declared: false,
+            defaultBaseURL: 'https://api.deepseek.com',
+            baseURL: 'https://relay.example.com/v1',
+            derivedKeyRef: 'DEEPSEEK_API_KEY',
+            keyConfigured: true,
+            keyWritable: true,
+            models: [{ id: 'deepseek-v3-relay' }],
+          },
+          {
+            provider: 'unauthed-cloud',
+            displayName: 'Unauthed Cloud',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'unauthed-cloud'] as readonly string[],
+            active: true,
+            configured: true,
+            removable: true,
+            declared: false,
+            apiKeyEnv: 'UNAUTHED_API_KEY',
+            derivedKeyRef: 'UNAUTHED_API_KEY',
+            keyConfigured: false,
+            keyWritable: true,
+            modelSelectionMode: 'curated' as const,
+            catalogModelCount: 412,
+            models: [],
+          },
+          {
+            provider: 'local-keyless',
+            displayName: 'Local Keyless',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'local-keyless'] as readonly string[],
+            active: true,
+            configured: true,
+            removable: true,
+            declared: true,
+            baseURL: 'http://127.0.0.1:11434/v1',
+            allowUnauthenticated: true,
+            keyConfigured: false,
+            keyWritable: true,
+            models: [{ id: 'llama3.3' }],
+          },
+        ],
+      }
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => customState, subscribe: () => () => {} },
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh }))
+      })
+
+      // P1-02: Unauthenticated cloud provider models excluded from global selects; keyless local included
+      const defaultSelect = container.querySelector('[data-testid="settings-default-model-select"]')!
+      expect(defaultSelect.textContent).not.toContain('unusable-model')
+      expect(defaultSelect.textContent).toContain('Llama 3.3')
+
+      // P2-09: Global dropdown optgroups distinguish DeepSeek Account vs API Key vs Relay
+      const optgroupLabels = defaultSelect
+        .querySelectorAll('optgroup')
+        .map(el => el.getAttribute('label'))
+      expect(optgroupLabels).toContain(tZh('settings.models.route.deepseekAccount'))
+      expect(optgroupLabels).toContain(tZh('settings.models.route.deepseekApiKey'))
+      expect(optgroupLabels).toContain(tZh('settings.models.route.deepseekRelay'))
+
+      // P2-07: Legacy split notice renders under Unified Auxiliary Model
+      const splitNotice = container.querySelector('[data-testid="aux-slot-legacy-split-notice"]')
+      expect(splitNotice).not.toBeNull()
+      expect(splitNotice?.textContent).toContain('gemini-2.5-flash')
+      expect(splitNotice?.textContent).toContain('deepseek-chat')
+
+      // P1-02 curated empty state: built-in `unauthed-cloud` in curated mode shows 0 models + curatedEmptyHint (never 412)
+      const unauthedCard = container.querySelector('[data-apsis-provider-row="unauthed-cloud"]')!
+      expect(unauthedCard.textContent).toContain('0 个模型')
+      expect(unauthedCard.textContent).not.toContain('412')
+
+      // Built-in remove wording ("移除配置" / "确认移除") vs custom declared delete wording ("删除供应商" / "确认删除")
+      act(() => {
+        unauthedCard.querySelector('[data-testid="provider-expand-unauthed-cloud"]')!.click()
+      })
+      const unauthedEditor = container.querySelector('[data-testid="provider-editor-unauthed-cloud"]')!
+      expect(unauthedEditor.textContent).toContain(tZh('settings.models.providers.curatedEmptyHint'))
+      const builtInRemoveBtn = unauthedEditor.querySelector('[data-testid="provider-remove-unauthed-cloud"]')!
+      expect(builtInRemoveBtn.textContent).toBe(tZh('settings.models.providers.removeCustom'))
+      act(() => {
+        builtInRemoveBtn.click()
+      })
+      expect(
+        unauthedEditor.querySelector('[data-testid="provider-remove-confirm-unauthed-cloud"]')?.textContent,
+      ).toBe(tZh('settings.models.providers.removeConfirmYes'))
+
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-local-keyless"]')!.click()
+      })
+      const customEditor = container.querySelector('[data-testid="provider-editor-local-keyless"]')!
+      const customDeleteBtn = customEditor.querySelector('[data-testid="provider-remove-local-keyless"]')!
+      expect(customDeleteBtn.textContent).toBe(tZh('settings.models.providers.deleteCustom'))
+      act(() => {
+        customDeleteBtn.click()
+      })
+      expect(
+        customEditor.querySelector('[data-testid="provider-remove-confirm-local-keyless"]')?.textContent,
+      ).toBe(tZh('settings.models.providers.deleteCustomConfirmYes'))
+
+      // Official DeepSeek hides raw `deepseek-official` code ID tag when expanded
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-deepseek-official"]')!.click()
+      })
+      const dsCard = container.querySelector('[data-apsis-provider-row="deepseek-official"]')!
+      expect(dsCard.textContent).not.toContain('deepseek-official')
+
+      // Direct unit check on formatCatalogGroupLabel with merged providers list (no deepseek-account card)
+      expect(
+        formatCatalogGroupLabel(
+          { id: 'deepseek-official', name: 'DeepSeek' },
+          [customState.providers[0]!],
+          tZh,
+          customState.catalogGroups.slice(0, 2),
+        ),
+      ).toBe(tZh('settings.models.route.deepseekApiKey'))
+    })
+  })
+
+  it('(#109 P1-03) serializes cross-provider edits across shared llm-pi-ai namespace and preserves external-window model inserts via reload & 409 conflict retry', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let liveRev = 5
+      let openrouterRow = {
+        provider: 'openrouter',
+        displayName: 'openrouter',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'openrouter'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        baseURL: 'https://openrouter.ai/api/v1',
+        defaultBaseURL: 'https://openrouter.ai/api/v1',
+        derivedKeyRef: 'OPENROUTER_API_KEY',
+        keyConfigured: true,
+        keyWritable: true,
+        models: [] as readonly { readonly id: string; readonly name?: string }[],
+        revision: liveRev,
+      }
+      let localRow = {
+        provider: 'local-b',
+        displayName: 'local-b',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'local-b'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: true,
+        editable: true,
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:11434/v1',
+        allowUnauthenticated: true,
+        keyConfigured: false,
+        keyWritable: true,
+        models: [{ id: 'llama3.3' }],
+        revision: liveRev,
+      }
+
+      const listeners = new Set<() => void>()
+      let cachedSnap = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [openrouterRow, localRow],
+        lastMutatedRevisions: {} as Record<string, number>,
+      }
+      const emit = () => {
+        cachedSnap = {
+          ...baseAdapter.models.state.getSnapshot(),
+          providers: [openrouterRow, localRow],
+          lastMutatedRevisions: { 'llm-pi-ai': liveRev },
+        }
+        for (const fn of [...listeners]) fn()
+      }
+
+      let releaseFirstAdd!: () => void
+      const firstAddGate = new Promise<void>(resolve => {
+        releaseFirstAdd = resolve
+      })
+      let externalInsertInjected = false
+      let forceOne409 = false
+      const saveTrace: Array<{ id: string; rev?: number; models?: readonly string[] }> = []
+
+      const load = vi.fn(async () => {
+        emit()
+      })
+      const saveProviderConfig = vi.fn(
+        async (
+          id: string,
+          patch: {
+            readonly baseURL?: string
+            readonly api?: string
+            readonly models?: readonly { readonly id: string; readonly name?: string }[]
+            readonly expectedRevision?: number
+          },
+        ) => {
+          saveTrace.push({
+            id,
+            rev: patch.expectedRevision,
+            ...(patch.models ? { models: patch.models.map(m => m.id) } : {}),
+          })
+          if (id === 'openrouter' && patch.models?.some(m => m.id === 'model-a') && !externalInsertInjected) {
+            await firstAddGate
+            // Apply model-a (rev 5 -> 6), then simulate another window inserting `external-x` (rev 6 -> 7)
+            liveRev = 6
+            openrouterRow = { ...openrouterRow, models: [...patch.models], revision: liveRev }
+            localRow = { ...localRow, revision: liveRev }
+            emit()
+
+            externalInsertInjected = true
+            forceOne409 = true
+            return
+          }
+          if (forceOne409) {
+            forceOne409 = false
+            // External window landed `external-x` at rev 7 right before our queued `model-b` mutate!
+            liveRev = 7
+            openrouterRow = {
+              ...openrouterRow,
+              models: [...openrouterRow.models, { id: 'external-x', name: 'external-x' }],
+              revision: liveRev,
+            }
+            localRow = { ...localRow, revision: liveRev }
+            throw new Error('409 revision conflict')
+          }
+          liveRev += 1
+          if (id === 'openrouter') {
+            openrouterRow = {
+              ...openrouterRow,
+              ...(patch.baseURL !== undefined ? { baseURL: patch.baseURL } : {}),
+              ...(patch.models !== undefined ? { models: [...patch.models] } : {}),
+              revision: liveRev,
+            }
+          } else if (id === 'local-b') {
+            localRow = {
+              ...localRow,
+              ...(patch.api !== undefined ? { api: patch.api } : {}),
+              revision: liveRev,
+            }
+          }
+          localRow = { ...localRow, revision: liveRev }
+          openrouterRow = { ...openrouterRow, revision: liveRev }
+          emit()
+        },
+      )
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => cachedSnap,
+            subscribe: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          load,
+          saveProviderConfig,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tEn }))
+      })
+
+      // Expand openrouter and submit `model-a` (held by gate) + immediately submit `model-b`
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-openrouter"]')!.click()
+      })
+      const orInput = container.querySelector('[data-testid="provider-add-model-input-openrouter"]')!
+      const orForm = orInput.closest('form')!
+
+      act(() => {
+        changeInputValue(orInput, 'model-a')
+      })
+      await act(async () => {
+        orForm.dispatchEvent(createFakeEvent('submit', { bubbles: true, cancelable: true }))
+        await flushMicrotasks()
+      })
+      act(() => {
+        changeInputValue(orInput, 'model-b')
+      })
+      await act(async () => {
+        orForm.dispatchEvent(createFakeEvent('submit', { bubbles: true, cancelable: true }))
+        await flushMicrotasks()
+      })
+
+      // While openrouter's `model-a` is still in flight, switch to `local-b` and change protocol
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-local-b"]')!.click()
+      })
+      const localProto = container.querySelector('[data-testid="provider-protocol-local-b"]')!
+      await act(async () => {
+        changeSelectValue(localProto, 'openai-responses')
+        await flushMicrotasks()
+      })
+
+      // Because both share namespace `llm-pi-ai`, neither `model-b` nor `local-b` fired yet!
+      expect(saveTrace).toHaveLength(1)
+
+      // Release `model-a` -> `model-b` hits 409, reloads `[model-a, external-x]` at rev 7, merges `[model-a, external-x, model-b]` at rev 7->8,
+      // and then `local-b` runs cleanly at rev 8->9!
+      await act(async () => {
+        releaseFirstAdd()
+        await flushMicrotasks()
+        await flushMicrotasks()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+
+      expect(openrouterRow.models.map(m => m.id)).toEqual(['model-a', 'external-x', 'model-b'])
+      expect(localRow.api).toBe('openai-responses')
+      expect(saveTrace.at(-1)).toEqual({ id: 'local-b', rev: 8 })
+    })
+  })
+
+  it('(#109 P1-04) flags duplicate llm-pi-ai/deepseek ONLY on same key ref with keyed official DeepSeek, protects independent keys/relays, and locks dormant deepseek clone until relay URL is set', async () => {
+    const officialKeyed = {
+      provider: 'deepseek-official',
+      displayName: 'DeepSeek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [] as readonly string[],
+      active: true,
+      configured: true,
+      removable: false,
+      declared: false,
+      defaultBaseURL: 'https://api.deepseek.com',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keyWritable: true,
+      models: [{ id: 'deepseek-chat' }],
+    }
+    const officialAccountOnly = { ...officialKeyed, keyConfigured: false }
+    const sameRefClone = {
+      provider: 'deepseek',
+      displayName: 'deepseek',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'deepseek'] as readonly string[],
+      active: true,
+      configured: true,
+      removable: true,
+      declared: false,
+      defaultBaseURL: 'https://api.deepseek.com',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keyWritable: true,
+      models: [],
+    }
+    const independentTeamKeyRow = {
+      ...sameRefClone,
+      apiKeyEnv: 'TEAM_DEEPSEEK_API_KEY',
+    }
+    const relayRow = {
+      ...sameRefClone,
+      baseURL: 'https://relay.example.com/v1',
+    }
+    const dormantClone = {
+      ...sameRefClone,
+      active: false,
+      configured: false,
+      removable: false,
+      keyConfigured: false,
+    }
+
+    expect(isDuplicateOfficialDeepSeek(sameRefClone, [officialKeyed, sameRefClone])).toBe(true)
+    expect(isDuplicateOfficialDeepSeek(independentTeamKeyRow, [officialKeyed, independentTeamKeyRow])).toBe(false)
+    expect(isDuplicateOfficialDeepSeek(relayRow, [officialKeyed, relayRow])).toBe(false)
+    expect(isDuplicateOfficialDeepSeek(sameRefClone, [officialAccountOnly, sameRefClone])).toBe(false)
+    expect(isDormantOfficialDeepSeekClone(dormantClone, [officialKeyed, dormantClone])).toBe(true)
+    expect(isDormantOfficialDeepSeekClone({ ...dormantClone, baseURL: 'https://relay.example.com/v1' }, [officialKeyed, dormantClone])).toBe(false)
+
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const baseAdapter = makeAdapter('default')
+      const removeProviderConfig = vi.fn(async () => {})
+      const setApiKey = vi.fn(async () => {})
+      const customState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [officialKeyed, sameRefClone],
+      }
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => customState, subscribe: () => () => {} },
+          removeProviderConfig,
+          setApiKey,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh }))
+      })
+      // Same-ref active duplicate shows badge + one-click cleanup
+      expect(container.querySelector('[data-testid="provider-duplicate-badge-deepseek"]')).not.toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="provider-remove-duplicate-deepseek"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(removeProviderConfig).toHaveBeenCalledWith('deepseek')
+
+      // Dormant clone blocks key save & discover until third-party relay baseURL is entered
+      const dormantState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [officialKeyed, dormantClone],
+      }
+      const dormantAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => dormantState, subscribe: () => () => {} },
+          setApiKey,
+        },
+      }
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter: dormantAdapter, t: tZh }))
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-providers-builtin-disclosure"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-deepseek"]')!.click()
+      })
+      const editor = container.querySelector('[data-testid="provider-editor-deepseek"]')!
+      expect(editor.textContent).toContain(tZh('settings.models.providers.dormantDuplicateHint'))
+      const saveKeyBtn = editor.querySelector('[data-testid="provider-save-key-deepseek"]')!
+      expect(saveKeyBtn.hasAttribute('disabled')).toBe(true)
+      expect(editor.querySelector('[data-testid="provider-discover-deepseek"]')?.hasAttribute('disabled')).toBe(true)
+
+      // P1-01 (Round 4): Typing an uncommitted relay URL unlocks discovery, while key editing stays
+      // locked until the relay URL is committed and the credential ref is isolated off DEEPSEEK_API_KEY.
+      const baseUrlInput = editor.querySelector('[data-testid="provider-baseurl-deepseek"]')!
+      act(() => {
+        changeInputValue(baseUrlInput, 'https://relay.example.com/v1')
+      })
+      expect(editor.querySelector('[data-testid="provider-discover-deepseek"]')?.hasAttribute('disabled')).toBe(false)
+      expect(saveKeyBtn.hasAttribute('disabled')).toBe(true)
+    })
+  })
+
+  it('(#109 P2-02/P2-04/P2-05/P2-08) handles A->B->A protocol & in-flight Base URL typing, gates keyless toggle on cloud built-ins, invalidates discovery cache on endpoint change, handles skipped catalog refresh, and persists picker errors on card', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue, changeSelectValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let liveRev = 1
+      let customRow = {
+        provider: 'my-relay',
+        displayName: 'My Relay',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'my-relay'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: true,
+        editable: true,
+        api: 'openai-completions',
+        baseURL: 'https://relay-a.example.com/v1',
+        allowUnauthenticated: false,
+        derivedKeyRef: 'MY_RELAY_API_KEY',
+        keyConfigured: true,
+        keyWritable: true,
+        models: [] as readonly { readonly id: string }[],
+        revision: liveRev,
+      }
+      const cloudBuiltinRow = {
+        provider: 'openrouter',
+        displayName: 'openrouter',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'openrouter'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        defaultBaseURL: 'https://openrouter.ai/api/v1',
+        derivedKeyRef: 'OPENROUTER_API_KEY',
+        keyConfigured: true,
+        keyWritable: true,
+        models: [],
+        revision: liveRev,
+      }
+      const listeners = new Set<() => void>()
+      let cachedSnap = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [customRow, cloudBuiltinRow],
+      }
+      const emit = () => {
+        cachedSnap = {
+          ...baseAdapter.models.state.getSnapshot(),
+          providers: [customRow, cloudBuiltinRow],
+        }
+        for (const fn of [...listeners]) fn()
+      }
+
+      let releaseBWrite!: () => void
+      const bWriteGate = new Promise<void>(resolve => {
+        releaseBWrite = resolve
+      })
+      const savedApis: string[] = []
+      const savedUrls: string[] = []
+      let failNextModelSave = false
+
+      const saveProviderConfig = vi.fn(
+        async (
+          id: string,
+          patch: {
+            readonly api?: string
+            readonly baseURL?: string
+            readonly models?: readonly { readonly id: string }[]
+          },
+        ) => {
+          if (patch.models !== undefined && failNextModelSave) {
+            failNextModelSave = false
+            throw new Error('Write rejected by server')
+          }
+          if (patch.api !== undefined) {
+            savedApis.push(patch.api)
+            if (patch.api === 'openai-responses') {
+              await bWriteGate
+            }
+            liveRev += 1
+            customRow = { ...customRow, api: patch.api, revision: liveRev }
+            emit()
+            return
+          }
+          if (patch.baseURL !== undefined) {
+            savedUrls.push(patch.baseURL)
+            if (patch.baseURL === 'https://relay-b.example.com/v1') {
+              await new Promise<void>(resolve => setTimeout(resolve, 15))
+            }
+            liveRev += 1
+            customRow = { ...customRow, baseURL: patch.baseURL, revision: liveRev }
+            emit()
+            return
+          }
+          if (id === 'my-relay' && patch.models !== undefined) {
+            liveRev += 1
+            customRow = { ...customRow, models: [...patch.models], revision: liveRev }
+            emit()
+          }
+        },
+      )
+
+      const discoverUrls: Array<string | undefined> = []
+      const discoverModels = vi.fn(async (_id: string, opts?: { readonly baseURL?: string }) => {
+        discoverUrls.push(opts?.baseURL)
+        return [{ id: `model-from-${opts?.baseURL ?? 'default'}`, name: 'Discovered Model' }]
+      })
+      const refreshCatalog = vi.fn(async () => ({ ok: true, status: 'skipped' as const }))
+      const onSaved = vi.fn()
+      const onClearSaved = vi.fn()
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => cachedSnap,
+            subscribe: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          saveProviderConfig,
+          discoverModels,
+          refreshCatalog,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh, onSaved, onClearSaved }))
+      })
+
+      // P2-05: refreshCatalog returning status:'skipped' reports catalogSkipped message (never catalogRefreshed)
+      await act(async () => {
+        container.querySelector('[data-testid="refresh-model-catalog-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(onSaved).toHaveBeenCalledWith(tZh('settings.models.providers.catalogSkipped'))
+
+      // P2-04: Official cloud built-in OpenRouter hides allowUnauthenticated toggle
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-openrouter"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="provider-allow-unauth-openrouter"]')).toBeNull()
+
+      // Expand custom `my-relay`: protocol A -> B (in flight) -> A MUST commit A back!
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-my-relay"]')!.click()
+      })
+      const editor = container.querySelector('[data-testid="provider-editor-my-relay"]')!
+      const protoSelect = editor.querySelector('[data-testid="provider-protocol-my-relay"]')!
+      await act(async () => {
+        changeSelectValue(protoSelect, 'openai-responses')
+        await flushMicrotasks()
+        changeSelectValue(protoSelect, 'openai-completions')
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        releaseBWrite()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(savedApis).toEqual(['openai-responses', 'openai-completions'])
+      expect(customRow.api).toBe('openai-completions')
+
+      // P2-02: Base URL A -> B blur, then user types C while B is in flight -> B resolving must NOT wipe C!
+      const urlInput = editor.querySelector('[data-testid="provider-baseurl-my-relay"]') as unknown as {
+        value: string
+        focus(): void
+        blur(): void
+      }
+      act(() => {
+        changeInputValue(urlInput as never, 'https://relay-b.example.com/v1')
+      })
+      act(() => {
+        urlInput.focus()
+        urlInput.blur()
+      })
+      act(() => {
+        changeInputValue(urlInput as never, 'https://relay-c.example.com/v1')
+      })
+      await act(async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 35))
+        await flushMicrotasks()
+      })
+      expect(urlInput.value).toBe('https://relay-c.example.com/v1')
+      expect(savedUrls).toEqual(['https://relay-b.example.com/v1'])
+
+      // P2-05: Discover on relay-c uses fresh cache key for relay-c (never stale relay-b)
+      await act(async () => {
+        editor.querySelector('[data-testid="provider-discover-my-relay"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverUrls.at(-1)).toBe('https://relay-c.example.com/v1')
+
+      // P2-08: Trigger picker `+` failure then close modal -> error stays visible on provider card!
+      const modal = doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')!
+      failNextModelSave = true
+      await act(async () => {
+        modal
+          .querySelector('[data-testid="picker-toggle-model-from-https://relay-c.example.com/v1"]')!
+          .click()
+        await flushMicrotasks()
+      })
+      act(() => {
+        modal.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')).toBeNull()
+      const persistedCardErr = container.querySelector('[data-testid="provider-error-my-relay"]')
+      expect(persistedCardErr?.textContent).toContain('Write rejected by server')
+    })
+  })
+
+  it('(#105/#108 a11y) normalizes ~vendor prefix, handles two-step Escape in picker search, restores focus when trigger detaches, and syncs live Portal theme', async () => {
+    // 1. `~anthropic/...` normalizes into `anthropic` group
+    const grouped = groupPickerCandidates(
+      [
+        { id: '~anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+        { id: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
+      ],
+      'Other',
+      prefix => formatProviderDisplayName(prefix),
+    )
+    expect(grouped.grouped).toBe(true)
+    expect(grouped.groups).toHaveLength(1)
+    expect(grouped.groups[0]?.key).toBe('anthropic')
+    expect(grouped.groups[0]?.label).toBe('Anthropic')
+    expect(grouped.groups[0]?.items).toHaveLength(2)
+
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const baseAdapter = makeAdapter('default')
+      const discoverModels = vi.fn(async () => [
+        { id: '~anthropic/claude-opus-4-6', name: 'Claude Opus 4.6' },
+        { id: 'openai/gpt-4.1', name: 'GPT-4.1' },
+      ])
+      const customState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [
+          {
+            provider: 'openrouter',
+            displayName: 'openrouter',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'openrouter'] as readonly string[],
+            active: true,
+            configured: true,
+            removable: true,
+            declared: false,
+            editable: true,
+            defaultBaseURL: 'https://openrouter.ai/api/v1',
+            derivedKeyRef: 'OPENROUTER_API_KEY',
+            keyConfigured: true,
+            keyWritable: true,
+            models: [],
+          },
+        ],
+      }
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => customState, subscribe: () => () => {} },
+          discoverModels,
+        },
+      }
+
+      doc.documentElement.setAttribute('data-apsis-theme', 'night')
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tEn }))
+      })
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-openrouter"]')!.click()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="provider-discover-openrouter"]')!.click()
+        await flushMicrotasks()
+      })
+
+      const backdrop = doc.body.querySelector('[data-testid="model-catalog-picker-backdrop"]')!
+      expect(backdrop.getAttribute('data-apsis-theme')).toBe('night')
+
+      // Live theme switch propagates via MutationObserver if available in environment
+      doc.documentElement.setAttribute('data-apsis-theme', 'daylight')
+      await act(async () => {
+        await flushMicrotasks()
+      })
+      if (typeof globalThis.MutationObserver === 'function') {
+        expect(backdrop.getAttribute('data-apsis-theme')).toBe('daylight')
+      }
+
+      // First Escape inside non-empty search clears query WITHOUT closing modal; second Escape closes modal
+      const searchInput = doc.body.querySelector('[data-testid="model-picker-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'opus')
+      })
+      expect(doc.body.querySelectorAll('[data-picker-model]')).toHaveLength(1)
+
+      act(() => {
+        searchInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        )
+      })
+      // Modal is STILL open and search query cleared!
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')).not.toBeNull()
+      expect(doc.body.querySelectorAll('[data-picker-model]')).toHaveLength(2)
+
+      // Second Escape closes the modal
+      act(() => {
+        searchInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        )
+      })
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')).toBeNull()
+
+      // #115 focus boundary: when async Discover disabled its button and browser fell focus back to
+      // document.body before modal opened, closing modal MUST restore focus to provider card button (NOT body)!
+      act(() => {
+        doc.body.focus()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="provider-discover-openrouter"]')!.click()
+        doc.body.focus()
+        await flushMicrotasks()
+      })
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')).not.toBeNull()
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+      expect(doc.activeElement).not.toBe(doc.body)
+      expect(
+        doc.activeElement === container.querySelector('[data-testid="provider-select-models-openrouter"]') ||
+          doc.activeElement === container.querySelector('[data-testid="provider-discover-openrouter"]'),
+      ).toBe(true)
+    })
+  })
+
+  it('(#119 P1-03/P2-01/P2-02/P2-05/P2-07/P2-08) locks dormant Clear Key, assigns isolated DeepSeek relay ref, checks two-sided origin, syncs general config rev/409, separates protocol default, guards same-length key & endpoint change, updates Memory copy, and disambiguates colliding DeepSeek API Key labels', async () => {
+    // 1. P1-03: Two-sided origin check + isolated relay credential ref
+    const officialOnCustomRelay = {
+      provider: 'deepseek-official',
+      displayName: 'DeepSeek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [] as readonly string[],
+      active: true,
+      configured: true,
+      removable: false,
+      declared: false,
+      defaultBaseURL: 'https://api.deepseek.com',
+      baseURL: 'https://official-proxy.example.com/v1',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keyWritable: true,
+      models: [{ id: 'deepseek-chat' }],
+    }
+    const piOfficialOrigin = {
+      provider: 'deepseek',
+      displayName: 'deepseek',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'deepseek'] as readonly string[],
+      active: true,
+      configured: true,
+      removable: true,
+      declared: false,
+      defaultBaseURL: 'https://api.deepseek.com',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keyWritable: true,
+      models: [],
+    }
+    expect(isDuplicateOfficialDeepSeek(piOfficialOrigin, [officialOnCustomRelay, piOfficialOrigin])).toBe(false)
+
+    const officialStandard = { ...officialOnCustomRelay, baseURL: undefined }
+    const dormantWithFileKey = {
+      ...piOfficialOrigin,
+      active: false,
+      configured: false,
+      removable: false,
+      keyConfigured: true,
+      keySource: 'file',
+    }
+    expect(resolveEffectiveProviderKeyRef(dormantWithFileKey, [officialStandard, dormantWithFileKey], true)).toBe(
+      'DEEPSEEK_RELAY_API_KEY',
+    )
+    expect(
+      resolveEffectiveProviderKeyRef(
+        { ...dormantWithFileKey, apiKeyEnv: 'TEAM_DEEPSEEK_API_KEY' },
+        [officialStandard, dormantWithFileKey],
+        true,
+      ),
+    ).toBe('TEAM_DEEPSEEK_API_KEY')
+
+    // 2. P2-08: Colliding DeepSeek API Key routes (official + independent TEAM_KEY on official origin) get distinct labels
+    const teamDeepSeekRow = {
+      ...piOfficialOrigin,
+      apiKeyEnv: 'TEAM_DEEPSEEK_API_KEY',
+    }
+    const collidingGroups = [
+      { id: 'deepseek-official', name: 'DeepSeek' },
+      { id: 'deepseek', name: 'deepseek' },
+    ]
+    const officialLabel = formatCatalogGroupLabel(
+      collidingGroups[0]!,
+      [officialStandard, teamDeepSeekRow],
+      tZh,
+      collidingGroups,
+    )
+    const teamLabel = formatCatalogGroupLabel(
+      collidingGroups[1]!,
+      [officialStandard, teamDeepSeekRow],
+      tZh,
+      collidingGroups,
+    )
+    expect(officialLabel).not.toBe(teamLabel)
+    expect(officialLabel).toContain(tZh('settings.models.route.officialSuffix'))
+    expect(teamLabel).toContain('TEAM_DEEPSEEK_API_KEY')
+
+    await withMountedDom(async ({ container, doc, root, changeInputValue, changeSelectValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let liveRev = 5
+      let anthropicRow = {
+        provider: 'anthropic',
+        displayName: 'anthropic',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'anthropic'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        defaultBaseURL: 'https://api.anthropic.com',
+        baseURL: 'https://ant-relay-a.example.com',
+        api: undefined as string | undefined,
+        derivedKeyRef: 'ANTHROPIC_API_KEY',
+        keyConfigured: true,
+        keyWritable: true,
+        models: [] as readonly { readonly id: string }[],
+        revision: liveRev,
+      }
+      const listeners = new Set<() => void>()
+      let cachedSnap = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [officialStandard, dormantWithFileKey, anthropicRow],
+      }
+      const emit = () => {
+        cachedSnap = {
+          ...baseAdapter.models.state.getSnapshot(),
+          providers: [officialStandard, dormantWithFileKey, anthropicRow],
+        }
+        for (const fn of [...listeners]) fn()
+      }
+
+      const unsetApiKey = vi.fn(async () => {})
+      const setApiKey = vi.fn(async () => {})
+      const discoverCalls: Array<{ baseURL?: string; api?: string; apiKey?: string }> = []
+      const discoverModels = vi.fn(async (_ns: string, req: { baseURL?: string; api?: string; apiKey?: string }) => {
+        discoverCalls.push(req)
+        return [{ id: 'claude-relay-1', name: 'Claude Relay 1' }]
+      })
+      const saveHistory: Array<{ id: string; patch: Record<string, unknown> }> = []
+      let forceOneBaseUrlConflict = false
+      let externalConflictOnBaseUrl = false
+      const load = vi.fn(async () => {
+        emit()
+      })
+      const saveProviderConfig = vi.fn(async (id: string, patch: Record<string, unknown>) => {
+        saveHistory.push({ id, patch })
+        if (forceOneBaseUrlConflict) {
+          forceOneBaseUrlConflict = false
+          liveRev += 1
+          anthropicRow = {
+            ...anthropicRow,
+            ...(externalConflictOnBaseUrl ? { baseURL: 'https://external-winner.example.com' } : {}),
+            revision: liveRev,
+          }
+          throw new Error('409 revision conflict')
+        }
+        liveRev += 1
+        if (id === 'anthropic') {
+          anthropicRow = {
+            ...anthropicRow,
+            ...(patch.baseURL !== undefined ? { baseURL: String(patch.baseURL) } : {}),
+            ...(patch.api !== undefined ? { api: String(patch.api) || undefined } : {}),
+            ...(Array.isArray(patch.models) ? { models: patch.models as { id: string }[] } : {}),
+            revision: liveRev,
+          }
+        }
+        emit()
+      })
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => cachedSnap,
+            subscribe: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          load,
+          unsetApiKey,
+          setApiKey,
+          discoverModels,
+          saveProviderConfig,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh }))
+      })
+
+      // 3. P1-03 UI: Dormant PI `deepseek` locks Clear Key button AND never clears official DEEPSEEK_API_KEY
+      act(() => {
+        container.querySelector('[data-testid="settings-providers-builtin-disclosure"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-deepseek"]')!.click()
+      })
+      const dsEditor = container.querySelector('[data-testid="provider-editor-deepseek"]')!
+      const clearKeyBtn = dsEditor.querySelector('[data-testid="provider-clear-key-deepseek"]')!
+      expect(clearKeyBtn).not.toBeNull()
+      expect(clearKeyBtn.hasAttribute('disabled')).toBe(true)
+      await act(async () => {
+        clearKeyBtn.click()
+        await flushMicrotasks()
+      })
+      expect(unsetApiKey).not.toHaveBeenCalled()
+
+      // P1-01 (Round 4): Key save stays locked on draft URL until relay URL is committed & isolated
+      // onto `DEEPSEEK_RELAY_API_KEY`; once committed, saving key writes `DEEPSEEK_RELAY_API_KEY`!
+      const dsRelayUrl = dsEditor.querySelector('[data-testid="provider-baseurl-deepseek"]')!
+      act(() => {
+        changeInputValue(dsRelayUrl, 'https://relay.example.com/v1')
+      })
+      expect(
+        dsEditor.querySelector('[data-testid="provider-save-key-deepseek"]')?.hasAttribute('disabled'),
+      ).toBe(true)
+      // Commit relay URL -> backend isolates derivedKeyRef to DEEPSEEK_RELAY_API_KEY
+      cachedSnap = {
+        ...cachedSnap,
+        providers: [
+          officialStandard,
+          {
+            ...dormantWithFileKey,
+            configured: true,
+            baseURL: 'https://relay.example.com/v1',
+            derivedKeyRef: 'DEEPSEEK_RELAY_API_KEY',
+            keyConfigured: false,
+          },
+          anthropicRow,
+        ],
+      }
+      act(() => {
+        for (const fn of [...listeners]) fn()
+      })
+      act(() => {
+        changeInputValue(dsEditor.querySelector('[data-testid="provider-key-input-deepseek"]')!, 'sk-relay-secret')
+      })
+      await act(async () => {
+        dsEditor.querySelector('[data-testid="provider-save-key-deepseek"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(setApiKey).toHaveBeenCalledWith('DEEPSEEK_RELAY_API_KEY', 'sk-relay-secret', 'deepseek')
+
+      // 4. P2-02 UI: Built-in `anthropic` with unset `api` renders "" ("Default / provider protocol")
+      //    and omits `api` during discovery; choosing `openai-completions` saves immediately!
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-anthropic"]')!.click()
+      })
+      const antEditor = container.querySelector('[data-testid="provider-editor-anthropic"]')!
+      const antProto = antEditor.querySelector('[data-testid="provider-protocol-anthropic"]') as unknown as {
+        value: string
+      }
+      expect(antProto.value).toBe('')
+
+      // 5. P2-05 (a): Two different draft keys of the EXACT SAME LENGTH produce distinct cache keys and re-discover!
+      const antKeyInput = antEditor.querySelector('[data-testid="provider-key-input-anthropic"]')!
+      act(() => {
+        changeInputValue(antKeyInput, 'sk-aaaa1111')
+      })
+      await act(async () => {
+        antEditor.querySelector('[data-testid="provider-discover-anthropic"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverCalls).toHaveLength(1)
+      expect(discoverCalls[0]?.api).toBeUndefined()
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+
+      act(() => {
+        changeInputValue(antKeyInput, 'sk-bbbb2222')
+      })
+      await act(async () => {
+        antEditor.querySelector('[data-testid="provider-select-models-anthropic"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverCalls).toHaveLength(2)
+      expect(discoverCalls[1]?.apiKey).toBe('sk-bbbb2222')
+
+      // 6. P2-05 (b): While picker is open, external window changes baseURL from A -> B;
+      //    clicking `+` MUST abort with endpointChangedError instead of writing A's model into B!
+      act(() => {
+        liveRev += 1
+        anthropicRow = {
+          ...anthropicRow,
+          baseURL: 'https://ant-relay-b.example.com',
+          revision: liveRev,
+        }
+        emit()
+      })
+      const savesBeforeStalePick = saveHistory.length
+      await act(async () => {
+        doc.body.querySelector('[data-testid="picker-toggle-claude-relay-1"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(saveHistory.length).toBe(savesBeforeStalePick)
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')?.textContent).toContain(
+        tZh('settings.models.picker.endpointChangedError'),
+      )
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+
+      // 7. P2-01: Idle editor syncs namespace baseline automatically when Store advances (rev 6 -> 7),
+      //    and cross-field 409 conflict on Base URL auto-retries cleanly!
+      liveRev = 9
+      anthropicRow = { ...anthropicRow, revision: liveRev }
+      act(() => {
+        emit()
+      })
+      forceOneBaseUrlConflict = true
+      externalConflictOnBaseUrl = false
+      const antUrl = antEditor.querySelector('[data-testid="provider-baseurl-anthropic"]')!
+      act(() => {
+        changeInputValue(antUrl, 'https://ant-relay-c.example.com')
+      })
+      await act(async () => {
+        antUrl.focus()
+        antUrl.blur()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      // First attempt used fresh synced baseline 9 -> hit 409 (rev bumped to 10) -> auto-retried at rev 10 -> succeeded!
+      expect(saveHistory.at(-2)?.patch).toMatchObject({
+        baseURL: 'https://ant-relay-c.example.com',
+        expectedRevision: 9,
+      })
+      expect(saveHistory.at(-1)?.patch).toMatchObject({
+        baseURL: 'https://ant-relay-c.example.com',
+        expectedRevision: 10,
+      })
+      expect(anthropicRow.baseURL).toBe('https://ant-relay-c.example.com')
+
+      // Choosing explicit `openai-completions` from "" ("Default") saves immediately
+      await act(async () => {
+        changeSelectValue(antProto as never, 'openai-completions')
+        await flushMicrotasks()
+      })
+      expect(saveHistory.at(-1)?.patch).toMatchObject({ api: 'openai-completions' })
+    })
+
+    // 8. P2-07: MemoryDefaultsSection honestly describes Unified Auxiliary Model + renders legacySplit notice
+    await withMountedDom(async ({ container, root }) => {
+      const baseAdapter = makeAdapter('default')
+      const splitModelsState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        auxiliarySlots: {
+          ...baseAdapter.models.state.getSnapshot().auxiliarySlots,
+          legacySplit: {
+            organizer: { provider: 'google', model: 'gemini-2.5-flash' },
+            judge: { provider: 'openai', model: 'gpt-4.1-mini' },
+          },
+        },
+      }
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: { getSnapshot: () => splitModelsState, subscribe: () => () => {} },
+        },
+      }
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tZh }))
+      })
+      expect(container.textContent).toContain(tZh('settings.memory.core.organizerModel'))
+      expect(container.textContent).toContain(tZh('settings.memory.core.organizerModelDesc'))
+      expect(container.querySelector('[data-testid="settings-memory-organizer-legacy-split"]')).not.toBeNull()
+    })
+  })
+
+  it('(#128 P1-01/P2-03/P2-04/P2-05/P2-06/P2-07/P2-08) blocks official-origin URL activation & shared DeepSeek key clearing on duplicate rows, preserves native OAuth in global selects, surfaces protocolRequiredHint, waits pending writes on Discover, keeps rediscover & draft versions isolated, holds dirty-draft baseline, and resets baseline on host restart', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let liveRev = 5
+      let connGen = 0
+      const officialDs = {
+        provider: 'deepseek-official',
+        displayName: 'DeepSeek',
+        settingsNs: 'llm-deepseek',
+        settingsPath: [] as readonly string[],
+        active: true,
+        configured: true,
+        removable: false,
+        declared: false,
+        defaultBaseURL: 'https://api.deepseek.com',
+        derivedKeyRef: 'DEEPSEEK_API_KEY',
+        keyConfigured: true,
+        keySource: 'file',
+        keyWritable: true,
+        models: [{ id: 'deepseek-chat' }],
+      }
+      const dormantDs = {
+        provider: 'deepseek',
+        displayName: 'deepseek',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'deepseek'] as readonly string[],
+        active: false,
+        configured: false,
+        removable: false,
+        declared: false,
+        editable: true,
+        defaultBaseURL: 'https://api.deepseek.com',
+        derivedKeyRef: 'DEEPSEEK_API_KEY',
+        keyConfigured: true,
+        keySource: 'file',
+        keyWritable: true,
+        models: [],
+        revision: liveRev,
+      }
+      const copilotOAuth = {
+        provider: 'github-copilot',
+        displayName: 'github-copilot',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'github-copilot'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        nativeAuthEnv: ['GITHUB_TOKEN'] as readonly string[],
+        derivedKeyRef: 'GITHUB_TOKEN',
+        keyConfigured: false,
+        keyWritable: true,
+        models: [{ id: 'gpt-4o-copilot' }],
+        revision: liveRev,
+      }
+      let openrouterRow = {
+        provider: 'openrouter',
+        displayName: 'openrouter',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'openrouter'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        defaultBaseURL: 'https://openrouter.ai/api/v1',
+        baseURL: 'https://relay-a.example.com/v1' as string | undefined,
+        api: undefined as string | undefined,
+        derivedKeyRef: 'OPENROUTER_API_KEY',
+        keyConfigured: true,
+        keyWritable: true,
+        models: [] as readonly { readonly id: string }[],
+        revision: liveRev,
+      }
+      let currentDsRow = dormantDs
+      const listeners = new Set<() => void>()
+      let cachedSnap = {
+        ...baseAdapter.models.state.getSnapshot(),
+        connectionGeneration: connGen,
+        catalogGroups: [
+          {
+            id: 'github-copilot',
+            name: 'GitHub Copilot',
+            models: [{ id: 'gpt-4o-copilot', name: 'GPT-4o Copilot' }],
+          },
+        ],
+        providers: [officialDs, currentDsRow, copilotOAuth, openrouterRow],
+      }
+      const emit = () => {
+        cachedSnap = {
+          ...baseAdapter.models.state.getSnapshot(),
+          connectionGeneration: connGen,
+          catalogGroups: [
+            {
+              id: 'github-copilot',
+              name: 'GitHub Copilot',
+              models: [{ id: 'gpt-4o-copilot', name: 'GPT-4o Copilot' }],
+            },
+          ],
+          providers: [officialDs, currentDsRow, copilotOAuth, openrouterRow],
+        }
+        for (const fn of [...listeners]) fn()
+      }
+
+      const unsetApiKey = vi.fn(async () => {})
+      const discoverTrace: Array<{ baseURL?: string; apiKey?: string }> = []
+      const discoverModels = vi.fn(async (_ns: string, req: { baseURL?: string; apiKey?: string }) => {
+        discoverTrace.push({ baseURL: req.baseURL, apiKey: req.apiKey })
+        return [{ id: 'relay-only-chat', name: 'Relay Only Chat' }]
+      })
+      const saveTrace: Array<{ id: string; patch: Record<string, unknown> }> = []
+      let holdBaseUrlSave: (() => void) | null = null
+      let rejectNextModelNeedsApi = false
+      let rejectNextBaseUrl409 = false
+      const saveProviderConfig = vi.fn(async (id: string, patch: Record<string, unknown>) => {
+        saveTrace.push({ id, patch })
+        if (rejectNextModelNeedsApi && Array.isArray(patch.models)) {
+          rejectNextModelNeedsApi = false
+          throw new Error('llm-pi-ai: provider "openrouter" model "relay-only-chat" needs an api')
+        }
+        if (rejectNextBaseUrl409 && patch.baseURL !== undefined) {
+          rejectNextBaseUrl409 = false
+          throw new Error('409 revision conflict')
+        }
+        if (patch.baseURL !== undefined && holdBaseUrlSave) {
+          await new Promise<void>(resolve => {
+            holdBaseUrlSave = resolve
+          })
+        }
+        liveRev += 1
+        if (id === 'openrouter') {
+          openrouterRow = {
+            ...openrouterRow,
+            ...(patch.baseURL !== undefined ? { baseURL: String(patch.baseURL) || undefined } : {}),
+            revision: liveRev,
+          }
+        }
+        emit()
+      })
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => cachedSnap,
+            subscribe: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          load: vi.fn(async () => {
+            emit()
+          }),
+          unsetApiKey,
+          discoverModels,
+          saveProviderConfig,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh }))
+      })
+
+      // 1. P2-03: Native OAuth `github-copilot` (keyConfigured=false, no apiKeyEnv) MUST appear in Default Model select!
+      const defaultSelect = container.querySelector('[data-testid="settings-default-model-select"]')!
+      expect(defaultSelect.textContent).toContain('GPT-4o Copilot')
+
+      // 2. P1-01 (a): Typing official-origin `https://api.deepseek.com/v1` into dormant PI deepseek MUST NOT save/activate!
+      act(() => {
+        container.querySelector('[data-testid="settings-providers-builtin-disclosure"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-deepseek"]')!.click()
+      })
+      const dsEditor = container.querySelector('[data-testid="provider-editor-deepseek"]')!
+      const dsUrlInput = dsEditor.querySelector('[data-testid="provider-baseurl-deepseek"]')!
+      act(() => {
+        changeInputValue(dsUrlInput, 'https://api.deepseek.com/v1')
+      })
+      await act(async () => {
+        dsUrlInput.focus()
+        dsUrlInput.blur()
+        await flushMicrotasks()
+      })
+      expect(saveTrace).toHaveLength(0)
+      expect(dsEditor.textContent).toContain(tZh('settings.models.providers.dormantOfficialUrlBlocked'))
+
+      // 3. P1-01 (b): Even if PI deepseek IS already configured/active as a duplicate sharing DEEPSEEK_API_KEY,
+      //    Clear Key & Save Key MUST STILL stay locked!
+      currentDsRow = { ...dormantDs, active: true, configured: true, removable: true }
+      expect(isSharingOfficialDeepSeekCredential(currentDsRow, [officialDs, currentDsRow])).toBe(true)
+      act(() => {
+        emit()
+      })
+      const dupClearBtn = container.querySelector('[data-testid="provider-clear-key-deepseek"]')!
+      expect(dupClearBtn.hasAttribute('disabled')).toBe(true)
+      await act(async () => {
+        dupClearBtn.click()
+        await flushMicrotasks()
+      })
+      expect(unsetApiKey).not.toHaveBeenCalled()
+
+      // 4. P2-05 & P2-06: Draft A -> Discover -> Re-discover (after external clear of baseURL) ->
+      //    Close -> Draft B -> Select Models MUST discover Draft B (zero version collision) AND
+      //    Re-discover MUST NOT reuse cleared baseURL!
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-openrouter"]')!.click()
+      })
+      const orEditor = container.querySelector('[data-testid="provider-editor-openrouter"]')!
+      const orKeyInput = orEditor.querySelector('[data-testid="provider-key-input-openrouter"]')!
+      act(() => {
+        changeInputValue(orKeyInput, 'sk-draft-AAA')
+      })
+      await act(async () => {
+        orEditor.querySelector('[data-testid="provider-discover-openrouter"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverTrace.at(-1)).toEqual({
+        baseURL: 'https://relay-a.example.com/v1',
+        apiKey: 'sk-draft-AAA',
+      })
+
+      // P1-02 (Round 4): External window clears baseURL (switching origin from relay-a -> openrouter.ai)
+      // while `sk-draft-AAA` was bound to relay-a -> clicking Re-discover MUST abort without sending
+      // `sk-draft-AAA` to openrouter.ai, clear stale `apiKey`, and surface keyOriginMismatchError!
+      openrouterRow = { ...openrouterRow, baseURL: undefined, revision: ++liveRev }
+      act(() => {
+        emit()
+      })
+      const discoversBeforeOriginMismatch = discoverTrace.length
+      await act(async () => {
+        doc.body.querySelector('[data-testid="model-picker-rediscover"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverTrace.length).toBe(discoversBeforeOriginMismatch)
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')?.textContent).toContain(
+        tZh('settings.models.picker.keyOriginMismatchError'),
+      )
+
+      // Subsequent Re-discover (after stale apiKey dropped) probes openrouter.ai cleanly with baseURL: undefined and no stale apiKey!
+      await act(async () => {
+        doc.body.querySelector('[data-testid="model-picker-rediscover"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverTrace.at(-1)).toEqual({ baseURL: undefined, apiKey: undefined })
+
+      // P2-04: Clicking a model whose save throws "needs an api" displays actionable `protocolRequiredHint`!
+      rejectNextModelNeedsApi = true
+      await act(async () => {
+        doc.body.querySelector('[data-testid="picker-toggle-relay-only-chat"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')?.textContent).toContain(
+        tZh('settings.models.picker.protocolRequiredHint'),
+      )
+
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+      // P2-06: Enter Draft B (same length) and click Select Models -> MUST re-discover Draft B!
+      act(() => {
+        changeInputValue(orKeyInput, 'sk-draft-BBB')
+      })
+      await act(async () => {
+        orEditor.querySelector('[data-testid="provider-select-models-openrouter"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(discoverTrace.at(-1)?.apiKey).toBe('sk-draft-BBB')
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+
+      // 5. P2-07: Dirty Base URL draft preserves pre-edit baseline even when external Store update arrives first!
+      const orUrlInput = orEditor.querySelector('[data-testid="provider-baseurl-openrouter"]')!
+      const baselineBeforeDirty = liveRev
+      act(() => {
+        changeInputValue(orUrlInput, 'https://local-draft.example.com/v1')
+      })
+      // External window updates openrouter baseURL to another value & bumps revision BEFORE user blurs
+      openrouterRow = {
+        ...openrouterRow,
+        baseURL: 'https://external-window.example.com/v1',
+        revision: liveRev + 1,
+      }
+      liveRev += 1
+      act(() => {
+        emit()
+      })
+      rejectNextBaseUrl409 = true
+      await act(async () => {
+        orUrlInput.focus()
+        orUrlInput.blur()
+        await flushMicrotasks()
+      })
+      // Must have sent pre-edit baseline `baselineBeforeDirty` (NOT bumped external `liveRev`) and NOT retried over same-field edit!
+      expect(saveTrace.at(-1)?.patch).toMatchObject({
+        baseURL: 'https://local-draft.example.com/v1',
+        expectedRevision: baselineBeforeDirty,
+      })
+
+      // 6. P2-08: Host restart bumps connectionGeneration and resets all namespace revisions to 0 -> next edit sends expectedRevision: 0!
+      connGen += 1
+      liveRev = 0
+      currentDsRow = { ...currentDsRow, revision: 0 }
+      copilotOAuth.revision = 0
+      openrouterRow = { ...openrouterRow, revision: 0 }
+      act(() => {
+        emit()
+      })
+      act(() => {
+        changeInputValue(orUrlInput, 'https://after-restart.example.com/v1')
+      })
+      await act(async () => {
+        orUrlInput.focus()
+        orUrlInput.blur()
+        await flushMicrotasks()
+      })
+      expect(saveTrace.at(-1)?.patch).toMatchObject({
+        baseURL: 'https://after-restart.example.com/v1',
+        expectedRevision: 0,
+      })
+    })
+  })
+
+  it('(#135 P1-01/P1-02/P2-05) locks explicit shared DEEPSEEK_API_KEY even during draft relay input, blocks cross-origin draft key on failed URL save, and waits pending save on cache-hit Select models', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const baseAdapter = makeAdapter('default')
+      let liveRev = 2
+      const officialDs = {
+        provider: 'deepseek-official',
+        displayName: 'DeepSeek',
+        settingsNs: 'llm-deepseek',
+        settingsPath: [] as readonly string[],
+        active: true,
+        configured: true,
+        removable: false,
+        declared: false,
+        defaultBaseURL: 'https://api.deepseek.com',
+        derivedKeyRef: 'DEEPSEEK_API_KEY',
+        keyConfigured: true,
+        keySource: 'file',
+        keyWritable: true,
+        models: [{ id: 'deepseek-chat' }],
+      }
+      const explicitSharedDs = {
+        provider: 'deepseek',
+        displayName: 'deepseek',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'deepseek'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        defaultBaseURL: 'https://api.deepseek.com',
+        apiKeyEnv: 'DEEPSEEK_API_KEY',
+        derivedKeyRef: 'DEEPSEEK_API_KEY',
+        keyConfigured: true,
+        keySource: 'file',
+        keyWritable: true,
+        models: [],
+        revision: liveRev,
+      }
+      let openrouterRow = {
+        provider: 'openrouter',
+        displayName: 'openrouter',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'openrouter'] as readonly string[],
+        active: true,
+        configured: true,
+        removable: true,
+        declared: false,
+        editable: true,
+        defaultBaseURL: 'https://openrouter.ai/api/v1',
+        baseURL: 'https://relay-b.example.com/v1',
+        derivedKeyRef: 'OPENROUTER_API_KEY',
+        keyConfigured: true,
+        keyWritable: true,
+        models: [] as readonly { readonly id: string }[],
+        revision: liveRev,
+      }
+
+      const listeners = new Set<() => void>()
+      let cachedSnap = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: [officialDs, explicitSharedDs, openrouterRow],
+      }
+      const emit = () => {
+        cachedSnap = {
+          ...baseAdapter.models.state.getSnapshot(),
+          providers: [officialDs, explicitSharedDs, openrouterRow],
+        }
+        for (const fn of [...listeners]) fn()
+      }
+
+      const setApiKey = vi.fn(async () => {})
+      const unsetApiKey = vi.fn(async () => {})
+      const discoverLog: Array<{ baseURL?: string; apiKey?: string }> = []
+      const discoverModels = vi.fn(async (_ns: string, req: { baseURL?: string; apiKey?: string }) => {
+        discoverLog.push({ baseURL: req.baseURL, apiKey: req.apiKey })
+        if (req.baseURL === 'https://relay-b.example.com/v1') {
+          return [{ id: 'only-on-b', name: 'Only On B' }]
+        }
+        return [{ id: 'only-on-a', name: 'Only On A' }]
+      })
+
+      let pendingBaseUrlGate: Promise<void> | null = null
+      let releasePendingBaseUrl: (() => void) | null = null
+      let failPendingBaseUrl = false
+      const armBaseUrlGate = (shouldFail: boolean) => {
+        failPendingBaseUrl = shouldFail
+        pendingBaseUrlGate = new Promise<void>(resolve => {
+          releasePendingBaseUrl = resolve
+        })
+      }
+      const savedModelsLog: Array<readonly string[]> = []
+      const saveProviderConfig = vi.fn(async (id: string, patch: Record<string, unknown>) => {
+        if (patch.baseURL !== undefined && pendingBaseUrlGate !== null) {
+          const gate = pendingBaseUrlGate
+          pendingBaseUrlGate = null
+          await gate
+          if (failPendingBaseUrl) {
+            failPendingBaseUrl = false
+            throw new Error('Synthetic baseURL save failure')
+          }
+        }
+        liveRev += 1
+        if (id === 'openrouter') {
+          if (patch.baseURL !== undefined) {
+            openrouterRow = { ...openrouterRow, baseURL: String(patch.baseURL), revision: liveRev }
+          }
+          if (Array.isArray(patch.models)) {
+            const ms = patch.models as { id: string }[]
+            savedModelsLog.push(ms.map(m => m.id))
+            openrouterRow = { ...openrouterRow, models: ms, revision: liveRev }
+          }
+        }
+        emit()
+      })
+
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => cachedSnap,
+            subscribe: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          },
+          setApiKey,
+          unsetApiKey,
+          discoverModels,
+          saveProviderConfig,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh }))
+      })
+
+      // 1. P1-01: Explicit `apiKeyEnv: 'DEEPSEEK_API_KEY'` stays LOCKED even when user types a
+      //    third-party relay URL draft before saving/isolating!
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-deepseek"]')!.click()
+      })
+      const dsEditor = container.querySelector('[data-testid="provider-editor-deepseek"]')!
+      act(() => {
+        changeInputValue(dsEditor.querySelector('[data-testid="provider-baseurl-deepseek"]')!, 'https://third-party.example.com/v1')
+      })
+      const dsClearBtn = dsEditor.querySelector('[data-testid="provider-clear-key-deepseek"]')!
+      expect(dsClearBtn.hasAttribute('disabled')).toBe(true)
+      await act(async () => {
+        dsClearBtn.click()
+        await flushMicrotasks()
+      })
+      expect(unsetApiKey).not.toHaveBeenCalled()
+
+      // 2. P2-05 (cache-hit Select models waits for pending save):
+      //    Cache B -> move to A -> edit back to B (held!) -> click Select models -> B fails back to A!
+      //    Must NOT open stale B cache or allow writing `only-on-b` into A!
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-openrouter"]')!.click()
+      })
+      const orEditor = container.querySelector('[data-testid="provider-editor-openrouter"]')!
+      await act(async () => {
+        orEditor.querySelector('[data-testid="provider-discover-openrouter"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(doc.body.querySelector('[data-picker-model="only-on-b"]')).not.toBeNull()
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+
+      // Switch to A cleanly
+      const orUrl = orEditor.querySelector('[data-testid="provider-baseurl-openrouter"]')!
+      act(() => {
+        changeInputValue(orUrl, 'https://relay-a.example.com/v1')
+      })
+      await act(async () => {
+        orUrl.focus()
+        orUrl.blur()
+        await flushMicrotasks()
+      })
+      expect(openrouterRow.baseURL).toBe('https://relay-a.example.com/v1')
+
+      // Now edit back to B with save HELD in flight & configured to FAIL (revert to A),
+      // and click "Select models" (cache-hit path)!
+      armBaseUrlGate(true)
+      act(() => {
+        changeInputValue(orUrl, 'https://relay-b.example.com/v1')
+      })
+      act(() => {
+        orUrl.focus()
+        orUrl.blur()
+      })
+      act(() => {
+        orEditor.querySelector('[data-testid="provider-select-models-openrouter"]')!.click()
+      })
+      // P2-05 (Round 5): While the pending URL save is STILL in flight (loading=true), cached
+      // candidates from B MUST be hidden so the user cannot click `only-on-b` prematurely!
+      expect(doc.body.querySelector('[data-picker-model="only-on-b"]')).toBeNull()
+      // Release failing B save -> reverts to A -> Select models MUST discover A (NOT show `only-on-b`!)
+      await act(async () => {
+        releasePendingBaseUrl?.()
+        releasePendingBaseUrl = null
+        await flushMicrotasks()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(doc.body.querySelector('[data-picker-model="only-on-b"]')).toBeNull()
+      expect(doc.body.querySelector('[data-picker-model="only-on-a"]')).not.toBeNull()
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+
+      // 3. P1-02: Edit A -> B (held & fails back to A), enter draft key for B, click Discover ->
+      //    MUST abort with `keyOriginMismatchError`, NEVER transmit B's key to A, AND clear the
+      //    mismatched editor draft so Save Key is disabled after closing the modal!
+      const orKey = orEditor.querySelector('[data-testid="provider-key-input-openrouter"]') as HTMLInputElement
+      const orSaveKeyBtn = orEditor.querySelector('[data-testid="provider-save-key-openrouter"]')!
+      armBaseUrlGate(true)
+      act(() => {
+        changeInputValue(orUrl, 'https://relay-b.example.com/v1')
+      })
+      act(() => {
+        changeInputValue(orKey, 'sk-secret-for-B-only')
+      })
+      act(() => {
+        orUrl.focus()
+        orUrl.blur()
+      })
+      const discoversBeforeLeakCheck = discoverLog.length
+      act(() => {
+        orEditor.querySelector('[data-testid="provider-discover-openrouter"]')!.click()
+      })
+      await act(async () => {
+        releasePendingBaseUrl?.()
+        releasePendingBaseUrl = null
+        await flushMicrotasks()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(discoverLog.length).toBe(discoversBeforeLeakCheck)
+      expect(discoverLog.some(c => c.apiKey === 'sk-secret-for-B-only')).toBe(false)
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')?.textContent).toContain(
+        tZh('settings.models.picker.keyOriginMismatchError'),
+      )
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+      expect(orKey.value).toBe('')
+      expect(orSaveKeyBtn.hasAttribute('disabled')).toBe(true)
+
+      // 4. P1-02 ① (Round 5): Clearing relay A Base URL to empty ("") binds the typed official key
+      //    to `row.defaultBaseURL` (NOT stale `row.baseURL` A). If clearing fails, Discover MUST
+      //    abort with 0 outbound calls and clear the editor draft!
+      armBaseUrlGate(true)
+      act(() => {
+        changeInputValue(orUrl, '')
+      })
+      act(() => {
+        orUrl.focus()
+        orUrl.blur()
+      })
+      act(() => {
+        changeInputValue(orKey, 'sk-official-openrouter-only')
+      })
+      const discoversBeforeClearUrlCheck = discoverLog.length
+      act(() => {
+        orEditor.querySelector('[data-testid="provider-discover-openrouter"]')!.click()
+      })
+      await act(async () => {
+        releasePendingBaseUrl?.()
+        releasePendingBaseUrl = null
+        await flushMicrotasks()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(discoverLog.length).toBe(discoversBeforeClearUrlCheck)
+      expect(discoverLog.some(c => c.apiKey === 'sk-official-openrouter-only')).toBe(false)
+      expect(doc.body.querySelector('[data-testid="model-catalog-picker-modal"]')?.textContent).toContain(
+        tZh('settings.models.picker.keyOriginMismatchError'),
+      )
+      act(() => {
+        doc.body.querySelector('[data-testid="model-picker-close"]')!.click()
+      })
+      expect(orKey.value).toBe('')
+      expect(orSaveKeyBtn.hasAttribute('disabled')).toBe(true)
+
+      // 5. P1-02 ② (Round 5): Edit A -> B (held & fails back to A), enter B's key and click Save Key ->
+      //    queued `enqueueSetApiKey` MUST re-verify committed origin, reject with 0 `setApiKey` calls,
+      //    and clear the editor draft; typing a fresh key for A afterward succeeds cleanly!
+      armBaseUrlGate(true)
+      act(() => {
+        changeInputValue(orUrl, 'https://relay-b.example.com/v1')
+      })
+      act(() => {
+        orUrl.focus()
+        orUrl.blur()
+      })
+      act(() => {
+        changeInputValue(orKey, 'sk-queued-save-B-only')
+      })
+      act(() => {
+        orSaveKeyBtn.click()
+      })
+      await act(async () => {
+        releasePendingBaseUrl?.()
+        releasePendingBaseUrl = null
+        await flushMicrotasks()
+        await flushMicrotasks()
+        await flushMicrotasks()
+      })
+      expect(setApiKey).not.toHaveBeenCalled()
+      expect(orEditor.textContent).toContain(tZh('settings.models.picker.keyOriginMismatchError'))
+      expect(orKey.value).toBe('')
+      expect(orSaveKeyBtn.hasAttribute('disabled')).toBe(true)
+
+      // Now re-type a key bound to the reverted endpoint A and save -> succeeds!
+      act(() => {
+        changeInputValue(orKey, 'sk-valid-for-A')
+      })
+      await act(async () => {
+        orSaveKeyBtn.click()
+        await flushMicrotasks()
+      })
+      expect(setApiKey).toHaveBeenCalledTimes(1)
+      expect(setApiKey).toHaveBeenCalledWith('OPENROUTER_API_KEY', 'sk-valid-for-A', 'openrouter')
+      expect(savedModelsLog).toEqual([])
     })
   })
 })

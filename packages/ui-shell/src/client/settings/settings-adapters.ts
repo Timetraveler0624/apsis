@@ -52,6 +52,10 @@ import type {
   SettingsBudgetFormValues,
   SettingsBudgetState,
   SettingsBusyEnterBehavior,
+  SettingsCatalogRefreshResult,
+  SettingsDeepSeekAccountPhase,
+  SettingsDeepSeekAccountState,
+  SettingsDefaultModelSelection,
   SettingsDiscoveredModel,
   SettingsGeneralHostPrefs,
   SettingsGroupChatDefaultsFormValues,
@@ -96,6 +100,18 @@ export const APSIS_WEB_ACTIONS_ENDPOINT = '/api/apsis/web/actions'
 export const APSIS_BROWSER_SNAPSHOT_ENDPOINT = '/api/apsis/browser/snapshot'
 export const APSIS_BROWSER_ACTIONS_ENDPOINT = '/api/apsis/browser/actions'
 export const APSIS_BROWSER_SSE_TOPIC = 'browser'
+export const APSIS_LLM_PI_CATALOG_REFRESH_ENDPOINT = '/api/apsis/llm-pi/catalog/refresh'
+
+const DEFAULT_DEEPSEEK_ACCOUNT_STATE: SettingsDeepSeekAccountState = Object.freeze({
+  available: false,
+  signedIn: false,
+  phase: 'idle',
+  authorizeUrl: null,
+  attemptId: null,
+  profileName: null,
+  profileContact: null,
+  error: null,
+})
 
 const DEFAULT_BROWSER_FORM: SettingsBrowserFormValues = Object.freeze({
   enabled: true,
@@ -277,14 +293,6 @@ function moduleShortName(moduleName: string): string {
     .replace(/^cordis:/u, '')
     .replace(/^cordis-plugin-/u, '')
     .replace(/^dsh-(?:host-|client-)?/u, '')
-}
-
-function emptySlot(slotId: 'organizer' | 'judge'): ApsisModelSlotViewLike {
-  return Object.freeze({
-    slotId,
-    configured: null,
-    effective: null,
-  })
 }
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -749,8 +757,29 @@ interface RemoteLike {
   }
   readonly session?: {
     modelCatalog(): Promise<
-      RemoteResultLike<{ readonly groups: readonly SettingsModelCatalogGroup[] }>
+      RemoteResultLike<{
+        readonly default?: SettingsDefaultModelSelection
+        readonly groups: readonly SettingsModelCatalogGroup[]
+      }>
     >
+    initializeDefaultModel?(): Promise<RemoteResultLike<unknown>>
+  }
+  readonly account?: {
+    startSignIn?(
+      client: {
+        readonly version: string
+        readonly locale: string
+        readonly timezoneOffsetSeconds: number
+      },
+      origin: string,
+      mode: 'desktop' | 'web',
+    ): Promise<RemoteResultLike<AccountViewLike>>
+    cancelSignIn?(id: string): Promise<RemoteResultLike<unknown>>
+    signOut?(client: {
+      readonly version: string
+      readonly locale: string
+      readonly timezoneOffsetSeconds: number
+    }): Promise<RemoteResultLike<unknown>>
   }
   readonly credentials?: {
     describe(
@@ -819,6 +848,44 @@ interface RemoteLike {
       >
     >
     setPluginEnabled(entryId: string, enabled: boolean): Promise<RemoteResultLike<unknown>>
+  }
+}
+
+interface AccountAttemptLike {
+  readonly id?: string
+  readonly phase?: string
+  readonly authorizeUrl?: string
+  readonly errorCode?: string
+}
+
+interface AccountViewLike {
+  readonly status?: string
+  readonly attempt?: AccountAttemptLike | null
+}
+
+interface AccountDetailsLike {
+  readonly profile?: {
+    readonly status?: string
+    readonly value?: {
+      readonly name?: string | null
+      readonly contact?: string | null
+    }
+  }
+}
+
+interface AccountSnapshotLike {
+  readonly view?: AccountViewLike
+  readonly details?: AccountDetailsLike
+  readonly failed?: boolean
+  readonly loginFailed?: boolean
+}
+
+interface AccountUiServiceLike {
+  getSnapshot?(): AccountSnapshotLike | undefined
+  clientMetadata?(locale: string): {
+    readonly version: string
+    readonly locale: string
+    readonly timezoneOffsetSeconds: number
   }
 }
 
@@ -954,6 +1021,9 @@ function createSafeRemoteFacade(
     },
     get session() {
       return readSub('session')
+    },
+    get account() {
+      return readSub('account')
     },
     get credentials() {
       return readSub('credentials')
@@ -1256,9 +1326,52 @@ export function createLiveSettingsAdapter(
     }
   }
 
-  // -- Shared core-infra form (used by Section 2 & Section 5) ---------------
+  // -- Shared core-infra & default-model forms (used by Section 2 & Section 5) --
 
   const coreInfraForm = getForm<Record<string, unknown>>('apsis-core-infra')
+  const agentDefaultModelForm = getForm<Record<string, unknown>>('agent-default-model')
+  let latestCatalogDefault: SettingsDefaultModelSelection | null = null
+  let latestNamespaces = new Map<string, SettingsNamespaceViewLike>()
+
+  const parseDefaultModelSelection = (raw: unknown): SettingsDefaultModelSelection | null => {
+    if (!isRecord(raw)) return null
+    const provider = nonEmptyString(raw.provider)
+    const model = nonEmptyString(raw.model)
+    if (!provider || !model) return null
+    const reasoningEffort = nonEmptyString(raw.reasoningEffort)
+    return {
+      provider,
+      model,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    }
+  }
+
+  const readDefaultModelSelection = (): SettingsDefaultModelSelection | null => {
+    const formSnap = agentDefaultModelForm?.getSnapshot()
+    if (formSnap?.status === 'ready') {
+      const fromForm = parseDefaultModelSelection(formSnap.value)
+      if (fromForm) return fromForm
+    }
+    const fromNs = parseDefaultModelSelection(latestNamespaces.get('agent-default-model')?.value)
+    return fromNs ?? latestCatalogDefault
+  }
+
+  const readDefaultModelWritable = (): boolean => {
+    const formSnap = agentDefaultModelForm?.getSnapshot()
+    if (formSnap && formSnap.status !== 'unavailable') {
+      return Boolean(formSnap.writable)
+    }
+    return Boolean(remote?.settings && latestNamespaces.has('agent-default-model'))
+  }
+
+  const readDefaultModelAvailable = (): boolean => {
+    const formSnap = agentDefaultModelForm?.getSnapshot()
+    return Boolean(
+      (formSnap && formSnap.status !== 'unavailable') ||
+        latestNamespaces.has('agent-default-model') ||
+        latestCatalogDefault !== null,
+    )
+  }
 
   const buildAuxiliarySlots = (): SettingsModelsState['auxiliarySlots'] => {
     const snap = getApsisClients().coreInfra?.store.getSnapshot() ?? null
@@ -1270,26 +1383,256 @@ export function createLiveSettingsAdapter(
       const model = nonEmptyString(raw.model)
       return provider && model ? { provider, model } : null
     }
+    const unifiedFromForm = parseRoute(rawVal?.auxiliaryModel)
+    const orgFromForm = parseRoute(rawVal?.organizerModel)
+    const judgeFromForm = parseRoute(rawVal?.judgeModel)
+
+    const auxConfigured =
+      unifiedFromForm ??
+      snap?.modelSlots?.auxiliary?.configured ??
+      orgFromForm ??
+      judgeFromForm ??
+      snap?.modelSlots?.organizer.configured ??
+      snap?.modelSlots?.judge.configured ??
+      null
     const orgConfigured =
-      parseRoute(rawVal?.organizerModel) ?? snap?.modelSlots?.organizer.configured ?? null
+      unifiedFromForm ??
+      orgFromForm ??
+      snap?.modelSlots?.organizer.configured ??
+      auxConfigured
     const judgeConfigured =
-      parseRoute(rawVal?.judgeModel) ?? snap?.modelSlots?.judge.configured ?? null
+      unifiedFromForm ??
+      judgeFromForm ??
+      snap?.modelSlots?.judge.configured ??
+      auxConfigured
+
+    const auxEffective =
+      snap?.modelSlots?.auxiliary?.effective ??
+      snap?.modelSlots?.organizer.effective ??
+      snap?.modelSlots?.judge.effective ??
+      null
+
+    const legacySplit =
+      !unifiedFromForm &&
+      orgConfigured &&
+      judgeConfigured &&
+      (orgConfigured.provider !== judgeConfigured.provider ||
+        orgConfigured.model !== judgeConfigured.model)
+        ? { organizer: orgConfigured, judge: judgeConfigured }
+        : null
+
     return {
       writable: Boolean(formSnap?.writable),
+      auxiliary: {
+        slotId: 'auxiliary',
+        configured: auxConfigured,
+        effective: auxEffective,
+      },
       organizer: {
         slotId: 'organizer',
         configured: orgConfigured,
-        effective: snap?.modelSlots?.organizer.effective ?? null,
+        effective: snap?.modelSlots?.organizer.effective ?? auxEffective,
       },
       judge: {
         slotId: 'judge',
         configured: judgeConfigured,
-        effective: snap?.modelSlots?.judge.effective ?? null,
+        effective: snap?.modelSlots?.judge.effective ?? auxEffective,
       },
+      legacySplit,
+    }
+  }
+
+  // -- DeepSeek Account OAuth tracking (P2-06: attempt-scoped popup, seq & replay) --
+
+  interface ActiveAccountSignInAttempt {
+    readonly seq: number
+    attemptId: string | null
+    popup: Window | null
+    popupNavigated: boolean
+    cancelled: boolean
+  }
+
+  let activeAccountAttempt: ActiveAccountSignInAttempt | null = null
+  let accountOpSeq = 0
+  let signedOutAtOpSeq = 0
+  const earlyAccountSnapsByAttemptId = new Map<string, AccountSnapshotLike>()
+  let latestAccountSnapshot: AccountSnapshotLike | undefined
+  const lastMutatedRevisions = new Map<string, number>()
+  const lastMutatedNamespaces = new Map<string, SettingsNamespaceViewLike>()
+  let connectionGenEpoch = 0
+
+  const recordMutatedNamespace = (
+    ns: string,
+    view: SettingsNamespaceViewLike | undefined,
+  ): void => {
+    if (!view || typeof view.revision !== 'number') return
+    lastMutatedRevisions.set(ns, view.revision)
+    const hasStructuredValue =
+      isRecord(view.value) && (ns === 'llm-deepseek' || isRecord(view.value.providers))
+    if (hasStructuredValue) {
+      lastMutatedNamespaces.set(ns, view)
+    }
+  }
+
+  const accountSnapshotRank = (snap: AccountSnapshotLike | undefined): number => {
+    if (!snap) return 0
+    if (snap.view?.status === 'credential-stored') return 100
+    if (snap.failed || snap.loginFailed) return 90
+    const phase = snap.view?.attempt?.phase
+    if (phase === 'succeeded') return 95
+    if (phase === 'failed' || phase === 'expired' || phase === 'cancelled') return 90
+    if (phase === 'committing') return 60
+    if (phase === 'exchanging') return 50
+    if (phase === 'waiting-browser') {
+      return nonEmptyString(snap.view?.attempt?.authorizeUrl) ? 45 : 40
+    }
+    if (phase === 'initializing' || phase === 'starting') return 20
+    return 10
+  }
+
+  const isTerminalAccountSnapshot = (snap: AccountSnapshotLike | undefined): boolean =>
+    accountSnapshotRank(snap) >= 90
+
+  const extractOriginSafe = (rawUrl: string | undefined): string | null => {
+    const trimmed = rawUrl?.trim()
+    if (!trimmed) return null
+    try {
+      return new URL(trimmed).origin.toLowerCase()
+    } catch {
+      return null
+    }
+  }
+
+  const hasCustomNonOfficialOrigin = (
+    baseURL: string | undefined,
+    defaultBaseURL: string | undefined,
+  ): boolean => {
+    const custom = baseURL?.trim()
+    if (!custom) return false
+    const customOrigin = extractOriginSafe(custom)
+    const defaultOrigin = extractOriginSafe(defaultBaseURL)
+    if (customOrigin && defaultOrigin) return customOrigin !== defaultOrigin
+    return custom !== defaultBaseURL?.trim()
+  }
+
+  const closePopupHandle = (popup: Window | null): void => {
+    try {
+      if (popup && !popup.closed) {
+        popup.close()
+      }
+    } catch {
+      // Ignore cross-origin / closed popup errors
+    }
+  }
+
+  const closeAttemptPopup = (attempt: ActiveAccountSignInAttempt | null): void => {
+    if (!attempt) return
+    closePopupHandle(attempt.popup)
+    attempt.popup = null
+    attempt.popupNavigated = false
+  }
+  cleanups.push(() => {
+    closeAttemptPopup(activeAccountAttempt)
+    activeAccountAttempt = null
+  })
+
+  const getAccountUiService = (): AccountUiServiceLike | undefined =>
+    softService<AccountUiServiceLike>(ctx, 'accountUi')
+
+  const isDesktopRuntimeForAccount = (): boolean => {
+    if (typeof globalThis === 'undefined') return false
+    const g = globalThis as { readonly apsisDesktop?: unknown; readonly dshDesktop?: unknown }
+    return Boolean(g.apsisDesktop || g.dshDesktop)
+  }
+
+  const buildAccountClientMetadata = (): {
+    readonly version: string
+    readonly locale: string
+    readonly timezoneOffsetSeconds: number
+  } => {
+    const activeLocale = localeBox.get().active || 'zh'
+    const fromUi = getAccountUiService()?.clientMetadata?.(activeLocale)
+    if (fromUi) return fromUi
+    return {
+      version: '0.2.2-rc.3',
+      locale: activeLocale,
+      timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+    }
+  }
+
+  const appendThemeToAuthorizeUrl = (rawUrl: string): string => {
+    try {
+      const parsed = new URL(rawUrl)
+      parsed.searchParams.set('theme', 'dark')
+      return parsed.href
+    } catch {
+      return rawUrl
+    }
+  }
+
+  const buildDeepSeekAccountState = (
+    snap: AccountSnapshotLike | undefined,
+    catalogGroupsOverride?: readonly SettingsModelCatalogGroup[],
+    prev?: SettingsDeepSeekAccountState,
+  ): SettingsDeepSeekAccountState => {
+    const available = Boolean(remote?.account?.startSignIn)
+    const view = snap?.view
+    const attempt = view?.attempt ?? null
+    const attemptId = typeof attempt?.id === 'string' ? attempt.id : null
+    const authorizeUrl = nonEmptyString(attempt?.authorizeUrl) ?? null
+    const rawPhase = typeof attempt?.phase === 'string' ? attempt.phase : undefined
+    const groups = catalogGroupsOverride ?? modelsBox?.get()?.catalogGroups ?? []
+    const hasCatalogAccountModels = groups.some(g => g.id === 'deepseek-account' && g.models.length > 0)
+    const suppressStaleSignedIn = signedOutAtOpSeq > 0 && signedOutAtOpSeq === accountOpSeq
+    const signedIn = suppressStaleSignedIn
+      ? false
+      : view?.status === 'credential-stored' || (!view && hasCatalogAccountModels)
+    const profileReady = snap?.details?.profile?.status === 'ready' ? snap.details.profile.value : undefined
+    const profileName = signedIn ? (nonEmptyString(profileReady?.name) ?? null) : null
+    const profileContact = signedIn ? (nonEmptyString(profileReady?.contact) ?? null) : null
+
+    let phase: SettingsDeepSeekAccountPhase = 'idle'
+    let error: string | null = null
+    if (signedIn) {
+      phase = 'signed-in'
+    } else if (snap?.failed || snap?.loginFailed || rawPhase === 'failed') {
+      phase = 'failed'
+      error = nonEmptyString(attempt?.errorCode) ?? 'failed'
+    } else if (rawPhase === 'expired') {
+      phase = 'expired'
+      error = 'expired'
+    } else if (
+      rawPhase === 'initializing' ||
+      rawPhase === 'waiting-browser' ||
+      rawPhase === 'exchanging' ||
+      rawPhase === 'committing'
+    ) {
+      phase = 'waiting'
+    } else if (
+      prev &&
+      prev.phase === 'waiting' &&
+      activeAccountAttempt !== null &&
+      !activeAccountAttempt.cancelled &&
+      !view
+    ) {
+      phase = 'waiting'
+    }
+
+    return {
+      available: available || signedIn,
+      signedIn,
+      phase,
+      authorizeUrl: phase === 'waiting' ? (authorizeUrl ?? prev?.authorizeUrl ?? null) : null,
+      attemptId: phase === 'waiting' ? (attemptId ?? prev?.attemptId ?? null) : null,
+      profileName,
+      profileContact,
+      error,
     }
   }
 
   // -- Section 2: Models & Providers ----------------------------------------
+
+  latestAccountSnapshot = getAccountUiService()?.getSnapshot?.()
 
   const modelsBox = createBox<SettingsModelsState>({
     status: 'idle',
@@ -1298,22 +1641,136 @@ export function createLiveSettingsAdapter(
     credentialError: null,
     providers: [],
     catalogGroups: [],
+    defaultModel: readDefaultModelSelection(),
+    defaultModelWritable: readDefaultModelWritable(),
+    defaultModelAvailable: readDefaultModelAvailable(),
+    deepSeekAccount: buildDeepSeekAccountState(latestAccountSnapshot, []),
+    catalogRefreshAvailable: Boolean(resolveFetch()),
     auxiliarySlots: buildAuxiliarySlots(),
     protocolChoices: DEFAULT_PROTOCOL_CHOICES,
   })
 
+  const syncDefaultModelFromForm = (): void => {
+    if (disposed) return
+    modelsBox.update(prev => ({
+      ...prev,
+      defaultModel: readDefaultModelSelection(),
+      defaultModelWritable: readDefaultModelWritable(),
+      defaultModelAvailable: readDefaultModelAvailable(),
+      auxiliarySlots: buildAuxiliarySlots(),
+    }))
+  }
+  if (agentDefaultModelForm) {
+    cleanups.push(agentDefaultModelForm.subscribe(syncDefaultModelFromForm))
+  }
+
+  const applyAccountSnapshot = (snap: AccountSnapshotLike | undefined): void => {
+    if (disposed) return
+    const view = snap?.view
+    const attempt = view?.attempt
+
+    // P2-06: Ignore stale `credential-stored` snapshots right after an explicit sign-out until
+    // the account service confirms a non-authenticated status or a new sign-in begins.
+    if (signedOutAtOpSeq > 0 && signedOutAtOpSeq === accountOpSeq) {
+      if (view?.status === 'credential-stored') {
+        return
+      }
+      if (view && view.status !== 'credential-stored') {
+        signedOutAtOpSeq = 0
+      }
+    }
+
+    latestAccountSnapshot = snap
+    // P2-06: Buffer early attempt events keyed by attemptId, preserving terminal phases
+    // (`failed` / `expired` / `cancelled` / `credential-stored`) over lower-ranked phases.
+    if (activeAccountAttempt && activeAccountAttempt.attemptId === null && attempt?.id) {
+      const prevBuffered = earlyAccountSnapsByAttemptId.get(attempt.id)
+      if (!prevBuffered || accountSnapshotRank(snap) >= accountSnapshotRank(prevBuffered)) {
+        earlyAccountSnapsByAttemptId.set(attempt.id, snap!)
+      }
+    }
+
+    const currentAttempt = activeAccountAttempt
+    const isTracked =
+      currentAttempt !== null &&
+      !currentAttempt.cancelled &&
+      currentAttempt.attemptId !== null &&
+      attempt?.id === currentAttempt.attemptId
+    const authorizeUrl = nonEmptyString(attempt?.authorizeUrl)
+
+    if (view?.status === 'credential-stored') {
+      if (currentAttempt && !currentAttempt.cancelled) {
+        if (!currentAttempt.popupNavigated) {
+          closeAttemptPopup(currentAttempt)
+        } else {
+          currentAttempt.popup = null
+          currentAttempt.popupNavigated = false
+        }
+        activeAccountAttempt = null
+        earlyAccountSnapsByAttemptId.clear()
+        if (modelsLoadRequested) {
+          void loadModels()
+        }
+      }
+    } else if (
+      isTracked &&
+      authorizeUrl &&
+      !currentAttempt.popupNavigated &&
+      currentAttempt.popup &&
+      !currentAttempt.popup.closed
+    ) {
+      currentAttempt.popupNavigated = true
+      try {
+        currentAttempt.popup.location.replace(appendThemeToAuthorizeUrl(authorizeUrl))
+      } catch {
+        // User can open authorizeUrl link manually if popup navigation was blocked
+      }
+    } else if (
+      isTracked &&
+      (attempt?.phase === 'failed' ||
+        attempt?.phase === 'expired' ||
+        attempt?.phase === 'cancelled' ||
+        snap?.failed ||
+        snap?.loginFailed)
+    ) {
+      closeAttemptPopup(currentAttempt)
+      activeAccountAttempt = null
+      if (attempt?.id) earlyAccountSnapsByAttemptId.delete(attempt.id)
+    }
+
+    modelsBox.update(prev => ({
+      ...prev,
+      deepSeekAccount: buildDeepSeekAccountState(snap, prev.catalogGroups, prev.deepSeekAccount),
+    }))
+  }
+
+  try {
+    const onFn = ctx.on
+    if (typeof onFn === 'function') {
+      const disposeAccountEvt = onFn.call(ctx, 'account-ui/change', (snap: unknown) => {
+        applyAccountSnapshot(snap as AccountSnapshotLike | undefined)
+      })
+      if (typeof disposeAccountEvt === 'function') {
+        cleanups.push(disposeAccountEvt)
+      }
+    }
+  } catch {
+    // Ignore runtimes where account-ui/change is unavailable
+  }
+
   let modelsLoadGeneration = 0
   let modelsLoadRequested = false
+  let modelsLoadInFlight = false
   let pendingModelsReload = false
   let hasLoadedModelsFromRemote = false
   let hasLoadedCatalogFromSession = false
-  let latestNamespaces = new Map<string, SettingsNamespaceViewLike>()
 
   const loadModels = async (): Promise<void> => {
     if (disposed) return
     modelsLoadRequested = true
     pendingModelsReload = false
     const generation = ++modelsLoadGeneration
+    const loadEpoch = connectionGenEpoch
     modelsBox.update(prev => ({
       ...prev,
       status: 'loading',
@@ -1330,6 +1787,7 @@ export function createLiveSettingsAdapter(
       return
     }
 
+    modelsLoadInFlight = true
     try {
       const [registeredRes, configurableRes, settingsRes, catalogRes] = await Promise.all([
         remote.llm.listProviders(),
@@ -1339,7 +1797,9 @@ export function createLiveSettingsAdapter(
           ? remote.session.modelCatalog().catch(() => null)
           : Promise.resolve(null),
       ])
-      if (disposed || generation !== modelsLoadGeneration) return
+      if (disposed || generation !== modelsLoadGeneration || loadEpoch !== connectionGenEpoch) {
+        return
+      }
 
       if (!registeredRes.ok) throw new Error(registeredRes.error.message)
       if (!configurableRes.ok) throw new Error(configurableRes.error.message)
@@ -1347,7 +1807,33 @@ export function createLiveSettingsAdapter(
 
       const nsMap = new Map<string, SettingsNamespaceViewLike>()
       for (const view of settingsRes.value.namespaces) {
-        nsMap.set(view.ns, view)
+        const cachedMutated = lastMutatedNamespaces.get(view.ns)
+        if (
+          cachedMutated &&
+          typeof cachedMutated.revision === 'number' &&
+          typeof view.revision === 'number' &&
+          cachedMutated.revision > view.revision
+        ) {
+          // P2-01: Keep revision and namespace payload strictly paired from the newer mutate()
+          // response when a subsequent describe() read temporarily lags behind.
+          nsMap.set(view.ns, {
+            ...view,
+            value: cachedMutated.value,
+            revision: cachedMutated.revision,
+            ...(cachedMutated.user !== undefined ? { user: cachedMutated.user } : {}),
+            ...(cachedMutated.base !== undefined ? { base: cachedMutated.base } : {}),
+          })
+        } else {
+          if (
+            cachedMutated &&
+            typeof cachedMutated.revision === 'number' &&
+            typeof view.revision === 'number' &&
+            view.revision >= cachedMutated.revision
+          ) {
+            lastMutatedNamespaces.delete(view.ns)
+          }
+          nsMap.set(view.ns, view)
+        }
       }
       latestNamespaces = nsMap
 
@@ -1393,14 +1879,25 @@ export function createLiveSettingsAdapter(
           hasPath(ns.user, entry.settingsPath) &&
           !hasPath(ns.base, entry.settingsPath)
         const apiKeyEnv = nonEmptyString(profileRec?.apiKeyEnv)
-        const derivedKeyRef = deriveProviderKeyRef(entry.provider)
+        const profileBaseUrl = nonEmptyString(profileRec?.baseURL)
+        const customRelayOnBuiltin =
+          entry.settingsNs === 'llm-pi-ai' &&
+          entry.declared === false &&
+          hasCustomNonOfficialOrigin(profileBaseUrl, entry.defaultBaseURL)
+        const isDeepSeekRelay =
+          entry.provider === 'deepseek' && customRelayOnBuiltin && !apiKeyEnv
+        const derivedKeyRef = isDeepSeekRelay
+          ? 'DEEPSEEK_RELAY_API_KEY'
+          : deriveProviderKeyRef(entry.provider)
         if (entry.provider !== 'deepseek-account') {
           if (apiKeyEnv) {
             refsToDescribe.add(apiKeyEnv)
           } else {
             refsToDescribe.add(derivedKeyRef)
-            for (const envRef of entry.nativeAuthEnv) {
-              if (envRef) refsToDescribe.add(envRef)
+            if (!customRelayOnBuiltin) {
+              for (const envRef of entry.nativeAuthEnv) {
+                if (envRef) refsToDescribe.add(envRef)
+              }
             }
           }
         }
@@ -1412,6 +1909,8 @@ export function createLiveSettingsAdapter(
           removable,
           apiKeyEnv,
           derivedKeyRef,
+          customRelayOnBuiltin,
+          isDeepSeekRelay,
         }
       })
 
@@ -1429,7 +1928,9 @@ export function createLiveSettingsAdapter(
         const allRefs = [...refsToDescribe]
         for (let i = 0; i < allRefs.length; i += 64) {
           const res = await remote.credentials.describe(allRefs.slice(i, i + 64))
-          if (disposed || generation !== modelsLoadGeneration) return
+          if (disposed || generation !== modelsLoadGeneration || loadEpoch !== connectionGenEpoch) {
+            return
+          }
           if (res.ok) {
             Object.assign(credMap, res.value)
           } else {
@@ -1443,6 +1944,12 @@ export function createLiveSettingsAdapter(
         catalogRes && catalogRes.ok && Array.isArray(catalogRes.value.groups)
           ? catalogRes.value.groups
           : modelsBox.get().catalogGroups
+      if (catalogRes && catalogRes.ok) {
+        const catalogDefault = parseDefaultModelSelection(catalogRes.value.default)
+        if (catalogDefault) {
+          latestCatalogDefault = catalogDefault
+        }
+      }
       const catalogCountByProvider = new Map<string, number>()
       for (const group of catalogGroups) {
         catalogCountByProvider.set(group.id, group.models.length)
@@ -1458,14 +1965,18 @@ export function createLiveSettingsAdapter(
             item.entry.settingsNs &&
               (item.entry.settingsNs === 'llm-deepseek' || item.entry.settingsPath.length > 0),
           )
-          // Runtime only reads explicitly bound `apiKeyEnv`, or declared `nativeAuth.env`.
-          // Never mark an unbound `derivedKeyRef` as configured if the runtime cannot read it.
+          // Runtime only reads explicitly bound `apiKeyEnv`, or declared `nativeAuth.env` on official origins.
+          // Never mark official `nativeAuth.env` as configured on a third-party custom relay baseURL,
+          // and never bind PI DeepSeek relays to official `DEEPSEEK_API_KEY` by default (P1-03).
           const activeCandidateRefs = item.apiKeyEnv
             ? [item.apiKeyEnv]
-            : [...item.entry.nativeAuthEnv]
+            : item.customRelayOnBuiltin
+              ? []
+              : [...item.entry.nativeAuthEnv]
           const configuredRef = activeCandidateRefs.find(ref => credMap[ref]?.configured)
-          const primaryRef =
-            item.apiKeyEnv ?? configuredRef ?? item.entry.nativeAuthEnv[0] ?? item.derivedKeyRef
+          const primaryRef = item.isDeepSeekRelay
+            ? item.derivedKeyRef
+            : (item.apiKeyEnv ?? configuredRef ?? item.entry.nativeAuthEnv[0] ?? item.derivedKeyRef)
           const cred = credMap[primaryRef]
           const keyConfigured = Boolean(configuredRef)
           const catalogModelCount = catalogCountByProvider.get(item.entry.provider) ?? 0
@@ -1488,6 +1999,17 @@ export function createLiveSettingsAdapter(
               : {}),
             ...(typeof item.profileRec?.api === 'string' ? { api: item.profileRec.api } : {}),
             ...(item.apiKeyEnv ? { apiKeyEnv: item.apiKeyEnv } : {}),
+            ...(typeof item.profileRec?.allowUnauthenticated === 'boolean'
+              ? { allowUnauthenticated: item.profileRec.allowUnauthenticated }
+              : {}),
+            ...(item.profileRec?.modelSelectionMode === 'catalog' ||
+            item.profileRec?.modelSelectionMode === 'curated'
+              ? { modelSelectionMode: item.profileRec.modelSelectionMode }
+              : {}),
+            ...(isRecord(item.profileRec?.modelOverrides) &&
+            Object.keys(item.profileRec.modelOverrides).length > 0
+              ? { hasModelOverrides: true }
+              : {}),
             ...(item.entry.nativeAuthEnv.length > 0
               ? { nativeAuthEnv: [...item.entry.nativeAuthEnv] }
               : {}),
@@ -1508,6 +2030,18 @@ export function createLiveSettingsAdapter(
       if (catalogRes && catalogRes.ok) {
         hasLoadedCatalogFromSession = true
       }
+      const rawServiceAccountSnap = getAccountUiService()?.getSnapshot?.()
+      const suppressStaleAccountSnap =
+        signedOutAtOpSeq > 0 &&
+        signedOutAtOpSeq === accountOpSeq &&
+        rawServiceAccountSnap?.view?.status === 'credential-stored'
+      const freshAccountSnap = suppressStaleAccountSnap
+        ? latestAccountSnapshot
+        : (rawServiceAccountSnap ?? latestAccountSnapshot)
+      latestAccountSnapshot = freshAccountSnap
+      if (disposed || generation !== modelsLoadGeneration || loadEpoch !== connectionGenEpoch) {
+        return
+      }
       modelsBox.set({
         status: 'ready',
         writable: Boolean(settingsRes.value.writable),
@@ -1516,11 +2050,24 @@ export function createLiveSettingsAdapter(
         providers,
         catalogGroups,
         catalogLoaded: hasLoadedCatalogFromSession,
+        lastMutatedRevisions: Object.fromEntries(lastMutatedRevisions),
+        connectionGeneration: loadEpoch,
+        defaultModel: readDefaultModelSelection(),
+        defaultModelWritable: readDefaultModelWritable(),
+        defaultModelAvailable: readDefaultModelAvailable(),
+        deepSeekAccount: buildDeepSeekAccountState(
+          freshAccountSnap,
+          catalogGroups,
+          modelsBox.get().deepSeekAccount,
+        ),
+        catalogRefreshAvailable: Boolean(resolveFetch()),
         auxiliarySlots: buildAuxiliarySlots(),
         protocolChoices: DEFAULT_PROTOCOL_CHOICES,
       })
     } catch (err) {
-      if (disposed || generation !== modelsLoadGeneration) return
+      if (disposed || generation !== modelsLoadGeneration || loadEpoch !== connectionGenEpoch) {
+        return
+      }
       modelsBox.update(prev => ({
         ...prev,
         status: 'error',
@@ -1528,9 +2075,12 @@ export function createLiveSettingsAdapter(
         auxiliarySlots: buildAuxiliarySlots(),
       }))
     } finally {
-      if (!disposed && generation === modelsLoadGeneration && pendingModelsReload) {
-        pendingModelsReload = false
-        void loadModels()
+      if (generation === modelsLoadGeneration) {
+        modelsLoadInFlight = false
+        if (!disposed && pendingModelsReload) {
+          pendingModelsReload = false
+          void loadModels()
+        }
       }
     }
   }
@@ -1564,7 +2114,41 @@ export function createLiveSettingsAdapter(
     }
     pushField('baseURL', patch.baseURL)
     pushField('api', patch.api)
-    pushField('apiKeyEnv', patch.apiKeyEnv)
+    if (patch.clearApiKeyEnv === true || (patch.allowUnauthenticated === true && patch.apiKeyEnv === undefined)) {
+      // P2-04: Unbind `apiKeyEnv` from this provider route so `llm-pi` genuinely enters keyless mode
+      // without touching any shared record in the global credential store.
+      if (ns === 'llm-pi-ai' && (row?.apiKeyEnv !== undefined || patch.clearApiKeyEnv === true)) {
+        ops.push({ op: 'unset', path: [...basePath, 'apiKeyEnv'] })
+      }
+    } else {
+      pushField('apiKeyEnv', patch.apiKeyEnv)
+      // P1-01 (Round 4): When migrating a PI `deepseek` row whose `apiKeyEnv` was explicitly bound
+      // to official DeepSeek's shared credential ref onto a third-party relay `baseURL`, atomically
+      // re-point `apiKeyEnv` to isolated `DEEPSEEK_RELAY_API_KEY` without deleting the official key.
+      if (
+        ns === 'llm-pi-ai' &&
+        trimmedId === 'deepseek' &&
+        row?.declared === false &&
+        patch.baseURL !== undefined &&
+        patch.apiKeyEnv === undefined &&
+        hasCustomNonOfficialOrigin(patch.baseURL, row.defaultBaseURL || 'https://api.deepseek.com')
+      ) {
+        const officialDs = modelsBox
+          .get()
+          .providers.find(p => p.provider === 'deepseek-official' || p.settingsNs === 'llm-deepseek')
+        const officialRef = (officialDs?.apiKeyEnv || officialDs?.derivedKeyRef || 'DEEPSEEK_API_KEY').trim()
+        if (
+          row.apiKeyEnv &&
+          (row.apiKeyEnv === officialRef || row.apiKeyEnv === 'DEEPSEEK_API_KEY')
+        ) {
+          ops.push({
+            op: 'set',
+            path: [...basePath, 'apiKeyEnv'],
+            value: 'DEEPSEEK_RELAY_API_KEY',
+          })
+        }
+      }
+    }
     if (patch.allowUnauthenticated !== undefined) {
       ops.push({
         op: 'set',
@@ -1572,11 +2156,80 @@ export function createLiveSettingsAdapter(
         value: patch.allowUnauthenticated,
       })
     }
+
+    // P1-02 + P1-04: Any first-time creation of a built-in `llm-pi-ai` provider profile
+    // (whether via baseURL, api, allowUnauthenticated, apiKeyEnv, models, or quick enable)
+    // atomically enters `modelSelectionMode: 'curated'` with `models: []` unless explicit
+    // models are supplied, so 400+ catalog models never flood dropdowns. Existing legacy
+    // profiles without `modelSelectionMode` continue inheriting `'catalog'`.
+    // In `curated` mode, `llm-pi` preserves `modelOverrides` alongside `models` losslessly
+    // (applying user override fields on top of catalog defaults without discarding unselected entries).
+    const isFirstBuiltInInit = Boolean(
+      ns === 'llm-pi-ai' && row && !row.configured && row.declared === false && basePath.length > 0,
+    )
+    if (
+      isFirstBuiltInInit &&
+      ops.length === 0 &&
+      patch.models === undefined &&
+      patch.headers === undefined &&
+      row &&
+      row.keyConfigured &&
+      row.keySource === 'file'
+    ) {
+      ops.push({
+        op: 'set',
+        path: [...basePath, 'apiKeyEnv'],
+        value: row.apiKeyEnv || row.derivedKeyRef,
+      })
+    }
+    const effectiveSelectionMode =
+      patch.modelSelectionMode ??
+      (ns === 'llm-pi-ai' && row?.declared === false && (patch.models !== undefined || isFirstBuiltInInit)
+        ? 'curated'
+        : undefined)
+    if (effectiveSelectionMode !== undefined && ns === 'llm-pi-ai') {
+      ops.push({
+        op: 'set',
+        path: [...basePath, 'modelSelectionMode'],
+        value: effectiveSelectionMode,
+      })
+    }
     if (patch.models !== undefined) {
+      const existingProfile =
+        ns === 'llm-pi-ai' ? getPath(latestNamespaces.get(ns)?.value, basePath) : undefined
+      const existingOverrides =
+        isRecord(existingProfile) && isRecord(existingProfile.modelOverrides)
+          ? existingProfile.modelOverrides
+          : undefined
+      const serializedModels = patch.models.map(entry => {
+        const baseObj = serializeProviderModel(entry)
+        const override = existingOverrides?.[entry.id]
+        if (isRecord(override)) {
+          // User custom overrides ALWAYS take precedence over catalog discovery defaults.
+          return { ...baseObj, ...override, id: entry.id }
+        }
+        return baseObj
+      })
       ops.push({
         op: 'set',
         path: [...basePath, 'models'],
-        value: patch.models.map(serializeProviderModel),
+        value: serializedModels,
+      })
+      // Preserve `modelOverrides` losslessly in `curated` mode so unselected overridden models
+      // keep their custom settings forever; only unset when explicitly saving non-curated models.
+      if (
+        effectiveSelectionMode !== 'curated' &&
+        row?.modelSelectionMode !== 'curated' &&
+        existingOverrides &&
+        Object.keys(existingOverrides).length > 0
+      ) {
+        ops.push({ op: 'unset', path: [...basePath, 'modelOverrides'] })
+      }
+    } else if (isFirstBuiltInInit && ops.length > 0) {
+      ops.push({
+        op: 'set',
+        path: [...basePath, 'models'],
+        value: [],
       })
     }
     if (patch.headers !== undefined) {
@@ -1584,15 +2237,19 @@ export function createLiveSettingsAdapter(
     }
     if (ops.length === 0) {
       if (row && !row.configured && ns === 'llm-pi-ai' && basePath.length > 0) {
-        if (row.keyConfigured && row.keySource === 'file') {
-          ops.push({
-            op: 'set',
-            path: [...basePath, 'apiKeyEnv'],
-            value: row.apiKeyEnv || row.derivedKeyRef,
-          })
-        } else {
-          ops.push({ op: 'set', path: [...basePath], value: {} })
-        }
+        // P1-02: Newly enabling a built-in provider enters explicit `curated` mode with 0 models
+        // so hundreds of built-in catalog models never flood dropdowns on first enable.
+        ops.push({
+          op: 'set',
+          path: [...basePath],
+          value: {
+            ...(row.keyConfigured && row.keySource === 'file'
+              ? { apiKeyEnv: row.apiKeyEnv || row.derivedKeyRef }
+              : {}),
+            modelSelectionMode: 'curated',
+            models: [],
+          },
+        })
       } else {
         return
       }
@@ -1601,6 +2258,7 @@ export function createLiveSettingsAdapter(
     const revision = patch.expectedRevision ?? row?.revision ?? latestNamespaces.get(ns)?.revision
     const res = await remote.settings.mutate(ns, ops, revision)
     if (!res.ok) throw new Error(res.error.message)
+    recordMutatedNamespace(ns, res.value)
     await loadModels()
   }
 
@@ -1661,6 +2319,7 @@ export function createLiveSettingsAdapter(
       expectedRevision,
     )
     if (!res.ok) throw new Error(res.error.message)
+    recordMutatedNamespace(ns, res.value)
     await loadModels()
   }
 
@@ -1675,6 +2334,7 @@ export function createLiveSettingsAdapter(
     const revision = row?.revision ?? latestNamespaces.get(ns)?.revision
     const res = await remote.settings.mutate(ns, [{ op: 'unset', path }], revision)
     if (!res.ok) throw new Error(res.error.message)
+    recordMutatedNamespace(ns, res.value)
     await loadModels()
   }
 
@@ -1694,19 +2354,26 @@ export function createLiveSettingsAdapter(
         (row.apiKeyEnv === ref || row.nativeAuthEnv?.includes(ref)),
     )
     // Built-in `llm-pi-ai` routes stay dormant until `providers.<id>` exists in settings.
-    // Always bind `apiKeyEnv` when storing a key on an unconfigured or unbound `llm-pi-ai` row
-    // so saving an API key activates the provider and loads its model catalog immediately.
+    // Always bind `apiKeyEnv` when storing a key on an unconfigured, unbound, or re-referenced
+    // `llm-pi-ai` row, and reset `allowUnauthenticated` back to `false` (P2-03) so clearing
+    // the key later leaves UI and runtime consistently in "Key needed".
     const needsBindApiKeyEnv = Boolean(
       row &&
         row.settingsNs === 'llm-pi-ai' &&
         row.settingsPath.length > 0 &&
-        (!row.configured || !row.apiKeyEnv),
+        (!row.configured || !row.apiKeyEnv || row.apiKeyEnv !== ref),
+    )
+    const needsDisableKeyless = Boolean(
+      row &&
+        row.settingsNs === 'llm-pi-ai' &&
+        row.settingsPath.length > 0 &&
+        row.allowUnauthenticated === true,
     )
 
     const credRes = await remote.credentials.set(ref, value)
     if (!credRes.ok) throw new Error(credRes.error.message)
 
-    if (needsBindApiKeyEnv && row) {
+    if ((needsBindApiKeyEnv || needsDisableKeyless) && row) {
       if (!remote.settings) {
         if (!wasAlreadyStoredInFile) {
           await remote.credentials.unset(ref).catch(() => {})
@@ -1718,13 +2385,42 @@ export function createLiveSettingsAdapter(
       const revision = row.revision ?? latestNamespaces.get(row.settingsNs)?.revision
       let bindErrorMessage: string | null = null
       try {
-        const bindRes = await remote.settings.mutate(
-          row.settingsNs,
-          [{ op: 'set', path: [...row.settingsPath, 'apiKeyEnv'], value: ref }],
-          revision,
-        )
+        // P1-02 + P2-03: Atomically bind `apiKeyEnv`, clear stale `allowUnauthenticated: true`,
+        // and initialize `curated` mode with `models: []` when activating a brand-new built-in route.
+        const bindOps: {
+          readonly op: 'set' | 'unset'
+          readonly path: readonly string[]
+          readonly value?: unknown
+        }[] = []
+        if (needsBindApiKeyEnv) {
+          bindOps.push({ op: 'set', path: [...row.settingsPath, 'apiKeyEnv'], value: ref })
+        }
+        if (needsDisableKeyless) {
+          bindOps.push({
+            op: 'set',
+            path: [...row.settingsPath, 'allowUnauthenticated'],
+            value: false,
+          })
+        }
+        if (!row.configured && row.declared === false) {
+          bindOps.push({
+            op: 'set',
+            path: [...row.settingsPath, 'modelSelectionMode'],
+            value: 'curated',
+          })
+          if (row.models.length === 0) {
+            bindOps.push({
+              op: 'set',
+              path: [...row.settingsPath, 'models'],
+              value: [],
+            })
+          }
+        }
+        const bindRes = await remote.settings.mutate(row.settingsNs, bindOps, revision)
         if (!bindRes.ok) {
           bindErrorMessage = bindRes.error.message
+        } else {
+          recordMutatedNamespace(row.settingsNs, bindRes.value)
         }
       } catch (err) {
         bindErrorMessage = err instanceof Error ? err.message : String(err)
@@ -1765,20 +2461,398 @@ export function createLiveSettingsAdapter(
     return res.value
   }
 
-  const setAuxiliarySlot = async (
-    slot: 'organizer' | 'judge',
-    route: ApsisModelRouteConfigLike,
-  ): Promise<void> => {
-    if (!coreInfraForm) throw new Error('Core infra settings form is unavailable')
-    const field = slot === 'organizer' ? 'organizerModel' : 'judgeModel'
-    const accepted = await coreInfraForm.set(field, {
-      provider: route.provider.trim(),
-      model: route.model.trim(),
-    })
-    if (!accepted) throw new Error(`Failed to update ${field}`)
+  const setDefaultModel = async (route: ApsisModelRouteConfigLike): Promise<void> => {
+    if (disposed) throw new Error('Settings adapter is disposed')
+    const provider = route.provider.trim()
+    const model = route.model.trim()
+    if (!provider || !model) {
+      throw new Error('Default model provider and model are required')
+    }
+    const ops = [
+      { op: 'set' as const, path: ['provider'] as const, value: provider },
+      { op: 'set' as const, path: ['model'] as const, value: model },
+      { op: 'unset' as const, path: ['reasoningEffort'] as const },
+    ]
+    const liveForm = agentDefaultModelForm ?? getForm<Record<string, unknown>>('agent-default-model')
+    if (typeof liveForm?.mutate === 'function') {
+      const accepted = await liveForm.mutate(ops)
+      if (!accepted) throw new Error('Failed to update default model')
+    } else if (remote?.settings) {
+      const revision =
+        liveForm?.getSnapshot?.().revision ?? latestNamespaces.get('agent-default-model')?.revision
+      const res = await remote.settings.mutate('agent-default-model', ops, revision)
+      if (!res.ok) throw new Error(res.error.message)
+    } else {
+      throw new Error('Default model settings form is unavailable')
+    }
+    latestCatalogDefault = { provider, model }
+    if (!disposed) {
+      modelsBox.update(prev => ({
+        ...prev,
+        defaultModel: { provider, model },
+        defaultModelAvailable: true,
+      }))
+    }
     await getApsisClients().coreInfra?.refresh?.('core-infra')
     if (!disposed) {
       modelsBox.update(prev => ({ ...prev, auxiliarySlots: buildAuxiliarySlots() }))
+      if (modelsLoadRequested) {
+        await loadModels()
+      }
+    }
+  }
+
+  const setAuxiliarySlot = async (
+    _slot: 'auxiliary' | 'organizer' | 'judge',
+    route: ApsisModelRouteConfigLike,
+  ): Promise<void> => {
+    if (disposed) throw new Error('Settings adapter is disposed')
+    const normalizedRoute = {
+      provider: route.provider.trim(),
+      model: route.model.trim(),
+    }
+    const ops = [
+      { op: 'set' as const, path: ['auxiliaryModel'] as const, value: normalizedRoute },
+      { op: 'unset' as const, path: ['organizerModel'] as const },
+      { op: 'unset' as const, path: ['judgeModel'] as const },
+    ]
+    if (typeof coreInfraForm?.mutate === 'function') {
+      const accepted = await coreInfraForm.mutate(ops)
+      if (!accepted) throw new Error('Failed to update auxiliaryModel')
+    } else if (remote?.settings) {
+      const revision =
+        coreInfraForm?.getSnapshot?.().revision ?? latestNamespaces.get('apsis-core-infra')?.revision
+      const res = await remote.settings.mutate('apsis-core-infra', ops, revision)
+      if (!res.ok) throw new Error(res.error.message)
+    } else if (coreInfraForm) {
+      const accepted = await coreInfraForm.set('auxiliaryModel', normalizedRoute)
+      if (!accepted) throw new Error('Failed to update auxiliaryModel')
+    } else {
+      throw new Error('Core infra settings form is unavailable')
+    }
+    await getApsisClients().coreInfra?.refresh?.('core-infra')
+    if (!disposed) {
+      modelsBox.update(prev => ({ ...prev, auxiliarySlots: buildAuxiliarySlots() }))
+    }
+  }
+
+  const refreshCatalog = async (): Promise<SettingsCatalogRefreshResult> => {
+    if (disposed) throw new Error('Settings adapter is disposed')
+    const resp = await trackedFetch(APSIS_LLM_PI_CATALOG_REFRESH_ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force: true }),
+    })
+    if (disposed) {
+      return {
+        ok: false,
+        status: 'skipped',
+        changedProviders: [],
+        acceptedModels: 0,
+        rejectedModels: 0,
+      }
+    }
+    const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+    if (!resp.ok || !body) {
+      const errMsg =
+        typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`
+      throw new Error(errMsg)
+    }
+    const outcome = isRecord(body.outcome) ? body.outcome : {}
+    const rawStatus = outcome.status
+    const status: SettingsCatalogRefreshResult['status'] =
+      rawStatus === 'updated' ||
+      rawStatus === 'not-modified' ||
+      rawStatus === 'skipped' ||
+      rawStatus === 'error'
+        ? rawStatus
+        : body.ok === false
+          ? 'error'
+          : 'updated'
+    const changedProviders = Array.isArray(outcome.changedProviders)
+      ? outcome.changedProviders.filter((item): item is string => typeof item === 'string')
+      : []
+    const acceptedModels =
+      typeof outcome.acceptedModels === 'number' && Number.isFinite(outcome.acceptedModels)
+        ? outcome.acceptedModels
+        : 0
+    const rejectedModels =
+      typeof outcome.rejectedModels === 'number' && Number.isFinite(outcome.rejectedModels)
+        ? outcome.rejectedModels
+        : 0
+    const errorMsg =
+      typeof outcome.error === 'string'
+        ? outcome.error
+        : typeof body.error === 'string'
+          ? body.error
+          : undefined
+
+    if (!disposed) {
+      await loadModels()
+    }
+    return {
+      ok: body.ok !== false && status !== 'error',
+      status,
+      changedProviders,
+      acceptedModels,
+      rejectedModels,
+      ...(errorMsg ? { error: errorMsg } : {}),
+    }
+  }
+
+  const consumeEarlyAccountSnapForAttempt = (
+    attemptId: string | null,
+  ): AccountSnapshotLike | undefined => {
+    if (!attemptId) return undefined
+    const snap = earlyAccountSnapsByAttemptId.get(attemptId)
+    earlyAccountSnapsByAttemptId.delete(attemptId)
+    return snap
+  }
+
+  const startDeepSeekSignIn = async (): Promise<void> => {
+    if (disposed) throw new Error('Settings adapter is disposed')
+    const remoteAccount = remote?.account
+    if (!remoteAccount?.startSignIn) {
+      throw new Error('DeepSeek account sign-in is unavailable')
+    }
+    const isDesktop = isDesktopRuntimeForAccount()
+    // Close any prior attempt's popup cleanly before opening a fresh attempt-bound popup.
+    if (activeAccountAttempt) {
+      activeAccountAttempt.cancelled = true
+      closeAttemptPopup(activeAccountAttempt)
+      activeAccountAttempt = null
+    }
+    let attemptPopup: Window | null = null
+    if (!isDesktop && typeof window !== 'undefined' && typeof window.open === 'function') {
+      attemptPopup = window.open('about:blank', '_blank')
+      if (attemptPopup) {
+        try {
+          attemptPopup.opener = null
+        } catch {
+          // Ignore cross-origin opener restrictions
+        }
+      }
+    }
+
+    const mySeq = ++accountOpSeq
+    signedOutAtOpSeq = 0
+    const myAttempt: ActiveAccountSignInAttempt = {
+      seq: mySeq,
+      attemptId: null,
+      popup: attemptPopup,
+      popupNavigated: false,
+      cancelled: false,
+    }
+    activeAccountAttempt = myAttempt
+    modelsBox.update(prev => ({
+      ...prev,
+      deepSeekAccount: {
+        ...(prev.deepSeekAccount ?? DEFAULT_DEEPSEEK_ACCOUNT_STATE),
+        available: true,
+        phase: 'waiting',
+        authorizeUrl: null,
+        attemptId: null,
+        error: null,
+      },
+    }))
+
+    const transport =
+      typeof globalThis !== 'undefined'
+        ? (globalThis as { readonly __DSH_TRANSPORT__?: { readonly streamBaseUrl?: string } })
+            .__DSH_TRANSPORT__
+        : undefined
+    const origin =
+      isDesktop && transport?.streamBaseUrl
+        ? new URL(transport.streamBaseUrl).origin
+        : typeof window !== 'undefined'
+          ? window.location.origin
+          : 'http://127.0.0.1'
+
+    try {
+      const res = await remoteAccount.startSignIn(
+        buildAccountClientMetadata(),
+        origin,
+        isDesktop ? 'desktop' : 'web',
+      )
+      const returnedAttemptId = res.ok ? (res.value.attempt?.id ?? null) : null
+      if (disposed || myAttempt.cancelled || activeAccountAttempt !== myAttempt) {
+        // Only close THIS stale attempt's own popup — never touch a newer retry's popup.
+        closeAttemptPopup(myAttempt)
+        // P2-06: Upstream `deepseek-account` reuses an in-progress attempt when the user
+        // immediately retries. Never cancel `returnedAttemptId` if a newer active attempt
+        // has adopted it or is currently joining it in-flight.
+        const adoptedOrJoiningByNewAttempt =
+          !disposed &&
+          activeAccountAttempt !== null &&
+          !activeAccountAttempt.cancelled &&
+          (activeAccountAttempt.attemptId === null ||
+            (returnedAttemptId !== null && activeAccountAttempt.attemptId === returnedAttemptId))
+        if (returnedAttemptId && !adoptedOrJoiningByNewAttempt) {
+          void remoteAccount.cancelSignIn?.(returnedAttemptId).catch(() => {})
+        }
+        return
+      }
+      if (!res.ok) {
+        closeAttemptPopup(myAttempt)
+        activeAccountAttempt = null
+        const errMsg = res.error.message || 'Sign-in failed'
+        modelsBox.update(prev => ({
+          ...prev,
+          deepSeekAccount: {
+            ...(prev.deepSeekAccount ?? DEFAULT_DEEPSEEK_ACCOUNT_STATE),
+            available: true,
+            phase: 'failed',
+            error: errMsg,
+          },
+        }))
+        throw new Error(errMsg)
+      }
+      myAttempt.attemptId = returnedAttemptId
+      const bufferedEarly = consumeEarlyAccountSnapForAttempt(returnedAttemptId)
+      const rpcSnap: AccountSnapshotLike = {
+        ...latestAccountSnapshot,
+        view: res.value,
+        failed: false,
+        loginFailed: false,
+      }
+      // P2-06: If a higher-ranked or terminal SSE event for this attemptId (e.g. `failed`,
+      // `expired`, `credential-stored`, or `waiting-browser` with `authorizeUrl`) arrived before
+      // the `startSignIn` RPC resolved, replay it without regressing terminal state back to `waiting`.
+      if (bufferedEarly && accountSnapshotRank(bufferedEarly) > accountSnapshotRank(rpcSnap)) {
+        applyAccountSnapshot(bufferedEarly)
+      } else {
+        applyAccountSnapshot(rpcSnap)
+        if (
+          bufferedEarly &&
+          isTerminalAccountSnapshot(bufferedEarly) &&
+          !isTerminalAccountSnapshot(rpcSnap)
+        ) {
+          applyAccountSnapshot(bufferedEarly)
+        }
+      }
+    } catch (err) {
+      if (disposed || myAttempt.cancelled || activeAccountAttempt !== myAttempt) {
+        closeAttemptPopup(myAttempt)
+        return
+      }
+      closeAttemptPopup(myAttempt)
+      activeAccountAttempt = null
+      const errMsg = err instanceof Error ? err.message : String(err)
+      modelsBox.update(prev => ({
+        ...prev,
+        deepSeekAccount: {
+          ...(prev.deepSeekAccount ?? DEFAULT_DEEPSEEK_ACCOUNT_STATE),
+          available: true,
+          phase: 'failed',
+          error: errMsg,
+        },
+      }))
+      throw err
+    }
+  }
+
+  const cancelDeepSeekSignIn = async (): Promise<void> => {
+    accountOpSeq += 1
+    const attempt = activeAccountAttempt
+    const attemptId = attempt?.attemptId ?? modelsBox.get().deepSeekAccount?.attemptId ?? null
+    if (attempt) {
+      attempt.cancelled = true
+      closeAttemptPopup(attempt)
+    }
+    activeAccountAttempt = null
+    if (attemptId) earlyAccountSnapsByAttemptId.delete(attemptId)
+
+    let cancelReturnedView: AccountViewLike | undefined
+    if (attemptId && remote?.account?.cancelSignIn) {
+      const cancelRes = await remote.account.cancelSignIn(attemptId)
+      if (!cancelRes.ok) {
+        // P2-06: Respect cancel failure and re-sync from authoritative snapshot instead of faking idle.
+        const freshSnap = getAccountUiService()?.getSnapshot?.() ?? latestAccountSnapshot
+        if (!disposed) {
+          modelsBox.update(prev => ({
+            ...prev,
+            deepSeekAccount: buildDeepSeekAccountState(
+              freshSnap,
+              prev.catalogGroups,
+              prev.deepSeekAccount,
+            ),
+          }))
+        }
+        throw new Error(cancelRes.error.message || 'Failed to cancel sign-in')
+      }
+      if (isRecord(cancelRes.value) && typeof cancelRes.value.status === 'string') {
+        cancelReturnedView = cancelRes.value as AccountViewLike
+      }
+    }
+
+    if (!disposed) {
+      // P2-06: Upstream `cancelSignIn` returns the settled `AccountView` — if the sign-in
+      // was already `committing` and succeeded (`credential-stored`), reflect `signed-in` honestly!
+      if (cancelReturnedView?.status === 'credential-stored') {
+        applyAccountSnapshot({
+          ...latestAccountSnapshot,
+          view: cancelReturnedView,
+          failed: false,
+          loginFailed: false,
+        })
+        if (modelsLoadRequested) {
+          void loadModels()
+        }
+        return
+      }
+      if (cancelReturnedView) {
+        applyAccountSnapshot({
+          ...latestAccountSnapshot,
+          view: cancelReturnedView,
+          failed: false,
+          loginFailed: false,
+        })
+        return
+      }
+      modelsBox.update(prev => ({
+        ...prev,
+        deepSeekAccount: {
+          ...(prev.deepSeekAccount ?? DEFAULT_DEEPSEEK_ACCOUNT_STATE),
+          phase: prev.deepSeekAccount?.signedIn ? 'signed-in' : 'idle',
+          authorizeUrl: null,
+          attemptId: null,
+          error: null,
+        },
+      }))
+    }
+  }
+
+  const signOutDeepSeek = async (): Promise<void> => {
+    if (disposed) throw new Error('Settings adapter is disposed')
+    const remoteAccount = remote?.account
+    if (!remoteAccount?.signOut) {
+      throw new Error('DeepSeek account sign-out is unavailable')
+    }
+    if (activeAccountAttempt) {
+      activeAccountAttempt.cancelled = true
+      closeAttemptPopup(activeAccountAttempt)
+      activeAccountAttempt = null
+    }
+    earlyAccountSnapsByAttemptId.clear()
+    const myOp = ++accountOpSeq
+    const res = await remoteAccount.signOut(buildAccountClientMetadata())
+    if (!res.ok) {
+      throw new Error(res.error.message || 'Sign-out failed')
+    }
+    if (myOp === accountOpSeq) {
+      signedOutAtOpSeq = myOp
+    }
+    latestAccountSnapshot = {
+      ...latestAccountSnapshot,
+      view: { status: 'signed-out', attempt: null },
+      details: undefined,
+    }
+    if (!disposed) {
+      modelsBox.update(prev => ({
+        ...prev,
+        deepSeekAccount: buildDeepSeekAccountState(latestAccountSnapshot, [], prev.deepSeekAccount),
+      }))
+      await loadModels()
     }
   }
 
@@ -1799,7 +2873,7 @@ export function createLiveSettingsAdapter(
         cleanups.push(
           remote.$on(eventName, () => {
             if (disposed || modelsBox.get().status === 'idle') return
-            if (modelsBox.get().status === 'loading') {
+            if (modelsLoadInFlight) {
               pendingModelsReload = true
             } else {
               void loadModels()
@@ -1821,8 +2895,15 @@ export function createLiveSettingsAdapter(
             const nextId = connection.generation?.getSnapshot?.()?.id
             if (nextId === lastConnectionGenId) return
             lastConnectionGenId = nextId
+            // P2-08 (Round 4/5): DSH settings revision counters reset to 0 on host restart.
+            // Purge mutated caches & increment epoch, then publish `connectionGeneration`
+            // atomically WITH the reloaded `providers` inside `loadModels()` (discarding any
+            // in-flight pre-restart `loadModels()` whose captured `loadEpoch` no longer matches).
+            lastMutatedRevisions.clear()
+            lastMutatedNamespaces.clear()
+            connectionGenEpoch += 1
             if (nextId !== undefined && modelsLoadRequested) {
-              if (modelsBox.get().status === 'loading') {
+              if (modelsLoadInFlight) {
                 pendingModelsReload = true
               } else {
                 void loadModels()
@@ -1837,7 +2918,7 @@ export function createLiveSettingsAdapter(
       !hasLoadedCatalogFromSession &&
       Boolean(remote?.llm && remote?.settings && typeof remote?.session?.modelCatalog === 'function')
     if (modelsLoadRequested && (needsInitialRemoteLoad || needsSessionCatalogLoad)) {
-      if (modelsBox.get().status === 'loading') {
+      if (modelsLoadInFlight) {
         pendingModelsReload = true
       } else {
         void loadModels()
@@ -2249,6 +3330,12 @@ export function createLiveSettingsAdapter(
     bindClientStore('agentProfile', clients.agentProfile, syncAgentProfile)
     rebindBrowserTopic()
     rebindRemoteModelEvents()
+    if (!latestAccountSnapshot) {
+      const freshSnap = getAccountUiService()?.getSnapshot?.()
+      if (freshSnap) {
+        applyAccountSnapshot(freshSnap)
+      }
+    }
   }
 
   rebindApsisClients()
@@ -2636,7 +3723,12 @@ export function createLiveSettingsAdapter(
       setApiKey,
       unsetApiKey,
       discoverModels,
+      setDefaultModel,
       setAuxiliarySlot,
+      refreshCatalog,
+      startDeepSeekSignIn,
+      cancelDeepSeekSignIn,
+      signOutDeepSeek,
     },
 
     web: {
@@ -3606,12 +4698,13 @@ export function createMockSettingsAdapter(
   const mockProviders: SettingsProviderRow[] = [
     {
       provider: 'deepseek-official',
-      displayName: 'DeepSeek Official',
+      displayName: 'DeepSeek',
       settingsNs: 'llm-deepseek',
       settingsPath: [],
       active: true,
       configured: true,
       removable: false,
+      declared: false,
       defaultBaseURL: 'https://api.deepseek.com',
       baseURL: 'https://api.deepseek.com',
       apiKeyEnv: 'DEEPSEEK_API_KEY',
@@ -3634,6 +4727,7 @@ export function createMockSettingsAdapter(
       active: true,
       configured: true,
       removable: false,
+      declared: false,
       defaultBaseURL: 'https://api.openai.com/v1',
       baseURL: 'https://api.openai.com/v1',
       api: 'openai-responses',
@@ -3657,6 +4751,7 @@ export function createMockSettingsAdapter(
       active: false,
       configured: false,
       removable: false,
+      declared: false,
       defaultBaseURL: 'https://api.anthropic.com',
       api: 'anthropic-messages',
       derivedKeyRef: 'ANTHROPIC_API_KEY',
@@ -3672,6 +4767,7 @@ export function createMockSettingsAdapter(
       active: true,
       configured: true,
       removable: false,
+      declared: false,
       defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta',
       api: 'google-generative-ai',
       apiKeyEnv: 'GEMINI_API_KEY',
@@ -3695,8 +4791,31 @@ export function createMockSettingsAdapter(
     credentialError: null,
     providers: isLoading ? [] : mockProviders,
     catalogGroups: isLoading ? [] : mockCatalogGroups,
+    defaultModel: { provider: 'deepseek-official', model: 'deepseek-chat' },
+    defaultModelWritable: true,
+    defaultModelAvailable: true,
+    deepSeekAccount: {
+      available: true,
+      signedIn: false,
+      phase: 'idle',
+      authorizeUrl: null,
+      attemptId: null,
+      profileName: null,
+      profileContact: null,
+      error: null,
+    },
+    catalogRefreshAvailable: true,
     auxiliarySlots: {
       writable: true,
+      auxiliary: {
+        slotId: 'auxiliary',
+        configured: { provider: 'deepseek-official', model: 'deepseek-chat' },
+        effective: {
+          provider: 'deepseek-official',
+          model: 'deepseek-chat',
+          source: 'configured',
+        },
+      },
       organizer: {
         slotId: 'organizer',
         configured: { provider: 'deepseek-official', model: 'deepseek-chat' },
@@ -3708,11 +4827,11 @@ export function createMockSettingsAdapter(
       },
       judge: {
         slotId: 'judge',
-        configured: null,
+        configured: { provider: 'deepseek-official', model: 'deepseek-chat' },
         effective: {
           provider: 'deepseek-official',
           model: 'deepseek-chat',
-          source: 'default_fallback',
+          source: 'configured',
         },
       },
     },
@@ -3987,6 +5106,7 @@ export function createMockSettingsAdapter(
     },
     modelSlots: {
       revision: 2,
+      auxiliary: modelsBox.get().auxiliarySlots.auxiliary,
       organizer: modelsBox.get().auxiliarySlots.organizer,
       judge: modelsBox.get().auxiliarySlots.judge,
     },
@@ -4413,20 +5533,51 @@ export function createMockSettingsAdapter(
         if (existing && existing.editable === false) {
           throw new Error(`Provider "${providerId}" is runtime-only and cannot be edited`)
         }
+        const targetNs = existing?.settingsNs ?? 'llm-pi-ai'
+        const currentNsRev = Math.max(
+          0,
+          ...modelsBox
+            .get()
+            .providers.filter(p => p.settingsNs === targetNs)
+            .map(p => p.revision ?? 1),
+        )
+        const nextNsRev = currentNsRev + 1
         modelsBox.update(prev => ({
           ...prev,
-          providers: prev.providers.map(p =>
-            p.provider === providerId
-              ? {
-                  ...p,
-                  configured: true,
-                  ...(patch.baseURL !== undefined ? { baseURL: patch.baseURL } : {}),
-                  ...(patch.api !== undefined ? { api: patch.api } : {}),
-                  ...(patch.apiKeyEnv !== undefined ? { apiKeyEnv: patch.apiKeyEnv } : {}),
-                  ...(patch.models !== undefined ? { models: patch.models } : {}),
-                }
-              : p,
-          ),
+          lastMutatedRevisions: { ...(prev.lastMutatedRevisions ?? {}), [targetNs]: nextNsRev },
+          providers: prev.providers.map(p => {
+            if (p.provider !== providerId) {
+              return p.settingsNs === targetNs ? { ...p, revision: nextNsRev } : p
+            }
+            const clearKeyEnv =
+              patch.clearApiKeyEnv === true ||
+              (patch.allowUnauthenticated === true && patch.apiKeyEnv === undefined)
+            const nextSelectionMode =
+              patch.modelSelectionMode ??
+              ((patch.models !== undefined || Object.keys(patch).length === 0) &&
+              p.declared === false &&
+              p.settingsNs === 'llm-pi-ai'
+                ? 'curated'
+                : p.modelSelectionMode)
+            return {
+              ...p,
+              configured: true,
+              ...(patch.baseURL !== undefined ? { baseURL: patch.baseURL } : {}),
+              ...(patch.api !== undefined ? { api: patch.api } : {}),
+              ...(clearKeyEnv
+                ? { apiKeyEnv: undefined }
+                : patch.apiKeyEnv !== undefined
+                  ? { apiKeyEnv: patch.apiKeyEnv }
+                  : {}),
+              ...(patch.allowUnauthenticated !== undefined
+                ? { allowUnauthenticated: patch.allowUnauthenticated }
+                : {}),
+              ...(nextSelectionMode !== undefined ? { modelSelectionMode: nextSelectionMode } : {}),
+              ...(patch.models !== undefined ? { models: patch.models } : {}),
+              ...(Object.keys(patch).length === 0 ? { active: true } : {}),
+              revision: nextNsRev,
+            }
+          }),
         }))
       },
       async addCustomProvider(providerId, config) {
@@ -4447,14 +5598,19 @@ export function createMockSettingsAdapter(
           active: true,
           configured: true,
           removable: true,
+          declared: true,
           editable: true,
           baseURL: config.baseURL,
           api: config.api || 'openai-completions',
           ...(explicitKeyEnv ? { apiKeyEnv: explicitKeyEnv } : {}),
+          ...(config.allowUnauthenticated !== undefined
+            ? { allowUnauthenticated: config.allowUnauthenticated }
+            : {}),
           derivedKeyRef: explicitKeyEnv || deriveProviderKeyRef(id),
           keyConfigured: false,
           keyWritable: true,
           models: config.models ?? [],
+          revision: 1,
         }
         modelsBox.update(prev => ({
           ...prev,
@@ -4462,10 +5618,33 @@ export function createMockSettingsAdapter(
         }))
       },
       async removeProviderConfig(providerId) {
-        modelsBox.update(prev => ({
-          ...prev,
-          providers: prev.providers.filter(p => p.provider !== providerId),
-        }))
+        modelsBox.update(prev => {
+          const target = prev.providers.find(p => p.provider === providerId)
+          if (target && target.declared === false) {
+            return {
+              ...prev,
+              providers: prev.providers.map(p =>
+                p.provider === providerId
+                  ? {
+                      ...p,
+                      active: false,
+                      configured: false,
+                      removable: false,
+                      baseURL: undefined,
+                      apiKeyEnv: undefined,
+                      allowUnauthenticated: undefined,
+                      models: [],
+                      revision: (p.revision ?? 1) + 1,
+                    }
+                  : p,
+              ),
+            }
+          }
+          return {
+            ...prev,
+            providers: prev.providers.filter(p => p.provider !== providerId),
+          }
+        })
       },
       async setApiKey(ref, value, providerId) {
         const masked = value.length > 4 ? `••••${value.slice(-4)}` : '••••'
@@ -4485,6 +5664,7 @@ export function createMockSettingsAdapter(
                   keyMasked: masked,
                   active: true,
                   configured: true,
+                  revision: (p.revision ?? 1) + 1,
                 }
               : p
           }),
@@ -4495,7 +5675,13 @@ export function createMockSettingsAdapter(
           ...prev,
           providers: prev.providers.map(p =>
             (p.apiKeyEnv ?? p.derivedKeyRef) === ref
-              ? { ...p, keyConfigured: false, keySource: undefined, keyMasked: undefined }
+              ? {
+                  ...p,
+                  keyConfigured: false,
+                  keySource: undefined,
+                  keyMasked: undefined,
+                  revision: (p.revision ?? 1) + 1,
+                }
               : p,
           ),
         }))
@@ -4506,20 +5692,109 @@ export function createMockSettingsAdapter(
           { id: `${req.provider}-fast`, name: `${req.provider} Fast`, contextWindow: 128000 },
         ]
       },
-      async setAuxiliarySlot(slot, route) {
-        const hasRoute = Boolean(route.provider.trim() && route.model.trim())
-        const nextView: ApsisModelSlotViewLike = {
-          slotId: slot,
-          configured: hasRoute ? { provider: route.provider.trim(), model: route.model.trim() } : null,
-          effective: hasRoute
-            ? { provider: route.provider.trim(), model: route.model.trim(), source: 'configured' }
-            : { provider: 'deepseek-official', model: 'deepseek-chat', source: 'default_fallback' },
+      async setDefaultModel(route) {
+        const provider = route.provider.trim()
+        const model = route.model.trim()
+        if (!provider || !model) {
+          throw new Error('Default model provider and model are required')
         }
+        modelsBox.update(prev => ({
+          ...prev,
+          defaultModel: { provider, model },
+          auxiliarySlots: {
+            ...prev.auxiliarySlots,
+            auxiliary: prev.auxiliarySlots.auxiliary.configured
+              ? prev.auxiliarySlots.auxiliary
+              : {
+                  ...prev.auxiliarySlots.auxiliary,
+                  effective: { provider, model, source: 'default_fallback' },
+                },
+            organizer: prev.auxiliarySlots.organizer.configured
+              ? prev.auxiliarySlots.organizer
+              : {
+                  ...prev.auxiliarySlots.organizer,
+                  effective: { provider, model, source: 'default_fallback' },
+                },
+            judge: prev.auxiliarySlots.judge.configured
+              ? prev.auxiliarySlots.judge
+              : {
+                  ...prev.auxiliarySlots.judge,
+                  effective: { provider, model, source: 'default_fallback' },
+                },
+          },
+        }))
+      },
+      async setAuxiliarySlot(_slot, route) {
+        const hasRoute = Boolean(route.provider.trim() && route.model.trim())
+        const configured = hasRoute
+          ? { provider: route.provider.trim(), model: route.model.trim() }
+          : null
+        const fallback = modelsBox.get().defaultModel ?? {
+          provider: 'deepseek-official',
+          model: 'deepseek-chat',
+        }
+        const effective = hasRoute
+          ? { provider: route.provider.trim(), model: route.model.trim(), source: 'configured' as const }
+          : { provider: fallback.provider, model: fallback.model, source: 'default_fallback' as const }
         modelsBox.update(prev => ({
           ...prev,
           auxiliarySlots: {
             ...prev.auxiliarySlots,
-            [slot]: nextView,
+            auxiliary: { slotId: 'auxiliary', configured, effective },
+            organizer: { slotId: 'organizer', configured, effective },
+            judge: { slotId: 'judge', configured, effective },
+          },
+        }))
+      },
+      async refreshCatalog() {
+        return {
+          ok: true,
+          status: 'not-modified',
+          changedProviders: [],
+          acceptedModels: 0,
+          rejectedModels: 0,
+        }
+      },
+      async startDeepSeekSignIn() {
+        modelsBox.update(prev => ({
+          ...prev,
+          deepSeekAccount: {
+            available: true,
+            signedIn: true,
+            phase: 'signed-in',
+            authorizeUrl: null,
+            attemptId: null,
+            profileName: 'DeepSeek User',
+            profileContact: 'u***@example.com',
+            error: null,
+          },
+        }))
+      },
+      async cancelDeepSeekSignIn() {
+        modelsBox.update(prev => ({
+          ...prev,
+          deepSeekAccount: {
+            ...(prev.deepSeekAccount ?? DEFAULT_DEEPSEEK_ACCOUNT_STATE),
+            available: true,
+            phase: prev.deepSeekAccount?.signedIn ? 'signed-in' : 'idle',
+            authorizeUrl: null,
+            attemptId: null,
+            error: null,
+          },
+        }))
+      },
+      async signOutDeepSeek() {
+        modelsBox.update(prev => ({
+          ...prev,
+          deepSeekAccount: {
+            available: true,
+            signedIn: false,
+            phase: 'idle',
+            authorizeUrl: null,
+            attemptId: null,
+            profileName: null,
+            profileContact: null,
+            error: null,
           },
         }))
       },

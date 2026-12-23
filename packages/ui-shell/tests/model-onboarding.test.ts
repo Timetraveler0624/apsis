@@ -1,6 +1,13 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import {
+  assertServiceable,
+  Config as LlmPiConfig,
+  discoverModels as llmPiDiscoverModels,
+  PiCatalogRegistry,
+  resolveProfiles,
+} from '../../llm-pi/src/index.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { ApsisLeftRail } from '../src/client/navigation/index.js'
 import {
@@ -12,8 +19,14 @@ import {
   pickPreferredCatalogModel,
   QUICK_MODEL_PROVIDERS,
   type OnboardingAccountSnapshotLike,
+  type QuickModelProviderId,
 } from '../src/client/onboarding/index.js'
 import { ApsisModelEffortPicker } from '../src/client/prism/ApsisModelEffortPicker.js'
+import {
+  createAppearanceStore,
+  createLiveSettingsAdapter,
+  type LiveSettingsContextLike,
+} from '../src/client/settings/index.js'
 import type {
   ApsisSettingsAdapter,
   SettingsModelCatalogGroup,
@@ -53,6 +66,7 @@ function makeModelsState(overrides: Partial<SettingsModelsState> = {}): Settings
     catalogGroups: [],
     auxiliarySlots: {
       writable: true,
+      auxiliary: { slotId: 'auxiliary', configured: null, effective: null },
       organizer: { slotId: 'organizer', configured: null, effective: null },
       judge: { slotId: 'judge', configured: null, effective: null },
     },
@@ -571,5 +585,331 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
     expect(c3.store.getSnapshot().accountPhase).toBe('idle')
     expect(cancelSignIn).toHaveBeenCalledWith('late-att')
     c3.dispose()
+  })
+
+  it('(#119 P1-01) end-to-end onboarding with real LiveSettingsAdapter + real llm-pi Config()/assertServiceable()/resolveProfiles() activates 1 preferred model for OpenAI, Anthropic, Google, and OpenRouter', async () => {
+    const registry = new PiCatalogRegistry()
+    const targetProviders: readonly QuickModelProviderId[] = [
+      'openai',
+      'anthropic',
+      'google',
+      'openrouter',
+    ]
+
+    for (const providerId of targetProviders) {
+      let revision = 1
+      let rawPiProviders: Record<string, Record<string, unknown>> = {}
+      const storedCredentials = new Map<string, string>()
+
+      const applyOps = (
+        ops: readonly { readonly op: 'set' | 'unset'; readonly path: readonly string[]; readonly value?: unknown }[],
+      ) => {
+        const nextRoot: Record<string, unknown> = { providers: structuredClone(rawPiProviders) }
+        for (const op of ops) {
+          if (op.path.length === 0) continue
+          let cursor: Record<string, unknown> = nextRoot
+          for (let i = 0; i < op.path.length - 1; i += 1) {
+            const seg = op.path[i]!
+            if (!cursor[seg] || typeof cursor[seg] !== 'object' || Array.isArray(cursor[seg])) {
+              cursor[seg] = {}
+            }
+            cursor = cursor[seg] as Record<string, unknown>
+          }
+          const leaf = op.path[op.path.length - 1]!
+          if (op.op === 'set') {
+            cursor[leaf] = structuredClone(op.value)
+          } else {
+            delete cursor[leaf]
+          }
+        }
+        const candidateProviders = nextRoot.providers as Record<string, Record<string, unknown>>
+        // Validate through real llm-pi Config() + assertServiceable() on EVERY mutation!
+        const parsed = LlmPiConfig({ providers: candidateProviders as never })
+        assertServiceable(
+          { providers: parsed.providers.get() },
+          { providers: rawPiProviders as never },
+          registry,
+        )
+        rawPiProviders = candidateProviders
+        revision += 1
+      }
+
+      const computeCatalogGroups = () => {
+        const parsed = LlmPiConfig({ providers: rawPiProviders as never })
+        const profiles = resolveProfiles(parsed.providers.get(), 'strict', registry)
+        const groups: Array<{
+          readonly id: string
+          readonly name: string
+          readonly models: readonly { readonly id: string; readonly name: string }[]
+        }> = []
+        for (const [id, profile] of profiles) {
+          const ref = profile.apiKeyEnv ? String(profile.apiKeyEnv) : undefined
+          if (ref && !storedCredentials.has(ref)) continue
+          const models = profile.piProvider?.getModels() ?? []
+          if (models.length === 0) continue
+          groups.push({
+            id,
+            name: profile.displayName,
+            models: models.map(m => ({ id: m.id, name: m.name })),
+          })
+        }
+        return groups
+      }
+
+      const ctx: LiveSettingsContextLike = {
+        remote: {
+          $host: { isLoopback: true },
+          llm: {
+            listProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: Object.keys(rawPiProviders).map(id => ({ id, name: id })),
+            })),
+            listConfigurableProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                {
+                  provider: providerId,
+                  displayName: providerId,
+                  settingsNs: 'llm-pi-ai',
+                  settingsPath: ['providers', providerId],
+                  declared: false,
+                },
+              ],
+            })),
+            discoverModels: vi.fn(async (_ns, req) => {
+              const discovered = await llmPiDiscoverModels(req as never, undefined, registry)
+              return {
+                ok: true as const,
+                value: discovered.map(item => ({
+                  id: item.id,
+                  name: item.name,
+                  ...(item.contextWindow !== undefined ? { contextWindow: item.contextWindow } : {}),
+                  ...(item.maxTokens !== undefined ? { maxTokens: item.maxTokens } : {}),
+                })),
+              }
+            }),
+          },
+          session: {
+            modelCatalog: vi.fn(async () => ({
+              ok: true as const,
+              value: { default: null, groups: computeCatalogGroups() },
+            })),
+          },
+          credentials: {
+            describe: vi.fn(async refs => {
+              const out: Record<string, { configured: boolean; source?: string; writable: boolean }> = {}
+              for (const ref of refs) {
+                const has = storedCredentials.has(ref)
+                out[ref] = { configured: has, ...(has ? { source: 'file' } : {}), writable: true }
+              }
+              return { ok: true as const, value: out }
+            }),
+            set: vi.fn(async (ref, value) => {
+              storedCredentials.set(ref, value)
+              return { ok: true as const, value: undefined }
+            }),
+            unset: vi.fn(async ref => {
+              storedCredentials.delete(ref)
+              return { ok: true as const, value: undefined }
+            }),
+          },
+          settings: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                writable: true,
+                hasDocument: true,
+                namespaces: [
+                  {
+                    ns: 'llm-pi-ai',
+                    revision,
+                    value: { providers: structuredClone(rawPiProviders) },
+                    user: { providers: structuredClone(rawPiProviders) },
+                    base: {},
+                  },
+                ],
+              },
+            })),
+            mutate: vi.fn(async (_ns, ops) => {
+              applyOps(ops)
+              return {
+                ok: true as const,
+                value: {
+                  ns: 'llm-pi-ai',
+                  revision,
+                  value: { providers: structuredClone(rawPiProviders) },
+                  user: { providers: structuredClone(rawPiProviders) },
+                  base: {},
+                },
+              }
+            }),
+          },
+        },
+      }
+
+      const liveAdapter = createLiveSettingsAdapter({
+        ctx,
+        appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+      })
+      const selectMock = vi.fn(async () => ({ ok: true }))
+      const controller = createApsisOnboardingController({
+        modelsAdapter: liveAdapter.models,
+        getActiveSessionId: () => 's_onboard_1',
+        getModelDirectory: () => ({
+          store: createMutableStore({ current: null, groups: [], status: 'ready' }),
+          load: vi.fn(async () => {}),
+          select: selectMock,
+        }),
+        pollCatalogDelayMs: 0,
+      })
+
+      const res = await controller.configureApiKey(providerId, `sk-test-${providerId}`)
+      expect(res, `onboarding failed for ${providerId}`).toEqual({ ok: true })
+
+      // Must have entered curated mode with strictly 1 selected preferred model (never 0, never 400+)
+      const savedProfile = rawPiProviders[providerId]
+      expect(savedProfile?.modelSelectionMode).toBe('curated')
+      const savedModels = savedProfile?.models as readonly { readonly id: string }[]
+      expect(savedModels).toHaveLength(1)
+      expect(selectMock).toHaveBeenCalledWith({ provider: providerId, model: savedModels[0]!.id })
+      expect(controller.store.getSnapshot().needsModel).toBe(false)
+
+      controller.dispose()
+      liveAdapter.dispose()
+    }
+  })
+
+  it('(#128 P2-01) onboarding preserves existing custom relay baseURL & api during discovery and stays incomplete if relay has no models', async () => {
+    const discoverReqs: Array<{ provider: string; baseURL?: string; api?: string }> = []
+    let relayCandidates: readonly { readonly id: string; readonly name?: string }[] = [
+      { id: 'relay-only-model', name: 'Relay Only Model' },
+    ]
+    const fake = createFakeModelsAdapter(
+      makeModelsState({
+        providers: [
+          makeProviderRow({
+            provider: 'openai',
+            configured: true,
+            baseURL: 'https://custom-relay.example.com/v1',
+            api: 'openai-completions',
+            derivedKeyRef: 'OPENAI_API_KEY',
+            modelSelectionMode: 'curated',
+            models: [],
+          }),
+        ],
+        catalogGroups: [],
+      }),
+    )
+    fake.spies.setApiKey.mockImplementation(async () => {})
+    fake.spies.discoverModels.mockImplementation(async (_ns, req) => {
+      discoverReqs.push({ provider: req.provider, baseURL: req.baseURL, api: req.api })
+      return relayCandidates
+    })
+    fake.spies.saveProviderConfig.mockImplementation(async (_id, patch) => {
+      const models = (patch.models ?? []).map(m => ({ id: m.id, name: m.name ?? m.id }))
+      fake.store.set(
+        makeModelsState({
+          providers: fake.store.getSnapshot().providers,
+          catalogGroups: models.length > 0 ? [{ id: 'openai', name: 'OpenAI', models }] : [],
+        }),
+      )
+    })
+
+    const selectMock = vi.fn(async () => ({ ok: true }))
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      getActiveSessionId: () => 's_relay_1',
+      getModelDirectory: () => ({
+        store: createMutableStore({ current: null, groups: [], status: 'ready' }),
+        load: vi.fn(async () => {}),
+        select: selectMock,
+      }),
+      pollCatalogDelayMs: 0,
+    })
+
+    // 1. Relay returns `relay-only-model` -> onboarding probes relay baseURL/api and activates `relay-only-model`
+    const okRes = await controller.configureApiKey('openai', 'sk-relay-1')
+    expect(okRes).toEqual({ ok: true })
+    expect(discoverReqs[0]).toEqual({
+      provider: 'openai',
+      baseURL: 'https://custom-relay.example.com/v1',
+      api: 'openai-completions',
+    })
+    expect(selectMock).toHaveBeenCalledWith({ provider: 'openai', model: 'relay-only-model' })
+
+    // 2. Relay returns 0 models -> onboarding MUST stay incomplete (`no-models`, `needsModel: true`)
+    relayCandidates = []
+    fake.store.set(
+      makeModelsState({
+        providers: [
+          makeProviderRow({
+            provider: 'openai',
+            configured: true,
+            baseURL: 'https://empty-relay.example.com/v1',
+            api: 'openai-completions',
+            derivedKeyRef: 'OPENAI_API_KEY',
+            modelSelectionMode: 'curated',
+            models: [],
+          }),
+        ],
+        catalogGroups: [],
+      }),
+    )
+    const emptyRes = await controller.configureApiKey('openai', 'sk-relay-2')
+    expect(emptyRes).toEqual({ ok: false, errorCode: 'no-models' })
+    expect(controller.store.getSnapshot().needsModel).toBe(true)
+
+    // 3. P2-01 (Round 4): If another window changes relay baseURL from A -> B while discovery for A
+    //    is in flight, onboarding MUST NOT write A's model into B!
+    let resolveInFlightDiscover!: (models: readonly { readonly id: string }[]) => void
+    fake.store.set(
+      makeModelsState({
+        providers: [
+          makeProviderRow({
+            provider: 'openai',
+            configured: true,
+            baseURL: 'https://relay-a.example.com/v1',
+            api: 'openai-completions',
+            derivedKeyRef: 'OPENAI_API_KEY',
+            modelSelectionMode: 'curated',
+            models: [],
+          }),
+        ],
+        catalogGroups: [],
+      }),
+    )
+    fake.spies.discoverModels.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          resolveInFlightDiscover = resolve
+        }),
+    )
+    const savesBeforeRace = fake.spies.saveProviderConfig.mock.calls.length
+    const racePromise = controller.configureApiKey('openai', 'sk-relay-race')
+    await Promise.resolve()
+    await Promise.resolve()
+    // External window switches endpoint to relay-b before relay-a discovery returns
+    fake.store.set(
+      makeModelsState({
+        providers: [
+          makeProviderRow({
+            provider: 'openai',
+            configured: true,
+            baseURL: 'https://relay-b.example.com/v1',
+            api: 'openai-completions',
+            derivedKeyRef: 'OPENAI_API_KEY',
+            modelSelectionMode: 'curated',
+            models: [],
+          }),
+        ],
+        catalogGroups: [],
+      }),
+    )
+    resolveInFlightDiscover([{ id: 'model-only-on-relay-a' }])
+    const raceRes = await racePromise
+    expect(raceRes).toEqual({ ok: false, errorCode: 'no-models' })
+    expect(fake.spies.saveProviderConfig.mock.calls.length).toBe(savesBeforeRace)
+
+    controller.dispose()
   })
 })

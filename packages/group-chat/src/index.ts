@@ -8762,14 +8762,28 @@ export function apply(ctx: Context, config: Config = {}): void {
       return reconcilePersistedIndexAfterUnmount
     })
   })
+  const readDefaultModelSignature = (): string => {
+    const svc = getDefaultModelSvc()
+    if (!svc) return ''
+    try {
+      const sel = svc.currentSelection()
+      return `${sel.provider ?? ''}::${sel.model ?? ''}::${sel.reasoningEffort ?? ''}`
+    } catch {
+      return ''
+    }
+  }
+  let lastDefaultModelSig = readDefaultModelSignature()
+
   ctx.inject(['agentDefaultModel' as never], child => {
     child.effect(() => {
+      lastDefaultModelSig = readDefaultModelSignature()
       failedModelProbeRoutes.clear()
       reprobeRoomsUsingGlobalFallbackModel()
       emitChange()
       return () => {
         queueMicrotask(() => {
           if (disposed) return
+          lastDefaultModelSig = readDefaultModelSignature()
           failedModelProbeRoutes.clear()
           reprobeRoomsUsingGlobalFallbackModel()
           emitChange()
@@ -8780,10 +8794,27 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   // Refresh snapshot & re-probe rooms inheriting global default model when volatile settings change
   ctx.on('loader/volatile-update' as never, () => {
+    lastDefaultModelSig = readDefaultModelSignature()
     failedModelProbeRoutes.clear()
     reprobeRoomsUsingGlobalFallbackModel()
     emitChange()
   })
+
+  // Cross-fiber live sync for `agent-default-model`: `loader/volatile-update` only fires on the
+  // owning fiber, whereas root `app-boot/config-reload` fires after any config mutation settles.
+  ctx.on(
+    'app-boot/config-reload' as never,
+    () => {
+      if (disposed) return
+      const nextSig = readDefaultModelSignature()
+      if (nextSig === lastDefaultModelSig) return
+      lastDefaultModelSig = nextSig
+      failedModelProbeRoutes.clear()
+      reprobeRoomsUsingGlobalFallbackModel()
+      emitChange()
+    },
+    { global: true },
+  )
 
   ctx.on('session/created', session => {
     const sid = normalizeSessionId(session)

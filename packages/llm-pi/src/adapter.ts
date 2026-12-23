@@ -324,11 +324,30 @@ export class PiAiAdapter extends LlmAdapter {
       const snapshot = this.current()
       const profile = this.profileOf(snapshot, provider)
       this.config.assertRouteAuthorized?.(provider, profile)
+      let apiKey: string | undefined
       try {
-        await this.config.resolveApiKey(provider, profile)
+        apiKey = await this.config.resolveApiKey(provider, profile)
       } catch (error) {
         if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') return []
         throw error
+      }
+      // P2-04: When no explicit `apiKeyEnv` resolved and the route is not an explicit keyless
+      // endpoint, confirm via pi-ai's native `checkAuth()` that credentials (env var, stored
+      // record, OAuth grant, or cloud ADC) actually exist before exposing models to chat/onboarding.
+      const isExplicitKeyless =
+        profile.allowUnauthenticated === true &&
+        (profile.isCustomProvider || profile.usesCustomNonOfficialOrigin)
+      if (apiKey === undefined && !isExplicitKeyless) {
+        const piProvider = profile.piProvider
+        const isExternallyGatedOAuth =
+          provider === 'google-ai-ultra' &&
+          piProvider !== undefined &&
+          piProvider.auth.oauth !== undefined &&
+          piProvider.auth.apiKey === undefined
+        if (!isExternallyGatedOAuth) {
+          const authCheck = await snapshot.models.checkAuth(provider)
+          if (authCheck === undefined) return []
+        }
       }
       return snapshot.models.getModels(provider).map(model => ({
         provider,

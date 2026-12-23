@@ -11,10 +11,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import CoreInfraPlugin, {
   APSIS_MULTIPLEX_SNAPSHOT_PATH,
   APSIS_MULTIPLEX_STREAM_PATH,
+  APSIS_SESSION_TITLE_PROVIDER_ID,
   AuxiliaryModelGateway,
   AuxiliaryModelUnconfiguredError,
   BackgroundTaskScheduler,
   BackgroundUsageLedger,
+  buildApsisSessionTitleProvider,
   computeRecordTotalTokens,
   createApsisActionHandler,
   createApsisSnapshotHandler,
@@ -25,6 +27,7 @@ import CoreInfraPlugin, {
   mountCoreInfraWebRoutes,
   normalizeDisjointTokenUsage,
   PreemptedByForegroundError,
+  registerApsisSessionTitleProvider,
   StaleGenerationError,
   TaskCancelledError,
   validateApsisExternalPath,
@@ -1261,6 +1264,288 @@ describe('Phase 3 Review Batch 1: Budget Isolation (§5-②), Reasoning Token Ac
     } finally {
       releaseFirst()
       await scheduler.dispose()
+    }
+  })
+})
+
+describe('UX-7.4: Unified auxiliaryModel, Cross-Fiber agent-default-model Sync & Session Title Provider', () => {
+  it('unifies auxiliaryModel with smooth legacy fallback and recomputes default fallback on cross-fiber app-boot/config-reload', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-ux74-slots-'))
+    const ctx = new Context()
+    let defaultRoute: { provider: string; model: string } = {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+    }
+    let auxCfg: { provider: string; model: string } = { provider: '', model: '' }
+    let legacyOrgCfg: { provider: string; model: string } = {
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+    }
+    let legacyJudgeCfg: { provider: string; model: string } = { provider: '', model: '' }
+
+    try {
+      ctx.provide('agentDefaultModel' as never, {
+        currentSelection: () => defaultRoute,
+      })
+
+      const fork = ctx.plugin(childCtx => {
+        CoreInfraPlugin.apply(childCtx, {
+          version: '0.1.0-ux74',
+          storageDir: dir,
+          auxiliaryModel: { get: () => auxCfg } as never,
+          organizerModel: { get: () => legacyOrgCfg } as never,
+          judgeModel: { get: () => legacyJudgeCfg } as never,
+        })
+      })
+
+      await sleep(30)
+
+      // 1. Legacy fallback when auxiliaryModel is unset: reads organizerModel cleanly
+      const snap1 = ctx.apsisCoreInfra.getSnapshot()
+      expect(snap1.modelSlots.auxiliary?.configured).toEqual({
+        provider: 'google',
+        model: 'gemini-2.5-flash',
+      })
+      expect(snap1.modelSlots.organizer.configured).toEqual({
+        provider: 'google',
+        model: 'gemini-2.5-flash',
+      })
+      expect(snap1.modelSlots.judge.configured).toEqual({
+        provider: 'google',
+        model: 'gemini-2.5-flash',
+      })
+
+      // 2. Explicit auxiliaryModel takes precedence over legacy organizer/judge keys
+      auxCfg = { provider: 'openai', model: 'gpt-4.1-mini' }
+      ;(ctx as unknown as { emit(event: string): void }).emit('loader/volatile-update')
+      const snap2 = ctx.apsisCoreInfra.getSnapshot()
+      expect(snap2.modelSlots.auxiliary?.configured).toEqual({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+      })
+      expect(snap2.modelSlots.organizer.effective).toMatchObject({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+        source: 'configured',
+      })
+      expect(snap2.modelSlots.judge.effective).toMatchObject({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+        source: 'configured',
+      })
+
+      // 3. Clearing all slots falls back to agentDefaultModel and updates live on cross-fiber app-boot/config-reload
+      auxCfg = { provider: '', model: '' }
+      legacyOrgCfg = { provider: '', model: '' }
+      legacyJudgeCfg = { provider: '', model: '' }
+      ;(ctx as unknown as { emit(event: string): void }).emit('loader/volatile-update')
+
+      const snap3 = ctx.apsisCoreInfra.getSnapshot()
+      expect(snap3.modelSlots.auxiliary?.effective).toEqual({
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+        source: 'default_fallback',
+      })
+
+      let observedChange = 0
+      const unsub = ctx.apsisCoreInfra.subscribe(() => {
+        observedChange += 1
+      })
+      const revBeforeReload = ctx.apsisCoreInfra.getSnapshot().revision
+      defaultRoute = { provider: 'anthropic', model: 'claude-sonnet-4-5' }
+
+      // P2-03 regression: calling getSnapshot() BEFORE cross-fiber app-boot/config-reload fires
+      // must NOT swallow the subsequent broadcast notification or revision increment!
+      const intermediateSnap = ctx.apsisCoreInfra.getSnapshot()
+      expect(intermediateSnap.modelSlots.auxiliary?.effective).toEqual({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        source: 'default_fallback',
+      })
+      expect(observedChange).toBe(0)
+
+      ;(ctx as unknown as { emit(event: string): void }).emit('app-boot/config-reload')
+
+      const snap4 = ctx.apsisCoreInfra.getSnapshot()
+      expect(snap4.revision).toBeGreaterThan(revBeforeReload)
+      expect(observedChange).toBeGreaterThanOrEqual(1)
+      expect(snap4.modelSlots.auxiliary?.effective).toEqual({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        source: 'default_fallback',
+      })
+      unsub()
+      fork.dispose()
+      await sleep(30)
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('routes session auto-title through unified auxiliaryModel (or request.route / agentDefaultModel) and records foreground usage in BackgroundUsageLedger', async () => {
+    expect(inferUsageBudgetClass('session:title')).toBe('foreground')
+
+    const preparedCalls: Array<{ provider: string; model: string }> = []
+    let failNextCall = false
+    const fakeLlm = {
+      async prepareCall(cfg: { provider: string; model: string }) {
+        preparedCalls.push({ provider: cfg.provider, model: cfg.model })
+        // P1-01 regression: Match real `@deepseek-ai/dsh-llm` which returns `Object.freeze({...})`
+        // with a non-configurable, non-writable `stream` own property.
+        return Object.freeze({
+          config: Object.freeze({ ...cfg }),
+          model: Object.freeze({ provider: cfg.provider, id: cfg.model, name: cfg.model }),
+          async *stream(): AsyncIterable<StreamChunk> {
+            if (failNextCall) {
+              throw new Error('Synthetic title provider failure')
+            }
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield {
+              type: 'block-end',
+              index: 0,
+              block: { type: 'text', text: 'Refactored Model Picker' },
+            }
+            yield {
+              type: 'usage',
+              usage: { inputTokens: 320, outputTokens: 18, cacheReadTokens: 100 },
+            }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        })
+      },
+    } as unknown as LlmRuntime
+
+    let foregroundBudget = 0
+    const ledger = new BackgroundUsageLedger({
+      getDailyTokenBudget: () => 500_000,
+      getDailyForegroundTokenBudget: () => foregroundBudget,
+    })
+
+    let configuredAux: { provider: string; model: string } | null = {
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+    }
+    let defaultFallback: { provider: string; model: string } | null = {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+    }
+
+    const ctx = new Context()
+    const registered: Array<{ id: string; generate: unknown }> = []
+    try {
+      ctx.provide('llm' as never, fakeLlm)
+      ctx.provide('sessionTitle' as never, {
+        register(provider: { id: string; generate: unknown }) {
+          registered.push({ id: provider.id, generate: provider.generate })
+          return async () => {}
+        },
+      })
+
+      const disposeReg = registerApsisSessionTitleProvider(ctx, {
+        ledger,
+        getConfiguredAuxiliaryRoute: () => configuredAux,
+        getDefaultModelFallback: () => defaultFallback,
+      })
+      expect(registered).toHaveLength(1)
+      expect(registered[0]?.id).toBe(APSIS_SESSION_TITLE_PROVIDER_ID)
+      await disposeReg()
+
+      const provider = buildApsisSessionTitleProvider(ctx, {
+        ledger,
+        getConfiguredAuxiliaryRoute: () => configuredAux,
+        getDefaultModelFallback: () => defaultFallback,
+      })
+
+      const makeReq = (
+        text: string,
+        route?: { provider: string; model: string },
+      ) => ({
+        session: { id: 's_title_test', append: () => {} } as never,
+        messages: [{ seq: 1 as never, text }],
+        ...(route ? { route } : {}),
+        signal: new AbortController().signal,
+      })
+
+      // Case 1: Explicit auxiliaryModel overrides request.route
+      const res1 = await provider.generate(
+        makeReq('Help me redesign the model picker modal', {
+          provider: 'openai',
+          model: 'gpt-4.1',
+        }),
+      )
+      expect(res1.title).toBe('Refactored Model Picker')
+      expect(preparedCalls.at(-1)).toEqual({ provider: 'google', model: 'gemini-2.5-flash' })
+
+      // Case 2: Unset auxiliaryModel follows current session request.route
+      configuredAux = null
+      const res2 = await provider.generate(
+        makeReq('Discuss group chat compaction', {
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-5',
+        }),
+      )
+      expect(res2.title).toBe('Refactored Model Picker')
+      expect(preparedCalls.at(-1)).toEqual({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+      })
+
+      // Case 3: No auxiliaryModel and no request.route -> falls back to agentDefaultModel
+      const res3 = await provider.generate(makeReq('Quick greeting'))
+      expect(res3.title).toBe('Refactored Model Picker')
+      expect(preparedCalls.at(-1)).toEqual({
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+      })
+
+      // Case 4: Ledger captured all 3 calls under category='session:title', budgetClass='foreground', slot='auxiliary'
+      const page = ledger.getRecordsPage(0, 10)
+      expect(page.total).toBe(3)
+      for (const rec of page.records) {
+        expect(rec.category).toBe('session:title')
+        expect(rec.budgetClass).toBe('foreground')
+        expect(rec.slot).toBe('auxiliary')
+        expect(rec.status).toBe('ok')
+        expect(rec.uncachedInputTokens).toBe(320)
+        expect(rec.cacheReadTokens).toBe(100)
+        expect(rec.totalInputTokens).toBe(420)
+        expect(rec.outputTokens).toBe(18)
+      }
+
+      // Case 5: Error path records error entry into ledger and rethrows
+      failNextCall = true
+      await expect(provider.generate(makeReq('Trigger error'))).rejects.toThrow(
+        'Synthetic title provider failure',
+      )
+      const afterErr = ledger.getRecordsPage(0, 10)
+      expect(afterErr.total).toBe(4)
+      expect(afterErr.records[0]?.status).toBe('error')
+      expect(afterErr.records[0]?.category).toBe('session:title')
+
+      // Case 6 (P2-01): When dailyForegroundTokenBudget is exceeded, silently return upstream fallback
+      // title without dispatching LLM calls or appending error/usage records to the ledger.
+      failNextCall = false
+      foregroundBudget = 100 // Already used 3 * 438 = 1314 foreground tokens today
+      expect(ledger.isDailyForegroundBudgetExceeded()).toBe(true)
+      const callsBeforeGate = preparedCalls.length
+      const recordsBeforeGate = ledger.getRecordsPage(0, 20).total
+
+      const gatedWithCurrent = await provider.generate({
+        ...makeReq('A very long user prompt that should not trigger an LLM call'),
+        currentTitle: { title: 'Fallback Prompt Title' } as never,
+      })
+      expect(gatedWithCurrent.title).toBe('Fallback Prompt Title')
+      expect(gatedWithCurrent.messageSeqs).toEqual([1])
+
+      const gatedWithoutCurrent = await provider.generate(
+        makeReq('Normalized fallback prompt'),
+      )
+      expect(gatedWithoutCurrent.title).toBe('Normalized fallback prompt')
+      expect(preparedCalls.length).toBe(callsBeforeGate)
+      expect(ledger.getRecordsPage(0, 20).total).toBe(recordsBeforeGate)
+    } finally {
+      await ctx.fiber.dispose()
     }
   })
 })

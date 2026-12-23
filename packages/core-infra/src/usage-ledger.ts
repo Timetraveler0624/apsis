@@ -114,6 +114,7 @@ const FOREGROUND_AUX_CATEGORIES = new Set<string>([
   'group:router',
   'group:compaction',
   'agent:handoff',
+  'session:title',
 ])
 
 /**

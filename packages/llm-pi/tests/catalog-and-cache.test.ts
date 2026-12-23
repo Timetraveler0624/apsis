@@ -7,7 +7,10 @@ import {
   PiCatalogRegistry,
   isKnownChatApi,
   knownCompatFieldsForApi,
+  resolveRouteModels,
 } from '../src/catalog.js'
+import { assertServiceable, Config, resolveProfiles } from '../src/config.js'
+import { discoverModels } from '../src/discovery.js'
 import {
   CATALOG_CACHE_SCHEMA_VERSION,
   PiCatalogCacheManager,
@@ -1034,5 +1037,286 @@ describe('PiCatalogCacheManager lifecycle, atomic persistence, and ETag handling
     expect(outcome.status).toBe('updated')
     expect(sentHeaders?.get('if-none-match')).toBeNull()
     expect(sentHeaders?.get('if-modified-since')).toBeNull()
+  })
+})
+
+describe('UX-7.4 (#101): pure read-only discovery & strict selected-models catalog filtering', () => {
+  it('restricts exposed catalog models strictly to user-selected models when configured, and allows empty model lists without throwing', () => {
+    const registry = new PiCatalogRegistry()
+    const openRouterModels = [...registry.models('openrouter').values()]
+    const fullOpenRouterCount = openRouterModels.length
+    expect(fullOpenRouterCount).toBeGreaterThan(20)
+    const pickedTwo = openRouterModels.slice(0, 2)
+
+    // 1. Built-in provider with explicit selected models exposes ONLY those selected models
+    const curated = resolveRouteModels(
+      {
+        provider: 'openrouter',
+        models: pickedTwo.map(m => ({ id: m.id, name: m.name })),
+        defaultContextWindow: 128_000,
+        defaultMaxTokens: 8192,
+        defaultInput: ['text'],
+      },
+      'strict',
+      registry,
+    )
+    expect(curated.models.map(m => m.id)).toEqual(pickedTwo.map(m => m.id))
+
+    // 2. Legacy built-in provider without modelSelectionMode and empty models list keeps inheriting built-in catalog
+    const inherited = resolveRouteModels(
+      {
+        provider: 'openrouter',
+        models: [],
+        defaultContextWindow: 128_000,
+        defaultMaxTokens: 8192,
+        defaultInput: ['text'],
+      },
+      'strict',
+      registry,
+    )
+    expect(inherited.models.length).toBe(fullOpenRouterCount)
+
+    // 2b (P1-02): Built-in provider in explicit `curated` mode with empty `models: []` MUST stay at 0
+    // and NEVER rebound to the 400+ built-in catalog models.
+    const curatedEmpty = resolveRouteModels(
+      {
+        provider: 'openrouter',
+        modelSelectionMode: 'curated',
+        models: [],
+        defaultContextWindow: 128_000,
+        defaultMaxTokens: 8192,
+        defaultInput: ['text'],
+      },
+      'strict',
+      registry,
+    )
+    expect(curatedEmpty.models).toEqual([])
+
+    const curatedTwo = resolveRouteModels(
+      {
+        provider: 'openrouter',
+        modelSelectionMode: 'curated',
+        models: pickedTwo.map(m => ({ id: m.id, name: m.name })),
+        defaultContextWindow: 128_000,
+        defaultMaxTokens: 8192,
+        defaultInput: ['text'],
+      },
+      'strict',
+      registry,
+    )
+    expect(curatedTwo.models.map(m => m.id)).toEqual(pickedTwo.map(m => m.id))
+
+    // 3. Custom declared provider with empty models list resolves to empty list without throwing
+    const emptyCustom = resolveRouteModels(
+      {
+        provider: 'ollama-local',
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:11434/v1',
+        models: [],
+        defaultContextWindow: 128_000,
+        defaultMaxTokens: 8192,
+        defaultInput: ['text'],
+      },
+      'strict',
+      registry,
+    )
+    expect(emptyCustom.models).toEqual([])
+  })
+
+  it('probes live /models for custom relay baseURL on built-in provider while keeping official origin catalog pure read-only', async () => {
+    const registry = new PiCatalogRegistry()
+    const origFetch = globalThis.fetch
+    const fetchedUrls: string[] = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      fetchedUrls.push(String(input))
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'anthropic/claude-sonnet-4.5' },
+            { id: 'openai/gpt-4.1-mini' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as unknown as typeof fetch
+
+    try {
+      // Official origin returns built-in catalog directly with zero network fetches
+      const officialCatalog = await discoverModels(
+        { provider: 'openrouter' },
+        undefined,
+        registry,
+      )
+      expect(officialCatalog.length).toBeGreaterThan(20)
+      expect(fetchedUrls).toHaveLength(0)
+
+      // Custom third-party relay baseURL probes live /models instead of returning bundled catalog
+      const relayModels = await discoverModels(
+        {
+          provider: 'openrouter',
+          baseURL: 'https://relay.example.com/v1',
+          apiKey: 'sk-relay-test',
+        },
+        undefined,
+        registry,
+      )
+      expect(fetchedUrls).toEqual(['https://relay.example.com/v1/models'])
+      expect(relayModels.map(m => m.id)).toEqual([
+        'anthropic/claude-sonnet-4.5',
+        'openai/gpt-4.1-mini',
+      ])
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('(#119 P1-04) preserves modelOverrides losslessly in curated mode with user fields winning over catalog defaults while keeping legacy strictness', () => {
+    const registry = new PiCatalogRegistry()
+    const openRouterModels = [...registry.models('openrouter').values()]
+    expect(openRouterModels.length).toBeGreaterThanOrEqual(2)
+    const modelA = openRouterModels[0]!
+    const modelB = openRouterModels[1]!
+
+    // 1. Valid legacy config with modelOverrides on both A and B (no `models` list)
+    const legacyOpts = {
+      providers: {
+        openrouter: {
+          modelOverrides: {
+            [modelA.id]: { name: 'Custom Model A', contextWindow: 48_000, maxTokens: 4096 },
+            [modelB.id]: { name: 'Custom Model B', contextWindow: 32_000, maxTokens: 2048 },
+          },
+        },
+      },
+    }
+    expect(() => assertServiceable(legacyOpts, undefined, registry)).not.toThrow()
+
+    // 2. First pick of model A transitions into curated mode, passing catalog defaults in `models`
+    //    while keeping `modelOverrides` intact on disk.
+    const curatedPickA = {
+      providers: {
+        openrouter: {
+          modelSelectionMode: 'curated' as const,
+          models: [
+            {
+              id: modelA.id,
+              name: modelA.name,
+              contextWindow: 1_000_000,
+              maxTokens: 128_000,
+            },
+          ],
+          modelOverrides: legacyOpts.providers.openrouter.modelOverrides,
+        },
+      },
+    }
+    const parsedA = Config(curatedPickA)
+    expect(() => assertServiceable(curatedPickA, legacyOpts, registry)).not.toThrow()
+    const resolvedA = resolveProfiles(parsedA.providers.get(), 'strict', registry)
+    const servedA = resolvedA.get('openrouter')?.piProvider?.getModels() ?? []
+    expect(servedA).toHaveLength(1)
+    expect(servedA[0]?.id).toBe(modelA.id)
+    // User overrides MUST win over catalog discovery defaults
+    expect(servedA[0]?.name).toBe('Custom Model A')
+    expect(servedA[0]?.contextWindow).toBe(48_000)
+    expect(servedA[0]?.maxTokens).toBe(4096)
+
+    // 3. Picking model B later still inherits model B's untouched custom overrides!
+    const curatedPickAB = {
+      providers: {
+        openrouter: {
+          modelSelectionMode: 'curated' as const,
+          models: [
+            { id: modelA.id, name: modelA.name, contextWindow: 1_000_000, maxTokens: 128_000 },
+            { id: modelB.id, name: modelB.name, contextWindow: 500_000, maxTokens: 64_000 },
+          ],
+          modelOverrides: legacyOpts.providers.openrouter.modelOverrides,
+        },
+      },
+    }
+    expect(() => assertServiceable(curatedPickAB, curatedPickA, registry)).not.toThrow()
+    const resolvedAB = resolveProfiles(curatedPickAB.providers, 'strict', registry)
+    const servedAB = resolvedAB.get('openrouter')?.piProvider?.getModels() ?? []
+    expect(servedAB).toHaveLength(2)
+    expect(servedAB[1]?.name).toBe('Custom Model B')
+    expect(servedAB[1]?.contextWindow).toBe(32_000)
+    expect(servedAB[1]?.maxTokens).toBe(2048)
+
+    // 4. Non-curated legacy config still rejects `models` + `modelOverrides` together
+    expect(() =>
+      assertServiceable(
+        {
+          providers: {
+            openrouter: {
+              models: [{ id: modelA.id }],
+              modelOverrides: { [modelB.id]: { maxTokens: 2048 } },
+            },
+          },
+        },
+        undefined,
+        registry,
+      ),
+    ).toThrow(/modelOverrides/u)
+  })
+
+  it('(#119 P2-02) infers native single-protocol API during custom-relay discovery when api is omitted', async () => {
+    const registry = new PiCatalogRegistry()
+    const origFetch = globalThis.fetch
+    const calls: Array<{ url: string; anthropicVersion: string | null; googKey: string | null }> = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const h = new Headers(init?.headers)
+      calls.push({
+        url,
+        anthropicVersion: h.get('anthropic-version'),
+        googKey: h.get('x-goog-api-key'),
+      })
+      if (url.includes('pageSize=')) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                supportedGenerationMethods: ['generateContent'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({ data: [{ id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as unknown as typeof fetch
+
+    try {
+      const anthropicRelay = await discoverModels(
+        {
+          provider: 'anthropic',
+          baseURL: 'https://anthropic-relay.example.com',
+          apiKey: 'sk-ant-relay',
+        },
+        undefined,
+        registry,
+      )
+      expect(anthropicRelay.map(m => m.id)).toEqual(['claude-sonnet-4-5'])
+      expect(calls[0]?.url).toBe('https://anthropic-relay.example.com/v1/models?limit=1000')
+      expect(calls[0]?.anthropicVersion).toBeTruthy()
+
+      const googleRelay = await discoverModels(
+        {
+          provider: 'google',
+          baseURL: 'https://google-relay.example.com/v1beta',
+          apiKey: 'AIza-relay',
+        },
+        undefined,
+        registry,
+      )
+      expect(googleRelay.map(m => m.id)).toEqual(['gemini-2.5-pro'])
+      expect(calls[1]?.url).toBe('https://google-relay.example.com/v1beta/models?pageSize=1000')
+      expect(calls[1]?.googKey).toBe('AIza-relay')
+    } finally {
+      globalThis.fetch = origFetch
+    }
   })
 })

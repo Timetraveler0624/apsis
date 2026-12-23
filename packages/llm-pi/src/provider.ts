@@ -33,10 +33,11 @@ function harnessApiKeyAuth(name: string): ApiKeyAuth {
   return {
     name,
     resolve: ({ credential }) =>
-      Promise.resolve({
-        auth: credential?.key === undefined ? {} : { apiKey: credential.key },
-        source: name,
-      }),
+      Promise.resolve(
+        credential?.key === undefined
+          ? undefined
+          : { auth: { apiKey: credential.key }, source: name },
+      ),
   }
 }
 

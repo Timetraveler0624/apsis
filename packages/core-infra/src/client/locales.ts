@@ -4,6 +4,8 @@ export type CoreInfraLocaleKey =
   | 'title'
   | 'subtitle'
   | 'groupModels'
+  | 'auxiliaryLabel'
+  | 'auxiliaryHint'
   | 'organizerLabel'
   | 'organizerHint'
   | 'judgeLabel'
@@ -41,6 +43,8 @@ export type CoreInfraLocaleKey =
   | 'uiMode.bannerSwitchToNative'
   | 'uiMode.switching'
   | 'uiMode.switchFailedPrefix'
+  | 'fields.auxiliaryModel'
+  | 'fields.auxiliaryModel.hint'
   | 'fields.organizerModel'
   | 'fields.organizerModel.hint'
   | 'fields.judgeModel'
@@ -64,6 +68,8 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   title: '后台任务与辅助模型',
   subtitle: '管理忙时让路后台调度、辅助小任务模型槽位与后台 Token 用量账本。',
   groupModels: '辅助模型槽位',
+  auxiliaryLabel: '辅助模型（整理 / 裁决 / 自动起标题）',
+  auxiliaryHint: '用于后台记忆整理、客厅路由裁决与会话自动起标题；留空则自动跟随默认模型。',
   organizerLabel: '后台整理模型（离线巩固 / 结构化提取）',
   organizerHint: '用于空闲期记忆沉淀与结构化整理，建议绑定高性价比模型；留空则自动跟随默认主模型。',
   judgeLabel: '轻量判断模型（快速路由 / 微摘要）',
@@ -101,6 +107,8 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   'uiMode.bannerSwitchToNative': '切换到原生界面',
   'uiMode.switching': '正在切换…',
   'uiMode.switchFailedPrefix': '切换界面失败',
+  'fields.auxiliaryModel': '辅助模型',
+  'fields.auxiliaryModel.hint': '用于后台记忆整理、客厅路由裁决与会话自动起标题；留空则自动跟随默认模型。',
   'fields.organizerModel': '后台整理模型',
   'fields.organizerModel.hint': '用于空闲期记忆巩固与结构化提取；留空则自动跟随默认主模型。',
   'fields.judgeModel': '轻量判断模型',
@@ -125,6 +133,8 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   title: 'Background Tasks & Auxiliary Models',
   subtitle: 'Configure foreground-yielding scheduler, auxiliary model slots, and background token usage ledger.',
   groupModels: 'Auxiliary Model Slots',
+  auxiliaryLabel: 'Auxiliary Model (Consolidation, Routing & Auto-Title)',
+  auxiliaryHint: 'Used for background memory consolidation, Lounge routing, and automatic session titles. Leave auto to follow the default model.',
   organizerLabel: 'Background Organizer Model (Consolidation & Extraction)',
   organizerHint: 'Used for offline memory consolidation and structured extraction. Leave auto to follow default model.',
   judgeLabel: 'Lightweight Judge Model (Fast Routing & Micro-Summary)',
@@ -162,6 +172,8 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   'uiMode.bannerSwitchToNative': 'Switch to Native UI',
   'uiMode.switching': 'Switching…',
   'uiMode.switchFailedPrefix': 'Failed to switch UI mode',
+  'fields.auxiliaryModel': 'Auxiliary Model',
+  'fields.auxiliaryModel.hint': 'Used for background memory consolidation, Lounge routing, and automatic session titles. Leave empty to follow the default model.',
   'fields.organizerModel': 'Background Organizer Model',
   'fields.organizerModel.hint': 'Used for idle-time memory consolidation and structured extraction. Leave empty to follow the default primary model.',
   'fields.judgeModel': 'Lightweight Judge Model',

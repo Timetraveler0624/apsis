@@ -11,7 +11,12 @@ import {
   type LlmDiscoveredModel,
   type LlmModelDiscoveryOperation,
 } from '@deepseek-ai/dsh-llm'
-import { catalogModels, defaultCatalogRegistry, type PiCatalogRegistry } from './catalog.js'
+import {
+  catalogModels,
+  defaultCatalogRegistry,
+  isOfficialCatalogOrigin,
+  type PiCatalogRegistry,
+} from './catalog.js'
 import { sanitizeUrlForDisplay } from './catalog-cache.js'
 
 const LISTABLE_PROTOCOLS: ReadonlySet<string> = new Set([
@@ -241,7 +246,14 @@ export async function discoverModels(
   storedProfile?: () => StoredModelDiscoveryProfile | undefined,
   registry: PiCatalogRegistry = defaultCatalogRegistry(),
 ): Promise<readonly LlmDiscoveredModel[]> {
-  if (request.provider !== undefined) {
+  // Pure read-only discovery: return bundled+overlay catalog for built-in routes on official
+  // origins, but probe live `/models` when a custom non-official relay `baseURL` is supplied.
+  const usesCustomRelayBaseUrl =
+    request.provider !== undefined
+    && request.baseURL !== undefined
+    && request.baseURL.length > 0
+    && !isOfficialCatalogOrigin(request.provider, request.baseURL, registry)
+  if (request.provider !== undefined && !usesCustomRelayBaseUrl) {
     const installed = catalogModels(request.provider, registry)
     if (installed.size > 0) {
       return [...installed.values()].map(model => ({
@@ -268,7 +280,16 @@ export async function discoverModels(
   } catch {
     throw new LlmError('model discovery baseURL must be a valid http:// or https:// URL', 'DISCOVERY_FAILED')
   }
-  const api = request.api ?? 'openai-completions'
+  let inferredCatalogApi: string | undefined
+  if (request.api === undefined && request.provider !== undefined) {
+    const installed = catalogModels(request.provider, registry)
+    const apis = new Set<string>()
+    for (const model of installed.values()) apis.add(model.api)
+    if (apis.size === 1) {
+      inferredCatalogApi = [...apis][0]
+    }
+  }
+  const api = request.api ?? inferredCatalogApi ?? 'openai-completions'
   if (!LISTABLE_PROTOCOLS.has(api)) {
     throw new LlmError(
       `pi-ai protocol "${api}" has no model listing this build can read; enter this provider's models by hand`,

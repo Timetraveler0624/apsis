@@ -276,7 +276,8 @@ export function MemoryDefaultsSection({
 
   const memoryReadOnly = !state.writable
   const memoryControlsDisabled = memoryReadOnly || !formValues.enabled
-  const organizerSlot = modelsState.auxiliarySlots.organizer
+  const organizerSlot = modelsState.auxiliarySlots.auxiliary ?? modelsState.auxiliarySlots.organizer
+  const organizerLegacySplit = modelsState.auxiliarySlots.legacySplit ?? null
   const organizerCurrentVal = organizerSlot.configured
     ? encodeModelRoute(organizerSlot.configured.provider, organizerSlot.configured.model)
     : ''
@@ -502,6 +503,14 @@ export function MemoryDefaultsSection({
                 </SettingsSelect>
               }
             />
+            {organizerLegacySplit && (
+              <SettingsBanner tone="info" data-testid="settings-memory-organizer-legacy-split">
+                {t('settings.models.slots.legacySplitNotice', {
+                  organizer: `${organizerLegacySplit.organizer.provider} / ${organizerLegacySplit.organizer.model}`,
+                  judge: `${organizerLegacySplit.judge.provider} / ${organizerLegacySplit.judge.model}`,
+                })}
+              </SettingsBanner>
+            )}
 
             <SettingsDisclosure
               label={t('settings.common.advancedToggle')}

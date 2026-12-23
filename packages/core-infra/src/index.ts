@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-settings'
 import z from '@deepseek-ai/schemastery'
 import {
@@ -30,6 +31,11 @@ import {
   mountNativePathPickerRoute,
   type HostDirectoryPickerLike,
 } from './native-path-picker.js'
+import {
+  registerApsisSessionTitleProvider,
+  type ApsisSessionTitlePolicy,
+  type ApsisSessionTitleProviderDeps,
+} from './session-title.js'
 import { mountCoreInfraWebRoutes, type CoreInfraWebBridgeHandle } from './sse-bridge.js'
 import type {
   ApsisCoreInfraSnapshot,
@@ -66,6 +72,7 @@ export * from './model-slots.js'
 export * from './native-path-picker.js'
 export * from './path-guard.js'
 export * from './scheduler.js'
+export * from './session-title.js'
 export * from './sse-bridge.js'
 export * from './types.js'
 export * from './ui-mode.js'
@@ -157,26 +164,22 @@ const ModelRouteSchema = z.object({
 export const Config = z.object({
   version: z.string().default('0.1.0').hidden(),
   storageDir: z.string().hidden(),
+  auxiliaryModel: ModelRouteSchema.default({ provider: '', model: '' })
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'auxiliary_models',
+        order: 5,
+        i18nKey: 'apsis.coreInfra.fields.auxiliaryModel',
+      }),
+    ),
   organizerModel: ModelRouteSchema.default({ provider: '', model: '' })
     .volatile()
-    .extra(
-      'apsisUi',
-      uiMeta({
-        group: 'auxiliary_models',
-        order: 10,
-        i18nKey: 'apsis.coreInfra.fields.organizerModel',
-      }),
-    ),
+    .hidden(),
   judgeModel: ModelRouteSchema.default({ provider: '', model: '' })
     .volatile()
-    .extra(
-      'apsisUi',
-      uiMeta({
-        group: 'auxiliary_models',
-        order: 20,
-        i18nKey: 'apsis.coreInfra.fields.judgeModel',
-      }),
-    ),
+    .hidden(),
   yieldCooldownMs: z
     .number()
     .min(0)
@@ -256,6 +259,7 @@ export const Config = z.object({
 export interface Config {
   version?: string
   storageDir?: string
+  auxiliaryModel?: Volatile<ModelRouteConfig> | ModelRouteConfig
   organizerModel?: Volatile<ModelRouteConfig> | ModelRouteConfig
   judgeModel?: Volatile<ModelRouteConfig> | ModelRouteConfig
   yieldCooldownMs?: Volatile<number> | number
@@ -313,8 +317,11 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const normalizeCompactionSessionId = (raw: string): string => raw.trim().replace(/^s_/, '')
 
+  let markModelSlotsBroadcasted: (() => void) | undefined
+
   const emitChange = (): void => {
     if (disposed) return
+    markModelSlotsBroadcasted?.()
     snapshotRevision += 1
     sseBridge?.publishTopic('core-infra')
     if (listeners.size > 0) {
@@ -442,27 +449,50 @@ export function apply(ctx: Context, config: Config = {}): void {
     onChange: emitChange,
   })
 
-  const models = new AuxiliaryModelGateway({
-    getConfiguredSlot: slotId => {
-      return slotId === 'organizer'
-        ? readVolatile(config.organizerModel, { provider: '', model: '' })
-        : readVolatile(config.judgeModel, { provider: '', model: '' })
-    },
-    getDefaultModelFallback: () => {
-      const defaultModelSvc = (
-        ctx as unknown as { get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined }
-      ).get('agentDefaultModel')
-      if (!defaultModelSvc) return null
-      try {
-        const sel = defaultModelSvc.currentSelection()
-        if (sel.provider && sel.model) {
-          return { provider: sel.provider, model: sel.model }
-        }
-      } catch {
-        // Default model may not be initialized yet in clean profile
+  const normalizeConfiguredRoute = (raw: ModelRouteConfig | null | undefined): ModelRouteConfig | null => {
+    if (!raw) return null
+    const provider = raw.provider.trim()
+    const model = raw.model.trim()
+    if (!provider || !model) return null
+    return { provider, model }
+  }
+
+  const readConfiguredSlot = (slotId: AuxiliaryModelSlotId): ModelRouteConfig | null => {
+    const unified = normalizeConfiguredRoute(
+      readVolatile(config.auxiliaryModel, { provider: '', model: '' }),
+    )
+    if (unified) return unified
+    const legacyOrganizer = normalizeConfiguredRoute(
+      readVolatile(config.organizerModel, { provider: '', model: '' }),
+    )
+    const legacyJudge = normalizeConfiguredRoute(
+      readVolatile(config.judgeModel, { provider: '', model: '' }),
+    )
+    if (slotId === 'judge') {
+      return legacyJudge ?? legacyOrganizer
+    }
+    return legacyOrganizer ?? legacyJudge
+  }
+
+  const readDefaultModelFallback = (): ModelRouteConfig | null => {
+    const defaultModelSvc = (
+      ctx as unknown as { get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined }
+    ).get('agentDefaultModel')
+    if (!defaultModelSvc) return null
+    try {
+      const sel = defaultModelSvc.currentSelection()
+      if (sel.provider && sel.model) {
+        return { provider: sel.provider, model: sel.model }
       }
-      return null
-    },
+    } catch {
+      // Default model may not be initialized yet in clean profile
+    }
+    return null
+  }
+
+  const models = new AuxiliaryModelGateway({
+    getConfiguredSlot: readConfiguredSlot,
+    getDefaultModelFallback: readDefaultModelFallback,
     getLlmRuntime: () => (ctx as unknown as { get(k: 'llm'): Context['llm'] | undefined }).get('llm'),
     getDailyTokenBudget,
     getDailyForegroundTokenBudget,
@@ -559,6 +589,34 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
+  let lastModelSlotsSig = ''
+  let lastBroadcastModelSlotsSig = ''
+
+  const computeModelSlotsViews = () => {
+    const auxiliary = models.getSlotView('auxiliary')
+    const organizer = models.getSlotView('organizer')
+    const judge = models.getSlotView('judge')
+    const sig = JSON.stringify({ auxiliary, organizer, judge })
+    return { auxiliary, organizer, judge, sig }
+  }
+
+  markModelSlotsBroadcasted = () => {
+    lastBroadcastModelSlotsSig = computeModelSlotsViews().sig
+  }
+  // Seed both snapshot & broadcast signatures at initial boot so ordinary getSnapshot() reads
+  // never swallow subsequent cross-fiber `app-boot/config-reload` broadcasts (P2-03).
+  const initialModelSlotsSig = computeModelSlotsViews().sig
+  lastModelSlotsSig = initialModelSlotsSig
+  lastBroadcastModelSlotsSig = initialModelSlotsSig
+
+  const syncModelSlotsOnExternalReload = (): void => {
+    if (disposed) return
+    const { sig } = computeModelSlotsViews()
+    if (sig !== lastBroadcastModelSlotsSig) {
+      emitChange()
+    }
+  }
+
   ctx.on('loader/volatile-update' as never, () => {
     try {
       scheduler.notifyConfigUpdated()
@@ -566,6 +624,48 @@ export function apply(ctx: Context, config: Config = {}): void {
     } catch (err) {
       reportError('core-infra:volatile-update', err)
     }
+  })
+
+  // Cross-fiber live sync for `agent-default-model`: Cordis `loader/volatile-update` only fires on
+  // the owning plugin fiber, while `app-boot/config-reload` broadcasts on root after any config reload.
+  ctx.on(
+    'app-boot/config-reload' as never,
+    () => {
+      try {
+        syncModelSlotsOnExternalReload()
+      } catch (err) {
+        reportError('core-infra:config-reload', err)
+      }
+    },
+    { global: true },
+  )
+
+  ctx.inject(['agentDefaultModel' as never], child => {
+    child.effect(() => {
+      syncModelSlotsOnExternalReload()
+      return () => {
+        queueMicrotask(() => {
+          if (!disposed) syncModelSlotsOnExternalReload()
+        })
+      }
+    }, 'apsis-core-infra: agent-default-model-sync')
+  })
+
+  // Dynamic auto-title provider routed through the unified auxiliary model slot (`session:title`).
+  ctx.inject(['sessionTitle', 'llm'], child => {
+    child.effect(() => {
+      try {
+        const dispose = registerApsisSessionTitleProvider(child, {
+          getConfiguredAuxiliaryRoute: () => readConfiguredSlot('auxiliary'),
+          getDefaultModelFallback: readDefaultModelFallback,
+          ledger,
+        })
+        return () => dispose()
+      } catch (err) {
+        reportError('core-infra:session-title', err)
+        return () => {}
+      }
+    }, 'apsis-core-infra: session-title')
   })
 
   const registerStreamTopic = <T>(topic: string, getSnapshot: () => T): (() => void) => {
@@ -652,17 +752,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     startedAt: Date.now(),
   })
 
-  let lastOrganizerSig = ''
-  let lastJudgeSig = ''
-
   function buildSnapshot(): ApsisCoreInfraSnapshot {
-    const organizer = models.getSlotView('organizer')
-    const judge = models.getSlotView('judge')
-    const orgSig = JSON.stringify(organizer)
-    const judSig = JSON.stringify(judge)
-    if (orgSig !== lastOrganizerSig || judSig !== lastJudgeSig) {
-      lastOrganizerSig = orgSig
-      lastJudgeSig = judSig
+    const { auxiliary, organizer, judge, sig } = computeModelSlotsViews()
+    if (sig !== lastModelSlotsSig) {
+      lastModelSlotsSig = sig
       modelSlotsRevision += 1
     }
 
@@ -672,6 +765,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       scheduler: scheduler.getSnapshot(),
       modelSlots: {
         revision: modelSlotsRevision,
+        auxiliary,
         organizer,
         judge,
       },
@@ -767,4 +861,10 @@ export default {
   apply,
 }
 
-export type { BackgroundTaskExecutionContext, BackgroundTaskHandle, EnqueueBackgroundTaskInput }
+export type {
+  ApsisSessionTitlePolicy,
+  ApsisSessionTitleProviderDeps,
+  BackgroundTaskExecutionContext,
+  BackgroundTaskHandle,
+  EnqueueBackgroundTaskInput,
+}

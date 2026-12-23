@@ -147,7 +147,7 @@
     align-items: center;
     gap: var(--apsis-space-1);
     min-width: 0;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     font-size: var(--apsis-type-md);
     line-height: var(--apsis-leading-ui);
   }
@@ -157,6 +157,7 @@
     font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-dim);
+    min-width: 0;
   }
 
   .rowDesc {

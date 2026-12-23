@@ -313,13 +313,44 @@ export function apply(ctx: Context): () => void {
       }
     }, [])
 
+    const normalizeNonEmptyRoute = (
+      route: ModelRouteConfig | null | undefined,
+    ): ModelRouteConfig | undefined => {
+      if (!route) return undefined
+      const provider = typeof route.provider === 'string' ? route.provider.trim() : ''
+      const model = typeof route.model === 'string' ? route.model.trim() : ''
+      return provider && model ? { provider, model } : undefined
+    }
     const values: Partial<CoreInfraEditableSettings> = formSnap.value ?? {}
-    const organizerEncoded = encodeModelRoute(
-      values.organizerModel ?? infraSnap?.modelSlots.organizer.configured ?? undefined,
+    const auxiliaryEncoded = encodeModelRoute(
+      normalizeNonEmptyRoute(values.auxiliaryModel) ??
+        normalizeNonEmptyRoute(values.organizerModel) ??
+        normalizeNonEmptyRoute(values.judgeModel) ??
+        normalizeNonEmptyRoute(infraSnap?.modelSlots.auxiliary?.configured) ??
+        normalizeNonEmptyRoute(infraSnap?.modelSlots.organizer.configured) ??
+        normalizeNonEmptyRoute(infraSnap?.modelSlots.judge.configured),
     )
-    const judgeEncoded = encodeModelRoute(
-      values.judgeModel ?? infraSnap?.modelSlots.judge.configured ?? undefined,
-    )
+    const saveUnifiedAuxiliaryModel = (next: ModelRouteConfig): void => {
+      const ops = [
+        { op: 'set' as const, path: ['auxiliaryModel'] as const, value: next },
+        { op: 'unset' as const, path: ['organizerModel'] as const },
+        { op: 'unset' as const, path: ['judgeModel'] as const },
+      ]
+      const formWithMutate = form as unknown as {
+        mutate?(
+          mutations: readonly {
+            readonly op: 'set' | 'unset'
+            readonly path: readonly string[]
+            readonly value?: unknown
+          }[],
+        ): Promise<boolean>
+      }
+      if (typeof formWithMutate.mutate === 'function') {
+        void formWithMutate.mutate(ops)
+        return
+      }
+      void form.set('auxiliaryModel', next)
+    }
     const cooldownVal = values.yieldCooldownMs ?? infraSnap?.scheduler.yieldCooldownMs ?? 1500
     const maxConcVal = values.maxConcurrentTasks ?? infraSnap?.scheduler.maxConcurrent ?? 1
     const committedThresholdRatio = clampAutoCompactionThresholdRatio(
@@ -374,8 +405,10 @@ export function apply(ctx: Context): () => void {
         })
     }
 
-    const organizerEffective = infraSnap?.modelSlots.organizer.effective
-    const judgeEffective = infraSnap?.modelSlots.judge.effective
+    const auxiliaryEffective =
+      infraSnap?.modelSlots.auxiliary?.effective ??
+      infraSnap?.modelSlots.organizer.effective ??
+      infraSnap?.modelSlots.judge.effective
 
     const cardStyle: React.CSSProperties = {
       padding: '16px',
@@ -448,38 +481,20 @@ export function apply(ctx: Context): () => void {
 
         <section style={cardStyle}>
           <h3 style={{ margin: '0 0 12px', fontSize: '14px', fontWeight: 600 }}>{t('groupModels')}</h3>
-          <div style={{ marginBottom: '14px' }}>
-            <div style={{ fontSize: '13px', fontWeight: 500 }}>{t('organizerLabel')}</div>
-            <div style={{ fontSize: '12px', opacity: 0.7 }}>{t('organizerHint')}</div>
-            <select
-              style={selectStyle}
-              value={organizerEncoded}
-              onChange={e => void form.set('organizerModel', decodeModelRoute(e.target.value))}
-            >
-              {renderModelOptions()}
-            </select>
-            {organizerEffective?.source === 'default_fallback' && (
-              <div style={{ fontSize: '12px', opacity: 0.78, marginTop: '4px' }}>
-                {t('fallbackEffectiveNotice')}
-                <code>{organizerEffective.provider}/{organizerEffective.model}</code>
-              </div>
-            )}
-          </div>
-
           <div>
-            <div style={{ fontSize: '13px', fontWeight: 500 }}>{t('judgeLabel')}</div>
-            <div style={{ fontSize: '12px', opacity: 0.7 }}>{t('judgeHint')}</div>
+            <div style={{ fontSize: '13px', fontWeight: 500 }}>{t('auxiliaryLabel')}</div>
+            <div style={{ fontSize: '12px', opacity: 0.7 }}>{t('auxiliaryHint')}</div>
             <select
               style={selectStyle}
-              value={judgeEncoded}
-              onChange={e => void form.set('judgeModel', decodeModelRoute(e.target.value))}
+              value={auxiliaryEncoded}
+              onChange={e => saveUnifiedAuxiliaryModel(decodeModelRoute(e.target.value))}
             >
               {renderModelOptions()}
             </select>
-            {judgeEffective?.source === 'default_fallback' && (
+            {auxiliaryEffective?.source === 'default_fallback' && (
               <div style={{ fontSize: '12px', opacity: 0.78, marginTop: '4px' }}>
                 {t('fallbackEffectiveNotice')}
-                <code>{judgeEffective.provider}/{judgeEffective.model}</code>
+                <code>{auxiliaryEffective.provider}/{auxiliaryEffective.model}</code>
               </div>
             )}
           </div>

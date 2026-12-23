@@ -42,6 +42,7 @@ import {
   type PiAiModality,
   type PiAiModelOverride,
   type PiAiModelProfile,
+  type PiAiModelSelectionMode,
   type PiAiReasoningEfforts,
   type PiCatalogRegistry,
   type RouteCatalog,
@@ -72,6 +73,7 @@ export type {
   PiAiModality,
   PiAiModelOverride,
   PiAiModelProfile,
+  PiAiModelSelectionMode,
   PiAiReasoningEfforts,
   PiAiThinkingFormat,
 } from './catalog.js'
@@ -85,6 +87,12 @@ export interface PiAiProviderProfile {
   displayName?: string
   api?: string
   baseURL?: string
+  /**
+   * Controls how `models` interacts with a built-in provider's shipped catalog:
+   * - `'catalog'` (legacy default): empty `models` inherits the full built-in catalog.
+   * - `'curated'`: exposes strictly `models` (even when empty, exposing 0 models instead of flooding the catalog).
+   */
+  modelSelectionMode?: PiAiModelSelectionMode
   models?: PiAiModelProfile[]
   modelOverrides?: Record<string, PiAiModelOverride>
   compat?: PiAiCompatProfile
@@ -220,6 +228,7 @@ const profile = z.object({
   displayName: z.string(),
   api: z.union(supportedProtocols()),
   baseURL: z.string(),
+  modelSelectionMode: z.union(['catalog', 'curated']),
   models: z.array(modelProfile),
   modelOverrides: z.dict(modelOverride),
   compat: compatProfile,
@@ -425,6 +434,9 @@ export function resolveProfiles(
           provider,
           ...(source.api === undefined ? {} : { api: source.api }),
           ...(source.baseURL === undefined ? {} : { baseURL: source.baseURL }),
+          ...(source.modelSelectionMode === undefined
+            ? {}
+            : { modelSelectionMode: source.modelSelectionMode }),
           ...(source.models === undefined ? {} : { models: source.models }),
           ...(source.modelOverrides === undefined ? {} : { modelOverrides: source.modelOverrides }),
           ...(source.compat === undefined ? {} : { compat: source.compat }),

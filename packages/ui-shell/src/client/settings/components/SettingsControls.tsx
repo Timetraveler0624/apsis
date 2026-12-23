@@ -820,6 +820,7 @@ export interface SettingsBadgeProps {
   readonly children: ReactNode
   readonly className?: string
   readonly title?: string
+  readonly 'data-testid'?: string
 }
 
 export function SettingsBadge({
@@ -828,10 +829,12 @@ export function SettingsBadge({
   children,
   className,
   title,
+  'data-testid': testId,
 }: SettingsBadgeProps): ReactNode {
   return (
     <span
       title={title}
+      data-testid={testId}
       className={cx(
         css.badge,
         tone === 'success' && css.badgeSuccess,

@@ -399,6 +399,21 @@ async function resolveThirdPartyFallback(
     return null
   }
 
+  if (await canUseDeepSeekCrossModel()) {
+    return {
+      providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+      resolution: {
+        requestedProvider: APSIS_AUTO_PROVIDER_ID,
+        ...(llmProvider ? { llmProvider } : {}),
+        resolvedProviderId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+        kind: 'third-party',
+        reason: llmProvider
+          ? `Routed ${llmProvider} conversation to general search engine (deepseek-search-api via DEEPSEEK_API_KEY).`
+          : 'Using general search engine (deepseek-search-api via DEEPSEEK_API_KEY).',
+      },
+    }
+  }
+
   for (const thirdPartyId of THIRD_PARTY_PROVIDER_IDS) {
     if (excludeProviderId === thirdPartyId) continue
     const candidate = deps.thirdPartyProviders[thirdPartyId]
@@ -415,21 +430,6 @@ async function resolveThirdPartyFallback(
             : `Using configured third-party search engine (${thirdPartyId}).`,
         },
       }
-    }
-  }
-
-  if (await canUseDeepSeekCrossModel()) {
-    return {
-      providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
-      resolution: {
-        requestedProvider: APSIS_AUTO_PROVIDER_ID,
-        ...(llmProvider ? { llmProvider } : {}),
-        resolvedProviderId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
-        kind: 'third-party',
-        reason: llmProvider
-          ? `Routed ${llmProvider} conversation to general search engine (deepseek-search-api via DEEPSEEK_API_KEY).`
-          : 'Using general search engine (deepseek-search-api via DEEPSEEK_API_KEY).',
-      },
     }
   }
   return null

@@ -620,6 +620,7 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
     ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
     ctx.plugin(CoreInfraPlugin, { version: '0.1.0-test', storageDir: makeTempDir() })
     ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+      allowDeepSeekCrossModelSearch: false,
       geminiModel: 'gemini-4-neon',
       openaiModel: 'gpt-5-mini',
       claudeModel: 'claude-sonnet-5',
@@ -1081,7 +1082,7 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
     expect(() => Config({ claudeMaxUses: 1.5 })).toThrow()
   })
 
-  it('UX-7.5b: dynamically follows active chat model (Scheme A), ignores legacy hardcoded gemini-2.5-flash, falls back to configured models, and never calls retired models', async () => {
+  it('UX-7.5b: dynamically follows active chat model (Scheme A), falls back to configured models, and never calls retired hardcoded models', async () => {
     const requestedUrls: string[] = []
     const fetchSpy = vi.fn<typeof fetch>(async input => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
@@ -1098,7 +1099,7 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       })
     })
 
-    // 1. Active session using google/gemini-4-neon overrides persisted legacy default 'gemini-2.5-flash'
+    // 1. Active session using google/gemini-4-neon uses live active model directly (with empty default config)
     {
       const ctx = new Context()
       const creds = new MemoryCredentialProvider(ctx)
@@ -1112,9 +1113,7 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       })
 
       ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
-      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
-        geminiModel: 'gemini-2.5-flash',
-      })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
       await flushTicks()
 
       const res = await ctx.apsisWebProviders.testSearch({
@@ -1124,7 +1123,6 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       })
       expect(res.resolvedProviderId).toBe('gemini-grounding')
       expect(requestedUrls.at(-1)).toContain('/models/gemini-4-neon:generateContent')
-      expect(requestedUrls.at(-1)).not.toContain('gemini-2.5-flash')
 
       const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
       expect(snap.providers.find(p => p.id === 'gemini-grounding')?.model).toBe('gemini-4-neon')
@@ -1167,15 +1165,13 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       await ctx.fiber.dispose()
     }
 
-    // 3. When NO model exists anywhere (even with legacy 'gemini-2.5-flash' left in config), marks not ready & throws WEB_PROVIDER_MISCONFIGURED
+    // 3. When NO model exists anywhere, marks not ready & throws WEB_PROVIDER_MISCONFIGURED
     {
       const ctx = new Context()
       const creds = new MemoryCredentialProvider(ctx)
       creds.seedRef('GEMINI_API_KEY', 'gem-no-model-key')
       ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
-      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
-        geminiModel: 'gemini-2.5-flash',
-      })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
       await flushTicks()
 
       const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
@@ -1271,7 +1267,7 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       await ctx.fiber.dispose()
     }
 
-    // 3. Explicit preferred='deepseek-search-api' wins over Bocha; allowDeepSeekCrossModelSearch=false blocks reuse
+    // 3. Auto order prefers DeepSeek -> Bocha when both configured & cross-model enabled; disabling reuse falls back to Bocha
     {
       const ctx = new Context()
       const creds = new MemoryCredentialProvider(ctx)
@@ -1281,12 +1277,12 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
         preferNativeModelSearch: false,
         allowDeepSeekCrossModelSearch: true,
-        fallbackThirdPartyProvider: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+        fallbackThirdPartyProvider: 'auto',
       })
       await flushTicks()
 
-      const routePref = await ctx.apsisWebProviders.resolveRoute('google')
-      expect(routePref.resolvedProviderId).toBe(DEEPSEEK_SEARCH_API_PROVIDER_ID)
+      const routeAuto = await ctx.apsisWebProviders.resolveRoute('google')
+      expect(routeAuto.resolvedProviderId).toBe(DEEPSEEK_SEARCH_API_PROVIDER_ID)
       await ctx.fiber.dispose()
     }
 
@@ -1294,6 +1290,7 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       const ctx = new Context()
       const creds = new MemoryCredentialProvider(ctx)
       creds.seedRef('DEEPSEEK_API_KEY', 'sk-ds-off')
+      creds.seedRef('BOCHA_API_KEY', 'bocha-fallback-key')
       ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
       ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
         preferNativeModelSearch: false,
@@ -1302,7 +1299,7 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       await flushTicks()
 
       const routeOff = await ctx.apsisWebProviders.resolveRoute('google')
-      expect(routeOff.resolvedProviderId).toBeNull()
+      expect(routeOff.resolvedProviderId).toBe('bocha')
       await ctx.fiber.dispose()
     }
   })

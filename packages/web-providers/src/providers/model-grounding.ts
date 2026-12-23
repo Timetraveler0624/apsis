@@ -26,38 +26,10 @@ import {
 import type { ModelGroundingProviderId } from '../types.js'
 
 export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash'
-
 export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
-export const DEFAULT_OPENAI_MODEL = 'gpt-4.1-mini'
-
 export const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
-export const DEFAULT_ANTHROPIC_MODEL = 'claude-haiku-4-5'
 export const DEFAULT_ANTHROPIC_VERSION = '2023-06-01'
-
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
-export const DEFAULT_OPENROUTER_MODEL = 'openai/gpt-4o-mini'
-
-/**
- * Legacy hardcoded defaults shipped before UX-7.5b dynamic model resolution.
- * Treated as unset so persisted old configs automatically follow the active / configured model
- * instead of failing with HTTP 404 when an old model retires.
- */
-export const LEGACY_GROUNDING_DEFAULT_MODELS: Readonly<Record<ModelGroundingProviderId, ReadonlySet<string>>> = {
-  'gemini-grounding': new Set([DEFAULT_GEMINI_MODEL, `models/${DEFAULT_GEMINI_MODEL}`]),
-  'openai-web-search': new Set([DEFAULT_OPENAI_MODEL]),
-  'claude-web-search': new Set([DEFAULT_ANTHROPIC_MODEL]),
-  'openrouter-online': new Set([DEFAULT_OPENROUTER_MODEL]),
-}
-
-export function isLegacyDefaultGroundingModel(
-  providerId: ModelGroundingProviderId,
-  model: string | undefined,
-): boolean {
-  const clean = nonEmptyString(model)
-  if (!clean) return false
-  return LEGACY_GROUNDING_DEFAULT_MODELS[providerId].has(clean)
-}
 
 function matchesProviderRouteIds(provider: string | undefined, routeIds: readonly string[]): boolean {
   const normalized = nonEmptyString(provider)?.toLowerCase()
@@ -77,7 +49,7 @@ function readCandidateSelection(
 
 /**
  * Dynamically resolve the model ID used for a Route-A native grounding call (Scheme A):
- * 1. Explicit non-legacy override configured on web-providers
+ * 1. Explicit override configured on web-providers
  * 2. Active conversation's current model (when same vendor family)
  * 3. Global default model (when same vendor family)
  * 4. Apsis auxiliary model slot (when same vendor family)
@@ -92,9 +64,9 @@ export async function resolveGroundingModel(
     readonly configuredModel?: string
   },
 ): Promise<string | undefined> {
-  // 1. Explicit non-legacy user override
+  // 1. Explicit user override
   const explicit = nonEmptyString(options.configuredModel)
-  if (explicit && !isLegacyDefaultGroundingModel(options.providerId, explicit)) {
+  if (explicit) {
     return explicit
   }
 

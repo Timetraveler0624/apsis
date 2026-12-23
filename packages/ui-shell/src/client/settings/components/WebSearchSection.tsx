@@ -25,6 +25,7 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSectionHeader,
+  SettingsSelect,
   SettingsToggle,
   settingsControlsCss as css,
   useSettingsObservable,
@@ -315,12 +316,17 @@ export function WebSearchSection({
   const searxngErrorId = useId()
   const enableLabelId = useId()
   const preferNativeLabelId = useId()
+  const deepseekKeyInputId = useId()
+  const deepseekReuseLabelId = useId()
+  const preferredEngineId = useId()
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [searxngError, setSearxngError] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<ApsisWebSearchTestResultLike | null>(null)
   const [searxngDraft, setSearxngDraft] = useState(formValues.searxngBaseURL ?? '')
+  const [deepseekDraft, setDeepseekDraft] = useState('')
+  const deepseekDraftRef = useRef('')
 
   const mountedRef = useRef(true)
   const busyActionRef = useRef<string | null>(null)
@@ -360,6 +366,20 @@ export function WebSearchSection({
   const enableWebSearch = formValues.enableWebSearch ?? snapshot?.enableWebSearch ?? true
   const preferNativeModelSearch =
     formValues.preferNativeModelSearch ?? snapshot?.preferNativeModelSearch ?? true
+  const allowDeepSeekCrossModelSearch =
+    formValues.allowDeepSeekCrossModelSearch ?? snapshot?.allowDeepSeekCrossModelSearch ?? true
+  const fallbackThirdPartyProvider =
+    formValues.fallbackThirdPartyProvider ?? snapshot?.fallbackThirdPartyProvider ?? 'auto'
+  const deepseekStatus = useMemo(
+    () => findProviderStatus(snapshot?.providers, 'deepseek-search-api'),
+    [snapshot?.providers],
+  )
+  const deepseekApiKeyRef = deepseekStatus?.credentialRef?.trim() || 'DEEPSEEK_API_KEY'
+  const deepseekApiKeyConfigured = Boolean(snapshot?.deepseekApiKeyConfigured)
+  const deepseekCrossModelEligible =
+    snapshot?.deepseekCrossModelEligible ?? deepseekApiKeyConfigured
+  const deepseekCrossModelReady =
+    enableWebSearch && deepseekCrossModelEligible && allowDeepSeekCrossModelSearch
   const thirdPartyDisabled = !state.writable || !enableWebSearch
   const activeRoute: ApsisWebRouteResolutionLike | null = snapshot?.currentRoute ?? null
 
@@ -554,6 +574,27 @@ export function WebSearchSection({
     inFlightSearxngCommitRef.current = promise
     inFlightSearxngValueRef.current = trimmed
     return promise
+  }
+
+  const handleSaveDeepSeekKey = (): void => {
+    const submitted = deepseekDraftRef.current.trim()
+    if (!submitted || thirdPartyDisabled || busyAction !== null) return
+    void handleSaveKey(deepseekApiKeyRef, submitted).then(ok => {
+      if (!mountedRef.current) return
+      if (ok && deepseekDraftRef.current.trim() === submitted) {
+        deepseekDraftRef.current = ''
+        setDeepseekDraft('')
+      }
+    })
+  }
+
+  const handleDeepSeekKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    const nativeEv = event.nativeEvent as KeyboardEvent & { readonly keyCode?: number }
+    if (nativeEv.isComposing || nativeEv.keyCode === 229) return
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      handleSaveDeepSeekKey()
+    }
   }
 
   const handleSearxngKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
@@ -761,14 +802,126 @@ export function WebSearchSection({
         )}
       </SettingsCard>
 
-      {/* Card 2: Third-Party Search Engines (fully linked to master switch) */}
+      {/* Card 2: General Search Engines (fully linked to master switch) */}
       <SettingsCard
         title={t('settings.web.thirdParty.title')}
         description={t('settings.web.thirdParty.desc')}
         className={thirdPartyDisabled ? opsCss.webSectionDisabled : undefined}
         data-testid="settings-web-third-party"
       >
+        <div className={opsCss.webPreferredRow}>
+          <SettingsRow
+            label={t('settings.web.thirdParty.preferredLabel')}
+            htmlFor={preferredEngineId}
+            muted={thirdPartyDisabled}
+            control={
+              <SettingsSelect
+                id={preferredEngineId}
+                value={fallbackThirdPartyProvider}
+                disabled={thirdPartyDisabled || busyAction !== null}
+                data-testid="web-preferred-engine-select"
+                onChange={e => {
+                  void updateField(
+                    'fallbackThirdPartyProvider',
+                    e.target.value as SettingsWebFormValues['fallbackThirdPartyProvider'],
+                  )
+                }}
+              >
+                <option value="auto">{t('settings.web.thirdParty.preferredAuto')}</option>
+                <option value="deepseek-search-api">DeepSeek</option>
+                <option value="bocha">{t('settings.web.thirdParty.bocha')}</option>
+                <option value="tavily">{t('settings.web.thirdParty.tavily')}</option>
+                <option value="brave">{t('settings.web.thirdParty.brave')}</option>
+                <option value="searxng">SearXNG</option>
+              </SettingsSelect>
+            }
+          />
+        </div>
+
         <div className={css.itemList}>
+          {/* DeepSeek Search API (reuses Models DEEPSEEK_API_KEY across all models) */}
+          <div className={css.itemRow} data-apsis-web-engine="deepseek-search-api">
+            <div className={css.itemHeader}>
+              <div className={css.itemMain}>
+                <div className={css.itemTitleRow}>
+                  <span className={css.itemTitle}>
+                    {t('settings.web.thirdParty.deepseek')}
+                  </span>
+                  <FieldHelpTip
+                    text={t('settings.web.thirdParty.deepseekHelp')}
+                    data-testid="web-deepseek-reuse-help"
+                  />
+                  <SettingsBadge tone={deepseekCrossModelReady ? 'success' : 'neutral'} dot>
+                    {deepseekCrossModelReady
+                      ? t('settings.common.ready')
+                      : deepseekApiKeyConfigured
+                        ? t('settings.common.disabled')
+                        : t('settings.common.unconfigured')}
+                  </SettingsBadge>
+                </div>
+              </div>
+
+              <div className={css.itemActions}>
+                <div className={opsCss.webDeepSeekToggleWrap}>
+                  <span id={deepseekReuseLabelId} className={opsCss.webDeepSeekToggleLabel}>
+                    {t('settings.web.thirdParty.deepseekReuse')}
+                  </span>
+                  <SettingsToggle
+                    checked={allowDeepSeekCrossModelSearch}
+                    disabled={thirdPartyDisabled || busyAction !== null}
+                    ariaLabelledBy={deepseekReuseLabelId}
+                    data-testid="web-deepseek-reuse-toggle"
+                    onChange={checked => {
+                      void updateField('allowDeepSeekCrossModelSearch', checked)
+                    }}
+                  />
+                </div>
+                <SettingsButton
+                  size="sm"
+                  variant="default"
+                  disabled={
+                    thirdPartyDisabled || busyAction !== null || !deepseekCrossModelEligible
+                  }
+                  data-testid="web-deepseek-test-btn"
+                  onClick={() => {
+                    void handleTestSearch('deepseek-search-api')
+                  }}
+                >
+                  {t('settings.web.route.test')}
+                </SettingsButton>
+              </div>
+            </div>
+
+            {!deepseekApiKeyConfigured && (
+              <div className={css.inlineActionRow}>
+                <SettingsInput
+                  id={deepseekKeyInputId}
+                  type="password"
+                  autoComplete="off"
+                  mono
+                  className={css.inlineGrow}
+                  value={deepseekDraft}
+                  disabled={thirdPartyDisabled || busyAction !== null}
+                  placeholder={t('settings.models.providers.apiKeyPlaceholder')}
+                  onChange={e => {
+                    const nextVal = e.target.value
+                    deepseekDraftRef.current = nextVal
+                    setDeepseekDraft(nextVal)
+                  }}
+                  onKeyDown={handleDeepSeekKeyDown}
+                />
+                <SettingsButton
+                  size="sm"
+                  variant="default"
+                  disabled={thirdPartyDisabled || busyAction !== null || !deepseekDraft.trim()}
+                  onClick={handleSaveDeepSeekKey}
+                >
+                  {t('settings.models.providers.saveKey')}
+                </SettingsButton>
+              </div>
+            )}
+          </div>
+
           {THIRD_PARTY_KEY_ENGINES.map(engine => {
             const status = findProviderStatus(snapshot?.providers, engine.id)
             const credRef =
@@ -890,7 +1043,7 @@ export function WebSearchSection({
             {recentSearches.map((item, idx) => (
               <div key={`${item.timestamp}-${String(idx)}`} className={css.itemRow}>
                 <div className={css.itemHeader}>
-                  <div className={css.itemMain}>
+                  <div className={`${css.itemMain} ${opsCss.webRecentMain}`}>
                     <div className={css.itemTitleRow}>
                       <span className={css.itemTitle}>{item.queryPreview}</span>
                       <SettingsBadge
@@ -917,9 +1070,15 @@ export function WebSearchSection({
                         duration: item.durationMs,
                       })}
                     </span>
-                    {item.errorMessage && <span className={css.itemSub}>{item.errorMessage}</span>}
+                    {item.errorMessage && (
+                      <span className={`${css.itemSub} ${opsCss.webRecentError}`}>
+                        {item.errorMessage}
+                      </span>
+                    )}
                   </div>
-                  <span className={css.itemSub}>{formatShortTime(item.timestamp)}</span>
+                  <span className={`${css.itemSub} ${opsCss.webRecentTime}`}>
+                    {formatShortTime(item.timestamp)}
+                  </span>
                 </div>
               </div>
             ))}

@@ -470,11 +470,18 @@ export interface SettingsModelsSectionAdapter {
 // Section 3: Web Search
 // ---------------------------------------------------------------------------
 
-export type FallbackThirdPartyChoice = 'auto' | 'bocha' | 'tavily' | 'brave' | 'searxng'
+export type FallbackThirdPartyChoice =
+  | 'auto'
+  | 'deepseek-search-api'
+  | 'bocha'
+  | 'tavily'
+  | 'brave'
+  | 'searxng'
 
 export interface SettingsWebFormValues {
   readonly enableWebSearch: boolean
   readonly preferNativeModelSearch: boolean
+  readonly allowDeepSeekCrossModelSearch: boolean
   readonly fallbackThirdPartyProvider: FallbackThirdPartyChoice
   readonly requestTimeoutMs: number
   readonly geminiGroundingEnabled: boolean

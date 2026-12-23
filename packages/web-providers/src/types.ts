@@ -18,12 +18,19 @@ export const THIRD_PARTY_PROVIDER_IDS = ['bocha', 'tavily', 'brave', 'searxng'] 
 
 export type ThirdPartyProviderId = (typeof THIRD_PARTY_PROVIDER_IDS)[number]
 
+export const GENERAL_SEARCH_PROVIDER_IDS = [
+  DEEPSEEK_SEARCH_API_PROVIDER_ID,
+  ...THIRD_PARTY_PROVIDER_IDS,
+] as const
+
+export type GeneralSearchProviderId = (typeof GENERAL_SEARCH_PROVIDER_IDS)[number]
+
 export type ApsisRegisteredSearchProviderId =
   | typeof APSIS_AUTO_PROVIDER_ID
   | ModelGroundingProviderId
   | ThirdPartyProviderId
 
-export type FallbackThirdPartyChoice = 'auto' | ThirdPartyProviderId
+export type FallbackThirdPartyChoice = 'auto' | GeneralSearchProviderId
 
 export type WebProviderKind = 'router' | 'deepseek-native' | 'model-grounding' | 'third-party'
 
@@ -79,6 +86,9 @@ export interface ApsisWebProvidersSnapshot {
   readonly revision: number
   readonly enableWebSearch: boolean
   readonly preferNativeModelSearch: boolean
+  readonly allowDeepSeekCrossModelSearch: boolean
+  readonly deepseekApiKeyConfigured: boolean
+  readonly deepseekCrossModelEligible?: boolean
   readonly fallbackThirdPartyProvider: FallbackThirdPartyChoice
   readonly activeWebSearchProvider: string
   readonly activeWebFetchProvider: string
@@ -93,6 +103,7 @@ export interface ApsisWebProvidersSnapshot {
 export interface WebProvidersEditableSettings {
   enableWebSearch?: boolean
   preferNativeModelSearch?: boolean
+  allowDeepSeekCrossModelSearch?: boolean
   fallbackThirdPartyProvider?: FallbackThirdPartyChoice
   requestTimeoutMs?: number
   // Model-native Route A grounding settings

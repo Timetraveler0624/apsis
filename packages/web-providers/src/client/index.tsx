@@ -279,7 +279,7 @@ export function apply(ctx: Context): () => void {
     }
 
     const keyTargets = [
-      { id: 'bocha', label: 'Bocha / 博查', ref: values.bochaApiKeyEnv || 'BOCHA_API_KEY' },
+      { id: 'bocha', label: 'Bocha', ref: values.bochaApiKeyEnv || 'BOCHA_API_KEY' },
       { id: 'tavily', label: 'Tavily', ref: values.tavilyApiKeyEnv || 'TAVILY_API_KEY' },
       { id: 'brave', label: 'Brave Search', ref: values.braveApiKeyEnv || 'BRAVE_API_KEY' },
     ]
@@ -338,7 +338,8 @@ export function apply(ctx: Context): () => void {
                 }}
               >
                 <option value="auto">{t('fallbackAuto')}</option>
-                <option value="bocha">bocha — Bocha / 博查搜索</option>
+                <option value="deepseek-search-api">deepseek-search-api — DeepSeek Search API</option>
+                <option value="bocha">bocha — Bocha</option>
                 <option value="tavily">tavily — Tavily Search</option>
                 <option value="brave">brave — Brave Web Search</option>
                 <option value="searxng">searxng — Self-hosted SearXNG</option>

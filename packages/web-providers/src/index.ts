@@ -27,6 +27,7 @@ import {
   ANTHROPIC_FORBIDDEN_OAUTH_REFS,
   isAnthropicOAuthTokenValue,
   isCredentialRefConfigured,
+  isDeepSeekApiKeyReady,
   isDeepSeekSearchReady,
   resolveDeepSeekSearchTarget,
   resolveModelGroundingEndpointAndCredential,
@@ -60,10 +61,12 @@ import {
   DEFAULT_OPENAI_MODEL,
   DEFAULT_OPENROUTER_BASE_URL,
   DEFAULT_OPENROUTER_MODEL,
+  isLegacyDefaultGroundingModel,
   mapClaudeWebSearchResponse,
   mapGeminiGroundingResponse,
   mapOpenAiWebSearchResponse,
   mapOpenRouterOnlineResponse,
+  resolveGroundingModel,
   WEB_GROUNDING_LEDGER_CATEGORY,
 } from './providers/model-grounding.js'
 import {
@@ -102,6 +105,8 @@ export {
   ANTHROPIC_FORBIDDEN_OAUTH_REFS,
   classifyNativeLlmProvider,
   isAnthropicOAuthTokenValue,
+  isDeepSeekApiKeyReady,
+  isLegacyDefaultGroundingModel,
   mapBochaResponse,
   mapBraveResponse,
   mapClaudeWebSearchResponse,
@@ -111,6 +116,7 @@ export {
   mapOpenRouterOnlineResponse,
   mapSearxngResponse,
   mapTavilyResponse,
+  resolveGroundingModel,
   WEB_GROUNDING_LEDGER_CATEGORY,
 }
 
@@ -177,8 +183,20 @@ export const Config = z.object({
         i18nKey: 'apsis.webProviders.fields.preferNativeModelSearch',
       }),
     ),
+  allowDeepSeekCrossModelSearch: z
+    .boolean()
+    .default(true)
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'routing',
+        order: 25,
+        i18nKey: 'apsis.webProviders.fields.allowDeepSeekCrossModelSearch',
+      }),
+    ),
   fallbackThirdPartyProvider: z
-    .union(['auto', 'bocha', 'tavily', 'brave', 'searxng'] as const)
+    .union(['auto', 'deepseek-search-api', 'bocha', 'tavily', 'brave', 'searxng'] as const)
     .default('auto')
     .volatile()
     .extra(
@@ -219,7 +237,7 @@ export const Config = z.object({
     ),
   geminiModel: z
     .string()
-    .default(DEFAULT_GEMINI_MODEL)
+    .default('')
     .volatile()
     .extra(
       'apsisUi',
@@ -270,7 +288,7 @@ export const Config = z.object({
     ),
   openaiModel: z
     .string()
-    .default(DEFAULT_OPENAI_MODEL)
+    .default('')
     .volatile()
     .extra(
       'apsisUi',
@@ -334,7 +352,7 @@ export const Config = z.object({
     ),
   claudeModel: z
     .string()
-    .default(DEFAULT_ANTHROPIC_MODEL)
+    .default('')
     .volatile()
     .extra(
       'apsisUi',
@@ -401,7 +419,7 @@ export const Config = z.object({
     ),
   openrouterModel: z
     .string()
-    .default(DEFAULT_OPENROUTER_MODEL)
+    .default('')
     .volatile()
     .extra(
       'apsisUi',
@@ -599,6 +617,7 @@ export const Config = z.object({
 export interface Config {
   enableWebSearch?: Volatile<boolean> | boolean
   preferNativeModelSearch?: Volatile<boolean> | boolean
+  allowDeepSeekCrossModelSearch?: Volatile<boolean> | boolean
   fallbackThirdPartyProvider?: Volatile<FallbackThirdPartyChoice> | FallbackThirdPartyChoice
   requestTimeoutMs?: Volatile<number> | number
   geminiGroundingEnabled?: Volatile<boolean> | boolean
@@ -784,24 +803,25 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
   const readSettings = () => ({
     enableWebSearch: readVolatile(config.enableWebSearch, true),
     preferNativeModelSearch: readVolatile(config.preferNativeModelSearch, true),
+    allowDeepSeekCrossModelSearch: readVolatile(config.allowDeepSeekCrossModelSearch, true),
     fallbackThirdPartyProvider: readVolatile<FallbackThirdPartyChoice>(config.fallbackThirdPartyProvider, 'auto'),
     requestTimeoutMs: readVolatile(config.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS),
     geminiGroundingEnabled: readVolatile(config.geminiGroundingEnabled, true),
-    geminiModel: readVolatile(config.geminiModel, DEFAULT_GEMINI_MODEL),
+    geminiModel: readVolatile(config.geminiModel, ''),
     geminiBaseURL: readVolatile(config.geminiBaseURL, ''),
     geminiApiKeyEnv: readVolatile(config.geminiApiKeyEnv, ''),
     openaiWebSearchEnabled: readVolatile(config.openaiWebSearchEnabled, true),
-    openaiModel: readVolatile(config.openaiModel, DEFAULT_OPENAI_MODEL),
+    openaiModel: readVolatile(config.openaiModel, ''),
     openaiBaseURL: readVolatile(config.openaiBaseURL, ''),
     openaiApiKeyEnv: readVolatile(config.openaiApiKeyEnv, ''),
     openaiSearchContextSize: readVolatile<'low' | 'medium' | 'high'>(config.openaiSearchContextSize, 'medium'),
     claudeWebSearchEnabled: readVolatile(config.claudeWebSearchEnabled, true),
-    claudeModel: readVolatile(config.claudeModel, DEFAULT_ANTHROPIC_MODEL),
+    claudeModel: readVolatile(config.claudeModel, ''),
     claudeBaseURL: readVolatile(config.claudeBaseURL, ''),
     claudeApiKeyEnv: readVolatile(config.claudeApiKeyEnv, ''),
     claudeMaxUses: readVolatile(config.claudeMaxUses, 0),
     openrouterOnlineEnabled: readVolatile(config.openrouterOnlineEnabled, true),
-    openrouterModel: readVolatile(config.openrouterModel, DEFAULT_OPENROUTER_MODEL),
+    openrouterModel: readVolatile(config.openrouterModel, ''),
     openrouterBaseURL: readVolatile(config.openrouterBaseURL, ''),
     openrouterApiKeyEnv: readVolatile(config.openrouterApiKeyEnv, ''),
     bochaApiKeyEnv: readVolatile(config.bochaApiKeyEnv, 'BOCHA_API_KEY'),
@@ -831,6 +851,9 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     revision: snapshotRevision,
     enableWebSearch: readSettings().enableWebSearch,
     preferNativeModelSearch: readSettings().preferNativeModelSearch,
+    allowDeepSeekCrossModelSearch: readSettings().allowDeepSeekCrossModelSearch,
+    deepseekApiKeyConfigured: false,
+    deepseekCrossModelEligible: false,
     fallbackThirdPartyProvider: readSettings().fallbackThirdPartyProvider,
     activeWebSearchProvider: readActiveWebSelection(ctx).searchProvider,
     activeWebFetchProvider: readActiveWebSelection(ctx).fetchProvider,
@@ -1063,7 +1086,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       id: DEEPSEEK_SEARCH_API_PROVIDER_ID,
       kind: 'deepseek-native',
       title: 'DeepSeek Search API (Native)',
-      enabled: cfg.enableWebSearch && cfg.preferNativeModelSearch,
+      enabled: cfg.enableWebSearch,
       configured: dsReady,
       ready: cfg.enableWebSearch && dsReady,
       credentialRef: dsTarget.apiKeyEnv,
@@ -1080,16 +1103,26 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       readValue: false,
     })
     const geminiDisplayEndpoint = sanitizeEndpointForDisplay(geminiResolved.baseURL)
+    const geminiResolvedModel = await resolveGroundingModel(ctx, {
+      providerId: 'gemini-grounding',
+      piProviderIds: ['google', 'gemini'],
+      configuredModel: cfg.geminiModel,
+    })
     statuses.push({
       id: 'gemini-grounding',
       kind: 'model-grounding',
       title: rawModelProviders['gemini-grounding'].title ?? 'gemini-grounding',
       enabled: cfg.enableWebSearch && cfg.geminiGroundingEnabled,
       configured: geminiResolved.configured,
-      ready: cfg.enableWebSearch && cfg.geminiGroundingEnabled && geminiResolved.configured && isValidHttpUrl(geminiResolved.baseURL),
+      ready:
+        cfg.enableWebSearch &&
+        cfg.geminiGroundingEnabled &&
+        geminiResolved.configured &&
+        isValidHttpUrl(geminiResolved.baseURL) &&
+        Boolean(geminiResolvedModel),
       ...(geminiResolved.sourceRef ? { credentialRef: geminiResolved.sourceRef } : {}),
       ...(geminiDisplayEndpoint ? { endpoint: geminiDisplayEndpoint } : {}),
-      model: nonEmptyString(cfg.geminiModel) ?? DEFAULT_GEMINI_MODEL,
+      ...(geminiResolvedModel ? { model: geminiResolvedModel } : {}),
       ...(geminiResolved.misconfiguredReason ? { note: geminiResolved.misconfiguredReason } : {}),
     })
 
@@ -1102,16 +1135,26 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       readValue: false,
     })
     const openaiDisplayEndpoint = sanitizeEndpointForDisplay(openaiResolved.baseURL)
+    const openaiResolvedModel = await resolveGroundingModel(ctx, {
+      providerId: 'openai-web-search',
+      piProviderIds: ['openai'],
+      configuredModel: cfg.openaiModel,
+    })
     statuses.push({
       id: 'openai-web-search',
       kind: 'model-grounding',
       title: rawModelProviders['openai-web-search'].title ?? 'openai-web-search',
       enabled: cfg.enableWebSearch && cfg.openaiWebSearchEnabled,
       configured: openaiResolved.configured,
-      ready: cfg.enableWebSearch && cfg.openaiWebSearchEnabled && openaiResolved.configured && isValidHttpUrl(openaiResolved.baseURL),
+      ready:
+        cfg.enableWebSearch &&
+        cfg.openaiWebSearchEnabled &&
+        openaiResolved.configured &&
+        isValidHttpUrl(openaiResolved.baseURL) &&
+        Boolean(openaiResolvedModel),
       ...(openaiResolved.sourceRef ? { credentialRef: openaiResolved.sourceRef } : {}),
       ...(openaiDisplayEndpoint ? { endpoint: openaiDisplayEndpoint } : {}),
-      model: nonEmptyString(cfg.openaiModel) ?? DEFAULT_OPENAI_MODEL,
+      ...(openaiResolvedModel ? { model: openaiResolvedModel } : {}),
       ...(openaiResolved.misconfiguredReason ? { note: openaiResolved.misconfiguredReason } : {}),
     })
 
@@ -1125,6 +1168,11 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       strictAnthropicApiKeyOnly: true,
     })
     const claudeDisplayEndpoint = sanitizeEndpointForDisplay(claudeResolved.baseURL)
+    const claudeResolvedModel = await resolveGroundingModel(ctx, {
+      providerId: 'claude-web-search',
+      piProviderIds: ['anthropic'],
+      configuredModel: cfg.claudeModel,
+    })
     const claudeNote = claudeResolved.oauthRejected
       ? 'OAuth/subscription tokens (sk-ant-oat*) are ignored; configure a standard ANTHROPIC_API_KEY to enable.'
       : claudeResolved.misconfiguredReason
@@ -1134,10 +1182,15 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       title: rawModelProviders['claude-web-search'].title ?? 'claude-web-search',
       enabled: cfg.enableWebSearch && cfg.claudeWebSearchEnabled,
       configured: claudeResolved.configured,
-      ready: cfg.enableWebSearch && cfg.claudeWebSearchEnabled && claudeResolved.configured && isValidHttpUrl(claudeResolved.baseURL),
+      ready:
+        cfg.enableWebSearch &&
+        cfg.claudeWebSearchEnabled &&
+        claudeResolved.configured &&
+        isValidHttpUrl(claudeResolved.baseURL) &&
+        Boolean(claudeResolvedModel),
       ...(claudeResolved.sourceRef ? { credentialRef: claudeResolved.sourceRef } : {}),
       ...(claudeDisplayEndpoint ? { endpoint: claudeDisplayEndpoint } : {}),
-      model: nonEmptyString(cfg.claudeModel) ?? DEFAULT_ANTHROPIC_MODEL,
+      ...(claudeResolvedModel ? { model: claudeResolvedModel } : {}),
       ...(claudeNote ? { note: claudeNote } : {}),
     })
 
@@ -1150,16 +1203,26 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       readValue: false,
     })
     const orDisplayEndpoint = sanitizeEndpointForDisplay(orResolved.baseURL)
+    const orResolvedModel = await resolveGroundingModel(ctx, {
+      providerId: 'openrouter-online',
+      piProviderIds: ['openrouter'],
+      configuredModel: cfg.openrouterModel,
+    })
     statuses.push({
       id: 'openrouter-online',
       kind: 'model-grounding',
       title: rawModelProviders['openrouter-online'].title ?? 'openrouter-online',
       enabled: cfg.enableWebSearch && cfg.openrouterOnlineEnabled,
       configured: orResolved.configured,
-      ready: cfg.enableWebSearch && cfg.openrouterOnlineEnabled && orResolved.configured && isValidHttpUrl(orResolved.baseURL),
+      ready:
+        cfg.enableWebSearch &&
+        cfg.openrouterOnlineEnabled &&
+        orResolved.configured &&
+        isValidHttpUrl(orResolved.baseURL) &&
+        Boolean(orResolvedModel),
       ...(orResolved.sourceRef ? { credentialRef: orResolved.sourceRef } : {}),
       ...(orDisplayEndpoint ? { endpoint: orDisplayEndpoint } : {}),
-      model: nonEmptyString(cfg.openrouterModel) ?? DEFAULT_OPENROUTER_MODEL,
+      ...(orResolvedModel ? { model: orResolvedModel } : {}),
       ...(orResolved.misconfiguredReason ? { note: orResolved.misconfiguredReason } : {}),
     })
 
@@ -1268,9 +1331,12 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     const cfg = readSettings()
     const selection = readActiveWebSelection(ctx)
     const effectiveLlm = llmProviderOverride ?? resolveCurrentLlmProvider(ctx)
-    const [providers, currentRoute] = await Promise.all([
+    const dsTarget = resolveDeepSeekSearchTarget(ctx)
+    const [providers, currentRoute, deepseekApiKeyConfigured, deepseekCrossModelEligible] = await Promise.all([
       buildProviderStatuses(effectiveLlm),
       resolveRouteForDisplay(effectiveLlm),
+      isCredentialRefConfigured(ctx, dsTarget.apiKeyEnv),
+      isDeepSeekApiKeyReady(ctx),
     ])
     const fetchList = ctx.web.listProviders().fetch
     const fetchHealthy = fetchList.length > 0 && (await ctx.web.fetchReady(effectiveLlm))
@@ -1279,6 +1345,9 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       revision,
       enableWebSearch: cfg.enableWebSearch,
       preferNativeModelSearch: cfg.preferNativeModelSearch,
+      allowDeepSeekCrossModelSearch: cfg.allowDeepSeekCrossModelSearch,
+      deepseekApiKeyConfigured,
+      deepseekCrossModelEligible,
       fallbackThirdPartyProvider: cfg.fallbackThirdPartyProvider,
       activeWebSearchProvider: selection.searchProvider,
       activeWebFetchProvider: selection.fetchProvider,
@@ -1291,14 +1360,27 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     }
   }
 
+  let latestRefreshSeq = 0
+
   const refreshSnapshot = async (llmProvider?: string): Promise<ApsisWebProvidersSnapshot> => {
     const explicitLlm = nonEmptyString(llmProvider)
     if (explicitLlm !== undefined) {
       // Request-scoped preview must NOT overwrite global cachedSnapshot.currentRoute or push misleading SSE ticks
       return buildSnapshotView(explicitLlm, snapshotRevision)
     }
-    const nextSnap = await buildSnapshotView(undefined, ++snapshotRevision)
-    cachedSnapshot = nextSnap
+    const refreshSeq = ++latestRefreshSeq
+    const built = await buildSnapshotView(undefined, snapshotRevision)
+    // Only commit the latest global refresh so a slower earlier refresh never rolls back newer state (P2-04)
+    if (disposed || refreshSeq !== latestRefreshSeq) {
+      return cachedSnapshot
+    }
+    cachedSnapshot = {
+      ...built,
+      revision: ++snapshotRevision,
+      lastSearch: recentSearches[0] ?? null,
+      recentSearches: [...recentSearches],
+      lastError,
+    }
     notifySubscribers()
     return cachedSnapshot
   }
@@ -1324,6 +1406,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     const cfg = readSettings()
     const allowed = new Set<string>(BASE_MANAGED_CREDENTIAL_REFS)
     const configuredRefs = [
+      resolveDeepSeekSearchTarget(ctx).apiKeyEnv,
       cfg.bochaApiKeyEnv,
       cfg.tavilyApiKeyEnv,
       cfg.braveApiKeyEnv,
@@ -1422,7 +1505,50 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       result = outcome.result
       resolvedProviderId = outcome.resolution.resolvedProviderId
     } else if (targetId === DEEPSEEK_SEARCH_API_PROVIDER_ID) {
-      result = await deepseekDelegate.search({ query, maxResults: 3 }, options.llmProvider, options.signal)
+      if (!readSettings().enableWebSearch) {
+        throw new WebError(
+          'Web search is disabled in Apsis settings (enableWebSearch: false). Local web_fetch remains active.',
+          'WEB_SEARCH_DISABLED',
+        )
+      }
+      const effectiveLlm = options.llmProvider ?? resolveCurrentLlmProvider(ctx)
+      // Direct testing of deepseek-search-api ALWAYS enforces the API-key cross-model contract (P1-01);
+      // native DeepSeek account sessions are tested via apsis-auto.
+      if (!deepseekDelegate.searchCrossModel) {
+        throw new WebError(
+          'DeepSeek cross-model search delegate is unavailable.',
+          'WEB_PROVIDER_CREDENTIAL_MISSING',
+        )
+      }
+      try {
+        result = await deepseekDelegate.searchCrossModel({ query, maxResults: 3 }, options.signal)
+        pushSearchEvent({
+          timestamp: Date.now(),
+          queryPreview: queryPreview(query),
+          ...(effectiveLlm ? { llmProvider: effectiveLlm } : {}),
+          resolvedProviderId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+          kind: 'third-party',
+          sourceCount: result.sources.length,
+          hasSynthesizedContent: Boolean(result.content && result.content.length > 0),
+          durationMs: Date.now() - startedAt,
+          status: 'ok',
+        })
+      } catch (error) {
+        const status = error instanceof WebError && error.code === 'WEB_ABORTED' ? 'aborted' : 'error'
+        pushSearchEvent({
+          timestamp: Date.now(),
+          queryPreview: queryPreview(query),
+          ...(effectiveLlm ? { llmProvider: effectiveLlm } : {}),
+          resolvedProviderId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+          kind: 'third-party',
+          sourceCount: 0,
+          hasSynthesizedContent: false,
+          durationMs: Date.now() - startedAt,
+          status,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
     } else {
       const provider = registeredDirectProviders.get(targetId)
       if (!provider) {
@@ -1553,24 +1679,34 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     })
   })
 
-  // Observe live registry / credential / config mutations to keep SSE snapshot fresh
+  // Observe live registry / credential / config / model catalog mutations to keep SSE snapshot fresh (P2-03)
   ctx.on('web/providers-changed', () => {
     scheduleRefresh()
   })
   ctx.on('loader/volatile-update', () => {
     scheduleRefresh()
   })
-  ;(ctx as unknown as { on(event: string, listener: () => void): () => void }).on(
-    'credentials/reference-updated',
+  const untypedOn = ctx as unknown as {
+    on(event: string, listener: () => void, options?: { global?: boolean }): () => void
+  }
+  untypedOn.on('credentials/reference-updated', () => {
+    scheduleRefresh()
+  })
+  untypedOn.on('credentials/record-updated', () => {
+    scheduleRefresh()
+  })
+  untypedOn.on('llm/models-updated', () => {
+    scheduleRefresh()
+  })
+  untypedOn.on('llm/adapters-updated', () => {
+    scheduleRefresh()
+  })
+  untypedOn.on(
+    'app-boot/config-reload',
     () => {
       scheduleRefresh()
     },
-  )
-  ;(ctx as unknown as { on(event: string, listener: () => void): () => void }).on(
-    'credentials/record-updated',
-    () => {
-      scheduleRefresh()
-    },
+    { global: true },
   )
 
   scheduleRefresh()

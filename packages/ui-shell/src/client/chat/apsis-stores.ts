@@ -1258,7 +1258,16 @@ export interface ApsisWebProvidersSnapshotLike {
   readonly revision?: number
   readonly enableWebSearch: boolean
   readonly preferNativeModelSearch?: boolean
-  readonly fallbackThirdPartyProvider?: 'auto' | 'bocha' | 'tavily' | 'brave' | 'searxng'
+  readonly allowDeepSeekCrossModelSearch?: boolean
+  readonly deepseekApiKeyConfigured?: boolean
+  readonly deepseekCrossModelEligible?: boolean
+  readonly fallbackThirdPartyProvider?:
+    | 'auto'
+    | 'deepseek-search-api'
+    | 'bocha'
+    | 'tavily'
+    | 'brave'
+    | 'searxng'
   readonly activeWebSearchProvider?: string
   readonly activeWebFetchProvider?: string
   readonly fetchHealthy: boolean

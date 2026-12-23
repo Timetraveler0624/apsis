@@ -37,6 +37,8 @@ export interface PiAiRouteHints {
   readonly apiKeyEnv?: string
   readonly baseURL?: string
   readonly headers?: Readonly<Record<string, string>>
+  readonly configuredModels?: readonly string[]
+  readonly modelSelectionMode?: 'catalog' | 'curated'
 }
 
 export interface ResolvedApiCredential {
@@ -168,10 +170,30 @@ export function readPiAiRouteHints(ctx: Context, routeIds: readonly string[]): P
       }
       if (Object.keys(cleanHeaders).length > 0) headers = cleanHeaders
     }
+    let configuredModels: string[] | undefined
+    if (Array.isArray(profile.models)) {
+      const seen = new Set<string>()
+      const picked: string[] = []
+      for (const entry of profile.models) {
+        const rawId = typeof entry === 'string' ? entry : isRecord(entry) ? entry.id : undefined
+        const cleanId = nonEmptyString(rawId)
+        if (cleanId && !seen.has(cleanId)) {
+          seen.add(cleanId)
+          picked.push(cleanId)
+        }
+      }
+      if (picked.length > 0) configuredModels = picked
+    }
+    const modelSelectionMode =
+      profile.modelSelectionMode === 'curated' || profile.modelSelectionMode === 'catalog'
+        ? profile.modelSelectionMode
+        : undefined
     return {
       ...(apiKeyEnv !== undefined ? { apiKeyEnv } : {}),
       ...(baseURL !== undefined ? { baseURL } : {}),
       ...(headers !== undefined ? { headers } : {}),
+      ...(configuredModels !== undefined ? { configuredModels } : {}),
+      ...(modelSelectionMode !== undefined ? { modelSelectionMode } : {}),
     }
   }
   return {}
@@ -499,15 +521,19 @@ export function resolveDeepSeekSearchTarget(ctx: Context): DeepSeekSearchTarget 
     }
   }
 
-  // Respect official DeepSeek API-key route origin if mounted
+  // Respect official DeepSeek API-key route origin (config baseURL or DEEPSEEK_BASE_URL env) if mounted
   const officialCfg = findActiveLoaderConfig(ctx, LLM_DEEPSEEK_API_KEY_PACKAGE)
-  const officialBase = nonEmptyString(unwrapVolatile(officialCfg?.baseURL))
+  const officialBase =
+    nonEmptyString(unwrapVolatile(officialCfg?.baseURL)) ?? readAmbientEnv(ctx, 'DEEPSEEK_BASE_URL')
   const officialKeyEnv = nonEmptyString(unwrapVolatile(officialCfg?.apiKeyEnv)) ?? 'DEEPSEEK_API_KEY'
 
   let baseURL = 'https://api.deepseek.com/v1/tools'
+  let customEndpoint = false
   if (officialBase && isValidHttpUrl(officialBase)) {
     try {
-      baseURL = `${new URL(officialBase).origin}/v1/tools`
+      const origin = new URL(officialBase).origin
+      baseURL = `${origin}/v1/tools`
+      customEndpoint = !isSameHttpOrigin(origin, 'https://api.deepseek.com')
     } catch {
       baseURL = 'https://api.deepseek.com/v1/tools'
     }
@@ -517,10 +543,34 @@ export function resolveDeepSeekSearchTarget(ctx: Context): DeepSeekSearchTarget 
     baseURL,
     billing,
     apiKeyEnv: officialKeyEnv,
-    customEndpoint: false,
+    customEndpoint,
     count,
     requestsPerSecond,
     sendOriginalQuestion,
+  }
+}
+
+export async function isDeepSeekApiKeyReady(ctx: Context): Promise<boolean> {
+  const target = resolveDeepSeekSearchTarget(ctx)
+  if (target.billing === 'account') return false
+  return isCredentialRefConfigured(ctx, target.apiKeyEnv)
+}
+
+export async function resolveDeepSeekApiKeyAuth(ctx: Context): Promise<{
+  readonly kind: 'api-key'
+  readonly endpoint: string
+  readonly headers: Readonly<Record<string, string>>
+  readonly secret: string
+} | null> {
+  const target = resolveDeepSeekSearchTarget(ctx)
+  if (target.billing === 'account') return null
+  const key = await resolveCredentialRefValue(ctx, target.apiKeyEnv)
+  if (!key) return null
+  return {
+    kind: 'api-key',
+    endpoint: `${target.baseURL}/search`,
+    headers: { authorization: `Bearer ${key}` },
+    secret: key,
   }
 }
 
@@ -623,6 +673,10 @@ export async function resolveDeepSeekSearchAuth(
     return (await tryAccount()) ?? (await tryApiKey())
   }
   if (llmProvider === 'deepseek-official') {
+    return tryApiKey()
+  }
+  // Any explicit non-DeepSeek conversation route MUST NOT reuse DeepSeek account sign-in tokens (P1-01)
+  if (llmProvider !== undefined && llmProvider !== 'deepseek') {
     return tryApiKey()
   }
   return (await tryApiKey()) ?? (await tryAccount())

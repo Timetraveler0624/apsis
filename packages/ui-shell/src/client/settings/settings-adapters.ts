@@ -4868,6 +4868,8 @@ export function createMockSettingsAdapter(
     revision: 4,
     enableWebSearch: true,
     preferNativeModelSearch: true,
+    allowDeepSeekCrossModelSearch: true,
+    deepseekApiKeyConfigured: !isError,
     fallbackThirdPartyProvider: 'auto',
     activeWebSearchProvider: 'apsis-auto',
     activeWebFetchProvider: 'http',
@@ -4899,7 +4901,6 @@ export function createMockSettingsAdapter(
         configured: true,
         ready: !isError,
         credentialRef: 'GEMINI_API_KEY',
-        model: 'gemini-2.5-flash',
       },
       {
         id: 'openai-web-search',
@@ -4909,7 +4910,6 @@ export function createMockSettingsAdapter(
         configured: true,
         ready: true,
         credentialRef: 'OPENAI_API_KEY',
-        model: 'gpt-4.1-mini',
       },
       {
         id: 'claude-web-search',
@@ -4919,12 +4919,11 @@ export function createMockSettingsAdapter(
         configured: false,
         ready: false,
         credentialRef: 'ANTHROPIC_API_KEY',
-        model: 'claude-haiku-4-5',
       },
       {
         id: 'bocha',
         kind: 'third-party',
-        title: 'Bocha / 博查',
+        title: 'Bocha',
         enabled: true,
         configured: true,
         ready: true,
@@ -4982,18 +4981,19 @@ export function createMockSettingsAdapter(
     formValues: {
       enableWebSearch: true,
       preferNativeModelSearch: true,
+      allowDeepSeekCrossModelSearch: true,
       fallbackThirdPartyProvider: 'auto',
       requestTimeoutMs: 55000,
       geminiGroundingEnabled: true,
-      geminiModel: 'gemini-2.5-flash',
+      geminiModel: '',
       openaiWebSearchEnabled: true,
-      openaiModel: 'gpt-4.1-mini',
+      openaiModel: '',
       openaiSearchContextSize: 'medium',
       claudeWebSearchEnabled: true,
-      claudeModel: 'claude-haiku-4-5',
+      claudeModel: '',
       claudeMaxUses: 0,
       openrouterOnlineEnabled: true,
-      openrouterModel: 'openai/gpt-4o-mini',
+      openrouterModel: '',
       bochaApiKeyEnv: 'BOCHA_API_KEY',
       tavilyApiKeyEnv: 'TAVILY_API_KEY',
       braveApiKeyEnv: 'BRAVE_API_KEY',
@@ -5866,6 +5866,9 @@ export function createMockSettingsAdapter(
                 ...(field === 'preferNativeModelSearch'
                   ? { preferNativeModelSearch: Boolean(value) }
                   : {}),
+                ...(field === 'allowDeepSeekCrossModelSearch'
+                  ? { allowDeepSeekCrossModelSearch: Boolean(value) }
+                  : {}),
                 ...(field === 'fallbackThirdPartyProvider'
                   ? {
                       fallbackThirdPartyProvider:
@@ -5882,6 +5885,7 @@ export function createMockSettingsAdapter(
           snapshot: prev.snapshot
             ? {
                 ...prev.snapshot,
+                ...(ref === 'DEEPSEEK_API_KEY' ? { deepseekApiKeyConfigured: true } : {}),
                 providers: prev.snapshot.providers?.map(p =>
                   p.credentialRef === ref ? { ...p, configured: true, ready: p.enabled } : p,
                 ),
@@ -5895,6 +5899,7 @@ export function createMockSettingsAdapter(
           snapshot: prev.snapshot
             ? {
                 ...prev.snapshot,
+                ...(ref === 'DEEPSEEK_API_KEY' ? { deepseekApiKeyConfigured: false } : {}),
                 providers: prev.snapshot.providers?.map(p =>
                   p.credentialRef === ref ? { ...p, configured: false, ready: false } : p,
                 ),

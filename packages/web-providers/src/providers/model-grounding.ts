@@ -38,6 +38,199 @@ export const DEFAULT_ANTHROPIC_VERSION = '2023-06-01'
 export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
 export const DEFAULT_OPENROUTER_MODEL = 'openai/gpt-4o-mini'
 
+/**
+ * Legacy hardcoded defaults shipped before UX-7.5b dynamic model resolution.
+ * Treated as unset so persisted old configs automatically follow the active / configured model
+ * instead of failing with HTTP 404 when an old model retires.
+ */
+export const LEGACY_GROUNDING_DEFAULT_MODELS: Readonly<Record<ModelGroundingProviderId, ReadonlySet<string>>> = {
+  'gemini-grounding': new Set([DEFAULT_GEMINI_MODEL, `models/${DEFAULT_GEMINI_MODEL}`]),
+  'openai-web-search': new Set([DEFAULT_OPENAI_MODEL]),
+  'claude-web-search': new Set([DEFAULT_ANTHROPIC_MODEL]),
+  'openrouter-online': new Set([DEFAULT_OPENROUTER_MODEL]),
+}
+
+export function isLegacyDefaultGroundingModel(
+  providerId: ModelGroundingProviderId,
+  model: string | undefined,
+): boolean {
+  const clean = nonEmptyString(model)
+  if (!clean) return false
+  return LEGACY_GROUNDING_DEFAULT_MODELS[providerId].has(clean)
+}
+
+function matchesProviderRouteIds(provider: string | undefined, routeIds: readonly string[]): boolean {
+  const normalized = nonEmptyString(provider)?.toLowerCase()
+  if (!normalized) return false
+  return routeIds.some(id => id.toLowerCase() === normalized)
+}
+
+function readCandidateSelection(
+  raw: unknown,
+): { readonly provider: string; readonly model: string } | undefined {
+  if (!isRecord(raw)) return undefined
+  const provider = nonEmptyString(raw.provider)
+  const model = nonEmptyString(raw.model)
+  if (!provider || !model) return undefined
+  return { provider, model }
+}
+
+/**
+ * Dynamically resolve the model ID used for a Route-A native grounding call (Scheme A):
+ * 1. Explicit non-legacy override configured on web-providers
+ * 2. Active conversation's current model (when same vendor family)
+ * 3. Global default model (when same vendor family)
+ * 4. Apsis auxiliary model slot (when same vendor family)
+ * 5. First curated/configured model under Settings -> Models for that vendor
+ * 6. First available model reported by `ctx.llm.listModels(routeId)`
+ */
+export async function resolveGroundingModel(
+  ctx: Context,
+  options: {
+    readonly providerId: ModelGroundingProviderId
+    readonly piProviderIds: readonly string[]
+    readonly configuredModel?: string
+  },
+): Promise<string | undefined> {
+  // 1. Explicit non-legacy user override
+  const explicit = nonEmptyString(options.configuredModel)
+  if (explicit && !isLegacyDefaultGroundingModel(options.providerId, explicit)) {
+    return explicit
+  }
+
+  // 2. Active session's current model (Scheme A: follow the live chat model directly)
+  try {
+    const agentsSvc = (
+      ctx as unknown as {
+        get(k: 'agents'):
+          | {
+              currentInitiator?: () =>
+                | {
+                    session?: { requestContext?: () => unknown }
+                    model?: { current?: () => unknown }
+                  }
+                | undefined
+            }
+          | undefined
+      }
+    ).get('agents')
+    const initiator = agentsSvc?.currentInitiator?.()
+    const fromRequestCtx = readCandidateSelection(initiator?.session?.requestContext?.())
+    if (fromRequestCtx && matchesProviderRouteIds(fromRequestCtx.provider, options.piProviderIds)) {
+      return fromRequestCtx.model
+    }
+    const fromAgentModel = readCandidateSelection(initiator?.model?.current?.())
+    if (fromAgentModel && matchesProviderRouteIds(fromAgentModel.provider, options.piProviderIds)) {
+      return fromAgentModel.model
+    }
+  } catch {
+    // Ignore when agents service or active session is unavailable
+  }
+
+  const hints = readPiAiRouteHints(ctx, options.piProviderIds)
+  const isPersistedModelAllowed = (modelId: string): boolean => {
+    if (hints.modelSelectionMode !== 'curated') return true
+    return Boolean(hints.configuredModels?.includes(modelId))
+  }
+
+  // 3. Global default model (skip if removed under curated mode: P2-02)
+  try {
+    const defaultModelSvc = (
+      ctx as unknown as {
+        get(k: 'agentDefaultModel'): { currentSelection?: () => unknown } | undefined
+      }
+    ).get('agentDefaultModel')
+    const defSel = readCandidateSelection(defaultModelSvc?.currentSelection?.())
+    if (
+      defSel &&
+      matchesProviderRouteIds(defSel.provider, options.piProviderIds) &&
+      isPersistedModelAllowed(defSel.model)
+    ) {
+      return defSel.model
+    }
+  } catch {
+    // Ignore when default model service is absent
+  }
+
+  // 4. Apsis auxiliary model slot via `coreInfra.resolveModelSlot('auxiliary')` (P2-01)
+  try {
+    const coreInfra = (
+      ctx as unknown as {
+        get(k: 'apsisCoreInfra'):
+          | {
+              resolveModelSlot?: (target: 'auxiliary' | 'organizer' | 'judge' | 'selfCognition') => unknown
+              getSnapshot?: () => unknown
+            }
+          | undefined
+      }
+    ).get('apsisCoreInfra')
+    const slotCandidates: unknown[] = []
+    if (typeof coreInfra?.resolveModelSlot === 'function') {
+      slotCandidates.push(
+        coreInfra.resolveModelSlot('auxiliary'),
+        coreInfra.resolveModelSlot('selfCognition'),
+      )
+    } else {
+      const snap = coreInfra?.getSnapshot?.()
+      if (isRecord(snap) && isRecord(snap.modelSlots)) {
+        const aux = snap.modelSlots.auxiliary
+        const selfCog = snap.modelSlots.selfCognition
+        if (isRecord(aux)) slotCandidates.push(aux.effective)
+        if (isRecord(selfCog)) slotCandidates.push(selfCog.effective)
+      }
+    }
+    for (const candidate of slotCandidates) {
+      const sel = readCandidateSelection(candidate)
+      if (
+        sel &&
+        matchesProviderRouteIds(sel.provider, options.piProviderIds) &&
+        isPersistedModelAllowed(sel.model)
+      ) {
+        return sel.model
+      }
+    }
+  } catch {
+    // Ignore when core-infra service is absent
+  }
+
+  // 5. User-selected models for this vendor under Settings -> Models (`llm-pi-ai` / `@apsis-ai/llm-pi`)
+  if (hints.configuredModels && hints.configuredModels.length > 0) {
+    return hints.configuredModels[0]
+  }
+
+  // 6. Live `ctx.llm.listModels(routeId)` catalog fallback
+  try {
+    const llmSvc = (
+      ctx as unknown as {
+        get(k: 'llm'):
+          | {
+              listModels?: (provider: string) => Promise<readonly { readonly id?: unknown }[]>
+            }
+          | undefined
+      }
+    ).get('llm')
+    if (llmSvc && typeof llmSvc.listModels === 'function') {
+      for (const routeId of options.piProviderIds) {
+        try {
+          const list = await llmSvc.listModels(routeId)
+          if (Array.isArray(list)) {
+            for (const entry of list) {
+              const id = nonEmptyString(entry?.id)
+              if (id) return id
+            }
+          }
+        } catch {
+          // Try next routeId alias
+        }
+      }
+    }
+  } catch {
+    // Ignore when llm service is absent
+  }
+
+  return undefined
+}
+
 export const WEB_GROUNDING_LEDGER_CATEGORY = 'web:grounding' as const
 
 /** Indicative per-request / per-result grounding tool surcharges in USD (W-P2-05). */
@@ -592,7 +785,13 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
       const cfg = deps.getConfig()
       if (!cfg.enableWebSearch || !cfg.geminiGroundingEnabled) return false
       const resolved = await resolvePaired(cfg, false)
-      return resolved.configured && isValidHttpUrl(resolved.baseURL)
+      if (!resolved.configured || !isValidHttpUrl(resolved.baseURL)) return false
+      const model = await resolveGroundingModel(deps.ctx, {
+        providerId: 'gemini-grounding',
+        piProviderIds: ['google', 'gemini'],
+        configuredModel: cfg.geminiModel,
+      })
+      return Boolean(model)
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
@@ -613,7 +812,17 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
         throw new WebError('Gemini grounding baseURL is not a valid HTTP(S) URL.', 'WEB_PROVIDER_MISCONFIGURED')
       }
 
-      const model = nonEmptyString(cfg.geminiModel) ?? DEFAULT_GEMINI_MODEL
+      const model = await resolveGroundingModel(deps.ctx, {
+        providerId: 'gemini-grounding',
+        piProviderIds: ['google', 'gemini'],
+        configuredModel: cfg.geminiModel,
+      })
+      if (!model) {
+        throw new WebError(
+          'Gemini native search has no active or configured Gemini model. Select at least one model under Settings -> Models -> Google Gemini.',
+          'WEB_PROVIDER_MISCONFIGURED',
+        )
+      }
       const normalizedModel = model.replace(/^models\//u, '')
       const endpoint = `${resolved.baseURL}/models/${encodeURIComponent(normalizedModel)}:generateContent`
       const maxResults = clampMaxResults(request.maxResults, 10, 20)
@@ -712,7 +921,13 @@ export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps):
       const cfg = deps.getConfig()
       if (!cfg.enableWebSearch || !cfg.openaiWebSearchEnabled) return false
       const resolved = await resolvePaired(cfg, false)
-      return resolved.configured && isValidHttpUrl(resolved.baseURL)
+      if (!resolved.configured || !isValidHttpUrl(resolved.baseURL)) return false
+      const model = await resolveGroundingModel(deps.ctx, {
+        providerId: 'openai-web-search',
+        piProviderIds: ['openai'],
+        configuredModel: cfg.openaiModel,
+      })
+      return Boolean(model)
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
@@ -733,7 +948,17 @@ export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps):
         throw new WebError('OpenAI web search baseURL is not a valid HTTP(S) URL.', 'WEB_PROVIDER_MISCONFIGURED')
       }
 
-      const model = nonEmptyString(cfg.openaiModel) ?? DEFAULT_OPENAI_MODEL
+      const model = await resolveGroundingModel(deps.ctx, {
+        providerId: 'openai-web-search',
+        piProviderIds: ['openai'],
+        configuredModel: cfg.openaiModel,
+      })
+      if (!model) {
+        throw new WebError(
+          'OpenAI native search has no active or configured OpenAI model. Select at least one model under Settings -> Models -> OpenAI.',
+          'WEB_PROVIDER_MISCONFIGURED',
+        )
+      }
       const endpoint = resolved.baseURL.endsWith('/responses') ? resolved.baseURL : `${resolved.baseURL}/responses`
       const maxResults = clampMaxResults(request.maxResults, 10, 20)
       const contextSize = cfg.openaiSearchContextSize || 'medium'
@@ -835,7 +1060,13 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
       const cfg = deps.getConfig()
       if (!cfg.enableWebSearch || !cfg.claudeWebSearchEnabled) return false
       const resolved = await resolvePaired(cfg, false)
-      return resolved.configured && isValidHttpUrl(resolved.baseURL)
+      if (!resolved.configured || !isValidHttpUrl(resolved.baseURL)) return false
+      const model = await resolveGroundingModel(deps.ctx, {
+        providerId: 'claude-web-search',
+        piProviderIds: ['anthropic'],
+        configuredModel: cfg.claudeModel,
+      })
+      return Boolean(model)
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
@@ -862,7 +1093,17 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
         throw new WebError('Claude web search baseURL is not a valid HTTP(S) URL.', 'WEB_PROVIDER_MISCONFIGURED')
       }
 
-      const model = nonEmptyString(cfg.claudeModel) ?? DEFAULT_ANTHROPIC_MODEL
+      const model = await resolveGroundingModel(deps.ctx, {
+        providerId: 'claude-web-search',
+        piProviderIds: ['anthropic'],
+        configuredModel: cfg.claudeModel,
+      })
+      if (!model) {
+        throw new WebError(
+          'Claude native search has no active or configured Anthropic model. Select at least one model under Settings -> Models -> Anthropic.',
+          'WEB_PROVIDER_MISCONFIGURED',
+        )
+      }
       const endpoint = resolved.baseURL.endsWith('/messages')
         ? resolved.baseURL
         : resolved.baseURL.endsWith('/v1')
@@ -1015,7 +1256,13 @@ export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps)
       const cfg = deps.getConfig()
       if (!cfg.enableWebSearch || !cfg.openrouterOnlineEnabled) return false
       const resolved = await resolvePaired(cfg, false)
-      return resolved.configured && isValidHttpUrl(resolved.baseURL)
+      if (!resolved.configured || !isValidHttpUrl(resolved.baseURL)) return false
+      const model = await resolveGroundingModel(deps.ctx, {
+        providerId: 'openrouter-online',
+        piProviderIds: ['openrouter'],
+        configuredModel: cfg.openrouterModel,
+      })
+      return Boolean(model)
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
@@ -1039,7 +1286,17 @@ export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps)
         throw new WebError('OpenRouter online baseURL is not a valid HTTP(S) URL.', 'WEB_PROVIDER_MISCONFIGURED')
       }
 
-      const rawModel = nonEmptyString(cfg.openrouterModel) ?? DEFAULT_OPENROUTER_MODEL
+      const rawModel = await resolveGroundingModel(deps.ctx, {
+        providerId: 'openrouter-online',
+        piProviderIds: ['openrouter'],
+        configuredModel: cfg.openrouterModel,
+      })
+      if (!rawModel) {
+        throw new WebError(
+          'OpenRouter native search has no active or configured OpenRouter model. Select at least one model under Settings -> Models -> OpenRouter.',
+          'WEB_PROVIDER_MISCONFIGURED',
+        )
+      }
       const endpoint = resolved.baseURL.endsWith('/chat/completions')
         ? resolved.baseURL
         : `${resolved.baseURL}/chat/completions`

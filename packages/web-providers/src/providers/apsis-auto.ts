@@ -8,7 +8,13 @@ import {
   type WebSearchResult,
   type WebSearchSource,
 } from '@deepseek-ai/dsh-web'
-import { isDeepSeekSearchReady, resolveDeepSeekSearchAuth, resolveDeepSeekSearchTarget } from '../credentials.js'
+import {
+  isDeepSeekApiKeyReady,
+  isDeepSeekSearchReady,
+  resolveDeepSeekApiKeyAuth,
+  resolveDeepSeekSearchAuth,
+  resolveDeepSeekSearchTarget,
+} from '../credentials.js'
 import {
   ApsisWebHttpError,
   clampMaxResults,
@@ -32,6 +38,8 @@ import {
 export interface DeepSeekSearchDelegate {
   isReady(llmProvider: string | undefined): Promise<boolean>
   search(request: WebSearchRequest, llmProvider: string | undefined, signal?: AbortSignal): Promise<WebSearchResult>
+  isCrossModelReady?(): Promise<boolean>
+  searchCrossModel?(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult>
 }
 
 export interface ApsisAutoRouterDeps {
@@ -39,6 +47,7 @@ export interface ApsisAutoRouterDeps {
   readonly getConfig: () => {
     readonly enableWebSearch: boolean
     readonly preferNativeModelSearch: boolean
+    readonly allowDeepSeekCrossModelSearch?: boolean
     readonly fallbackThirdPartyProvider: FallbackThirdPartyChoice
     readonly requestTimeoutMs: number
   }
@@ -88,12 +97,34 @@ export function classifyNativeLlmProvider(
   return null
 }
 
-export function resolveCurrentLlmProvider(ctx: Context): string | undefined {
+export interface ActiveLlmSelection {
+  readonly provider?: string
+  readonly model?: string
+}
+
+export function resolveCurrentLlmSelection(ctx: Context): ActiveLlmSelection | undefined {
   try {
     const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
-    const initiatorProvider = agentsSvc?.currentInitiator()?.session.requestContext()?.provider
-    if (initiatorProvider && initiatorProvider.trim().length > 0) {
-      return initiatorProvider.trim()
+    const initiator = agentsSvc?.currentInitiator()
+    const reqCtx = initiator?.session.requestContext() as { provider?: unknown; model?: unknown } | undefined
+    const reqProvider = nonEmptyString(reqCtx?.provider)
+    const reqModel = nonEmptyString(reqCtx?.model)
+    if (reqProvider) {
+      return {
+        provider: reqProvider,
+        ...(reqModel !== undefined ? { model: reqModel } : {}),
+      }
+    }
+    const agentModelCurrent = (
+      initiator as { model?: { current?: () => { provider?: unknown; model?: unknown } | undefined } } | undefined
+    )?.model?.current?.()
+    const curProvider = nonEmptyString(agentModelCurrent?.provider)
+    const curModel = nonEmptyString(agentModelCurrent?.model)
+    if (curProvider) {
+      return {
+        provider: curProvider,
+        ...(curModel !== undefined ? { model: curModel } : {}),
+      }
     }
   } catch {
     // Ignore when no active session initiator exists
@@ -102,14 +133,23 @@ export function resolveCurrentLlmProvider(ctx: Context): string | undefined {
     const defaultModelSvc = (
       ctx as unknown as { get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined }
     ).get('agentDefaultModel')
-    const defProvider = defaultModelSvc?.currentSelection().provider
-    if (defProvider && defProvider.trim().length > 0) {
-      return defProvider.trim()
+    const selection = defaultModelSvc?.currentSelection() as { provider?: unknown; model?: unknown } | undefined
+    const defProvider = nonEmptyString(selection?.provider)
+    const defModel = nonEmptyString(selection?.model)
+    if (defProvider) {
+      return {
+        provider: defProvider,
+        ...(defModel !== undefined ? { model: defModel } : {}),
+      }
     }
   } catch {
     // Default model service may not be mounted in minimal tests
   }
   return undefined
+}
+
+export function resolveCurrentLlmProvider(ctx: Context): string | undefined {
+  return resolveCurrentLlmSelection(ctx)?.provider
 }
 
 export function mapDeepSeekSearchApiResponse(payload: unknown): WebSearchResult {
@@ -213,16 +253,71 @@ export function createDeepSeekNativeDelegate(
     }
   }
 
+  const executeSearchWithAuth = async (
+    request: WebSearchRequest,
+    auth: {
+      readonly kind: 'account' | 'api-key'
+      readonly endpoint: string
+      readonly headers: Readonly<Record<string, string>>
+      readonly secret: string
+      readonly rejectToken?: () => Promise<void>
+    },
+    options: { readonly includeOriginalQuestion: boolean },
+    signal?: AbortSignal,
+  ): Promise<WebSearchResult> => {
+    const target = resolveDeepSeekSearchTarget(ctx)
+    await waitForRequestSlot(target.requestsPerSecond, signal)
+    throwIfAborted(signal, DEEPSEEK_SEARCH_API_PROVIDER_ID)
+
+    const countBound = Math.min(target.count, clampMaxResults(request.maxResults, target.count, 50))
+    const oriQuestion =
+      options.includeOriginalQuestion && target.sendOriginalQuestion
+        ? boundedOriginalQuestion(readLatestUserQuestionFromSession(ctx) ?? request.query)
+        : undefined
+
+    try {
+      const resp = await requestJson({
+        url: auth.endpoint,
+        method: 'POST',
+        headers: auth.headers,
+        body: {
+          query: request.query,
+          count: countBound,
+          need_content: false,
+          ...(oriQuestion !== undefined ? { ori_question: oriQuestion } : {}),
+        },
+        timeoutMs: getTimeoutMs(),
+        signal,
+        secretsToRedact: [auth.secret],
+        providerLabel: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+        fetchImpl,
+      })
+      return mapDeepSeekSearchApiResponse(resp.data)
+    } catch (error) {
+      // Align with upstream transport.ts: HTTP 401 with an account token invalidates the rejected token
+      if (error instanceof ApsisWebHttpError && error.httpStatus === 401 && auth.kind === 'account') {
+        try {
+          await auth.rejectToken?.()
+        } catch {
+          // Report the original 401 failure even if credential removal fails
+        }
+      }
+      throw error
+    }
+  }
+
   return {
     async isReady(llmProvider: string | undefined): Promise<boolean> {
       return isDeepSeekSearchReady(ctx, llmProvider)
+    },
+    async isCrossModelReady(): Promise<boolean> {
+      return isDeepSeekApiKeyReady(ctx)
     },
     async search(
       request: WebSearchRequest,
       llmProvider: string | undefined,
       signal?: AbortSignal,
     ): Promise<WebSearchResult> {
-      const target = resolveDeepSeekSearchTarget(ctx)
       const auth = await resolveDeepSeekSearchAuth(ctx, llmProvider)
       if (!auth) {
         throw new WebError(
@@ -230,44 +325,18 @@ export function createDeepSeekNativeDelegate(
           'WEB_PROVIDER_CREDENTIAL_MISSING',
         )
       }
-
-      await waitForRequestSlot(target.requestsPerSecond, signal)
-      throwIfAborted(signal, DEEPSEEK_SEARCH_API_PROVIDER_ID)
-
-      const countBound = Math.min(target.count, clampMaxResults(request.maxResults, target.count, 50))
-      const oriQuestion = target.sendOriginalQuestion
-        ? boundedOriginalQuestion(readLatestUserQuestionFromSession(ctx) ?? request.query)
-        : undefined
-
-      try {
-        const resp = await requestJson({
-          url: auth.endpoint,
-          method: 'POST',
-          headers: auth.headers,
-          body: {
-            query: request.query,
-            count: countBound,
-            need_content: false,
-            ...(oriQuestion !== undefined ? { ori_question: oriQuestion } : {}),
-          },
-          timeoutMs: getTimeoutMs(),
-          signal,
-          secretsToRedact: [auth.secret],
-          providerLabel: DEEPSEEK_SEARCH_API_PROVIDER_ID,
-          fetchImpl,
-        })
-        return mapDeepSeekSearchApiResponse(resp.data)
-      } catch (error) {
-        // Align with upstream transport.ts: HTTP 401 with an account token invalidates the rejected token
-        if (error instanceof ApsisWebHttpError && error.httpStatus === 401 && auth.kind === 'account') {
-          try {
-            await auth.rejectToken?.()
-          } catch {
-            // Report the original 401 failure even if credential removal fails
-          }
-        }
-        throw error
+      return executeSearchWithAuth(request, auth, { includeOriginalQuestion: true }, signal)
+    },
+    async searchCrossModel(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+      const auth = await resolveDeepSeekApiKeyAuth(ctx)
+      if (!auth) {
+        throw new WebError(
+          'DeepSeek cross-model search requires DEEPSEEK_API_KEY; DeepSeek account sign-in alone cannot be reused by other models.',
+          'WEB_PROVIDER_CREDENTIAL_MISSING',
+        )
       }
+      // Cross-model reuse sends only the model-crafted search query, never raw user turns from another vendor's chat (P1-03)
+      return executeSearchWithAuth(request, auth, { includeOriginalQuestion: false }, signal)
     },
   }
 }
@@ -275,10 +344,43 @@ export function createDeepSeekNativeDelegate(
 async function resolveThirdPartyFallback(
   deps: ApsisAutoRouterDeps,
   llmProvider: string | undefined,
-): Promise<{ readonly providerId: ThirdPartyProviderId; readonly resolution: WebRouteResolution } | null> {
+  excludeProviderId?: string,
+): Promise<{
+  readonly providerId: typeof DEEPSEEK_SEARCH_API_PROVIDER_ID | ThirdPartyProviderId
+  readonly resolution: WebRouteResolution
+} | null> {
   const cfg = deps.getConfig()
+  if (!cfg.enableWebSearch) return null
+  const allowDeepSeekCrossModel = cfg.allowDeepSeekCrossModelSearch !== false
   const fallbackChoice = cfg.fallbackThirdPartyProvider
+
+  const canUseDeepSeekCrossModel = async (): Promise<boolean> => {
+    if (!allowDeepSeekCrossModel) return false
+    if (excludeProviderId === DEEPSEEK_SEARCH_API_PROVIDER_ID) return false
+    if (!deps.deepseekDelegate.isCrossModelReady) return false
+    return deps.deepseekDelegate.isCrossModelReady()
+  }
+
+  if (fallbackChoice === DEEPSEEK_SEARCH_API_PROVIDER_ID) {
+    if (await canUseDeepSeekCrossModel()) {
+      return {
+        providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+        resolution: {
+          requestedProvider: APSIS_AUTO_PROVIDER_ID,
+          ...(llmProvider ? { llmProvider } : {}),
+          resolvedProviderId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+          kind: 'third-party',
+          reason: llmProvider
+            ? `Routed ${llmProvider} conversation to configured general search engine (deepseek-search-api).`
+            : 'Using configured general search engine (deepseek-search-api).',
+        },
+      }
+    }
+    return null
+  }
+
   if (fallbackChoice !== 'auto') {
+    if (excludeProviderId === fallbackChoice) return null
     const chosen = deps.thirdPartyProviders[fallbackChoice]
     if (chosen.available() && (await chosen.ready?.(llmProvider))) {
       return {
@@ -298,6 +400,7 @@ async function resolveThirdPartyFallback(
   }
 
   for (const thirdPartyId of THIRD_PARTY_PROVIDER_IDS) {
+    if (excludeProviderId === thirdPartyId) continue
     const candidate = deps.thirdPartyProviders[thirdPartyId]
     if (candidate.available() && (await candidate.ready?.(llmProvider))) {
       return {
@@ -312,6 +415,21 @@ async function resolveThirdPartyFallback(
             : `Using configured third-party search engine (${thirdPartyId}).`,
         },
       }
+    }
+  }
+
+  if (await canUseDeepSeekCrossModel()) {
+    return {
+      providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+      resolution: {
+        requestedProvider: APSIS_AUTO_PROVIDER_ID,
+        ...(llmProvider ? { llmProvider } : {}),
+        resolvedProviderId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+        kind: 'third-party',
+        reason: llmProvider
+          ? `Routed ${llmProvider} conversation to general search engine (deepseek-search-api via DEEPSEEK_API_KEY).`
+          : 'Using general search engine (deepseek-search-api via DEEPSEEK_API_KEY).',
+      },
     }
   }
   return null
@@ -333,6 +451,7 @@ export function isFallbackableNativeSearchError(error: unknown): boolean {
     if (
       error.code === 'WEB_PROVIDER_OAUTH_DISALLOWED' ||
       error.code === 'WEB_PROVIDER_CREDENTIAL_MISSING' ||
+      error.code === 'WEB_PROVIDER_MISCONFIGURED' ||
       error.code === 'WEB_PROVIDER_UNSUPPORTED_TOOL'
     ) {
       return true
@@ -461,7 +580,11 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
     try {
       let result: WebSearchResult
       if (targetId === DEEPSEEK_SEARCH_API_PROVIDER_ID) {
-        result = await deps.deepseekDelegate.search(request, effectiveLlmProvider, signal)
+        if (resolution.kind === 'third-party' && deps.deepseekDelegate.searchCrossModel) {
+          result = await deps.deepseekDelegate.searchCrossModel(request, signal)
+        } else {
+          result = await deps.deepseekDelegate.search(request, effectiveLlmProvider, signal)
+        }
       } else if (targetId in deps.modelProviders) {
         result = await deps.modelProviders[targetId as ModelGroundingProviderId].search(request, signal)
       } else if (targetId in deps.thirdPartyProviders) {
@@ -481,17 +604,22 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
       return { result, resolution }
     } catch (error) {
       // W-P2-06: On runtime 401/403/404 or unsupported-tool failure from a native search backend,
-      // smoothly fall back to a ready third-party search engine before surfacing an error.
+      // smoothly fall back to a ready general/third-party search engine before surfacing an error.
       const isNativeAttempt = resolution.kind === 'model-grounding' || resolution.kind === 'deepseek-native'
       if (isNativeAttempt && !signal?.aborted && isFallbackableNativeSearchError(error)) {
-        const fallback = await resolveThirdPartyFallback(deps, effectiveLlmProvider)
+        const fallback = await resolveThirdPartyFallback(deps, effectiveLlmProvider, targetId)
         if (fallback) {
           const fallbackResolution: WebRouteResolution = {
             ...fallback.resolution,
             reason: `Native search (${targetId}) failed at runtime (${error instanceof Error ? error.message.slice(0, 120) : String(error)}); fell back to ${fallback.providerId}.`,
           }
           try {
-            const fallbackResult = await deps.thirdPartyProviders[fallback.providerId].search(request, signal)
+            const fallbackResult =
+              fallback.providerId === DEEPSEEK_SEARCH_API_PROVIDER_ID
+                ? deps.deepseekDelegate.searchCrossModel
+                  ? await deps.deepseekDelegate.searchCrossModel(request, signal)
+                  : await deps.deepseekDelegate.search(request, 'deepseek-official', signal)
+                : await deps.thirdPartyProviders[fallback.providerId].search(request, signal)
             deps.onRouteExecuted?.({
               query: request.query,
               ...(effectiveLlmProvider ? { llmProvider: effectiveLlmProvider } : {}),

@@ -554,4 +554,39 @@
   .webSectionDisabled {
     opacity: var(--apsis-disabled-opacity);
   }
+
+  .webPreferredRow {
+    padding-bottom: var(--apsis-space-2);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .webDeepSeekToggleWrap {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-shrink: 0;
+  }
+
+  .webDeepSeekToggleLabel {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    white-space: nowrap;
+  }
+
+  .webRecentMain {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .webRecentError {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .webRecentTime {
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
 }

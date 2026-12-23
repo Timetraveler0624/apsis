@@ -282,7 +282,9 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       creds.seedRecord('llm-pi-ai', 'anthropic', { kind: 'api-key', key: OAT })
       creds.seedRef('ANTHROPIC_API_KEY', 'sk-ant-api03-valid-key')
       ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
-      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        claudeModel: 'claude-sonnet-5',
+      })
       await flushTicks()
 
       await expect(ctx.apsisWebProviders.setCredential('ANTHROPIC_API_KEY', OAT)).rejects.toMatchObject({
@@ -623,7 +625,10 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       dailyBackgroundTokenBudget: 1_000, // Tight background cap to prove grounding ignores it
       dailyForegroundTokenBudget: 4_000,
     })
-    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+      geminiModel: 'gemini-3-flash',
+      claudeModel: 'claude-haiku-4',
+    })
     await flushTicks()
 
     await ctx.apsisWebProviders.testSearch({ providerId: 'gemini-grounding', query: 'q1' })
@@ -668,7 +673,9 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
     creds.seedRef('OPENAI_API_KEY', 'sk-oai-key')
     creds.seedRef('BOCHA_API_KEY', 'bocha-key')
     ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
-    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+      openaiModel: 'gpt-5-mini',
+    })
     await flushTicks()
 
     const res = await ctx.apsisWebProviders.testSearch({
@@ -741,7 +748,9 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
     // Also set process.env.BOCHA_API_KEY to verify mounted credentials service does NOT fall back to process.env
     process.env.BOCHA_API_KEY = 'ambient-env-should-be-ignored'
     ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
-    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+      claudeModel: 'claude-sonnet-5',
+    })
     await flushTicks()
 
     const snap = await ctx.apsisWebProviders.refreshSnapshot()
@@ -800,7 +809,13 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       let reqs = 0
       const provider = createClaudeWebSearchProvider({
         ctx: stubCtx,
-        getConfig: () => ({ enableWebSearch: true, claudeWebSearchEnabled: true, requestTimeoutMs: 5_000 }) as never,
+        getConfig: () =>
+          ({
+            enableWebSearch: true,
+            claudeWebSearchEnabled: true,
+            claudeModel: 'claude-sonnet-5',
+            requestTimeoutMs: 5_000,
+          }) as never,
         getLedger: () => ({ record: (r: Record<string, unknown>) => records.push(r) }) as never,
         fetchImpl: async () => {
           reqs += 1
@@ -828,7 +843,13 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       let reqs = 0
       const provider = createClaudeWebSearchProvider({
         ctx: stubCtx,
-        getConfig: () => ({ enableWebSearch: true, claudeWebSearchEnabled: true, requestTimeoutMs: 5_000 }) as never,
+        getConfig: () =>
+          ({
+            enableWebSearch: true,
+            claudeWebSearchEnabled: true,
+            claudeModel: 'claude-sonnet-5',
+            requestTimeoutMs: 5_000,
+          }) as never,
         getLedger: () => ({ record: (r: Record<string, unknown>) => records.push(r) }) as never,
         fetchImpl: async (_url, init) => {
           reqs += 1
@@ -867,7 +888,13 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       let reqs = 0
       const provider = createClaudeWebSearchProvider({
         ctx: stubCtx,
-        getConfig: () => ({ enableWebSearch: true, claudeWebSearchEnabled: true, requestTimeoutMs: 5_000 }) as never,
+        getConfig: () =>
+          ({
+            enableWebSearch: true,
+            claudeWebSearchEnabled: true,
+            claudeModel: 'claude-sonnet-5',
+            requestTimeoutMs: 5_000,
+          }) as never,
         getLedger: () => ({ record: (r: Record<string, unknown>) => records.push(r) }) as never,
         fetchImpl: async (_url, init) => {
           reqs += 1
@@ -911,6 +938,7 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
           ({
             enableWebSearch: true,
             claudeWebSearchEnabled: true,
+            claudeModel: 'claude-sonnet-5',
             claudeMaxUses: 0,
             requestTimeoutMs: 55_000,
           }) as never,

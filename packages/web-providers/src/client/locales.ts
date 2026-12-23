@@ -31,6 +31,8 @@ export type WebProvidersLocaleKey =
   | 'fields.enableWebSearch.hint'
   | 'fields.preferNativeModelSearch'
   | 'fields.preferNativeModelSearch.hint'
+  | 'fields.allowDeepSeekCrossModelSearch'
+  | 'fields.allowDeepSeekCrossModelSearch.hint'
   | 'fields.fallbackThirdPartyProvider'
   | 'fields.fallbackThirdPartyProvider.hint'
   | 'fields.requestTimeoutMs'
@@ -103,7 +105,7 @@ export const zh: Record<WebProvidersLocaleKey, string> = {
   enableWebSearchHint: '关闭此项仅隐藏搜索工具并保持 ctx.web 总线活跃，本地免费网页抓取（web_fetch）始终不受影响。',
   preferNativeLabel: '优先复用当前对话模型的原生联网能力（DeepSeek / Gemini / OpenAI / Claude 标准 API Key / OpenRouter）',
   fallbackLabel: '其他 42+ 模型与自定义中转的默认第三方回退源',
-  fallbackAuto: '自动挑选首个已配置的第三方引擎（博查 → Tavily → Brave → SearXNG）',
+  fallbackAuto: '自动挑选首个已配置的通用引擎（Bocha → Tavily → Brave → SearXNG → DeepSeek）',
   routeCardTitle: '当前生效联网路由',
   activeSearchProvider: '搜索总线配置',
   activeFetchProvider: '网页抓取后端',
@@ -127,8 +129,10 @@ export const zh: Record<WebProvidersLocaleKey, string> = {
   'fields.enableWebSearch.hint': '控制是否向模型暴露 web_search 工具；关闭后不影响本地免费网页抓取（web_fetch）。',
   'fields.preferNativeModelSearch': '优先使用当前模型原生联网',
   'fields.preferNativeModelSearch.hint': '开启后 apsis-auto 优先路由到当前对话模型的原生搜索能力（DeepSeek / Gemini / OpenAI / Claude / OpenRouter）。',
-  'fields.fallbackThirdPartyProvider': '第三方回退搜索引擎',
-  'fields.fallbackThirdPartyProvider.hint': '当前模型无原生联网或回退触发时选用的第三方引擎（auto 按 博查 → Tavily → Brave → SearXNG 自动挑选）。',
+  'fields.allowDeepSeekCrossModelSearch': '允许其他模型复用 DeepSeek 搜索 API',
+  'fields.allowDeepSeekCrossModelSearch.hint': '开启且已配置 DEEPSEEK_API_KEY 时，非 DeepSeek 模型或关闭原生优先时可直接复用 DeepSeek 官方搜索 API（仅账号登录不可跨模型复用）。',
+  'fields.fallbackThirdPartyProvider': '通用首选搜索引擎',
+  'fields.fallbackThirdPartyProvider.hint': '当前模型无原生联网、关闭原生优先或回退触发时选用的通用引擎（auto 按 Bocha → Tavily → Brave → SearXNG → DeepSeek 自动挑选）。',
   'fields.requestTimeoutMs': '联网请求超时（毫秒）',
   'fields.requestTimeoutMs.hint': '单次搜索请求（含响应体读取）的超时上限（3000–180000，默认 55000）。',
   'fields.geminiGroundingEnabled': '启用 Gemini 原生搜索',
@@ -203,7 +207,7 @@ export const en: Record<WebProvidersLocaleKey, string> = {
   preferNativeLabel:
     'Prefer native search of the active conversation model (DeepSeek / Gemini / OpenAI / Claude API key / OpenRouter)',
   fallbackLabel: 'Fallback third-party engine for all other 42+ providers & custom gateways',
-  fallbackAuto: 'Auto-pick first configured third-party engine (Bocha → Tavily → Brave → SearXNG)',
+  fallbackAuto: 'Auto-pick first configured general engine (Bocha → Tavily → Brave → SearXNG → DeepSeek)',
   routeCardTitle: 'Effective Search Routing',
   activeSearchProvider: 'Configured Search Provider',
   activeFetchProvider: 'Configured Fetch Provider',
@@ -228,8 +232,10 @@ export const en: Record<WebProvidersLocaleKey, string> = {
   'fields.enableWebSearch.hint': 'Controls whether the web_search tool is exposed to models; disabling it keeps free local web_fetch active.',
   'fields.preferNativeModelSearch': 'Prefer Active Model Native Search',
   'fields.preferNativeModelSearch.hint': 'When enabled, apsis-auto prefers native search grounding from the active conversation model (DeepSeek, Gemini, OpenAI, Claude, or OpenRouter).',
-  'fields.fallbackThirdPartyProvider': 'Fallback Third-Party Search Engine',
-  'fields.fallbackThirdPartyProvider.hint': 'Third-party engine used when native grounding is unavailable or fails (auto checks Bocha → Tavily → Brave → SearXNG).',
+  'fields.allowDeepSeekCrossModelSearch': 'Allow Other Models to Reuse DeepSeek Search API',
+  'fields.allowDeepSeekCrossModelSearch.hint': 'When enabled with DEEPSEEK_API_KEY configured, non-DeepSeek models or fallback routing can reuse DeepSeek Search API (DeepSeek account sign-in alone cannot be reused across models).',
+  'fields.fallbackThirdPartyProvider': 'Preferred General Search Engine',
+  'fields.fallbackThirdPartyProvider.hint': 'General search engine used when native grounding is unavailable, disabled, or fails (auto checks Bocha → Tavily → Brave → SearXNG → DeepSeek).',
   'fields.requestTimeoutMs': 'Web Request Timeout (ms)',
   'fields.requestTimeoutMs.hint': 'Timeout in milliseconds covering both headers and response body reads (3000–180000, default 55000).',
   'fields.geminiGroundingEnabled': 'Enable Gemini Native Grounding',

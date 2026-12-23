@@ -1126,11 +1126,18 @@ describe('Settings Section 3 — WebSearchSection regressions & UX-7.5', () => {
       const thirdPartyCard = container.querySelector('[data-testid="settings-web-third-party"]')!
       expect(thirdPartyCard).not.toBeNull()
       const inputs = thirdPartyCard.querySelectorAll('input')
-      const buttons = thirdPartyCard.querySelectorAll('button')
+      const selects = thirdPartyCard.querySelectorAll('select')
+      const buttons = thirdPartyCard
+        .querySelectorAll('button')
+        .filter(btn => btn.getAttribute('data-testid') !== 'web-deepseek-reuse-help')
       expect(inputs.length).toBeGreaterThanOrEqual(4)
-      expect(buttons.length).toBeGreaterThanOrEqual(7)
+      expect(selects.length).toBeGreaterThanOrEqual(1)
+      expect(buttons.length).toBeGreaterThanOrEqual(8)
       for (const input of inputs) {
         expect(input.hasAttribute('disabled')).toBe(true)
+      }
+      for (const select of selects) {
+        expect(select.hasAttribute('disabled')).toBe(true)
       }
       for (const btn of buttons) {
         expect(btn.hasAttribute('disabled')).toBe(true)
@@ -1482,6 +1489,83 @@ describe('Settings Section 3 — WebSearchSection regressions & UX-7.5', () => {
       })
       expect(persistedUrls).toEqual(['http://127.0.0.1:8088', ''])
       expect(onSaved).not.toHaveBeenCalled()
+    })
+  })
+
+  it('UX-7.5b: renders General Search Engines with Preferred Engine select, DeepSeek Search API row (help tip, reuse toggle, conditional key input), unified Bocha label, and spotlight-safe button aria-labels', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter('default')
+      const updateSpy = vi.spyOn(adapter.web, 'updateField')
+      const testSpy = vi.spyOn(adapter.web, 'testSearch')
+      const onSaved = vi.fn()
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tZh, onSaved }))
+      })
+
+      // 1. Unified Bocha naming (no Chinese prefix)
+      const bochaRow = container.querySelector('[data-apsis-web-engine="bocha"]')!
+      expect(bochaRow.textContent).toContain('Bocha')
+      expect(bochaRow.textContent).not.toContain('博查')
+
+      // 2. DeepSeek Search API row has FieldHelpTip (?), reuse toggle (no Search/搜索 in aria-label), test button, and hides duplicate key input when DEEPSEEK_API_KEY is already configured
+      const dsRow = container.querySelector('[data-apsis-web-engine="deepseek-search-api"]')!
+      expect(dsRow).not.toBeNull()
+      expect(dsRow.querySelector('[data-testid="web-deepseek-reuse-help"]')).not.toBeNull()
+      expect(dsRow.querySelector('input[type="password"]')).toBeNull()
+
+      const reuseToggle = dsRow.querySelector('[data-testid="web-deepseek-reuse-toggle"]')!
+      expect(reuseToggle.getAttribute('aria-checked')).toBe('true')
+      expect(reuseToggle.getAttribute('aria-label') ?? '').not.toMatch(/搜索|search/i)
+
+      await act(async () => {
+        reuseToggle.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledWith('allowDeepSeekCrossModelSearch', false)
+
+      await act(async () => {
+        dsRow.querySelector('[data-testid="web-deepseek-test-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(testSpy).toHaveBeenCalledWith({ providerId: 'deepseek-search-api' })
+
+      // 3. Preferred engine select includes DeepSeek and persists selection
+      const prefSelect = container.querySelector('[data-testid="web-preferred-engine-select"]')!
+      expect(prefSelect).not.toBeNull()
+      expect(prefSelect.textContent).toContain('DeepSeek')
+      expect(prefSelect.textContent).toContain('Bocha')
+      expect(prefSelect.textContent).not.toContain('博查')
+
+      // 4. Global Spotlight hijack immunity across ALL buttons in WebSearchSection
+      for (const btn of container.querySelectorAll('button')) {
+        expect(btn.getAttribute('aria-label') ?? '').not.toMatch(/搜索|search|buscar/i)
+      }
+
+      // 5. When DEEPSEEK_API_KEY is NOT configured, DeepSeek row reveals inline key input & disables test button
+      const baseState = adapter.web.state.getSnapshot()
+      const unconfiguredDsState = {
+        ...baseState,
+        snapshot: { ...baseState.snapshot!, deepseekApiKeyConfigured: false },
+      }
+      const unconfiguredDsAdapter: ApsisSettingsAdapter = {
+        ...adapter,
+        web: {
+          ...adapter.web,
+          state: {
+            getSnapshot: () => unconfiguredDsState,
+            subscribe: () => () => {},
+          },
+        },
+      }
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter: unconfiguredDsAdapter, t: tZh }))
+      })
+      const unconfiguredRow = container.querySelector('[data-apsis-web-engine="deepseek-search-api"]')!
+      expect(unconfiguredRow.querySelector('input[type="password"]')).not.toBeNull()
+      expect(
+        unconfiguredRow.querySelector('[data-testid="web-deepseek-test-btn"]')?.hasAttribute('disabled'),
+      ).toBe(true)
     })
   })
 })

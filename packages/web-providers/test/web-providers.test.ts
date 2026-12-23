@@ -619,7 +619,12 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
 
     ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
     ctx.plugin(CoreInfraPlugin, { version: '0.1.0-test', storageDir: makeTempDir() })
-    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+      geminiModel: 'gemini-4-neon',
+      openaiModel: 'gpt-5-mini',
+      claudeModel: 'claude-sonnet-5',
+      openrouterModel: 'google/gemini-4-neon',
+    })
     await flushTicks()
 
     ctx.web.registerFetchProvider(createFakeLocalFetchProvider())
@@ -849,7 +854,9 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
 
     ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
     ctx.plugin(CoreInfraPlugin, { version: '0.1.0-test', storageDir: makeTempDir() })
-    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+      geminiModel: 'gemini-4-neon',
+    })
     await flushTicks()
 
     const publishedUpdates: number[] = []
@@ -943,7 +950,9 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       creds.seedRef('OPENROUTER_API_KEY', 'or-ux75')
 
       ctx.plugin(WebRuntime, { searchProvider: 'claude-web-search', fetchProvider: 'http' })
-      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        claudeModel: 'claude-sonnet-5',
+      })
       await flushTicks()
 
       await ctx.web.search({ query: 'claude default unlimited' })
@@ -963,7 +972,10 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       const creds = new MemoryCredentialProvider(ctx)
       creds.seedRef('ANTHROPIC_API_KEY', 'sk-ant-api03-ux75-explicit')
       ctx.plugin(WebRuntime, { searchProvider: 'claude-web-search', fetchProvider: 'http' })
-      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), { claudeMaxUses: 4 })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        claudeMaxUses: 4,
+        claudeModel: 'claude-sonnet-5',
+      })
       await flushTicks()
 
       await ctx.web.search({ query: 'claude explicit max uses', maxResults: 4 })
@@ -1004,7 +1016,11 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
       creds.seedRef('OPENAI_API_KEY', 'oai-ux75')
       creds.seedRef('OPENROUTER_API_KEY', 'or-ux75')
       ctx.plugin(WebRuntime, { searchProvider: providerId, fetchProvider: 'http' })
-      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        geminiModel: 'gemini-4-neon',
+        openaiModel: 'gpt-5-mini',
+        openrouterModel: 'google/gemini-4-neon',
+      })
       await flushTicks()
 
       await ctx.web.search({ query: `default max results for ${providerId}` })
@@ -1046,7 +1062,9 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
     const creds = new MemoryCredentialProvider(ctx)
     creds.seedRef('ANTHROPIC_API_KEY', 'sk-ant-api03-cont4')
     ctx.plugin(WebRuntime, { searchProvider: 'claude-web-search', fetchProvider: 'http' })
-    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+    ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+      claudeModel: 'claude-sonnet-5',
+    })
     await flushTicks()
 
     const result = await ctx.web.search({ query: 'deep multi-turn research' })
@@ -1061,5 +1079,486 @@ describe('@apsis-ai/web-providers runtime integration, routing, ledger & securit
   it('UX-7.5: rejects fractional claudeMaxUses values in Config schema', () => {
     expect(() => Config({ claudeMaxUses: 0.5 })).toThrow()
     expect(() => Config({ claudeMaxUses: 1.5 })).toThrow()
+  })
+
+  it('UX-7.5b: dynamically follows active chat model (Scheme A), ignores legacy hardcoded gemini-2.5-flash, falls back to configured models, and never calls retired models', async () => {
+    const requestedUrls: string[] = []
+    const fetchSpy = vi.fn<typeof fetch>(async input => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      requestedUrls.push(url)
+      return makeJsonResponse({
+        candidates: [
+          {
+            content: { parts: [{ text: 'Live Gemini 4 Neon result.' }] },
+            groundingMetadata: {
+              groundingChunks: [{ web: { uri: 'https://gem4.example/ok', title: 'Gem4' } }],
+            },
+          },
+        ],
+      })
+    })
+
+    // 1. Active session using google/gemini-4-neon overrides persisted legacy default 'gemini-2.5-flash'
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('GEMINI_API_KEY', 'gem-live-key')
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('agents', {
+        currentInitiator: () => ({
+          session: {
+            requestContext: () => ({ provider: 'google', model: 'gemini-4-neon' }),
+          },
+        }),
+      })
+
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        geminiModel: 'gemini-2.5-flash',
+      })
+      await flushTicks()
+
+      const res = await ctx.apsisWebProviders.testSearch({
+        providerId: 'apsis-auto',
+        llmProvider: 'google',
+        query: 'live gemini 4 search',
+      })
+      expect(res.resolvedProviderId).toBe('gemini-grounding')
+      expect(requestedUrls.at(-1)).toContain('/models/gemini-4-neon:generateContent')
+      expect(requestedUrls.at(-1)).not.toContain('gemini-2.5-flash')
+
+      const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
+      expect(snap.providers.find(p => p.id === 'gemini-grounding')?.model).toBe('gemini-4-neon')
+      await ctx.fiber.dispose()
+    }
+
+    // 2. Non-chat fallback reads curated models from @apsis-ai/llm-pi config when no active session exists
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('GEMINI_API_KEY', 'gem-curated-key')
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('loader', {
+        entries: () => [
+          {
+            options: { name: '@apsis-ai/llm-pi' },
+            fiber: {
+              state: 2,
+              effectiveConfig: {
+                providers: {
+                  google: {
+                    models: [{ id: 'gemini-3.5-flash-lite' }],
+                  },
+                },
+              },
+            },
+          },
+        ],
+      })
+
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+      await flushTicks()
+
+      const res = await ctx.apsisWebProviders.testSearch({
+        providerId: 'gemini-grounding',
+        query: 'curated model fallback',
+      })
+      expect(res.sourceCount).toBe(1)
+      expect(requestedUrls.at(-1)).toContain('/models/gemini-3.5-flash-lite:generateContent')
+      await ctx.fiber.dispose()
+    }
+
+    // 3. When NO model exists anywhere (even with legacy 'gemini-2.5-flash' left in config), marks not ready & throws WEB_PROVIDER_MISCONFIGURED
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('GEMINI_API_KEY', 'gem-no-model-key')
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        geminiModel: 'gemini-2.5-flash',
+      })
+      await flushTicks()
+
+      const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
+      const gemStatus = snap.providers.find(p => p.id === 'gemini-grounding')
+      expect(gemStatus?.ready).toBe(false)
+      expect(gemStatus?.model).toBeUndefined()
+      await expect(
+        ctx.apsisWebProviders.testSearch({ providerId: 'gemini-grounding', query: 'should fail cleanly' }),
+      ).rejects.toMatchObject({ code: 'WEB_PROVIDER_MISCONFIGURED' })
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('UX-7.5b: allows cross-model DeepSeek Search API reuse via DEEPSEEK_API_KEY (never account-only), respects toggle & preferred engine, and keeps DeepSeek native enabled when preferNativeModelSearch is false', async () => {
+    const authHeaders: string[] = []
+    const fetchSpy = vi.fn<typeof fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const headers = new Headers(init?.headers)
+      if (url.includes('api.deepseek.com/v1/tools/search')) {
+        authHeaders.push(headers.get('authorization') ?? headers.get('x-dsh-auth-token') ?? '')
+        return makeJsonResponse({
+          results: [{ url: 'https://ds-reuse.example/1', title: 'DS Cross', snippet: 'Works cross-model' }],
+        })
+      }
+      if (url.includes('api.bochaai.com/v1/web-search')) {
+        return makeJsonResponse({
+          data: { webPages: { value: [{ url: 'https://bocha.example/pref', name: 'Bocha', snippet: 'Bocha' }] } },
+        })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    })
+
+    // 1. Account-only DeepSeek sign-in (NO DEEPSEEK_API_KEY) MUST NOT serve cross-model fallback
+    {
+      const ctx = new Context()
+      new MemoryCredentialProvider(ctx)
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('deepseekAccount', {
+        async resolveToken() {
+          return 'account-only-token'
+        },
+      })
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        preferNativeModelSearch: false,
+      })
+      await flushTicks()
+
+      const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
+      expect(snap.deepseekApiKeyConfigured).toBe(false)
+      expect(snap.currentRoute.resolvedProviderId).toBeNull()
+      const dsStatus = snap.providers.find(p => p.id === DEEPSEEK_SEARCH_API_PROVIDER_ID)
+      expect(dsStatus?.enabled).toBe(true)
+      expect(dsStatus?.ready).toBe(true)
+      await expect(
+        ctx.apsisWebProviders.testSearch({ providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID, query: 'cross test' }),
+      ).rejects.toMatchObject({ code: 'WEB_PROVIDER_CREDENTIAL_MISSING' })
+      await ctx.fiber.dispose()
+    }
+
+    // 2. With DEEPSEEK_API_KEY + preferNativeModelSearch=false -> non-DeepSeek models automatically reuse DeepSeek Search API
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('DEEPSEEK_API_KEY', 'sk-ds-cross-999')
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        preferNativeModelSearch: false,
+        allowDeepSeekCrossModelSearch: true,
+      })
+      await flushTicks()
+
+      const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
+      expect(snap.deepseekApiKeyConfigured).toBe(true)
+      expect(snap.currentRoute.resolvedProviderId).toBe(DEEPSEEK_SEARCH_API_PROVIDER_ID)
+      expect(snap.currentRoute.kind).toBe('third-party')
+
+      const res = await ctx.apsisWebProviders.testSearch({
+        providerId: 'apsis-auto',
+        llmProvider: 'google',
+        query: 'gemini using deepseek search',
+      })
+      expect(res.resolvedProviderId).toBe(DEEPSEEK_SEARCH_API_PROVIDER_ID)
+      expect(authHeaders.at(-1)).toBe('Bearer sk-ds-cross-999')
+
+      const directRes = await ctx.apsisWebProviders.testSearch({
+        providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+        query: 'direct ds api check',
+      })
+      expect(directRes.sampleUrls).toEqual(['https://ds-reuse.example/1'])
+      expect(ctx.apsisWebProviders.getSnapshot().recentSearches[0]?.resolvedProviderId).toBe(
+        DEEPSEEK_SEARCH_API_PROVIDER_ID,
+      )
+      await ctx.fiber.dispose()
+    }
+
+    // 3. Explicit preferred='deepseek-search-api' wins over Bocha; allowDeepSeekCrossModelSearch=false blocks reuse
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('DEEPSEEK_API_KEY', 'sk-ds-pref')
+      creds.seedRef('BOCHA_API_KEY', 'bocha-key')
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        preferNativeModelSearch: false,
+        allowDeepSeekCrossModelSearch: true,
+        fallbackThirdPartyProvider: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+      })
+      await flushTicks()
+
+      const routePref = await ctx.apsisWebProviders.resolveRoute('google')
+      expect(routePref.resolvedProviderId).toBe(DEEPSEEK_SEARCH_API_PROVIDER_ID)
+      await ctx.fiber.dispose()
+    }
+
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('DEEPSEEK_API_KEY', 'sk-ds-off')
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        preferNativeModelSearch: false,
+        allowDeepSeekCrossModelSearch: false,
+      })
+      await flushTicks()
+
+      const routeOff = await ctx.apsisWebProviders.resolveRoute('google')
+      expect(routeOff.resolvedProviderId).toBeNull()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('UX-7.5b Codex R1 regressions (P1-01/P1-03/P2-01/P2-02/P2-03/P2-04/P2-05): enforces API-key-only cross-model test even with llmProvider, omits ori_question cross-model, uses resolveModelSlot, validates curated defaults, syncs on model events, guards concurrent refresh, and honors enableWebSearch=false', async () => {
+    // 1. P1-01 & P2-05: account-only DeepSeek rejected even when llmProvider='google' is passed; enableWebSearch=false blocks direct DeepSeek testSearch
+    {
+      const fetchSpy = vi.fn<typeof fetch>(async () => {
+        throw new Error('Should not dispatch DeepSeek search')
+      })
+      const ctx = new Context()
+      new MemoryCredentialProvider(ctx)
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('deepseekAccount', {
+        async resolveToken() {
+          return 'account-only-secret'
+        },
+      })
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }))
+      await flushTicks()
+
+      await expect(
+        ctx.apsisWebProviders.testSearch({
+          providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+          llmProvider: 'google',
+          query: 'must refuse account token',
+        }),
+      ).rejects.toMatchObject({ code: 'WEB_PROVIDER_CREDENTIAL_MISSING' })
+      expect(fetchSpy).not.toHaveBeenCalled()
+      await ctx.fiber.dispose()
+    }
+
+    {
+      const fetchSpy = vi.fn<typeof fetch>(async () => {
+        throw new Error('Should not dispatch when enableWebSearch=false')
+      })
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('DEEPSEEK_API_KEY', 'sk-ds-disabled')
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        enableWebSearch: false,
+      })
+      await flushTicks()
+
+      await expect(
+        ctx.apsisWebProviders.testSearch({
+          providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+          query: 'disabled master switch',
+        }),
+      ).rejects.toMatchObject({ code: 'WEB_SEARCH_DISABLED' })
+      expect(fetchSpy).not.toHaveBeenCalled()
+      await ctx.fiber.dispose()
+    }
+
+    // 2. P1-03: cross-model DeepSeek fallback MUST omit ori_question (never leak other vendor's raw user turn)
+    {
+      const capturedBodies: Array<Record<string, unknown>> = []
+      const fetchSpy = vi.fn<typeof fetch>(async (_input, init) => {
+        capturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        return makeJsonResponse({
+          results: [{ url: 'https://ds-privacy.example/1', title: 'Private', snippet: 'OK' }],
+        })
+      })
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('DEEPSEEK_API_KEY', 'sk-ds-privacy')
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('agents', {
+        currentInitiator: () => ({
+          session: {
+            requestContext: () => ({ provider: 'google', model: 'gemini-4-neon' }),
+            deriveMessages: () => [
+              {
+                role: 'user',
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: 'PRIVATE USER TURN SECRET SENTENCE' }],
+              },
+            ],
+          },
+        }),
+      })
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+        preferNativeModelSearch: false,
+        allowDeepSeekCrossModelSearch: true,
+      })
+      await flushTicks()
+
+      await ctx.apsisWebProviders.testSearch({
+        providerId: 'apsis-auto',
+        llmProvider: 'google',
+        query: 'sanitized query only',
+      })
+      expect(capturedBodies.at(-1)?.query).toBe('sanitized query only')
+      expect('ori_question' in (capturedBodies.at(-1) ?? {})).toBe(false)
+      await ctx.fiber.dispose()
+    }
+
+    // 3. P2-01 & P2-02: resolves auxiliary slot via coreInfra.resolveModelSlot('auxiliary'), and skips removed default model under curated mode
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('GEMINI_API_KEY', 'gem-aux-key')
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('agentDefaultModel', {
+        currentSelection: () => ({ provider: 'google', model: 'removed-stale-gemini' }),
+      })
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('apsisCoreInfra', {
+        resolveModelSlot: (slot: string) =>
+          slot === 'auxiliary' ? { provider: 'google', model: 'gemini-3.5-flash-aux' } : null,
+        registerStreamTopic: () => () => {},
+        publishStreamTopic: () => {},
+        isDailyForegroundBudgetExceeded: () => false,
+      })
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('loader', {
+        entries: () => [
+          {
+            options: { name: '@apsis-ai/llm-pi' },
+            fiber: {
+              state: 2,
+              effectiveConfig: {
+                providers: {
+                  google: {
+                    modelSelectionMode: 'curated',
+                    models: [{ id: 'gemini-3.5-flash-aux' }, { id: 'gemini-4-neon' }],
+                  },
+                },
+              },
+            },
+          },
+        ],
+      })
+
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin())
+      await flushTicks()
+
+      const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
+      expect(snap.providers.find(p => p.id === 'gemini-grounding')?.model).toBe('gemini-3.5-flash-aux')
+      await ctx.fiber.dispose()
+    }
+
+    // 4. P2-03 & P2-04: model catalog event triggers snapshot refresh, and slower stale refresh never overwrites newer key save
+    {
+      let listedModels: Array<{ id: string }> = []
+      let releaseSlowList: (() => void) | null = null
+      let listCallCount = 0
+
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('GEMINI_API_KEY', 'gem-sync-key')
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('llm', {
+        async listModels(provider: string) {
+          if (provider !== 'google') return []
+          listCallCount += 1
+          if (listCallCount === 2) {
+            // Simulate a slow in-flight refresh that finishes AFTER a subsequent setCredential refresh
+            await new Promise<void>(resolve => {
+              releaseSlowList = resolve
+            })
+            return []
+          }
+          return listedModels
+        },
+      })
+
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin())
+      await flushTicks()
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect(ctx.apsisWebProviders.getSnapshot().providers.find(p => p.id === 'gemini-grounding')?.ready).toBe(false)
+
+      // Trigger slow refresh #1, then immediately save DEEPSEEK_API_KEY (refresh #2 finishes fast)
+      listedModels = [{ id: 'gemini-4-neon' }]
+      const slowRefresh = ctx.apsisWebProviders.refreshSnapshot()
+      await flushTicks()
+      await ctx.apsisWebProviders.setCredential('DEEPSEEK_API_KEY', 'sk-ds-newer')
+      expect(ctx.apsisWebProviders.getSnapshot().deepseekApiKeyConfigured).toBe(true)
+
+      // Now finish the older slow refresh: it MUST NOT overwrite deepseekApiKeyConfigured back to false
+      releaseSlowList?.()
+      await slowRefresh
+      expect(ctx.apsisWebProviders.getSnapshot().deepseekApiKeyConfigured).toBe(true)
+
+      // Emit llm/models-updated and verify snapshot auto-refreshes Gemini to ready
+      ;(ctx as unknown as { emit(event: string): void }).emit('llm/models-updated')
+      await new Promise(resolve => setTimeout(resolve, 80))
+      const refreshed = ctx.apsisWebProviders.getSnapshot()
+      expect(refreshed.providers.find(p => p.id === 'gemini-grounding')?.ready).toBe(true)
+      expect(refreshed.providers.find(p => p.id === 'gemini-grounding')?.model).toBe('gemini-4-neon')
+
+      await ctx.fiber.dispose()
+    }
+
+    // 5. Codex R2 P1-01 & P2-01: respects DEEPSEEK_BASE_URL env for cross-model search, and keeps deepseekApiKeyConfigured=true when billing='account' while marking deepseekCrossModelEligible=false
+    {
+      const prevDsBase = process.env.DEEPSEEK_BASE_URL
+      process.env.DEEPSEEK_BASE_URL = 'https://relay-ds.example.net/v1'
+      const requestedUrls: string[] = []
+      const fetchSpy = vi.fn<typeof fetch>(async input => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        requestedUrls.push(url)
+        return makeJsonResponse({
+          results: [{ url: 'https://relay-ds.example/hit', title: 'Relay Hit', snippet: 'OK' }],
+        })
+      })
+      try {
+        const ctx = new Context()
+        const creds = new MemoryCredentialProvider(ctx)
+        creds.seedRef('DEEPSEEK_API_KEY', 'sk-relay-only')
+        ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+        ctx.plugin(createApsisWebProvidersPlugin({ fetchImpl: fetchSpy }), {
+          preferNativeModelSearch: false,
+        })
+        await flushTicks()
+
+        await ctx.apsisWebProviders.testSearch({
+          providerId: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+          query: 'env base url check',
+        })
+        expect(requestedUrls.at(-1)).toBe('https://relay-ds.example.net/v1/tools/search')
+        await ctx.fiber.dispose()
+      } finally {
+        if (prevDsBase === undefined) {
+          delete process.env.DEEPSEEK_BASE_URL
+        } else {
+          process.env.DEEPSEEK_BASE_URL = prevDsBase
+        }
+      }
+    }
+
+    {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('DEEPSEEK_API_KEY', 'sk-existing-key')
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('loader', {
+        entries: () => [
+          {
+            options: { name: '@deepseek-ai/dsh-web-deepseek-api' },
+            fiber: {
+              state: 2,
+              effectiveConfig: {
+                searchBilling: 'account',
+              },
+            },
+          },
+        ],
+      })
+      ctx.plugin(WebRuntime, { searchProvider: APSIS_AUTO_PROVIDER_ID, fetchProvider: 'http' })
+      ctx.plugin(createApsisWebProvidersPlugin())
+      await flushTicks()
+
+      const snap = await ctx.apsisWebProviders.refreshSnapshot('google')
+      expect(snap.deepseekApiKeyConfigured).toBe(true)
+      expect(snap.deepseekCrossModelEligible).toBe(false)
+      expect(snap.currentRoute.resolvedProviderId).toBeNull()
+      await ctx.fiber.dispose()
+    }
   })
 })

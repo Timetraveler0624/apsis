@@ -53,7 +53,9 @@ export interface PiCatalogCacheDocument {
   readonly etag?: string
   readonly lastModified?: string
   readonly generatedAt?: string
-  readonly providers: Readonly<Record<string, readonly Model<Api>[]>>
+  readonly providers: Readonly<
+    Record<string, readonly (Omit<Model<Api>, 'cost'> & { readonly cost?: ModelCost })[]>
+  >
 }
 
 export interface ParsedCatalogOverlay {
@@ -150,9 +152,22 @@ function isSha256Hex(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 }
 
+export const OMITTED_COST_SYMBOL = Symbol.for('apsis.llm-pi.omitted-cost')
+
 function sanitizeCost(raw: unknown): ModelCost {
-  if (!isPlainRecord(raw)) {
-    return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  const hasExplicitField =
+    isPlainRecord(raw) &&
+    (['input', 'output', 'cacheRead', 'cacheWrite'] as const).some(
+      k => typeof raw[k] === 'number' && Number.isFinite(raw[k]) && raw[k] >= 0,
+    )
+  if (!isPlainRecord(raw) || !hasExplicitField) {
+    const empty: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+    Object.defineProperty(empty, OMITTED_COST_SYMBOL, {
+      value: true,
+      enumerable: false,
+      configurable: false,
+    })
+    return empty
   }
   const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0)
   const cost: ModelCost = {
@@ -479,6 +494,16 @@ async function readBoundedText(response: Response, url: string): Promise<string>
   return new TextDecoder().decode(merged)
 }
 
+function serializeCatalogModelForDisk(
+  m: Model<Api>,
+): Omit<Model<Api>, 'cost'> & { readonly cost?: ModelCost } {
+  if (m.cost && OMITTED_COST_SYMBOL in m.cost) {
+    const { cost: _omitted, ...rest } = m
+    return rest
+  }
+  return m
+}
+
 function diffOverlayProviders(
   previous: ReadonlyMap<string, ReadonlyMap<string, Model<Api>>>,
   next: ReadonlyMap<string, ReadonlyMap<string, Model<Api>>>,
@@ -488,8 +513,14 @@ function diffOverlayProviders(
   for (const provider of allProviders) {
     const prevModels = previous.get(provider)
     const nextModels = next.get(provider)
-    const prevJson = prevModels === undefined ? '' : JSON.stringify([...prevModels.entries()])
-    const nextJson = nextModels === undefined ? '' : JSON.stringify([...nextModels.entries()])
+    const prevJson =
+      prevModels === undefined
+        ? ''
+        : JSON.stringify([...prevModels.entries()].map(([id, m]) => [id, serializeCatalogModelForDisk(m)]))
+    const nextJson =
+      nextModels === undefined
+        ? ''
+        : JSON.stringify([...nextModels.entries()].map(([id, m]) => [id, serializeCatalogModelForDisk(m)]))
     if (prevJson !== nextJson) changed.push(provider)
   }
   return changed.sort((a, b) => a.localeCompare(b))
@@ -762,9 +793,9 @@ export class PiCatalogCacheManager {
     const etag = sanitizeHttpHeaderValue(response.headers.get('etag'))
     const lastModified = sanitizeHttpHeaderValue(response.headers.get('last-modified'))
 
-    const serializedProviders: Record<string, Model<Api>[]> = {}
+    const serializedProviders: Record<string, Array<Omit<Model<Api>, 'cost'> & { readonly cost?: ModelCost }>> = {}
     for (const [providerId, modelMap] of validated.overlay) {
-      serializedProviders[providerId] = [...modelMap.values()]
+      serializedProviders[providerId] = [...modelMap.values()].map(serializeCatalogModelForDisk)
     }
     const document: PiCatalogCacheDocument = {
       schemaVersion: CATALOG_CACHE_SCHEMA_VERSION,

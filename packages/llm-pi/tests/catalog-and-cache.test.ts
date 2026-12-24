@@ -20,6 +20,7 @@ import {
 } from '../src/catalog-cache.js'
 import { isTransientFsLockError, writeJsonAtomic } from '../src/fs-atomic.js'
 import { PROVIDER_DATA } from '../src/provider-data.generated.js'
+import { createCatalogPricingResolver } from '../src/index.js'
 
 const tempDirs: string[] = []
 
@@ -1318,5 +1319,129 @@ describe('UX-7.4 (#101): pure read-only discovery & strict selected-models catal
     } finally {
       globalThis.fetch = origFetch
     }
+  })
+
+  it('UX-7.8 P2-04: createCatalogPricingResolver prices live catalog models, returns null for deepseek-account, and never borrows another provider price for an exact zero-cost provider model', () => {
+    const registry = new PiCatalogRegistry()
+    const openRouterTemplate = [...registry.models('openrouter').values()][0]
+    expect(openRouterTemplate).toBeDefined()
+
+    // Inject a valid-origin zero-cost overlay model under openrouter sharing the same model id as a paid google model
+    const zeroCostOverlay = new Map([
+      [
+        'openrouter',
+        new Map([
+          [
+            'gemini-4-hydrogen',
+            {
+              ...openRouterTemplate!,
+              id: 'gemini-4-hydrogen',
+              provider: 'openrouter',
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            },
+          ],
+        ]),
+      ],
+    ])
+    registry.setOverlay(zeroCostOverlay)
+    expect(registry.models('openrouter').get('gemini-4-hydrogen')?.cost?.input).toBe(0)
+
+    const resolve = createCatalogPricingResolver(registry)
+
+    // Live DeepSeek & Google models resolve directly from catalog
+    expect(resolve('deepseek-official', 'deepseek-flash')).toMatchObject({
+      inputUsd: 0.3,
+      outputUsd: 1.2,
+    })
+    expect(resolve('google', 'gemini-4-hydrogen')).toMatchObject({
+      inputUsd: 1.5,
+      outputUsd: 7.5,
+    })
+
+    // deepseek-account is account quota -> always null
+    expect(resolve('deepseek-account', 'deepseek-flash')).toBeNull()
+
+    // Exact provider match with explicit zero cost MUST return skipFallback: true (blocking static fallback table!)
+    expect(resolve('openrouter', 'gemini-4-hydrogen')).toMatchObject({
+      inputUsd: 0,
+      outputUsd: 0,
+      cacheReadUsd: 0,
+      cacheWriteUsd: 0,
+      skipFallback: true,
+    })
+
+    // R3 P2-04: Valid catalog overlay that OMITS `cost` must NOT emit skipFallback: true (must allow static fallback!)
+    const dsTemplate = registry.models('deepseek').get('deepseek-flash')
+    expect(dsTemplate).toBeDefined()
+    const parsedOmitted = parseAndValidateCatalogPayload(
+      {
+        schemaVersion: 1,
+        providers: {
+          deepseek: [
+            {
+              id: 'deepseek-flash',
+              api: dsTemplate!.api,
+              baseUrl: dsTemplate!.baseUrl,
+              input: ['text'],
+              contextWindow: 128_000,
+              maxTokens: 8192,
+            },
+          ],
+        },
+      },
+      registry,
+    )
+    expect(parsedOmitted.acceptedModels).toBe(1)
+    registry.setOverlay(parsedOmitted.overlay)
+    expect(resolve('deepseek', 'deepseek-flash')).toBeNull()
+  })
+
+  it('UX-7.8 R4 P2-04: hot refresh detects transitions between omitted cost and explicit zero cost in both directions', async () => {
+    const dir = await makeTempDir()
+    const cachePath = join(dir, 'pi-catalog-cache.json')
+    const registry = new PiCatalogRegistry()
+    const dsTemplate = registry.models('deepseek').get('deepseek-flash')!
+    const resolve = createCatalogPricingResolver(registry)
+
+    const baseEntry = {
+      id: 'deepseek-flash',
+      api: dsTemplate.api,
+      baseUrl: dsTemplate.baseUrl,
+      input: ['text'],
+      contextWindow: 128_000,
+      maxTokens: 8192,
+    }
+    const payloads = [
+      { schemaVersion: 1, providers: { deepseek: [baseEntry] } }, // omitted cost
+      {
+        schemaVersion: 1,
+        providers: {
+          deepseek: [{ ...baseEntry, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+        },
+      }, // explicit zero cost
+      { schemaVersion: 1, providers: { deepseek: [baseEntry] } }, // back to omitted cost
+    ]
+    let idx = 0
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(payloads[idx++]), { status: 200 }))
+    const manager = new PiCatalogCacheManager({
+      cachePath,
+      registry,
+      fetchImpl: fetchMock as unknown as typeof globalThis.fetch,
+    })
+
+    // 1. Omitted cost -> resolver returns null (allows static fallback)
+    const r1 = await manager.refresh({ url: 'https://catalog.test/ds.json', force: true })
+    expect(r1.changedProviders).toEqual(['deepseek'])
+    expect(resolve('deepseek', 'deepseek-flash')).toBeNull()
+
+    // 2. Omitted -> explicit zero cost -> detected as changed, resolver returns skipFallback: true
+    const r2 = await manager.refresh({ url: 'https://catalog.test/ds.json', force: true })
+    expect(r2.changedProviders).toEqual(['deepseek'])
+    expect(resolve('deepseek', 'deepseek-flash')).toMatchObject({ skipFallback: true })
+
+    // 3. Explicit zero cost -> omitted -> detected as changed, resolver returns null again
+    const r3 = await manager.refresh({ url: 'https://catalog.test/ds.json', force: true })
+    expect(r3.changedProviders).toEqual(['deepseek'])
+    expect(resolve('deepseek', 'deepseek-flash')).toBeNull()
   })
 })

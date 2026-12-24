@@ -165,6 +165,9 @@ export interface ApsisModelSlotsSnapshotLike {
   readonly judge: ApsisModelSlotViewLike
 }
 
+export type ApsisUsageBillingKind = 'api' | 'account_quota' | 'unpriced'
+export type ApsisUsagePricingSource = 'custom' | 'catalog' | 'fallback'
+
 export interface ApsisUsageBucketLike {
   readonly uncachedInputTokens: number
   readonly cacheReadTokens: number
@@ -176,7 +179,35 @@ export interface ApsisUsageBucketLike {
   readonly errorCount: number
   readonly abortedCount: number
   readonly estimatedCostUsd: number
+  readonly accountQuotaCallCount?: number
   readonly unpricedCallCount: number
+}
+
+export interface ApsisUsageDailyModelBucketLike {
+  readonly callCount: number
+  readonly totalTokens: number
+  readonly estimatedCostUsd: number
+  readonly accountQuotaCallCount: number
+  readonly unpricedCallCount: number
+}
+
+export interface ApsisUsageDailyActivityLike {
+  readonly date: string
+  readonly callCount: number
+  readonly errorCount: number
+  readonly abortedCount: number
+  readonly uncachedInputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly totalInputTokens: number
+  readonly outputTokens: number
+  readonly reasoningTokens: number
+  readonly totalTokens: number
+  readonly estimatedCostUsd: number
+  readonly accountQuotaCallCount: number
+  readonly unpricedCallCount: number
+  readonly byModel: Readonly<Record<string, ApsisUsageDailyModelBucketLike>>
+  readonly byCategory?: Readonly<Record<string, ApsisUsageDailyModelBucketLike>>
 }
 
 export interface ApsisUsageRecordLike {
@@ -197,6 +228,10 @@ export interface ApsisUsageRecordLike {
   readonly outputTokens: number
   readonly reasoningTokens: number
   readonly estimatedCostUsd: number | null
+  readonly extraCostUsd?: number
+  readonly billingKind?: ApsisUsageBillingKind
+  readonly pricingSource?: ApsisUsagePricingSource
+  readonly tokenCostPriced?: boolean
 }
 
 export interface ApsisUsageLedgerSnapshotLike {
@@ -208,6 +243,7 @@ export interface ApsisUsageLedgerSnapshotLike {
   }>
   readonly byCategory?: Readonly<Record<string, ApsisUsageBucketLike>>
   readonly byModel?: Readonly<Record<string, ApsisUsageBucketLike>>
+  readonly dailyActivity?: readonly ApsisUsageDailyActivityLike[]
   readonly recordCount?: number
   readonly todayDate?: string
   readonly todayTokens?: number

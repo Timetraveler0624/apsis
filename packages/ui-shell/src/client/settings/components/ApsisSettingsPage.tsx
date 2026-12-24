@@ -349,36 +349,25 @@ const NAV_GROUPS: readonly NavSectionGroup[] = [
         labelKey: 'settings.nav.budget',
         keywords: [
           '用量',
-          '预算',
           '费用',
           '成本',
           'token',
           '明细',
-          '后台队列',
-          '调度器',
-          '礼让',
+          '热力图',
+          '点阵',
+          '活动',
+          '趋势',
+          '图表',
+          '账号额度',
           'usage',
-          'budget',
           'cost',
           'ledger',
           'records',
-          'scheduler',
-          'queue',
-        ],
-      },
-      {
-        id: 'plugins',
-        labelKey: 'settings.nav.plugins',
-        keywords: [
-          '插件',
-          '扩展',
-          '模块',
-          '管理器',
-          '内置',
-          'plugins',
-          'extensions',
-          'modules',
-          'manager',
+          'heatmap',
+          'activity',
+          'chart',
+          'trend',
+          'quota',
         ],
       },
       {
@@ -395,6 +384,16 @@ const NAV_GROUPS: readonly NavSectionGroup[] = [
           '配置文件',
           'cordis',
           '经典设置',
+          '插件',
+          '扩展',
+          '模块',
+          '管理器',
+          '内置',
+          'lsp',
+          '代码智能',
+          '语言服务器',
+          '子代理',
+          'acp',
           'system',
           'shell',
           'native ui',
@@ -402,6 +401,13 @@ const NAV_GROUPS: readonly NavSectionGroup[] = [
           'developer tools',
           'raw config',
           'classic settings',
+          'plugins',
+          'extensions',
+          'modules',
+          'manager',
+          'code intelligence',
+          'language server',
+          'subagent',
         ],
       },
     ],
@@ -535,8 +541,11 @@ export function ApsisSettingsPage({
   )
   const deepLinkSnap = useSyncExternalStore(subscribeDeepLink, getDeepLinkSnap, getDeepLinkSnap)
 
-  const [internalSection, setInternalSection] = useState<SettingsSectionId>(
-    () => deepLinkSnap?.target.section ?? defaultSection,
+  const normalizeSectionId = (section: SettingsSectionId): SettingsSectionId =>
+    section === 'plugins' ? 'system' : section
+
+  const [internalSection, setInternalSection] = useState<SettingsSectionId>(() =>
+    normalizeSectionId(deepLinkSnap?.target.section ?? defaultSection),
   )
   const [triggersAgentFilter, setTriggersAgentFilter] = useState<string | null>(
     () => deepLinkSnap?.target.agentId ?? null,
@@ -551,12 +560,13 @@ export function ApsisSettingsPage({
     if (deepLinkSnap.seq !== lastDeepLinkSeqRef.current) {
       lastDeepLinkSeqRef.current = deepLinkSnap.seq
       if (deepLinkSnap.target.section) {
+        const normalizedSection = normalizeSectionId(deepLinkSnap.target.section)
         if (controlledSection === undefined) {
-          setInternalSection(deepLinkSnap.target.section)
+          setInternalSection(normalizedSection)
         }
         // Clear any stale nav search filter so the deep-linked section is immediately visible & highlighted.
         setNavQuery('')
-        onSectionChange?.(deepLinkSnap.target.section)
+        onSectionChange?.(normalizedSection)
       }
       setTriggersAgentFilter(deepLinkSnap.target.agentId ?? null)
     }
@@ -566,7 +576,7 @@ export function ApsisSettingsPage({
     }
   }, [deepLinkSnap, controlledSection, onSectionChange, onConsumeDeepLink])
 
-  const currentSection = controlledSection ?? internalSection
+  const currentSection = normalizeSectionId(controlledSection ?? internalSection)
   const savedNotice = useTransientSavedNotice({ resetKey: currentSection })
 
   usePageEscapeToClose(onClose)
@@ -708,7 +718,6 @@ export function ApsisSettingsPage({
       case 'budget':
         return <BudgetLedgerSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'plugins':
-        return <PluginsAdvancedSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'system':
         return <SystemSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
     }

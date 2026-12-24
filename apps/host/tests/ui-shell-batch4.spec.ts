@@ -276,10 +276,9 @@ describe('Phase 4 Batch 4 — Live Settings Page, Weather Route & Zero-Residue H
           await page.waitForSelector('[data-apsis-settings-section="models"]', { timeout: 10_000 })
           await page.locator('[data-apsis-settings-nav-item="browser"]').first().click()
           await page.waitForSelector('[data-apsis-settings-section="browser"]', { timeout: 10_000 })
-          await page.locator('[data-apsis-settings-nav-item="plugins"]').first().click()
-          await page.waitForSelector('[data-apsis-settings-section="plugins"]', { timeout: 10_000 })
           await page.locator('[data-apsis-settings-nav-item="system"]').first().click()
           await page.waitForSelector('[data-apsis-settings-section="system"]', { timeout: 10_000 })
+          await page.waitForSelector('[data-testid="settings-system-plugins"]', { timeout: 10_000 })
           await page.locator('[data-apsis-settings-nav-item="appearance"]').first().click()
           await page.waitForSelector('[data-apsis-settings-section="appearance"]', { timeout: 10_000 })
 

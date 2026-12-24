@@ -7,6 +7,7 @@ import {
   type ApsisTriggerRuleDraftInput,
   type ApsisTriggerRuleViewLike,
   type ApsisTriggersSnapshotLike,
+  type ApsisUsageDailyModelBucketLike,
   type ApsisUsageRecordLike,
   type ApsisWebProvidersSnapshotLike,
   type ApsisWebRouteResolutionLike,
@@ -190,7 +191,7 @@ const DEFAULT_GROUP_DEFAULTS: SettingsGroupChatDefaultsFormValues = Object.freez
 })
 
 const DEFAULT_BUDGET_FORM: SettingsBudgetFormValues = Object.freeze({
-  dailyBackgroundTokenBudget: 500_000,
+  dailyBackgroundTokenBudget: 0,
   dailyForegroundTokenBudget: 0,
   yieldCooldownMs: 1500,
   maxConcurrentTasks: 1,
@@ -975,6 +976,10 @@ export interface LiveSettingsAdapterOptions {
   readonly fetchImpl?: typeof fetch
   readonly desktopBridge?: ApsisDesktopBridgeLike | null
   readonly openClassicSettings?: () => void
+  readonly canOpenClassicSettings?: () => boolean
+  readonly openWorkshopPanel?: (panelId: string) => boolean
+  readonly canOpenWorkshopPanel?: (panelId: string) => boolean
+  readonly subscribeSlot?: (slotName: string, listener: () => void) => () => void
   readonly openMemoryPage?: (target?: SettingsMemoryPageJumpTarget) => void
   readonly openSession?: (sessionId: string) => void
 }
@@ -3282,11 +3287,32 @@ export function createLiveSettingsAdapter(
     }
   }
 
+  let usageRecordsLoadSeq = 0
   const budgetBox = createBox<SettingsBudgetState>(buildBudgetState())
   const syncCoreInfra = (): void => {
     if (disposed) return
     const prev = budgetBox.get()
-    budgetBox.set(buildBudgetState(prev.recordsPage, prev.recordsLoading, prev.recordsError))
+    const nextSnap = getApsisClients().coreInfra?.store.getSnapshot() ?? null
+    const ledgerCleared = (nextSnap?.usage?.recordCount ?? 0) === 0
+    let nextRecordsPage = prev.recordsPage
+    let nextRecordsLoading = prev.recordsLoading
+    if (
+      ledgerCleared &&
+      (prev.recordsPage.records.length > 0 ||
+        prev.recordsPage.total > 0 ||
+        prev.recordsPage.offset > 0 ||
+        prev.recordsLoading)
+    ) {
+      usageRecordsLoadSeq += 1
+      nextRecordsPage = {
+        offset: 0,
+        limit: prev.recordsPage.limit || 20,
+        total: 0,
+        records: [],
+      }
+      nextRecordsLoading = false
+    }
+    budgetBox.set(buildBudgetState(nextRecordsPage, nextRecordsLoading, prev.recordsError))
     modelsBox.update(m => ({ ...m, auxiliarySlots: buildAuxiliarySlots() }))
     syncMemory()
   }
@@ -3367,6 +3393,8 @@ export function createLiveSettingsAdapter(
     syncMemory()
   }
 
+  let syncSystemNavigationFlags: () => void = () => {}
+
   const rebindApsisClients = (): void => {
     if (disposed) return
     const clients = getApsisClients()
@@ -3377,6 +3405,7 @@ export function createLiveSettingsAdapter(
     bindClientStore('agentProfile', clients.agentProfile, syncAgentProfile)
     rebindBrowserTopic()
     rebindRemoteModelEvents()
+    syncSystemNavigationFlags()
     if (!latestAccountSnapshot) {
       const freshSnap = getAccountUiService()?.getSnapshot?.()
       if (freshSnap) {
@@ -3411,14 +3440,16 @@ export function createLiveSettingsAdapter(
     offset: number,
     limit = 20,
   ): Promise<SettingsUsageRecordsPage> => {
+    const seq = ++usageRecordsLoadSeq
     const safeOffset = Math.max(0, Math.floor(offset))
     const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)))
     budgetBox.update(prev => ({ ...prev, recordsLoading: true, recordsError: null }))
     try {
       const url = `${APSIS_USAGE_RECORDS_ENDPOINT}?offset=${String(safeOffset)}&limit=${String(safeLimit)}`
       const resp = await trackedFetch(url, { method: 'GET' })
-      if (disposed) return budgetBox.get().recordsPage
+      if (disposed || seq !== usageRecordsLoadSeq) return budgetBox.get().recordsPage
       const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+      if (disposed || seq !== usageRecordsLoadSeq) return budgetBox.get().recordsPage
       if (!resp.ok || !body) {
         throw new Error(
           typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`,
@@ -3438,7 +3469,9 @@ export function createLiveSettingsAdapter(
       }))
       return page
     } catch (err) {
-      if (disposed || isAbortError(err)) return budgetBox.get().recordsPage
+      if (disposed || seq !== usageRecordsLoadSeq || isAbortError(err)) {
+        return budgetBox.get().recordsPage
+      }
       const msg = err instanceof Error ? err.message : String(err)
       budgetBox.update(prev => ({ ...prev, recordsLoading: false, recordsError: msg }))
       throw err
@@ -3554,7 +3587,14 @@ export function createLiveSettingsAdapter(
     }
   }
 
-  const pluginNavigation = softService<{ openList?: () => void }>(ctx, 'pluginNavigation')
+  const computeCanOpenPluginManager = (): boolean =>
+    typeof softService<{ openList?: () => void }>(ctx, 'pluginNavigation')?.openList ===
+      'function' || Boolean(options.canOpenWorkshopPanel?.('plugins'))
+
+  const computeCanOpenClassicSettings = (): boolean =>
+    typeof options.canOpenClassicSettings === 'function'
+      ? options.canOpenClassicSettings()
+      : typeof options.openClassicSettings === 'function'
 
   const pluginsBox = createBox<SettingsPluginsState>({
     status: 'idle',
@@ -3562,12 +3602,86 @@ export function createLiveSettingsAdapter(
     error: null,
     plugins: [],
     togglingIds: [],
-    canOpenPluginManager: typeof pluginNavigation?.openList === 'function',
+    canOpenPluginManager: computeCanOpenPluginManager(),
     canOpenSettingsDocument:
       Boolean(remote?.settings?.openSettingsDocument) && remote?.$host?.isLoopback !== false,
-    canOpenClassicSettings: typeof options.openClassicSettings === 'function',
+    canOpenClassicSettings: computeCanOpenClassicSettings(),
     generalPrefs: readGeneralHostPrefs(),
+    lspAutoStatus: 'idle',
+    lspAutoAvailable: false,
+    lspAutoSnapshot: null,
+    lspAutoError: null,
   })
+
+  syncSystemNavigationFlags = (): void => {
+    if (disposed) return
+    const nextCanOpenPluginManager = computeCanOpenPluginManager()
+    const nextCanOpenClassicSettings = computeCanOpenClassicSettings()
+    pluginsBox.update(prev =>
+      prev.canOpenPluginManager === nextCanOpenPluginManager &&
+      prev.canOpenClassicSettings === nextCanOpenClassicSettings
+        ? prev
+        : {
+            ...prev,
+            canOpenPluginManager: nextCanOpenPluginManager,
+            canOpenClassicSettings: nextCanOpenClassicSettings,
+          },
+    )
+  }
+  syncSystemNavigationFlags()
+
+  if (options.subscribeSlot) {
+    const unsubMain = options.subscribeSlot('main', syncSystemNavigationFlags)
+    if (typeof unsubMain === 'function') cleanups.push(unsubMain)
+    const unsubSettings = options.subscribeSlot('sidebar.settings', syncSystemNavigationFlags)
+    if (typeof unsubSettings === 'function') cleanups.push(unsubSettings)
+  }
+
+  let lspAutoLoadSeq = 0
+  const loadLspAuto = async (): Promise<void> => {
+    const seq = ++lspAutoLoadSeq
+    pluginsBox.update(prev => ({ ...prev, lspAutoStatus: 'loading', lspAutoError: null }))
+    try {
+      const resp = await trackedFetch('/api/apsis/lsp-auto/snapshot', { method: 'GET' })
+      if (disposed || seq !== lspAutoLoadSeq) return
+      if (resp.status === 404) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          lspAutoStatus: 'ready',
+          lspAutoAvailable: false,
+          lspAutoSnapshot: null,
+          lspAutoError: null,
+        }))
+        return
+      }
+      const body = (await resp.json().catch(() => null)) as {
+        readonly available?: boolean
+        readonly snapshot?: SettingsPluginsState['lspAutoSnapshot']
+        readonly error?: string
+      } | null
+      if (disposed || seq !== lspAutoLoadSeq) return
+      if (!resp.ok || !body) {
+        throw new Error(
+          typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`,
+        )
+      }
+      const available = Boolean(body.available && body.snapshot)
+      pluginsBox.update(prev => ({
+        ...prev,
+        lspAutoStatus: 'ready',
+        lspAutoAvailable: available,
+        lspAutoSnapshot: available ? (body.snapshot ?? null) : null,
+        lspAutoError: null,
+      }))
+    } catch (err) {
+      if (disposed || seq !== lspAutoLoadSeq) return
+      pluginsBox.update(prev => ({
+        ...prev,
+        lspAutoStatus: 'error',
+        lspAutoError: err instanceof Error ? err.message : String(err),
+      }))
+    }
+  }
 
   const syncGeneralPrefs = (): void => {
     if (!disposed) {
@@ -4290,6 +4404,7 @@ export function createLiveSettingsAdapter(
     plugins: {
       state: pluginsBox.observable,
       load: loadPlugins,
+      loadLspAuto,
       async setPluginEnabled(entryId, enabled) {
         if (!remote?.pluginManager) throw new Error('Plugin manager remote is unavailable')
         pluginsBox.update(prev => ({
@@ -4313,7 +4428,11 @@ export function createLiveSettingsAdapter(
       },
       openPluginManager() {
         const nav = softService<{ openList?: () => void }>(ctx, 'pluginNavigation')
-        nav?.openList?.()
+        if (typeof nav?.openList === 'function') {
+          nav.openList()
+          return
+        }
+        options.openWorkshopPanel?.('plugins')
       },
       async setBusyEnter(value) {
         if (!conversationForm) throw new Error('Conversation settings form is unavailable')
@@ -5201,30 +5320,218 @@ export function createMockSettingsAdapter(
         failedCount: isError ? 1 : 0,
       },
     },
-    usage: {
-      revision: 6,
-      totals: {
-        uncachedInputTokens: 64_200,
-        cacheReadTokens: 38_500,
-        cacheWriteTokens: 0,
-        totalInputTokens: 102_700,
-        outputTokens: 14_820,
-        reasoningTokens: 2_340,
-        callCount: 25,
-        errorCount: 1,
-        abortedCount: 0,
-        estimatedCostUsd: 0.0486,
-        unpricedCallCount: 0,
-      },
-      recordCount: mockAllUsageRecords.length,
-      todayDate: new Date(nowMs).toISOString().slice(0, 10),
-      todayTokens: 117_520,
-      todayBackgroundTokens: 162_400,
-      todayForegroundTokens: 42_180,
-      dailyTokenBudget: 500_000,
-      dailyForegroundTokenBudget: 0,
-      updatedAt: nowMs - 2 * 60 * 1000,
-    },
+    usage: (() => {
+      const dayMs = 24 * 60 * 60 * 1000
+      const models = [
+        'deepseek-official/deepseek-flash',
+        'deepseek-account/deepseek-flash',
+        'google/gemini-4-hydrogen',
+        'anthropic/claude-opus-5-5',
+      ] as const
+      const dailyActivity = Array.from({ length: 90 }, (_, idx) => {
+        const offsetDays = 89 - idx
+        const date = new Date(nowMs - offsetDays * dayMs).toISOString().slice(0, 10)
+        const wave = Math.sin(idx * 0.37) * 0.5 + 0.5
+        const isActive = idx % 5 !== 0
+        const callCount = isActive ? Math.max(1, Math.round(2 + wave * 18)) : 0
+        const totalInputTokens = isActive ? Math.round(14_000 + wave * 92_000) : 0
+        const cacheReadTokens = isActive ? Math.round(totalInputTokens * 0.32) : 0
+        const uncachedInputTokens = Math.max(0, totalInputTokens - cacheReadTokens)
+        const outputTokens = isActive ? Math.round(2_400 + wave * 16_500) : 0
+        const reasoningTokens = isActive ? Math.round(outputTokens * 0.16) : 0
+        const totalTokens = totalInputTokens + Math.max(outputTokens, reasoningTokens)
+        const primaryModel = models[idx % models.length]!
+        const secondaryModel = models[(idx + 1) % models.length]!
+        const isQuotaPrimary = primaryModel.startsWith('deepseek-account/')
+        const estimatedCostUsd = isActive
+          ? isQuotaPrimary
+            ? Number((wave * 0.014).toFixed(4))
+            : Number((0.008 + wave * 0.085).toFixed(4))
+          : 0
+        const accountQuotaCallCount = isActive && isQuotaPrimary ? Math.max(1, Math.round(callCount * 0.5)) : 0
+        return {
+          date,
+          callCount,
+          errorCount: idx % 29 === 0 ? 1 : 0,
+          abortedCount: 0,
+          uncachedInputTokens,
+          cacheReadTokens,
+          cacheWriteTokens: 0,
+          totalInputTokens,
+          outputTokens,
+          reasoningTokens,
+          totalTokens,
+          estimatedCostUsd,
+          accountQuotaCallCount,
+          unpricedCallCount: 0,
+          byModel: isActive
+            ? {
+                [primaryModel]: {
+                  callCount: Math.max(1, Math.round(callCount * 0.65)),
+                  totalTokens: Math.round(totalTokens * 0.68),
+                  estimatedCostUsd: Number((estimatedCostUsd * 0.72).toFixed(4)),
+                  accountQuotaCallCount,
+                  unpricedCallCount: 0,
+                },
+                [secondaryModel]: {
+                  callCount: Math.max(1, Math.round(callCount * 0.35)),
+                  totalTokens: Math.round(totalTokens * 0.32),
+                  estimatedCostUsd: Number((estimatedCostUsd * 0.28).toFixed(4)),
+                  accountQuotaCallCount: 0,
+                  unpricedCallCount: 0,
+                },
+              }
+            : {},
+          byCategory: (isActive
+            ? {
+                'session:compaction': {
+                  callCount: Math.max(1, Math.round(callCount * 0.55)),
+                  totalTokens: Math.round(totalTokens * 0.6),
+                  estimatedCostUsd: Number((estimatedCostUsd * 0.65).toFixed(4)),
+                  accountQuotaCallCount,
+                  unpricedCallCount: 0,
+                },
+                'memory:dreaming': {
+                  callCount: Math.max(1, Math.round(callCount * 0.45)),
+                  totalTokens: Math.round(totalTokens * 0.4),
+                  estimatedCostUsd: Number((estimatedCostUsd * 0.35).toFixed(4)),
+                  accountQuotaCallCount: 0,
+                  unpricedCallCount: 0,
+                },
+              }
+            : {}) as Readonly<Record<string, ApsisUsageDailyModelBucketLike>>,
+        }
+      })
+
+      return {
+        revision: 6,
+        totals: {
+          uncachedInputTokens: 64_200,
+          cacheReadTokens: 38_500,
+          cacheWriteTokens: 0,
+          totalInputTokens: 102_700,
+          outputTokens: 14_820,
+          reasoningTokens: 2_340,
+          callCount: 25,
+          errorCount: 1,
+          abortedCount: 0,
+          estimatedCostUsd: 0.0486,
+          accountQuotaCallCount: 4,
+          unpricedCallCount: 0,
+        },
+        byModel: {
+          'deepseek-official/deepseek-flash': {
+            uncachedInputTokens: 28_400,
+            cacheReadTokens: 16_200,
+            cacheWriteTokens: 0,
+            totalInputTokens: 44_600,
+            outputTokens: 6_120,
+            reasoningTokens: 820,
+            callCount: 11,
+            errorCount: 0,
+            abortedCount: 0,
+            estimatedCostUsd: 0.0142,
+            accountQuotaCallCount: 0,
+            unpricedCallCount: 0,
+          },
+          'deepseek-account/deepseek-flash': {
+            uncachedInputTokens: 14_200,
+            cacheReadTokens: 9_800,
+            cacheWriteTokens: 0,
+            totalInputTokens: 24_000,
+            outputTokens: 3_500,
+            reasoningTokens: 420,
+            callCount: 4,
+            errorCount: 0,
+            abortedCount: 0,
+            estimatedCostUsd: 0,
+            accountQuotaCallCount: 4,
+            unpricedCallCount: 0,
+          },
+          'google/gemini-4-hydrogen': {
+            uncachedInputTokens: 13_600,
+            cacheReadTokens: 8_100,
+            cacheWriteTokens: 0,
+            totalInputTokens: 21_700,
+            outputTokens: 3_180,
+            reasoningTokens: 620,
+            callCount: 6,
+            errorCount: 1,
+            abortedCount: 0,
+            estimatedCostUsd: 0.0154,
+            accountQuotaCallCount: 0,
+            unpricedCallCount: 0,
+          },
+          'anthropic/claude-opus-5-5': {
+            uncachedInputTokens: 8_000,
+            cacheReadTokens: 4_400,
+            cacheWriteTokens: 0,
+            totalInputTokens: 12_400,
+            outputTokens: 2_020,
+            reasoningTokens: 480,
+            callCount: 4,
+            errorCount: 0,
+            abortedCount: 0,
+            estimatedCostUsd: 0.019,
+            accountQuotaCallCount: 0,
+            unpricedCallCount: 0,
+          },
+        },
+        byCategory: {
+          'memory:dreaming': {
+            uncachedInputTokens: 24_500,
+            cacheReadTokens: 15_000,
+            cacheWriteTokens: 0,
+            totalInputTokens: 39_500,
+            outputTokens: 5_800,
+            reasoningTokens: 900,
+            callCount: 9,
+            errorCount: 0,
+            abortedCount: 0,
+            estimatedCostUsd: 0.0176,
+            accountQuotaCallCount: 2,
+            unpricedCallCount: 0,
+          },
+          'web:grounding': {
+            uncachedInputTokens: 21_200,
+            cacheReadTokens: 12_500,
+            cacheWriteTokens: 0,
+            totalInputTokens: 33_700,
+            outputTokens: 4_920,
+            reasoningTokens: 740,
+            callCount: 8,
+            errorCount: 1,
+            abortedCount: 0,
+            estimatedCostUsd: 0.0168,
+            accountQuotaCallCount: 1,
+            unpricedCallCount: 0,
+          },
+          'group:router': {
+            uncachedInputTokens: 18_500,
+            cacheReadTokens: 11_000,
+            cacheWriteTokens: 0,
+            totalInputTokens: 29_500,
+            outputTokens: 4_100,
+            reasoningTokens: 700,
+            callCount: 8,
+            errorCount: 0,
+            abortedCount: 0,
+            estimatedCostUsd: 0.0142,
+            accountQuotaCallCount: 1,
+            unpricedCallCount: 0,
+          },
+        },
+        dailyActivity,
+        recordCount: mockAllUsageRecords.length,
+        todayDate: new Date(nowMs).toISOString().slice(0, 10),
+        todayTokens: 117_520,
+        todayBackgroundTokens: 162_400,
+        todayForegroundTokens: 42_180,
+        dailyTokenBudget: 0,
+        dailyForegroundTokenBudget: 0,
+        updatedAt: nowMs - 2 * 60 * 1000,
+      }
+    })(),
     lastError: isError ? { at: nowMs, where: 'scheduler', message: 'Daily token budget check timed out' } : null,
   }
 
@@ -5239,9 +5546,9 @@ export function createMockSettingsAdapter(
       ? EMPTY_USAGE_PAGE
       : {
           offset: 0,
-          limit: 10,
+          limit: 20,
           total: mockAllUsageRecords.length,
-          records: mockAllUsageRecords.slice(0, 10),
+          records: mockAllUsageRecords.slice(0, 20),
         },
     recordsLoading: isLoading,
     recordsError: isError ? 'Failed to load usage records' : null,
@@ -5389,6 +5696,43 @@ export function createMockSettingsAdapter(
     },
   ]
 
+  const mockLspAutoSnapshot = {
+    enabled: true,
+    settled: true,
+    probeTimeoutMs: 1200,
+    activeCount: 2,
+    servers: [
+      {
+        id: 'lsp-ts',
+        providerId: 'typescript',
+        status: 'active' as const,
+        command: 'vtsls',
+        executable: 'vtsls',
+        extensions: ['.ts', '.tsx', '.js', '.jsx'],
+      },
+      {
+        id: 'lsp-py',
+        providerId: 'python',
+        status: 'active' as const,
+        command: 'basedpyright-langserver',
+        executable: 'basedpyright-langserver',
+        extensions: ['.py', '.pyi'],
+      },
+      {
+        id: 'lsp-rs',
+        providerId: 'rust',
+        status: 'not-found' as const,
+        extensions: ['.rs'],
+      },
+      {
+        id: 'lsp-go',
+        providerId: 'go',
+        status: 'not-found' as const,
+        extensions: ['.go'],
+      },
+    ],
+  }
+
   const pluginsBox = createBox<SettingsPluginsState>({
     status: isLoading ? 'loading' : isError ? 'error' : 'ready',
     managementAvailable: true,
@@ -5408,6 +5752,10 @@ export function createMockSettingsAdapter(
       developerTools: false,
       developerToolsWritable: true,
     },
+    lspAutoStatus: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    lspAutoAvailable: !isError,
+    lspAutoSnapshot: isLoading || isError ? null : mockLspAutoSnapshot,
+    lspAutoError: isError ? 'Failed to query LSP auto snapshot' : null,
   })
 
   const mockTriggerAgents = [
@@ -6277,7 +6625,7 @@ export function createMockSettingsAdapter(
       async refresh() {
         budgetBox.update(prev => ({ ...prev, status: 'ready', error: null }))
       },
-      async loadUsageRecords(offset, limit = 10) {
+      async loadUsageRecords(offset, limit = 20) {
         const safeOffset = Math.max(0, Math.floor(offset))
         const safeLimit = Math.max(1, Math.floor(limit))
         const page: SettingsUsageRecordsPage = {
@@ -6661,6 +7009,15 @@ export function createMockSettingsAdapter(
           status: 'ready',
           error: null,
           plugins: prev.plugins.length > 0 ? prev.plugins : mockPlugins,
+        }))
+      },
+      async loadLspAuto() {
+        pluginsBox.update(prev => ({
+          ...prev,
+          lspAutoStatus: 'ready',
+          lspAutoAvailable: true,
+          lspAutoSnapshot: mockLspAutoSnapshot,
+          lspAutoError: null,
         }))
       },
       async setPluginEnabled(entryId, enabled) {

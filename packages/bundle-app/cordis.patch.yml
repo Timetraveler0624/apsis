@@ -166,9 +166,6 @@
     - id: dsh-market
       name: 'dshmarket'
 
-    - id: dsh-spotlight
-      name: 'dsh-spotlight'
-
     # Scheme B root-slot UI takeover shell (enabled by default; one-click switch back to native
     # `ui-layout` flips `apsis-ui-shell` disabled->true and `ui-layout` disabled->false in profile patch).
     - id: apsis-ui-shell

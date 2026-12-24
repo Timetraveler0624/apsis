@@ -462,7 +462,7 @@ describe('@apsis-ai/bundle-app Cordis Service & Disposer Lifecycle', () => {
 
 describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
   it(
-    'boots the isolated `apsis` profile with @apsis-ai/bundle-app, dshmarket, dsh-spotlight, and synchronous entryUrl token',
+    'boots the isolated `apsis` profile with @apsis-ai/bundle-app, dshmarket, and synchronous entryUrl token',
     async () => {
       const host = await bootApsisHost({
         mode: 'clean',

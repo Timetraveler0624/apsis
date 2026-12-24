@@ -1070,6 +1070,32 @@
   --apsis-onboarding-input-h:        38px;
   --apsis-onboarding-flight-dur:     300ms;
   --apsis-onboarding-land-dur:       240ms;
+
+  /* ── UX-7.8 用量可视化看板（点阵热力图与趋势图）── */
+  --apsis-usage-dot-0:               color-mix(in srgb, var(--apsis-p-light) 6.5%, transparent);
+  --apsis-usage-dot-1:               color-mix(in srgb, var(--apsis-p-warm) 26%, var(--apsis-surface-2));
+  --apsis-usage-dot-2:               color-mix(in srgb, var(--apsis-p-warm) 48%, var(--apsis-surface-2));
+  --apsis-usage-dot-3:               color-mix(in srgb, var(--apsis-p-warm) 74%, var(--apsis-surface-1));
+  --apsis-usage-dot-4:               var(--apsis-p-warm);
+  --apsis-usage-dot-glow:            0 0 10px color-mix(in srgb, var(--apsis-p-warm) 36%, transparent);
+  --apsis-usage-dot-legend-size:     9px;
+  --apsis-chart-series-1:            var(--apsis-agent-accent-1);
+  --apsis-chart-series-2:            var(--apsis-agent-accent-2);
+  --apsis-chart-series-3:            var(--apsis-agent-accent-4);
+  --apsis-chart-series-4:            var(--apsis-agent-accent-6);
+  --apsis-chart-series-5:            var(--apsis-agent-accent-3);
+  --apsis-chart-series-6:            var(--apsis-agent-accent-5);
+  --apsis-chart-series-other:        var(--apsis-agent-accent-8);
+  --apsis-chart-grid-line:           color-mix(in srgb, var(--apsis-p-light) 8%, transparent);
+  --apsis-chart-area-top:            color-mix(in srgb, var(--apsis-p-warm) 28%, transparent);
+  --apsis-chart-area-bottom:         color-mix(in srgb, var(--apsis-p-warm) 0%, transparent);
+  --apsis-chart-bar-track:           color-mix(in srgb, var(--apsis-p-light) 7%, transparent);
+  --apsis-chart-tooltip-fill:        color-mix(in srgb, var(--apsis-surface-2) 90%, transparent);
+  --apsis-chart-tooltip-max-w:       240px;
+  --apsis-chart-legend-dot:          8px;
+  --apsis-chart-svg-h:               204px;
+  --apsis-chart-share-bar-w:         44px;
+  --apsis-chart-share-bar-h:         5px;
 }
 
 /* Electron 无边框沉浸顶栏（W-04）：仅在桌面无边框非全屏下激活 36px 顶部透明安全带，

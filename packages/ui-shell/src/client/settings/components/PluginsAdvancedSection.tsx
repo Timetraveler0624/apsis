@@ -27,6 +27,15 @@ export type SettingsPluginOrigin = 'apsis' | 'external' | 'builtin'
 export type SettingsPluginsFilter = 'all' | 'apsis' | 'enabled' | 'disabled'
 
 /**
+ * Filters out pure Cordis engine directives (e.g. `cordis:include`) that are
+ * not user-manageable runtime modules.
+ */
+export function isEngineNoisePlugin(plugin: SettingsPluginRow): boolean {
+  const mod = plugin.moduleName.trim().toLowerCase()
+  return mod.startsWith('cordis:') || mod === '@deepseek-ai/cordis'
+}
+
+/**
  * Classifies a plugin row by package origin so Apsis & external plugins appear
  * upfront while core DSH built-in plugins stay neatly tucked behind a disclosure.
  */
@@ -82,11 +91,17 @@ function resolvePluginPhaseMeta(
   }
 }
 
-export function PluginsAdvancedSection({
+export interface RuntimeModulesInventoryProps {
+  readonly adapter: SettingsSectionProps['adapter']
+  readonly t: ReturnType<typeof useSettingsTranslator>
+  readonly autoLoadOnMount?: boolean
+}
+
+export function RuntimeModulesInventory({
   adapter,
-  t: explicitT,
-}: SettingsSectionProps): ReactNode {
-  const t = useSettingsTranslator(adapter, explicitT)
+  t,
+  autoLoadOnMount = false,
+}: RuntimeModulesInventoryProps): ReactNode {
   const state = useSettingsObservable(adapter.plugins.state)
 
   const [query, setQuery] = useState('')
@@ -98,25 +113,30 @@ export function PluginsAdvancedSection({
   const searchId = useId()
 
   useEffect(() => {
-    if (state.status === 'idle' && !requestedInitialLoadRef.current) {
+    if (autoLoadOnMount && state.status === 'idle' && !requestedInitialLoadRef.current) {
       requestedInitialLoadRef.current = true
       void adapter.plugins.load().catch(() => {
         // Error state is reflected on adapter.plugins.state
       })
     }
-  }, [adapter.plugins, state.status])
+  }, [adapter.plugins, autoLoadOnMount, state.status])
+
+  const visiblePlugins = useMemo(
+    () => state.plugins.filter(plugin => !isEngineNoisePlugin(plugin)),
+    [state.plugins],
+  )
 
   const pluginCounts = useMemo(() => {
     let apsis = 0
     let enabled = 0
     let disabled = 0
-    for (const plugin of state.plugins) {
+    for (const plugin of visiblePlugins) {
       if (classifyPluginOrigin(plugin) === 'apsis') apsis += 1
       if (plugin.enabled) enabled += 1
       else disabled += 1
     }
-    return { total: state.plugins.length, apsis, enabled, disabled }
-  }, [state.plugins])
+    return { total: visiblePlugins.length, apsis, enabled, disabled }
+  }, [visiblePlugins])
 
   const normalizedQuery = query.trim().toLowerCase()
   const hasQuery = normalizedQuery.length > 0
@@ -131,7 +151,7 @@ export function PluginsAdvancedSection({
       readonly origin: SettingsPluginOrigin
     }> = []
 
-    for (const plugin of state.plugins) {
+    for (const plugin of visiblePlugins) {
       const origin = classifyPluginOrigin(plugin)
       if (pluginFilter === 'apsis' && origin !== 'apsis') continue
       if (pluginFilter === 'enabled' && !plugin.enabled) continue
@@ -155,7 +175,7 @@ export function PluginsAdvancedSection({
     }
 
     return { primaryPlugins: primary, builtinPlugins: builtins }
-  }, [normalizedQuery, pluginFilter, state.plugins])
+  }, [normalizedQuery, pluginFilter, visiblePlugins])
 
   const hasZeroPrimaryMatches = primaryPlugins.length === 0
   const autoExpandBuiltins = hasQuery || hasZeroPrimaryMatches
@@ -205,7 +225,10 @@ export function PluginsAdvancedSection({
       >
         <div className={opsCss.pluginCardHead}>
           <div className={opsCss.pluginCardTitleGroup}>
-            <span className={opsCss.pluginCardTitle} title={plugin.title}>
+            <span
+              className={opsCss.pluginCardTitle}
+              title={`${plugin.title} (${plugin.moduleName})`}
+            >
               {plugin.title}
             </span>
             {phaseMeta && (
@@ -231,10 +254,6 @@ export function PluginsAdvancedSection({
           </div>
         </div>
 
-        <span className={opsCss.pluginCardModule} title={plugin.moduleName}>
-          {plugin.moduleName}
-        </span>
-
         {plugin.description && (
           <span className={opsCss.pluginCardDesc} title={plugin.description}>
             {plugin.description}
@@ -257,12 +276,7 @@ export function PluginsAdvancedSection({
   }
 
   return (
-    <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="plugins">
-      <SettingsSectionHeader
-        title={t('settings.plugins.title')}
-        subtitle={t('settings.plugins.subtitle')}
-      />
-
+    <div className={settingsControlsCss.sectionStack}>
       {state.error && (
         <SettingsBanner
           tone="danger"
@@ -285,7 +299,94 @@ export function PluginsAdvancedSection({
         </SettingsBanner>
       )}
 
-      {/* Installed Plugins Inventory */}
+      <div className={settingsControlsCss.filterToolbar}>
+        <div className={settingsControlsCss.filterQueryBox}>
+          <SettingsInput
+            id={searchId}
+            type="search"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            placeholder={t('settings.plugins.list.searchPlaceholder')}
+            aria-label={t('settings.plugins.list.searchPlaceholder')}
+            data-testid="settings-plugins-search"
+          />
+        </div>
+        <SettingsSegment<SettingsPluginsFilter>
+          compact
+          value={pluginFilter}
+          onChange={setPluginFilter}
+          ariaLabel={t('settings.plugins.list.title')}
+          data-testid="settings-plugins-filter"
+          options={[
+            {
+              value: 'all',
+              label: t('settings.plugins.list.filterAll', { count: pluginCounts.total }),
+            },
+            {
+              value: 'apsis',
+              label: t('settings.plugins.list.filterApsis', { count: pluginCounts.apsis }),
+            },
+            {
+              value: 'enabled',
+              label: t('settings.plugins.list.filterEnabled', { count: pluginCounts.enabled }),
+            },
+            {
+              value: 'disabled',
+              label: t('settings.plugins.list.filterDisabled', { count: pluginCounts.disabled }),
+            },
+          ]}
+        />
+      </div>
+
+      {state.status === 'loading' && visiblePlugins.length === 0 ? (
+        <SettingsEmptyState message={t('settings.common.loading')} />
+      ) : totalMatchedPlugins === 0 ? (
+        <SettingsEmptyState message={t('settings.plugins.list.empty')} />
+      ) : (
+        <div
+          className={opsCss.pluginScrollViewport}
+          data-testid="settings-plugins-scroll-viewport"
+        >
+          {primaryPlugins.length > 0 && (
+            <div className={opsCss.pluginCardGrid} role="list">
+              {primaryPlugins.map(({ plugin, origin }) => renderPluginCard(plugin, origin))}
+            </div>
+          )}
+
+          {pluginFilter !== 'apsis' && builtinPlugins.length > 0 && (
+            <SettingsDisclosure
+              label={t('settings.plugins.list.builtinsDisclosure', {
+                count: builtinPlugins.length,
+              })}
+              open={builtinsExpanded}
+              onToggle={next => setBuiltinsOpenOverride(next)}
+              data-testid="settings-plugins-builtin-disclosure"
+            >
+              <div className={opsCss.pluginCardGrid} role="list">
+                {builtinPlugins.map(({ plugin, origin }) => renderPluginCard(plugin, origin))}
+              </div>
+            </SettingsDisclosure>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function PluginsAdvancedSection({
+  adapter,
+  t: explicitT,
+}: SettingsSectionProps): ReactNode {
+  const t = useSettingsTranslator(adapter, explicitT)
+  const state = useSettingsObservable(adapter.plugins.state)
+
+  return (
+    <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="plugins">
+      <SettingsSectionHeader
+        title={t('settings.plugins.title')}
+        subtitle={t('settings.plugins.subtitle')}
+      />
+
       <SettingsCard
         title={t('settings.plugins.list.title')}
         data-testid="settings-plugins-inventory"
@@ -301,76 +402,7 @@ export function PluginsAdvancedSection({
           </SettingsButton>
         }
       >
-        <div className={settingsControlsCss.filterToolbar}>
-          <div className={settingsControlsCss.filterQueryBox}>
-            <SettingsInput
-              id={searchId}
-              type="search"
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-              placeholder={t('settings.plugins.list.searchPlaceholder')}
-              aria-label={t('settings.plugins.list.searchPlaceholder')}
-              data-testid="settings-plugins-search"
-            />
-          </div>
-          <SettingsSegment<SettingsPluginsFilter>
-            compact
-            value={pluginFilter}
-            onChange={setPluginFilter}
-            ariaLabel={t('settings.plugins.list.title')}
-            data-testid="settings-plugins-filter"
-            options={[
-              {
-                value: 'all',
-                label: t('settings.plugins.list.filterAll', { count: pluginCounts.total }),
-              },
-              {
-                value: 'apsis',
-                label: t('settings.plugins.list.filterApsis', { count: pluginCounts.apsis }),
-              },
-              {
-                value: 'enabled',
-                label: t('settings.plugins.list.filterEnabled', { count: pluginCounts.enabled }),
-              },
-              {
-                value: 'disabled',
-                label: t('settings.plugins.list.filterDisabled', { count: pluginCounts.disabled }),
-              },
-            ]}
-          />
-        </div>
-
-        {state.status === 'loading' && state.plugins.length === 0 ? (
-          <SettingsEmptyState message={t('settings.common.loading')} />
-        ) : totalMatchedPlugins === 0 ? (
-          <SettingsEmptyState message={t('settings.plugins.list.empty')} />
-        ) : (
-          <div
-            className={opsCss.pluginScrollViewport}
-            data-testid="settings-plugins-scroll-viewport"
-          >
-            {primaryPlugins.length > 0 && (
-              <div className={opsCss.pluginCardGrid} role="list">
-                {primaryPlugins.map(({ plugin, origin }) => renderPluginCard(plugin, origin))}
-              </div>
-            )}
-
-            {pluginFilter !== 'apsis' && builtinPlugins.length > 0 && (
-              <SettingsDisclosure
-                label={t('settings.plugins.list.builtinsDisclosure', {
-                  count: builtinPlugins.length,
-                })}
-                open={builtinsExpanded}
-                onToggle={next => setBuiltinsOpenOverride(next)}
-                data-testid="settings-plugins-builtin-disclosure"
-              >
-                <div className={opsCss.pluginCardGrid} role="list">
-                  {builtinPlugins.map(({ plugin, origin }) => renderPluginCard(plugin, origin))}
-                </div>
-              </SettingsDisclosure>
-            )}
-          </div>
-        )}
+        <RuntimeModulesInventory adapter={adapter} t={t} autoLoadOnMount />
       </SettingsCard>
     </div>
   )

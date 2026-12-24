@@ -3157,78 +3157,183 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
 // ---------------------------------------------------------------------------
 
 describe('Settings Section 5 — BudgetLedgerSection', () => {
-  it('renders budget progress bars, supports Unlimited (0) shortcut, switches breakdown tabs, and paginates usage records', async () => {
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
+  it('renders cumulative KPI strip, Token Activity modes, model/category visual breakdown, account quota labels, and bottom paginated usage records without caps/scheduler', async () => {
+    await withMountedDom(async ({ container, root }) => {
       const adapter = makeAdapter('default')
 
       act(() => {
         root.render(createElement(BudgetLedgerSection, { adapter, t: tEn }))
       })
 
-      // Daily budget progress bar & total cost
-      const bgBlock = container.querySelector('[data-testid="settings-budget-bg-block"]')!
-      expect(bgBlock.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('32')
+      // UX-7.8: Daily auxiliary caps and internal background scheduler cards are removed from Usage page
+      expect(container.querySelector('[data-testid="settings-budget-caps"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-budget-scheduler"]')).toBeNull()
+
+      // Overview card: KPI strip + Token Activity heatmap modes (Daily / Weekly / Cumulative)
+      expect(container.querySelector('[data-testid="settings-budget-overview"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="settings-budget-total-cost"]')?.textContent).toBe(
         '$0.0486',
       )
-
-      // Inline numeric editor updates dailyBackgroundTokenBudget to 180_000 (90% -> warn state)
-      const bgInput = container.querySelector('[data-testid="settings-budget-bg-input"]')!
+      expect(container.querySelector('[data-testid="settings-budget-activity-mode"]')).not.toBeNull()
       act(() => {
-        changeInputValue(bgInput, '180000')
+        container.querySelector('[data-testid="settings-budget-activity-tab-weekly"]')!.click()
       })
-      await act(async () => {
-        container.querySelector('[data-testid="settings-budget-bg-save"]')!.click()
-        await flushMicrotasks()
+      act(() => {
+        container.querySelector('[data-testid="settings-budget-activity-tab-cumulative"]')!.click()
       })
-      expect(adapter.budget.state.getSnapshot().formValues.dailyBackgroundTokenBudget).toBe(180000)
-      expect(
-        container
-          .querySelector('[data-testid="settings-budget-bg-block"]')!
-          .querySelector('[role="progressbar"]')
-          ?.getAttribute('aria-valuenow'),
-      ).toBe('90')
-
-      // Foreground budget row retains matching Unlimited (0) shortcut (disabled while already 0)
-      const fgUnlimitedBtn = container.querySelector('[data-testid="settings-budget-fg-unlimited"]')!
-      expect(fgUnlimitedBtn).not.toBeNull()
-      expect(fgUnlimitedBtn.disabled).toBe(true)
-
-      // Click Unlimited (0) shortcut for background budget
-      const unlimitedBtn = container.querySelector('[data-testid="settings-budget-bg-unlimited"]')!
-      await act(async () => {
-        unlimitedBtn.click()
-        await flushMicrotasks()
+      act(() => {
+        container.querySelector('[data-testid="settings-budget-activity-tab-daily"]')!.click()
       })
-      expect(adapter.budget.state.getSnapshot().formValues.dailyBackgroundTokenBudget).toBe(0)
 
-      // Breakdown table defaults to By Category with localized labels and raw key in title attribute
+      // Breakdown defaults to By Model with color legend & account quota label
       const breakdownTable = container.querySelector('[data-testid="settings-budget-breakdown-table"]')!
-      expect(breakdownTable.textContent).toContain(tEn('settings.budget.category.memoryDreaming'))
-      expect(breakdownTable.querySelector('[title="memory:dreaming"]')).not.toBeNull()
+      expect(breakdownTable.textContent).toContain('deepseek-official/deepseek-flash')
+      expect(breakdownTable.textContent).toContain(tEn('settings.budget.summary.accountQuota'))
 
-      // Switch breakdown pill to By Model
-      const byModelBtn = container
+      // Switch breakdown pill to By Category
+      const byCategoryBtn = container
         .querySelector('[data-testid="settings-budget-breakdown"]')!
         .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('settings.budget.breakdown.byModel'))!
+        .find(b => b.textContent === tEn('settings.budget.breakdown.byCategory'))!
       act(() => {
-        byModelBtn.click()
+        byCategoryBtn.click()
       })
       expect(
         container.querySelector('[data-testid="settings-budget-breakdown-table"]')?.textContent,
-      ).toContain('deepseek-official/deepseek-chat')
+      ).toContain(tEn('settings.budget.category.memoryDreaming'))
+      expect(
+        container.querySelector('[data-testid="settings-budget-breakdown-table"]')?.querySelector('[title="memory:dreaming"]'),
+      ).not.toBeNull()
 
-      // Paginated usage records: Next page loads offset=10
+      // Paginated usage records live at the bottom with default page size 20
       const recordsTable = container.querySelector('[data-testid="settings-budget-records-table"]')!
-      expect(recordsTable.querySelectorAll('tbody tr')).toHaveLength(10)
+      expect(recordsTable.querySelectorAll('tbody tr')).toHaveLength(20)
 
       const nextBtn = container.querySelector('[data-testid="settings-budget-records-next"]')!
       await act(async () => {
         nextBtn.click()
         await flushMicrotasks()
       })
-      expect(adapter.budget.state.getSnapshot().recordsPage.offset).toBe(10)
+      expect(adapter.budget.state.getSnapshot().recordsPage.offset).toBe(20)
+    })
+  })
+
+  it('UX-7.8 Gleam R1/R2 regressions (P2-05..P2-08): preserves in-flight pagination across revision bumps, clears stale page on reset, renders cumulative hitboxes & category legends', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const baseAdapter = makeAdapter('default')
+      let currentState = baseAdapter.budget.state.getSnapshot()
+      const listeners = new Set<() => void>()
+      const loadCalls: Array<{ offset: number; limit: number }> = []
+      const liveAdapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        budget: {
+          ...baseAdapter.budget,
+          state: {
+            getSnapshot: () => currentState,
+            subscribe: listener => {
+              listeners.add(listener)
+              return () => listeners.delete(listener)
+            },
+          },
+          loadUsageRecords: async (offset = 0, limit = 20) => {
+            loadCalls.push({ offset, limit })
+            return { ...currentState.recordsPage, offset, limit }
+          },
+        },
+      }
+
+      act(() => {
+        root.render(createElement(BudgetLedgerSection, { adapter: liveAdapter, t: tEn }))
+      })
+      await act(async () => {
+        await flushMicrotasks()
+      })
+      expect(loadCalls).toEqual([{ offset: 0, limit: 20 }])
+
+      // P2-06: Cumulative mode renders transparent hitboxes for hover inspection
+      act(() => {
+        container.querySelector('[data-testid="settings-budget-activity-tab-cumulative"]')!.click()
+      })
+      const hitRects = container.querySelectorAll(
+        '[data-testid="settings-budget-overview"] svg rect[fill="transparent"]',
+      )
+      expect(hitRects.length).toBeGreaterThanOrEqual(60)
+
+      // P2-07: Switching to By Category renders localized category legend entries (from daily byCategory)
+      const byCategoryBtn = container
+        .querySelector('[data-testid="settings-budget-breakdown"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tEn('settings.budget.breakdown.byCategory'))!
+      act(() => {
+        byCategoryBtn.click()
+      })
+      const breakdownCard = container.querySelector('[data-testid="settings-budget-breakdown"]')!
+      expect(breakdownCard.textContent).toContain(tEn('settings.budget.category.memoryCompaction'))
+      expect(breakdownCard.textContent).toContain(tEn('settings.budget.category.memoryDreaming'))
+
+      // R2 P2-05: Clicking Next (offset=20) while response is still pending, followed by a background
+      // usage.revision bump, MUST reload offset=20 and NEVER regress back to offset=0!
+      act(() => {
+        container.querySelector('[data-testid="settings-budget-records-next"]')!.click()
+      })
+      expect(loadCalls.at(-1)).toEqual({ offset: 20, limit: 20 })
+
+      const prevSnap = currentState.snapshot!
+      const prevUsage = prevSnap.usage!
+      currentState = {
+        ...currentState,
+        snapshot: {
+          ...prevSnap,
+          usage: {
+            ...prevUsage,
+            revision: (prevUsage.revision ?? 0) + 1,
+          },
+        },
+      }
+      await act(async () => {
+        for (const fn of listeners) fn()
+        await flushMicrotasks()
+      })
+      expect(loadCalls.at(-1)).toEqual({ offset: 20, limit: 20 })
+
+      // R2 P2-06: Clearing the ledger (recordCount=0) hides stale records, and a subsequent new record
+      // resets pagination cleanly back to offset=0 instead of staying stranded on page 2.
+      currentState = {
+        ...currentState,
+        snapshot: {
+          ...prevSnap,
+          usage: {
+            ...prevUsage,
+            revision: (prevUsage.revision ?? 0) + 2,
+            recordCount: 0,
+            dailyActivity: [],
+            byModel: {},
+            byCategory: {},
+          },
+        },
+      }
+      await act(async () => {
+        for (const fn of listeners) fn()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="settings-budget-records-table"]')).toBeNull()
+
+      currentState = {
+        ...currentState,
+        snapshot: {
+          ...prevSnap,
+          usage: {
+            ...prevUsage,
+            revision: (prevUsage.revision ?? 0) + 3,
+            recordCount: 1,
+          },
+        },
+      }
+      await act(async () => {
+        for (const fn of listeners) fn()
+        await flushMicrotasks()
+      })
+      expect(loadCalls.at(-1)).toEqual({ offset: 0, limit: 20 })
     })
   })
 })
@@ -3553,6 +3658,46 @@ describe('Settings Section 7 — PluginsAdvancedSection', () => {
       })
       expect(openDocSpy).toHaveBeenCalledTimes(1)
       expect(openClassicSpy).toHaveBeenCalledTimes(1)
+
+      // UX-7.8 P2-09: SystemSection surfaces LSP refresh error banner even when a stale snapshot is present
+      const basePluginsState = adapter.plugins.state.getSnapshot()
+      const staleWithErrState = {
+        ...basePluginsState,
+        lspAutoStatus: 'error' as const,
+        lspAutoError: 'LSP snapshot HTTP 503',
+        lspAutoAvailable: true,
+        lspAutoSnapshot: {
+          enabled: true,
+          settled: true,
+          probeTimeoutMs: 5000,
+          activeCount: 1,
+          servers: [
+            {
+              id: 'typescript',
+              providerId: 'apsis-auto-typescript',
+              status: 'active' as const,
+              command: 'vtsls',
+              extensions: ['.ts', '.tsx'],
+            },
+          ],
+        },
+      }
+      const errLspAdapter: ApsisSettingsAdapter = {
+        ...adapter,
+        plugins: {
+          ...adapter.plugins,
+          state: {
+            getSnapshot: () => staleWithErrState,
+            subscribe: () => () => {},
+          },
+        },
+      }
+      act(() => {
+        root.render(createElement(SystemSection, { adapter: errLspAdapter, t: tEn }))
+      })
+      const lspCard = container.querySelector('[data-testid="settings-system-lsp-auto"]')!
+      expect(lspCard.textContent).toContain('TypeScript / JS')
+      expect(lspCard.textContent).toContain('LSP snapshot HTTP 503')
     })
   })
 
@@ -3775,8 +3920,8 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
         container.querySelector('[data-apsis-settings-nav]')?.querySelector('[data-testid="settings-close-btn"]'),
       ).toBeNull()
 
-      // 1. Escape while an input is focused must NOT close
-      const searchInput = container.querySelector('[data-testid="settings-plugins-search"]')!
+      // 1. Escape while an input is focused must NOT close (plugins deep-link resolves to System; use nav search input)
+      const searchInput = container.querySelector('[data-testid="settings-nav-search"]')!
       searchInput.focus()
       act(() => {
         dispatchWindowKeyDown({ key: 'Escape', target: searchInput })
@@ -4325,7 +4470,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         root.render(createElement(ApsisSettingsPage, { adapter, t: tZh }))
       })
 
-      expect(SETTINGS_SECTION_IDS).toHaveLength(12)
+      expect(SETTINGS_SECTION_IDS).toHaveLength(11)
       expect(
         container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
       ).toBe('general')
@@ -4336,7 +4481,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         'capabilities',
         'system',
       ])
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(12)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
 
       // Bilingual nav search: English keyword "cdp" matches browser even while UI is in Chinese
       const searchInput = container.querySelector('[data-testid="settings-nav-search"]')!
@@ -4361,9 +4506,9 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         searchInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
       })
       expect(searchInput.value).toBe('')
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(12)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
 
-      // Unmatched query renders empty state, Clear button restores all 12 items
+      // Unmatched query renders empty state, Clear button restores all 11 items
       act(() => {
         changeInputValue(searchInput, 'zzz-no-match-xyz')
       })
@@ -4373,7 +4518,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       act(() => {
         clearBtn.click()
       })
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(12)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
 
       // Exact search "System" + Enter jumps to 'system' (NOT 'budget'/Usage), and IME isComposing is ignored
       act(() => {
@@ -5009,12 +5154,17 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       const adapter = makeAdapter('desktop')
       const switchNativeSpy = vi.spyOn(adapter.appearance, 'switchToNativeUi')
 
-      // 1. SystemSection switches to native UI
+      // 1. SystemSection requires inline two-step confirmation before switching to native UI
       act(() => {
         root.render(createElement(SystemSection, { adapter, t: tZh }))
       })
-      await act(async () => {
+      act(() => {
         container.querySelector('[data-testid="switch-native-ui-btn"]')!.click()
+      })
+      expect(switchNativeSpy).toHaveBeenCalledTimes(0)
+      expect(container.querySelector('[data-testid="switch-native-ui-confirm-bar"]')).not.toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="switch-native-ui-confirm"]')!.click()
         await flushMicrotasks()
       })
       expect(switchNativeSpy).toHaveBeenCalledTimes(1)

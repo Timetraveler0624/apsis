@@ -970,20 +970,21 @@ async function captureLiveHost(browser, captured) {
       await waitForSettle(page, 300)
     }
 
-    // 8. dsh-spotlight dialog with live search results (captured BEFORE toast so no toast overlaps!)
+    // 8. Optional dsh-spotlight dialog capture (skipped when dsh-spotlight is not installed)
     await page.evaluate(() => {
       window.dispatchEvent(new CustomEvent('dsh:spotlight:open'))
     })
     const spotlightDialog = page.locator('.dsh-spotlight-dialog, .dsh-spotlight-overlay').first()
-    await spotlightDialog.waitFor({ state: 'visible', timeout: 8_000 })
-    const spotlightInput = page.locator('.dsh-spotlight-dialog input, .dsh-spotlight-overlay input').first()
-    if (await spotlightInput.isVisible().catch(() => false)) {
-      await spotlightInput.fill('令牌')
-      await waitForSettle(page, 450)
+    if (await spotlightDialog.waitFor({ state: 'visible', timeout: 1_500 }).then(() => true).catch(() => false)) {
+      const spotlightInput = page.locator('.dsh-spotlight-dialog input, .dsh-spotlight-overlay input').first()
+      if (await spotlightInput.isVisible().catch(() => false)) {
+        await spotlightInput.fill('令牌')
+        await waitForSettle(page, 450)
+      }
+      await takeLiveShot('native-spotlight-1360x828.png', 250)
+      await page.keyboard.press('Escape')
+      await waitForSettle(page, 250)
     }
-    await takeLiveShot('native-spotlight-1360x828.png', 250)
-    await page.keyboard.press('Escape')
-    await waitForSettle(page, 250)
 
     // 9. Native Toast (right-click secondary session -> Archive -> native Toast!)
     const secondarySessionLocator = page.locator('[data-apsis-slot="sidebar"]')

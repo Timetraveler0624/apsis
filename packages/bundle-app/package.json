@@ -51,7 +51,6 @@
     "@deepseek-ai/dsh-tool-cordis": "catalog:",
     "@deepseek-ai/dsh-tool-lsp": "catalog:",
     "@deepseek-ai/dsh-web-app": "catalog:",
-    "dsh-spotlight": "catalog:",
     "dshmarket": "catalog:"
   },
   "devDependencies": {

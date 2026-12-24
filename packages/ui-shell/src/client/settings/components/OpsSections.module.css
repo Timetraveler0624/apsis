@@ -243,6 +243,11 @@
     background: var(--apsis-hover);
   }
 
+  .compactTable th,
+  .compactTable td {
+    padding: var(--apsis-space-2);
+  }
+
   .numCol {
     text-align: right;
     font-variant-numeric: tabular-nums;
@@ -265,6 +270,261 @@
     justify-content: space-between;
     gap: var(--apsis-space-3);
     flex-wrap: wrap;
+  }
+
+  /* ── UX-7.8 Usage analytics KPI strip, dot-matrix heatmap & stacked charts ── */
+  .kpiStrip {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  @media (max-width: 768px) {
+    .kpiStrip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .kpiCell {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    padding: var(--apsis-space-3) var(--apsis-space-4);
+    min-width: 0;
+  }
+
+  .kpiCell + .kpiCell {
+    border-left: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .kpiLabel {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    white-space: nowrap;
+  }
+
+  .kpiValue {
+    font-size: var(--apsis-type-lg);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .sectionDivider {
+    height: var(--apsis-line-width);
+    background: var(--apsis-line-1);
+  }
+
+  .activitySection {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+  }
+
+  .activityHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+  }
+
+  .activityTitle {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium, var(--apsis-weight-regular));
+    color: var(--apsis-text-strong);
+  }
+
+  .activityTabs {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: 2px;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .activityTab {
+    border: 0;
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-xs);
+    padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-xs);
+    cursor: pointer;
+    transition: color var(--apsis-dur-fast) ease, background var(--apsis-dur-fast) ease;
+  }
+
+  .activityTab:hover {
+    color: var(--apsis-text);
+  }
+
+  .activityTabActive {
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-strong);
+  }
+
+  .heatmapWrap,
+  .chartCanvasWrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+
+  .heatmapSvg,
+  .chartSvg {
+    width: 100%;
+    height: auto;
+    max-height: var(--apsis-chart-svg-h);
+    display: block;
+  }
+
+  .heatmapDot {
+    cursor: pointer;
+    outline: none;
+    transition: opacity var(--apsis-dur-fast) ease;
+  }
+
+  .heatmapDot:hover,
+  .heatmapDot:focus-visible {
+    filter: drop-shadow(var(--apsis-usage-dot-glow));
+  }
+
+  .chartAxisText {
+    font-size: var(--apsis-type-xs);
+    fill: var(--apsis-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .heatmapFooter,
+  .chartMetaRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    min-height: var(--apsis-space-4);
+  }
+
+  .heatmapReadout,
+  .chartHoverSummary {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    flex-wrap: wrap;
+  }
+
+  .heatmapReadoutDate {
+    color: var(--apsis-text-strong);
+    font-family: var(--apsis-font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .heatmapReadoutDetail {
+    color: var(--apsis-text-dim);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .heatmapLegend {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+  }
+
+  .heatmapLegendDot {
+    width: var(--apsis-usage-dot-legend-size);
+    height: var(--apsis-usage-dot-legend-size);
+    border-radius: var(--apsis-radius-full);
+    display: inline-block;
+  }
+
+  .chartCardBody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+  }
+
+  .chartLegendList {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+  }
+
+  .chartLegendItem {
+    display: inline-flex;
+    align-items: center;
+    gap: calc(var(--apsis-space-1) * 1.25);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-dim);
+  }
+
+  .chartLegendDot {
+    width: var(--apsis-chart-legend-dot);
+    height: var(--apsis-chart-legend-dot);
+    border-radius: var(--apsis-radius-full);
+    flex: 0 0 auto;
+    display: inline-block;
+  }
+
+  .monoText {
+    font-family: var(--apsis-font-mono);
+  }
+
+  .chartEmptyNote {
+    padding: var(--apsis-space-6) var(--apsis-space-4);
+    text-align: center;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .rowLabelWithDot {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .shareCell {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+  }
+
+  .shareTrack {
+    width: var(--apsis-chart-share-bar-w);
+    height: var(--apsis-chart-share-bar-h);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-chart-bar-track);
+    overflow: hidden;
+    display: inline-block;
+  }
+
+  .shareFill {
+    display: block;
+    height: 100%;
+    border-radius: var(--apsis-radius-full);
+  }
+
+  .shareText {
+    min-width: var(--apsis-space-8);
+    text-align: right;
+    color: var(--apsis-text-muted);
+  }
+
+  .billingMuted {
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-xs);
   }
 
   /* ── Scheduler task list (Section 5) ── */
@@ -442,29 +702,65 @@
 
   /* ── Plugins inventory & escape hatches (Section 7) ── */
   .pluginScrollViewport {
-    max-height: var(--apsis-settings-plugin-list-max-h);
-    overflow-y: auto;
-    overflow-x: hidden;
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-3);
-    padding-right: var(--apsis-space-1);
-    scrollbar-width: thin;
-    scrollbar-color: var(--apsis-scrollbar) transparent;
     min-width: 0;
   }
 
-  .pluginScrollViewport::-webkit-scrollbar {
-    width: var(--apsis-scrollbar-w);
+  .lspChipGrid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--apsis-space-2);
+    min-width: 0;
   }
 
-  .pluginScrollViewport::-webkit-scrollbar-thumb {
-    background: var(--apsis-scrollbar);
+  .lspChip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
     border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    min-width: 0;
   }
 
-  .pluginScrollViewport::-webkit-scrollbar-thumb:hover {
-    background: var(--apsis-scrollbar-hover);
+  .lspChipActive {
+    color: var(--apsis-text);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
+  .lspChipDot {
+    width: var(--apsis-space-2);
+    height: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-success);
+    flex: none;
+  }
+
+  .lspChipCmd {
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text-faint);
+  }
+
+  .confirmInlineBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .confirmInlineText {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
   }
 
   .pluginCardGrid {

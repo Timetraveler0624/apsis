@@ -65,7 +65,6 @@ export const SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = Object.freeze(
   'memory',
   'triggers',
   'budget',
-  'plugins',
   'system',
 ])
 
@@ -949,6 +948,34 @@ export interface SettingsGeneralHostPrefs {
   readonly developerToolsWritable: boolean
 }
 
+export type SettingsLspAutoServerStatus =
+  | 'pending'
+  | 'disabled'
+  | 'not-found'
+  | 'timeout'
+  | 'active'
+  | 'conflict'
+  | 'error'
+
+export interface SettingsLspAutoServerRecord {
+  readonly id: string
+  readonly providerId: string
+  readonly status: SettingsLspAutoServerStatus
+  readonly command?: string
+  readonly executable?: string
+  readonly args?: readonly string[]
+  readonly extensions: readonly string[]
+  readonly reason?: string
+}
+
+export interface SettingsLspAutoSnapshot {
+  readonly enabled: boolean
+  readonly settled: boolean
+  readonly probeTimeoutMs: number
+  readonly activeCount: number
+  readonly servers: readonly SettingsLspAutoServerRecord[]
+}
+
 export interface SettingsPluginsState {
   readonly status: 'idle' | 'loading' | 'ready' | 'error'
   readonly managementAvailable: boolean
@@ -959,11 +986,16 @@ export interface SettingsPluginsState {
   readonly canOpenSettingsDocument: boolean
   readonly canOpenClassicSettings: boolean
   readonly generalPrefs: SettingsGeneralHostPrefs
+  readonly lspAutoStatus: 'idle' | 'loading' | 'ready' | 'error'
+  readonly lspAutoAvailable: boolean
+  readonly lspAutoSnapshot: SettingsLspAutoSnapshot | null
+  readonly lspAutoError: string | null
 }
 
 export interface SettingsPluginsSectionAdapter {
   readonly state: HostObservable<SettingsPluginsState>
   load(): Promise<void>
+  loadLspAuto(): Promise<void>
   setPluginEnabled(entryId: string, enabled: boolean): Promise<void>
   openPluginManager(): void
   setBusyEnter(value: SettingsBusyEnterBehavior): Promise<void>

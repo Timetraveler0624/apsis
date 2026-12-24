@@ -243,7 +243,10 @@ const SUPERVISED_SLOTS = new Set<string>([
 ])
 
 interface StoredSlotEntryLike {
-  readonly options: { readonly key?: string; readonly id?: string }
+  readonly options: {
+    readonly key?: string
+    readonly id?: string
+  }
   readonly registrant?: string
 }
 
@@ -1761,16 +1764,68 @@ export function apply(ctx: ClientContextLike): void {
       windowEnvironmentStore,
       getCoreInfraClient: () => readApsisClients(ctx).coreInfra,
     })
+    const resolveClassicSettingsOpener = (): (() => void) | null => {
+      try {
+        const slotApi = ctx.slots as unknown as {
+          readonly entriesOfSlot?: (slot: string) => readonly unknown[]
+          readonly entries: (slot: string) => readonly unknown[]
+        }
+        const entries = (
+          typeof slotApi.entriesOfSlot === 'function'
+            ? slotApi.entriesOfSlot('sidebar.settings')
+            : slotApi.entries('sidebar.settings')
+        ) as readonly {
+          readonly store?: { create?(): { readonly actions?: { readonly open?: () => void } } }
+          readonly options?: {
+            readonly store?: { create?(): { readonly actions?: { readonly open?: () => void } } }
+          }
+        }[]
+        for (const entry of entries) {
+          const slotStore = entry.store ?? entry.options?.store
+          const openFn = slotStore?.create?.()?.actions?.open
+          if (typeof openFn === 'function') {
+            return openFn
+          }
+        }
+      } catch {
+        // Ignore missing or uninitialized sidebar settings slot entries.
+      }
+      return null
+    }
+    const canOpenClassicSettings = (): boolean => resolveClassicSettingsOpener() !== null
     const openClassicSettings = (): void => {
-      if (typeof document === 'undefined') return
-      const trigger =
-        document.querySelector<HTMLButtonElement>(
-          '[data-apsis-slot="sidebar"] button[aria-haspopup="dialog"][aria-keyshortcuts]',
-        ) ??
-        document.querySelector<HTMLButtonElement>(
-          '[data-apsis-slot="sidebar"] button[aria-haspopup="dialog"]',
-        )
-      trigger?.click()
+      resolveClassicSettingsOpener()?.()
+    }
+    const resolveWorkshopPanelKey = (panelId: string): string | undefined => {
+      try {
+        const entries = ctx.slots.entries('main')
+        const normalized = panelId.trim().toLowerCase()
+        for (const entry of entries) {
+          const key = entry.options?.key
+          const id = entry.options?.id
+          if (
+            key === panelId ||
+            id === panelId ||
+            key?.toLowerCase() === normalized ||
+            id?.toLowerCase() === normalized
+          ) {
+            return key ?? id
+          }
+        }
+      } catch {
+        // Ignore missing main slot entries.
+      }
+      return undefined
+    }
+    const canOpenWorkshopPanel = (panelId: string): boolean =>
+      resolveWorkshopPanelKey(panelId) !== undefined
+    const openWorkshopPanel = (panelId: string): boolean => {
+      const targetKey = resolveWorkshopPanelKey(panelId)
+      if (!targetKey) return false
+      layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.setPosture('page')
+      layout.selectPanel(targetKey)
+      return true
     }
     const openMemoryPagePanel = (target?: MemoryPageDeepLinkTarget): boolean => {
       const memoryPanelKey = ctx.slots
@@ -1908,6 +1963,10 @@ export function apply(ctx: ClientContextLike): void {
       windowEnvironmentStore,
       weatherClient,
       openClassicSettings,
+      canOpenClassicSettings,
+      openWorkshopPanel,
+      canOpenWorkshopPanel,
+      subscribeSlot: (slotName, listener) => ctx.slots.subscribe(slotName, listener),
       openMemoryPage: target => {
         openMemoryPagePanel(target)
       },

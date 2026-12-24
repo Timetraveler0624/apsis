@@ -24,7 +24,6 @@
     "@deepseek-ai/dsh-base": "catalog:",
     "@deepseek-ai/dsh-home-paths": "catalog:",
     "@deepseek-ai/dsh-web-app": "catalog:",
-    "dsh-spotlight": "catalog:",
     "dshmarket": "catalog:",
     "yaml": "catalog:"
   },

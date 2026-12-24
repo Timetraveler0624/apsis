@@ -43,6 +43,7 @@ import {
   DEFAULT_CATALOG_REFRESH_INTERVAL_MS,
   DEFAULT_CATALOG_REFRESH_TIMEOUT_MS,
   isValidHttpUrl,
+  OMITTED_COST_SYMBOL,
   PiCatalogCacheManager,
 } from './catalog-cache.js'
 import { assertServiceable, Config, resolveConfinedCatalogCachePath, resolveProfiles } from './config.js'
@@ -655,6 +656,20 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.provide('apsisLlmPi', service)
 
+  ctx.inject(['apsisCoreInfra' as never], child => {
+    child.effect(() => {
+      const coreInfra = (
+        child as unknown as {
+          get?(k: string):
+            | { registerPricingResolver?(resolver: (provider: string, model: string) => unknown): () => void }
+            | undefined
+        }
+      ).get?.('apsisCoreInfra')
+      if (typeof coreInfra?.registerPricingResolver !== 'function') return () => {}
+      return coreInfra.registerPricingResolver(createCatalogPricingResolver(catalogRegistry))
+    })
+  })
+
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
@@ -708,6 +723,114 @@ export function apply(ctx: Context, config: Config): void {
     webBridge?.dispose()
     webBridge = undefined
   })
+}
+
+export function createCatalogPricingResolver(catalogRegistry: PiCatalogRegistry) {
+  const preferredProviders = ['google', 'anthropic', 'openai', 'deepseek', 'xai', 'openrouter']
+  const toPricingRate = (
+    matchPrefix: string,
+    cost:
+      | {
+          readonly input?: number
+          readonly output?: number
+          readonly cacheRead?: number
+          readonly cacheWrite?: number
+          readonly tiers?: readonly {
+            readonly inputTokensAbove: number
+            readonly input: number
+            readonly cacheRead: number
+            readonly cacheWrite: number
+            readonly output: number
+          }[]
+        }
+      | undefined,
+  ) => {
+    if (!cost) return null
+    const inputUsd = Number.isFinite(cost.input) && (cost.input ?? 0) >= 0 ? (cost.input ?? 0) : 0
+    const outputUsd = Number.isFinite(cost.output) && (cost.output ?? 0) >= 0 ? (cost.output ?? 0) : 0
+    const cacheReadUsd = Number.isFinite(cost.cacheRead) && (cost.cacheRead ?? 0) >= 0 ? (cost.cacheRead ?? 0) : 0
+    const cacheWriteUsd = Number.isFinite(cost.cacheWrite) && (cost.cacheWrite ?? 0) >= 0 ? (cost.cacheWrite ?? 0) : 0
+    if (inputUsd <= 0 && outputUsd <= 0 && cacheReadUsd <= 0 && cacheWriteUsd <= 0) return null
+    const tiers = Array.isArray(cost.tiers)
+      ? cost.tiers.map(t => ({
+          inputTokensAbove: t.inputTokensAbove,
+          inputUsd: t.input,
+          cacheReadUsd: t.cacheRead,
+          cacheWriteUsd: t.cacheWrite,
+          outputUsd: t.output,
+        }))
+      : undefined
+    return {
+      matchPrefix,
+      inputUsd,
+      cacheReadUsd,
+      cacheWriteUsd,
+      outputUsd,
+      ...(tiers === undefined ? {} : { tiers }),
+    }
+  }
+
+  const findInProvider = (providerId: string, modelLower: string, basename: string) => {
+    const models = catalogRegistry.models(providerId)
+    if (!models || models.size === 0) return null
+    const directExact = models.get(modelLower) ?? models.get(basename)
+    if (directExact) return directExact
+    for (const m of models.values()) {
+      const idLower = m.id.toLowerCase()
+      if (idLower === modelLower || idLower === basename) return m
+    }
+    return null
+  }
+
+  return (provider: string, model: string) => {
+    const provNorm = provider.trim().toLowerCase()
+    if (provNorm === 'deepseek-account') return null
+    const normalizedProvider = provNorm === 'deepseek-official' ? 'deepseek' : provNorm
+    const modelLower = model.trim().toLowerCase().replace(/^models\//, '')
+    if (!modelLower) return null
+    const basename = modelLower.includes('/') ? modelLower.split('/').pop()! : modelLower
+
+    if (normalizedProvider) {
+      const direct = findInProvider(normalizedProvider, modelLower, basename)
+      if (direct) {
+        const directRate = toPricingRate(direct.id, direct.cost)
+        if (directRate) return directRate
+        if (direct.cost && !(OMITTED_COST_SYMBOL in direct.cost)) {
+          return {
+            matchPrefix: direct.id,
+            inputUsd: 0,
+            cacheReadUsd: 0,
+            cacheWriteUsd: 0,
+            outputUsd: 0,
+            skipFallback: true as const,
+          }
+        }
+        return null
+      }
+    }
+
+    if (modelLower.includes('/')) {
+      const openrouterHit = findInProvider('openrouter', modelLower, basename)
+      const openrouterRate = openrouterHit ? toPricingRate(openrouterHit.id, openrouterHit.cost) : null
+      if (openrouterRate) return openrouterRate
+    }
+
+    for (const p of preferredProviders) {
+      if (p === normalizedProvider) continue
+      const hit = findInProvider(p, modelLower, basename)
+      const rate = hit ? toPricingRate(hit.id, hit.cost) : null
+      if (rate) return rate
+    }
+
+    for (const p of catalogRegistry.providerIds()) {
+      if (p === normalizedProvider || preferredProviders.includes(p)) continue
+      const hit = findInProvider(p, modelLower, basename)
+      const rate = hit ? toPricingRate(hit.id, hit.cost) : null
+      if (rate) return rate
+    }
+
+    return null
+  }
 }
 
 export default {

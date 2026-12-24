@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -17,6 +17,7 @@ import CoreInfraPlugin, {
   BackgroundTaskScheduler,
   BackgroundUsageLedger,
   buildApsisSessionTitleProvider,
+  CORE_INFRA_LSP_AUTO_SNAPSHOT_PATH,
   computeRecordTotalTokens,
   createApsisActionHandler,
   createApsisSnapshotHandler,
@@ -1546,6 +1547,809 @@ describe('UX-7.4: Unified auxiliaryModel, Cross-Fiber agent-default-model Sync &
       expect(ledger.getRecordsPage(0, 20).total).toBe(recordsBeforeGate)
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('UX-7.8: prices deepseek-flash & gemini-4, classifies deepseek-account quota, retroactively upgrades legacy files with dailyActivity backfill, and supports dynamic pricing resolvers', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-ux78-ledger-'))
+    const ledgerPath = join(dir, 'apsis-background-usage.json')
+    try {
+      const now = Date.now()
+      // Legacy file with previously unpriced deepseek-official/deepseek-flash & deepseek-account/deepseek-flash, and NO byDate
+      writeFileSync(
+        ledgerPath,
+        JSON.stringify({
+          totals: {
+            callCount: 2,
+            errorCount: 0,
+            abortedCount: 0,
+            uncachedInputTokens: 15_000,
+            cacheReadTokens: 5_000,
+            cacheWriteTokens: 0,
+            totalInputTokens: 20_000,
+            outputTokens: 3_000,
+            reasoningTokens: 0,
+            estimatedCostUsd: 0,
+            unpricedCallCount: 2,
+          },
+          byCategory: {
+            'memory:dreaming': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 5_000,
+              cacheWriteTokens: 0,
+              totalInputTokens: 15_000,
+              outputTokens: 2_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0,
+              unpricedCallCount: 1,
+            },
+            'session:title': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 5_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 5_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0,
+              unpricedCallCount: 1,
+            },
+          },
+          byModel: {
+            'deepseek-official/deepseek-flash': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 5_000,
+              cacheWriteTokens: 0,
+              totalInputTokens: 15_000,
+              outputTokens: 2_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0,
+              unpricedCallCount: 1,
+            },
+            'deepseek-account/deepseek-flash': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 5_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 5_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0,
+              unpricedCallCount: 1,
+            },
+          },
+          recentRecords: [
+            {
+              id: 'u_legacy_1',
+              timestamp: now - 120_000,
+              category: 'memory:dreaming',
+              budgetClass: 'background',
+              slot: 'auxiliary',
+              provider: 'deepseek-official',
+              model: 'deepseek-flash',
+              durationMs: 500,
+              status: 'ok',
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 5_000,
+              cacheWriteTokens: 0,
+              totalInputTokens: 15_000,
+              outputTokens: 2_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: null,
+            },
+            {
+              id: 'u_legacy_2',
+              timestamp: now - 60_000,
+              category: 'session:title',
+              budgetClass: 'foreground',
+              slot: 'auxiliary',
+              provider: 'deepseek-account',
+              model: 'deepseek-flash',
+              durationMs: 300,
+              status: 'ok',
+              uncachedInputTokens: 5_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 5_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: null,
+            },
+          ],
+          updatedAt: now - 60_000,
+        }),
+        'utf8',
+      )
+
+      const ledger = new BackgroundUsageLedger({ storageFilePath: ledgerPath })
+      const snap = ledger.getSnapshot()
+
+      // deepseek-official/deepseek-flash retroactively priced: (10000*0.3 + 5000*0.006 + 2000*1.2) / 1e6 = 0.00543
+      expect(snap.totals.unpricedCallCount).toBe(0)
+      expect(snap.totals.accountQuotaCallCount).toBe(1)
+      expect(snap.totals.estimatedCostUsd).toBeCloseTo(0.00543, 6)
+      expect(snap.byModel['deepseek-official/deepseek-flash']?.estimatedCostUsd).toBeCloseTo(0.00543, 6)
+      expect(snap.byModel['deepseek-account/deepseek-flash']?.accountQuotaCallCount).toBe(1)
+      expect(snap.byModel['deepseek-account/deepseek-flash']?.unpricedCallCount).toBe(0)
+      // Backfilled dailyActivity from recentRecords
+      expect(snap.dailyActivity?.length).toBeGreaterThanOrEqual(1)
+      expect(snap.dailyActivity?.[0]?.byModel['deepseek-official/deepseek-flash']?.callCount).toBe(1)
+
+      // Dynamic resolver prices custom model + reconciles unpriced call cleanly
+      const recCustom = ledger.record({
+        category: 'web:grounding',
+        slot: 'auxiliary',
+        provider: 'custom-proxy',
+        model: 'my-frontier-model-x',
+        durationMs: 400,
+        status: 'ok',
+        usage: { inputTokens: 1_000_000, outputTokens: 100_000 },
+      })
+      expect(recCustom.estimatedCostUsd).toBeNull()
+      expect(ledger.getSnapshot().totals.unpricedCallCount).toBe(1)
+
+      const disposeResolver = ledger.registerPricingResolver((_provider, model) =>
+        model === 'my-frontier-model-x'
+          ? { matchPrefix: model, inputUsd: 2, cacheReadUsd: 0.2, cacheWriteUsd: 0, outputUsd: 10 }
+          : null,
+      )
+      expect(ledger.getSnapshot().totals.unpricedCallCount).toBe(0)
+      expect(ledger.getSnapshot().byModel['custom-proxy/my-frontier-model-x']?.estimatedCostUsd).toBeCloseTo(3.0, 6)
+      disposeResolver()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('UX-7.8: serves authenticated read-only GET /api/apsis/lsp-auto/snapshot and fails closed without auth', async () => {
+    const handlers = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const fakeWebServer = {
+      register(entry: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+        handlers.set(entry.path, entry.handler)
+        return () => handlers.delete(entry.path)
+      },
+    } as unknown as WebServer
+
+    const mockLspSnap = {
+      enabled: true,
+      settled: true,
+      probeTimeoutMs: 5000,
+      activeCount: 1,
+      servers: [
+        { id: 'typescript', providerId: 'apsis-auto-typescript', status: 'active', command: 'vtsls', extensions: ['.ts'] },
+      ],
+    }
+
+    let authed = false
+    const handle = mountCoreInfraWebRoutes({
+      webServer: fakeWebServer,
+      getCoreSnapshot: () => ({}) as never,
+      getUsageRecordsPage: () => ({ offset: 0, limit: 20, total: 0, records: [] }),
+      getLspAutoSnapshot: () => mockLspSnap,
+      rejectUnauthorized: () => (authed ? undefined : 401),
+    })
+
+    try {
+      const route = handlers.get(CORE_INFRA_LSP_AUTO_SNAPSHOT_PATH)
+      expect(route).toBeDefined()
+
+      const invoke = (method: string) => {
+        let statusCode = 0
+        let bodyText = ''
+        const req = { method, url: CORE_INFRA_LSP_AUTO_SNAPSHOT_PATH, headers: {} } as IncomingMessage
+        const res = {
+          writeHead(code: number) {
+            statusCode = code
+            return res
+          },
+          end(chunk?: string) {
+            if (chunk) bodyText += chunk
+          },
+        } as unknown as ServerResponse
+        route!(req, res)
+        return { statusCode, body: bodyText ? JSON.parse(bodyText) : null }
+      }
+
+      expect(invoke('GET').statusCode).toBe(401)
+      authed = true
+      expect(invoke('POST').statusCode).toBe(405)
+      const ok = invoke('GET')
+      expect(ok.statusCode).toBe(200)
+      expect(ok.body).toEqual({ available: true, snapshot: mockLspSnap })
+    } finally {
+      handle.dispose()
+    }
+  })
+
+  it('UX-7.8 Gleam R1 regressions (P1-01/P1-02/P2-01/P2-02/P2-03/P3-01): preserves tiered truncated costs, syncs all aggregates, upgrades boot fallback rates, keeps extraCostUsd, migrates legacy priced deepseek-account, and enforces 370-day inclusive retention', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-ux78-r1-'))
+    const ledgerPath = join(dir, 'apsis-background-usage.json')
+    const pad2 = (n: number) => String(n).padStart(2, '0')
+    const localIso = (daysAgo: number) => {
+      const d = new Date()
+      d.setHours(12, 0, 0, 0)
+      d.setDate(d.getDate() - daysAgo)
+      return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+    }
+    const today = localIso(0)
+    const day369 = localIso(369)
+    const day370 = localIso(370)
+
+    try {
+      // Seed truncated history (byModel has 5 calls totaling 300k input > 200k tier threshold,
+      // while recentRecords only retains 1 of those calls + 1 legacy already-priced deepseek-account call)
+      // plus byDate entries at today, 369 days ago (kept), and 370 days ago (pruned).
+      writeFileSync(
+        ledgerPath,
+        JSON.stringify({
+          totals: {
+            callCount: 6,
+            errorCount: 0,
+            abortedCount: 0,
+            uncachedInputTokens: 310_000,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalInputTokens: 310_000,
+            outputTokens: 6_000,
+            reasoningTokens: 0,
+            estimatedCostUsd: 0.0038, // legacy priced deepseek-account/deepseek-chat had (10k*0.27+1k*1.1)/1e6 = $0.0038
+            accountQuotaCallCount: 0,
+            unpricedCallCount: 5,
+          },
+          byBudgetClass: {
+            background: {
+              callCount: 6,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 310_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 310_000,
+              outputTokens: 6_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.0038,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 5,
+            },
+            foreground: {
+              callCount: 0,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 0,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 0,
+            },
+          },
+          byCategory: {
+            'memory:dreaming': {
+              callCount: 6,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 310_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 310_000,
+              outputTokens: 6_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.0038,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 5,
+            },
+          },
+          byModel: {
+            'google/gemini-3.1-pro': {
+              callCount: 5,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 300_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 300_000,
+              outputTokens: 5_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 5,
+            },
+            'deepseek-account/deepseek-chat': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 10_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.0038,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 0,
+            },
+          },
+          byDate: {
+            [today]: {
+              date: today,
+              callCount: 6,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 310_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 310_000,
+              outputTokens: 6_000,
+              reasoningTokens: 0,
+              totalTokens: 316_000,
+              estimatedCostUsd: 0.0038,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 5,
+              byModel: {
+                'google/gemini-3.1-pro': {
+                  callCount: 5,
+                  totalTokens: 305_000,
+                  estimatedCostUsd: 0,
+                  accountQuotaCallCount: 0,
+                  unpricedCallCount: 5,
+                },
+                'deepseek-account/deepseek-chat': {
+                  callCount: 1,
+                  totalTokens: 11_000,
+                  estimatedCostUsd: 0.0038,
+                  accountQuotaCallCount: 0,
+                  unpricedCallCount: 0,
+                },
+              },
+              byCategory: {
+                'memory:dreaming': {
+                  callCount: 6,
+                  totalTokens: 316_000,
+                  estimatedCostUsd: 0.0038,
+                  accountQuotaCallCount: 0,
+                  unpricedCallCount: 5,
+                },
+              },
+            },
+            [day369]: {
+              date: day369,
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 100,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 100,
+              outputTokens: 50,
+              reasoningTokens: 0,
+              totalTokens: 150,
+              estimatedCostUsd: 0,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 0,
+              byModel: {},
+              byCategory: {},
+            },
+            [day370]: {
+              date: day370,
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 100,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 100,
+              outputTokens: 50,
+              reasoningTokens: 0,
+              totalTokens: 150,
+              estimatedCostUsd: 0,
+              accountQuotaCallCount: 0,
+              unpricedCallCount: 0,
+              byModel: {},
+              byCategory: {},
+            },
+          },
+          recentRecords: [
+            {
+              id: 'u_tier_1',
+              timestamp: Date.now() - 10_000,
+              category: 'memory:dreaming',
+              budgetClass: 'background',
+              slot: 'auxiliary',
+              provider: 'google',
+              model: 'gemini-3.1-pro',
+              durationMs: 200,
+              status: 'ok',
+              uncachedInputTokens: 60_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 60_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: null,
+            },
+            {
+              id: 'u_ds_legacy_priced',
+              timestamp: Date.now() - 5_000,
+              category: 'memory:dreaming',
+              budgetClass: 'background',
+              slot: 'auxiliary',
+              provider: 'deepseek-account',
+              model: 'deepseek-chat',
+              durationMs: 200,
+              status: 'ok',
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 10_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.0038,
+            },
+          ],
+          updatedAt: Date.now(),
+        }),
+        'utf8',
+      )
+
+      const ledger = new BackgroundUsageLedger({ storageFilePath: ledgerPath })
+      const snap = ledger.getSnapshot()
+
+      // P1-01: The 4 truncated gemini-3.1-pro calls have tiers, so they MUST NOT be retroactively
+      // bulk-priced at the >200k high tier! Only the 1 retained record (60k input * $2 + 1k out * $12)/1e6 = $0.132 is priced.
+      expect(snap.byModel['google/gemini-3.1-pro']?.estimatedCostUsd).toBeCloseTo(0.132, 6)
+      expect(snap.byModel['google/gemini-3.1-pro']?.unpricedCallCount).toBe(4)
+
+      // P2-03: Legacy priced deepseek-account record is stripped of $0.0038 and moved to accountQuotaCallCount
+      expect(snap.byModel['deepseek-account/deepseek-chat']?.estimatedCostUsd).toBeCloseTo(0, 8)
+      expect(snap.byModel['deepseek-account/deepseek-chat']?.accountQuotaCallCount).toBe(1)
+
+      // P1-02: totals, byBudgetClass, byCategory, and byDate all match $0.132 and unpricedCallCount === 4
+      expect(snap.totals.estimatedCostUsd).toBeCloseTo(0.132, 6)
+      expect(snap.totals.unpricedCallCount).toBe(4)
+      expect(snap.totals.accountQuotaCallCount).toBe(1)
+      expect(snap.byBudgetClass?.background.estimatedCostUsd).toBeCloseTo(0.132, 6)
+      expect(snap.byCategory['memory:dreaming']?.estimatedCostUsd).toBeCloseTo(0.132, 6)
+      const todayEntry = snap.dailyActivity?.find(d => d.date === today)
+      expect(todayEntry?.estimatedCostUsd).toBeCloseTo(0.132, 6)
+      expect(todayEntry?.byCategory?.['memory:dreaming']?.estimatedCostUsd).toBeCloseTo(0.132, 6)
+
+      // P3-01: 370-day inclusive window keeps day369 and prunes day370
+      expect(snap.dailyActivity?.some(d => d.date === day369)).toBe(true)
+      expect(snap.dailyActivity?.some(d => d.date === day370)).toBe(false)
+
+      // P2-01: Boot-time fallback pricing gets upgraded when live catalog resolver registers
+      const fallbackRec = ledger.record({
+        category: 'session:title',
+        slot: 'auxiliary',
+        provider: 'deepseek-official',
+        model: 'deepseek-flash',
+        durationMs: 100,
+        status: 'ok',
+        usage: { inputTokens: 1_000_000, outputTokens: 0 },
+      })
+      expect(fallbackRec.estimatedCostUsd).toBeCloseTo(0.3, 6)
+      expect(fallbackRec.pricingSource).toBe('fallback')
+
+      // P2-02: Unpriced model with extraCostUsd surcharge retains surcharge and later adds token cost cleanly
+      const surchargeRec = ledger.record({
+        category: 'web:grounding',
+        slot: 'auxiliary',
+        provider: 'custom-search',
+        model: 'brand-new-model-z',
+        durationMs: 150,
+        status: 'ok',
+        usage: { inputTokens: 1_000_000, outputTokens: 0 },
+        extraCostUsd: 0.01,
+      })
+      expect(surchargeRec.estimatedCostUsd).toBeCloseTo(0.01, 6)
+      expect(surchargeRec.tokenCostPriced).toBe(false)
+      expect(ledger.getSnapshot().byModel['custom-search/brand-new-model-z']?.unpricedCallCount).toBe(1)
+
+      const dispose = ledger.registerPricingResolver((_p, model) => {
+        if (model === 'deepseek-flash') {
+          return { matchPrefix: 'deepseek-flash', inputUsd: 0.5, cacheReadUsd: 0.01, cacheWriteUsd: 0, outputUsd: 2 }
+        }
+        if (model === 'brand-new-model-z') {
+          return { matchPrefix: 'brand-new-model-z', inputUsd: 1.0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 2 }
+        }
+        return null
+      })
+
+      const afterCatalog = ledger.getSnapshot()
+      expect(afterCatalog.byModel['deepseek-official/deepseek-flash']?.estimatedCostUsd).toBeCloseTo(0.5, 6)
+      // $1.00 token cost + $0.01 search surcharge = $1.01, and unpricedCallCount drops from 1 to 0
+      expect(afterCatalog.byModel['custom-search/brand-new-model-z']?.estimatedCostUsd).toBeCloseTo(1.01, 6)
+      expect(afterCatalog.byModel['custom-search/brand-new-model-z']?.unpricedCallCount).toBe(0)
+
+      // R2 P2-01: Authoritative resolver returning skipFallback: true blocks static fallback table pricing
+      const disposeZero = ledger.registerPricingResolver((prov, model) =>
+        prov === 'qwen-token-plan' && model === 'deepseek-v4-pro'
+          ? {
+              matchPrefix: 'deepseek-v4-pro',
+              inputUsd: 0,
+              cacheReadUsd: 0,
+              cacheWriteUsd: 0,
+              outputUsd: 0,
+              skipFallback: true,
+            }
+          : null,
+      )
+      const zeroCostRec = ledger.record({
+        category: 'session:title',
+        slot: 'auxiliary',
+        provider: 'qwen-token-plan',
+        model: 'deepseek-v4-pro',
+        durationMs: 90,
+        status: 'ok',
+        usage: { inputTokens: 1_000_000, outputTokens: 0 },
+      })
+      expect(zeroCostRec.estimatedCostUsd).toBeNull()
+      expect(zeroCostRec.billingKind).toBe('unpriced')
+      disposeZero()
+      dispose()
+
+      // R3 P2-01: Restarting without catalog resolver tentatively prices qwen-token-plan/deepseek-v4-pro
+      // via static fallback, and re-registering the authoritative zero-cost resolver MUST undo it cleanly!
+      const restartedLedger = new BackgroundUsageLedger({ storageFilePath: ledgerPath })
+      const beforeCatalogReattach = restartedLedger.getSnapshot()
+      expect(beforeCatalogReattach.byModel['qwen-token-plan/deepseek-v4-pro']?.estimatedCostUsd).toBeGreaterThan(0)
+      const disposeZeroReattach = restartedLedger.registerPricingResolver((prov, model) =>
+        prov === 'qwen-token-plan' && model === 'deepseek-v4-pro'
+          ? {
+              matchPrefix: 'deepseek-v4-pro',
+              inputUsd: 0,
+              cacheReadUsd: 0,
+              cacheWriteUsd: 0,
+              outputUsd: 0,
+              skipFallback: true,
+            }
+          : null,
+      )
+      const afterCatalogReattach = restartedLedger.getSnapshot()
+      expect(afterCatalogReattach.byModel['qwen-token-plan/deepseek-v4-pro']?.estimatedCostUsd).toBeCloseTo(0, 8)
+      expect(afterCatalogReattach.byModel['qwen-token-plan/deepseek-v4-pro']?.unpricedCallCount).toBe(1)
+      disposeZeroReattach()
+
+      // R2 P2-03 + R3 P2-02/P2-03: Legacy web:grounding records for pre-UX-7.8 priced models
+      // (claude-haiku-4-5) are NOT double-counted, while post-UX-7.8 models (gemini-4-hydrogen,
+      // gpt-5.4) with any search surcharge ($0.035, $0.0275) get exact token cost added!
+      const legacySearchPath = join(dir, 'legacy-search-surcharge.json')
+      writeFileSync(
+        legacySearchPath,
+        JSON.stringify({
+          totals: {
+            callCount: 3,
+            errorCount: 0,
+            abortedCount: 0,
+            uncachedInputTokens: 25_000,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalInputTokens: 25_000,
+            outputTokens: 1_000,
+            reasoningTokens: 0,
+            estimatedCostUsd: 0.0825,
+            unpricedCallCount: 0,
+          },
+          byCategory: {
+            'web:grounding': {
+              callCount: 3,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 25_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 25_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.0825,
+              unpricedCallCount: 0,
+            },
+          },
+          byModel: {
+            'google/gemini-4-hydrogen': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 10_000,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.035,
+              unpricedCallCount: 0,
+            },
+            'anthropic/claude-haiku-4-5': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 5_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 5_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.02, // already includes $0.01 token + $0.01 search!
+              unpricedCallCount: 0,
+            },
+            'openai/gpt-5.4': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 10_000,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.0275, // legacy OpenAI search surcharge only
+              unpricedCallCount: 0,
+            },
+          },
+          recentRecords: [
+            {
+              id: 'u_legacy_grounding',
+              timestamp: Date.now() - 3_000,
+              category: 'web:grounding',
+              budgetClass: 'foreground',
+              slot: 'auxiliary',
+              provider: 'google',
+              model: 'gemini-4-hydrogen',
+              durationMs: 300,
+              status: 'ok',
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 10_000,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.035,
+            },
+            {
+              id: 'u_legacy_haiku_priced',
+              timestamp: Date.now() - 2_000,
+              category: 'web:grounding',
+              budgetClass: 'foreground',
+              slot: 'auxiliary',
+              provider: 'anthropic',
+              model: 'claude-haiku-4-5',
+              durationMs: 250,
+              status: 'ok',
+              uncachedInputTokens: 5_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 5_000,
+              outputTokens: 1_000,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.02,
+            },
+            {
+              id: 'u_legacy_gpt54_search',
+              timestamp: Date.now() - 1_000,
+              category: 'web:grounding',
+              budgetClass: 'foreground',
+              slot: 'auxiliary',
+              provider: 'openai',
+              model: 'gpt-5.4',
+              durationMs: 320,
+              status: 'ok',
+              uncachedInputTokens: 10_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 10_000,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.0275,
+            },
+          ],
+          updatedAt: Date.now(),
+        }),
+        'utf8',
+      )
+      const legacySearchLedger = new BackgroundUsageLedger({ storageFilePath: legacySearchPath })
+      const legacySnap = legacySearchLedger.getSnapshot()
+      // gemini-4-hydrogen: $0.015 token + $0.035 search = $0.050
+      expect(legacySnap.byModel['google/gemini-4-hydrogen']?.estimatedCostUsd).toBeCloseTo(0.05, 6)
+      // claude-haiku-4-5: already priced in pre-UX-7.8 table -> stays $0.02 (NOT double-counted to $0.03!)
+      expect(legacySnap.byModel['anthropic/claude-haiku-4-5']?.estimatedCostUsd).toBeCloseTo(0.02, 6)
+      // gpt-5.4: not in pre-UX-7.8 table -> adds $0.025 token (10k * $2.5/1M) + $0.0275 search = $0.0525
+      expect(legacySnap.byModel['openai/gpt-5.4']?.estimatedCostUsd).toBeCloseTo(0.0525, 6)
+      expect(legacySearchLedger.getRecordsPage(0, 5).records.find(r => r.id === 'u_legacy_grounding')?.extraCostUsd).toBeCloseTo(0.035, 6)
+
+      // R4 P2-03: Legacy web:grounding record for an unpriced model (openrouter/auto) still migrates
+      // its search surcharge into extraCostUsd and increments unpricedCallCount to 1!
+      const unpricedSearchPath = join(dir, 'legacy-unpriced-search.json')
+      writeFileSync(
+        unpricedSearchPath,
+        JSON.stringify({
+          totals: {
+            callCount: 1,
+            errorCount: 0,
+            abortedCount: 0,
+            uncachedInputTokens: 2_000,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalInputTokens: 2_000,
+            outputTokens: 500,
+            reasoningTokens: 0,
+            estimatedCostUsd: 0.004,
+            unpricedCallCount: 0,
+          },
+          byCategory: {
+            'web:grounding': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 2_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 2_000,
+              outputTokens: 500,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.004,
+              unpricedCallCount: 0,
+            },
+          },
+          byModel: {
+            'openrouter/auto': {
+              callCount: 1,
+              errorCount: 0,
+              abortedCount: 0,
+              uncachedInputTokens: 2_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 2_000,
+              outputTokens: 500,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.004,
+              unpricedCallCount: 0,
+            },
+          },
+          recentRecords: [
+            {
+              id: 'u_legacy_or_auto',
+              timestamp: Date.now() - 1_000,
+              category: 'web:grounding',
+              budgetClass: 'foreground',
+              slot: 'auxiliary',
+              provider: 'openrouter',
+              model: 'auto',
+              durationMs: 220,
+              status: 'ok',
+              uncachedInputTokens: 2_000,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              totalInputTokens: 2_000,
+              outputTokens: 500,
+              reasoningTokens: 0,
+              estimatedCostUsd: 0.004,
+            },
+          ],
+          updatedAt: Date.now(),
+        }),
+        'utf8',
+      )
+      const unpricedSearchLedger = new BackgroundUsageLedger({ storageFilePath: unpricedSearchPath })
+      const unpricedSearchSnap = unpricedSearchLedger.getSnapshot()
+      expect(unpricedSearchSnap.totals.estimatedCostUsd).toBeCloseTo(0.004, 6)
+      expect(unpricedSearchSnap.totals.unpricedCallCount).toBe(1)
+      expect(unpricedSearchLedger.getRecordsPage(0, 5).records[0]?.extraCostUsd).toBeCloseTo(0.004, 6)
+      expect(unpricedSearchLedger.getRecordsPage(0, 5).records[0]?.tokenCostPriced).toBe(false)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

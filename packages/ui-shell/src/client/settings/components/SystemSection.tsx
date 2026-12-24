@@ -1,10 +1,12 @@
-import { useEffect, useId, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { isEngineNoisePlugin, RuntimeModulesInventory } from './PluginsAdvancedSection.js'
 import opsCss from './OpsSections.module.css'
 import {
   SettingsBadge,
   SettingsBanner,
   SettingsButton,
   SettingsCard,
+  SettingsDisclosure,
   SettingsRow,
   SettingsSectionHeader,
   SettingsToggle,
@@ -14,15 +16,55 @@ import {
   type SettingsSectionProps,
 } from './SettingsControls.js'
 
+function formatLanguageLabel(id: string): string {
+  const normalized = id.trim().toLowerCase().replace(/^apsis-auto-/, '')
+  switch (normalized) {
+    case 'typescript':
+    case 'ts':
+      return 'TypeScript / JS'
+    case 'python':
+    case 'py':
+      return 'Python'
+    case 'rust':
+      return 'Rust'
+    case 'go':
+      return 'Go'
+    case 'cpp':
+      return 'C / C++'
+    case 'lua':
+      return 'Lua'
+    case 'java':
+      return 'Java'
+    case 'zig':
+      return 'Zig'
+    default:
+      return id
+  }
+}
+
+function formatExecutableBasename(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const parts = trimmed.split(/[\\/]/)
+  const base = parts[parts.length - 1] ?? trimmed
+  return base.replace(/\.(?:exe|cmd|bat)$/i, '')
+}
+
 export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
   const uiModeState = useSettingsObservable(adapter.appearance.uiMode)
   const pluginsState = useSettingsObservable(adapter.plugins.state)
-  const { generalPrefs } = pluginsState
+  const { generalPrefs, lspAutoSnapshot } = pluginsState
 
   const [uiSwitchError, setUiSwitchError] = useState<string | null>(null)
+  const [confirmingNativeSwitch, setConfirmingNativeSwitch] = useState(false)
+  const [modulesOpen, setModulesOpen] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [openingDoc, setOpeningDoc] = useState(false)
+  const requestedLspLoadRef = useRef(false)
+  const requestedModulesLoadRef = useRef(false)
+  const lspAutoRetryCountRef = useRef(0)
 
   const devToolsId = useId()
 
@@ -32,8 +74,37 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
     }
   }, [adapter.appearance, uiModeState.status])
 
-  const handleSwitchNative = async (): Promise<void> => {
+  useEffect(() => {
+    if (pluginsState.lspAutoStatus === 'idle' && !requestedLspLoadRef.current) {
+      requestedLspLoadRef.current = true
+      lspAutoRetryCountRef.current = 0
+      void adapter.plugins.loadLspAuto().catch(() => {
+        // Error state is reflected on adapter.plugins.state
+      })
+    }
+  }, [adapter.plugins, pluginsState.lspAutoStatus])
+
+  useEffect(() => {
+    if (
+      !lspAutoSnapshot ||
+      lspAutoSnapshot.settled ||
+      pluginsState.lspAutoStatus !== 'ready' ||
+      lspAutoRetryCountRef.current >= 3
+    ) {
+      return
+    }
+    const timer = setTimeout(() => {
+      lspAutoRetryCountRef.current += 1
+      void adapter.plugins.loadLspAuto().catch(() => {
+        // Error state is reflected on adapter.plugins.state
+      })
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [adapter.plugins, lspAutoSnapshot, pluginsState.lspAutoStatus])
+
+  const handleConfirmSwitchNative = async (): Promise<void> => {
     setUiSwitchError(null)
+    setConfirmingNativeSwitch(false)
     try {
       await adapter.appearance.switchToNativeUi()
     } catch (err) {
@@ -57,8 +128,63 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
     })
   }
 
+  const handleModulesToggle = (nextOpen: boolean): void => {
+    setModulesOpen(nextOpen)
+    if (nextOpen && pluginsState.status === 'idle' && !requestedModulesLoadRef.current) {
+      requestedModulesLoadRef.current = true
+      void adapter.plugins.load().catch(() => {
+        // Error state is reflected on adapter.plugins.state
+      })
+    }
+  }
+
+  const visibleModulesCount = useMemo(
+    () => pluginsState.plugins.filter(p => !isEngineNoisePlugin(p)).length,
+    [pluginsState.plugins],
+  )
+
+  const lspServers = lspAutoSnapshot?.servers ?? []
+  const lspActiveServers = useMemo(
+    () => lspServers.filter(s => s.status === 'active'),
+    [lspServers],
+  )
+  const lspOtherServers = useMemo(
+    () => lspServers.filter(s => s.status !== 'active'),
+    [lspServers],
+  )
+
+  const lspSummaryText = useMemo(() => {
+    if (pluginsState.lspAutoStatus === 'loading' && !lspAutoSnapshot) {
+      return t('settings.system.lspAuto.probing')
+    }
+    if (pluginsState.lspAutoStatus === 'error' && !lspAutoSnapshot) {
+      return pluginsState.lspAutoError ?? t('settings.system.lspAuto.error')
+    }
+    if (!pluginsState.lspAutoAvailable || !lspAutoSnapshot) {
+      return t('settings.system.lspAuto.unavailable')
+    }
+    if (!lspAutoSnapshot.enabled) {
+      return t('settings.system.lspAuto.disabled')
+    }
+    if (lspAutoSnapshot.activeCount === 0 && !lspAutoSnapshot.settled) {
+      return t('settings.system.lspAuto.probing')
+    }
+    if (lspAutoSnapshot.activeCount === 0) {
+      return t('settings.system.lspAuto.noneActive')
+    }
+    return t('settings.system.lspAuto.activeSummary', {
+      active: lspAutoSnapshot.activeCount,
+      total: lspServers.length,
+    })
+  }, [lspAutoSnapshot, lspServers.length, pluginsState.lspAutoAvailable, pluginsState.lspAutoError, pluginsState.lspAutoStatus, t])
+
   const showDevTools =
     generalPrefs.developerTools !== undefined || generalPrefs.developerToolsWritable
+
+  const modulesDisclosureLabel =
+    pluginsState.status === 'idle' && visibleModulesCount === 0
+      ? t('settings.system.modules.disclosureIdle')
+      : t('settings.system.modules.disclosure', { count: visibleModulesCount })
 
   return (
     <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="system">
@@ -73,7 +199,107 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
         </SettingsBanner>
       )}
 
-      {/* 1. Interface Shell Mode */}
+      {/* 1. Auto-LSP Status Card */}
+      <SettingsCard
+        title={t('settings.system.lspAuto.title')}
+        description={lspSummaryText}
+        data-testid="settings-system-lsp-auto"
+        actions={
+          <SettingsButton
+            variant="default"
+            size="sm"
+            disabled={pluginsState.lspAutoStatus === 'loading'}
+            data-testid="settings-lsp-auto-refresh"
+            onClick={() => {
+              lspAutoRetryCountRef.current = 0
+              void runAction(() => adapter.plugins.loadLspAuto())
+            }}
+          >
+            {t('settings.common.refresh')}
+          </SettingsButton>
+        }
+      >
+        {pluginsState.lspAutoError && (
+          <SettingsBanner tone="danger">{pluginsState.lspAutoError}</SettingsBanner>
+        )}
+        {lspServers.length > 0 && (
+          <div className={opsCss.lspChipGrid} role="list">
+            {lspActiveServers.map(server => {
+              const binary = formatExecutableBasename(server.command ?? server.executable)
+              return (
+                <div
+                  key={server.id}
+                  role="listitem"
+                  className={`${opsCss.lspChip} ${opsCss.lspChipActive}`}
+                  title={server.executable ?? server.command ?? server.providerId}
+                >
+                  <span className={opsCss.lspChipDot} aria-hidden="true" />
+                  <span>{formatLanguageLabel(server.id)}</span>
+                  {binary && <span className={opsCss.lspChipCmd}>{binary}</span>}
+                </div>
+              )
+            })}
+            {lspOtherServers.map(server => {
+              const statusLabel =
+                server.status === 'disabled'
+                  ? t('settings.system.lspAuto.status.disabled')
+                  : server.status === 'conflict'
+                    ? t('settings.system.lspAuto.status.conflict')
+                    : server.status === 'timeout'
+                      ? t('settings.system.lspAuto.status.timeout')
+                      : server.status === 'error'
+                        ? t('settings.system.lspAuto.status.error')
+                        : server.status === 'pending'
+                          ? t('settings.system.lspAuto.status.pending')
+                          : null
+              const tooltip =
+                server.reason ??
+                (server.status === 'not-found'
+                  ? t('settings.system.lspAuto.status.notFound')
+                  : statusLabel ?? server.status)
+              return (
+                <div key={server.id} role="listitem" className={opsCss.lspChip} title={tooltip}>
+                  <span>{formatLanguageLabel(server.id)}</span>
+                  {statusLabel && <span className={opsCss.lspChipCmd}>{statusLabel}</span>}
+                </div>
+              )
+            })}
+          </div>
+        )}
+        <span className={opsCss.subtleNote}>{t('settings.system.lspAuto.aiHint')}</span>
+      </SettingsCard>
+
+      {/* 2. Plugins & Runtime Modules */}
+      <SettingsCard
+        title={t('settings.plugins.title')}
+        data-testid="settings-system-plugins"
+      >
+        <SettingsRow
+          label={t('settings.system.plugins.managerTitle')}
+          description={t('settings.system.plugins.managerDesc')}
+          control={
+            <SettingsButton
+              variant="default"
+              disabled={!pluginsState.canOpenPluginManager}
+              data-testid="settings-open-plugin-manager"
+              onClick={() => adapter.plugins.openPluginManager()}
+            >
+              {t('settings.plugins.list.openManager')}
+            </SettingsButton>
+          }
+        />
+
+        <SettingsDisclosure
+          label={modulesDisclosureLabel}
+          open={modulesOpen}
+          onToggle={handleModulesToggle}
+          data-testid="settings-system-modules-disclosure"
+        >
+          <RuntimeModulesInventory adapter={adapter} t={t} />
+        </SettingsDisclosure>
+      </SettingsCard>
+
+      {/* 3. Interface Shell Mode */}
       <SettingsCard
         title={t('settings.appearance.uiMode.title')}
         description={t('settings.system.uiMode.desc')}
@@ -102,11 +328,10 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
                 {uiModeState.mode === 'native' ? 'DSH' : 'Apsis'}
               </SettingsBadge>
               <SettingsButton
+                variant="default"
                 disabled={uiModeState.status === 'switching' || uiModeState.mode === 'native'}
                 data-testid="switch-native-ui-btn"
-                onClick={() => {
-                  void handleSwitchNative()
-                }}
+                onClick={() => setConfirmingNativeSwitch(prev => !prev)}
               >
                 {uiModeState.status === 'switching'
                   ? t('settings.appearance.uiMode.switching')
@@ -116,6 +341,34 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
           }
         />
 
+        {confirmingNativeSwitch && uiModeState.mode !== 'native' && (
+          <div className={opsCss.confirmInlineBar} data-testid="switch-native-ui-confirm-bar">
+            <span className={opsCss.confirmInlineText}>
+              {t('settings.system.uiMode.confirmNotice')}
+            </span>
+            <div className={opsCss.inlineGroup}>
+              <SettingsButton
+                variant="default"
+                size="sm"
+                data-testid="switch-native-ui-confirm"
+                onClick={() => {
+                  void handleConfirmSwitchNative()
+                }}
+              >
+                {t('settings.system.uiMode.confirmBtn')}
+              </SettingsButton>
+              <SettingsButton
+                variant="ghost"
+                size="sm"
+                data-testid="switch-native-ui-cancel"
+                onClick={() => setConfirmingNativeSwitch(false)}
+              >
+                {t('settings.common.cancel')}
+              </SettingsButton>
+            </div>
+          </div>
+        )}
+
         {(uiSwitchError || uiModeState.error) && (
           <SettingsBanner tone="danger">
             {`${t('settings.common.errorPrefix')}: ${uiSwitchError ?? uiModeState.error}`}
@@ -123,7 +376,7 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
         )}
       </SettingsCard>
 
-      {/* 2. Diagnostics & Raw Configuration Escape Hatches */}
+      {/* 4. Diagnostics */}
       <SettingsCard
         title={t('settings.system.diagnostics.title')}
         data-testid="settings-escape-hatches"
@@ -150,6 +403,7 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
           description={t('settings.system.escape.openDocumentDesc')}
           control={
             <SettingsButton
+              variant="default"
               disabled={!pluginsState.canOpenSettingsDocument || openingDoc}
               data-testid="settings-open-raw-config"
               onClick={handleOpenSettingsDocument}
@@ -164,7 +418,7 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
           description={t('settings.system.escape.openClassicDesc')}
           control={
             <SettingsButton
-              variant="ghost"
+              variant="default"
               disabled={!pluginsState.canOpenClassicSettings}
               data-testid="settings-open-classic"
               onClick={() => adapter.plugins.openClassicSettings()}

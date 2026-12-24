@@ -63,7 +63,11 @@ import {
   type LoaderServiceLike,
   type ProfileContextLike,
 } from './ui-mode.js'
-import { BackgroundUsageLedger, type ModelPricingRatePerMillion } from './usage-ledger.js'
+import {
+  BackgroundUsageLedger,
+  type ModelPricingRatePerMillion,
+  type ModelPricingResolver,
+} from './usage-ledger.js'
 
 export * from './compaction-policy.js'
 export * from './errors.js'
@@ -131,6 +135,7 @@ export interface ApsisCoreInfraService {
   /** Dismiss any recorded compaction error notice for `sessionId` (returns true if cleared). */
   clearCompactionError(sessionId: string): boolean
   registerPricingRate(rate: ModelPricingRatePerMillion): void
+  registerPricingResolver(resolver: ModelPricingResolver): () => void
   getUsageRecordsPage(offset?: number, limit?: number): UsageRecordsPage
 
   /** Register a plugin slice onto the shared `/api/apsis/stream` multiplexed SSE bus. */
@@ -215,7 +220,7 @@ export const Config = z.object({
     .number()
     .min(0)
     .max(100_000_000)
-    .default(500_000)
+    .default(0)
     .volatile()
     .extra(
       'apsisUi',
@@ -433,7 +438,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   const getDailyTokenBudget = (): number =>
-    Math.max(0, Math.floor(readVolatile(config.dailyBackgroundTokenBudget, 500_000)))
+    Math.max(0, Math.floor(readVolatile(config.dailyBackgroundTokenBudget, 0)))
 
   const getDailyForegroundTokenBudget = (): number =>
     Math.max(0, Math.floor(readVolatile(config.dailyForegroundTokenBudget, 0)))
@@ -712,6 +717,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         getCoreSnapshot: buildSnapshot,
         getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
         clearCompactionError,
+        getLspAutoSnapshot: () => {
+          const svc = (
+            ctx as unknown as { get(k: string): { getSnapshot?(): unknown } | undefined }
+          ).get('apsisLspAuto')
+          return typeof svc?.getSnapshot === 'function' ? svc.getSnapshot() : null
+        },
         rejectUnauthorized,
         topicRevisions: topicRevisionHighWater,
       })
@@ -827,6 +838,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     reportCompactionEnd,
     clearCompactionError,
     registerPricingRate: rate => ledger.registerPricingRate(rate),
+    registerPricingResolver: resolver => ledger.registerPricingResolver(resolver),
     getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
     registerStreamTopic,
     publishStreamTopic,

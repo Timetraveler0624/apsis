@@ -20,6 +20,7 @@ export const APSIS_MULTIPLEX_SNAPSHOT_PATH = '/api/apsis/snapshot'
 export const CORE_INFRA_SNAPSHOT_PATH = '/api/apsis/core-infra/snapshot'
 export const CORE_INFRA_USAGE_RECORDS_PATH = '/api/apsis/core-infra/usage-records'
 export const CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH = '/api/apsis/core-infra/compaction/clear-error'
+export const CORE_INFRA_LSP_AUTO_SNAPSHOT_PATH = '/api/apsis/lsp-auto/snapshot'
 
 export interface ApsisStreamHub {
   /**
@@ -45,6 +46,7 @@ export interface MountCoreInfraWebRoutesOptions {
   readonly getCoreSnapshot: () => ApsisCoreInfraSnapshot
   readonly getUsageRecordsPage: (offset: number, limit: number) => UsageRecordsPage
   readonly clearCompactionError?: (sessionId: string) => boolean | void
+  readonly getLspAutoSnapshot?: () => unknown | null
   readonly rejectUnauthorized: (req: IncomingMessage) => number | undefined
   /** Stream push coalesce window in milliseconds. @default 150 */
   readonly throttleMs?: number
@@ -59,8 +61,14 @@ export interface MountCoreInfraWebRoutesOptions {
 export function mountCoreInfraWebRoutes(
   options: MountCoreInfraWebRoutesOptions,
 ): CoreInfraWebBridgeHandle {
-  const { webServer, getCoreSnapshot, getUsageRecordsPage, clearCompactionError, rejectUnauthorized } =
-    options
+  const {
+    webServer,
+    getCoreSnapshot,
+    getUsageRecordsPage,
+    clearCompactionError,
+    getLspAutoSnapshot,
+    rejectUnauthorized,
+  } = options
   const throttleMs = Math.max(20, options.throttleMs ?? 150)
 
   const topics = new Map<string, RegisteredTopic>()
@@ -276,6 +284,17 @@ export function mountCoreInfraWebRoutes(
     },
   })
 
+  const unregisterLspAutoSnapshot = webServer.register({
+    kind: 'exact',
+    path: CORE_INFRA_LSP_AUTO_SNAPSHOT_PATH,
+    handler(req, res) {
+      if (!enforceAuth(req, res)) return
+      if (!enforceApsisMethod(req, res, 'GET')) return
+      const snapshot = getLspAutoSnapshot?.() ?? null
+      sendJson(res, 200, { available: snapshot !== null, snapshot })
+    },
+  })
+
   const unregisterClearCompactionError = webServer.register({
     kind: 'exact',
     path: CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH,
@@ -333,6 +352,7 @@ export function mountCoreInfraWebRoutes(
       unregisterMultiplexSnapshot()
       unregisterCoreSnapshot()
       unregisterUsageRecords()
+      unregisterLspAutoSnapshot()
       unregisterClearCompactionError()
     },
   }

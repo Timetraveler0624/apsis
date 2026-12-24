@@ -1,12 +1,10 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
   ApsisUsageBucketLike,
+  ApsisUsageDailyActivityLike,
   ApsisUsageRecordLike,
 } from '../../chat/apsis-stores.js'
-import {
-  formatBackgroundTaskLabel,
-  resolveKnownTaskKindLabel,
-} from '../../chat/background-task-policy.js'
+import { resolveKnownTaskKindLabel } from '../../chat/background-task-policy.js'
 import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
 import opsCss from './OpsSections.module.css'
 import {
@@ -14,11 +12,7 @@ import {
   SettingsBanner,
   SettingsButton,
   SettingsCard,
-  SettingsDisclosure,
   SettingsEmptyState,
-  SettingsInput,
-  SettingsProgressBar,
-  SettingsRow,
   SettingsSectionHeader,
   SettingsSegment,
   settingsControlsCss,
@@ -26,8 +20,15 @@ import {
   useSettingsTranslator,
   type SettingsSectionProps,
 } from './SettingsControls.js'
-
-type BreakdownTab = 'category' | 'model'
+import {
+  CHART_SERIES_OTHER,
+  CHART_SERIES_TOKENS,
+  DailyBreakdownChart,
+  formatCompactTokens,
+  TokenActivityPanel,
+  type BreakdownMetric,
+  type BreakdownMode,
+} from './UsageVisualCharts.js'
 
 const USAGE_CATEGORY_LABEL_KEYS: Readonly<Record<string, ApsisShellLocaleKey>> = {
   'memory:dreaming': 'settings.budget.category.memoryDreaming',
@@ -69,10 +70,14 @@ function formatRecordTime(timestamp: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-function resolveBudgetTone(ratio: number): 'normal' | 'warn' | 'danger' {
-  if (ratio >= 1) return 'danger'
-  if (ratio >= 0.8) return 'warn'
-  return 'normal'
+function isAccountQuotaKey(key: string, bucket: ApsisUsageBucketLike): boolean {
+  if (key.startsWith('deepseek-account/')) return true
+  const quotaCalls = bucket.accountQuotaCallCount ?? 0
+  return bucket.callCount > 0 && quotaCalls === bucket.callCount && bucket.estimatedCostUsd === 0
+}
+
+function isUnpricedKey(bucket: ApsisUsageBucketLike): boolean {
+  return bucket.callCount > 0 && bucket.unpricedCallCount === bucket.callCount && bucket.estimatedCostUsd === 0
 }
 
 interface BreakdownRow {
@@ -82,7 +87,7 @@ interface BreakdownRow {
 
 function deriveBreakdownFromRecords(
   records: readonly ApsisUsageRecordLike[],
-  mode: BreakdownTab,
+  mode: BreakdownMode,
 ): readonly BreakdownRow[] {
   const map = new Map<
     string,
@@ -97,6 +102,7 @@ function deriveBreakdownFromRecords(
       errorCount: number
       abortedCount: number
       estimatedCostUsd: number
+      accountQuotaCallCount: number
       unpricedCallCount: number
     }
   >()
@@ -116,6 +122,7 @@ function deriveBreakdownFromRecords(
         errorCount: 0,
         abortedCount: 0,
         estimatedCostUsd: 0,
+        accountQuotaCallCount: 0,
         unpricedCallCount: 0,
       }
       map.set(key, acc)
@@ -129,7 +136,9 @@ function deriveBreakdownFromRecords(
     acc.callCount += 1
     if (rec.status === 'error') acc.errorCount += 1
     if (rec.status === 'aborted') acc.abortedCount += 1
-    if (rec.estimatedCostUsd !== null && Number.isFinite(rec.estimatedCostUsd)) {
+    if (rec.billingKind === 'account_quota' || (rec.provider === 'deepseek-account' && rec.estimatedCostUsd === null)) {
+      acc.accountQuotaCallCount += 1
+    } else if (rec.estimatedCostUsd !== null && Number.isFinite(rec.estimatedCostUsd)) {
       acc.estimatedCostUsd += rec.estimatedCostUsd
     } else {
       acc.unpricedCallCount += 1
@@ -138,7 +147,140 @@ function deriveBreakdownFromRecords(
 
   return [...map.entries()]
     .map(([key, bucket]) => ({ key, bucket }))
-    .sort((a, b) => b.bucket.estimatedCostUsd - a.bucket.estimatedCostUsd || b.bucket.callCount - a.bucket.callCount)
+    .sort(
+      (a, b) =>
+        b.bucket.totalInputTokens +
+        b.bucket.outputTokens -
+        (a.bucket.totalInputTokens + a.bucket.outputTokens) ||
+        b.bucket.callCount - a.bucket.callCount,
+    )
+}
+
+function deriveDailyActivityFromRecords(
+  records: readonly ApsisUsageRecordLike[],
+): readonly ApsisUsageDailyActivityLike[] {
+  const map = new Map<
+    string,
+    {
+      date: string
+      callCount: number
+      errorCount: number
+      abortedCount: number
+      uncachedInputTokens: number
+      cacheReadTokens: number
+      cacheWriteTokens: number
+      totalInputTokens: number
+      outputTokens: number
+      reasoningTokens: number
+      totalTokens: number
+      estimatedCostUsd: number
+      accountQuotaCallCount: number
+      unpricedCallCount: number
+      byModel: Record<
+        string,
+        {
+          callCount: number
+          totalTokens: number
+          estimatedCostUsd: number
+          accountQuotaCallCount: number
+          unpricedCallCount: number
+        }
+      >
+      byCategory: Record<
+        string,
+        {
+          callCount: number
+          totalTokens: number
+          estimatedCostUsd: number
+          accountQuotaCallCount: number
+          unpricedCallCount: number
+        }
+      >
+    }
+  >()
+
+  for (const rec of records) {
+    if (!Number.isFinite(rec.timestamp) || rec.timestamp <= 0) continue
+    const d = new Date(rec.timestamp)
+    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    let entry = map.get(date)
+    if (!entry) {
+      entry = {
+        date,
+        callCount: 0,
+        errorCount: 0,
+        abortedCount: 0,
+        uncachedInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalInputTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        accountQuotaCallCount: 0,
+        unpricedCallCount: 0,
+        byModel: {},
+        byCategory: {},
+      }
+      map.set(date, entry)
+    }
+    const outTok = Math.max(rec.outputTokens, rec.reasoningTokens)
+    const tok = rec.totalInputTokens + outTok
+    const cost = rec.estimatedCostUsd !== null && Number.isFinite(rec.estimatedCostUsd) ? rec.estimatedCostUsd : 0
+    const isQuota = rec.billingKind === 'account_quota' || (rec.provider === 'deepseek-account' && rec.estimatedCostUsd === null)
+    const isUnpriced =
+      !isQuota &&
+      (rec.tokenCostPriced === false || (rec.tokenCostPriced === undefined && rec.estimatedCostUsd === null))
+
+    entry.callCount += 1
+    if (rec.status === 'error') entry.errorCount += 1
+    if (rec.status === 'aborted') entry.abortedCount += 1
+    entry.uncachedInputTokens += rec.uncachedInputTokens
+    entry.cacheReadTokens += rec.cacheReadTokens
+    entry.cacheWriteTokens += rec.cacheWriteTokens
+    entry.totalInputTokens += rec.totalInputTokens
+    entry.outputTokens += rec.outputTokens
+    entry.reasoningTokens += rec.reasoningTokens
+    entry.totalTokens += tok
+    entry.estimatedCostUsd += cost
+    if (isQuota) entry.accountQuotaCallCount += 1
+    if (isUnpriced) entry.unpricedCallCount += 1
+
+    const modelKey = `${rec.provider}/${rec.model}`
+    const prevModel = entry.byModel[modelKey] ?? {
+      callCount: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      accountQuotaCallCount: 0,
+      unpricedCallCount: 0,
+    }
+    entry.byModel[modelKey] = {
+      callCount: prevModel.callCount + 1,
+      totalTokens: prevModel.totalTokens + tok,
+      estimatedCostUsd: prevModel.estimatedCostUsd + cost,
+      accountQuotaCallCount: prevModel.accountQuotaCallCount + (isQuota ? 1 : 0),
+      unpricedCallCount: prevModel.unpricedCallCount + (isUnpriced ? 1 : 0),
+    }
+
+    const catKey = rec.category
+    const prevCat = entry.byCategory[catKey] ?? {
+      callCount: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      accountQuotaCallCount: 0,
+      unpricedCallCount: 0,
+    }
+    entry.byCategory[catKey] = {
+      callCount: prevCat.callCount + 1,
+      totalTokens: prevCat.totalTokens + tok,
+      estimatedCostUsd: prevCat.estimatedCostUsd + cost,
+      accountQuotaCallCount: prevCat.accountQuotaCallCount + (isQuota ? 1 : 0),
+      unpricedCallCount: prevCat.unpricedCallCount + (isUnpriced ? 1 : 0),
+    }
+  }
+
+  return [...map.values()].sort((a, b) => a.date.localeCompare(b.date))
 }
 
 export function BudgetLedgerSection({
@@ -146,141 +288,144 @@ export function BudgetLedgerSection({
   t: explicitT,
 }: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
+  const localeState = useSettingsObservable(adapter.appearance.locale)
   const state = useSettingsObservable(adapter.budget.state)
-  const { formValues, snapshot, recordsPage } = state
+  const { snapshot, recordsPage } = state
   const usage = snapshot?.usage
-  const scheduler = snapshot?.scheduler
 
-  const [bgCapDraft, setBgCapDraft] = useState(String(formValues.dailyBackgroundTokenBudget))
-  const [fgCapDraft, setFgCapDraft] = useState(String(formValues.dailyForegroundTokenBudget))
-  const [cooldownDraft, setCooldownDraft] = useState(String(formValues.yieldCooldownMs))
-  const [maxConcurrentDraft, setMaxConcurrentDraft] = useState(
-    String(formValues.maxConcurrentTasks),
-  )
-  const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('category')
+  const [breakdownMode, setBreakdownMode] = useState<BreakdownMode>('model')
+  const [breakdownMetric, setBreakdownMetric] = useState<BreakdownMetric>('tokens')
   const [actionError, setActionError] = useState<string | null>(null)
-  const [savingField, setSavingField] = useState<string | null>(null)
-  const initialRecordsRequestedRef = useRef(false)
+  const lastLoadedKeyRef = useRef<string | null>(null)
+  const desiredOffsetRef = useRef<number>(recordsPage.offset)
+  const recordsLimitRef = useRef<number>(recordsPage.limit || 20)
+  recordsLimitRef.current = recordsPage.limit || 20
+
+  const usageRevision = usage?.revision ?? null
+  const usageRecordCount = usage?.recordCount ?? 0
 
   useEffect(() => {
-    setBgCapDraft(String(formValues.dailyBackgroundTokenBudget))
-    setFgCapDraft(String(formValues.dailyForegroundTokenBudget))
-    setCooldownDraft(String(formValues.yieldCooldownMs))
-    setMaxConcurrentDraft(String(formValues.maxConcurrentTasks))
-  }, [
-    formValues.dailyBackgroundTokenBudget,
-    formValues.dailyForegroundTokenBudget,
-    formValues.yieldCooldownMs,
-    formValues.maxConcurrentTasks,
-  ])
-
-  useEffect(() => {
-    if (
-      state.available &&
-      state.status === 'ready' &&
-      !state.recordsLoading &&
-      recordsPage.records.length === 0 &&
-      (usage?.recordCount ?? 0) > 0 &&
-      !initialRecordsRequestedRef.current
-    ) {
-      initialRecordsRequestedRef.current = true
-      void adapter.budget.loadUsageRecords(0, recordsPage.limit || 10).catch(() => {
+    if (!state.available || state.status !== 'ready') return
+    if (usageRecordCount <= 0) {
+      lastLoadedKeyRef.current = null
+      desiredOffsetRef.current = 0
+      return
+    }
+    const limit = recordsLimitRef.current
+    if (desiredOffsetRef.current >= usageRecordCount) {
+      desiredOffsetRef.current = Math.floor((usageRecordCount - 1) / limit) * limit
+    }
+    const loadKey = `${usageRevision ?? 'no-rev'}:${usageRecordCount}:${desiredOffsetRef.current}`
+    if (lastLoadedKeyRef.current === loadKey) return
+    lastLoadedKeyRef.current = loadKey
+    void adapter.budget
+      .loadUsageRecords(desiredOffsetRef.current, limit)
+      .catch(() => {
         // Error reflected in state.recordsError
       })
-    }
   }, [
     adapter.budget,
-    recordsPage.limit,
-    recordsPage.records.length,
     state.available,
-    state.recordsLoading,
     state.status,
-    usage?.recordCount,
+    usageRecordCount,
+    usageRevision,
   ])
 
-  const bgCapId = useId()
-  const fgCapId = useId()
-  const cooldownId = useId()
-  const maxConcurrentId = useId()
+  const handleLoadPage = (nextOffset: number): void => {
+    const safeOffset = Math.max(0, nextOffset)
+    const limit = recordsLimitRef.current
+    desiredOffsetRef.current = safeOffset
+    if (usageRecordCount > 0) {
+      lastLoadedKeyRef.current = `${usageRevision ?? 'no-rev'}:${usageRecordCount}:${safeOffset}`
+    }
+    void adapter.budget.loadUsageRecords(safeOffset, limit).catch(() => {
+      // Error reflected in state.recordsError
+    })
+  }
 
-  const runAction = async (field: string, fn: () => Promise<void>): Promise<void> => {
+  const runAction = async (fn: () => Promise<void>): Promise<void> => {
     setActionError(null)
-    setSavingField(field)
     try {
       await fn()
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSavingField(prev => (prev === field ? null : prev))
     }
   }
 
-  const readOnly = !state.writable
-
-  const handleSaveBgCap = (): void => {
-    const parsed = Math.max(0, Math.round(Number(bgCapDraft)))
-    if (!Number.isFinite(parsed)) return
-    void runAction('bg-cap', () =>
-      adapter.budget.updateBudgetField('dailyBackgroundTokenBudget', parsed),
-    )
-  }
-
-  const handleSaveFgCap = (): void => {
-    const parsed = Math.max(0, Math.round(Number(fgCapDraft)))
-    if (!Number.isFinite(parsed)) return
-    void runAction('fg-cap', () =>
-      adapter.budget.updateBudgetField('dailyForegroundTokenBudget', parsed),
-    )
-  }
-
-  const handleSaveScheduler = (): void => {
-    const nextCooldown = Math.max(0, Math.round(Number(cooldownDraft)))
-    const nextConcurrent = Math.max(1, Math.round(Number(maxConcurrentDraft)))
-    void runAction('scheduler', async () => {
-      if (Number.isFinite(nextCooldown) && nextCooldown !== formValues.yieldCooldownMs) {
-        await adapter.budget.updateBudgetField('yieldCooldownMs', nextCooldown)
-      }
-      if (Number.isFinite(nextConcurrent) && nextConcurrent !== formValues.maxConcurrentTasks) {
-        await adapter.budget.updateBudgetField('maxConcurrentTasks', nextConcurrent)
-      }
-    })
-  }
+  const dailyActivity = useMemo<readonly ApsisUsageDailyActivityLike[]>(() => {
+    if (usage?.dailyActivity && usage.dailyActivity.length > 0) {
+      return usage.dailyActivity
+    }
+    if (usage && usage.recordCount === 0) {
+      return []
+    }
+    return deriveDailyActivityFromRecords(recordsPage.records)
+  }, [recordsPage.records, usage])
 
   const breakdownRows = useMemo<readonly BreakdownRow[]>(() => {
-    const source = breakdownTab === 'category' ? usage?.byCategory : usage?.byModel
+    const source = breakdownMode === 'category' ? usage?.byCategory : usage?.byModel
     if (source && Object.keys(source).length > 0) {
       return Object.entries(source)
         .map(([key, bucket]) => ({ key, bucket }))
-        .sort(
-          (a, b) =>
-            b.bucket.estimatedCostUsd - a.bucket.estimatedCostUsd ||
-            b.bucket.callCount - a.bucket.callCount,
-        )
+        .sort((a, b) => {
+          if (breakdownMetric === 'cost') {
+            return b.bucket.estimatedCostUsd - a.bucket.estimatedCostUsd || b.bucket.callCount - a.bucket.callCount
+          }
+          if (breakdownMetric === 'calls') {
+            return b.bucket.callCount - a.bucket.callCount
+          }
+          const aTok = a.bucket.totalInputTokens + Math.max(a.bucket.outputTokens, a.bucket.reasoningTokens)
+          const bTok = b.bucket.totalInputTokens + Math.max(b.bucket.outputTokens, b.bucket.reasoningTokens)
+          return bTok - aTok || b.bucket.callCount - a.bucket.callCount
+        })
+    }
+    if (usage && usage.recordCount === 0) {
+      return []
     }
     if (recordsPage.records.length > 0) {
-      return deriveBreakdownFromRecords(recordsPage.records, breakdownTab)
+      return deriveBreakdownFromRecords(recordsPage.records, breakdownMode)
     }
     return []
-  }, [breakdownTab, recordsPage.records, usage?.byCategory, usage?.byModel])
+  }, [breakdownMetric, breakdownMode, recordsPage.records, usage])
 
-  const bgUsed = usage?.todayBackgroundTokens ?? 0
-  const bgCap = formValues.dailyBackgroundTokenBudget
-  const bgRatio = bgCap > 0 ? bgUsed / bgCap : 0
+  const seriesColorMap = useMemo<ReadonlyMap<string, string>>(() => {
+    const map = new Map<string, string>()
+    breakdownRows.forEach(({ key }, idx) => {
+      map.set(key, CHART_SERIES_TOKENS[idx] ?? CHART_SERIES_OTHER)
+    })
+    return map
+  }, [breakdownRows])
 
-  const fgUsed = usage?.todayForegroundTokens ?? 0
-  const fgCap = formValues.dailyForegroundTokenBudget
-  const fgRatio = fgCap > 0 ? fgUsed / fgCap : 0
+  const overviewStats = useMemo(() => {
+    const totals = usage?.totals
+    const totalTokens = totals
+      ? totals.totalInputTokens + Math.max(totals.outputTokens, totals.reasoningTokens)
+      : 0
+    const peakTokens = dailyActivity.reduce((acc, item) => Math.max(acc, item.totalTokens), 0)
+    const activeDays = dailyActivity.filter(item => item.totalTokens > 0 || item.callCount > 0).length
+    return {
+      totalTokens,
+      cost: totals?.estimatedCostUsd ?? 0,
+      calls: totals?.callCount ?? 0,
+      peakTokens,
+      activeDays,
+      accountQuotaCalls: totals?.accountQuotaCallCount ?? 0,
+      unpricedCalls: totals?.unpricedCallCount ?? 0,
+    }
+  }, [dailyActivity, usage?.totals])
+
+  const totalMetricShareBase = useMemo(() => {
+    return breakdownRows.reduce((acc, { bucket }) => {
+      if (breakdownMetric === 'cost') return acc + bucket.estimatedCostUsd
+      if (breakdownMetric === 'calls') return acc + bucket.callCount
+      return acc + bucket.totalInputTokens + Math.max(bucket.outputTokens, bucket.reasoningTokens)
+    }, 0)
+  }, [breakdownMetric, breakdownRows])
 
   const pageFrom = recordsPage.total === 0 ? 0 : recordsPage.offset + 1
   const pageTo = Math.min(recordsPage.total, recordsPage.offset + recordsPage.records.length)
   const canPrev = recordsPage.offset > 0 && !state.recordsLoading
   const canNext = recordsPage.offset + recordsPage.limit < recordsPage.total && !state.recordsLoading
-
-  const schedulerBadge = scheduler?.foregroundBusy
-    ? { tone: 'neutral' as const, label: t('settings.budget.scheduler.statusBusy') }
-    : scheduler?.yieldCooldownActive
-      ? { tone: 'neutral' as const, label: t('settings.budget.scheduler.statusCooldown') }
-      : { tone: 'neutral' as const, label: t('settings.budget.scheduler.statusIdle') }
 
   return (
     <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="budget">
@@ -295,7 +440,7 @@ export function BudgetLedgerSection({
           action={
             <SettingsButton
               size="sm"
-              onClick={() => void runAction('refresh', () => adapter.budget.refresh())}
+              onClick={() => void runAction(() => adapter.budget.refresh())}
             >
               {t('settings.common.retry')}
             </SettingsButton>
@@ -317,247 +462,238 @@ export function BudgetLedgerSection({
         <SettingsEmptyState message={t('settings.common.unavailable')} />
       ) : (
         <>
-          {readOnly && (
-            <SettingsBanner tone="info">{t('settings.common.readOnly')}</SettingsBanner>
-          )}
-
-          {/* Daily Budget Bars */}
-          <SettingsCard
-            title={t('settings.budget.caps.title')}
-            description={t('settings.budget.caps.desc')}
-            data-testid="settings-budget-caps"
-          >
-            <div className={opsCss.budgetBlock} data-testid="settings-budget-bg-block">
-              <SettingsProgressBar
-                ratio={bgCap > 0 ? Math.min(1, bgRatio) : 0}
-                tone={bgCap > 0 ? resolveBudgetTone(bgRatio) : 'normal'}
-                label={t('settings.budget.caps.todayBackground', {
-                  used: formatInt(bgUsed),
-                  cap: bgCap > 0 ? formatInt(bgCap) : t('settings.common.unlimited'),
-                })}
-                detail={bgCap > 0 ? `${Math.round(bgRatio * 100)}%` : t('settings.common.unlimited')}
-              />
-              <SettingsRow
-                label={t('settings.budget.caps.background')}
-                htmlFor={bgCapId}
-                control={
-                  <div className={opsCss.inlineGroup}>
-                    <SettingsInput
-                      id={bgCapId}
-                      type="number"
-                      min={0}
-                      step={10000}
-                      mono
-                      disabled={readOnly}
-                      className={opsCss.compactNumberInput}
-                      data-testid="settings-budget-bg-input"
-                      value={bgCapDraft}
-                      onChange={e => setBgCapDraft(e.target.value)}
-                    />
-                    <SettingsButton
-                      size="sm"
-                      disabled={readOnly || savingField === 'bg-cap'}
-                      data-testid="settings-budget-bg-save"
-                      onClick={handleSaveBgCap}
-                    >
-                      {t('settings.common.save')}
-                    </SettingsButton>
-                    <SettingsButton
-                      size="sm"
-                      variant="ghost"
-                      disabled={readOnly || savingField === 'bg-cap' || bgCap === 0}
-                      data-testid="settings-budget-bg-unlimited"
-                      onClick={() => {
-                        setBgCapDraft('0')
-                        void runAction('bg-cap', () =>
-                          adapter.budget.updateBudgetField('dailyBackgroundTokenBudget', 0),
-                        )
-                      }}
-                    >
-                      {t('settings.budget.caps.setUnlimited')}
-                    </SettingsButton>
-                  </div>
-                }
-              />
-            </div>
-
-            <div className={opsCss.budgetBlock} data-testid="settings-budget-fg-block">
-              <SettingsProgressBar
-                ratio={fgCap > 0 ? Math.min(1, fgRatio) : 0}
-                tone={fgCap > 0 ? resolveBudgetTone(fgRatio) : 'normal'}
-                label={
-                  fgCap > 0
-                    ? t('settings.budget.caps.todayForegroundCap', {
-                        used: formatInt(fgUsed),
-                        cap: formatInt(fgCap),
-                      })
-                    : t('settings.budget.caps.todayForeground', { used: formatInt(fgUsed) })
-                }
-                detail={fgCap > 0 ? `${Math.round(fgRatio * 100)}%` : t('settings.common.unlimited')}
-              />
-              <SettingsRow
-                label={t('settings.budget.caps.foreground')}
-                description={t('settings.budget.caps.foregroundDesc')}
-                htmlFor={fgCapId}
-                control={
-                  <div className={opsCss.inlineGroup}>
-                    <SettingsInput
-                      id={fgCapId}
-                      type="number"
-                      min={0}
-                      step={10000}
-                      mono
-                      disabled={readOnly}
-                      className={opsCss.compactNumberInput}
-                      data-testid="settings-budget-fg-input"
-                      value={fgCapDraft}
-                      onChange={e => setFgCapDraft(e.target.value)}
-                    />
-                    <SettingsButton
-                      size="sm"
-                      disabled={readOnly || savingField === 'fg-cap'}
-                      data-testid="settings-budget-fg-save"
-                      onClick={handleSaveFgCap}
-                    >
-                      {t('settings.common.save')}
-                    </SettingsButton>
-                    <SettingsButton
-                      size="sm"
-                      variant="ghost"
-                      disabled={readOnly || savingField === 'fg-cap' || fgCap === 0}
-                      data-testid="settings-budget-fg-unlimited"
-                      onClick={() => {
-                        setFgCapDraft('0')
-                        void runAction('fg-cap', () =>
-                          adapter.budget.updateBudgetField('dailyForegroundTokenBudget', 0),
-                        )
-                      }}
-                    >
-                      {t('settings.budget.caps.setUnlimited')}
-                    </SettingsButton>
-                  </div>
-                }
-              />
-            </div>
-          </SettingsCard>
-
-          {/* Cumulative Summary & Token/Cost Breakdown Tables */}
+          {/* Card 1: Cumulative usage KPI strip + Token activity dot-matrix heatmap */}
           <SettingsCard
             title={t('settings.budget.summary.title')}
+            data-testid="settings-budget-overview"
+          >
+            <div className={opsCss.kpiStrip}>
+              <div className={opsCss.kpiCell}>
+                <span className={opsCss.kpiLabel}>{t('settings.budget.kpi.totalTokens')}</span>
+                <span className={opsCss.kpiValue} data-testid="settings-budget-total-tokens">
+                  {formatCompactTokens(overviewStats.totalTokens)}
+                </span>
+              </div>
+              <div className={opsCss.kpiCell}>
+                <span className={opsCss.kpiLabel}>{t('settings.budget.summary.cost')}</span>
+                <span className={opsCss.kpiValue} data-testid="settings-budget-total-cost">
+                  {formatUsd(overviewStats.cost)}
+                </span>
+              </div>
+              <div className={opsCss.kpiCell}>
+                <span className={opsCss.kpiLabel}>{t('settings.budget.summary.calls')}</span>
+                <span className={opsCss.kpiValue}>{formatInt(overviewStats.calls)}</span>
+              </div>
+              <div className={opsCss.kpiCell}>
+                <span className={opsCss.kpiLabel}>{t('settings.budget.kpi.peakDay')}</span>
+                <span className={opsCss.kpiValue}>
+                  {formatCompactTokens(overviewStats.peakTokens)}
+                </span>
+              </div>
+              <div className={opsCss.kpiCell}>
+                <span className={opsCss.kpiLabel}>{t('settings.budget.kpi.activeDays')}</span>
+                <span className={opsCss.kpiValue}>{formatInt(overviewStats.activeDays)}</span>
+              </div>
+            </div>
+
+            <div className={opsCss.sectionDivider} />
+
+            <TokenActivityPanel
+              dailyActivity={dailyActivity}
+              lifetimeTotalTokens={overviewStats.totalTokens}
+              locale={localeState.active}
+              t={t}
+              todayDate={usage?.todayDate}
+            />
+          </SettingsCard>
+
+          {/* Card 2: Model & Category daily stacked chart + breakdown table */}
+          <SettingsCard
+            title={t('settings.budget.breakdown.title')}
             data-testid="settings-budget-breakdown"
             actions={
-              <SettingsSegment<BreakdownTab>
-                compact
-                value={breakdownTab}
-                ariaLabel={t('settings.budget.summary.title')}
-                options={[
-                  { value: 'category', label: t('settings.budget.breakdown.byCategory') },
-                  { value: 'model', label: t('settings.budget.breakdown.byModel') },
-                ]}
-                onChange={setBreakdownTab}
-              />
+              <div className={opsCss.inlineGroup}>
+                <SettingsSegment<BreakdownMode>
+                  compact
+                  value={breakdownMode}
+                  ariaLabel={t('settings.budget.breakdown.title')}
+                  options={[
+                    { value: 'model', label: t('settings.budget.breakdown.byModel') },
+                    { value: 'category', label: t('settings.budget.breakdown.byCategory') },
+                  ]}
+                  onChange={setBreakdownMode}
+                />
+                <SettingsSegment<BreakdownMetric>
+                  compact
+                  value={breakdownMetric}
+                  ariaLabel={t('settings.budget.chart.metricLabel')}
+                  options={[
+                    { value: 'tokens', label: t('settings.budget.chart.metricTokens') },
+                    { value: 'cost', label: t('settings.budget.chart.metricCost') },
+                    { value: 'calls', label: t('settings.budget.chart.metricCalls') },
+                  ]}
+                  onChange={setBreakdownMetric}
+                />
+              </div>
             }
           >
-            {usage?.totals && (
-              <div className={opsCss.metricGrid}>
-                <div className={opsCss.metricCell}>
-                  <span className={opsCss.metricLabel}>{t('settings.budget.summary.cost')}</span>
-                  <span className={opsCss.metricValue} data-testid="settings-budget-total-cost">
-                    {formatUsd(usage.totals.estimatedCostUsd)}
-                  </span>
-                </div>
-                <div className={opsCss.metricCell}>
-                  <span className={opsCss.metricLabel}>{t('settings.budget.summary.calls')}</span>
-                  <span className={opsCss.metricValue}>{formatInt(usage.totals.callCount)}</span>
-                </div>
-                <div className={opsCss.metricCell}>
-                  <span className={opsCss.metricLabel}>{t('settings.budget.summary.input')}</span>
-                  <span className={opsCss.metricValue}>
-                    {formatInt(usage.totals.uncachedInputTokens)}
-                  </span>
-                </div>
-                <div className={opsCss.metricCell}>
-                  <span className={opsCss.metricLabel}>
-                    {t('settings.budget.summary.cacheRead')}
-                  </span>
-                  <span className={opsCss.metricValue}>
-                    {formatInt(usage.totals.cacheReadTokens)}
-                  </span>
-                </div>
-                <div className={opsCss.metricCell}>
-                  <span className={opsCss.metricLabel}>{t('settings.budget.summary.output')}</span>
-                  <span className={opsCss.metricValue}>{formatInt(usage.totals.outputTokens)}</span>
-                </div>
-                <div className={opsCss.metricCell}>
-                  <span className={opsCss.metricLabel}>
-                    {t('settings.budget.summary.reasoning')}
-                  </span>
-                  <span className={opsCss.metricValue}>
-                    {formatInt(usage.totals.reasoningTokens)}
-                  </span>
-                </div>
-              </div>
-            )}
-
             {breakdownRows.length === 0 ? (
-              <SettingsEmptyState message={t('settings.budget.breakdown.empty')} />
+              <SettingsEmptyState
+                message={
+                  breakdownMode === 'model'
+                    ? t('settings.budget.breakdown.emptyModel')
+                    : t('settings.budget.breakdown.emptyCategory')
+                }
+              />
             ) : (
-              <div className={opsCss.tableWrap}>
-                <table className={opsCss.table} data-testid="settings-budget-breakdown-table">
-                  <thead>
-                    <tr>
-                      <th>
-                        {breakdownTab === 'category'
-                          ? t('settings.budget.records.colCategory')
-                          : t('settings.budget.records.colModel')}
-                      </th>
-                      <th className={opsCss.numCol}>{t('settings.budget.summary.calls')}</th>
-                      <th className={opsCss.numCol}>{t('settings.budget.summary.input')}</th>
-                      <th className={opsCss.numCol}>{t('settings.budget.summary.cacheRead')}</th>
-                      <th className={opsCss.numCol}>{t('settings.budget.breakdown.cacheWrite')}</th>
-                      <th className={opsCss.numCol}>{t('settings.budget.summary.output')}</th>
-                      <th className={opsCss.numCol}>{t('settings.budget.records.colCost')}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {breakdownRows.map(({ key, bucket }) => (
-                      <tr key={key}>
-                        <td
-                          className={breakdownTab === 'category' ? undefined : opsCss.monoCell}
-                          title={key}
-                        >
-                          {breakdownTab === 'category' ? formatUsageCategoryLabel(key, t) : key}
-                        </td>
-                        <td className={opsCss.numCol}>{formatInt(bucket.callCount)}</td>
-                        <td className={opsCss.numCol}>{formatInt(bucket.uncachedInputTokens)}</td>
-                        <td className={opsCss.numCol}>{formatInt(bucket.cacheReadTokens)}</td>
-                        <td className={opsCss.numCol}>{formatInt(bucket.cacheWriteTokens)}</td>
-                        <td className={opsCss.numCol}>
-                          {bucket.reasoningTokens > 0
-                            ? `${formatInt(bucket.outputTokens)} (+${formatInt(bucket.reasoningTokens)})`
-                            : formatInt(bucket.outputTokens)}
-                        </td>
-                        <td className={opsCss.numCol}>{formatUsd(bucket.estimatedCostUsd)}</td>
+              <>
+                <DailyBreakdownChart
+                  dailyActivity={dailyActivity}
+                  metric={breakdownMetric}
+                  breakdownBy={breakdownMode}
+                  seriesColorMap={seriesColorMap}
+                  formatCategoryLabel={cat => formatUsageCategoryLabel(cat, t)}
+                  locale={localeState.active}
+                  t={t}
+                  todayDate={usage?.todayDate}
+                />
+
+                <div className={opsCss.tableWrap}>
+                  <table
+                    className={`${opsCss.table} ${opsCss.compactTable}`}
+                    data-testid="settings-budget-breakdown-table"
+                  >
+                    <thead>
+                      <tr>
+                        <th>
+                          {breakdownMode === 'category'
+                            ? t('settings.budget.records.colCategory')
+                            : t('settings.budget.records.colModel')}
+                        </th>
+                        <th className={opsCss.numCol}>{t('settings.budget.breakdown.share')}</th>
+                        <th className={opsCss.numCol}>{t('settings.budget.summary.calls')}</th>
+                        <th className={opsCss.numCol}>{t('settings.budget.summary.input')}</th>
+                        <th className={opsCss.numCol}>{t('settings.budget.summary.cacheRead')}</th>
+                        <th className={opsCss.numCol}>{t('settings.budget.summary.output')}</th>
+                        <th className={opsCss.numCol}>{t('settings.budget.records.colCost')}</th>
                       </tr>
-                    ))}
+                    </thead>
+                  <tbody>
+                    {breakdownRows.map(({ key, bucket }) => {
+                      const metricVal =
+                        breakdownMetric === 'cost'
+                          ? bucket.estimatedCostUsd
+                          : breakdownMetric === 'calls'
+                            ? bucket.callCount
+                            : bucket.totalInputTokens +
+                              Math.max(bucket.outputTokens, bucket.reasoningTokens)
+                      const sharePct =
+                        totalMetricShareBase > 0
+                          ? Math.round((metricVal / totalMetricShareBase) * 100)
+                          : 0
+                      const color = seriesColorMap.get(key) ?? CHART_SERIES_OTHER
+
+                      const isQuota = isAccountQuotaKey(key, bucket)
+                      const isUnpriced = !isQuota && isUnpricedKey(bucket)
+                      const costNode = isQuota ? (
+                        <span className={opsCss.billingMuted}>
+                          {t('settings.budget.summary.accountQuota')}
+                        </span>
+                      ) : isUnpriced ? (
+                        <span className={opsCss.billingMuted}>
+                          {t('settings.budget.summary.unpriced')}
+                        </span>
+                      ) : (
+                        formatUsd(bucket.estimatedCostUsd)
+                      )
+
+                      return (
+                        <tr key={key}>
+                          <td
+                            className={breakdownMode === 'category' ? undefined : opsCss.monoCell}
+                            title={key}
+                          >
+                            <span className={opsCss.rowLabelWithDot}>
+                              <span
+                                className={opsCss.chartLegendDot}
+                                style={{ background: color }}
+                              />
+                              <span>
+                                {breakdownMode === 'category'
+                                  ? formatUsageCategoryLabel(key, t)
+                                  : key}
+                              </span>
+                            </span>
+                          </td>
+                          <td className={opsCss.numCol}>
+                            <span className={opsCss.shareCell}>
+                              <span className={opsCss.shareTrack}>
+                                <span
+                                  className={opsCss.shareFill}
+                                  style={{
+                                    width: `${sharePct}%`,
+                                    background: color ?? 'var(--apsis-warm)',
+                                  }}
+                                />
+                              </span>
+                              <span className={opsCss.shareText}>{`${sharePct}%`}</span>
+                            </span>
+                          </td>
+                          <td className={opsCss.numCol}>{formatInt(bucket.callCount)}</td>
+                          <td
+                            className={opsCss.numCol}
+                            title={formatInt(bucket.totalInputTokens)}
+                          >
+                            {formatCompactTokens(bucket.totalInputTokens)}
+                          </td>
+                          <td
+                            className={opsCss.numCol}
+                            title={formatInt(bucket.cacheReadTokens)}
+                          >
+                            {formatCompactTokens(bucket.cacheReadTokens)}
+                          </td>
+                          <td
+                            className={opsCss.numCol}
+                            title={
+                              bucket.reasoningTokens > 0
+                                ? `${formatInt(bucket.outputTokens)} (+${formatInt(bucket.reasoningTokens)})`
+                                : formatInt(bucket.outputTokens)
+                            }
+                          >
+                            {formatCompactTokens(bucket.outputTokens)}
+                          </td>
+                          <td className={opsCss.numCol}>{costNode}</td>
+                        </tr>
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>
+              </>
             )}
 
             <div className={opsCss.statusStrip}>
               <p className={opsCss.subtleNote}>{t('settings.budget.summary.costNote')}</p>
-              {usage?.totals && usage.totals.unpricedCallCount > 0 && (
-                <SettingsBadge tone="neutral">
-                  {t('settings.budget.summary.unpricedCalls', {
-                    count: usage.totals.unpricedCallCount,
-                  })}
-                </SettingsBadge>
-              )}
+              <div className={opsCss.inlineGroup}>
+                {overviewStats.accountQuotaCalls > 0 && (
+                  <SettingsBadge tone="neutral">
+                    {t('settings.budget.summary.accountQuotaCalls', {
+                      count: overviewStats.accountQuotaCalls,
+                    })}
+                  </SettingsBadge>
+                )}
+                {overviewStats.unpricedCalls > 0 && (
+                  <SettingsBadge tone="neutral">
+                    {t('settings.budget.summary.unpricedCalls', {
+                      count: overviewStats.unpricedCalls,
+                    })}
+                  </SettingsBadge>
+                )}
+              </div>
             </div>
           </SettingsCard>
 
-          {/* Recent Usage Records (Paginated) */}
+          {/* Card 3: Paginated usage records at the bottom */}
           <SettingsCard
             title={t('settings.budget.records.title')}
             data-testid="settings-budget-records"
@@ -568,8 +704,17 @@ export function BudgetLedgerSection({
 
             {state.recordsLoading && recordsPage.records.length === 0 ? (
               <SettingsEmptyState message={t('settings.common.loading')} />
-            ) : recordsPage.records.length === 0 ? (
-              <SettingsEmptyState message={t('settings.budget.records.empty')} />
+            ) : recordsPage.records.length === 0 || usageRecordCount === 0 ? (
+              <SettingsEmptyState
+                message={t('settings.budget.records.empty')}
+                action={
+                  recordsPage.offset > 0 && usageRecordCount > 0 ? (
+                    <SettingsButton size="sm" onClick={() => handleLoadPage(0)}>
+                      {t('settings.budget.records.prev')}
+                    </SettingsButton>
+                  ) : undefined
+                }
+              />
             ) : (
               <>
                 <div className={opsCss.tableWrap}>
@@ -586,7 +731,8 @@ export function BudgetLedgerSection({
                     </thead>
                     <tbody>
                       {recordsPage.records.map(rec => {
-                        const totalTok = rec.totalInputTokens + rec.outputTokens
+                        const totalTok =
+                          rec.totalInputTokens + Math.max(rec.outputTokens, rec.reasoningTokens)
                         const statusTone = rec.status === 'error' ? 'danger' : 'neutral'
                         const statusLabel =
                           rec.status === 'ok'
@@ -594,6 +740,25 @@ export function BudgetLedgerSection({
                             : rec.status === 'error'
                               ? t('settings.budget.records.statusError')
                               : t('settings.budget.records.statusAborted')
+                        const isQuotaRec =
+                          rec.billingKind === 'account_quota' ||
+                          (rec.provider === 'deepseek-account' && rec.estimatedCostUsd === null)
+                        const hasPositiveCost =
+                          rec.estimatedCostUsd !== null &&
+                          Number.isFinite(rec.estimatedCostUsd) &&
+                          rec.estimatedCostUsd > 0
+                        const costDisplay =
+                          isQuotaRec && !hasPositiveCost ? (
+                            <span className={opsCss.billingMuted}>
+                              {t('settings.budget.summary.accountQuota')}
+                            </span>
+                          ) : isQuotaRec && hasPositiveCost ? (
+                            <span title={t('settings.budget.summary.accountQuota')}>
+                              {formatUsd(rec.estimatedCostUsd)}
+                            </span>
+                          ) : (
+                            formatUsd(rec.estimatedCostUsd)
+                          )
                         return (
                           <tr key={rec.id}>
                             <td className={opsCss.monoCell}>{formatRecordTime(rec.timestamp)}</td>
@@ -602,7 +767,7 @@ export function BudgetLedgerSection({
                             </td>
                             <td className={opsCss.monoCell}>{`${rec.provider}/${rec.model}`}</td>
                             <td className={opsCss.numCol}>{formatInt(totalTok)}</td>
-                            <td className={opsCss.numCol}>{formatUsd(rec.estimatedCostUsd)}</td>
+                            <td className={opsCss.numCol}>{costDisplay}</td>
                             <td>
                               <SettingsBadge tone={statusTone}>{statusLabel}</SettingsBadge>
                             </td>
@@ -627,10 +792,7 @@ export function BudgetLedgerSection({
                       disabled={!canPrev}
                       data-testid="settings-budget-records-prev"
                       onClick={() =>
-                        void adapter.budget.loadUsageRecords(
-                          Math.max(0, recordsPage.offset - recordsPage.limit),
-                          recordsPage.limit,
-                        )
+                        handleLoadPage(Math.max(0, recordsPage.offset - recordsPage.limit))
                       }
                     >
                       {t('settings.budget.records.prev')}
@@ -640,10 +802,7 @@ export function BudgetLedgerSection({
                       disabled={!canNext}
                       data-testid="settings-budget-records-next"
                       onClick={() =>
-                        void adapter.budget.loadUsageRecords(
-                          recordsPage.offset + recordsPage.limit,
-                          recordsPage.limit,
-                        )
+                        handleLoadPage(recordsPage.offset + recordsPage.limit)
                       }
                     >
                       {t('settings.budget.records.next')}
@@ -652,162 +811,6 @@ export function BudgetLedgerSection({
                 </div>
               </>
             )}
-          </SettingsCard>
-
-          {/* Background Queue Status Card */}
-          <SettingsCard
-            title={t('settings.budget.scheduler.title')}
-            data-testid="settings-budget-scheduler"
-            actions={
-              <SettingsBadge tone={schedulerBadge.tone} dot>
-                {schedulerBadge.label}
-              </SettingsBadge>
-            }
-          >
-            <div className={opsCss.statusStrip}>
-              <div className={opsCss.inlineGroup}>
-                <SettingsBadge>
-                  {t('settings.budget.scheduler.running', {
-                    count: scheduler?.runningTasks.length ?? 0,
-                  })}
-                </SettingsBadge>
-                <SettingsBadge>
-                  {t('settings.budget.scheduler.queued', {
-                    count: scheduler?.queuedTasks.length ?? 0,
-                  })}
-                </SettingsBadge>
-                <SettingsBadge>
-                  {t('settings.budget.scheduler.recent', {
-                    count: scheduler?.recentFinishedTasks?.length ?? 0,
-                  })}
-                </SettingsBadge>
-              </div>
-              {scheduler?.stats && (
-                <span className={opsCss.metaMuted}>
-                  {t('settings.budget.scheduler.statsSummary', {
-                    completed: scheduler.stats.completedCount,
-                    preempted: scheduler.stats.preemptedCount,
-                    failed: scheduler.stats.failedCount,
-                  })}
-                </span>
-              )}
-            </div>
-
-            {(scheduler?.runningTasks.length ?? 0) === 0 &&
-            (scheduler?.queuedTasks.length ?? 0) === 0 &&
-            (scheduler?.recentFinishedTasks?.length ?? 0) === 0 ? (
-              <SettingsEmptyState message={t('settings.budget.scheduler.emptyQueue')} />
-            ) : (
-              <ul className={opsCss.taskList}>
-                {(scheduler?.runningTasks ?? []).map(task => {
-                  const titleText = formatBackgroundTaskLabel(task, t)
-                  const subText = formatUsageCategoryLabel(task.kind, t)
-                  return (
-                    <li key={task.id} className={opsCss.taskItem}>
-                      <div className={opsCss.taskMeta}>
-                        <span className={opsCss.taskTitle}>{titleText}</span>
-                        {subText !== titleText && (
-                          <span className={opsCss.taskSub} title={task.kind}>
-                            {subText}
-                          </span>
-                        )}
-                      </div>
-                      <SettingsBadge tone="neutral" dot>
-                        {t('chat.process.status.running')}
-                      </SettingsBadge>
-                    </li>
-                  )
-                })}
-                {(scheduler?.queuedTasks ?? []).map(task => {
-                  const titleText = formatBackgroundTaskLabel(task, t)
-                  const subText = formatUsageCategoryLabel(task.kind, t)
-                  return (
-                    <li key={task.id} className={opsCss.taskItem}>
-                      <div className={opsCss.taskMeta}>
-                        <span className={opsCss.taskTitle}>{titleText}</span>
-                        {subText !== titleText && (
-                          <span className={opsCss.taskSub} title={task.kind}>
-                            {subText}
-                          </span>
-                        )}
-                      </div>
-                      <SettingsBadge>{t('settings.plugins.list.phase.pending')}</SettingsBadge>
-                    </li>
-                  )
-                })}
-                {(scheduler?.recentFinishedTasks ?? []).slice(0, 5).map(task => {
-                  const titleText = formatBackgroundTaskLabel(task, t)
-                  const subText = formatUsageCategoryLabel(task.kind, t)
-                  return (
-                    <li key={task.id} className={opsCss.taskItem}>
-                      <div className={opsCss.taskMeta}>
-                        <span className={opsCss.taskTitle}>{titleText}</span>
-                        {subText !== titleText && (
-                          <span className={opsCss.taskSub} title={task.kind}>
-                            {subText}
-                          </span>
-                        )}
-                      </div>
-                      <SettingsBadge
-                        tone={task.status === 'failed' ? 'danger' : 'neutral'}
-                      >
-                        {task.status === 'completed'
-                          ? t('settings.budget.records.statusOk')
-                          : task.status === 'failed'
-                            ? t('settings.budget.records.statusError')
-                            : t('settings.budget.records.statusAborted')}
-                      </SettingsBadge>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-
-            <SettingsDisclosure label={t('settings.common.advancedToggle')}>
-              <div className={settingsControlsCss.fieldGrid}>
-                <div className={settingsControlsCss.fieldCell}>
-                  <label className={settingsControlsCss.fieldCellLabel} htmlFor={cooldownId}>
-                    {t('settings.budget.scheduler.yieldCooldownMs')}
-                  </label>
-                  <SettingsInput
-                    id={cooldownId}
-                    type="number"
-                    min={0}
-                    step={100}
-                    mono
-                    disabled={readOnly}
-                    value={cooldownDraft}
-                    onChange={e => setCooldownDraft(e.target.value)}
-                  />
-                </div>
-                <div className={settingsControlsCss.fieldCell}>
-                  <label className={settingsControlsCss.fieldCellLabel} htmlFor={maxConcurrentId}>
-                    {t('settings.budget.scheduler.maxConcurrent')}
-                  </label>
-                  <SettingsInput
-                    id={maxConcurrentId}
-                    type="number"
-                    min={1}
-                    max={8}
-                    mono
-                    disabled={readOnly}
-                    value={maxConcurrentDraft}
-                    onChange={e => setMaxConcurrentDraft(e.target.value)}
-                  />
-                </div>
-              </div>
-              <div className={opsCss.inlineGroup}>
-                <SettingsButton
-                  size="sm"
-                  disabled={readOnly || savingField === 'scheduler'}
-                  onClick={handleSaveScheduler}
-                >
-                  {savingField === 'scheduler'
-                    ? t('settings.common.saving')
-                    : t('settings.common.save')}
-                </SettingsButton>
-              </div>
-            </SettingsDisclosure>
           </SettingsCard>
         </>
       )}

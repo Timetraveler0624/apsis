@@ -640,9 +640,9 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
     expect(snap.todayForegroundTokens).toBe(2700 + 600)
     expect(snap.byBudgetClass.foreground.callCount).toBe(2)
 
-    // Verify per-search fees included: Gemini token cost ($0.00455) + $0.035; Claude token cost ($0.001) + 2*$0.01
+    // Verify per-search fees included: Gemini 3 Flash token cost ($0.00560 at 2026-12 verified rate) + $0.035; Claude token cost ($0.001) + 2*$0.01
     const bucket = snap.byCategory[WEB_GROUNDING_LEDGER_CATEGORY]
-    expect(bucket?.estimatedCostUsd).toBeCloseTo(0.00455 + 0.035 + 0.001 + 0.02, 6)
+    expect(bucket?.estimatedCostUsd).toBeCloseTo(0.0056 + 0.035 + 0.001 + 0.02, 6)
 
     // Exceed foreground cap (4000): next grounding search fails with WEB_BUDGET_EXCEEDED
     await ctx.apsisWebProviders.testSearch({ providerId: 'gemini-grounding', query: 'q3' })

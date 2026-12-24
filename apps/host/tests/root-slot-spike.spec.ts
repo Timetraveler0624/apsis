@@ -20,8 +20,6 @@ interface ChromiumProbeResult {
   readonly mainChildCount: number
   readonly sidebarChildCount: number
   readonly hasComposerInput: boolean
-  readonly hasSpotlightStyle: boolean
-  readonly spotlightDialogOpened: boolean
   readonly bodyDarkThemeAttr: boolean
   readonly resolvedDswBgBase: string
   readonly consoleErrors: readonly string[]
@@ -91,7 +89,6 @@ app.whenReady().then(async () => {
         const mainSlot = document.querySelector('[data-apsis-slot="main"]');
         const sidebarSlot = document.querySelector('[data-apsis-slot="sidebar"]');
         const composerInput = document.querySelector('textarea, [contenteditable="true"]');
-        const spotlightStyle = document.getElementById('dsh-spotlight-css');
 
         // Resolve computed color of --dsw-alias-bg-base via an offscreen probe element
         let resolvedDswBgBase = '';
@@ -113,7 +110,6 @@ app.whenReady().then(async () => {
           mainChildCount: mainSlot ? mainSlot.children.length : 0,
           sidebarChildCount: sidebarSlot ? sidebarSlot.children.length : 0,
           hasComposerInput: Boolean(composerInput),
-          hasSpotlightStyle: Boolean(spotlightStyle),
           bodyDarkThemeAttr: document.body.hasAttribute('data-ds-dark-theme'),
           resolvedDswBgBase,
         };
@@ -125,7 +121,6 @@ app.whenReady().then(async () => {
         probe.hasBottomSlot &&
         probe.mainChildCount > 0 &&
         probe.hasComposerInput &&
-        probe.hasSpotlightStyle &&
         probe.resolvedDswBgBase === 'rgb(46, 52, 64)'
       ) {
         break;
@@ -135,7 +130,6 @@ app.whenReady().then(async () => {
 
     // 1. Dismiss DSH first-run onboarding modals (preview disclaimer -> API key onboarding) if shown
     // 2. Toggle left sidebar via Ctrl+B -> verify shell.leading mounts, then restore
-    // 3. Open dsh-spotlight dialog -> verify community plugin renders inside shell.overlay
     const interactiveCheck = await win.webContents.executeJavaScript(\`(async () => {
       const dismissRe = /^(?:继续|Continue|稍后配置|Configure later|跳过|Skip|关闭|Close)$/i;
       const dismissDeadline = Date.now() + 5000;
@@ -161,20 +155,8 @@ app.whenReady().then(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, bubbles: true, cancelable: true }));
       await new Promise(r => setTimeout(r, 120));
 
-      window.dispatchEvent(new CustomEvent('dsh:spotlight:open'));
-      let spotlightDialogOpened = false;
-      const spotDeadline = Date.now() + 3000;
-      while (Date.now() < spotDeadline) {
-        if (document.querySelector('.dsh-spotlight-dialog, .dsh-spotlight-overlay')) {
-          spotlightDialogOpened = true;
-          break;
-        }
-        await new Promise(r => setTimeout(r, 100));
-      }
-
       return {
         hasLeadingSlotAfterCollapse: hasLeading,
-        spotlightDialogOpened,
         pageErrors: Array.isArray(window.__apsisPageErrors) ? window.__apsisPageErrors : [],
       };
     })()\`);
@@ -238,9 +220,9 @@ app.whenReady().then(async () => {
   }
 }
 
-describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)', () => {
+describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell)', () => {
   it(
-    'loads @apsis-ai/ui-shell by default via __ModuleLoader__, mounts all shell slots & Nord --dsw-alias-bg-base, renders native composer and dsh-spotlight with zero errors',
+    'loads @apsis-ai/ui-shell by default via __ModuleLoader__, mounts all shell slots & Nord --dsw-alias-bg-base, and renders native composer with zero errors',
     async () => {
       const host = await bootApsisHost({
         mode: 'clean',
@@ -264,8 +246,6 @@ describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)
         expect(result.hasComposerInput).toBe(true)
         expect(result.bodyDarkThemeAttr).toBe(true)
         expect(result.resolvedDswBgBase).toBe('rgb(46, 52, 64)')
-        expect(result.hasSpotlightStyle).toBe(true)
-        expect(result.spotlightDialogOpened).toBe(true)
         expect(result.consoleErrors).toEqual([])
         expect(result.pageErrors).toEqual([])
       } finally {

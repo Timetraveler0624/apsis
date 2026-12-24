@@ -622,26 +622,29 @@ main().catch((err) => { console.error(err); process.exit(1); });
       await waitStable(page, 280)
       await snap('05b_settings_switches_memory_defaults.png')
 
-      // Shot 06: Plugins & Advanced compact 2-col grid + filter pills + collapsed built-ins + lower cards visible
-      await page.locator('[data-apsis-settings-nav-item="plugins"]').first().click()
-      await page.waitForSelector('[data-apsis-settings-section="plugins"]', { timeout: 12_000 })
+      // Shot 06: System section (merged Auto-LSP, Plugins card + collapsed runtime modules, Interface mode & Diagnostics)
+      await page.locator('[data-apsis-settings-nav-item="system"]').first().click()
+      await page.waitForSelector('[data-apsis-settings-section="system"]', { timeout: 12_000 })
       await waitStable(page, 320)
+      const modulesToggle = page.locator('[data-testid="settings-system-modules-disclosure"]')
+      if (await modulesToggle.isVisible().catch(() => false)) {
+        await modulesToggle.click()
+        await waitStable(page, 400)
+      }
 
       const pluginsPolishAudit = await page.evaluate(() => {
         const filter = document.querySelector('[data-testid="settings-plugins-filter"]')
         const disclosure = document.querySelector('[data-testid="settings-plugins-builtin-disclosure"]')
-        const hostPrefs = document.querySelector('[data-testid="settings-host-prefs"]')
-        const hostPrefsRect = hostPrefs?.getBoundingClientRect()
-        const switches = [...document.querySelectorAll('[data-apsis-settings-section="plugins"] [role="switch"]')]
+        const escapeCard = document.querySelector('[data-testid="settings-escape-hatches"]')
+        const escapeRect = escapeCard?.getBoundingClientRect()
+        const switches = [...document.querySelectorAll('[data-apsis-settings-section="system"] [role="switch"]')]
         const checkedCount = switches.filter(el => el.getAttribute('aria-checked') === 'true').length
         const uncheckedCount = switches.filter(el => el.getAttribute('aria-checked') === 'false').length
         return {
           hasPluginsFilter: Boolean(filter),
           builtinDisclosurePresent: Boolean(disclosure),
           builtinDisclosureExpanded: disclosure?.getAttribute('aria-expanded') ?? null,
-          lowerHostPrefsVisibleInViewport: Boolean(
-            hostPrefsRect && hostPrefsRect.top < window.innerHeight && hostPrefsRect.height > 0,
-          ),
+          lowerEscapeCardPresent: Boolean(escapeRect && escapeRect.height > 0),
           switchCount: switches.length,
           checkedSwitchCount: checkedCount,
           uncheckedSwitchCount: uncheckedCount,
@@ -1178,7 +1181,7 @@ async function main() {
   }
 
   const sp = liveHost.assertions.settingsPlugins
-  if (!sp?.hasPluginsFilter || !sp?.builtinDisclosurePresent || !sp?.lowerHostPrefsVisibleInViewport) {
+  if (!sp?.hasPluginsFilter || !sp?.builtinDisclosurePresent || !sp?.lowerEscapeCardPresent) {
     failures.push(`Settings plugins compact polish audit failed: ${JSON.stringify(sp)}`)
   }
 

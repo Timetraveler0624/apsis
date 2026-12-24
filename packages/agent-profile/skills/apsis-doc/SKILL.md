@@ -11,8 +11,9 @@ Everything in this skill — including the YAML AST helper script `scripts/apsis
 
 ## Golden Safety Rules for Conversational Customization
 
-1. **Inspect Live Runtime First**:
+1. **Inspect Live Runtime First (Match Active Session Mode)**:
    - In `apsis-creator` (Creator Mode), call `cordis_inspect_list` and `cordis_inspect_query` to inspect exact mounted services (`apsisCoreInfra`, `apsisMemory`, `apsisAgentProfile`, `apsisWebProviders`, `apsisGroupChat`, `ApsisLspAuto`, `mcpManager`, `agentPresets`, `web`, `tools`), Config schemas, and active preset rows instead of guessing or scanning `node_modules`.
+   - In `apsis-task` (Task Mode), `tool-cordis` is omitted: verify static profile overrides with `scripts/apsis-config-helper.mjs`, check live status cards in **Settings → System** (Auto LSP) or **Settings → MCP Servers** (or **Workshop → Automations** for background triggers), and confirm end-to-end availability with a lightweight real tool call (`mcp list` alone reflects static config only).
 2. **Choose the Right Mutation Mechanism (Custom Bundles vs. Managed Profile Settings vs. Native UI Settings)**:
    - **Never raw-edit core `@apsis-ai/bundle-app` files or naively overwrite `$DSH_HOME/profiles/apsis/cordis.patch.yml`**. In Cordis YAML patches, `- id: <rowId>` replaces that row's **entire** `config` object (never a partial merge), and naive overwrites destroy comments, sibling rows, and `!!js` expressions.
    - **Custom mode presets & local plugins**: author as isolated local bundles inside `$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/` and install/enable them via `plugin_manager` (`action: install_bundle`). See `references/custom-presets-and-bundles.md`.

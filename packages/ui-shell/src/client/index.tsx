@@ -77,6 +77,8 @@ import {
   type AtlasMoonItem,
 } from './atlas/index.js'
 import {
+  APSIS_WORKSHOP_AUTOMATION_PANEL_ID,
+  normalizeWorkshopPanelId,
   createApsisDraftStore,
   createApsisWorkspacePickerSlot,
   createPartnerActionsBridge,
@@ -89,6 +91,8 @@ import {
   type SessionActionsBridge,
   type WorkspaceActionsBridge,
 } from './navigation/index.js'
+import { createPanelDeepLink, createSettingsPanelOpener, type AutomationDeepLinkTarget } from './navigation/panel-deep-link.js'
+import { ApsisAutomationPage } from './automation/index.js'
 import { isSharedGroupSessionId } from './navigation/session-model.js'
 import {
   ApsisEmbeddedConversation,
@@ -121,13 +125,11 @@ import {
   type ApsisAppearanceStore,
   type ApsisThemeMirrorLike,
   type LiveSettingsContextLike,
-  type SettingsDeepLinkEnvelope,
   type SettingsDeepLinkTarget,
 } from './settings/index.js'
 import {
   ApsisMemoryPage,
   createLiveMemoryPageAdapter,
-  type MemoryPageDeepLinkEnvelope,
   type MemoryPageDeepLinkTarget,
 } from './memory-page/index.js'
 import {
@@ -138,7 +140,6 @@ import {
   isLoungePanelId,
   type LoungeAdapter,
   type LoungeCodeBlockRenderContext,
-  type LoungeDeepLinkEnvelope,
   type LoungeDeepLinkTarget,
   type LoungeRightbarBridge,
 } from './lounge/index.js'
@@ -659,9 +660,10 @@ function ConnectedApsisShellBody({
     }
   }, [layoutStore])
 
-  const activePanelId = rootProps.usePanelInfo
+  const rawActivePanelId = rootProps.usePanelInfo
     ? rootProps.usePanelInfo(info => info.activePanelId)
     : layoutState.panelInfo.activePanelId
+  const activePanelId = normalizeWorkshopPanelId(rawActivePanelId)
   const isLoungeActive = isLoungePanelId(activePanelId)
 
   const loungeRightbarState = useSyncExternalStore(
@@ -1525,129 +1527,19 @@ export function apply(ctx: ClientContextLike): void {
       layoutStore.retainMainPanels(keys)
     }
 
-    let memoryDeepLinkCurrent: MemoryPageDeepLinkEnvelope | null = null
-    let memoryDeepLinkSeq = 0
+    const memoryDeepLink = createPanelDeepLink<MemoryPageDeepLinkTarget>()
+    const loungeDeepLink = createPanelDeepLink<LoungeDeepLinkTarget>()
+    const settingsDeepLink = createPanelDeepLink<SettingsDeepLinkTarget>()
+    const automationDeepLink = createPanelDeepLink<AutomationDeepLinkTarget>()
     let selectingMemoryViaDeepLink = false
-    const memoryDeepLinkListeners = new Set<() => void>()
-    const notifyMemoryDeepLink = (): void => {
-      for (const listener of [...memoryDeepLinkListeners]) {
-        listener()
-      }
-    }
-    const memoryDeepLink = {
-      observable: {
-        getSnapshot: () => memoryDeepLinkCurrent,
-        subscribe(listener: () => void) {
-          memoryDeepLinkListeners.add(listener)
-          return () => {
-            memoryDeepLinkListeners.delete(listener)
-          }
-        },
-      } satisfies HostObservable<MemoryPageDeepLinkEnvelope | null>,
-      push(target: MemoryPageDeepLinkTarget): void {
-        memoryDeepLinkSeq += 1
-        memoryDeepLinkCurrent = { target, seq: memoryDeepLinkSeq }
-        notifyMemoryDeepLink()
-      },
-      consume(seq: number): void {
-        if (memoryDeepLinkCurrent?.seq !== seq) return
-        memoryDeepLinkCurrent = null
-        notifyMemoryDeepLink()
-      },
-      clearPending(): void {
-        if (memoryDeepLinkCurrent === null) return
-        memoryDeepLinkCurrent = null
-        notifyMemoryDeepLink()
-      },
-      clear(): void {
-        memoryDeepLinkCurrent = null
-        memoryDeepLinkListeners.clear()
-      },
-    }
-
-    let loungeDeepLinkCurrent: LoungeDeepLinkEnvelope | null = null
-    let loungeDeepLinkSeq = 0
     let selectingLoungeViaDeepLink = false
-    const loungeDeepLinkListeners = new Set<() => void>()
-    const notifyLoungeDeepLink = (): void => {
-      for (const listener of [...loungeDeepLinkListeners]) {
-        listener()
-      }
-    }
-    const loungeDeepLink = {
-      observable: {
-        getSnapshot: () => loungeDeepLinkCurrent,
-        subscribe(listener: () => void) {
-          loungeDeepLinkListeners.add(listener)
-          return () => {
-            loungeDeepLinkListeners.delete(listener)
-          }
-        },
-      } satisfies HostObservable<LoungeDeepLinkEnvelope | null>,
-      push(target: LoungeDeepLinkTarget): void {
-        loungeDeepLinkSeq += 1
-        loungeDeepLinkCurrent = { target, seq: loungeDeepLinkSeq }
-        notifyLoungeDeepLink()
-      },
-      consume(seq: number): void {
-        if (loungeDeepLinkCurrent?.seq !== seq) return
-        loungeDeepLinkCurrent = null
-        notifyLoungeDeepLink()
-      },
-      clearPending(): void {
-        if (loungeDeepLinkCurrent === null) return
-        loungeDeepLinkCurrent = null
-        notifyLoungeDeepLink()
-      },
-      clear(): void {
-        loungeDeepLinkCurrent = null
-        loungeDeepLinkListeners.clear()
-      },
-    }
-
-    let settingsDeepLinkCurrent: SettingsDeepLinkEnvelope | null = null
-    let settingsDeepLinkSeq = 0
     let selectingSettingsViaDeepLink = false
-    const settingsDeepLinkListeners = new Set<() => void>()
-    const notifySettingsDeepLink = (): void => {
-      for (const listener of [...settingsDeepLinkListeners]) {
-        listener()
-      }
-    }
-    const settingsDeepLink = {
-      observable: {
-        getSnapshot: () => settingsDeepLinkCurrent,
-        subscribe(listener: () => void) {
-          settingsDeepLinkListeners.add(listener)
-          return () => {
-            settingsDeepLinkListeners.delete(listener)
-          }
-        },
-      } satisfies HostObservable<SettingsDeepLinkEnvelope | null>,
-      push(target: SettingsDeepLinkTarget): void {
-        settingsDeepLinkSeq += 1
-        settingsDeepLinkCurrent = { target, seq: settingsDeepLinkSeq }
-        notifySettingsDeepLink()
-      },
-      consume(seq: number): void {
-        if (settingsDeepLinkCurrent?.seq !== seq) return
-        settingsDeepLinkCurrent = null
-        notifySettingsDeepLink()
-      },
-      clearPending(): void {
-        if (settingsDeepLinkCurrent === null) return
-        settingsDeepLinkCurrent = null
-        notifySettingsDeepLink()
-      },
-      clear(): void {
-        settingsDeepLinkCurrent = null
-        settingsDeepLinkListeners.clear()
-      },
-    }
+    let selectingAutomationViaDeepLink = false
 
     const layout: ApsisLayoutService = {
       panelInfo: layoutStore.panelInfo,
-      selectPanel(panelId: string | null) {
+      selectPanel(requestedId: string | null) {
+        const panelId = normalizeWorkshopPanelId(requestedId)
         if (panelId !== null) {
           const exists = ctx.slots.entries('main').some(entry => entry.options.key === panelId)
           if (!exists) {
@@ -1672,6 +1564,7 @@ export function apply(ctx: ClientContextLike): void {
         ) {
           settingsDeepLink.clearPending()
         }
+        if (!selectingAutomationViaDeepLink) automationDeepLink.clearPending()
         navAbort.abort()
         layoutStore.selectPanel(panelId)
       },
@@ -1796,7 +1689,9 @@ export function apply(ctx: ClientContextLike): void {
     const openClassicSettings = (): void => {
       resolveClassicSettingsOpener()?.()
     }
-    const resolveWorkshopPanelKey = (panelId: string): string | undefined => {
+    const resolveWorkshopPanelKey = (requestedId: string): string | undefined => {
+      const panelId = normalizeWorkshopPanelId(requestedId)
+      if (!panelId) return undefined
       try {
         const entries = ctx.slots.entries('main')
         const normalized = panelId.trim().toLowerCase()
@@ -1883,7 +1778,18 @@ export function apply(ctx: ClientContextLike): void {
     const openLoungeCreate = (): void => {
       openLoungePagePanel({ mode: 'create' })
     }
-    const openSettingsPanel = (target?: SettingsDeepLinkTarget): boolean => {
+    const openAutomationPanel = (target?: AutomationDeepLinkTarget): boolean => {
+      if (!canOpenWorkshopPanel(APSIS_WORKSHOP_AUTOMATION_PANEL_ID)) return false
+      selectingAutomationViaDeepLink = true
+      try {
+        if (target) automationDeepLink.push(target)
+        else automationDeepLink.clearPending()
+        return openWorkshopPanel(APSIS_WORKSHOP_AUTOMATION_PANEL_ID)
+      } finally {
+        selectingAutomationViaDeepLink = false
+      }
+    }
+    const openSettingsPanel = createSettingsPanelOpener(openAutomationPanel, target => {
       const settingsPanelKey = ctx.slots
         .entries('main')
         .map(entry => entry.options.key)
@@ -1903,7 +1809,7 @@ export function apply(ctx: ClientContextLike): void {
         selectingSettingsViaDeepLink = false
       }
       return true
-    }
+    })
     const openHomeSession = (sessionId: string): void | Promise<void> => {
       const trimmed = sessionId.trim()
       if (!trimmed) return
@@ -1976,9 +1882,7 @@ export function apply(ctx: ClientContextLike): void {
     })
     const liveMemoryPageAdapter = createLiveMemoryPageAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
-      openTriggersSettings: agentId => {
-        openSettingsPanel({ section: 'triggers', agentId })
-      },
+      openTriggersSettings: agentId => openAutomationPanel({ agentId }),
     })
     const liveLoungeAdapter = createLiveLoungeAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
@@ -2351,6 +2255,37 @@ export function apply(ctx: ClientContextLike): void {
         locale: APSIS_SHELL_LOCALE_NS,
       },
       ApsisSettingsMainPanel as (props: never) => ReactNode,
+    )
+
+    const ApsisAutomationMainPanel = (props: {
+      readonly t?: (key: string, params?: Record<string, unknown>) => string
+    }): ReactNode => {
+      const t = resolveT(props?.t)
+      return (
+        <SlotErrorBoundary
+          slotName="main"
+          pluginId="apsis-ui-shell"
+          onReload={() => supervisor.reloadSlot('main')}
+          t={t}
+        >
+          <ApsisAutomationPage
+            adapter={settingsAdapter.triggers}
+            openSession={sessionId => void openHomeSession(sessionId)}
+            deepLink={automationDeepLink.observable}
+            onConsumeDeepLink={automationDeepLink.consume}
+            onStartSessionInHome={startHomeSessionWithPrompt}
+            t={t}
+          />
+        </SlotErrorBoundary>
+      )
+    }
+    const disposeAutomationPanel = ctx.slots.register(
+      {
+        name: 'main',
+        key: APSIS_WORKSHOP_AUTOMATION_PANEL_ID,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisAutomationMainPanel as (props: never) => ReactNode,
     )
 
     // Register full-viewport `'apsis-memory'` panel inside DSH `'main'` slot
@@ -2826,6 +2761,7 @@ export function apply(ctx: ClientContextLike): void {
       disposeLoungePanel()
       disposeMainSub()
       disposeMemoryPanel()
+      disposeAutomationPanel()
       disposeSettingsPanel()
       disposeEntryError()
       crashStore.clearAll()
@@ -2854,6 +2790,7 @@ export function apply(ctx: ClientContextLike): void {
       memoryDeepLink.clear()
       settingsAdapter.dispose()
       settingsDeepLink.clear()
+      automationDeepLink.clear()
       weatherClient.dispose()
       appearanceStore.dispose()
       partnerActionsBridge.dispose()

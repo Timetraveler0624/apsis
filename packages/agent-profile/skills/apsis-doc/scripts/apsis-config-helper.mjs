@@ -3356,7 +3356,14 @@ export function listMcpServers(options = {}) {
   const prof = readManagedFileSafely(paths.patchPath, 'patchPath', paths.userHomeDir, paths.platform)
   const home = loadHomePatchLayer(paths)
   if (!prof.exists && !home.exists) {
-    return sanitizeOutputValue({ ok: true, exists: false, path: paths.patchPath, servers: [] })
+    return sanitizeOutputValue({
+      ok: true,
+      exists: false,
+      scope: 'static-config',
+      note: 'Static cordis.patch.yml snapshot only; verify live connectivity in Settings -> MCP Servers or via a real tool call.',
+      path: paths.patchPath,
+      servers: [],
+    })
   }
   const layers = []
   if (prof.exists) {
@@ -3367,12 +3374,26 @@ export function listMcpServers(options = {}) {
   }
   const { found, config } = resolveEffectiveIdConfigFromLayers(layers, 'mcp-manager', MCP_MANAGER_PACKAGE)
   if (!found || !isPlainRecord(config) || !isPlainRecord(config.servers)) {
-    return sanitizeOutputValue({ ok: true, exists: prof.exists, path: paths.patchPath, servers: [] })
+    return sanitizeOutputValue({
+      ok: true,
+      exists: prof.exists,
+      scope: 'static-config',
+      note: 'Static cordis.patch.yml snapshot only; verify live connectivity in Settings -> MCP Servers or via a real tool call.',
+      path: paths.patchPath,
+      servers: [],
+    })
   }
   const servers = Object.keys(config.servers).map((name) =>
     formatMcpServerForOutput(name, config.servers[name]),
   )
-  return sanitizeOutputValue({ ok: true, exists: prof.exists, path: paths.patchPath, servers })
+  return sanitizeOutputValue({
+    ok: true,
+    exists: prof.exists,
+    scope: 'static-config',
+    note: 'Static cordis.patch.yml snapshot only; verify live connectivity in Settings -> MCP Servers or via a real tool call.',
+    path: paths.patchPath,
+    servers,
+  })
 }
 
 function resolveSingleMutableConfigRow(seq, runtimeRows, targetId, expectedPackageName) {
@@ -5233,7 +5254,7 @@ function usageText() {
     '',
     'Commands:',
     '  validate',
-    '  mcp list',
+    '  mcp list                    (static cordis.patch.yml config only; does not probe live runtime)',
     '  mcp upsert --name <name> [--transport <stdio|streamable-http>]',
     '             [--command <cmd>] [--arg <arg>...] [--env KEY=VAL...] [--cwd <dir>]',
     '             [--url <url>] [--header KEY=VAL...] [--enabled true|false]',

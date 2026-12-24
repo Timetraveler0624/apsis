@@ -142,9 +142,9 @@ Each group probes candidates in priority order and picks the **first** executabl
 
 ### Inspecting Live Detection vs. Static Configuration
 
-Distinguish between **live runtime detection status** and **static profile configuration**:
+Distinguish between **live runtime detection status** and **static profile configuration**, and match the inspection path to the active session mode:
 
-- **Live runtime detection** (in `apsis-creator` / Creator Mode): call `cordis_inspect_list` to confirm the optional read-only `ApsisLspAuto` host provider is mounted, then call `cordis_inspect_query`:
+- **In Creator Mode (`apsis-creator`) — Live Cordis Reflection**: `tool-cordis` is mounted. Call `cordis_inspect_list` to confirm the read-only `ApsisLspAuto` host provider is active, then call `cordis_inspect_query`:
 
 ```json
 {
@@ -157,7 +157,12 @@ Distinguish between **live runtime detection status** and **static profile confi
 
 Pass `"input": {}` for an immediate non-blocking snapshot, or `"input": { "wait": true }` to await completion of the initial PATH probe pass (`active`, `not-found`, `disabled`, `conflict`, `timeout`, `error`).
 
-- **Static profile overrides** (`$DSH_HOME/profiles/apsis/cordis.patch.yml`): run `node "$HELPER" --json lsp show`.
+- **In Task Mode (`apsis-task`) — No `tool-cordis` Mounted**: `cordis_inspect_*` tools are intentionally omitted from `apsis-task`. Verify Auto LSP in three direct steps instead:
+  1. **Static overrides**: run `node "$HELPER" --json lsp show` to inspect whether auto-detection or specific language groups are disabled in `cordis.patch.yml`.
+  2. **UI live status**: guide the user to check the read-only **Code Intelligence (Auto LSP)** status card under **Settings → System** (`设置 → 系统`), which polls `GET /api/apsis/lsp-auto/snapshot` live.
+  3. **End-to-end tool probe**: invoke the read-only `lsp` tool (e.g. `hover` or `goToDefinition` on a known symbol in the workspace) to confirm the target language server lazily spawns and responds.
+
+- **Static profile overrides (any mode)** (`$DSH_HOME/profiles/apsis/cordis.patch.yml`): run `node "$HELPER" --json lsp show`.
 
 ### Managing `apsis-lsp-auto` via `scripts/apsis-config-helper.mjs`
 

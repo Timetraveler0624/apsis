@@ -43,8 +43,10 @@ export {
 } from './ApsisWorkshopPageHeader.js'
 export {
   APSIS_OWN_PAGE_PANEL_IDS,
+  APSIS_WORKSHOP_AUTOMATION_PANEL_ID,
   isApsisOwnPagePanel,
   isWorkshopHostPanel,
+  normalizeWorkshopPanelId,
   readWorkshopPanels,
   resolveDefaultWorkshopPanelId,
   resolveWorkshopFallbackLabel,

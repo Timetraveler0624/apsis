@@ -87,22 +87,38 @@ Each key under `servers` is the server's local namespace (`serverName`). Its exp
 
 ---
 
-## 4. Remote OAuth 2.1 MCP Servers (`mcp-remote` Bridge)
+## 4. Remote OAuth 2.1 MCP Servers (`mcp-remote` Bridge & Native Migration Path)
 
 `dsh-mcp-client@0.2.2-rc.3` `streamable-http` transport sends **static headers only** — it does **not** yet implement a native OAuth 2.1 browser authorization flow, `needs-auth` status, or interactive token refresh.
 
 When connecting to a remote MCP endpoint that requires OAuth 2.1 browser login:
 
-1. Configure it as a **`stdio` server** backed by `mcp-remote`:
+1. Configure it as a **`stdio` server** backed by `mcp-remote` with a generous startup timeout (`--startup-timeout-ms 60000` is recommended because first-run `npx` cold start plus interactive browser sign-in frequently exceeds the default `30000` ms):
    - `command: npx`
    - `args: ['-y', 'mcp-remote', 'https://mcp.example.com/mcp']`
+   - `startupTimeoutMs: 60000`
    - (Alternatively, resolve a local `node` executable + pre-installed `mcp-remote` CLI entrypoint path to eliminate `npx` cold-start overhead.)
 2. On first connection, `mcp-remote` opens the browser for OAuth 2.1 authorization and stores refresh tokens under `~/.mcp-auth`, handling token refresh transparently across restarts.
-3. Use `scripts/apsis-config-helper.mjs mcp upsert-oauth-bridge` (example below) to write this entry cleanly.
+3. Use `scripts/apsis-config-helper.mjs mcp upsert-oauth-bridge --startup-timeout-ms 60000` (example below) to write this entry cleanly.
+4. **Future Native OAuth 2.1 Migration (v1.x)**: Once upstream `dsh-mcp-client` adds native OAuth 2.1 support on `streamable-http`, migrate in place by keeping the exact same `serverName` and running `mcp upsert --replace --transport streamable-http --url <https-url> ...` so every exposed tool keeps its `mcp__<serverName>__*` prefix without breaking existing prompts or workflows.
 
 ---
 
-## 5. `mcp-manager` vs. Static `dsh-mcp-client` Bundles
+## 5. Three-Step Live Online Verification (`mcp list` Is Static-Only)
+
+> **Important**: `node "$HELPER" --json mcp list` reads `$DSH_HOME/profiles/apsis/cordis.patch.yml` only. It proves a server is **statically configured**, **not** that the server process is running, authenticated, or exposing tools.
+
+Always verify a newly added or edited MCP server across three steps:
+
+1. **Static config & schema check**: run `node "$HELPER" --json validate` and `node "$HELPER" --json mcp list` to verify the YAML AST, transport fields, and `${credential:REF}` syntax.
+2. **Live runtime connection & probe check**:
+   - In **Settings → MCP Servers** (`设置 → MCP`), confirm the server card transitions to **`Connected`** (showing its discovered tool count rather than `waiting-credentials`, `reconnecting`, or `failed`), or click **Test / Probe** to run a live handshake.
+   - In `apsis-creator` (Creator Mode), you can also inspect live server states via `cordis_inspect_query` on `mcpManager`.
+3. **End-to-end tool call check**: start a fresh session (or refresh the tool catalog if the server just came online) and execute one lightweight read-only `mcp__<serverName>__*` tool call to verify real end-to-end availability.
+
+---
+
+## 6. `mcp-manager` vs. Static `dsh-mcp-client` Bundles
 
 | Mechanism | Visibility in Settings → MCP Servers | Hot-Reload | When to Choose |
 |---|---|---|---|
@@ -111,7 +127,7 @@ When connecting to a remote MCP endpoint that requires OAuth 2.1 browser login:
 
 ---
 
-## 6. Safe CLI Recipes (`scripts/apsis-config-helper.mjs`)
+## 7. Safe CLI Recipes (`scripts/apsis-config-helper.mjs`)
 
 Inside an Apsis session, `$DSH_HOME` is already set to the active isolated profile — **omit `--home`** in normal commands so you always target the running profile. Pass `--home <path>` **only** for intentional cross-profile administration outside an Apsis session (and never `~/.dsh`, which the helper refuses fail-closed).
 
@@ -125,7 +141,7 @@ Let `HELPER` be `<apsis-doc-skill-dir>/scripts/apsis-config-helper.mjs`:
 # 1. Validate existing cordis.patch.yml
 node "$HELPER" --json validate
 
-# 2. List currently configured MCP servers (raw non-template auth values & URL secrets are redacted)
+# 2. List statically configured MCP servers (static config only — does not probe live runtime status; secrets are redacted)
 node "$HELPER" --json mcp list
 
 # 3. Add/update a stdio MCP server with a credential reference (preserves sibling servers & comments)
@@ -145,10 +161,11 @@ node "$HELPER" --json mcp upsert \
   --url https://mcp.example.com/mcp \
   --header 'Authorization=Bearer ${credential:MY_REMOTE_MCP_TOKEN}'
 
-# 5. Add/update a remote OAuth 2.1 MCP server via mcp-remote bridge
+# 5. Add/update a remote OAuth 2.1 MCP server via mcp-remote bridge (60s startup budget for first browser sign-in)
 node "$HELPER" --json mcp upsert-oauth-bridge \
   --name my-oauth-mcp \
-  --url https://oauth-mcp.example.com/mcp
+  --url https://oauth-mcp.example.com/mcp \
+  --startup-timeout-ms 60000
 
 # 6. Remove a single server without touching siblings or unrelated rows
 node "$HELPER" --json mcp remove --name my-remote-mcp

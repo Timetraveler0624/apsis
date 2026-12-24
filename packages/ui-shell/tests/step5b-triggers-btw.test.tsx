@@ -40,19 +40,15 @@ import {
 } from '../src/client/memory-page/index.js'
 import {
   ApsisSessionDrawer,
+  ApsisWorkshopPageHeader,
   buildCharacterNavItems,
   filterSessions,
   resolveCharacterPresence,
   type NavigationSessionItem,
 } from '../src/client/navigation/index.js'
-import {
-  ApsisSettingsPage,
-  buildRulePatchFromForm,
-  createMockSettingsAdapter,
-  formStateFromRule,
-  type ApsisSettingsAdapter,
-  type SettingsDeepLinkEnvelope,
-} from '../src/client/settings/index.js'
+import { createMockSettingsAdapter } from '../src/client/settings/index.js'
+import { ApsisAutomationPage, buildRulePatchFromForm, formStateFromRule } from '../src/client/automation/index.js'
+import { createPanelDeepLink, createSettingsPanelOpener, type AutomationDeepLinkTarget } from '../src/client/navigation/panel-deep-link.js'
 import {
   APSIS_PRESENCE_LAST_ACTIVE_STORAGE_KEY,
   attachBrowserNotificationFallback,
@@ -241,6 +237,7 @@ function createInteractiveDom() {
         path.push(cur)
         cur = cur.parentNode
       }
+      if (this.ownerDocument && path.at(-1) === this.ownerDocument) path.push(this.ownerDocument.windowEvents)
       for (let i = path.length - 1; i >= 0; i -= 1) {
         const node = path[i]!
         event.currentTarget = node
@@ -336,6 +333,12 @@ function createInteractiveDom() {
       this.namespaceURI = ns
     }
 
+    contains(node: FakeNode | null): boolean {
+      for (let current = node; current; current = current.parentNode) {
+        if (current === this) return true
+      }
+      return false
+    }
     get id(): string {
       return this.attributes.get('id') ?? ''
     }
@@ -437,11 +440,13 @@ function createInteractiveDom() {
     }
     click(): void {
       if (this.disabled) return
+      if (this.type === 'checkbox') this._checked = !this._checked
       this.dispatchEvent(createFakeEvent('click', { bubbles: true, cancelable: true }))
     }
   }
 
   class FakeDocument extends FakeNode {
+    readonly windowEvents = new FakeNode(0, this)
     readonly documentElement: FakeElement
     readonly head: FakeElement
     readonly body: FakeElement
@@ -470,9 +475,10 @@ function createInteractiveDom() {
         HTMLSelectElement: FakeElement,
         HTMLTextAreaElement: FakeElement,
         HTMLIFrameElement: class HTMLIFrameElement {},
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        dispatchEvent: vi.fn(),
+        getSelection: () => ({ anchorNode: null, focusNode: null, rangeCount: 0 }),
+        addEventListener: vi.fn(this.windowEvents.addEventListener.bind(this.windowEvents)),
+        removeEventListener: vi.fn(this.windowEvents.removeEventListener.bind(this.windowEvents)),
+        dispatchEvent: vi.fn(this.windowEvents.dispatchEvent.bind(this.windowEvents)),
         matchMedia: () => ({
           matches: false,
           addEventListener: vi.fn(),
@@ -804,151 +810,633 @@ describe('Step 5B stores: HTTP+SSE triggers & /btw clients', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 2. Settings「定时与触发」Section + Partner Profile Deep Link
+// 2. Workshop automation + Partner Profile Deep Link
 // ---------------------------------------------------------------------------
 
-describe('Step 5B Triggers Settings & Partner Profile Linkage', () => {
-  it('supports deep-linking to Triggers filtered by partner, template creation, toggle, runNow, webhook reveal/rotate, delete, and openSession', async () => {
-    const openedSessions: string[] = []
-    const adapter: ApsisSettingsAdapter = createMockSettingsAdapter('default', {
-      openSession: sid => openedSessions.push(sid),
+describe('UX-7.10 Workshop automations', () => {
+  function makeTriggers() {
+    const settings = createMockSettingsAdapter('default')
+    activeDisposers.push(() => settings.dispose())
+    return settings.triggers
+  }
+
+  function controls(doc: ReturnType<typeof createInteractiveDom>['doc']) {
+    const field = (id: string) => {
+      const el = doc.querySelector(`[data-testid="automation-${id}"]`)
+      expect(el, id).not.toBeNull()
+      return el!
+    }
+    const click = async (id: string) => {
+      await act(async () => { field(id).click(); await flushMicrotasks() })
+    }
+    const rows = () => doc.querySelectorAll('[data-rule-id]').map(row => row.getAttribute('data-rule-id'))
+    const select = (id: string) => act(() => doc.querySelector(`[data-rule-id="${id}"]`)!.click())
+    const escape = (target = doc.activeElement ?? doc.body, isComposing = false) => {
+      const event = createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing })
+      act(() => { target.dispatchEvent(event) })
+      return event
+    }
+    return { field, click, rows, select, escape }
+  }
+
+  it('redirects legacy targets, consumes once, filters the live page by partner, and leaves other settings alone', async () => {
+    const adapter = makeTriggers()
+    const links = createPanelDeepLink<AutomationDeepLinkTarget>()
+    const openSettings = vi.fn(() => true)
+    const openAutomationPanel = vi.fn((target?: AutomationDeepLinkTarget) => {
+      links.push(target ?? {})
+      return true
     })
-    activeDisposers.push(() => adapter.dispose())
-
-    const deepLinkBox = createMutableStore<SettingsDeepLinkEnvelope | null>({
-      target: { section: 'triggers', agentId: 'default' },
-      seq: 1,
+    const openSettingsPanel = createSettingsPanelOpener(openAutomationPanel, openSettings)
+    expect(openSettingsPanel({ section: 'triggers', agentId: 'nova' })).toBe(true)
+    expect(openAutomationPanel).toHaveBeenCalledWith({ agentId: 'nova' })
+    expect(openSettings).not.toHaveBeenCalled()
+    const consume = vi.fn(links.consume)
+    await withMountedDom(async ({ doc, root }) => {
+      const { field, click, rows } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, {
+        adapter, t: tZh, deepLink: links.observable, onConsumeDeepLink: consume,
+      })))
+      expect(consume).toHaveBeenCalledExactlyOnceWith(1)
+      expect(links.observable.getSnapshot()).toBeNull()
+      expect(field('agent-filter').textContent).toContain('Nova')
+      expect(rows()).toEqual(['trig_hook_1'])
+      await click('agent-filter')
+      expect(rows()).toHaveLength(2)
+      act(() => {
+        links.push({ agentId: 'default' })
+        links.consume(1)
+      })
+      expect(rows()).toEqual(['trig_hb_1'])
+      expect(consume).toHaveBeenLastCalledWith(2)
     })
-    const consumed: number[] = []
+    openSettingsPanel({ section: 'models' })
+    expect(openSettings).toHaveBeenCalledExactlyOnceWith({ section: 'models' })
+    links.clear()
+  })
 
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
-      act(() => {
-        root.render(
-          createElement(ApsisSettingsPage, {
-            adapter,
-            deepLink: deepLinkBox,
-            onConsumeDeepLink: seq => {
-              consumed.push(seq)
-              deepLinkBox.set(null)
-            },
-          }),
-        )
-      })
-      await flushMicrotasks()
-
-      // Consumed deep link, navigated straight to Triggers section with partner filter banner
-      expect(consumed).toEqual([1])
-      expect(container.querySelector('[data-apsis-settings-section="triggers"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="triggers-agent-filter-banner"]')).not.toBeNull()
-
-      // Clear filter shows all rules (including partner-2's webhook rule)
-      const clearBtn = container.querySelector('[data-testid="triggers-clear-filter-btn"]')
-      expect(clearBtn).not.toBeNull()
-      act(() => {
-        clearBtn!.click()
-      })
-      await flushMicrotasks()
-      expect(container.querySelector('[data-testid="triggers-agent-filter-banner"]')).toBeNull()
-
-      // Toggle global pause
-      const pauseToggle = container.querySelector('[data-testid="triggers-global-pause-toggle"]')
-      expect(pauseToggle).not.toBeNull()
-      act(() => {
-        pauseToggle!.click()
-      })
-      await flushMicrotasks()
-      expect(adapter.triggers.state.getSnapshot().snapshot?.globalPaused).toBe(true)
-
-      // Open dedicated session for existing rule
-      const openSessionBtn = container.querySelector('[data-testid="trigger-open-session-trig_hb_1"]')
-      expect(openSessionBtn).not.toBeNull()
-      act(() => {
-        openSessionBtn!.click()
-      })
-      expect(openedSessions).toEqual(['sess_trig_hb_1'])
-
-      // Webhook rule: plaintext token is hidden until Reveal is clicked, then Rotate updates it
-      const webhookBox = container.querySelector('[data-testid="trigger-webhook-trig_hook_1"]')
-      expect(webhookBox).not.toBeNull()
-      expect(webhookBox!.textContent).not.toContain('apsis_hook_demo_token_01')
-
-      const revealBtn = container.querySelector('[data-testid="trigger-reveal-token-trig_hook_1"]')
-      act(() => {
-        revealBtn!.click()
-      })
-      await flushMicrotasks()
-      expect(
-        container.querySelector('[data-testid="trigger-webhook-trig_hook_1"]')?.textContent,
-      ).toContain('apsis_hook_demo_token_01')
-
-      const rotateBtn = container.querySelector('[data-testid="trigger-rotate-token-trig_hook_1"]')
-      act(() => {
-        rotateBtn!.click()
-      })
-      await flushMicrotasks()
-      expect(
-        container.querySelector('[data-testid="trigger-webhook-trig_hook_1"]')?.textContent,
-      ).toContain('apsis_hook_rotated_')
-
-      // Template quick-start starts collapsed when rules already exist -> expand -> pre-fills form -> save creates a new rule
-      const beforeCount = adapter.triggers.state.getSnapshot().snapshot?.rules.length ?? 0
-      const templatesDisclosure = container.querySelector('[data-testid="triggers-templates-disclosure"]')
-      expect(templatesDisclosure).not.toBeNull()
-      expect(templatesDisclosure!.getAttribute('aria-expanded')).toBe('false')
-      act(() => {
-        templatesDisclosure!.click()
-      })
-      const probeTemplateBtn = container.querySelector('[data-testid="triggers-template-probe"]')
-      expect(probeTemplateBtn).not.toBeNull()
-      act(() => {
-        probeTemplateBtn!.click()
-      })
-      await flushMicrotasks()
-
-      const nameInput = container.querySelector('[data-testid="triggers-form-name"]')
-      expect(nameInput).not.toBeNull()
-      act(() => {
-        changeInputValue(nameInput!, 'Build Health Probe')
-      })
-      const submitBtn = container.querySelector('[data-testid="triggers-form-submit"]')
-      expect(submitBtn).not.toBeNull()
-      act(() => {
-        submitBtn!.click()
-      })
-      await flushMicrotasks()
-      expect(adapter.triggers.state.getSnapshot().snapshot?.rules.length).toBe(beforeCount + 1)
-
-      // Logs disclosure & native DSH schedules card exist
-      const logsToggle = container.querySelector('[data-testid="triggers-logs-disclosure"]')
-      expect(logsToggle).not.toBeNull()
-      act(() => {
-        logsToggle!.click()
-      })
-      expect(container.querySelector('[data-testid="triggers-native-schedules-card"]')).not.toBeNull()
-
-      // 2-step delete confirm removes the rule
-      const deleteBtn = container.querySelector('[data-testid="trigger-delete-trig_hook_1"]')
-      expect(deleteBtn).not.toBeNull()
-      act(() => {
-        deleteBtn!.click()
-      })
-      const confirmDeleteBtn = container.querySelector(
-        '[data-testid="trigger-confirm-delete-trig_hook_1"]',
-      )
-      expect(confirmDeleteBtn).not.toBeNull()
-      act(() => {
-        confirmDeleteBtn!.click()
-      })
-      await flushMicrotasks()
-      expect(
-        adapter.triggers.state
-          .getSnapshot()
-          .snapshot?.rules.some(r => r.id === 'trig_hook_1'),
-      ).toBe(false)
+  it('filters by enabled and by either failure signal, searches four fields, and controls global pause and concurrency', async () => {
+    const adapter = makeTriggers()
+    const snapshot = () => adapter.state.getSnapshot().snapshot!
+    await adapter.createRule({
+      name: 'Newsletter', prompt: 'Find headlines', kind: 'schedule', agentId: 'default', mode: 'task',
+      memoryMode: 'write', contextMode: 'stateless', channels: ['session'], schedule: { cron: '0 9 * * 1,3,5' },
+    })
+    await adapter.toggleRule('trig_hook_1', false)
+    const source = adapter.state
+    const project = () => ({
+      ...source.getSnapshot(),
+      snapshot: {
+        ...snapshot(),
+        rules: snapshot().rules.map(r => r.id === 'trig_hook_1' ? { ...r, lastError: 'Timeout' } :
+          r.id === 'trig_hb_1' ? { ...r, lastOutcome: 'failed' as const } : r),
+      },
+    })
+    const projected = createMutableStore(project())
+    activeDisposers.push(source.subscribe(() => projected.set(project())))
+    await withMountedDom(async ({ doc, root, changeInputValue }) => {
+      const { field, click, rows } = controls(doc)
+      const refresh = vi.fn(adapter.refresh)
+      act(() => root.render(createElement(ApsisAutomationPage, {
+        adapter: { ...adapter, refresh, state: projected }, t: tZh,
+      })))
+      const createdId = snapshot().rules[0]!.id
+      expect(rows()).toEqual([createdId, 'trig_hb_1', 'trig_hook_1'])
+      expect(doc.body.textContent).toContain('每周一、三、五 09:00')
+      expect(field('filter-all').getAttribute('aria-pressed')).toBe('true')
+      expect(field('filter-issues').textContent).toContain('2')
+      await click('filter-active')
+      expect(rows()).toEqual([createdId, 'trig_hb_1'])
+      await click('filter-paused')
+      expect(rows()).toEqual(['trig_hook_1'])
+      await click('filter-issues')
+      expect(rows()).toEqual(['trig_hb_1', 'trig_hook_1'])
+      await click('filter-all')
+      for (const [query, match] of [['NEWSletter', createdId], ['headlines', createdId], ['nova', 'trig_hook_1'], ['natural interval', 'trig_hb_1']]) {
+        act(() => changeInputValue(field('search'), query!))
+        expect(rows()).toEqual([match])
+      }
+      act(() => field('search').dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
+      expect(rows()).toHaveLength(3)
+      expect(field('native').getAttribute('aria-expanded')).toBe('false')
+      await click('native')
+      expect(doc.body.textContent).toContain('Daily status digest')
+      await click('pageMenu')
+      await click('pause-all')
+      expect(snapshot().globalPaused).toBe(true)
+      await click('resume')
+      expect(snapshot().globalPaused).toBe(false)
+      await click('pageMenu')
+      await click('limit-plus')
+      expect(snapshot().maxConcurrency).toBe(4)
+      await act(async () => { await adapter.setMaxConcurrency(16) })
+      expect(field('limit-plus').disabled).toBe(true)
+      await act(async () => { await adapter.setMaxConcurrency(1) })
+      expect(field('limit-minus').disabled).toBe(true)
+      await click('refresh')
+      expect(refresh).toHaveBeenCalledTimes(1)
     })
   })
 
-  it('keeps Triggers centralized in Settings → Automation without duplicating a Triggers card on Partner Profile (M5)', async () => {
+  it('clears search before letting the Workshop header close, respecting composition and other inputs', async () => {
+    const adapter = makeTriggers()
+    const onClose = vi.fn()
+    await withMountedDom(({ doc, root, changeInputValue }) => {
+      const { field, escape } = controls(doc)
+      act(() => root.render(createElement('div', null,
+        createElement(ApsisWorkshopPageHeader, {
+          panels: [], activePanelId: 'apsis-automation', onSelectPanel: vi.fn(), onClose, t: tZh,
+        }),
+        createElement(ApsisAutomationPage, { adapter, t: tZh }),
+      )))
+      const other = doc.createElement('input')
+      doc.body.appendChild(other)
+      other.focus()
+      expect(escape().defaultPrevented).toBe(false)
+      const search = field('search')
+      act(() => changeInputValue(search, 'nova'))
+      expect(escape(search, true).defaultPrevented).toBe(false)
+      expect(search.value).toBe('nova')
+      expect(escape().propagationStopped).toBe(true)
+      expect(search.value).toBe('')
+      expect(escape(search, true).defaultPrevented).toBe(false)
+      expect(onClose).not.toHaveBeenCalled()
+      expect(escape().propagationStopped).toBe(false)
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('guards manual cancel, restores drawer focus on dismissal and keeps one capture listener while typing', async () => {
+    const adapter = makeTriggers()
+    await withMountedDom(async ({ doc, root, changeInputValue }) => {
+      const { field, click, escape } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+      await click('create-menu')
+      await click('create-manual')
+      const captures = () => vi.mocked(window.addEventListener).mock.calls
+        .filter(([type, , capture]) => type === 'keydown' && capture === true).length
+      const bound = captures()
+      for (const name of ['D', 'Dr', 'Draft']) act(() => changeInputValue(field('name'), name))
+      expect(captures()).toBe(bound)
+      await click('cancel')
+      expect(doc.querySelector('[role="alertdialog"]')?.textContent).toContain(tZh('automation.drawer.discardPrompt'))
+      expect(doc.activeElement?.textContent).toBe(tZh('automation.drawer.cancel'))
+      escape()
+      expect(doc.activeElement).toBe(field('drawer'))
+      expect(field('name').value).toBe('Draft')
+      escape()
+      await click('confirm')
+      expect(doc.querySelector('[data-testid="automation-drawer"]')).toBeNull()
+      expect(doc.activeElement).toBe(field('create-menu'))
+      expect(escape().defaultPrevented).toBe(false)
+    })
+  })
+
+  it('targets the right menu trigger, then returns to the last selected rule after changing drawers', async () => {
+    const adapter = makeTriggers()
+    await withMountedDom(async ({ doc, root, changeInputValue }) => {
+      const { field, click, select, escape } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+      await click('native')
+      select('trig_hb_1')
+      select('trig_hook_1')
+      await click('advanced')
+      for (const id of ['pageMenu', 'ruleMenu']) {
+        await click(id)
+        expect(field(id).getAttribute('data-automation-menu-trigger')).toBe(id)
+        expect(escape().defaultPrevented).toBe(true)
+        expect(doc.activeElement).toBe(field(id))
+        expect(doc.querySelector('[role="menu"]')).toBeNull()
+      }
+      await click('ruleMenu')
+      await click('delete')
+      act(() => doc.querySelector('[role="alertdialog"]')!.querySelector('button')!.click())
+      expect(doc.activeElement).toBe(field('drawer'))
+      act(() => changeInputValue(field('name'), 'Edited'))
+      await click('cancel')
+      expect(field('name').value).toBe('Local CI webhook')
+      expect(doc.querySelector('[role="alertdialog"]')).toBeNull()
+      escape(field('name'))
+      expect(doc.activeElement).toBe(doc.querySelector('[data-rule-id="trig_hook_1"]'))
+    })
+  })
+
+  it('keeps the drawer and delete confirmation open while a write is pending', async () => {
+    const adapter = makeTriggers()
+    const save = Promise.withResolvers<void>()
+    const remove = Promise.withResolvers<void>()
+    vi.spyOn(adapter, 'updateRule').mockReturnValueOnce(save.promise)
+    vi.spyOn(adapter, 'deleteRule').mockReturnValueOnce(remove.promise)
+    await withMountedDom(async ({ doc, root, changeInputValue }) => {
+      const { field, click, select, escape } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+      select('trig_hb_1')
+      act(() => changeInputValue(field('name'), 'Renamed'))
+      await click('save')
+      expect(field('close').disabled).toBe(true)
+      expect(escape(doc.body).propagationStopped).toBe(true)
+      expect(field('name').value).toBe('Renamed')
+      expect(doc.querySelector('[role="alertdialog"]')).toBeNull()
+      await act(async () => { save.resolve() })
+      await click('ruleMenu')
+      await click('delete')
+      await click('confirm')
+      expect(field('confirm').disabled).toBe(true)
+      expect(escape(doc.body).propagationStopped).toBe(true)
+      expect(doc.querySelector('[role="alertdialog"]')).not.toBeNull()
+      await act(async () => { remove.resolve() })
+      expect(doc.querySelector('[data-testid="automation-drawer"]')).toBeNull()
+    })
+  })
+
+  it('prefills chat from both split entry points, falls back to manual, and creates a weekly rule with a Sunday', async () => {
+    const adapter = makeTriggers()
+    const start = vi.fn(() => true)
+    const createRule = vi.spyOn(adapter, 'createRule')
+    await withMountedDom(async ({ doc, root, changeInputValue, changeSelectValue }) => {
+      const { field, click } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh, onStartSessionInHome: start })))
+      expect(field('new').getAttribute('data-variant')).toBe('primary')
+      await click('new')
+      await click('create-menu')
+      await click('create-chat')
+      expect(start.mock.calls).toEqual(Array(2).fill([{ prompt: '请帮我创建一个自动化任务。', agentPreset: 'apsis-task' }]))
+      expect(doc.querySelector('[data-testid="automation-drawer"]')).toBeNull()
+      start.mockReturnValue(false)
+      await click('new')
+      expect(field('name').value).toBe('')
+      await click('close')
+      await click('create-menu')
+      await click('create-manual')
+      expect(field('new').getAttribute('data-variant')).toBe('default')
+      expect(field('save').disabled).toBe(true)
+      act(() => changeInputValue(field('name'), 'Weekend'))
+      act(() => changeInputValue(field('prompt'), 'Check notes'))
+      act(() => changeSelectValue(field('frequency'), 'weekly'))
+      expect(doc.querySelectorAll('[aria-pressed]').filter(b => b.getAttribute('data-testid')?.startsWith('automation-day-'))).toHaveLength(7)
+      await click('day-1')
+      expect(field('save').disabled).toBe(true)
+      expect(doc.body.textContent).toContain(tZh('automation.schedule.weekdayRequired'))
+      await click('day-7')
+      expect(field('day-7').getAttribute('aria-pressed')).toBe('true')
+      await click('advanced')
+      expect(doc.querySelectorAll('[data-apsis-checkbox]')).toHaveLength(3)
+      act(() => changeSelectValue(field('memory'), 'read_only'))
+      await click('save')
+      expect(createRule).toHaveBeenCalledWith(expect.objectContaining({
+        name: 'Weekend', prompt: 'Check notes', kind: 'schedule', schedule: { cron: '0 9 * * 0' }, memoryMode: 'readonly',
+      }))
+      expect(field('tab-rule').getAttribute('aria-selected')).toBe('true')
+      expect(doc.querySelector('[data-testid="automation-kind"]')).toBeNull()
+      expect(field('save').disabled).toBe(true)
+    })
+  })
+
+  it('keeps a dirty draft through a snapshot update, sends only the edited fields and preserves the original time zone', async () => {
+    const adapter = makeTriggers()
+    await adapter.createRule({
+      name: 'Quarter hour check', kind: 'schedule', prompt: 'Check', agentId: 'nova', mode: 'task',
+      enabled: false, schedule: { cron: '*/15 * * * *', timezone: 'Asia/Shanghai' },
+      memoryMode: 'write', channels: ['session'], contextMode: 'continuous',
+    })
+    const id = adapter.state.getSnapshot().snapshot!.rules[0]!.id
+    const updateRule = vi.spyOn(adapter, 'updateRule')
+    await withMountedDom(async ({ doc, root, changeInputValue, changeSelectValue }) => {
+      const { field, click, select } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tEn })))
+      select(id)
+      expect(field('cron').value).toBe('*/15 * * * *')
+      act(() => changeInputValue(field('name'), 'Watch'))
+      expect(field('toggle').disabled).toBe(true)
+      await act(async () => { await adapter.updateRule(id, { description: 'From elsewhere' }) })
+      expect(field('name').value).toBe('Watch')
+      await click('save')
+      expect(updateRule).toHaveBeenLastCalledWith(id, { name: 'Watch' })
+      expect(adapter.state.getSnapshot().snapshot!.rules[0]).toMatchObject({
+        enabled: false, description: 'From elsewhere', schedule: { cron: '*/15 * * * *', timezone: 'Asia/Shanghai' },
+      })
+      act(() => changeSelectValue(field('frequency'), 'interval'))
+      act(() => changeInputValue(field('interval'), '2'))
+      await click('save')
+      expect(updateRule).toHaveBeenLastCalledWith(id, { schedule: { intervalMs: 7_200_000, timezone: 'Asia/Shanghai' } })
+      expect(doc.body.textContent).not.toMatch(/[\u4e00-\u9fff]/u)
+    })
+  })
+
+  it('keeps drafts on failure, guards switching rows, and clears the success notice after two seconds', async () => {
+    const adapter = makeTriggers()
+    const updateRule = vi.spyOn(adapter, 'updateRule').mockRejectedValueOnce(new Error('Try again'))
+    await withMountedDom(async ({ doc, root, changeInputValue }) => {
+      const { field, click, select } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+      select('trig_hb_1')
+      act(() => changeInputValue(field('name'), 'Rename'))
+      await click('save')
+      expect(doc.querySelector('[role="alert"]')?.textContent).toBe('Try again')
+      expect(field('name').value).toBe('Rename')
+      select('trig_hook_1')
+      expect(doc.querySelector('[role="alertdialog"]')?.textContent).toContain(tZh('automation.drawer.discardPrompt'))
+      await click('confirm')
+      expect(field('name').value).toBe('Local CI webhook')
+      select('trig_hb_1')
+      expect(field('name').value).toBe('Morning workspace heartbeat')
+      act(() => changeInputValue(field('name'), 'Rename again'))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        await click('save')
+        expect(updateRule).toHaveBeenLastCalledWith('trig_hb_1', { name: 'Rename again' })
+        expect(field('drawer').textContent).toContain(tZh('settings.common.saved'))
+        act(() => { vi.advanceTimersByTime(2100) })
+        expect(field('drawer').textContent).not.toContain(tZh('settings.common.saved'))
+      } finally {
+        vi.useRealTimers()
+      }
+      await click('cancel')
+      expect(doc.querySelector('[data-testid="automation-drawer"]')).toBeNull()
+    })
+  })
+
+  it('keeps Sunday clean when switching to Custom and saves the edited preset time', async () => {
+    const adapter = makeTriggers()
+    await adapter.createRule({
+      name: 'Sunday', kind: 'schedule', prompt: 'Check', agentId: 'nova', mode: 'task',
+      schedule: { cron: '0 9 * * 7', timezone: 'UTC' }, memoryMode: 'write', channels: ['session'], contextMode: 'continuous',
+    })
+    const update = vi.spyOn(adapter, 'updateRule')
+    await withMountedDom(async ({ doc, root, changeInputValue, changeSelectValue }) => {
+      const { field, click, select, rows } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+      const id = rows()[0]!
+      select(id)
+      act(() => changeSelectValue(field('frequency'), 'custom'))
+      expect(field('cron').value).toBe('0 9 * * 0')
+      expect(field('save').disabled).toBe(true)
+      await click('close')
+      expect(doc.querySelector('[role="alertdialog"]')).toBeNull()
+      select(id)
+      act(() => changeInputValue(field('time'), '18:25'))
+      await click('day-2')
+      act(() => changeSelectValue(field('frequency'), 'custom'))
+      expect(field('cron').value).toBe('25 18 * * 2,0')
+      await click('save')
+      expect(update).toHaveBeenCalledExactlyOnceWith(id, { schedule: { cron: '25 18 * * 2,0', timezone: 'UTC' } })
+    })
+  })
+
+  it('restores channel order in both creation and edit forms and uses short numeric minimums', async () => {
+    const adapter = makeTriggers()
+    await withMountedDom(async ({ doc, root, changeSelectValue }) => {
+      const { field, click, select } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+      await click('new')
+      await click('advanced')
+      await click('channel-session')
+      expect(field('channel-session').checked).toBe(false)
+      await click('channel-session')
+      await click('cancel')
+      expect(doc.querySelector('[data-testid="automation-drawer"]')).toBeNull()
+      select('trig_hb_1')
+      expect(field('heartbeatMinMinutes').getAttribute('min')).toBe('0.17')
+      expect(field('heartbeatMaxMinutes').getAttribute('min')).toBe('0.17')
+      await click('advanced')
+      await click('channel-session')
+      expect(field('save').disabled).toBe(false)
+      await click('channel-session')
+      expect(field('save').disabled).toBe(true)
+      await click('new')
+      act(() => changeSelectValue(field('kind'), 'script_probe'))
+      expect(field('scriptIntervalMinutes').getAttribute('min')).toBe('0.09')
+    })
+  })
+
+  it('retains a custom presentation of a simple schedule and submits advanced guardrails and presence thresholds', async () => {
+    const adapter = makeTriggers()
+    await adapter.createRule({
+      name: 'Check', kind: 'schedule', prompt: 'Check', agentId: 'nova', mode: 'task',
+      schedule: { cron: '0 9 * * *' }, memoryMode: 'write', channels: ['session'], contextMode: 'continuous',
+    })
+    const createRule = vi.spyOn(adapter, 'createRule')
+    await withMountedDom(async ({ doc, root, changeInputValue, changeSelectValue }) => {
+      const { field, click, select, rows } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+      select(rows()[0]!)
+      act(() => changeSelectValue(field('frequency'), 'custom'))
+      expect(field('cron').value).toBe('0 9 * * *')
+      expect(field('save').disabled).toBe(true)
+      act(() => changeInputValue(field('cron'), '0 9 * *'))
+      expect(field('save').disabled).toBe(true)
+      await click('cancel')
+      await click('new')
+      act(() => changeInputValue(field('name'), 'Return'))
+      act(() => changeInputValue(field('prompt'), 'Summarize'))
+      act(() => changeSelectValue(field('kind'), 'presence_return'))
+      act(() => changeInputValue(field('presenceMinAwayMinutes'), '35'))
+      expect(field('advanced').getAttribute('aria-expanded')).toBe('false')
+      await click('advanced')
+      await click('quietHoursEnabled')
+      await click('dailyBudgetEnabled')
+      act(() => changeInputValue(field('maxRunsPerDay'), '4'))
+      act(() => changeSelectValue(field('memory'), 'off'))
+      act(() => changeSelectValue(field('policy'), 'strict'))
+      await click('save')
+      expect(createRule).toHaveBeenCalledWith(expect.objectContaining({
+        kind: 'presence_return', presenceReturn: { minAwayMs: 2_100_000, cooldownMs: 7_200_000 },
+        quietHours: { enabled: true, start: '23:00', end: '08:00' },
+        dailyBudget: { enabled: true, maxRunsPerDay: 4 }, memoryMode: 'incognito', policy: { mode: 'strict' },
+      }))
+    })
+  })
+
+  it('uses the shared empty action and gives picker failure details without treating cancellation as an error', async () => {
+    const adapter = makeTriggers()
+    await adapter.deleteRule('trig_hb_1')
+    await adapter.deleteRule('trig_hook_1')
+    const pickDirectory = vi.fn()
+      .mockResolvedValueOnce({ ok: false, canceled: true })
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ ok: false, error: 'Unavailable' })
+    vi.stubGlobal('apsisDesktop', { pickDirectory })
+    try {
+      await withMountedDom(async ({ doc, root }) => {
+        const { field, click } = controls(doc)
+        act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+        expect(field('empty-manual').textContent).toBe(tZh('automation.action.createManual'))
+        field('empty-manual').focus()
+        await click('empty-manual')
+        await click('advanced')
+        await click('pick-cwd')
+        expect(doc.querySelector('[role="alert"]')).toBeNull()
+        await click('pick-cwd')
+        expect(doc.querySelector('[role="alert"]')?.textContent).toBe('选择路径失败，请重试。')
+        await click('pick-cwd')
+        expect(doc.querySelector('[role="alert"]')?.textContent).toBe('Unavailable')
+        await click('cancel')
+        expect(doc.activeElement).toBe(field('empty-manual'))
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('uses the local pickers, de-duplicates paths, and never sends fields from a previous kind', async () => {
+    const adapter = makeTriggers()
+    const pickFile = vi.fn(async () => ({ ok: true, path: '/tmp/probe.py' }))
+    const pickDirectory = vi.fn(async () => ({ ok: true, path: '/tmp/in' }))
+    const createRule = vi.spyOn(adapter, 'createRule')
+    vi.stubGlobal('apsisDesktop', { pickFile, pickDirectory })
+    try {
+      await withMountedDom(async ({ doc, root, changeSelectValue, changeInputValue }) => {
+        const { field, click } = controls(doc)
+        act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+        await click('new')
+        act(() => changeSelectValue(field('kind'), 'script_probe'))
+        act(() => changeSelectValue(field('script-runtime'), 'python'))
+        await click('pick-scriptPath')
+        expect(pickFile).toHaveBeenCalledTimes(1)
+        expect(field('scriptPath').value).toBe('/tmp/probe.py')
+        act(() => changeSelectValue(field('kind'), 'file_watch'))
+        await click('pick-watchPathsText')
+        await click('pick-watchPathsText')
+        expect(field('watchPathsText').value).toBe('/tmp/in')
+        pickDirectory.mockResolvedValueOnce({ ok: true, path: '/tmp/out' })
+        await click('pick-outputDirExcludeText')
+        await click('advanced')
+        pickDirectory.mockResolvedValueOnce({ ok: true, path: '/tmp/work' })
+        await click('pick-cwd')
+        expect(pickDirectory).toHaveBeenCalledTimes(4)
+        expect(field('cwd').value).toBe('/tmp/work')
+        act(() => changeInputValue(field('name'), 'Inbox'))
+        act(() => changeInputValue(field('prompt'), 'Inspect'))
+        await click('save')
+        const input = createRule.mock.calls[0]![0]
+        expect(input).toMatchObject({
+          kind: 'file_watch', cwd: '/tmp/work',
+          fileWatch: { watchPaths: ['/tmp/in'], outputDirExclude: ['/tmp/out'], debounceMs: 1500 },
+        })
+        expect(input).not.toHaveProperty('scriptProbe')
+        expect(input).not.toHaveProperty('schedule')
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('renders the same local time in the list and history, with invalid runs last and no broken datetime attributes', async () => {
+    const adapter = makeTriggers()
+    const state = adapter.state.getSnapshot()
+    const snapshot = state.snapshot!
+    const run = snapshot.recentRuns[0]!
+    const ts = new Date(2026, 9, 5, 3, 2).getTime()
+    const projected = createMutableStore({
+      ...state,
+      snapshot: {
+        ...snapshot,
+        rules: snapshot.rules.map(rule => ({ ...rule, nextRunAt: rule.id === run.ruleId ? ts : Infinity })),
+        nativeSchedules: snapshot.nativeSchedules.map(item => ({ ...item, nextRunAt: ts })),
+        recentRuns: [NaN, Infinity, Number.MAX_VALUE, 0, ts].map((startedAt, i) => ({ ...run, runId: String(i), startedAt })),
+      },
+    })
+    await withMountedDom(async ({ doc, root }) => {
+      const { click, select } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter: { ...adapter, state: projected }, t: tEn })))
+      expect(doc.querySelector('[data-rule-id="trig_hb_1"]')?.textContent).toContain('10-05 03:02')
+      expect(doc.querySelector('[data-rule-id="trig_hook_1"]')?.textContent).toContain('—')
+      await click('native')
+      expect(doc.body.textContent.match(/10-05 03:02/g)).toHaveLength(2)
+      select(run.ruleId)
+      await click('tab-runs')
+      const times = doc.querySelectorAll('time')
+      expect(times.map(el => el.textContent)).toEqual(['10-05 03:02', '—', '—', '—', '—'])
+      expect(times.map(el => el.getAttribute('datetime') ?? el.getAttribute('dateTime')))
+        .toEqual([new Date(ts).toISOString(), null, null, null, null])
+    })
+  })
+
+  it('isolates and sorts run history, opens the right session, and protects delete with an inline confirmation', async () => {
+    const adapter = makeTriggers()
+    const openSession = vi.fn()
+    const run = adapter.state.getSnapshot().snapshot!.recentRuns[0]!
+    const project = () => {
+      const state = adapter.state.getSnapshot()
+      return {
+        ...state, snapshot: { ...state.snapshot!, recentRuns: [
+          run, { ...run, ruleId: 'other', runId: 'foreign', summary: 'wrong rule' },
+          { ...run, runId: 'latest', startedAt: run.startedAt + 10_000, outcome: 'failed' as const, error: 'Offline', sessionId: 'run-session' },
+        ] },
+      }
+    }
+    const projected = createMutableStore(project())
+    activeDisposers.push(adapter.state.subscribe(() => projected.set(project())))
+    const runNow = vi.spyOn(adapter, 'runNow')
+    const deleteRule = vi.spyOn(adapter, 'deleteRule')
+    await withMountedDom(async ({ doc, root }) => {
+      const { field, click, select, rows } = controls(doc)
+      act(() => root.render(createElement(ApsisAutomationPage, { adapter: { ...adapter, state: projected }, openSession, t: tZh })))
+      select('trig_hb_1')
+      expect(field('agent').disabled).toBe(true)
+      await click('toggle')
+      expect(adapter.state.getSnapshot().snapshot!.rules[0]?.enabled).toBe(false)
+      await click('toggle')
+      await click('ruleMenu')
+      await click('run')
+      expect(runNow).toHaveBeenCalledWith('trig_hb_1')
+      await click('ruleMenu')
+      await click('linked-session')
+      expect(openSession).toHaveBeenCalledWith('sess_trig_hb_1')
+      await click('tab-runs')
+      expect(doc.querySelectorAll('[data-run-id]').map(el => el.getAttribute('data-run-id'))).toEqual(['latest', run.runId])
+      expect(doc.body.textContent).toContain('Offline')
+      expect(doc.body.textContent).not.toContain('wrong rule')
+      act(() => doc.querySelector('[data-run-id="latest"]')!.querySelector('button')!.click())
+      expect(openSession).toHaveBeenLastCalledWith('run-session')
+      select('trig_hook_1')
+      await click('tab-runs')
+      expect(doc.body.textContent).toContain(tZh('automation.drawer.noRuns'))
+      await click('tab-rule')
+      await click('ruleMenu')
+      await click('delete')
+      expect(doc.querySelector('[role="alertdialog"]')!.textContent).toContain('确定删除「Local CI webhook」？删除后无法恢复。')
+      expect(deleteRule).not.toHaveBeenCalled()
+      await click('confirm')
+      expect(deleteRule).toHaveBeenCalledExactlyOnceWith('trig_hook_1')
+      expect(rows()).toEqual(['trig_hb_1'])
+      expect(doc.querySelector('[data-testid="automation-drawer"]')).toBeNull()
+    })
+  })
+
+  it('copies just the endpoint, reveals and rotates tokens explicitly and forgets them on close', async () => {
+    const adapter = makeTriggers()
+    const reveal = vi.spyOn(adapter, 'revealWebhookToken').mockResolvedValue('test-preview')
+    const rotate = vi.spyOn(adapter, 'rotateWebhookToken').mockResolvedValue('test-fresh')
+    const writeText = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    try {
+      await withMountedDom(async ({ doc, root, win }) => {
+        win.location = { origin: 'http://localhost:9000' }
+        const { field, click, select } = controls(doc)
+        act(() => root.render(createElement(ApsisAutomationPage, { adapter, t: tZh })))
+        select('trig_hook_1')
+        await click('webhook-copy')
+        expect(writeText).toHaveBeenCalledExactlyOnceWith('http://localhost:9000/api/apsis/triggers/hooks/ci-local-01')
+        expect(reveal).not.toHaveBeenCalled()
+        await click('webhook-reveal')
+        expect(reveal).toHaveBeenCalledWith('trig_hook_1')
+        expect(field('webhook-token').textContent).toContain('test-preview')
+        await click('webhook-rotate')
+        expect(rotate).toHaveBeenCalledWith('trig_hook_1')
+        expect(field('webhook-token').textContent).toContain('test-fresh')
+        await click('close')
+        select('trig_hook_1')
+        expect(field('webhook-token').textContent).not.toContain('test-fresh')
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('Workshop automation & Partner Profile linkage', () => {
+  it('keeps Triggers centralized in Workshop without duplicating a Triggers card on Partner Profile (M5)', async () => {
     const memAdapter: ApsisMemoryPageAdapter = createMockMemoryPageAdapter({
       scenario: 'default',
     })
@@ -1833,7 +2321,7 @@ describe('Step 5B Hardening Regressions', () => {
       name: 'Morning Report v2',
       description: '',
       cwd: '',
-      cron: '30 8 * * 1-5',
+      schedule: { ...initialForm.schedule, frequency: 'weekdays' as const, time: '08:30' },
       quietHoursEnabled: false,
       dailyBudgetEnabled: false,
       cooldownMinutes: '',
@@ -2311,7 +2799,7 @@ describe('Step 5B Hardening Regressions', () => {
     expect(caught?.status).toBe(409)
     unsub()
 
-    // Partner Profile no longer duplicates Triggers (centralized in Settings → Automation)
+    // Partner Profile no longer duplicates Triggers (centralized in Workshop)
     const memAdapter = createMockMemoryPageAdapter({ scenario: 'default' })
     activeDisposers.push(() => memAdapter.dispose())
     await withMountedDom(async ({ container, root }) => {

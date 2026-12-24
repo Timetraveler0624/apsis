@@ -31,7 +31,6 @@ import { MemoryDefaultsSection } from './MemoryDefaultsSection.js'
 import { ModelsSection } from './ModelsSection.js'
 import { PluginsAdvancedSection } from './PluginsAdvancedSection.js'
 import { SystemSection } from './SystemSection.js'
-import { TriggersSection } from './TriggersSection.js'
 import {
   ApsisPageCloseButton,
   usePageEscapeToClose,
@@ -315,28 +314,6 @@ const NAV_GROUPS: readonly NavSectionGroup[] = [
           'archive',
         ],
       },
-      {
-        id: 'triggers',
-        labelKey: 'settings.nav.triggers',
-        keywords: [
-          '自动化',
-          '定时',
-          '触发',
-          '心跳',
-          '简报',
-          '探针',
-          '文件监听',
-          'webhook',
-          'cron',
-          '并发',
-          'automation',
-          'triggers',
-          'schedule',
-          'heartbeat',
-          'probe',
-          'file watch',
-        ],
-      },
     ],
   },
   {
@@ -487,13 +464,6 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
           <path d="M5.5 6.5h5M5.5 9.5h3.5" />
         </svg>
       )
-    case 'triggers':
-      return (
-        <svg {...shared}>
-          <circle cx="8" cy="8" r="5.5" />
-          <path d="M8 5v3.2l2.1 1.3" />
-        </svg>
-      )
     case 'budget':
       return (
         <svg {...shared}>
@@ -542,13 +512,10 @@ export function ApsisSettingsPage({
   const deepLinkSnap = useSyncExternalStore(subscribeDeepLink, getDeepLinkSnap, getDeepLinkSnap)
 
   const normalizeSectionId = (section: SettingsSectionId): SettingsSectionId =>
-    section === 'plugins' ? 'system' : section
+    section === 'triggers' ? 'general' : section === 'plugins' ? 'system' : section
 
   const [internalSection, setInternalSection] = useState<SettingsSectionId>(() =>
     normalizeSectionId(deepLinkSnap?.target.section ?? defaultSection),
-  )
-  const [triggersAgentFilter, setTriggersAgentFilter] = useState<string | null>(
-    () => deepLinkSnap?.target.agentId ?? null,
   )
   const [navQuery, setNavQuery] = useState('')
   const lastDeepLinkSeqRef = useRef<number>(deepLinkSnap ? deepLinkSnap.seq : -1)
@@ -568,7 +535,6 @@ export function ApsisSettingsPage({
         setNavQuery('')
         onSectionChange?.(normalizedSection)
       }
-      setTriggersAgentFilter(deepLinkSnap.target.agentId ?? null)
     }
     if (deepLinkSnap.seq !== lastConsumedSeqRef.current) {
       lastConsumedSeqRef.current = deepLinkSnap.seq
@@ -704,17 +670,6 @@ export function ApsisSettingsPage({
         )
       case 'memory':
         return <MemoryDefaultsSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
-      case 'triggers':
-        return (
-          <TriggersSection
-            adapter={adapter}
-            t={t}
-            onSaved={onSaved}
-            onClearSaved={onClearSaved}
-            initialAgentFilter={triggersAgentFilter}
-            onClearAgentFilter={() => setTriggersAgentFilter(null)}
-          />
-        )
       case 'budget':
         return <BudgetLedgerSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'plugins':

@@ -64,7 +64,8 @@ import {
   PluginsAdvancedSection,
 } from '../src/client/settings/components/PluginsAdvancedSection.js'
 import { SystemSection } from '../src/client/settings/components/SystemSection.js'
-import { TriggersSection } from '../src/client/settings/components/TriggersSection.js'
+import { ApsisAutomationPage } from '../src/client/automation/index.js'
+import { ApsisWorkshopPageHeader } from '../src/client/navigation/ApsisWorkshopPageHeader.js'
 import {
   formatWebRouteReason,
   WebSearchSection,
@@ -738,11 +739,11 @@ afterEach(() => {
 })
 
 // ---------------------------------------------------------------------------
-// 0. Root ApsisSettingsPage — All 7 Sections & All 6 Mock Scenarios
+// 0. Root ApsisSettingsPage — All 10 Sections & All 6 Mock Scenarios
 // ---------------------------------------------------------------------------
 
-describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
-  it('renders all 7 sections cleanly across all 6 mock scenarios without throwing', async () => {
+describe('ApsisSettingsPage — 10-section navigation & 6 scenarios', () => {
+  it('renders all 10 sections cleanly across all 6 mock scenarios without throwing', async () => {
     const scenarios: readonly MockSettingsScenario[] = [
       'default',
       'loading',
@@ -4340,7 +4341,7 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
         root.render(createElement(ApsisSettingsPage, { adapter, t: tZh }))
       })
 
-      // 1. None of the 7 settings sections render a page-level "刷新" button in their header
+      // 1. None of the 10 settings sections render a page-level "刷新" button in their header
       const refreshLabel = tZh('settings.common.refresh')
       for (const sectionId of SETTINGS_SECTION_IDS) {
         act(() => {
@@ -4458,11 +4459,11 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
 })
 
 // ---------------------------------------------------------------------------
-// 7. Step 5E-7 (W-16) — 3-Group 11-Section IA, Browser, System, Disclosures & Bilingual Zero-Leak
+// 7. Step 5E-7 (W-16) — 3-Group 10-Section IA, Browser, System, Disclosures & Bilingual Zero-Leak
 // ---------------------------------------------------------------------------
 
 describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, SystemSection & bilingual integrity', () => {
-  it('defaults to general, renders 3 groups × 11 flat nav items, and supports bilingual search + Enter jump + Escape clear', async () => {
+  it('defaults to general, renders 3 groups × 10 flat nav items, and supports bilingual search + Enter jump + Escape clear', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter('default')
 
@@ -4470,7 +4471,9 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         root.render(createElement(ApsisSettingsPage, { adapter, t: tZh }))
       })
 
-      expect(SETTINGS_SECTION_IDS).toHaveLength(11)
+      expect(SETTINGS_SECTION_IDS).toHaveLength(10)
+      expect(SETTINGS_SECTION_IDS).not.toContain('triggers')
+      expect(container.querySelector('[data-testid="settings-nav-triggers"]')).toBeNull()
       expect(
         container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
       ).toBe('general')
@@ -4481,7 +4484,8 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         'capabilities',
         'system',
       ])
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+      expect(groups.map(g => g.querySelectorAll('[data-apsis-settings-nav-item]').length)).toEqual([3, 5, 2])
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(10)
 
       // Bilingual nav search: English keyword "cdp" matches browser even while UI is in Chinese
       const searchInput = container.querySelector('[data-testid="settings-nav-search"]')!
@@ -4506,9 +4510,9 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         searchInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
       })
       expect(searchInput.value).toBe('')
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(10)
 
-      // Unmatched query renders empty state, Clear button restores all 11 items
+      // Unmatched query renders empty state, Clear button restores all 10 items
       act(() => {
         changeInputValue(searchInput, 'zzz-no-match-xyz')
       })
@@ -4518,7 +4522,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       act(() => {
         clearBtn.click()
       })
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(10)
 
       // Exact search "System" + Enter jumps to 'system' (NOT 'budget'/Usage), and IME isComposing is ignored
       act(() => {
@@ -5218,7 +5222,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         .find(btn => btn.textContent.includes(tZh('settings.common.advancedToggle')))
       expect(webAdvBtn).toBeUndefined()
 
-      // 5. TriggersSection expands templates upfront at 0 rules and hides empty native schedules card
+      // 5. The Workshop empty state offers manual creation without an empty native section.
       const emptyTriggersBase = makeAdapter('default')
       const emptyTriggersSnap = {
         ...emptyTriggersBase.triggers.state.getSnapshot(),
@@ -5236,15 +5240,15 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         },
       }
       act(() => {
-        root.render(createElement(TriggersSection, { adapter: patchedTriggersAdapter, t: tZh }))
+        root.render(createElement(ApsisAutomationPage, { adapter: patchedTriggersAdapter.triggers, t: tZh }))
       })
-      expect(container.querySelector('[data-testid="triggers-templates-disclosure"]')).toBeNull()
-      expect(container.querySelector('[data-testid="triggers-templates-grid"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="triggers-native-schedules-card"]')).toBeNull()
+      expect(container.textContent).toContain(tZh('automation.empty.all'))
+      expect(container.querySelector('[data-testid="automation-empty-manual"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="automation-native"]')).toBeNull()
     })
   })
 
-  it('leaks zero Chinese characters across all 11 settings sections when rendered in English', async () => {
+  it('leaks zero Chinese characters across all 10 settings sections when rendered in English', async () => {
     await withMountedDom(async ({ container, root }) => {
       const adapter = createMockSettingsAdapter('desktop', { initialLocale: 'en' })
       activeAdapters.push(adapter)
@@ -5369,10 +5373,11 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         for (const fn of [...dlListeners]) fn()
       })
       expect(navSearch.value).toBe('')
-      expect(container.querySelector('[data-testid="settings-nav-triggers"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="settings-nav-triggers"]')).toBeNull()
+      expect(container.querySelector('[data-testid="settings-nav-general"]')).not.toBeNull()
       expect(
         container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
-      ).toBe('triggers')
+      ).toBe('general')
     })
   })
 })
@@ -12060,6 +12065,64 @@ describe('UX-7.4 — ModelsSection & ModelCatalogPickerModal', () => {
       expect(
         container.querySelector('[data-testid="deepseek-official-synced-models"]'),
       ).toBeNull()
+    })
+  })
+})
+
+describe('Workshop automation layer ordering', () => {
+  it('handles Escape above the real page header and leaves the next lower layer in place', async () => {
+    await withMountedDom(({ container, root, doc, dispatchWindowKeyDown, changeInputValue }) => {
+      const adapter = makeAdapter().triggers
+      const closePage = vi.fn()
+      const panel = 'apsis-automation'
+      act(() => root.render(createElement('div', null,
+        createElement(ApsisWorkshopPageHeader, {
+          panels: [{ id: panel, label: '自动化', order: 10, hasPanellistIcon: false }],
+          activePanelId: panel, onSelectPanel: vi.fn(), onClose: closePage, t: tZh,
+        }),
+        createElement(ApsisAutomationPage, { adapter, t: tZh }),
+      )))
+      const find = (id: string) => container.querySelector(`[data-testid="automation-${id}"]`)
+      const click = (id: string) => act(() => find(id)!.click())
+      const escape = () => {
+        act(() => {
+          const evt = dispatchWindowKeyDown({ key: 'Escape' })
+          expect(evt.defaultPrevented).toBe(true)
+          expect(evt.propagationStopped).toBe(true)
+        })
+        expect(closePage).not.toHaveBeenCalled()
+      }
+      click('pageMenu')
+      expect(container.querySelector('[role="menu"]')).not.toBeNull()
+      act(() => doc.body.dispatchEvent(createFakeEvent('pointerdown', { bubbles: true })))
+      expect(container.querySelector('[role="menu"]')).toBeNull()
+      click('pageMenu')
+      escape()
+      expect(container.querySelector('[role="menu"]')).toBeNull()
+      const search = find('search')!
+      act(() => changeInputValue(search, 'CI'))
+      act(() => search.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true })))
+      expect(search.value).toBe('')
+      act(() => container.querySelector('[data-rule-id="trig_hb_1"]')!.click())
+      click('ruleMenu')
+      escape()
+      expect(container.querySelector('[role="menu"]')).toBeNull()
+      expect(find('drawer')).not.toBeNull()
+      click('create-menu')
+      expect(doc.querySelector('[data-apsis-split-menu]')).not.toBeNull()
+      escape()
+      expect(doc.querySelector('[data-apsis-split-menu]')).toBeNull()
+      expect(find('drawer')).not.toBeNull()
+      click('ruleMenu')
+      click('delete')
+      expect(find('confirm')).not.toBeNull()
+      escape()
+      expect(find('confirm')).toBeNull()
+      expect(find('drawer')).not.toBeNull()
+      escape()
+      expect(find('drawer')).toBeNull()
+      act(() => dispatchWindowKeyDown({ key: 'Escape' }))
+      expect(closePage).toHaveBeenCalledTimes(1)
     })
   })
 })

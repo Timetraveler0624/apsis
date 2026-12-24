@@ -366,7 +366,7 @@ export interface SettingsButtonProps {
   readonly buttonRef?: Ref<HTMLButtonElement>
   readonly children: ReactNode
   readonly className?: string
-  readonly 'data-testid'?: string
+  readonly [attribute: `data-${string}`]: string | undefined
 }
 
 export function SettingsButton({
@@ -384,10 +384,11 @@ export function SettingsButton({
   buttonRef,
   children,
   className,
-  'data-testid': testId,
+  ...dataAttributes
 }: SettingsButtonProps): ReactNode {
   return (
     <button
+      {...dataAttributes}
       ref={buttonRef}
       type={type}
       disabled={disabled}
@@ -395,7 +396,6 @@ export function SettingsButton({
       aria-label={ariaLabel}
       aria-expanded={ariaExpanded}
       aria-controls={ariaControls}
-      data-testid={testId}
       data-apsis-slider-skip-blur={skipSliderBlurCommit ? 'true' : undefined}
       className={cx(
         css.button,
@@ -1275,12 +1275,17 @@ function isEditableOrInteractiveKeyTarget(node: unknown): boolean {
   if (!node || typeof node !== 'object') return false
   const el = node as {
     readonly tagName?: unknown
+    readonly value?: unknown
     readonly isContentEditable?: unknown
     readonly getAttribute?: (name: string) => string | null
     readonly closest?: (selector: string) => unknown
   }
   if (typeof el.tagName === 'string') {
     const tag = el.tagName.toUpperCase()
+    // A search field may opt into page dismissal once it has nothing left to clear.
+    if (tag === 'INPUT' && el.value === '' && el.getAttribute?.('data-apsis-page-escape') === 'when-empty') {
+      return false
+    }
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
       return true
     }
@@ -1342,8 +1347,8 @@ function hasBlockingPageOverlay(doc: Document | undefined): boolean {
 }
 
 /**
- * Closes a full-page Apsis overlay (`Settings`, `Partners`, `Lounge`) on `Escape`,
- * while staying strictly passive inside inputs/editors, hotkey recorders, or open modals/drawers.
+ * Closes a full-page Apsis overlay on Escape. Inputs block dismissal unless they
+ * opt in while empty. Editors, hotkey recorders and blocking overlays keep priority.
  */
 export function usePageEscapeToClose(onClose?: () => void): void {
   const onCloseRef = useRef(onClose)
@@ -1359,6 +1364,7 @@ export function usePageEscapeToClose(onClose?: () => void): void {
       if (
         event.defaultPrevented ||
         event.isComposing ||
+        event.keyCode === 229 ||
         event.ctrlKey ||
         event.metaKey ||
         event.altKey

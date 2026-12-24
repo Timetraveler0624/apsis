@@ -8,6 +8,7 @@ import {
   ApsisWorkshopPageHeader,
   isApsisOwnPagePanel,
   isWorkshopHostPanel,
+  normalizeWorkshopPanelId,
   readWorkshopPanels,
   resolveDefaultWorkshopPanelId,
   type NavigationCharacterItem,
@@ -542,7 +543,7 @@ const sampleCharacters: readonly NavigationCharacterItem[] = [
 const sampleWorkshopPanels: readonly WorkshopPanelItem[] = [
   { id: 'plugins', label: '插件', order: 0, hasPanellistIcon: true },
   { id: 'dsh-market', label: '插件市场', order: 5, hasPanellistIcon: true },
-  { id: 'schedules', label: '自动化任务', order: 10, hasPanellistIcon: true },
+  { id: 'apsis-automation', label: '自动化', order: 10, hasPanellistIcon: false },
 ]
 
 function createMockSlotRegistry(initial: {
@@ -614,12 +615,17 @@ describe('Step 5E-1b (W-26): Workshop panel projection model', () => {
     expect(isWorkshopHostPanel('plugins')).toBe(true)
     expect(isWorkshopHostPanel('dsh-market')).toBe(true)
     expect(isWorkshopHostPanel('schedules')).toBe(true)
+    expect(isWorkshopHostPanel('apsis-automation')).toBe(true)
+    expect(normalizeWorkshopPanelId('schedules')).toBe('apsis-automation')
+    expect(normalizeWorkshopPanelId('plugins')).toBe('plugins')
+    expect(normalizeWorkshopPanelId(undefined)).toBeNull()
+    expect(readWorkshopPanels(createMockSlotRegistry({ mainKeys: ['schedules'] }), tZh)).toEqual([])
     expect(isWorkshopHostPanel('custom-third-party-panel')).toBe(true)
   })
 
   it('dynamically projects sidebar.panellist sorted by order, filters ghosts & Apsis pages, and falls back to main keys', () => {
     const slots = createMockSlotRegistry({
-      mainKeys: ['conversation', 'apsis-settings', 'plugins', 'dsh-market', 'schedules', 'custom-ext'],
+      mainKeys: ['conversation', 'apsis-settings', 'plugins', 'dsh-market', 'schedules', 'apsis-automation', 'custom-ext'],
       panellist: [
         { options: { id: 'schedules', order: 10, label: () => '自动化任务' } },
         { options: { id: 'ghost-unmounted', order: 1, label: 'Ghost' } },
@@ -634,23 +640,23 @@ describe('Step 5E-1b (W-26): Workshop panel projection model', () => {
     expect(items.map(i => [i.id, i.label, i.hasPanellistIcon])).toEqual([
       ['plugins', '插件', true],
       ['dsh-market', '插件市场', true],
-      ['schedules', '自动化任务', true],
+      ['apsis-automation', '自动化', false],
       ['custom-ext', '扩展工作台', true],
     ])
 
     expect(resolveDefaultWorkshopPanelId(items, null)).toBe('plugins')
-    expect(resolveDefaultWorkshopPanelId(items, 'schedules')).toBe('schedules')
+    expect(resolveDefaultWorkshopPanelId(items, 'schedules')).toBe('apsis-automation')
     expect(resolveDefaultWorkshopPanelId(items, 'removed-id')).toBe('plugins')
 
     // Fallback when sidebar.panellist is absent yet host panels are mounted in main
     const mainOnlySlots = createMockSlotRegistry({
-      mainKeys: ['conversation', 'apsis-memory', 'schedules', 'plugins'],
+      mainKeys: ['conversation', 'apsis-memory', 'schedules', 'apsis-automation', 'plugins'],
       panellist: [],
     })
     const fallbackItems = readWorkshopPanels(mainOnlySlots, tEn)
     expect(fallbackItems.map(i => [i.id, i.label, i.hasPanellistIcon])).toEqual([
       ['plugins', 'Plugins', false],
-      ['schedules', 'Automations', false],
+      ['apsis-automation', 'Automations', false],
     ])
   })
 })
@@ -671,7 +677,7 @@ describe('Step 5E-1b (W-26): Left rail + New Session icon & Workshop hover float
     expect(html).toContain('data-apsis-rail-id="workshop"')
     expect(html).toContain('data-apsis-workshop-item="plugins"')
     expect(html).toContain('data-apsis-workshop-item="dsh-market"')
-    expect(html).toContain('data-apsis-workshop-item="schedules"')
+    expect(html).toContain('data-apsis-workshop-item="apsis-automation"')
   })
 
   it('opens Workshop hover card on mouse hover, handles selection, direct click, Escape & outside click', () => {
@@ -717,12 +723,12 @@ describe('Step 5E-1b (W-26): Left rail + New Session icon & Workshop hover float
       const marketItem = container.querySelector('[data-apsis-workshop-item="dsh-market"]')!
       expect(marketItem.getAttribute('aria-current')).toBe('page')
 
-      // Click Schedules entry -> selects schedules & closes popover
-      const schedulesItem = container.querySelector('[data-apsis-workshop-item="schedules"]')!
+      // Click the Workshop automation entry -> selects apsis-automation & closes popover
+      const schedulesItem = container.querySelector('[data-apsis-workshop-item="apsis-automation"]')!
       act(() => {
         schedulesItem.click()
       })
-      expect(onSelectWorkshopPanel).toHaveBeenCalledWith('schedules')
+      expect(onSelectWorkshopPanel).toHaveBeenCalledWith('apsis-automation')
       expect(popover.getAttribute('data-apsis-workshop-popover')).toBe('closed')
 
       // Keyboard ArrowRight from Workshop button opens popover; Escape closes it & returns focus
@@ -763,7 +769,7 @@ describe('Step 5E-1b (W-26): Universal .pageShell chrome & bridge integration', 
       const root = createRoot(container as unknown as Element)
 
       const slots = createMockSlotRegistry({
-        mainKeys: ['conversation', 'apsis-settings', 'apsis-memory', 'apsis-lounge', 'plugins', 'dsh-market', 'schedules'],
+        mainKeys: ['conversation', 'apsis-settings', 'apsis-memory', 'apsis-lounge', 'plugins', 'dsh-market', 'schedules', 'apsis-automation'],
         panellist: [
           { options: { id: 'plugins', order: 0, label: () => '插件' } },
           { options: { id: 'dsh-market', order: 5, label: () => '插件市场' } },
@@ -836,7 +842,7 @@ describe('Step 5E-1b (W-26): Universal .pageShell chrome & bridge integration', 
       expect(container.querySelector('[data-apsis-page-chrome="workshop"]')).not.toBeNull()
       expect(container.querySelector('[data-apsis-workshop-tab="plugins"]')?.getAttribute('aria-current')).toBe('page')
       expect(container.querySelector('[data-apsis-workshop-tab="dsh-market"]')).not.toBeNull()
-      expect(container.querySelector('[data-apsis-workshop-tab="schedules"]')).not.toBeNull()
+      expect(container.querySelector('[data-apsis-workshop-tab="apsis-automation"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="workshop-page-close-btn"]')).not.toBeNull()
 
       // 2. Dynamically register a 3rd-party panel -> appears reactively in both switcher & rail hover card
@@ -849,6 +855,7 @@ describe('Step 5E-1b (W-26): Universal .pageShell chrome & bridge integration', 
           'plugins',
           'dsh-market',
           'schedules',
+          'apsis-automation',
           'community-lab',
         ])
         slots.setPanellist([
@@ -861,11 +868,18 @@ describe('Step 5E-1b (W-26): Universal .pageShell chrome & bridge integration', 
       expect(container.querySelector('[data-apsis-workshop-tab="community-lab"]')).not.toBeNull()
       expect(container.querySelector('[data-apsis-workshop-item="community-lab"]')).not.toBeNull()
 
-      // 3. Click sibling switcher pill -> switches directly to `schedules`
+      // 3. Click sibling switcher pill -> switches directly to Workshop automation
       act(() => {
-        container.querySelector('[data-apsis-workshop-tab="schedules"]')!.click()
+        container.querySelector('[data-apsis-workshop-tab="apsis-automation"]')!.click()
       })
-      expect(selectPanelSpy).toHaveBeenLastCalledWith('schedules')
+      expect(selectPanelSpy).toHaveBeenLastCalledWith('apsis-automation')
+
+      // A legacy active ID from the host restores the same Workshop chrome.
+      act(() => {
+        root.render(createElement(Harness, { activePanelId: 'schedules', posture: 'page' }))
+      })
+      expect(container.querySelector('[data-apsis-workshop-tab="schedules"]')).toBeNull()
+      expect(container.querySelector('[data-apsis-workshop-tab="apsis-automation"]')?.getAttribute('aria-current')).toBe('page')
 
       // 4. Esc is blocked when a native <dialog open> is present inside the extension page
       const openDialog = doc.createElement('dialog')

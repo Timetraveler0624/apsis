@@ -69,6 +69,7 @@ import {
   extractWorkspaceLabel,
   getSharedApsisDraftStore,
   isWorkshopHostPanel,
+  normalizeWorkshopPanelId,
   resolveDefaultWorkshopPanelId,
   resolveExplicitSessionAgentId,
   resolveSessionAgentId,
@@ -1080,7 +1081,7 @@ export function useSpatialShellBridge({
   ctx,
   layoutStore,
   layout,
-  activePanelId,
+  activePanelId: rawActivePanelId,
   posture,
   drawerPinned,
   drawerPinnedInFlow: providedDrawerPinnedInFlow,
@@ -1099,6 +1100,7 @@ export function useSpatialShellBridge({
   onboardingController,
   t,
 }: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
+  const activePanelId = normalizeWorkshopPanelId(rawActivePanelId)
   const getClients = useCallback(() => readApsisClients(ctx), [ctx])
   const apsisHooks = useMemo(() => createApsisStoreHooks(getClients), [getClients])
 
@@ -2144,7 +2146,7 @@ export function useSpatialShellBridge({
 
   const handleSelectWorkshopPanel = useCallback(
     (panelId: string) => {
-      const trimmed = panelId.trim()
+      const trimmed = normalizeWorkshopPanelId(panelId)
       if (!trimmed) return
       if (!effectiveDrawerPinnedInFlow) {
         layoutStore.setFloatingDrawerOpen(false)

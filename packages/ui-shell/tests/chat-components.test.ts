@@ -1302,6 +1302,8 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('conversation.composer.dock')
       expect(registeredNames).toContain('conversation.chat.assistant-actions')
       // Batch 4: full-viewport `'apsis-settings'` main panel (1 registration)
+      // UX-7.10: Workshop automation is an independent main panel.
+      expect(activeRegistrations.has('main:apsis-automation')).toBe(true)
       // Batch 5: full-viewport `'apsis-memory'` main panel (1 registration)
       // Batch 6: full-viewport `'apsis-lounge'` main panel (1 registration)
       // Step 5B: `conversation.chat.node[key='turn-trigger']` hairline wake divider (1 registration)
@@ -1328,7 +1330,7 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('apsis.btw.conversation')
       expect(registeredNames).toContain('apsis.atlas.conversation')
       expect(activeRegistrations.size).toBe(
-        7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23 + 1 + 2 + 3,
+        7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23 + 1 + 2 + 3 + 1,
       )
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed

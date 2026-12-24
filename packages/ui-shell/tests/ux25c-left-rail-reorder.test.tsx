@@ -6,7 +6,7 @@ import { buildAtlasUniverseModel } from '../src/client/atlas/index.js'
 import { ApsisWindowSillHome } from '../src/client/home/index.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { ApsisLeftRail, type NavigationCharacterItem } from '../src/client/navigation/index.js'
-import { TriggersSection } from '../src/client/settings/components/TriggersSection.js'
+import { ApsisAutomationPage } from '../src/client/automation/index.js'
 import { createMockSettingsAdapter } from '../src/client/settings/index.js'
 
 const tZh = createShellTranslator('zh')
@@ -803,7 +803,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
     expect(universeNoSnap.activeSessions.find(s => s.id === 's_missing_owner')?.partnerId).toBe('default')
   })
 
-  it('5. TriggersSection uses defaultAgentId instead of agents[0] when default partner is reordered away from index 0', () => {
+  it('5. Workshop automation uses defaultAgentId instead of agents[0] when default partner is reordered away from index 0', () => {
     const { doc, createFakeEvent } = installDom()
     const container = doc.createElement('div')
     doc.body.appendChild(container)
@@ -851,11 +851,11 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
     }
 
     act(() => {
-      root.render(createElement(TriggersSection, { adapter: customAdapter, t: tZh }))
+      root.render(createElement(ApsisAutomationPage, { adapter: customAdapter.triggers, t: tZh }))
     })
 
     // Click "New rule" button and inspect the initialized agent select value
-    const newRuleBtn = doc.querySelector('[data-testid="triggers-new-rule-btn"]')
+    const newRuleBtn = doc.querySelector('[data-testid="automation-empty-manual"]')
     expect(newRuleBtn).not.toBeNull()
     act(() => {
       newRuleBtn!.dispatchEvent(createFakeEvent('click', { bubbles: true }))

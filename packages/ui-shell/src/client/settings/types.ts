@@ -49,7 +49,7 @@ export type SettingsSectionId =
   | 'browser'
   | 'mcp'
   | 'memory'
-  | 'triggers'
+  | 'triggers' // Legacy deep links redirect to Workshop.
   | 'budget'
   | 'plugins'
   | 'system'
@@ -63,7 +63,6 @@ export const SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = Object.freeze(
   'browser',
   'mcp',
   'memory',
-  'triggers',
   'budget',
   'system',
 ])

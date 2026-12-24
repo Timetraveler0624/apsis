@@ -17,10 +17,18 @@ export const APSIS_OWN_PAGE_PANEL_IDS: ReadonlySet<string> = new Set([
   'group-chat',
 ])
 
+export const APSIS_WORKSHOP_AUTOMATION_PANEL_ID = 'apsis-automation'
+const HIDDEN_WORKSHOP_PANEL_IDS: ReadonlySet<string> = new Set(['schedules'])
+
+export function normalizeWorkshopPanelId(panelId: string | null | undefined): string | null {
+  const id = panelId?.trim()
+  return id === 'schedules' ? APSIS_WORKSHOP_AUTOMATION_PANEL_ID : id || null
+}
+
 const FALLBACK_MAIN_PANEL_ORDER: Readonly<Record<string, number>> = {
   plugins: 0,
   'dsh-market': 5,
-  schedules: 10,
+  [APSIS_WORKSHOP_AUTOMATION_PANEL_ID]: 10,
 }
 
 export interface WorkshopPanelSlotEntryLike {
@@ -60,7 +68,7 @@ export function isApsisOwnPagePanel(panelId: string | null | undefined): boolean
 
 /**
  * Returns `true` when `panelId` refers to a host or third-party extension full-page panel
- * (such as `plugins`, `dsh-market`, `schedules`, or future community panels) that belongs
+ * (such as `plugins`, `dsh-market`, `apsis-automation`, or future community panels) that belongs
  * under Apsis's Workshop rail anchor and universal `.pageShell` close/switcher chrome.
  */
 export function isWorkshopHostPanel(panelId: string | null | undefined): panelId is string {
@@ -88,6 +96,7 @@ export function resolveWorkshopFallbackLabel(panelId: string, t: ShellTranslate)
     case 'dsh-market':
       return t('workshop.fallback.market')
     case 'schedules':
+    case APSIS_WORKSHOP_AUTOMATION_PANEL_ID:
       return t('workshop.fallback.schedules')
     default:
       return panelId
@@ -131,7 +140,7 @@ export function readWorkshopPanels(
   for (let index = 0; index < panellistEntries.length; index += 1) {
     const entry = panellistEntries[index]
     const id = entry?.options?.id?.trim()
-    if (!id || APSIS_OWN_PAGE_PANEL_IDS.has(id) || seen.has(id)) continue
+    if (!id || APSIS_OWN_PAGE_PANEL_IDS.has(id) || HIDDEN_WORKSHOP_PANEL_IDS.has(id) || seen.has(id)) continue
     if (mainKeys.size > 0 && !mainKeys.has(id)) continue
     seen.add(id)
     const label = resolveSlotLabelSafe(entry?.options?.label) ?? resolveWorkshopFallbackLabel(id, t)
@@ -148,20 +157,14 @@ export function readWorkshopPanels(
     })
   }
 
-  if (collected.length > 0) {
-    collected.sort((a, b) => a.item.order - b.item.order || a.index - b.index)
-    return collected.map(entry => entry.item)
-  }
-
-  // Graceful fallback when `sidebar.panellist` is not declared (e.g. minimal host / unit test)
-  // yet host extension panels are registered directly on `main`.
-  const fallback: Array<{ readonly item: WorkshopPanelItem; readonly index: number }> = []
-  let idx = 0
+  // Automation only registers on main. Its presence must not suppress the main-only fallback.
+  const mainOnly = collected.length === 0
   for (const key of mainKeys) {
-    if (APSIS_OWN_PAGE_PANEL_IDS.has(key)) continue
-    const order = FALLBACK_MAIN_PANEL_ORDER[key] ?? 100 + idx
-    fallback.push({
-      index: idx,
+    if (!mainOnly && key !== APSIS_WORKSHOP_AUTOMATION_PANEL_ID) continue
+    if (seen.has(key) || APSIS_OWN_PAGE_PANEL_IDS.has(key) || HIDDEN_WORKSHOP_PANEL_IDS.has(key)) continue
+    const order = FALLBACK_MAIN_PANEL_ORDER[key] ?? 100 + collected.length
+    collected.push({
+      index: panellistEntries.length + collected.length,
       item: {
         id: key,
         label: resolveWorkshopFallbackLabel(key, t),
@@ -169,10 +172,9 @@ export function readWorkshopPanels(
         hasPanellistIcon: false,
       },
     })
-    idx += 1
   }
-  fallback.sort((a, b) => a.item.order - b.item.order || a.index - b.index)
-  return fallback.map(entry => entry.item)
+  collected.sort((a, b) => a.item.order - b.item.order || a.index - b.index)
+  return collected.map(entry => entry.item)
 }
 
 export function resolveDefaultWorkshopPanelId(
@@ -180,13 +182,14 @@ export function resolveDefaultWorkshopPanelId(
   lastVisitedId: string | null | undefined,
 ): string | null {
   if (panels.length === 0) return null
-  if (lastVisitedId && panels.some(panel => panel.id === lastVisitedId)) {
-    return lastVisitedId
+  const restored = normalizeWorkshopPanelId(lastVisitedId)
+  if (restored && panels.some(panel => panel.id === restored)) {
+    return restored
   }
   if (panels.some(panel => panel.id === 'plugins')) {
     return 'plugins'
   }
-  return panels[0]?.id ?? null
+  return normalizeWorkshopPanelId(panels[0]?.id)
 }
 
 function areWorkshopPanelsEqual(
@@ -285,7 +288,7 @@ export function WorkshopPanelFallbackIcon({
       </svg>
     )
   }
-  if (panelId === 'schedules') {
+  if (normalizeWorkshopPanelId(panelId) === APSIS_WORKSHOP_AUTOMATION_PANEL_ID) {
     return (
       <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
         <circle cx="12" cy="12" r="8" />

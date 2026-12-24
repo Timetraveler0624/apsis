@@ -2084,7 +2084,7 @@ body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane]
   --dsw-alias-bg-l1: transparent;
 }
 
-[data-apsis-root-shell] [data-apsis-page-shell-body='true'] :where(
+[data-apsis-root-shell] [data-apsis-page-shell-body='true']:not(:has([data-apsis-automation-page])) :where(
   input:not([type='checkbox']):not([type='radio']):not([type='range']),
   textarea
 ) {

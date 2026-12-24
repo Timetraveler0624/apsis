@@ -51,10 +51,45 @@
     flex-wrap: wrap;
   }
 
+  .filterPrimaryGroup {
+    display: flex;
+    align-items: center;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  .filterDivider {
+    width: var(--apsis-line-width);
+    height: var(--apsis-space-4);
+    background: var(--apsis-line-2);
+    flex: none;
+  }
+
+  .filterOverlayGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    margin-left: auto;
+    padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .filterOverlayLabel {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    white-space: nowrap;
+    user-select: none;
+  }
+
   .filterChips {
     display: flex;
     align-items: center;
-    gap: var(--apsis-space-2);
+    gap: var(--apsis-space-1);
     flex-wrap: wrap;
   }
 
@@ -62,11 +97,14 @@
     appearance: none;
     border: 0;
     margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
     padding: var(--apsis-chip-pad);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-1);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    color: var(--apsis-text-muted);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
     font-weight: var(--apsis-weight-regular);
@@ -81,7 +119,8 @@
 
   .toggleChip:hover:not(:disabled) {
     background: var(--apsis-hover);
-    color: var(--apsis-text);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    color: var(--apsis-text-strong);
   }
 
   .toggleChip:focus-visible {
@@ -89,10 +128,36 @@
     outline-offset: var(--apsis-focus-ring-offset);
   }
 
+  .toggleChipCheck {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    border-radius: calc(var(--apsis-radius-sm) / 2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    color: var(--apsis-canvas);
+    flex: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .toggleChipCheckIcon {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
   .toggleChipActive {
     background: var(--apsis-selected);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    box-shadow: var(--apsis-memory-item-pin-ring);
     color: var(--apsis-text-strong);
+  }
+
+  .toggleChipActive .toggleChipCheck {
+    background: var(--apsis-warm);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-warm);
   }
 
   .toggleChipActive:hover:not(:disabled) {
@@ -146,23 +211,6 @@
     min-width: var(--apsis-settings-label-w);
   }
 
-  .checkboxLabel {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-dim);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .checkboxInput {
-    margin: 0;
-    accent-color: var(--apsis-link);
-    cursor: pointer;
-  }
-
   .formActions {
     display: flex;
     align-items: center;
@@ -202,7 +250,7 @@
   }
 
   .itemRowPinned {
-    box-shadow: inset 2px 0 0 var(--apsis-line-3);
+    box-shadow: inset var(--apsis-focus-ring-width) 0 0 var(--apsis-line-3);
   }
 
   .itemRowDimmed {
@@ -262,26 +310,16 @@
   .itemActions {
     display: flex;
     align-items: center;
-    gap: var(--apsis-space-1);
+    gap: var(--apsis-space-2);
     flex: none;
     flex-wrap: wrap;
-    opacity: 0.68;
-    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .itemRow:hover .itemActions,
-  .itemRow:focus-within .itemActions,
-  .itemRowEditing .itemActions {
-    opacity: 1;
-  }
-
-  /* ── Inline Edit Drawer inside Row ── */
+  /* ── Inline Edit Panel inside Row ── */
   .inlineEditor {
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-2);
-    padding-top: var(--apsis-space-2);
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
   .inlineEditorFooter {
@@ -323,15 +361,41 @@
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
-  @media (hover: none) {
-    .itemActions {
-      opacity: 1;
+  /* ── Out-of-flow Transient Notice Pill ── */
+  .transientNoticeFloat {
+    position: fixed;
+    right: var(--apsis-space-5);
+    bottom: var(--apsis-space-5);
+    z-index: var(--apsis-z-drawer);
+    max-width: min(var(--apsis-dialog-max-w), calc(100vw - var(--apsis-space-6)));
+    pointer-events: none;
+  }
+
+  .transientNoticePill {
+    pointer-events: auto;
+    padding: var(--apsis-space-1) var(--apsis-space-2) var(--apsis-space-1) var(--apsis-space-3);
+    background: var(--apsis-popover-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-shadow-float);
+  }
+
+  .transientNoticePill[data-tone='success'] {
+    box-shadow: var(--apsis-success-ring), var(--apsis-shadow-float);
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .transientNoticePill {
+      background: var(--apsis-surface-2);
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .itemRow,
-    .itemActions {
+    .toggleChip,
+    .toggleChipCheck {
       transition: none;
     }
   }

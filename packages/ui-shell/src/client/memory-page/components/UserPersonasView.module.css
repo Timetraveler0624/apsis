@@ -100,23 +100,6 @@
     color: var(--apsis-text-faint);
   }
 
-  .checkboxLabel {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-dim);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .checkbox {
-    margin: 0;
-    accent-color: var(--apsis-link);
-    cursor: pointer;
-  }
-
   .formFooter {
     display: flex;
     align-items: center;
@@ -125,6 +108,62 @@
     flex-wrap: wrap;
     padding-top: var(--apsis-space-2);
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  /* Existing personas autosave: quiet status on the left, a single neutral Done on the right */
+  .formFooterEdit {
+    justify-content: space-between;
+  }
+
+  .autosaveStatus {
+    min-width: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+  }
+
+  .editCard {
+    scroll-margin-top: var(--apsis-space-4);
+  }
+
+  /* ── Header: transient saved pill + the only champagne CTA ── */
+  .headerActions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .savedPill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-success-fill);
+    box-shadow: var(--apsis-success-ring);
+    color: var(--apsis-success);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    white-space: nowrap;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity var(--apsis-dur-base) var(--apsis-ease-out),
+      visibility var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .savedPillVisible {
+    opacity: 1;
+    visibility: visible;
+  }
+
+  .savedPillIcon {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    flex: none;
   }
 
   /* ── Persona Card List ── */
@@ -207,9 +246,14 @@
   .personaActions {
     display: flex;
     align-items: center;
-    gap: var(--apsis-space-1);
+    gap: var(--apsis-space-2);
     flex-wrap: wrap;
     flex: none;
+  }
+
+  /* Destructive action sits apart from the safe ones */
+  .personaDeleteBtn {
+    margin-inline-start: var(--apsis-space-2);
   }
 
   .emptyCard {
@@ -251,7 +295,8 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .personaCard {
+    .personaCard,
+    .savedPill {
       transition: none;
     }
   }

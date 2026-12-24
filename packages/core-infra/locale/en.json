@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Background Tasks & Auxiliary Models",
+    "title": "Background Runtime",
     "description": "Schedules background tasks, manages auxiliary model slots, and tracks background usage."
   },
   "uiMode": {

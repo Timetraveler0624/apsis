@@ -579,6 +579,11 @@ function createInteractiveDom() {
     el.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
   }
 
+  function blurElement(el: FakeElement): void {
+    el.dispatchEvent(createFakeEvent('focusout', { bubbles: true, cancelable: false }))
+    el.dispatchEvent(createFakeEvent('blur', { bubbles: false, cancelable: false }))
+  }
+
   function submitForm(formEl: FakeElement): void {
     formEl.dispatchEvent(createFakeEvent('submit', { bubbles: true, cancelable: true }))
   }
@@ -590,6 +595,7 @@ function createInteractiveDom() {
     FakeElement,
     changeInputValue,
     changeSelectValue,
+    blurElement,
     submitForm,
     dispatchWindowKeyDown(init: FakeEventInit) {
       const evt = createFakeEvent('keydown', { bubbles: true, cancelable: true, ...init })
@@ -1643,123 +1649,141 @@ describe('SharedMaintenanceView — Pure Shared Memory Browser (search, add, edi
 // ---------------------------------------------------------------------------
 
 describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Presets, Delete & Creator', () => {
-  it('loads default profile, updates identity/homeGreeting/accent/model + SOUL.md via unified Save, and manages history rollback', async () => {
-    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
-      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
-      const updateSpy = vi.spyOn(adapter.profiles, 'updateProfile')
-      const rollbackPersonaSpy = vi.spyOn(adapter.profiles, 'rollbackPersonaVersion')
+  it('loads default profile, auto-saves identity/homeGreeting/accent/model + SOUL.md immediately without Save button, and manages history rollback', async () => {
+    await withMountedDom(
+      async ({ container, root, changeInputValue, changeSelectValue, blurElement }) => {
+        const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+        const updateSpy = vi.spyOn(adapter.profiles, 'updateProfile')
+        const writePersonaSpy = vi.spyOn(adapter.profiles, 'writeManagedPersona')
+        const rollbackPersonaSpy = vi.spyOn(adapter.profiles, 'rollbackPersonaVersion')
 
-      await act(async () => {
-        root.render(
-          createElement(ApsisMemoryPage, {
-            adapter,
-            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
-            t: tEn,
-          }),
+        await act(async () => {
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+              t: tEn,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        // Loaded profile + SOUL.md content on Profile tab; secondary options collapsed by default
+        const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+        expect(nameInput.value).toBe('Default Assistant')
+        const personaEditor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+        expect(personaEditor.value).toContain('# Default Assistant — SOUL.md')
+        expect(container.querySelector('[data-testid="agent-profile-more-options"]')).toBeNull()
+        // UX-7.9: Zero manual Save buttons on AgentProfileTab
+        expect(container.querySelector('[data-testid="agent-persona-save"]')).toBeNull()
+        expect(container.querySelector('[data-testid="agent-profile-save"]')).toBeNull()
+
+        // Expand ▸ More options to edit bio, homeGreeting, accent, and primary model
+        const moreToggle = container
+          .querySelector('[data-testid="agent-profile-tab"]')!
+          .querySelectorAll('button[aria-expanded]')
+          .find(b => b.textContent?.includes(tEn('agentProfile.moreToggle')))!
+        act(() => {
+          moreToggle.click()
+        })
+        expect(container.querySelector('[data-testid="agent-profile-more-options"]')).not.toBeNull()
+        // Default partner delete trigger is protected inside More options
+        expect(container.querySelector('[data-testid="agent-profile-delete-trigger"]')!.disabled).toBe(
+          true,
         )
-        await flushMicrotasks()
-      })
 
-      // Loaded profile + SOUL.md content on Profile tab; secondary options collapsed by default
-      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
-      expect(nameInput.value).toBe('Default Assistant')
-      const personaEditor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
-      expect(personaEditor.value).toContain('# Default Assistant — SOUL.md')
-      expect(container.querySelector('[data-testid="agent-profile-more-options"]')).toBeNull()
-      // Single unified Save button (no duplicate agent-persona-save button)
-      expect(container.querySelector('[data-testid="agent-persona-save"]')).toBeNull()
-      expect(container.querySelector('[data-testid="agent-profile-save"]')!.disabled).toBe(true)
+        const greetingInput = container.querySelector('[data-testid="agent-profile-home-greeting"]')!
+        const bioInput = container.querySelector('[data-testid="agent-profile-bio"]')!
+        const accentInput = container.querySelector('[data-testid="agent-profile-accent-input"]')!
+        const modelSelect = container.querySelector('[data-testid="agent-profile-primary-model"]')!
 
-      // Expand ▸ More options to edit bio, homeGreeting, accent, and primary model
-      const moreToggle = container
-        .querySelector('[data-testid="agent-profile-tab"]')!
-        .querySelectorAll('button[aria-expanded]')
-        .find(b => b.textContent?.includes(tEn('agentProfile.moreToggle')))!
-      act(() => {
-        moreToggle.click()
-      })
-      expect(container.querySelector('[data-testid="agent-profile-more-options"]')).not.toBeNull()
-      // Default partner delete trigger is protected inside More options
-      expect(container.querySelector('[data-testid="agent-profile-delete-trigger"]')!.disabled).toBe(
-        true,
-      )
+        // Model select empty option renders resolved global default model name
+        const defaultOpt = modelSelect.options[0]
+        expect(defaultOpt?.value).toBe('')
+        expect(defaultOpt?.textContent).toContain('DeepSeek')
 
-      const greetingInput = container.querySelector('[data-testid="agent-profile-home-greeting"]')!
-      const bioInput = container.querySelector('[data-testid="agent-profile-bio"]')!
-      const accentInput = container.querySelector('[data-testid="agent-profile-accent-input"]')!
-      const modelSelect = container.querySelector('[data-testid="agent-profile-primary-model"]')!
-
-      act(() => {
-        changeInputValue(nameInput, 'Workspace Lead')
-        changeInputValue(greetingInput, 'Calm evening studio ready.')
-        changeInputValue(bioInput, 'Focused on architecture and strict verification.')
-        changeInputValue(accentInput, '#ZZZZZZ')
-      })
-      expect(
-        container.querySelector('[data-testid="agent-profile-greeting-counter"]')?.textContent,
-      ).toBe('26 / 160')
-      expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="agent-profile-save"]')!.disabled).toBe(true)
-
-      // Pick calm preset swatch + primary model + edit managed SOUL.md -> single unified Save commits both!
-      act(() => {
-        container.querySelector('[data-testid="agent-profile-swatch-sage"]')!.click()
-        changeSelectValue(modelSelect, 'anthropic::claude-sonnet-4-5')
-        changeInputValue(personaEditor, '# Workspace Lead — Updated SOUL.md\n\n- Keep diffs minimal.')
-      })
-      expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).toBeNull()
-      // Live status badge reflects Unsaved state while persona draft is dirty
-      expect(
-        container.querySelector('[data-testid="agent-profile-persona-card"]')?.textContent,
-      ).toContain(tEn('agentProfile.persona.status.editing'))
-
-      await act(async () => {
-        container.querySelector('[data-testid="agent-profile-save"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(updateSpy).toHaveBeenCalledWith(
-        'default',
-        expect.objectContaining({
-          displayName: 'Workspace Lead',
+        // Text fields save on blur; invalid hex shows inline error without sending invalid accent
+        act(() => {
+          changeInputValue(nameInput, 'Workspace Lead')
+          changeInputValue(greetingInput, 'Calm evening studio ready.')
+          changeInputValue(bioInput, 'Focused on architecture and strict verification.')
+          changeInputValue(accentInput, '#ZZZZZZ')
+        })
+        await act(async () => {
+          blurElement(nameInput)
+          blurElement(greetingInput)
+          blurElement(bioInput)
+          blurElement(accentInput)
+          await flushMicrotasks(20)
+        })
+        expect(
+          container.querySelector('[data-testid="agent-profile-greeting-counter"]')?.textContent,
+        ).toBe('26 / 160')
+        expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).not.toBeNull()
+        expect(updateSpy).toHaveBeenCalledWith('default', { displayName: 'Workspace Lead' })
+        expect(updateSpy).toHaveBeenCalledWith('default', {
           homeGreeting: 'Calm evening studio ready.',
+        })
+        expect(updateSpy).toHaveBeenCalledWith('default', {
           bio: 'Focused on architecture and strict verification.',
+        })
+        expect(
+          updateSpy.mock.calls.some(c => (c[1] as { accentColor?: string })?.accentColor === '#ZZZZZZ'),
+        ).toBe(false)
+
+        // Pick calm preset swatch + primary model immediately + edit managed SOUL.md & blur
+        act(() => {
+          container.querySelector('[data-testid="agent-profile-swatch-sage"]')!.click()
+          changeSelectValue(modelSelect, 'anthropic::claude-sonnet-4-5')
+          changeInputValue(personaEditor, '# Workspace Lead — Updated SOUL.md\n\n- Keep diffs minimal.')
+        })
+        await act(async () => {
+          blurElement(personaEditor)
+          await flushMicrotasks(20)
+        })
+        expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).toBeNull()
+        expect(updateSpy).toHaveBeenCalledWith('default', {
           primaryModel: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
-        }),
-      )
-      expect(personaEditor.value).toContain('# Workspace Lead — Updated SOUL.md')
-      expect(container.querySelector('[data-testid="agent-profile-saved-badge"]')).not.toBeNull()
+        })
+        expect(writePersonaSpy).toHaveBeenCalledWith(
+          'default',
+          '# Workspace Lead — Updated SOUL.md\n\n- Keep diffs minimal.',
+        )
+        expect(personaEditor.value).toContain('# Workspace Lead — Updated SOUL.md')
+        expect(container.querySelector('[data-testid="agent-profile-saved-badge"]')).not.toBeNull()
 
-      // Open Version History -> Preview -> Confirm Rollback (no raw v-* hash exposed in row text)
-      await act(async () => {
-        container.querySelector('[data-testid="agent-persona-history-toggle"]')!.click()
-        await flushMicrotasks()
-      })
-      const historyPanel = container.querySelector('[data-testid="agent-persona-history-panel"]')!
-      expect(historyPanel).not.toBeNull()
-      expect(historyPanel.textContent).not.toContain('v-1764500000-c3d4')
+        // Open Version History -> Preview -> Confirm Rollback (no raw v-* hash exposed in row text)
+        await act(async () => {
+          container.querySelector('[data-testid="agent-persona-history-toggle"]')!.click()
+          await flushMicrotasks()
+        })
+        const historyPanel = container.querySelector('[data-testid="agent-persona-history-panel"]')!
+        expect(historyPanel).not.toBeNull()
+        expect(historyPanel.textContent).not.toContain('v-1764500000-c3d4')
 
-      // Preview historical version v-1764500000-c3d4
-      await act(async () => {
-        container.querySelector('[data-testid="agent-persona-version-v-1764500000-c3d4"]')!.click()
-        await flushMicrotasks()
-      })
-      const detailPane = container.querySelector('[data-testid="agent-persona-version-detail"]')!
-      expect(detailPane).not.toBeNull()
-      expect(detailPane.textContent).toContain('General-purpose engineering assistant')
+        // Preview historical version v-1764500000-c3d4
+        await act(async () => {
+          container.querySelector('[data-testid="agent-persona-version-v-1764500000-c3d4"]')!.click()
+          await flushMicrotasks()
+        })
+        const detailPane = container.querySelector('[data-testid="agent-persona-version-detail"]')!
+        expect(detailPane).not.toBeNull()
+        expect(detailPane.textContent).toContain('General-purpose engineering assistant')
 
-      // Confirm rollback
-      act(() => {
-        container.querySelector('[data-testid="agent-persona-version-rollback-trigger"]')!.click()
-      })
-      await act(async () => {
-        container.querySelector('[data-testid="agent-persona-version-rollback-confirm"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(rollbackPersonaSpy).toHaveBeenCalledWith('default', 'v-1764500000-c3d4')
-      expect(
-        container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
-      ).toContain('General-purpose engineering assistant')
-    })
+        // Confirm rollback
+        act(() => {
+          container.querySelector('[data-testid="agent-persona-version-rollback-trigger"]')!.click()
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="agent-persona-version-rollback-confirm"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(rollbackPersonaSpy).toHaveBeenCalledWith('default', 'v-1764500000-c3d4')
+        expect(
+          container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
+        ).toContain('General-purpose engineering assistant')
+      },
+    )
   })
 
   it('displays external persona cached_fallback + AGENTS.md overlap warning on atlas, defaults unlink copy OFF, and deletes non-default nova inside More options', async () => {
@@ -2098,9 +2122,11 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
         changeInputValue(editNameInput, 'Lead Reviewer')
         changeInputValue(editBioInput, 'Reviews contracts and regression suites.')
       })
+      // UX-7.9: existing personas autosave; edit mode has no Save button, Done flushes + collapses
+      expect(container.querySelector('[data-testid="user-persona-form-submit"]')).toBeNull()
       await act(async () => {
-        container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
-        await flushMicrotasks()
+        container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+        await flushMicrotasks(20)
       })
       expect(updateSpy).toHaveBeenCalledWith(
         'field-reviewer',
@@ -2289,8 +2315,8 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
           )
         })
         await act(async () => {
-          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
-          await flushMicrotasks()
+          container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+          await flushMicrotasks(20)
         })
 
         expect(updateSpy).toHaveBeenCalledTimes(1)
@@ -2330,9 +2356,10 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
           })
           await flushMicrotasks(12)
         })
+        // Avatar change autosaves immediately; Done just collapses (no extra request)
         await act(async () => {
-          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
-          await flushMicrotasks(12)
+          container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+          await flushMicrotasks(20)
         })
 
         expect(updateSpy).toHaveBeenCalledTimes(1)
@@ -2450,8 +2477,8 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
           )
         })
         await act(async () => {
-          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
-          await flushMicrotasks()
+          container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+          await flushMicrotasks(20)
         })
         expect(uploadSpy).not.toHaveBeenCalled()
 
@@ -2474,29 +2501,26 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
             'Architect In-Flight',
           )
         })
-        act(() => {
-          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
+        await act(async () => {
+          container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+          await flushMicrotasks()
         })
 
-        // Switch to Persona B before Persona A's save resolves (Save starts disabled until dirty — M5)
+        // Switch to Persona B before Persona A's save resolves (autosave edit mode has no Save button)
         act(() => {
           container.querySelector('[data-testid="user-persona-edit-night-reader"]')!.click()
         })
         expect(container.querySelector('[data-testid="user-persona-name-input"]')!.value).toBe(
           'Night Reader',
         )
-        expect(container.querySelector('[data-testid="user-persona-form-submit"]')!.disabled).toBe(
-          true,
-        )
+        expect(container.querySelector('[data-testid="user-persona-form-submit"]')).toBeNull()
         act(() => {
           changeInputValue(
             container.querySelector('[data-testid="user-persona-name-input"]')!,
             'Night Reader Edited',
           )
         })
-        expect(container.querySelector('[data-testid="user-persona-form-submit"]')!.disabled).toBe(
-          false,
-        )
+        expect(container.querySelector('[data-testid="user-persona-form-done"]')).not.toBeNull()
 
         // Resolve Persona A's late save -> MUST NOT close or clobber Persona B's open edit form
         await act(async () => {
@@ -2659,18 +2683,20 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
     })
   })
 
-  it('keeps memory row actions subtly visible by default and bright on hover/focus', () => {
+  it('keeps memory row actions clearly visible and drops legacy ice-blue checkbox accent', () => {
     const browserCss = readFileSync(resolve(memoryComponentsDir, 'MemoryBrowserTab.module.css'), 'utf8')
-    expect(browserCss).toMatch(/\.itemActions\s*\{[^}]*opacity:\s*0\.68;/s)
-    expect(browserCss).toContain('.itemRow:hover .itemActions')
-    expect(browserCss).toContain('.itemRow:focus-within .itemActions')
-    expect(browserCss).toContain('.itemRowEditing .itemActions')
-    expect(browserCss).toContain('@media (hover: none)')
+    const sharedCss = readFileSync(resolve(memoryComponentsDir, 'SharedMaintenanceView.module.css'), 'utf8')
+    const personasCss = readFileSync(resolve(memoryComponentsDir, 'UserPersonasView.module.css'), 'utf8')
+    expect(browserCss).toContain('.itemActions')
+    expect(browserCss).not.toContain('accent-color: var(--apsis-link)')
+    expect(sharedCss).not.toContain('accent-color: var(--apsis-link)')
+    expect(personasCss).not.toContain('accent-color: var(--apsis-link)')
   })
 
   it('M4 Codex regressions: adopting persona suggestion syncs clean SOUL.md draft (P1-06) and inline forget cancels if text mutates between clicks (P1-01)', async () => {
     await withMountedDom(async ({ container, root }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const writePersonaSpy = vi.spyOn(adapter.profiles, 'writeManagedPersona')
 
       // 1. P1-06: Open default agent profile (which has a pending agent_to_user SOUL.md suggestion)
       await act(async () => {
@@ -2686,8 +2712,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
 
       const textareaBefore = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
       const lenBefore = textareaBefore.value.length
-      const saveBtnBefore = container.querySelector('[data-testid="agent-profile-save"]')!
-      expect(saveBtnBefore.disabled).toBe(true)
+      expect(container.querySelector('[data-testid="agent-profile-save"]')).toBeNull()
 
       // Expand suggestions banner & accept the SOUL.md proposal
       const toggleBtn = container.querySelector('[data-testid="agent-profile-growth-suggestions-toggle"]')!
@@ -2705,9 +2730,8 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       })
 
       const textareaAfter = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
-      const saveBtnAfter = container.querySelector('[data-testid="agent-profile-save"]')!
       expect(textareaAfter.value.length).toBeGreaterThan(lenBefore)
-      expect(saveBtnAfter.disabled).toBe(true)
+      expect(writePersonaSpy).not.toHaveBeenCalled()
 
       // 2. P1-01: Switch to Shared Memory, click forget once, then mutate item externally -> confirmation auto-cancels!
       await act(async () => {
@@ -2746,10 +2770,12 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
     })
   })
 
-  it('M5 regressions: unsaved-change leave modal, fresh 0-item memory clean state, passersby filter, and empty identity quick CTA', async () => {
-    // 1. Unsaved changes in AgentProfileTab prompt confirm modal before switching partners or closing
+  it('M5 & UX-7.9 regressions: profile auto-flushes on partner switch without modal, create form keeps leave modal, passersby filter, and empty identity quick CTA', async () => {
+    // 1. UX-7.9: Editing AgentProfileTab auto-flushes to the previous agentId on switch with zero blocking modal;
+    //    AgentCreateView still prompts unsaved-change modal before discarding a half-filled new partner.
     await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const updateSpy = vi.spyOn(adapter.profiles, 'updateProfile')
       const onClose = vi.fn()
 
       await act(async () => {
@@ -2766,19 +2792,41 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
 
       const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
       act(() => {
-        changeInputValue(nameInput, 'Default Unsaved')
+        changeInputValue(nameInput, 'Default AutoFlushed')
       })
 
-      // Attempting to switch to Nova intercepts with portaled unsaved modal on document.body
+      // Switching straight to Nova MUST NOT pop unsaved modal, and MUST flush to 'default' (never 'nova')
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
+        await flushMicrotasks(20)
+      })
+      expect(doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
+      expect(updateSpy).toHaveBeenCalledWith('default', { displayName: 'Default AutoFlushed' })
+      expect(
+        updateSpy.mock.calls.some(c => c[0] === 'nova'),
+      ).toBe(false)
+      expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
+        'Nova',
+      )
+
+      // Navigating to Create Agent and entering unsaved draft still prompts portaled leave modal
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-create-agent"]')!.click()
+        await flushMicrotasks()
+      })
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="agent-create-display-name"]')!,
+          'Draft Partner',
+        )
+      })
       act(() => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
       })
-      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
       const modal = doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')
       expect(modal).not.toBeNull()
       expect(modal?.closest('[data-apsis-modal-portal="true"]')?.parentNode).toBe(doc.body)
 
-      // Stay keeps us on Default with unsaved draft intact
       const stayBtn = modal!
         .querySelectorAll('button')
         .find(b => b.textContent === tZh('memoryPage.common.unsavedStay'))!
@@ -2786,11 +2834,8 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
         stayBtn.click()
       })
       expect(doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
-      expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
-        'Default Assistant',
-      )
+      expect(container.querySelector('[data-testid="agent-create-view"]')).not.toBeNull()
 
-      // Click Nova again and discard -> switches cleanly
       act(() => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
       })
@@ -2859,8 +2904,9 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       expect(container.querySelector('[data-testid="user-persona-create-btn"]')).toBeNull()
     })
 
-    // 3. M5 Codex regressions: deep-link respects unsaved modal (#6) & unlink clears residual external path (#8)
-    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+    // 3. M5 & UX-7.9 regressions: unlink clears residual external path (blur auto-save never re-links it),
+    //    browser file picker immediately links picked file, and deep-link respects unsaved modal on Create form
+    await withMountedDom(async ({ container, doc, root, changeInputValue, blurElement }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
       const deepLink = createDeepLinkSubject()
       const linkSpy = vi.spyOn(adapter.profiles, 'linkExternalPersona')
@@ -2877,7 +2923,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
         await flushMicrotasks()
       })
 
-      // Unlink Atlas external persona -> residual externalPathDraft is cleared so editing name + Save never re-links it
+      // Unlink Atlas external persona -> residual externalPathDraft is cleared so editing name + blur never re-links it
       await act(async () => {
         container.querySelector('[data-testid="agent-persona-unlink-external"]')!.click()
         await flushMicrotasks()
@@ -2886,32 +2932,14 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       act(() => {
         changeInputValue(nameInput, 'Atlas Unlinked')
       })
-
-      // Pushing a deep link while dirty opens the unsaved confirmation modal instead of dropping the draft
       await act(async () => {
-        deepLink.push({ target: { agentId: 'nova', tab: 'memories' }, seq: 1 })
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
-      const deepLinkModal = doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')
-      expect(deepLinkModal).not.toBeNull()
-      expect(deepLinkModal?.closest('[data-apsis-modal-portal="true"]')?.parentNode).toBe(doc.body)
-
-      // Stay and save -> updateProfile succeeds without triggering linkExternalPersona
-      const stayBtn = deepLinkModal!
-        .querySelectorAll('button')
-        .find(b => b.textContent === tZh('memoryPage.common.unsavedStay'))!
-      act(() => {
-        stayBtn.click()
-      })
-      await act(async () => {
-        container.querySelector('[data-testid="agent-profile-save"]')!.click()
-        await flushMicrotasks()
+        blurElement(nameInput)
+        await flushMicrotasks(20)
       })
       expect(linkSpy).not.toHaveBeenCalled()
 
-      // 4. Browser-mode native file picker: browse button is visible without window.apsisDesktop,
-      // calls POST /api/apsis/core-infra/pick-path, populates path, and saves via the single unified Save button
+      // 4. Browser-mode native file picker: browse button calls POST /api/apsis/core-infra/pick-path
+      //    and immediately links the picked external file without needing a Save button
       const origFetch = globalThis.fetch
       const mockFetch = vi.fn(async () => ({
         ok: true,
@@ -2924,7 +2952,6 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       }))
       globalThis.fetch = mockFetch as unknown as typeof fetch
       try {
-        // Switch persona segment to "关联外部 Markdown"
         const extSegmentBtn = container
           .querySelector('[data-testid="agent-profile-persona-card"]')!
           .querySelectorAll('button[role="radio"]')
@@ -2933,14 +2960,13 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
           extSegmentBtn.click()
         })
 
-        // No duplicate "关联" button alongside unified "保存"
         expect(container.querySelector('[data-testid="agent-persona-link-external"]')).toBeNull()
         const browseBtn = container.querySelector('[data-testid="agent-persona-external-browse"]')!
         expect(browseBtn).not.toBeNull()
 
         await act(async () => {
           browseBtn.click()
-          await flushMicrotasks()
+          await flushMicrotasks(20)
         })
         expect(mockFetch).toHaveBeenCalledWith(
           '/api/apsis/core-infra/pick-path',
@@ -2949,16 +2975,30 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
         expect(
           container.querySelector('[data-testid="agent-persona-external-path"]')!.value,
         ).toBe('D:\\docs\\picked-persona.md')
-
-        // Unified Save links the picked external file
-        await act(async () => {
-          container.querySelector('[data-testid="agent-profile-save"]')!.click()
-          await flushMicrotasks()
-        })
         expect(linkSpy).toHaveBeenCalledWith('atlas', 'D:\\docs\\picked-persona.md')
       } finally {
         globalThis.fetch = origFetch
       }
+
+      // Pushing a deep link while Create form is dirty opens the unsaved confirmation modal
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-create-agent"]')!.click()
+        await flushMicrotasks()
+      })
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="agent-create-display-name"]')!,
+          'DeepLink Draft',
+        )
+      })
+      await act(async () => {
+        deepLink.push({ target: { agentId: 'nova', tab: 'memories' }, seq: 1 })
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
+      const deepLinkModal = doc.body.querySelector('[data-testid="memory-page-unsaved-modal"]')
+      expect(deepLinkModal).not.toBeNull()
+      expect(deepLinkModal?.closest('[data-apsis-modal-portal="true"]')?.parentNode).toBe(doc.body)
     })
   })
 
@@ -3095,6 +3135,1897 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
         container.querySelector('[data-testid="avatar-preset-icon-sparkles"]')!.click()
       })
       expect(container.querySelector('[data-testid="user-persona-avatar-popover"]')).toBeNull()
+    })
+  })
+
+  it('UX-7.9 regressions: memory inline edit hides duplicate read-only text, raw files drawer fixes read-only vs close affordance, and SOUL.md debounces + serializes saves', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+
+      // 1. Partner memories: clicking Edit hides read-only body text (zero duplicate content) and drawer shows quiet status + close button
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' },
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const firstItem = container
+        .querySelectorAll('article')
+        .find(el => el.getAttribute('data-testid')?.startsWith('memory-item-'))!
+      expect(firstItem).toBeDefined()
+      const editBtn = firstItem
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.memories.action.edit'))!
+      act(() => {
+        editBtn.click()
+      })
+      // While editing, no read-only <p> body remains alongside the <textarea>
+      expect(firstItem.querySelector('textarea')).not.toBeNull()
+      expect(firstItem.querySelector('p')).toBeNull()
+
+      // Cancel edit and open Raw Files drawer
+      const cancelBtn = firstItem
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.common.cancel'))!
+      act(() => {
+        cancelBtn.click()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-inspect-files-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      const drawer = doc.body.querySelector('[data-testid="memory-files-drawer"]')
+      expect(drawer).not.toBeNull()
+      expect(drawer!.querySelector('[data-testid="memory-drawer-close"]')).not.toBeNull()
+      expect(drawer!.textContent).toContain(tZh('memoryPage.common.readOnly'))
+      // Scope distinction label renders for files
+      expect(drawer!.textContent).toContain(tZh('memoryPage.memories.filesDrawer.scope.agent'))
+      act(() => {
+        drawer!.querySelector('[data-testid="memory-drawer-close"]')!.click()
+      })
+      expect(doc.body.querySelector('[data-testid="memory-files-drawer"]')).toBeNull()
+
+      // 2. Shared memories: inline edit also hides duplicate read-only body text
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-shared"]')!.click()
+        await flushMicrotasks()
+      })
+      const sharedItem = container
+        .querySelectorAll('article')
+        .find(el => el.getAttribute('data-testid')?.startsWith('shared-fact-m_'))!
+      expect(sharedItem).toBeDefined()
+      const sharedEditBtn = sharedItem
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.memories.action.edit'))!
+      act(() => {
+        sharedEditBtn.click()
+      })
+      expect(sharedItem.querySelector('textarea')).not.toBeNull()
+      expect(sharedItem.querySelector('p')).toBeNull()
+      const sharedCancelBtn = sharedItem
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.common.cancel'))!
+      act(() => {
+        sharedCancelBtn.click()
+      })
+
+      // 3. Profile SOUL.md auto-flushes on unmount/tab switch with serialized calls
+      const writeSpy = vi.spyOn(adapter.profiles, 'writeManagedPersona')
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-agent-default"]')!.click()
+        await flushMicrotasks()
+      })
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, '# Default Assistant — Auto Flushed on Tab Switch')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(20)
+      })
+      expect(writeSpy).toHaveBeenCalledWith(
+        'default',
+        '# Default Assistant — Auto Flushed on Tab Switch',
+      )
+    })
+  })
+
+  it('UX-7.9 R1 concurrency regressions: cross-remount write order (P1-01), A->B->A intent (P2-01), external switch flush (P1-04), failure recovery (P1-07), cleared greeting (P2-02), shared drawer scope (P2-07), and UserPersonas Done guard (P2-05)', async () => {
+    // 1. P1-01 & P2-01: Cross-remount serialization & A -> B (in-flight) -> A never drops A
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origUpdate = adapter.profiles.updateProfile.bind(adapter.profiles)
+      const callOrder: string[] = []
+      let releaseFirst!: () => void
+      const firstGate = new Promise<void>(resolve => {
+        releaseFirst = resolve
+      })
+      let callCount = 0
+      vi.spyOn(adapter.profiles, 'updateProfile').mockImplementation(async (id, patch) => {
+        callCount += 1
+        const name = patch.displayName ?? '(no-name)'
+        callOrder.push(`start:${name}`)
+        if (callCount === 1) {
+          await firstGate
+        }
+        const res = await origUpdate(id, patch)
+        callOrder.push(`end:${name}`)
+        return res
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // First edit ("First") is held in-flight; revert back to original "Default Assistant" (P2-01)
+      const nameInput1 = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput1, 'First')
+      })
+      await act(async () => {
+        blurElement(nameInput1)
+        await flushMicrotasks()
+      })
+      // Switch to Memories tab (unmounts AgentProfileTab) and back (remounts AgentProfileTab)
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks()
+      })
+      // Issue third edit "Default Assistant" (reverting back to original A while First is still in flight!)
+      const nameInput2 = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      expect(nameInput2.value).toBe('First')
+      act(() => {
+        changeInputValue(nameInput2, 'Default Assistant')
+      })
+      await act(async () => {
+        blurElement(nameInput2)
+        await flushMicrotasks()
+      })
+
+      // Second call MUST NOT start before First finishes (cross-remount serialization)
+      expect(callOrder).toEqual(['start:First'])
+
+      await act(async () => {
+        releaseFirst()
+        await flushMicrotasks(20)
+      })
+      expect(callOrder).toEqual([
+        'start:First',
+        'end:First',
+        'start:Default Assistant',
+        'end:Default Assistant',
+      ])
+    })
+
+    // 2. P1-04: Switching to External + linking + leaving MUST NOT re-enqueue old managed draft
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origWrite = adapter.profiles.writeManagedPersona.bind(adapter.profiles)
+      const ops: string[] = []
+      let releaseManaged!: () => void
+      const managedGate = new Promise<void>(resolve => {
+        releaseManaged = resolve
+      })
+      vi.spyOn(adapter.profiles, 'writeManagedPersona').mockImplementation(async (id, text) => {
+        ops.push(`managed:${text}`)
+        await managedGate
+        return origWrite(id, text)
+      })
+      const origLink = adapter.profiles.linkExternalPersona.bind(adapter.profiles)
+      vi.spyOn(adapter.profiles, 'linkExternalPersona').mockImplementation(async (id, p) => {
+        ops.push(`external:${p}`)
+        return origLink(id, p)
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'manual draft')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks()
+      })
+
+      // Switch to external track, type path, blur, then switch away before managed finishes
+      const extBtn = container
+        .querySelector('[data-testid="agent-profile-persona-card"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tEn('agentProfile.persona.modeExternal'))!
+      act(() => {
+        extBtn.click()
+      })
+      const extInput = container.querySelector('[data-testid="agent-persona-external-path"]')!
+      act(() => {
+        changeInputValue(extInput, '/requested.md')
+      })
+      await act(async () => {
+        blurElement(extInput)
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks()
+      })
+
+      await act(async () => {
+        releaseManaged()
+        await flushMicrotasks(20)
+      })
+      expect(ops).toEqual(['managed:manual draft', 'external:/requested.md'])
+    })
+
+    // 3. P1-07 & P2-02: Failed background save is recovered on revisit; cleared greeting never resurrects
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      vi.spyOn(adapter.profiles, 'updateProfile').mockRejectedValueOnce(new Error('Disk full'))
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Recovered Name')
+      })
+      // Switch away immediately -> flush fails while unmounted
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(20)
+      })
+      // Revisit profile -> failed draft and error MUST be recovered
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(20)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.value,
+      ).toBe('Recovered Name')
+      expect(container.textContent).toContain('Disk full')
+
+      // P2-02: Clear optional homeGreeting -> must NOT resurrect old greeting from prev spread
+      const moreToggle = container
+        .querySelector('[data-testid="agent-profile-tab"]')!
+        .querySelectorAll('button[aria-expanded]')
+        .find(b => b.textContent?.includes(tEn('agentProfile.moreToggle')))!
+      act(() => {
+        moreToggle.click()
+      })
+      const greetingInput = container.querySelector('[data-testid="agent-profile-home-greeting"]')!
+      act(() => {
+        changeInputValue(greetingInput, 'Temp greeting')
+      })
+      await act(async () => {
+        blurElement(greetingInput)
+        await flushMicrotasks(20)
+      })
+      expect(greetingInput.value).toBe('Temp greeting')
+      act(() => {
+        changeInputValue(greetingInput, '')
+      })
+      await act(async () => {
+        blurElement(greetingInput)
+        await flushMicrotasks(20)
+      })
+      expect(greetingInput.value).toBe('')
+    })
+
+    // 4. P2-07: Shared Memory raw files drawer only lists shared files (never default agent CORE.md)
+    await withMountedDom(async ({ container, doc, root }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'shared' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="shared-inspect-files-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      const drawer = doc.body.querySelector('[data-testid="shared-files-drawer"]')
+      expect(drawer).not.toBeNull()
+      expect(drawer!.textContent).not.toContain('CORE.md')
+      expect(drawer!.textContent).toContain('facts.md')
+    })
+
+    // 5. P2-05: UserPersonasView Done waits without discarding bio typed while waiting
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origUpdate = adapter.profiles.updateUserPersona.bind(adapter.profiles)
+      let releaseFirst!: () => void
+      const firstGate = new Promise<void>(resolve => {
+        releaseFirst = resolve
+      })
+      vi.spyOn(adapter.profiles, 'updateUserPersona').mockImplementationOnce(async (id, patch) => {
+        await firstGate
+        return origUpdate(id, patch)
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'user-personas' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="user-persona-name-input"]')!,
+          'Architect Waiting',
+        )
+      })
+      // Click Done while save is pending
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+        await flushMicrotasks()
+      })
+      // User types a new bio while Done is awaiting the first save
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="user-persona-bio-input"]')!,
+          'Typed while waiting',
+        )
+      })
+      await act(async () => {
+        releaseFirst()
+        await flushMicrotasks(20)
+      })
+      // Form MUST remain open so the newly typed bio is NOT discarded
+      expect(container.querySelector('[data-testid="user-persona-form"]')).not.toBeNull()
+      expect(
+        container.querySelector('[data-testid="user-persona-bio-input"]')!.value,
+      ).toBe('Typed while waiting')
+    })
+  })
+
+  it('[UX-7.9 R2] hardens coordinator remount sync, failed-draft precedence, SSE conflict suspension, same-source SHA, source switching, incarnation pruning, hydration fences, and UserPersonasView Done', async () => {
+    // R2-P1-01: Untouched remount while background growth acceptance is in flight live-syncs & never clobbers on unmount
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origReview = adapter.memory.reviewGrowthProposal.bind(adapter.memory)
+      const origGetProfile = adapter.profiles.getProfile.bind(adapter.profiles)
+      const writeSpy = vi.spyOn(adapter.profiles, 'writeManagedPersona')
+
+      let releaseGrowth!: () => void
+      const growthGate = new Promise<void>(resolve => {
+        releaseGrowth = resolve
+      })
+      let growthCommitted = false
+
+      vi.spyOn(adapter.memory, 'reviewGrowthProposal').mockImplementationOnce(async (id, opts) => {
+        await growthGate
+        growthCommitted = true
+        return origReview(id, opts)
+      })
+      vi.spyOn(adapter.profiles, 'getProfile').mockImplementation(async (id, opts) => {
+        const res = await origGetProfile(id, opts)
+        return {
+          ...res,
+          personaContent: growthCommitted ? 'Accepted growth soul' : 'Original pre-growth soul',
+        }
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      // Expand & accept growth suggestion, then switch away and remount while growth is still in flight
+      act(() => {
+        container.querySelector('[data-testid="agent-profile-growth-suggestions-toggle"]')!.click()
+      })
+      await act(async () => {
+        const acceptBtn = container
+          .querySelectorAll('button')
+          .find(b => b.getAttribute('data-testid')?.startsWith('agent-growth-accept-'))!
+        acceptBtn.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(15)
+      })
+      // New mount hydrated pre-growth soul; now growth finishes in background
+      await act(async () => {
+        releaseGrowth()
+        await flushMicrotasks(25)
+      })
+      // Untouched remount MUST live-sync to accepted growth soul
+      expect(
+        container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
+      ).toBe('Accepted growth soul')
+
+      // Unmount new tab -> MUST NOT overwrite accepted growth soul with old pre-growth text
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(15)
+      })
+      expect(writeSpy).not.toHaveBeenCalled()
+    })
+
+    // R2-P1-02: Revert clears failedDraft + newer retry supersedes failedDraft + rollback clears failedDraft
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origUpdate = adapter.profiles.updateProfile.bind(adapter.profiles)
+      vi.spyOn(adapter.profiles, 'updateProfile').mockRejectedValueOnce(new Error('Name failed'))
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      const originalName = nameInput.value
+      act(() => {
+        changeInputValue(nameInput, 'Bad Name')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(15)
+      })
+      expect(container.textContent).toContain('Name failed')
+
+      // Revert back to original name & blur -> failedDraft & error banner MUST clear
+      act(() => {
+        changeInputValue(nameInput, originalName)
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(15)
+      })
+      expect(container.textContent).not.toContain('Name failed')
+
+      // Fail again, then retry with a newer pending save and remount mid-flight -> retry MUST beat old failedDraft
+      vi.spyOn(adapter.profiles, 'updateProfile').mockRejectedValueOnce(new Error('Second fail'))
+      act(() => {
+        changeInputValue(nameInput, 'Failed V2')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(15)
+      })
+      let releaseRetry!: () => void
+      const retryGate = new Promise<void>(resolve => {
+        releaseRetry = resolve
+      })
+      vi.spyOn(adapter.profiles, 'updateProfile').mockImplementationOnce(async (id, patch) => {
+        await retryGate
+        return origUpdate(id, patch)
+      })
+      act(() => {
+        changeInputValue(nameInput, 'Newer Retry V3')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      // Remount while retry V3 is still in flight
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(15)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.value,
+      ).toBe('Newer Retry V3')
+      await act(async () => {
+        releaseRetry()
+        await flushMicrotasks(20)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.value,
+      ).toBe('Newer Retry V3')
+    })
+
+    // R2-P1-03: Growth acceptance preserves unresolved failed manual draft and shows conflict banner
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origGetProfile = adapter.profiles.getProfile.bind(adapter.profiles)
+      vi.spyOn(adapter.profiles, 'writeManagedPersona').mockRejectedValueOnce(new Error('Write blocked'))
+      let growthAccepted = false
+      const origReview = adapter.memory.reviewGrowthProposal.bind(adapter.memory)
+      vi.spyOn(adapter.memory, 'reviewGrowthProposal').mockImplementationOnce(async (id, opts) => {
+        growthAccepted = true
+        return origReview(id, opts)
+      })
+      vi.spyOn(adapter.profiles, 'getProfile').mockImplementation(async (id, opts) => {
+        const res = await origGetProfile(id, opts)
+        return {
+          ...res,
+          personaContent: growthAccepted ? 'Growth server soul' : (res.personaContent ?? 'Initial soul'),
+        }
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'My precious failed manual draft')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(15)
+      })
+      expect(container.textContent).toContain('Write blocked')
+
+      // Accept growth suggestion -> MUST keep failed manual draft in editor & show conflict banner
+      act(() => {
+        container.querySelector('[data-testid="agent-profile-growth-suggestions-toggle"]')!.click()
+      })
+      await act(async () => {
+        const acceptBtn = container
+          .querySelectorAll('button')
+          .find(b => b.getAttribute('data-testid')?.startsWith('agent-growth-accept-'))!
+        acceptBtn.click()
+        await flushMicrotasks(20)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
+      ).toBe('My precious failed manual draft')
+      expect(
+        container.querySelector('[data-testid="agent-profile-external-conflict"]'),
+      ).not.toBeNull()
+    })
+
+    // R2-P1-04 (a, b, c) & R2-P1-05: Blur keeps conflict suspended; name save doesn't mask persona SHA conflict;
+    // typing C during B vs remote D still suspends; same-source contentSha256 triggers conflict + forwards expectedBaseSha256
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const baseState = adapter.state.getSnapshot()
+      let currentState = {
+        ...baseState,
+        profiles: baseState.profiles.map(p =>
+          p.agentId === 'default'
+            ? {
+                ...p,
+                updatedAt: '2026-12-24T10:00:00.000Z',
+                personaStatus: {
+                  state: 'ready' as const,
+                  targetFilePath: 'agents/default/SOUL.md',
+                  charCount: 12,
+                  contentSha256: 'sha-v1',
+                },
+              }
+            : p,
+        ),
+      }
+      const stateListeners = new Set<() => void>()
+      const emitCustomState = (next: typeof currentState) => {
+        currentState = next
+        for (const fn of [...stateListeners]) fn()
+      }
+      const wrappedAdapter: ApsisMemoryPageAdapter = {
+        ...adapter,
+        state: {
+          getSnapshot: () => currentState,
+          subscribe: fn => {
+            stateListeners.add(fn)
+            return () => stateListeners.delete(fn)
+          },
+        },
+        profiles: {
+          ...adapter.profiles,
+          getProfile: async (id, opts) => {
+            const res = await adapter.profiles.getProfile(id, opts)
+            const snapP = currentState.profiles.find(p => p.agentId === id)
+            return {
+              ...res,
+              profile: snapP ? { ...res.profile, ...snapP } : res.profile,
+            }
+          },
+        },
+      }
+
+      const updateSpy = vi.spyOn(wrappedAdapter.profiles, 'updateProfile')
+      const writePersonaSpy = vi.spyOn(wrappedAdapter.profiles, 'writeManagedPersona')
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter: wrappedAdapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      // R2-P1-04a: Local edit + remote SSE update -> conflict banner -> blur MUST NOT overwrite remote value
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Local Draft Name')
+      })
+      await act(async () => {
+        emitCustomState({
+          ...currentState,
+          profiles: currentState.profiles.map(p =>
+            p.agentId === 'default'
+              ? { ...p, displayName: 'Remote Authoritative Name', updatedAt: '2026-12-24T10:01:00.000Z' }
+              : p,
+          ),
+        })
+        await flushMicrotasks(15)
+      })
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).not.toBeNull()
+      updateSpy.mockClear()
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(15)
+      })
+      expect(updateSpy).not.toHaveBeenCalled()
+
+      // Reload clears conflict cleanly
+      await act(async () => {
+        container.querySelector('[data-testid="agent-profile-external-conflict-reload"]')!.click()
+        await flushMicrotasks(15)
+      })
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).toBeNull()
+
+      // R2-P1-04b & R2-P1-05: In-flight name save does NOT mask concurrent managed SOUL.md contentSha256 change
+      let releaseNameSave!: () => void
+      const nameSaveGate = new Promise<void>(resolve => {
+        releaseNameSave = resolve
+      })
+      updateSpy.mockImplementationOnce(async (id, patch) => {
+        await nameSaveGate
+        return {
+          ...currentState.profiles.find(p => p.agentId === id)!,
+          ...patch,
+          displayName: patch.displayName ?? 'Remote Authoritative Name',
+          updatedAt: '2026-12-24T10:02:00.000Z',
+        }
+      })
+
+      act(() => {
+        changeInputValue(nameInput, 'Saving B')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      // User also types C into name while B is in flight, AND edits persona locally
+      act(() => {
+        changeInputValue(nameInput, 'Typed C While B In Flight')
+      })
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'Local dirty soul')
+      })
+      // Remote tab updates BOTH name to D (updatedAt newer than B) AND managed SOUL.md sha -> sha-v2
+      await act(async () => {
+        emitCustomState({
+          ...currentState,
+          profiles: currentState.profiles.map(p =>
+            p.agentId === 'default'
+              ? {
+                  ...p,
+                  displayName: 'Remote D',
+                  updatedAt: '2026-12-24T10:03:00.000Z',
+                  personaStatus: {
+                    state: 'ready' as const,
+                    targetFilePath: 'agents/default/SOUL.md',
+                    charCount: 20,
+                    contentSha256: 'sha-v2',
+                  },
+                }
+              : p,
+          ),
+        })
+        await flushMicrotasks(10)
+      })
+      // Even while name save B is still in flight, same-source contentSha256 change MUST trigger conflict!
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).not.toBeNull()
+
+      // Release B (older updatedAt than Remote D) -> R2-P1-04c MUST keep displayName conflict-suspended so C doesn't clobber D on blur!
+      await act(async () => {
+        releaseNameSave()
+        await flushMicrotasks(20)
+      })
+      updateSpy.mockClear()
+      writePersonaSpy.mockClear()
+      await act(async () => {
+        blurElement(nameInput)
+        blurElement(editor)
+        await flushMicrotasks(15)
+      })
+      expect(updateSpy).not.toHaveBeenCalled()
+      expect(writePersonaSpy).not.toHaveBeenCalled()
+
+      // After explicit reload, saving managed persona forwards expectedBaseSha256 ('sha-v2')
+      await act(async () => {
+        container.querySelector('[data-testid="agent-profile-external-conflict-reload"]')!.click()
+        await flushMicrotasks(15)
+      })
+      act(() => {
+        changeInputValue(editor, 'Fresh post-reload soul')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(20)
+      })
+      expect(writePersonaSpy).toHaveBeenCalledWith('default', 'Fresh post-reload soul', {
+        expectedBaseSha256: 'sha-v2',
+      })
+    })
+
+    // R2-P1-06: Clicking already-selected Managed tab or peeking External without linking does NOT drop queued managed write
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origWrite = adapter.profiles.writeManagedPersona.bind(adapter.profiles)
+      const origUpdate = adapter.profiles.updateProfile.bind(adapter.profiles)
+      let releaseName!: () => void
+      const nameGate = new Promise<void>(resolve => {
+        releaseName = resolve
+      })
+      vi.spyOn(adapter.profiles, 'updateProfile').mockImplementationOnce(async (id, patch) => {
+        await nameGate
+        return origUpdate(id, patch)
+      })
+      const writeSpy = vi.spyOn(adapter.profiles, 'writeManagedPersona').mockImplementation(origWrite)
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      // Block queue with name save, then queue a managed persona save behind it
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Queue Blocker')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'Queued managed text')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(5)
+      })
+
+      // Click already-selected Managed tab, peek at External tab without linking, and click Managed back
+      const radios = Array.from(
+        container
+          .querySelector('[data-testid="agent-profile-persona-card"]')!
+          .querySelectorAll('button[role="radio"]'),
+      )
+      const managedBtn = radios.find(b => b.textContent === tEn('agentProfile.persona.modeManaged'))!
+      const externalBtn = radios.find(b => b.textContent === tEn('agentProfile.persona.modeExternal'))!
+      act(() => {
+        managedBtn.click()
+        externalBtn.click()
+        managedBtn.click()
+      })
+
+      await act(async () => {
+        releaseName()
+        await flushMicrotasks(25)
+      })
+      expect(writeSpy).toHaveBeenCalledWith('default', 'Queued managed text')
+    })
+
+    // R2-P1-07: Recreating a purged slug with new createdAt does NOT inherit stale failedDraft
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const baseState = adapter.state.getSnapshot()
+      let currentState = {
+        ...baseState,
+        profiles: [
+          ...baseState.profiles,
+          {
+            agentId: 'reborn',
+            displayName: 'Old Reborn',
+            createdAt: '2026-12-24T01:00:00.000Z',
+            updatedAt: '2026-12-24T01:00:00.000Z',
+          },
+        ],
+      }
+      const listeners = new Set<() => void>()
+      const emitState = (next: typeof currentState) => {
+        currentState = next
+        for (const fn of [...listeners]) fn()
+      }
+      const wrappedAdapter: ApsisMemoryPageAdapter = {
+        ...adapter,
+        state: {
+          getSnapshot: () => currentState,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        profiles: {
+          ...adapter.profiles,
+          getProfile: async id => {
+            const p = currentState.profiles.find(x => x.agentId === id) ?? currentState.profiles[0]!
+            return { profile: p, personaContent: '' }
+          },
+          updateProfile: async () => {
+            throw new Error('Old incarnation fail')
+          },
+        },
+      }
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter: wrappedAdapter,
+            initialSelection: { kind: 'agent', agentId: 'reborn', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Stale Old Draft')
+      })
+      // Switch away so unmount flushes and records failure for incarnation #1
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(20)
+      })
+
+      // Externally recreate 'reborn' with a new createdAt (without intermediate removal) -> incarnation key changes!
+      await act(async () => {
+        emitState({
+          ...currentState,
+          profiles: currentState.profiles.map(p =>
+            p.agentId === 'reborn'
+              ? {
+                  ...p,
+                  displayName: 'Fresh Reborn',
+                  createdAt: '2026-12-24T02:00:00.000Z',
+                  updatedAt: '2026-12-24T02:00:00.000Z',
+                }
+              : p,
+          ),
+        })
+        await flushMicrotasks(10)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(20)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.value,
+      ).toBe('Fresh Reborn')
+      expect(container.textContent).not.toContain('Old incarnation fail')
+    })
+
+    // R2-P2-01: Inputs remain disabled until initial detail finishes hydrating
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origGetProfile = adapter.profiles.getProfile.bind(adapter.profiles)
+      let releaseLoad!: () => void
+      const loadGate = new Promise<void>(resolve => {
+        releaseLoad = resolve
+      })
+      vi.spyOn(adapter.profiles, 'getProfile').mockImplementationOnce(async (id, opts) => {
+        await loadGate
+        return origGetProfile(id, opts)
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(5)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.hasAttribute('disabled'),
+      ).toBe(true)
+      await act(async () => {
+        releaseLoad()
+        await flushMicrotasks(20)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.hasAttribute('disabled'),
+      ).toBe(false)
+    })
+
+    // R2-P2-03 & R2-P2-04: UserPersonasView reverting failed edit clears failedDraft so Done closes;
+    // selecting preset avatar while Done waits keeps form open
+    await withMountedDom(async ({ container, doc, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origUpdate = adapter.profiles.updateUserPersona.bind(adapter.profiles)
+      vi.spyOn(adapter.profiles, 'updateUserPersona').mockRejectedValueOnce(new Error('Persona err'))
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'user-personas' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      const nameInput = container.querySelector('[data-testid="user-persona-name-input"]')!
+      const origName = nameInput.value
+      act(() => {
+        changeInputValue(nameInput, 'Failing Persona Name')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(15)
+      })
+      expect(container.querySelector('[data-testid="user-persona-form-error"]')).not.toBeNull()
+
+      // Revert back to original confirmed name -> Done MUST clear failedDraft and close cleanly!
+      act(() => {
+        changeInputValue(nameInput, origName)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+        await flushMicrotasks(20)
+      })
+      expect(container.querySelector('[data-testid="user-persona-form"]')).toBeNull()
+
+      // R2-P2-04: Reopen, queue a slow save, click Done, pick a preset avatar while Done waits -> form MUST stay open
+      let releaseSlow!: () => void
+      const slowGate = new Promise<void>(resolve => {
+        releaseSlow = resolve
+      })
+      vi.spyOn(adapter.profiles, 'updateUserPersona').mockImplementationOnce(async (id, patch) => {
+        await slowGate
+        return origUpdate(id, patch)
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="user-persona-name-input"]')!,
+          'Slow Architect',
+        )
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+        await flushMicrotasks(5)
+      })
+      // Open avatar picker and select a preset while Done is awaiting slowGate
+      act(() => {
+        container.querySelector('[data-testid="user-persona-avatar-upload"]')!.click()
+      })
+      const presetBtn = doc.body
+        .querySelectorAll('button')
+        .find(b => b.getAttribute('data-testid')?.startsWith('avatar-preset-icon-'))
+      expect(presetBtn).toBeDefined()
+      act(() => {
+        presetBtn!.click()
+      })
+      await act(async () => {
+        releaseSlow()
+        await flushMicrotasks(25)
+      })
+      expect(container.querySelector('[data-testid="user-persona-form"]')).not.toBeNull()
+    })
+  })
+
+  it('[UX-7.9 R3] verifies failed-link recovery, intermediate ACK preservation, epoch/dequeue conflict guards, persistent remount conflicts, strict slot identity, forced-reload disable, and UserPersonasView R3 invariants', async () => {
+    // R3-P1-01: Failed external link does NOT brick managed editor saves after switching back to Managed
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      vi.spyOn(adapter.profiles, 'linkExternalPersona').mockRejectedValueOnce(new Error('File not found'))
+      const writeSpy = vi.spyOn(adapter.profiles, 'writeManagedPersona')
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const radios = Array.from(
+        container
+          .querySelector('[data-testid="agent-profile-persona-card"]')!
+          .querySelectorAll('button[role="radio"]'),
+      )
+      const extBtn = radios.find(b => b.textContent === tEn('agentProfile.persona.modeExternal'))!
+      const managedBtn = radios.find(b => b.textContent === tEn('agentProfile.persona.modeManaged'))!
+
+      act(() => {
+        extBtn.click()
+      })
+      const extInput = container.querySelector('[data-testid="agent-persona-external-path"]')!
+      act(() => {
+        changeInputValue(extInput, '/missing.md')
+      })
+      await act(async () => {
+        blurElement(extInput)
+        await flushMicrotasks(15)
+      })
+      expect(container.textContent).toContain('File not found')
+
+      // Clear path, switch back to Managed, edit M and blur -> MUST save M!
+      act(() => {
+        changeInputValue(extInput, '')
+        managedBtn.click()
+      })
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'Recovered Managed M')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(20)
+      })
+      expect(writeSpy).toHaveBeenCalledWith('default', 'Recovered Managed M')
+    })
+
+    // R3-P1-02: Intermediate ACK of B while C is queued never rewrites remounted editor back to B
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origWrite = adapter.profiles.writeManagedPersona.bind(adapter.profiles)
+      const writes: string[] = []
+      let releaseB!: () => void
+      let releaseC!: () => void
+      const gateB = new Promise<void>(r => {
+        releaseB = r
+      })
+      const gateC = new Promise<void>(r => {
+        releaseC = r
+      })
+      vi.spyOn(adapter.profiles, 'writeManagedPersona').mockImplementation(async (id, text) => {
+        writes.push(text)
+        if (text === 'Body B') await gateB
+        if (text === 'Body C') await gateC
+        return origWrite(id, text)
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'Body B')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(5)
+      })
+      act(() => {
+        changeInputValue(editor, 'Body C')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(5)
+      })
+
+      // Switch away & back while B and C are pending
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(15)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
+      ).toBe('Body C')
+
+      // Release B -> editor MUST remain Body C (not overwritten to B!)
+      await act(async () => {
+        releaseB()
+        await flushMicrotasks(15)
+      })
+      const editorAfterB = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      expect(editorAfterB.value).toBe('Body C')
+      await act(async () => {
+        blurElement(editorAfterB)
+        releaseC()
+        await flushMicrotasks(25)
+      })
+      expect(writes).toEqual(['Body B', 'Body C'])
+    })
+
+    // R3-P1-03 & R3-P1-04: Queued M behind in-flight growth G is blocked by personaEpoch & conflict survives remount!
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origReview = adapter.memory.reviewGrowthProposal.bind(adapter.memory)
+      const origGetProfile = adapter.profiles.getProfile.bind(adapter.profiles)
+      const writeSpy = vi.spyOn(adapter.profiles, 'writeManagedPersona')
+
+      let releaseGrowth!: () => void
+      const growthGate = new Promise<void>(r => {
+        releaseGrowth = r
+      })
+      let growthDone = false
+      vi.spyOn(adapter.memory, 'reviewGrowthProposal').mockImplementationOnce(async (id, opts) => {
+        await growthGate
+        growthDone = true
+        return origReview(id, opts)
+      })
+      vi.spyOn(adapter.profiles, 'getProfile').mockImplementation(async (id, opts) => {
+        const res = await origGetProfile(id, opts)
+        return {
+          ...res,
+          personaContent: growthDone ? 'Growth G' : 'Base A',
+          profile: {
+            ...res.profile,
+            personaStatus: {
+              state: 'ready' as const,
+              targetFilePath: 'agents/default/SOUL.md',
+              charCount: growthDone ? 8 : 6,
+              contentSha256: growthDone ? 'sha-G' : 'sha-A',
+            },
+          },
+        }
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      // Start growth accept, remount, edit M based on A and blur so M queues behind growth
+      act(() => {
+        container.querySelector('[data-testid="agent-profile-growth-suggestions-toggle"]')!.click()
+      })
+      await act(async () => {
+        container
+          .querySelectorAll('button')
+          .find(b => b.getAttribute('data-testid')?.startsWith('agent-growth-accept-'))!
+          .click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(15)
+      })
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'Queued Draft M')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(5)
+      })
+
+      // Release growth -> M MUST NOT call writeManagedPersona, and conflict banner MUST appear
+      await act(async () => {
+        releaseGrowth()
+        await flushMicrotasks(30)
+      })
+      expect(writeSpy).not.toHaveBeenCalled()
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).not.toBeNull()
+
+      // R3-P1-04: Switch away and remount -> M AND conflict banner MUST survive, and blur MUST NOT overwrite G!
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(10)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(20)
+      })
+      const editorAfterRemount = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      expect(editorAfterRemount.value).toBe('Queued Draft M')
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).not.toBeNull()
+      await act(async () => {
+        blurElement(editorAfterRemount)
+        await flushMicrotasks(15)
+      })
+      expect(writeSpy).not.toHaveBeenCalled()
+    })
+
+    // R3-P1-05 & R3-P1-10: Queued C behind B is blocked at dequeue when remote D arrives; forced Reload disables inputs!
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const baseState = adapter.state.getSnapshot()
+      let currentState = {
+        ...baseState,
+        profiles: baseState.profiles.map(p =>
+          p.agentId === 'default' ? { ...p, updatedAt: '2026-12-24T10:00:00.000Z' } : p,
+        ),
+      }
+      const listeners = new Set<() => void>()
+      const emitCustomState = (next: typeof currentState) => {
+        currentState = next
+        for (const fn of [...listeners]) fn()
+      }
+      const sentNames: string[] = []
+      let releaseB!: () => void
+      const gateB = new Promise<void>(r => {
+        releaseB = r
+      })
+      let holdReload = false
+      let releaseReload!: () => void
+      const reloadGate = new Promise<void>(r => {
+        releaseReload = r
+      })
+
+      const wrappedAdapter: ApsisMemoryPageAdapter = {
+        ...adapter,
+        state: {
+          getSnapshot: () => currentState,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        profiles: {
+          ...adapter.profiles,
+          getProfile: async (id, opts) => {
+            if (holdReload) await reloadGate
+            const res = await adapter.profiles.getProfile(id, opts)
+            const snapP = currentState.profiles.find(p => p.agentId === id)
+            return { ...res, profile: snapP ? { ...res.profile, ...snapP } : res.profile }
+          },
+          updateProfile: async (id, patch) => {
+            if (patch.displayName) sentNames.push(patch.displayName)
+            if (patch.displayName === 'Name B') await gateB
+            return {
+              ...currentState.profiles.find(p => p.agentId === id)!,
+              ...patch,
+              displayName: patch.displayName ?? 'Assistant',
+              updatedAt: '2026-12-24T10:01:00.000Z',
+            }
+          },
+        },
+      }
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter: wrappedAdapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      // Save B (delayed), then type C and blur BEFORE B returns -> C is queued behind B!
+      act(() => {
+        changeInputValue(nameInput, 'Name B')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      act(() => {
+        changeInputValue(nameInput, 'Name C')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      // Remote D arrives with newer updatedAt than B
+      await act(async () => {
+        emitCustomState({
+          ...currentState,
+          profiles: currentState.profiles.map(p =>
+            p.agentId === 'default'
+              ? { ...p, displayName: 'Remote D', updatedAt: '2026-12-24T10:05:00.000Z' }
+              : p,
+          ),
+        })
+        await flushMicrotasks(5)
+      })
+      // Release B -> B detects conflict with D and queued C MUST NOT be sent!
+      await act(async () => {
+        releaseB()
+        await flushMicrotasks(25)
+      })
+      expect(sentNames).toEqual(['Name B'])
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).not.toBeNull()
+
+      // R3-P1-10: Clicking Reload disables inputs while getProfile is in flight!
+      holdReload = true
+      await act(async () => {
+        container.querySelector('[data-testid="agent-profile-external-conflict-reload"]')!.click()
+        await flushMicrotasks(5)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.hasAttribute('disabled'),
+      ).toBe(true)
+      await act(async () => {
+        releaseReload()
+        await flushMicrotasks(20)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.hasAttribute('disabled'),
+      ).toBe(false)
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.value,
+      ).toBe('Remote D')
+    })
+
+    // R3-P2-03: Reverting failed managed persona edit back to original clears error banner across remounts
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      vi.spyOn(adapter.profiles, 'writeManagedPersona').mockRejectedValueOnce(new Error('Soul save err'))
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      const origContent = editor.value
+      act(() => {
+        changeInputValue(editor, 'Broken draft')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(15)
+      })
+      expect(container.textContent).toContain('Soul save err')
+
+      // Revert back to original -> error MUST clear and NOT return on remount!
+      act(() => {
+        changeInputValue(editor, origContent)
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(15)
+      })
+      expect(container.textContent).not.toContain('Soul save err')
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(15)
+      })
+      expect(container.textContent).not.toContain('Soul save err')
+    })
+
+    // R3-P1-08 & R3-P1-09: UserPersonasView newer C beats failed B on remount, and editing only bio never submits untouched displayName
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origUpdate = adapter.profiles.updateUserPersona.bind(adapter.profiles)
+      const patches: Array<{ id: string; patch: Record<string, unknown> }> = []
+      let failB!: () => void
+      let releaseC!: () => void
+      const gateB = new Promise<void>((_, rej) => {
+        failB = () => rej(new Error('B failed'))
+      })
+      const gateC = new Promise<void>(r => {
+        releaseC = r
+      })
+      vi.spyOn(adapter.profiles, 'updateUserPersona').mockImplementation(async (id, patch) => {
+        patches.push({ id, patch: { ...patch } })
+        if (patch.displayName === 'Name B') {
+          await gateB
+        }
+        if (patch.displayName === 'Name C') {
+          await gateC
+        }
+        return origUpdate(id, patch)
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'user-personas' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      const nameInput = container.querySelector('[data-testid="user-persona-name-input"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Name B')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      act(() => {
+        changeInputValue(nameInput, 'Name C')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      // Switch away to Shared Memories (full unmount) while B fails and C stays pending
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-shared"]')!.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        failB()
+        await flushMicrotasks(15)
+      })
+      // Return to User Personas and reopen architect -> MUST display newer queued 'Name C', NOT failed 'Name B'
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-user-personas"]')!.click()
+        await flushMicrotasks(10)
+      })
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      expect(
+        container.querySelector('[data-testid="user-persona-name-input"]')!.value,
+      ).toBe('Name C')
+      await act(async () => {
+        releaseC()
+        await flushMicrotasks(25)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+        await flushMicrotasks(20)
+      })
+      // Never rolls back to Name B!
+      expect(patches.map(p => p.patch.displayName).filter(Boolean)).toEqual(['Name B', 'Name C'])
+
+      // R3-P1-09: Remote rename of architect + only editing bio twice never submits untouched displayName!
+      patches.length = 0
+      vi.spyOn(adapter.profiles, 'updateUserPersona').mockImplementation(async (id, patch) => {
+        patches.push({ id, patch: { ...patch } })
+        const res = await origUpdate(id, patch)
+        return { ...res, displayName: 'OTHER WINDOW' }
+      })
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      const bioInput = container.querySelector('[data-testid="user-persona-bio-input"]')!
+      act(() => {
+        changeInputValue(bioInput, 'Bio v1')
+      })
+      await act(async () => {
+        blurElement(bioInput)
+        await flushMicrotasks(15)
+      })
+      act(() => {
+        changeInputValue(bioInput, 'Bio v2')
+      })
+      await act(async () => {
+        blurElement(bioInput)
+        await flushMicrotasks(15)
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-form-done"]')!.click()
+        await flushMicrotasks(20)
+      })
+      expect(patches.every(p => p.patch.displayName === undefined)).toBe(true)
+    })
+  })
+
+  it('[UX-7.9 R4] enforces failed-draft base SHA promotion, forced-reload queue invalidation, external-link editor lock, and persona queued-bio failure preservation', async () => {
+    // R4-P1-01: Failed managed draft B based on sha-A does NOT inherit remote sha-D after remount
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      let serverContent = 'Body A'
+      let serverSha = 'a'.repeat(64)
+      const origGet = adapter.profiles.getProfile.bind(adapter.profiles)
+      vi.spyOn(adapter.profiles, 'getProfile').mockImplementation(async (id, opts) => {
+        const res = await origGet(id, opts)
+        return {
+          ...res,
+          personaContent: serverContent,
+          profile: {
+            ...res.profile,
+            personaStatus: {
+              state: 'ready' as const,
+              targetFilePath: 'agents/default/SOUL.md',
+              charCount: serverContent.length,
+              contentSha256: serverSha,
+            },
+          },
+        }
+      })
+      const writeSpy = vi
+        .spyOn(adapter.profiles, 'writeManagedPersona')
+        .mockRejectedValueOnce(new Error('Network down'))
+        .mockRejectedValueOnce(new Error('Network down on unmount'))
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'Failed Draft B')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(15)
+      })
+      // Switch away; remote updates to D with sha-D
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks(10)
+      })
+      serverContent = 'Remote D'
+      serverSha = 'd'.repeat(64)
+
+      // Return -> MUST promote Failed Draft B to conflict state (never blur-submit with sha-D!)
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-profile"]')!.click()
+        await flushMicrotasks(20)
+      })
+      const editorAfter = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      expect(editorAfter.value).toBe('Failed Draft B')
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).not.toBeNull()
+      writeSpy.mockClear()
+      await act(async () => {
+        blurElement(editorAfter)
+        await flushMicrotasks(15)
+      })
+      expect(writeSpy).not.toHaveBeenCalled()
+    })
+
+    // R4-P1-06: Forced Reload invalidates earlier queued C behind in-flight persona B
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const baseState = adapter.state.getSnapshot()
+      let currentState = {
+        ...baseState,
+        profiles: baseState.profiles.map(p =>
+          p.agentId === 'default' ? { ...p, updatedAt: '2026-12-24T10:00:00.000Z' } : p,
+        ),
+      }
+      const listeners = new Set<() => void>()
+      const emitCustomState = (next: typeof currentState) => {
+        currentState = next
+        for (const fn of [...listeners]) fn()
+      }
+      let releasePersonaB!: () => void
+      const personaGate = new Promise<void>(r => {
+        releasePersonaB = r
+      })
+      const origWrite = adapter.profiles.writeManagedPersona.bind(adapter.profiles)
+      const updateSpy = vi.fn(async (id: string, patch: Record<string, unknown>) => ({
+        ...currentState.profiles.find(p => p.agentId === id)!,
+        ...patch,
+        displayName: String(patch.displayName ?? 'Assistant'),
+        updatedAt: '2026-12-24T10:01:00.000Z',
+      }))
+
+      const wrappedAdapter: ApsisMemoryPageAdapter = {
+        ...adapter,
+        state: {
+          getSnapshot: () => currentState,
+          subscribe: fn => {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+        profiles: {
+          ...adapter.profiles,
+          getProfile: async (id, opts) => {
+            const res = await adapter.profiles.getProfile(id, opts)
+            const snapP = currentState.profiles.find(p => p.agentId === id)
+            return { ...res, profile: snapP ? { ...res.profile, ...snapP } : res.profile }
+          },
+          writeManagedPersona: async (id, text) => {
+            await personaGate
+            return origWrite(id, text)
+          },
+          updateProfile: updateSpy,
+        },
+      }
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter: wrappedAdapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      // Block queue with managed persona B, queue name C behind it
+      const editor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      act(() => {
+        changeInputValue(editor, 'Blocking B')
+      })
+      await act(async () => {
+        blurElement(editor)
+        await flushMicrotasks(5)
+      })
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Queued Name C')
+      })
+      await act(async () => {
+        blurElement(nameInput)
+        await flushMicrotasks(5)
+      })
+      // Remote updates name to D -> triggers conflict banner -> user clicks Forced Reload
+      await act(async () => {
+        emitCustomState({
+          ...currentState,
+          profiles: currentState.profiles.map(p =>
+            p.agentId === 'default'
+              ? { ...p, displayName: 'Remote D', updatedAt: '2026-12-24T10:05:00.000Z' }
+              : p,
+          ),
+        })
+        await flushMicrotasks(10)
+      })
+      expect(container.querySelector('[data-testid="agent-profile-external-conflict"]')).not.toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="agent-profile-external-conflict-reload"]')!.click()
+        await flushMicrotasks(15)
+      })
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.value,
+      ).toBe('Remote D')
+      // Release B -> pre-reload queued C MUST NOT fire!
+      await act(async () => {
+        releasePersonaB()
+        await flushMicrotasks(25)
+      })
+      expect(updateSpy).not.toHaveBeenCalled()
+      expect(
+        container.querySelector('[data-testid="agent-profile-display-name"]')!.value,
+      ).toBe('Remote D')
+    })
+
+    // R4-P1-08: External link in flight disables managed persona editor so user cannot lose edits
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origLink = adapter.profiles.linkExternalPersona.bind(adapter.profiles)
+      let releaseLink!: () => void
+      const linkGate = new Promise<void>(r => {
+        releaseLink = r
+      })
+      vi.spyOn(adapter.profiles, 'linkExternalPersona').mockImplementationOnce(async (id, path) => {
+        await linkGate
+        return origLink(id, path)
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+      const radios = Array.from(
+        container
+          .querySelector('[data-testid="agent-profile-persona-card"]')!
+          .querySelectorAll('button[role="radio"]'),
+      )
+      const extBtn = radios.find(b => b.textContent === tEn('agentProfile.persona.modeExternal'))!
+      const managedBtn = radios.find(b => b.textContent === tEn('agentProfile.persona.modeManaged'))!
+      act(() => {
+        extBtn.click()
+      })
+      const extInput = container.querySelector('[data-testid="agent-persona-external-path"]')!
+      act(() => {
+        changeInputValue(extInput, '/linked.md')
+      })
+      await act(async () => {
+        blurElement(extInput)
+        await flushMicrotasks(5)
+      })
+      act(() => {
+        managedBtn.click()
+      })
+      expect(
+        container.querySelector('[data-testid="agent-persona-managed-editor"]')!.hasAttribute('disabled'),
+      ).toBe(true)
+      await act(async () => {
+        releaseLink()
+        await flushMicrotasks(20)
+      })
+    })
+
+    // R4-P1-09: UserPersonasView failed displayName B is preserved when another field bio Y is still queued
+    await withMountedDom(async ({ container, root, changeInputValue, blurElement }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const origUpdate = adapter.profiles.updateUserPersona.bind(adapter.profiles)
+      let failB!: () => void
+      let releaseY!: () => void
+      const gateB = new Promise<void>((_, rej) => {
+        failB = () => rej(new Error('Name B fail'))
+      })
+      const gateY = new Promise<void>(r => {
+        releaseY = r
+      })
+      vi.spyOn(adapter.profiles, 'updateUserPersona').mockImplementation(async (id, patch) => {
+        if (patch.displayName === 'Failed Name B') await gateB
+        if (patch.bio === 'Queued Bio Y') await gateY
+        return origUpdate(id, patch)
+      })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'user-personas' },
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks(15)
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="user-persona-name-input"]')!,
+          'Failed Name B',
+        )
+      })
+      await act(async () => {
+        blurElement(container.querySelector('[data-testid="user-persona-name-input"]')!)
+        await flushMicrotasks(5)
+      })
+      act(() => {
+        changeInputValue(
+          container.querySelector('[data-testid="user-persona-bio-input"]')!,
+          'Queued Bio Y',
+        )
+      })
+      await act(async () => {
+        blurElement(container.querySelector('[data-testid="user-persona-bio-input"]')!)
+        await flushMicrotasks(5)
+      })
+      // Unmount while B fails and Y stays pending
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-shared"]')!.click()
+        await flushMicrotasks(5)
+      })
+      await act(async () => {
+        failB()
+        await flushMicrotasks(15)
+      })
+      // Return & reopen architect -> MUST show 'Failed Name B' (NOT confirmed 'Architect') and 'Queued Bio Y'!
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-user-personas"]')!.click()
+        await flushMicrotasks(10)
+      })
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+      })
+      expect(
+        container.querySelector('[data-testid="user-persona-name-input"]')!.value,
+      ).toBe('Failed Name B')
+      expect(
+        container.querySelector('[data-testid="user-persona-bio-input"]')!.value,
+      ).toBe('Queued Bio Y')
+      await act(async () => {
+        releaseY()
+        await flushMicrotasks(20)
+      })
     })
   })
 })

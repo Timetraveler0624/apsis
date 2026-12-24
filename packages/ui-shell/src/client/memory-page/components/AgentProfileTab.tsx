@@ -26,6 +26,7 @@ import {
 import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
 import { AvatarPickerPopover } from '../../shared/AvatarPickerPopover.js'
 import { canPickLocalFile, pickLocalFile } from '../../shared/local-path-picker.js'
+import { getAutosaveCoordinator } from '../autosave-coordinator.js'
 import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
@@ -35,6 +36,7 @@ import {
   prepareAvatarUploadPayload,
 } from '../avatar-utils.js'
 import {
+  formatFollowGlobalDefaultModelLabel,
   hasAgentsMdOverlapWarning,
   normalizePersonaStatus,
   type ApsisAgentProfileSummaryLike,
@@ -48,6 +50,7 @@ import {
   type ApsisPersonaVersionBackupSummaryLike,
   type ApsisUpdateAgentProfileInputLike,
 } from '../types.js'
+import { MemoryTransientNotice, useMemoryTransientNotice } from './MemoryPageShared.js'
 import css from './AgentProfileTab.module.css'
 
 export interface AgentProfileTabProps {
@@ -64,7 +67,36 @@ export interface AgentProfileTabProps {
 
 const MAX_HOME_GREETING_LENGTH = 160
 const MODEL_VALUE_SEPARATOR = '::'
-const SAVED_NOTICE_DURATION_MS = 2400
+const PERSONA_DEBOUNCE_MS = 1500
+
+type EditableProfileField =
+  | 'displayName'
+  | 'bio'
+  | 'homeGreeting'
+  | 'accentColor'
+  | 'primaryModel'
+
+interface FieldVersionMap {
+  displayName: number
+  bio: number
+  homeGreeting: number
+  accentColor: number
+  primaryModel: number
+  persona: number
+  externalPath: number
+}
+
+function createZeroFieldVersions(): FieldVersionMap {
+  return {
+    displayName: 0,
+    bio: 0,
+    homeGreeting: 0,
+    accentColor: 0,
+    primaryModel: 0,
+    persona: 0,
+    externalPath: 0,
+  }
+}
 
 function cx(...parts: readonly (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -107,6 +139,14 @@ function parseModelRoute(serialized: string): ApsisModelRouteConfigLike | null {
   const model = serialized.slice(sepIdx + MODEL_VALUE_SEPARATOR.length).trim()
   if (!provider || !model) return null
   return { provider, model }
+}
+
+function isPersonaConflictError(err: unknown): boolean {
+  const rec = typeof err === 'object' && err !== null ? (err as Record<string, unknown>) : null
+  if (rec?.code === 'APSIS_AGENT_CONFLICT' || rec?.statusCode === 409) return true
+  const msg =
+    err instanceof Error ? err.message : typeof rec?.message === 'string' ? rec.message : ''
+  return msg.includes('APSIS_AGENT_CONFLICT')
 }
 
 function formatActionError(err: unknown, t: ShellTranslate): string {
@@ -210,13 +250,18 @@ function baselinesEqual(a: ProfileFormBaseline, b: ProfileFormBaseline): boolean
   )
 }
 
+/**
+ * P2-02: `updateProfile` returns the authoritative `AgentProfileRecord` where cleared optional
+ * fields (`homeGreeting`, `primaryModel`, `avatar`) are intentionally omitted. Never spread
+ * `samePrev` across the whole object (which would resurrect cleared optional fields); preserve
+ * only runtime-only status fields not returned by `updateProfile`.
+ */
 function mergeUpdatedProfilePreservingStatus(
   prev: ApsisAgentProfileSummaryLike | null,
   updated: ApsisAgentProfileSummaryLike,
 ): ApsisAgentProfileSummaryLike {
   const samePrev = prev && prev.agentId === updated.agentId ? prev : null
   return {
-    ...(samePrev ?? {}),
     ...updated,
     ...(updated.personaSource
       ? { personaSource: updated.personaSource }
@@ -267,6 +312,7 @@ export function AgentProfileTab({
 
   // Editable profile drafts
   const [displayNameDraft, setDisplayNameDraft] = useState('')
+  const [displayNameValidationError, setDisplayNameValidationError] = useState(false)
   const [bioDraft, setBioDraft] = useState('')
   const [homeGreetingDraft, setHomeGreetingDraft] = useState('')
   const [accentDraft, setAccentDraft] = useState('')
@@ -282,6 +328,10 @@ export function AgentProfileTab({
   const [savedPersonaContent, setSavedPersonaContent] = useState('')
   const [personaDraft, setPersonaDraft] = useState('')
   const [externalPathDraft, setExternalPathDraft] = useState('')
+  const [linkingExternal, setLinkingExternal] = useState(false)
+  const [managedBodyReady, setManagedBodyReady] = useState(false)
+  const managedBodyReadyRef = useRef(false)
+  managedBodyReadyRef.current = managedBodyReady
   const [copyCachedToManaged, setCopyCachedToManaged] = useState(false)
   const [pickingFile, setPickingFile] = useState(false)
   const [versions, setVersions] = useState<readonly ApsisManagedPersonaVersionSummaryLike[]>([])
@@ -303,25 +353,49 @@ export function AgentProfileTab({
   const [deleteModalError, setDeleteModalError] = useState<string | null>(null)
 
   // Busy & feedback state
+  const coordinator = useMemo(() => getAutosaveCoordinator(adapter), [adapter])
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [savedNoticeVisible, setSavedNoticeVisible] = useState(false)
+  const savedNotice = useMemoryTransientNotice({ resetKey: agentId })
+  const notifySavedRef = useRef(savedNotice.notify)
+  notifySavedRef.current = savedNotice.notify
+  const tRef = useRef(t)
+  tRef.current = t
 
-  // Lifecycle & scroll refs
+  // Lifecycle, concurrency & scroll refs
   const mountedRef = useRef(true)
   const currentAgentIdRef = useRef(agentId)
   currentAgentIdRef.current = agentId
+  const agentSessionTokenRef = useRef(0)
   const loadSeqRef = useRef(0)
   const statusRefreshSeqRef = useRef(0)
   const versionDetailSeqRef = useRef(0)
   const catalogRequestedRef = useRef(false)
-  const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const personaDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const fieldVersionsRef = useRef<FieldVersionMap>(createZeroFieldVersions())
+  const committedVersionsRef = useRef<FieldVersionMap>(createZeroFieldVersions())
+  const inFlightFieldsRef = useRef<FieldVersionMap>(createZeroFieldVersions())
+  /** Fields suspended from automatic overwrite after an SSE conflict until explicit reload or fresh edit (`P1-06`, `R2-P1-04`). */
+  const conflictSuspendedFieldsRef = useRef<Set<keyof FieldVersionMap>>(new Set())
+  /** Fields actually edited by the user during this mounted instance (`R2-P1-01`). */
+  const localTouchedFieldsRef = useRef<Set<keyof FieldVersionMap>>(new Set())
+  const incarnationKeyRef = useRef<string | null>(
+    loadedProfile?.agentId === agentId
+      ? (loadedProfile.createdAt ?? null)
+      : (snapshotProfile?.createdAt ?? null),
+  )
+  incarnationKeyRef.current =
+    loadedProfile?.agentId === agentId
+      ? (loadedProfile.createdAt ?? null)
+      : (snapshotProfile?.createdAt ?? null)
   const avatarInputRef = useRef<HTMLInputElement | null>(null)
   const avatarAnchorRef = useRef<HTMLDivElement | null>(null)
   const historyPanelRef = useRef<HTMLDivElement | null>(null)
   const versionDetailRef = useRef<HTMLDivElement | null>(null)
   const loadedProfileRef = useRef<ApsisAgentProfileSummaryLike | null>(loadedProfile)
   loadedProfileRef.current = loadedProfile
+  const detailLoadedForAgentIdRef = useRef<string | null>(detailLoadedForAgentId)
+  detailLoadedForAgentIdRef.current = detailLoadedForAgentId
   const snapshotProfileRef = useRef<ApsisAgentProfileSummaryLike | null>(snapshotProfile)
   snapshotProfileRef.current = snapshotProfile
   const baselineRef = useRef<ProfileFormBaseline | null>(profileBaseline)
@@ -336,16 +410,34 @@ export function AgentProfileTab({
     readonly avatar?: string
     readonly personaKey: string
   } | null>(null)
+  const extractPersonaSha256 = (
+    status: ApsisAgentProfileSummaryLike['personaStatus'],
+  ): string | null =>
+    status &&
+    typeof status === 'object' &&
+    typeof status.contentSha256 === 'string' &&
+    status.contentSha256.trim()
+      ? status.contentSha256.trim()
+      : null
+
   const serializePersonaSourceKey = (
     src: ApsisAgentProfileSummaryLike['personaSource'],
-  ): string =>
-    src?.kind === 'external' ? `external:${(src.filePath ?? '').trim()}` : 'managed'
+    status?: ApsisAgentProfileSummaryLike['personaStatus'],
+  ): string => {
+    if (src?.kind === 'external') {
+      return `external:${(src.filePath ?? '').trim()}`
+    }
+    const sha = extractPersonaSha256(status)
+    return sha ? `managed:${sha}` : 'managed'
+  }
   const draftsRef = useRef({
     displayNameDraft,
     bioDraft,
     homeGreetingDraft,
     accentDraft,
     primaryModelKeyDraft,
+    personaTrackTab,
+    externalPathDraft,
   })
   draftsRef.current = {
     displayNameDraft,
@@ -353,7 +445,10 @@ export function AgentProfileTab({
     homeGreetingDraft,
     accentDraft,
     primaryModelKeyDraft,
+    personaTrackTab,
+    externalPathDraft,
   }
+  const flushPendingForAgentRef = useRef<(boundAgentId: string) => void>(() => {})
 
   // Accessibility IDs
   const displayNameId = useId()
@@ -364,48 +459,78 @@ export function AgentProfileTab({
   const managedPersonaId = useId()
   const externalPathId = useId()
 
+  const cancelPersonaDebounce = useCallback(() => {
+    if (personaDebounceTimerRef.current !== null) {
+      clearTimeout(personaDebounceTimerRef.current)
+      personaDebounceTimerRef.current = null
+    }
+  }, [])
+
+  /** P1-01 / R2-P1-04 / R3-P1-07: Adapter-scoped serialization with strict slot identity survives remounts. */
+  const enqueueAgentSave = useCallback(
+    (
+      targetAgentId: string,
+      task: () => Promise<void>,
+      options?: {
+        readonly isPersonaOp?: boolean
+        readonly incarnationKey?: string | null
+        readonly slot?: ReturnType<typeof coordinator.getAgentSlot>
+      },
+    ): Promise<void> => {
+      return coordinator.enqueueAgentTask(targetAgentId, task, {
+        ...(options?.isPersonaOp !== undefined ? { isPersonaOp: options.isPersonaOp } : {}),
+        ...(options?.slot !== undefined ? { slot: options.slot } : {}),
+        incarnationKey:
+          options?.incarnationKey !== undefined
+            ? options.incarnationKey
+            : currentAgentIdRef.current === targetAgentId
+              ? incarnationKeyRef.current
+              : null,
+      })
+    },
+    [coordinator],
+  )
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (savedNoticeTimerRef.current !== null) {
-        clearTimeout(savedNoticeTimerRef.current)
-      }
     }
   }, [])
 
-  const flashSavedNotice = useCallback(() => {
-    if (savedNoticeTimerRef.current !== null) {
-      clearTimeout(savedNoticeTimerRef.current)
-    }
-    setSavedNoticeVisible(true)
-    savedNoticeTimerRef.current = setTimeout(() => {
-      if (mountedRef.current) {
-        setSavedNoticeVisible(false)
-      }
-    }, SAVED_NOTICE_DURATION_MS)
-  }, [])
-
-  const hydrateDraftsFromProfile = useCallback((profile: ApsisAgentProfileSummaryLike) => {
-    setDisplayNameDraft(profile.displayName ?? '')
-    setBioDraft(profile.bio ?? '')
-    setHomeGreetingDraft(sanitizeHomeGreeting(profile.homeGreeting ?? ''))
-    setAccentDraft(profile.accentColor ?? '')
-    setPrimaryModelKeyDraft(serializeModelRoute(profile.primaryModel))
-    const nextTrack = profile.personaSource?.kind === 'external' ? 'external' : 'managed'
-    setPersonaTrackTab(nextTrack)
-    setExternalPathDraft(
-      profile.personaSource?.kind === 'external' ? (profile.personaSource.filePath ?? '') : '',
-    )
+  const notifySaved = useCallback(() => {
+    notifySavedRef.current(tRef.current('memoryPage.common.saved'), 'success')
   }, [])
 
   const loadAgentData = useCallback(
     async (
       targetAgentId: string,
-      options: { readonly hydrateForm: boolean; readonly syncPersonaDraftIfClean?: boolean },
+      options: {
+        readonly hydrateForm: boolean
+        readonly forceOverwriteLocalDrafts?: boolean
+        readonly syncPersonaDraftIfClean?: boolean
+      },
     ) => {
       const seq = ++loadSeqRef.current
+      const slotBefore = coordinator.getAgentSlot(
+        targetAgentId,
+        currentAgentIdRef.current === targetAgentId ? incarnationKeyRef.current : null,
+      )
+      // R4-P1-06 & R5-P1-05: Forced Reload immediately invalidates pre-reload queued tasks AND seals
+      // the current editing session (clearing localTouched & detailLoaded) so unmounting mid-reload
+      // can never re-enqueue discarded drafts under the new queueGeneration!
+      if (options.hydrateForm && options.forceOverwriteLocalDrafts === true) {
+        coordinator.invalidateAgentQueue(targetAgentId, slotBefore)
+        localTouchedFieldsRef.current.clear()
+        conflictSuspendedFieldsRef.current.clear()
+        detailLoadedForAgentIdRef.current = null
+        setDetailLoadedForAgentId(null)
+        setManagedBodyReady(false)
+        managedBodyReadyRef.current = false
+      }
+      const startMutationSeq = slotBefore.mutationSeq
       if (options.hydrateForm) {
+        cancelPersonaDebounce()
         setLoadingProfile(true)
       }
       setLoadError(null)
@@ -416,42 +541,292 @@ export function AgentProfileTab({
         adapter.profiles.listPersonaVersions(targetAgentId),
       ])
 
-      if (!mountedRef.current || loadSeqRef.current !== seq) return
+      if (!mountedRef.current || loadSeqRef.current !== seq || currentAgentIdRef.current !== targetAgentId) {
+        return
+      }
 
       if (profileRes.status === 'fulfilled') {
         const result = profileRes.value
+        const incarnationKey = result.profile.createdAt ?? null
+        incarnationKeyRef.current = incarnationKey
+        const slot = coordinator.getAgentSlot(targetAgentId, incarnationKey)
+        const mutatedDuringLoad = slot.mutationSeq !== startMutationSeq
+        const hasPending = coordinator.hasPendingAgentTask(targetAgentId)
+        const hasPendingPersona = coordinator.hasPendingAgentPersonaOp(targetAgentId)
+        const content = result.personaContent ?? ''
+        const serverSha = extractPersonaSha256(result.profile.personaStatus)
+        const serverExternalPath =
+          result.profile.personaSource?.kind === 'external'
+            ? (result.profile.personaSource.filePath ?? '').trim()
+            : ''
+        const serverTrack: 'managed' | 'external' =
+          result.profile.personaSource?.kind === 'external' ? 'external' : 'managed'
+        const forceOverwrite = options.hydrateForm && options.forceOverwriteLocalDrafts === true
+        // R2-P2-02, R3-P2-02 & R6-P1-01: Keep persona body/SHA/source adoption strictly independent
+        // of unrelated profile-field mutations (`hasPendingPersona`), and tie `managedBodyReady` to
+        // actually adopting the managed body & SHA together.
+        const useServerAuthoritative = forceOverwrite || (!mutatedDuringLoad && !hasPending)
+        const useServerPersonaAuthoritative = forceOverwrite || !hasPendingPersona
+
         setLoadedProfile(result.profile)
         setDetailLoadedForAgentId(targetAgentId)
-        const content = result.personaContent ?? ''
-        const wasPersonaClean = personaDraftRef.current === savedPersonaContentRef.current
-        setSavedPersonaContent(content)
+        if (serverTrack === 'managed') {
+          const hasConsistentManagedSlot =
+            useServerPersonaAuthoritative ||
+            ((slot.lastCommittedExternalPath ?? '') === '' &&
+              (slot.lastCommittedPersonaSha256 !== null || serverSha === null))
+          setManagedBodyReady(hasConsistentManagedSlot)
+          managedBodyReadyRef.current = hasConsistentManagedSlot
+        } else {
+          setManagedBodyReady(false)
+          managedBodyReadyRef.current = false
+        }
+
+        const wasPersonaClean =
+          !localTouchedFieldsRef.current.has('persona') &&
+          !slot.conflictFields.has('persona') &&
+          slot.failedDraft?.managedContent === undefined &&
+          fieldVersionsRef.current.persona === committedVersionsRef.current.persona &&
+          personaDraftRef.current === savedPersonaContentRef.current &&
+          inFlightFieldsRef.current.persona === 0 &&
+          !hasPendingPersona
+
+        if (useServerPersonaAuthoritative || slot.lastCommittedPersona === null) {
+          slot.lastCommittedPersona = content
+          slot.lastCommittedPersonaSha256 = serverSha
+        }
+        if (useServerPersonaAuthoritative || slot.lastCommittedExternalPath === null) {
+          slot.lastCommittedExternalPath = serverExternalPath
+        }
+        // R6-P2-01: Sync `intendedPersonaMode` with authoritative server track when no persona op is pending
+        // so an external partner unlinked while the page was closed never stays stuck in `'external'`.
+        if (useServerPersonaAuthoritative) {
+          slot.intendedPersonaMode = serverTrack
+        }
+        const effectivePersonaContent = slot.lastCommittedPersona ?? content
+        const effectiveExternalPath = slot.lastCommittedExternalPath ?? serverExternalPath
+
+        setSavedPersonaContent(effectivePersonaContent)
+        savedPersonaContentRef.current = effectivePersonaContent
+
         const snap = snapshotProfileRef.current
         const nextBaseline = extractProfileBaseline(result.profile)
+        if (useServerAuthoritative || slot.lastCommittedBaseline === null) {
+          slot.lastCommittedBaseline = nextBaseline
+          slot.lastCommittedUpdatedAt = result.profile.updatedAt ?? slot.lastCommittedUpdatedAt
+        }
+        const effectiveBaseline = slot.lastCommittedBaseline ?? nextBaseline
+
         if (options.hydrateForm) {
-          setProfileBaseline(nextBaseline)
-          setExternalConflict(false)
-          hydrateDraftsFromProfile(result.profile)
-          setPersonaDraft(content)
+          if (forceOverwrite) {
+            fieldVersionsRef.current = createZeroFieldVersions()
+            committedVersionsRef.current = createZeroFieldVersions()
+            localTouchedFieldsRef.current.clear()
+            conflictSuspendedFieldsRef.current.clear()
+            coordinator.invalidateAgentQueue(targetAgentId, slot)
+            slot.intendedPersonaMode = serverTrack
+            setActionError(null)
+          } else {
+            // R4-P1-01: If a recovered failed managed draft was based on an older SHA/epoch than
+            // the current server state, promote it to a conflict draft instead of letting it inherit
+            // the newer remote SHA and silently clobber remote D on blur!
+            if (slot.failedDraft?.managedContent !== undefined) {
+              const failedBaseSha = slot.failedDraft.basePersonaSha256
+              const failedBaseEpoch = slot.failedDraft.basePersonaEpoch
+              const serverMovedOn =
+                serverTrack === 'external' ||
+                (failedBaseSha && serverSha && failedBaseSha !== serverSha) ||
+                (failedBaseEpoch !== undefined && failedBaseEpoch !== slot.personaEpoch)
+              if (serverMovedOn && slot.failedDraft.managedContent !== effectivePersonaContent) {
+                const staleDraft = slot.failedDraft.managedContent
+                coordinator.markAgentConflict(
+                  targetAgentId,
+                  'persona',
+                  { managedContent: staleDraft },
+                  slot,
+                )
+                coordinator.clearAgentFailedFields(targetAgentId, ['managedContent'], slot)
+              }
+            }
+            // R3-P1-04: Restore persisted conflict suspension across remounts.
+            conflictSuspendedFieldsRef.current = new Set(slot.conflictFields)
+            if (slot.intendedPersonaMode === null) {
+              slot.intendedPersonaMode = serverTrack
+            }
+          }
+
+          setProfileBaseline(effectiveBaseline)
+          setExternalConflict(!forceOverwrite && slot.conflictFields.size > 0)
+
+          const failed = forceOverwrite ? null : slot.failedDraft
+          const conflictDrafts = forceOverwrite ? {} : slot.conflictDrafts
+          const queued = forceOverwrite || (!hasPending && !mutatedDuringLoad) ? {} : slot.queuedIntent
+
+          // R2-P1-02, R3-P1-04 & R2-P2-02: Precedence `queued > conflictDraft > failed > committed/server`.
+          if (forceOverwrite || fieldVersionsRef.current.displayName === 0) {
+            const val =
+              queued.displayName ??
+              conflictDrafts.displayName ??
+              failed?.displayName ??
+              (mutatedDuringLoad ? effectiveBaseline.displayName : (result.profile.displayName ?? ''))
+            setDisplayNameDraft(val)
+            setDisplayNameValidationError(false)
+            if (
+              (conflictDrafts.displayName !== undefined || failed?.displayName !== undefined) &&
+              queued.displayName === undefined
+            ) {
+              fieldVersionsRef.current.displayName += 1
+            }
+          }
+          if (forceOverwrite || fieldVersionsRef.current.bio === 0) {
+            const val =
+              queued.bio ??
+              conflictDrafts.bio ??
+              failed?.bio ??
+              (mutatedDuringLoad ? effectiveBaseline.bio : (result.profile.bio ?? ''))
+            setBioDraft(val)
+            if (
+              (conflictDrafts.bio !== undefined || failed?.bio !== undefined) &&
+              queued.bio === undefined
+            ) {
+              fieldVersionsRef.current.bio += 1
+            }
+          }
+          if (forceOverwrite || fieldVersionsRef.current.homeGreeting === 0) {
+            const val =
+              queued.homeGreeting ??
+              conflictDrafts.homeGreeting ??
+              failed?.homeGreeting ??
+              (mutatedDuringLoad
+                ? effectiveBaseline.homeGreeting
+                : sanitizeHomeGreeting(result.profile.homeGreeting ?? ''))
+            setHomeGreetingDraft(val)
+            if (
+              (conflictDrafts.homeGreeting !== undefined || failed?.homeGreeting !== undefined) &&
+              queued.homeGreeting === undefined
+            ) {
+              fieldVersionsRef.current.homeGreeting += 1
+            }
+          }
+          if (forceOverwrite || fieldVersionsRef.current.accentColor === 0) {
+            const val =
+              queued.accentColor ??
+              conflictDrafts.accentColor ??
+              failed?.accentColor ??
+              (mutatedDuringLoad ? effectiveBaseline.accentColor : (result.profile.accentColor ?? ''))
+            setAccentDraft(val)
+            if (
+              (conflictDrafts.accentColor !== undefined || failed?.accentColor !== undefined) &&
+              queued.accentColor === undefined
+            ) {
+              fieldVersionsRef.current.accentColor += 1
+            }
+          }
+          if (forceOverwrite || fieldVersionsRef.current.primaryModel === 0) {
+            const val =
+              queued.primaryModelKey ??
+              conflictDrafts.primaryModelKey ??
+              failed?.primaryModelKey ??
+              (mutatedDuringLoad
+                ? effectiveBaseline.primaryModelKey
+                : serializeModelRoute(result.profile.primaryModel))
+            setPrimaryModelKeyDraft(val)
+            if (
+              (conflictDrafts.primaryModelKey !== undefined || failed?.primaryModelKey !== undefined) &&
+              queued.primaryModelKey === undefined
+            ) {
+              fieldVersionsRef.current.primaryModel += 1
+            }
+          }
+          if (forceOverwrite || fieldVersionsRef.current.persona === 0) {
+            const val =
+              queued.managedContent ??
+              conflictDrafts.managedContent ??
+              failed?.managedContent ??
+              effectivePersonaContent
+            setPersonaDraft(val)
+            personaDraftRef.current = val
+            if (
+              (conflictDrafts.managedContent !== undefined || failed?.managedContent !== undefined) &&
+              queued.managedContent === undefined
+            ) {
+              fieldVersionsRef.current.persona += 1
+            }
+          }
+          if (forceOverwrite || fieldVersionsRef.current.externalPath === 0) {
+            const val =
+              queued.externalPath ??
+              conflictDrafts.externalPath ??
+              failed?.externalPath ??
+              (mutatedDuringLoad
+                ? effectiveExternalPath
+                : result.profile.personaSource?.kind === 'external'
+                  ? (result.profile.personaSource.filePath ?? '')
+                  : '')
+            setExternalPathDraft(val)
+            if (
+              (conflictDrafts.externalPath !== undefined || failed?.externalPath !== undefined) &&
+              queued.externalPath === undefined
+            ) {
+              fieldVersionsRef.current.externalPath += 1
+            }
+          }
+          const resolvedTrack =
+            forceOverwrite
+              ? serverTrack
+              : (queued.personaMode ??
+                  failed?.personaMode ??
+                  (hasPendingPersona ? slot.intendedPersonaMode : null) ??
+                  serverTrack)
+          setPersonaTrackTab(resolvedTrack)
+          if (failed?.errorMessage) {
+            setActionError(failed.errorMessage)
+          }
+
           lastObservedSnapshotRef.current = {
             agentId: targetAgentId,
             base:
               snap && snap.agentId === targetAgentId
                 ? extractProfileBaseline(snap)
-                : nextBaseline,
+                : effectiveBaseline,
             avatar: snap && snap.agentId === targetAgentId ? snap.avatar : result.profile.avatar,
             personaKey: serializePersonaSourceKey(
-              snap && snap.agentId === targetAgentId ? snap.personaSource : result.profile.personaSource,
+              result.profile.personaSource,
+              result.profile.personaStatus,
             ),
+          }
+
+          // R3-P2-02: If a newer SSE arrived while `listPersonaVersions` was still pending, sync it now.
+          const latestSnapKey =
+            snap && snap.agentId === targetAgentId
+              ? serializePersonaSourceKey(snap.personaSource, snap.personaStatus)
+              : null
+          const loadedKey = serializePersonaSourceKey(
+            result.profile.personaSource,
+            result.profile.personaStatus,
+          )
+          if (latestSnapKey && latestSnapKey !== loadedKey && !hasPendingPersona) {
+            void loadAgentData(targetAgentId, { hydrateForm: false, syncPersonaDraftIfClean: true })
           }
         } else if (options.syncPersonaDraftIfClean) {
           if (wasPersonaClean) {
-            setPersonaDraft(content)
-          } else if (content !== personaDraftRef.current) {
+            setPersonaDraft(effectivePersonaContent)
+            personaDraftRef.current = effectivePersonaContent
+            committedVersionsRef.current.persona = fieldVersionsRef.current.persona
+          } else if (effectivePersonaContent !== personaDraftRef.current) {
+            cancelPersonaDebounce()
+            conflictSuspendedFieldsRef.current.add('persona')
+            coordinator.markAgentConflict(
+              targetAgentId,
+              'persona',
+              { managedContent: personaDraftRef.current },
+              slot,
+            )
             setExternalConflict(true)
           }
         }
       } else {
-        setLoadError(formatActionError(profileRes.reason, t))
+        setLoadError(formatActionError(profileRes.reason, tRef.current))
       }
 
       if (versionsRes.status === 'fulfilled') {
@@ -463,7 +838,7 @@ export function AgentProfileTab({
       setLoadingProfile(false)
       setVersionsLoading(false)
     },
-    [adapter.profiles, hydrateDraftsFromProfile, t],
+    [adapter.profiles, cancelPersonaDebounce, coordinator],
   )
 
   const refreshProfileStatusSilently = useCallback(
@@ -513,20 +888,40 @@ export function AgentProfileTab({
     [adapter.memory, adapter.profiles, state.memoryAvailable],
   )
 
-  // Reset per-agent UI state on agentId switch
+  // Flush any pending debounced persona edits or unblurred dirty fields before switching agentId or unmounting
   useEffect(() => {
+    const boundAgentId = agentId
+    return () => {
+      flushPendingForAgentRef.current(boundAgentId)
+    }
+  }, [agentId])
+
+  // Reset per-agent UI state on agentId switch OR recreated slug incarnation (`R3-P1-07`)
+  const observedCreatedAt = snapshotProfile?.createdAt ?? null
+  useEffect(() => {
+    agentSessionTokenRef.current += 1
     versionDetailSeqRef.current += 1
     statusRefreshSeqRef.current += 1
+    cancelPersonaDebounce()
+    fieldVersionsRef.current = createZeroFieldVersions()
+    committedVersionsRef.current = createZeroFieldVersions()
+    inFlightFieldsRef.current = createZeroFieldVersions()
+    localTouchedFieldsRef.current.clear()
+    conflictSuspendedFieldsRef.current.clear()
     lastObservedSnapshotRef.current = null
+    incarnationKeyRef.current =
+      snapshotProfileRef.current?.agentId === agentId
+        ? (snapshotProfileRef.current.createdAt ?? null)
+        : null
     setLoadedProfile(null)
     setDetailLoadedForAgentId(null)
     setProfileBaseline(null)
+    setDisplayNameValidationError(false)
     setExternalConflict(false)
     setActionError(null)
     setAvatarError(null)
     setAvatarImgFailed(false)
     setAvatarPickerOpen(false)
-    setSavedNoticeVisible(false)
     setHistoryOpen(false)
     setSelectedVersionId(null)
     setSelectedVersionDetail(null)
@@ -537,13 +932,145 @@ export function AgentProfileTab({
     setDeleteModalOpen(false)
     setDeleteModalError(null)
     setCopyCachedToManaged(false)
+    setLinkingExternal(false)
+    setManagedBodyReady(false)
+    managedBodyReadyRef.current = false
 
     if (!state.profilesAvailable) {
       setLoadingProfile(false)
       return
     }
     void loadAgentData(agentId, { hydrateForm: true })
-  }, [agentId, loadAgentData, state.profilesAvailable])
+  }, [agentId, observedCreatedAt, cancelPersonaDebounce, loadAgentData, state.profilesAvailable])
+
+  // R2-P1-01, R3-P1-02, R3-P1-04 & R3-P2-03: Live-sync coordinator completions, conflicts & error clearing
+  useEffect(() => {
+    return coordinator.subscribeAgent(agentId, () => {
+      if (
+        !mountedRef.current ||
+        currentAgentIdRef.current !== agentId ||
+        detailLoadedForAgentIdRef.current !== agentId
+      ) {
+        return
+      }
+      const slot = coordinator.peekAgentSlot(agentId)
+      if (!slot) return
+
+      // Mirror coordinator conflict suspension into component state (`R3-P1-04`, `R3-P1-05`).
+      if (slot.conflictFields.size > 0) {
+        for (const f of slot.conflictFields) {
+          conflictSuspendedFieldsRef.current.add(f)
+        }
+        setExternalConflict(true)
+      }
+
+      // R6-P2-02: If an unmounted unlink completed in the background while this mount is open,
+      // immediately unlock the managed editor and switch track to Managed.
+      if (
+        slot.lastPersonaCommitOrigin === 'external' &&
+        slot.intendedPersonaMode === 'managed' &&
+        slot.lastCommittedExternalPath === '' &&
+        !managedBodyReadyRef.current
+      ) {
+        setManagedBodyReady(true)
+        managedBodyReadyRef.current = true
+        setPersonaTrackTab('managed')
+      }
+
+      if (
+        slot.lastCommittedPersona !== null &&
+        slot.lastCommittedPersona !== savedPersonaContentRef.current
+      ) {
+        const committedPersona = slot.lastCommittedPersona
+        setSavedPersonaContent(committedPersona)
+        savedPersonaContentRef.current = committedPersona
+
+        // R3-P1-02: If a newer local managed write C is queued behind B, never overwrite C with B's ACK
+        // and never treat our own prior local save ACK as an external conflict while typing C!
+        const hasNewerQueuedPersona = slot.queuedIntent.managedContent !== undefined
+        const isOwnLocalCommit = slot.lastPersonaCommitOrigin === 'local'
+        const hasLocalOrFailedPersona =
+          localTouchedFieldsRef.current.has('persona') ||
+          slot.failedDraft?.managedContent !== undefined ||
+          slot.conflictFields.has('persona')
+
+        if (!hasNewerQueuedPersona) {
+          if (!hasLocalOrFailedPersona) {
+            setPersonaDraft(committedPersona)
+            personaDraftRef.current = committedPersona
+            committedVersionsRef.current.persona = fieldVersionsRef.current.persona
+          } else if (!isOwnLocalCommit && committedPersona !== personaDraftRef.current) {
+            cancelPersonaDebounce()
+            conflictSuspendedFieldsRef.current.add('persona')
+            coordinator.markAgentConflict(
+              agentId,
+              'persona',
+              { managedContent: personaDraftRef.current },
+              slot,
+            )
+            setExternalConflict(true)
+          }
+        }
+      }
+      if (slot.lastCommittedBaseline && baselineRef.current) {
+        const nextBase = slot.lastCommittedBaseline
+        const curBase = baselineRef.current
+        if (!baselinesEqual(nextBase, curBase)) {
+          setProfileBaseline(nextBase)
+          if (
+            nextBase.displayName !== curBase.displayName &&
+            slot.queuedIntent.displayName === undefined &&
+            !localTouchedFieldsRef.current.has('displayName') &&
+            !slot.conflictFields.has('displayName') &&
+            slot.failedDraft?.displayName === undefined
+          ) {
+            setDisplayNameDraft(nextBase.displayName)
+          }
+          if (
+            nextBase.bio !== curBase.bio &&
+            slot.queuedIntent.bio === undefined &&
+            !localTouchedFieldsRef.current.has('bio') &&
+            !slot.conflictFields.has('bio') &&
+            slot.failedDraft?.bio === undefined
+          ) {
+            setBioDraft(nextBase.bio)
+          }
+          if (
+            nextBase.homeGreeting !== curBase.homeGreeting &&
+            slot.queuedIntent.homeGreeting === undefined &&
+            !localTouchedFieldsRef.current.has('homeGreeting') &&
+            !slot.conflictFields.has('homeGreeting') &&
+            slot.failedDraft?.homeGreeting === undefined
+          ) {
+            setHomeGreetingDraft(nextBase.homeGreeting)
+          }
+          if (
+            nextBase.accentColor !== curBase.accentColor &&
+            slot.queuedIntent.accentColor === undefined &&
+            !localTouchedFieldsRef.current.has('accentColor') &&
+            !slot.conflictFields.has('accentColor') &&
+            slot.failedDraft?.accentColor === undefined
+          ) {
+            setAccentDraft(nextBase.accentColor)
+          }
+          if (
+            nextBase.primaryModelKey !== curBase.primaryModelKey &&
+            slot.queuedIntent.primaryModelKey === undefined &&
+            !localTouchedFieldsRef.current.has('primaryModel') &&
+            !slot.conflictFields.has('primaryModel') &&
+            slot.failedDraft?.primaryModelKey === undefined
+          ) {
+            setPrimaryModelKeyDraft(nextBase.primaryModelKey)
+          }
+        }
+      }
+      if (slot.failedDraft?.errorMessage) {
+        setActionError(slot.failedDraft.errorMessage)
+      } else if (!coordinator.hasPendingAgentTask(agentId)) {
+        setActionError(null)
+      }
+    })
+  }, [agentId, cancelPersonaDebounce, coordinator])
 
   // Smoothly scroll version history & preview into view when expanded
   useEffect(() => {
@@ -583,7 +1110,10 @@ export function AgentProfileTab({
     }
 
     const nextSnapBase = extractProfileBaseline(snapshotProfile)
-    const nextPersonaKey = serializePersonaSourceKey(snapshotProfile.personaSource)
+    const nextPersonaKey = serializePersonaSourceKey(
+      snapshotProfile.personaSource,
+      snapshotProfile.personaStatus,
+    )
     const prevObserved = lastObservedSnapshotRef.current
     if (!prevObserved || prevObserved.agentId !== agentId) {
       lastObservedSnapshotRef.current = {
@@ -623,54 +1153,151 @@ export function AgentProfileTab({
 
     let hadConflict = false
     let baselineChanged = false
+    let nextMergedBase: ProfileFormBaseline = curBase
 
     if (personaSourceChanged) {
-      const localPersonaDirty = personaDraftRef.current !== savedPersonaContentRef.current
-      if (localPersonaDirty) {
-        hadConflict = true
-      } else {
-        const nextTrack = snapshotProfile.personaSource?.kind === 'external' ? 'external' : 'managed'
-        setPersonaTrackTab(nextTrack)
-        setExternalPathDraft(
-          snapshotProfile.personaSource?.kind === 'external'
-            ? (snapshotProfile.personaSource.filePath ?? '')
-            : '',
-        )
-        void loadAgentData(agentId, { hydrateForm: false, syncPersonaDraftIfClean: true })
+      // R2-P1-04b: Only in-flight persona/link ops mask SSE persona conflicts (never an unrelated displayName save).
+      const personaInFlight =
+        inFlightFieldsRef.current.persona > 0 ||
+        inFlightFieldsRef.current.externalPath > 0 ||
+        coordinator.hasPendingAgentPersonaOp(agentId)
+      const prevIsExternal = prevObserved.personaKey.startsWith('external:')
+      const nextIsExternal = nextPersonaKey.startsWith('external:')
+      const sourceModeOrPathChanged =
+        prevIsExternal !== nextIsExternal ||
+        (prevIsExternal && nextIsExternal && prevObserved.personaKey !== nextPersonaKey)
+      const localPersonaDirty =
+        localTouchedFieldsRef.current.has('persona') ||
+        fieldVersionsRef.current.persona !== committedVersionsRef.current.persona ||
+        personaDraftRef.current !== savedPersonaContentRef.current
+      const localExternalPathDirty =
+        localTouchedFieldsRef.current.has('externalPath') ||
+        fieldVersionsRef.current.externalPath !== committedVersionsRef.current.externalPath
+      if (!personaInFlight) {
+        const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+        const nextSnapSha = extractPersonaSha256(snapshotProfile.personaStatus)
+        // R4-P2-01: Ignore delayed self-echo SSE matching our own just-committed managed SHA.
+        const isOwnPersonaEcho =
+          !sourceModeOrPathChanged &&
+          nextSnapSha !== null &&
+          slot.lastCommittedPersonaSha256 === nextSnapSha
+        if (!isOwnPersonaEcho) {
+          slot.personaEpoch += 1
+          slot.lastPersonaCommitOrigin = 'external'
+          if (
+            sourceModeOrPathChanged ? localPersonaDirty || localExternalPathDirty : localPersonaDirty
+          ) {
+            // P1-06, R2-P1-05 & R3-P1-04: Persist conflict & draft in coordinator so it survives unmount!
+            cancelPersonaDebounce()
+            conflictSuspendedFieldsRef.current.add('persona')
+            coordinator.markAgentConflict(
+              agentId,
+              'persona',
+              { managedContent: personaDraftRef.current },
+              slot,
+            )
+            if (sourceModeOrPathChanged) {
+              conflictSuspendedFieldsRef.current.add('externalPath')
+              coordinator.markAgentConflict(
+                agentId,
+                'externalPath',
+                { externalPath: d.externalPathDraft },
+                slot,
+              )
+            }
+            hadConflict = true
+          } else {
+            if (sourceModeOrPathChanged) {
+              const nextTrack =
+                snapshotProfile.personaSource?.kind === 'external' ? 'external' : 'managed'
+              slot.intendedPersonaMode = nextTrack
+              slot.sourceSeq += 1
+              // R5-P1-01: Invalidate previous body readiness on source switch until the new managed SOUL.md read succeeds!
+              setManagedBodyReady(false)
+              managedBodyReadyRef.current = false
+              setPersonaTrackTab(nextTrack)
+              setExternalPathDraft(
+                snapshotProfile.personaSource?.kind === 'external'
+                  ? (snapshotProfile.personaSource.filePath ?? '')
+                  : '',
+              )
+            }
+            void loadAgentData(agentId, { hydrateForm: false, syncPersonaDraftIfClean: true })
+          }
+        }
       }
     }
 
+    const activeSlot = coordinator.peekAgentSlot(agentId)
     const applyField = <K extends keyof ProfileFormBaseline>(
       key: K,
+      versionKey: EditableProfileField,
       applyDraft: () => void,
     ): void => {
       if (nextSnapBase[key] === curBase[key]) return
-      baselineChanged = true
-      const isLocallyDirty = draftNorm[key] !== curBase[key]
-      if (!isLocallyDirty) {
+      // R4-P2-01 & R5-P2-03: Recognize our own in-flight / just-committed value echoing via SSE (even across remounts!).
+      const isOwnEcho =
+        activeSlot?.lastCommittedBaseline?.[key] === nextSnapBase[key] ||
+        activeSlot?.inFlightProfileValues[key] === nextSnapBase[key] ||
+        (activeSlot &&
+          coordinator.hasPendingAgentTask(agentId) &&
+          activeSlot.queuedIntent[key] === nextSnapBase[key])
+      if (isOwnEcho) {
+        baselineChanged = true
+        nextMergedBase = { ...nextMergedBase, [key]: nextSnapBase[key] }
+        return
+      }
+      const isInFlight = inFlightFieldsRef.current[versionKey] > 0
+      const isLocallyDirty =
+        fieldVersionsRef.current[versionKey] !== committedVersionsRef.current[versionKey] ||
+        draftNorm[key] !== curBase[key]
+      if (!isLocallyDirty && !isInFlight) {
+        baselineChanged = true
+        nextMergedBase = { ...nextMergedBase, [key]: nextSnapBase[key] }
         applyDraft()
-      } else if (draftNorm[key] !== nextSnapBase[key]) {
+      } else if (!isInFlight && draftNorm[key] !== nextSnapBase[key]) {
+        baselineChanged = true
+        nextMergedBase = { ...nextMergedBase, [key]: nextSnapBase[key] }
+        // P1-06 & R3-P1-04: Persist conflict & draft in coordinator so it survives tab switch.
+        conflictSuspendedFieldsRef.current.add(versionKey)
+        const draftPatch =
+          key === 'displayName'
+            ? { displayName: d.displayNameDraft }
+            : key === 'bio'
+              ? { bio: d.bioDraft }
+              : key === 'homeGreeting'
+                ? { homeGreeting: d.homeGreetingDraft }
+                : key === 'accentColor'
+                  ? { accentColor: d.accentDraft }
+                  : { primaryModelKey: d.primaryModelKeyDraft }
+        coordinator.markAgentConflict(agentId, versionKey, draftPatch)
         hadConflict = true
       }
     }
 
-    applyField('displayName', () => setDisplayNameDraft(snapshotProfile.displayName ?? ''))
-    applyField('bio', () => setBioDraft(snapshotProfile.bio ?? ''))
-    applyField('homeGreeting', () =>
+    applyField('displayName', 'displayName', () =>
+      setDisplayNameDraft(snapshotProfile.displayName ?? ''),
+    )
+    applyField('bio', 'bio', () => setBioDraft(snapshotProfile.bio ?? ''))
+    applyField('homeGreeting', 'homeGreeting', () =>
       setHomeGreetingDraft(sanitizeHomeGreeting(snapshotProfile.homeGreeting ?? '')),
     )
-    applyField('accentColor', () => setAccentDraft(snapshotProfile.accentColor ?? ''))
-    applyField('primaryModelKey', () =>
+    applyField('accentColor', 'accentColor', () =>
+      setAccentDraft(snapshotProfile.accentColor ?? ''),
+    )
+    applyField('primaryModelKey', 'primaryModel', () =>
       setPrimaryModelKeyDraft(serializeModelRoute(snapshotProfile.primaryModel)),
     )
 
     if (baselineChanged) {
-      setProfileBaseline(nextSnapBase)
+      setProfileBaseline(nextMergedBase)
+      coordinator.getAgentSlot(agentId, incarnationKeyRef.current).lastCommittedBaseline =
+        nextMergedBase
     }
     if (hadConflict) {
       setExternalConflict(true)
     }
-  }, [agentId, busyAction, detailLoadedForAgentId, snapshotProfile])
+  }, [agentId, busyAction, cancelPersonaDebounce, coordinator, detailLoadedForAgentId, loadAgentData, snapshotProfile])
 
   // Load model catalog once
   useEffect(() => {
@@ -691,7 +1318,9 @@ export function AgentProfileTab({
 
   const isActiveAgent = state.activeAgentId === agentId
   const isDefaultAgent = agentId === state.defaultAgentId
-  const isDetailLoaded = detailLoadedForAgentId === agentId && profileBaseline !== null
+  // R2-P2-01 & R3-P1-10: Disable editable controls during both initial hydration AND forced Reload.
+  const isDetailLoaded =
+    detailLoadedForAgentId === agentId && profileBaseline !== null && !loadingProfile
   const persistedTrack: 'managed' | 'external' =
     effectiveProfile?.personaSource?.kind === 'external' ? 'external' : 'managed'
   const savedExternalPath =
@@ -721,44 +1350,6 @@ export function AgentProfileTab({
     }
   }, [canCopyExternalOnUnlink, copyCachedToManaged])
 
-  const dirtyFields = useMemo(() => {
-    if (!isDetailLoaded || !profileBaseline) {
-      return {
-        displayName: false,
-        bio: false,
-        homeGreeting: false,
-        accentColor: false,
-        primaryModel: false,
-      }
-    }
-    const normalizedAccent = normalizeHexColor(accentDraft)
-    return {
-      displayName: displayNameDraft.trim() !== profileBaseline.displayName,
-      bio: bioDraft.trim() !== profileBaseline.bio,
-      homeGreeting:
-        sanitizeHomeGreeting(homeGreetingDraft).trim() !== profileBaseline.homeGreeting,
-      accentColor:
-        normalizedAccent !== null &&
-        normalizedAccent.toUpperCase() !== profileBaseline.accentColor,
-      primaryModel: primaryModelKeyDraft !== profileBaseline.primaryModelKey,
-    }
-  }, [
-    accentDraft,
-    bioDraft,
-    displayNameDraft,
-    homeGreetingDraft,
-    isDetailLoaded,
-    primaryModelKeyDraft,
-    profileBaseline,
-  ])
-
-  const profileFieldsDirty =
-    dirtyFields.displayName ||
-    dirtyFields.bio ||
-    dirtyFields.homeGreeting ||
-    dirtyFields.accentColor ||
-    dirtyFields.primaryModel
-
   const isPersonaDirty =
     isDetailLoaded &&
     persistedTrack === 'managed' &&
@@ -770,25 +1361,12 @@ export function AgentProfileTab({
     externalPathDraft.trim().length > 0 &&
     (persistedTrack !== 'external' || externalPathDraft.trim() !== savedExternalPath)
 
-  const hasAnyUnsavedChanges = profileFieldsDirty || isPersonaDirty || isExternalPathDirty
-
+  // Compatibility no-op: auto-save flushes on switch/unmount without blocking navigation
   useEffect(() => {
-    onDirtyChange?.(hasAnyUnsavedChanges)
-    return () => {
-      onDirtyChange?.(false)
-    }
-  }, [hasAnyUnsavedChanges, onDirtyChange])
+    onDirtyChange?.(false)
+  }, [agentId, onDirtyChange])
 
-  const isDisplayNameValid = displayNameDraft.trim().length > 0
   const isAccentValid = accentDraft.trim().length === 0 || isValidHexColor(accentDraft)
-  const canSaveAll =
-    isDetailLoaded &&
-    Boolean(effectiveProfile) &&
-    hasAnyUnsavedChanges &&
-    !externalConflict &&
-    isDisplayNameValid &&
-    isAccentValid &&
-    busyAction === null
 
   const pendingGrowthSuggestions = useMemo<readonly ApsisGrowthProposalSummaryLike[]>(() => {
     const raw = state.memorySnapshot?.agents?.[agentId]?.pendingGrowthProposals ?? []
@@ -812,6 +1390,17 @@ export function AgentProfileTab({
     [hasSelectedModelInCatalog, primaryModelKeyDraft],
   )
 
+  const followDefaultModelLabel = useMemo(
+    () =>
+      formatFollowGlobalDefaultModelLabel({
+        defaultModel: state.defaultModel,
+        modelCatalogGroups: state.modelCatalogGroups,
+        locale,
+        t,
+      }),
+    [locale, state.defaultModel, state.modelCatalogGroups, t],
+  )
+
   const selectedPresetHex = normalizeHexColor(accentDraft)
   const liveAccentCss = resolveAccentCssValue(accentDraft || effectiveProfile?.accentColor)
   const customDotStyle: CSSProperties | undefined =
@@ -823,8 +1412,1612 @@ export function AgentProfileTab({
     : undefined
 
   // -------------------------------------------------------------------------
-  // Handlers
+  // Serialized Auto-Save Helpers & Handlers
   // -------------------------------------------------------------------------
+
+  const applyPersonaReadResult = useCallback(
+    (
+      targetAgent: string,
+      res: {
+        readonly content: string
+        readonly source: ApsisAgentProfileSummaryLike['personaSource']
+        readonly status: ApsisAgentProfileSummaryLike['personaStatus']
+      },
+      options?: {
+        readonly fullContentOverride?: string
+        readonly forceSyncPersonaDraft?: boolean
+        readonly expectedPersonaVersion?: number
+        readonly forceSyncExternalPath?: boolean
+        readonly expectedExternalPathVersion?: number
+        readonly expectedSourceSeq?: number
+      },
+    ) => {
+      // Invalidate any earlier silent status refresh so stale responses never clobber new persona state
+      statusRefreshSeqRef.current += 1
+      const slot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
+      const sourceSeqMatches =
+        options?.expectedSourceSeq === undefined || slot.sourceSeq === options.expectedSourceSeq
+
+      // R2-P1-06: Stale source-transition responses must never overwrite a newer source track or draft.
+      if (!sourceSeqMatches) {
+        return
+      }
+
+      const effectiveContent = options?.fullContentOverride ?? res.content
+      setSavedPersonaContent(effectiveContent)
+      savedPersonaContentRef.current = effectiveContent
+      slot.lastCommittedPersona = effectiveContent
+      slot.lastCommittedPersonaSha256 = extractPersonaSha256(res.status)
+
+      const shouldSyncPersona =
+        options?.forceSyncPersonaDraft === true ||
+        (options?.expectedPersonaVersion !== undefined &&
+          fieldVersionsRef.current.persona === options.expectedPersonaVersion)
+      if (shouldSyncPersona) {
+        setPersonaDraft(effectiveContent)
+        personaDraftRef.current = effectiveContent
+        committedVersionsRef.current.persona = fieldVersionsRef.current.persona
+        localTouchedFieldsRef.current.delete('persona')
+      }
+
+      const nextTrack = res.source?.kind === 'external' ? 'external' : 'managed'
+      setPersonaTrackTab(nextTrack)
+      slot.intendedPersonaMode = nextTrack
+      setManagedBodyReady(nextTrack === 'managed')
+      managedBodyReadyRef.current = nextTrack === 'managed'
+      setCopyCachedToManaged(false)
+
+      const nextExternalPath = res.source?.kind === 'external' ? (res.source.filePath ?? '') : ''
+      slot.lastCommittedExternalPath = nextExternalPath.trim()
+
+      const shouldSyncExternalPath =
+        options?.forceSyncExternalPath === true ||
+        (options?.expectedExternalPathVersion !== undefined &&
+          fieldVersionsRef.current.externalPath === options.expectedExternalPathVersion)
+      if (shouldSyncExternalPath) {
+        setExternalPathDraft(nextExternalPath)
+        committedVersionsRef.current.externalPath = fieldVersionsRef.current.externalPath
+        localTouchedFieldsRef.current.delete('externalPath')
+      }
+
+      if (lastObservedSnapshotRef.current && lastObservedSnapshotRef.current.agentId === targetAgent) {
+        lastObservedSnapshotRef.current = {
+          ...lastObservedSnapshotRef.current,
+          personaKey: serializePersonaSourceKey(res.source, res.status),
+        }
+      }
+      setLoadedProfile(prev => {
+        const base =
+          prev && prev.agentId === targetAgent
+            ? prev
+            : (snapshotProfileRef.current ?? { agentId: targetAgent, displayName: targetAgent })
+        return {
+          ...base,
+          ...(res.source ? { personaSource: res.source } : {}),
+          ...(res.status ? { personaStatus: res.status } : {}),
+        }
+      })
+    },
+    [coordinator],
+  )
+
+  const commitProfilePatch = useCallback(
+    (
+      targetAgent: string,
+      patch: ApsisUpdateAgentProfileInputLike,
+      commitVersions: Partial<Record<EditableProfileField, number>>,
+    ): Promise<void> => {
+      const patchFields = (Object.keys(commitVersions) as EditableProfileField[]).filter(
+        key => commitVersions[key] !== undefined,
+      )
+      if (patchFields.length === 0) return Promise.resolve()
+
+      const taskIncarnation =
+        currentAgentIdRef.current === targetAgent ? incarnationKeyRef.current : null
+      const slot = coordinator.getAgentSlot(targetAgent, taskIncarnation)
+      const queuedDisplayName = patch.displayName !== undefined ? patch.displayName.trim() : undefined
+      const queuedBio = patch.bio !== undefined ? patch.bio.trim() : undefined
+      const queuedGreeting =
+        patch.homeGreeting !== undefined
+          ? sanitizeHomeGreeting(patch.homeGreeting ?? '').trim()
+          : undefined
+      const queuedAccent =
+        patch.accentColor !== undefined ? patch.accentColor.trim().toUpperCase() : undefined
+      const queuedModelKey =
+        patch.primaryModel !== undefined ? serializeModelRoute(patch.primaryModel) : undefined
+
+      const retriedKeys: (
+        | 'displayName'
+        | 'bio'
+        | 'homeGreeting'
+        | 'accentColor'
+        | 'primaryModelKey'
+      )[] = []
+      if (queuedDisplayName !== undefined) {
+        slot.queuedIntent.displayName = queuedDisplayName
+        retriedKeys.push('displayName')
+      }
+      if (queuedBio !== undefined) {
+        slot.queuedIntent.bio = queuedBio
+        retriedKeys.push('bio')
+      }
+      if (queuedGreeting !== undefined) {
+        slot.queuedIntent.homeGreeting = queuedGreeting
+        retriedKeys.push('homeGreeting')
+      }
+      if (queuedAccent !== undefined) {
+        slot.queuedIntent.accentColor = queuedAccent
+        retriedKeys.push('accentColor')
+      }
+      if (queuedModelKey !== undefined) {
+        slot.queuedIntent.primaryModelKey = queuedModelKey
+        retriedKeys.push('primaryModelKey')
+      }
+      // R2-P1-02: Superseding a previously failed field immediately clears its stale failedDraft.
+      if (retriedKeys.length > 0) {
+        coordinator.clearAgentFailedFields(targetAgent, retriedKeys)
+      }
+
+      const baseAtEnqueue =
+        slot.lastCommittedBaseline ??
+        (loadedProfileRef.current?.agentId === targetAgent ? baselineRef.current : null)
+      const capturedQueueGen = slot.queueGeneration
+      const sessionToken = agentSessionTokenRef.current
+
+      return enqueueAgentSave(
+        targetAgent,
+        async () => {
+          let markedInFlight = false
+          try {
+            // R3-P1-07 & R4-P1-06: Strict slot identity + forced-reload generation guard.
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            const confirmed =
+              slot.lastCommittedBaseline ??
+              (loadedProfileRef.current?.agentId === targetAgent ? baselineRef.current : null)
+
+            // R4-P1-05: Read LIVE adapter snapshot at dequeue time (works even when old component unmounted,
+            // when a different field B was ahead in queue, or when prior B failed!) and compare against base.
+            const liveSnapBefore =
+              adapter.state.getSnapshot().profiles.find(p => p.agentId === targetAgent) ?? null
+            const liveSnapBase = liveSnapBefore ? extractProfileBaseline(liveSnapBefore) : null
+            const liveSnapIsNewer =
+              liveSnapBefore !== null &&
+              typeof liveSnapBefore.updatedAt === 'string' &&
+              (slot.lastCommittedUpdatedAt === null ||
+                liveSnapBefore.updatedAt > slot.lastCommittedUpdatedAt)
+
+            const checkRemoteDiverged = (
+              field: EditableProfileField,
+              baseKey: keyof ProfileFormBaseline,
+            ): boolean => {
+              if (slot.conflictFields.has(field)) return true
+              if (!liveSnapIsNewer || !liveSnapBase) return false
+              const remoteVal = liveSnapBase[baseKey]
+              const expectedPrev = baseAtEnqueue?.[baseKey] ?? confirmed?.[baseKey]
+              if (
+                expectedPrev !== undefined &&
+                remoteVal !== expectedPrev &&
+                remoteVal !== slot.lastCommittedBaseline?.[baseKey]
+              ) {
+                return true
+              }
+              return false
+            }
+
+            // R3-P1-05 & R4-P1-05: Suspend any field whose remote value diverged before dequeue!
+            const skipNameConflict =
+              patch.displayName !== undefined && checkRemoteDiverged('displayName', 'displayName')
+            const skipBioConflict =
+              patch.bio !== undefined && checkRemoteDiverged('bio', 'bio')
+            const skipGreetingConflict =
+              patch.homeGreeting !== undefined &&
+              checkRemoteDiverged('homeGreeting', 'homeGreeting')
+            const skipAccentConflict =
+              patch.accentColor !== undefined && checkRemoteDiverged('accentColor', 'accentColor')
+            const skipModelConflict =
+              patch.primaryModel !== undefined &&
+              checkRemoteDiverged('primaryModel', 'primaryModelKey')
+
+            if (skipNameConflict && queuedDisplayName !== undefined) {
+              if (slot.queuedIntent.displayName === queuedDisplayName) delete slot.queuedIntent.displayName
+              coordinator.markAgentConflict(targetAgent, 'displayName', { displayName: queuedDisplayName }, slot)
+            }
+            if (skipBioConflict && queuedBio !== undefined) {
+              if (slot.queuedIntent.bio === queuedBio) delete slot.queuedIntent.bio
+              coordinator.markAgentConflict(targetAgent, 'bio', { bio: queuedBio }, slot)
+            }
+            if (skipGreetingConflict && queuedGreeting !== undefined) {
+              if (slot.queuedIntent.homeGreeting === queuedGreeting) delete slot.queuedIntent.homeGreeting
+              coordinator.markAgentConflict(targetAgent, 'homeGreeting', { homeGreeting: queuedGreeting }, slot)
+            }
+            if (skipAccentConflict && queuedAccent !== undefined) {
+              if (slot.queuedIntent.accentColor === queuedAccent) delete slot.queuedIntent.accentColor
+              coordinator.markAgentConflict(targetAgent, 'accentColor', { accentColor: queuedAccent }, slot)
+            }
+            if (skipModelConflict && queuedModelKey !== undefined) {
+              if (slot.queuedIntent.primaryModelKey === queuedModelKey) delete slot.queuedIntent.primaryModelKey
+              coordinator.markAgentConflict(targetAgent, 'primaryModel', { primaryModelKey: queuedModelKey }, slot)
+            }
+
+            const nextDisplayName =
+              !skipNameConflict &&
+              patch.displayName !== undefined &&
+              (!confirmed || patch.displayName.trim() !== confirmed.displayName)
+                ? patch.displayName
+                : undefined
+            const nextBio =
+              !skipBioConflict &&
+              patch.bio !== undefined &&
+              (!confirmed || patch.bio.trim() !== confirmed.bio)
+                ? patch.bio
+                : undefined
+            const nextHomeGreeting =
+              !skipGreetingConflict &&
+              patch.homeGreeting !== undefined &&
+              (!confirmed ||
+                sanitizeHomeGreeting(patch.homeGreeting ?? '').trim() !== confirmed.homeGreeting)
+                ? patch.homeGreeting
+                : undefined
+            const nextAccentColor =
+              !skipAccentConflict &&
+              patch.accentColor !== undefined &&
+              (!confirmed || patch.accentColor.trim().toUpperCase() !== confirmed.accentColor)
+                ? patch.accentColor
+                : undefined
+            const nextPrimaryModel =
+              !skipModelConflict &&
+              patch.primaryModel !== undefined &&
+              (!confirmed || serializeModelRoute(patch.primaryModel) !== confirmed.primaryModelKey)
+                ? patch.primaryModel
+                : undefined
+
+            const effectivePatch: ApsisUpdateAgentProfileInputLike = {
+              ...(nextDisplayName !== undefined ? { displayName: nextDisplayName } : {}),
+              ...(nextBio !== undefined ? { bio: nextBio } : {}),
+              ...(nextHomeGreeting !== undefined ? { homeGreeting: nextHomeGreeting } : {}),
+              ...(nextAccentColor !== undefined ? { accentColor: nextAccentColor } : {}),
+              ...(nextPrimaryModel !== undefined ? { primaryModel: nextPrimaryModel } : {}),
+            }
+
+            if (Object.keys(effectivePatch).length === 0) {
+              if (queuedDisplayName !== undefined && slot.queuedIntent.displayName === queuedDisplayName) {
+                delete slot.queuedIntent.displayName
+              }
+              if (queuedBio !== undefined && slot.queuedIntent.bio === queuedBio) {
+                delete slot.queuedIntent.bio
+              }
+              if (queuedGreeting !== undefined && slot.queuedIntent.homeGreeting === queuedGreeting) {
+                delete slot.queuedIntent.homeGreeting
+              }
+              if (queuedAccent !== undefined && slot.queuedIntent.accentColor === queuedAccent) {
+                delete slot.queuedIntent.accentColor
+              }
+              if (queuedModelKey !== undefined && slot.queuedIntent.primaryModelKey === queuedModelKey) {
+                delete slot.queuedIntent.primaryModelKey
+              }
+              coordinator.clearAgentFailedFields(targetAgent, retriedKeys, slot)
+              if (
+                mountedRef.current &&
+                currentAgentIdRef.current === targetAgent &&
+                agentSessionTokenRef.current === sessionToken
+              ) {
+                if (slot.conflictFields.size > 0) {
+                  for (const f of slot.conflictFields) conflictSuspendedFieldsRef.current.add(f)
+                  setExternalConflict(true)
+                }
+                for (const field of patchFields) {
+                  if (slot.conflictFields.has(field)) continue
+                  const ver = commitVersions[field]
+                  if (ver !== undefined && fieldVersionsRef.current[field] === ver) {
+                    committedVersionsRef.current[field] = ver
+                    localTouchedFieldsRef.current.delete(field)
+                  }
+                }
+              }
+              return
+            }
+
+            if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+              setActionError(null)
+            }
+
+            // R4-P1-05 & R5-P2-03: Mark fields in-flight on both ref and shared coordinator slot right before HTTP call.
+            if (
+              currentAgentIdRef.current === targetAgent &&
+              agentSessionTokenRef.current === sessionToken
+            ) {
+              markedInFlight = true
+              for (const field of patchFields) {
+                inFlightFieldsRef.current[field] += 1
+              }
+            }
+            if (nextDisplayName !== undefined) slot.inFlightProfileValues.displayName = nextDisplayName.trim()
+            if (nextBio !== undefined) slot.inFlightProfileValues.bio = nextBio.trim()
+            if (nextHomeGreeting !== undefined) {
+              slot.inFlightProfileValues.homeGreeting = sanitizeHomeGreeting(nextHomeGreeting ?? '').trim()
+            }
+            if (nextAccentColor !== undefined) {
+              slot.inFlightProfileValues.accentColor = nextAccentColor.trim().toUpperCase()
+            }
+            if (nextPrimaryModel !== undefined) {
+              slot.inFlightProfileValues.primaryModelKey = serializeModelRoute(nextPrimaryModel)
+            }
+
+            const updated = await adapter.profiles.updateProfile(targetAgent, effectivePatch)
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            const prevForAgent =
+              loadedProfileRef.current?.agentId === targetAgent ? loadedProfileRef.current : null
+            const merged = mergeUpdatedProfilePreservingStatus(prevForAgent, updated)
+            const savedBase = extractProfileBaseline(merged)
+
+            // P2-03 & R4-P1-05: Read LIVE adapter snapshot (never stale unmounted ref!) after response.
+            const latestSnap =
+              adapter.state.getSnapshot().profiles.find(p => p.agentId === targetAgent) ??
+              snapshotProfileRef.current
+            const hasNewerRemoteSnap =
+              latestSnap !== null &&
+              latestSnap.agentId === targetAgent &&
+              typeof latestSnap.updatedAt === 'string' &&
+              typeof updated.updatedAt === 'string' &&
+              latestSnap.updatedAt > updated.updatedAt
+            const authoritativeProfile = hasNewerRemoteSnap
+              ? mergeUpdatedProfilePreservingStatus(merged, latestSnap)
+              : merged
+            const authoritativeBase = extractProfileBaseline(authoritativeProfile)
+
+            // R5-P1-02 & R6-P1-02: Before absorbing `authoritativeBase` / `updatedAt` into the slot,
+            // ALWAYS check whether any OTHER queued field diverged from `prevSlotBase` (even when B's
+            // own response already carried remote D with the same `updatedAt`!).
+            const prevSlotBase = slot.lastCommittedBaseline
+            if (prevSlotBase) {
+              const checkOtherQueuedField = (
+                field: EditableProfileField,
+                key: keyof ProfileFormBaseline,
+                wasInThisPatch: boolean,
+              ): void => {
+                if (wasInThisPatch) return
+                const queuedVal = slot.queuedIntent[key]
+                if (queuedVal === undefined) return
+                if (
+                  authoritativeBase[key] !== prevSlotBase[key] &&
+                  authoritativeBase[key] !== queuedVal
+                ) {
+                  coordinator.markAgentConflict(
+                    targetAgent,
+                    field,
+                    { [key]: queuedVal } as Partial<typeof slot.conflictDrafts>,
+                    slot,
+                  )
+                }
+              }
+              checkOtherQueuedField('displayName', 'displayName', nextDisplayName !== undefined)
+              checkOtherQueuedField('bio', 'bio', nextBio !== undefined)
+              checkOtherQueuedField('homeGreeting', 'homeGreeting', nextHomeGreeting !== undefined)
+              checkOtherQueuedField('accentColor', 'accentColor', nextAccentColor !== undefined)
+              checkOtherQueuedField('primaryModel', 'primaryModelKey', nextPrimaryModel !== undefined)
+            }
+
+            slot.lastCommittedBaseline = authoritativeBase
+            slot.lastCommittedUpdatedAt =
+              authoritativeProfile.updatedAt ?? updated.updatedAt ?? slot.lastCommittedUpdatedAt
+            if (queuedDisplayName !== undefined && slot.queuedIntent.displayName === queuedDisplayName) {
+              delete slot.queuedIntent.displayName
+            }
+            if (queuedBio !== undefined && slot.queuedIntent.bio === queuedBio) {
+              delete slot.queuedIntent.bio
+            }
+            if (queuedGreeting !== undefined && slot.queuedIntent.homeGreeting === queuedGreeting) {
+              delete slot.queuedIntent.homeGreeting
+            }
+            if (queuedAccent !== undefined && slot.queuedIntent.accentColor === queuedAccent) {
+              delete slot.queuedIntent.accentColor
+            }
+            if (queuedModelKey !== undefined && slot.queuedIntent.primaryModelKey === queuedModelKey) {
+              delete slot.queuedIntent.primaryModelKey
+            }
+            coordinator.clearAgentFailedFields(targetAgent, retriedKeys, slot)
+
+            // R3-P1-04 & R3-P1-05: Record conflicts into coordinator even if unmounted, so queued C is blocked!
+            let remoteConflictDetected = false
+            const markRemoteConflictIfDiverged = (
+              field: EditableProfileField,
+              wasInPatch: boolean,
+              savedVal: string,
+              remoteVal: string,
+              draftPatch: Partial<typeof slot.conflictDrafts>,
+            ): boolean => {
+              if (!wasInPatch) return false
+              if (hasNewerRemoteSnap && remoteVal !== savedVal) {
+                conflictSuspendedFieldsRef.current.add(field)
+                coordinator.markAgentConflict(targetAgent, field, draftPatch, slot)
+                remoteConflictDetected = true
+                return true
+              }
+              return false
+            }
+
+            // R6-P1-04: Never let an older unmounted closure's `draftsRef` downgrade an already-preserved newer conflict draft!
+            const pickConflictDraft = <K extends keyof typeof slot.conflictDrafts>(
+              key: K,
+              localDraft: (typeof slot.conflictDrafts)[K],
+            ): (typeof slot.conflictDrafts)[K] =>
+              slot.conflictDrafts[key] ??
+              slot.queuedIntent[key] ??
+              (mountedRef.current &&
+              currentAgentIdRef.current === targetAgent &&
+              agentSessionTokenRef.current === sessionToken
+                ? localDraft
+                : undefined)
+
+            const nameConflicted = markRemoteConflictIfDiverged(
+              'displayName',
+              nextDisplayName !== undefined,
+              savedBase.displayName,
+              authoritativeBase.displayName,
+              {
+                displayName:
+                  pickConflictDraft('displayName', draftsRef.current.displayNameDraft) ??
+                  savedBase.displayName,
+              },
+            )
+            const bioConflicted = markRemoteConflictIfDiverged(
+              'bio',
+              nextBio !== undefined,
+              savedBase.bio,
+              authoritativeBase.bio,
+              { bio: pickConflictDraft('bio', draftsRef.current.bioDraft) ?? savedBase.bio },
+            )
+            const greetingConflicted = markRemoteConflictIfDiverged(
+              'homeGreeting',
+              nextHomeGreeting !== undefined,
+              savedBase.homeGreeting,
+              authoritativeBase.homeGreeting,
+              {
+                homeGreeting:
+                  pickConflictDraft('homeGreeting', draftsRef.current.homeGreetingDraft) ??
+                  savedBase.homeGreeting,
+              },
+            )
+            const accentConflicted = markRemoteConflictIfDiverged(
+              'accentColor',
+              nextAccentColor !== undefined,
+              savedBase.accentColor,
+              authoritativeBase.accentColor,
+              {
+                accentColor:
+                  pickConflictDraft('accentColor', draftsRef.current.accentDraft) ??
+                  savedBase.accentColor,
+              },
+            )
+            const modelConflicted = markRemoteConflictIfDiverged(
+              'primaryModel',
+              nextPrimaryModel !== undefined,
+              savedBase.primaryModelKey,
+              authoritativeBase.primaryModelKey,
+              {
+                primaryModelKey:
+                  pickConflictDraft('primaryModelKey', draftsRef.current.primaryModelKeyDraft) ??
+                  savedBase.primaryModelKey,
+              },
+            )
+
+            if (
+              !mountedRef.current ||
+              currentAgentIdRef.current !== targetAgent ||
+              agentSessionTokenRef.current !== sessionToken
+            ) {
+              return
+            }
+
+            setLoadedProfile(authoritativeProfile)
+            setProfileBaseline(prev => {
+              if (!prev) return authoritativeBase
+              return {
+                displayName:
+                  nextDisplayName !== undefined || hasNewerRemoteSnap
+                    ? authoritativeBase.displayName
+                    : prev.displayName,
+                bio:
+                  nextBio !== undefined || hasNewerRemoteSnap ? authoritativeBase.bio : prev.bio,
+                homeGreeting:
+                  nextHomeGreeting !== undefined || hasNewerRemoteSnap
+                    ? authoritativeBase.homeGreeting
+                    : prev.homeGreeting,
+                accentColor:
+                  nextAccentColor !== undefined || hasNewerRemoteSnap
+                    ? authoritativeBase.accentColor
+                    : prev.accentColor,
+                primaryModelKey:
+                  nextPrimaryModel !== undefined || hasNewerRemoteSnap
+                    ? authoritativeBase.primaryModelKey
+                    : prev.primaryModelKey,
+              }
+            })
+
+            const reconcileField = (
+              field: EditableProfileField,
+              wasInPatch: boolean,
+              conflicted: boolean,
+              applyRemoteDraft: () => void,
+            ): void => {
+              if (!wasInPatch || conflicted) return
+              const ver = commitVersions[field]
+              if (ver === undefined || fieldVersionsRef.current[field] !== ver) return
+              committedVersionsRef.current[field] = ver
+              localTouchedFieldsRef.current.delete(field)
+              conflictSuspendedFieldsRef.current.delete(field)
+              coordinator.clearAgentConflictField(targetAgent, field, slot)
+              applyRemoteDraft()
+            }
+
+            reconcileField('displayName', nextDisplayName !== undefined, nameConflicted, () =>
+              setDisplayNameDraft(authoritativeProfile.displayName ?? ''),
+            )
+            reconcileField('bio', nextBio !== undefined, bioConflicted, () =>
+              setBioDraft(authoritativeProfile.bio ?? ''),
+            )
+            reconcileField('homeGreeting', nextHomeGreeting !== undefined, greetingConflicted, () =>
+              setHomeGreetingDraft(sanitizeHomeGreeting(authoritativeProfile.homeGreeting ?? '')),
+            )
+            reconcileField('accentColor', nextAccentColor !== undefined, accentConflicted, () =>
+              setAccentDraft(authoritativeProfile.accentColor ?? ''),
+            )
+            reconcileField('primaryModel', nextPrimaryModel !== undefined, modelConflicted, () =>
+              setPrimaryModelKeyDraft(serializeModelRoute(authoritativeProfile.primaryModel)),
+            )
+
+            if (remoteConflictDetected || slot.conflictFields.size > 0) {
+              setExternalConflict(true)
+            } else if (conflictSuspendedFieldsRef.current.size === 0) {
+              setExternalConflict(false)
+            }
+
+            lastObservedSnapshotRef.current = {
+              agentId: targetAgent,
+              base: authoritativeBase,
+              avatar: authoritativeProfile.avatar,
+              personaKey: serializePersonaSourceKey(
+                authoritativeProfile.personaSource,
+                authoritativeProfile.personaStatus,
+              ),
+            }
+
+            notifySaved()
+            void refreshProfileStatusSilently(targetAgent)
+          } catch (err) {
+            // R5-P2-02: Late failures from pre-reload tasks must NEVER resurrect discarded drafts!
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            const errMsg = formatActionError(err, tRef.current)
+            if (queuedDisplayName !== undefined && slot.queuedIntent.displayName === queuedDisplayName) {
+              delete slot.queuedIntent.displayName
+            }
+            if (queuedBio !== undefined && slot.queuedIntent.bio === queuedBio) {
+              delete slot.queuedIntent.bio
+            }
+            if (queuedGreeting !== undefined && slot.queuedIntent.homeGreeting === queuedGreeting) {
+              delete slot.queuedIntent.homeGreeting
+            }
+            if (queuedAccent !== undefined && slot.queuedIntent.accentColor === queuedAccent) {
+              delete slot.queuedIntent.accentColor
+            }
+            if (queuedModelKey !== undefined && slot.queuedIntent.primaryModelKey === queuedModelKey) {
+              delete slot.queuedIntent.primaryModelKey
+            }
+            coordinator.recordAgentFailure(
+              targetAgent,
+              {
+                ...(queuedDisplayName !== undefined ? { displayName: queuedDisplayName } : {}),
+                ...(queuedBio !== undefined ? { bio: queuedBio } : {}),
+                ...(queuedGreeting !== undefined ? { homeGreeting: queuedGreeting } : {}),
+                ...(queuedAccent !== undefined ? { accentColor: queuedAccent } : {}),
+                ...(queuedModelKey !== undefined ? { primaryModelKey: queuedModelKey } : {}),
+              },
+              errMsg,
+              slot,
+            )
+            if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+              setActionError(errMsg)
+            }
+          } finally {
+            if (queuedDisplayName !== undefined && slot.inFlightProfileValues.displayName === queuedDisplayName) {
+              delete slot.inFlightProfileValues.displayName
+            }
+            if (queuedBio !== undefined && slot.inFlightProfileValues.bio === queuedBio) {
+              delete slot.inFlightProfileValues.bio
+            }
+            if (queuedGreeting !== undefined && slot.inFlightProfileValues.homeGreeting === queuedGreeting) {
+              delete slot.inFlightProfileValues.homeGreeting
+            }
+            if (queuedAccent !== undefined && slot.inFlightProfileValues.accentColor === queuedAccent) {
+              delete slot.inFlightProfileValues.accentColor
+            }
+            if (queuedModelKey !== undefined && slot.inFlightProfileValues.primaryModelKey === queuedModelKey) {
+              delete slot.inFlightProfileValues.primaryModelKey
+            }
+            if (markedInFlight && agentSessionTokenRef.current === sessionToken) {
+              for (const field of patchFields) {
+                inFlightFieldsRef.current[field] = Math.max(
+                  0,
+                  inFlightFieldsRef.current[field] - 1,
+                )
+              }
+            }
+          }
+        },
+        { incarnationKey: taskIncarnation, slot },
+      )
+    },
+    [
+      adapter.profiles,
+      adapter.state,
+      coordinator,
+      enqueueAgentSave,
+      notifySaved,
+      refreshProfileStatusSilently,
+    ],
+  )
+
+  const commitManagedPersona = useCallback(
+    (targetAgent: string, text: string, commitVersion: number): Promise<void> => {
+      const taskIncarnation =
+        currentAgentIdRef.current === targetAgent ? incarnationKeyRef.current : null
+      const slot = coordinator.getAgentSlot(targetAgent, taskIncarnation)
+      // R3-P1-01 & R5-P1-01: Never write managed persona if an external link is queued OR if the
+      // current managed source body failed to load (prevents no-CAS overwrites after 503!).
+      if (slot.queuedIntent.externalPath !== undefined) {
+        return Promise.resolve()
+      }
+      if (currentAgentIdRef.current === targetAgent && !managedBodyReadyRef.current) {
+        return Promise.resolve()
+      }
+      const capturedSourceSeq = slot.sourceSeq
+      const capturedQueueGen = slot.queueGeneration
+      // R3-P1-03 & R4-P1-01: Bind the draft to its original base SHA & epoch (preserving failed draft's base on retry!).
+      const isRetryingFailedDraft = slot.failedDraft?.managedContent === text
+      const capturedPersonaEpoch =
+        isRetryingFailedDraft && slot.failedDraft?.basePersonaEpoch !== undefined
+          ? slot.failedDraft.basePersonaEpoch
+          : slot.personaEpoch
+      const capturedBaseSha =
+        isRetryingFailedDraft && slot.failedDraft?.basePersonaSha256 !== undefined
+          ? slot.failedDraft.basePersonaSha256
+          : slot.lastCommittedPersonaSha256
+      slot.intendedPersonaMode = 'managed'
+      slot.queuedIntent.personaMode = 'managed'
+      slot.queuedIntent.managedContent = text
+      // R2-P1-02: Superseding a failed managed write clears stale failedDraft immediately.
+      coordinator.clearAgentFailedFields(targetAgent, ['managedContent'], slot)
+
+      const sessionToken = agentSessionTokenRef.current
+      if (currentAgentIdRef.current === targetAgent) {
+        inFlightFieldsRef.current.persona += 1
+      }
+
+      const resolveLatestDraftOnConflict = (): string => {
+        if (
+          mountedRef.current &&
+          currentAgentIdRef.current === targetAgent &&
+          agentSessionTokenRef.current === sessionToken &&
+          fieldVersionsRef.current.persona > commitVersion
+        ) {
+          cancelPersonaDebounce()
+          return personaDraftRef.current
+        }
+        // R5-P1-03: Fall back to shared slot `latestUnsavedPersonaDraft` so even an unmounted old
+        // closure preserves a newer debounced C typed in a remounted editor instance!
+        return slot.latestUnsavedPersonaDraft ?? slot.queuedIntent.managedContent ?? text
+      }
+
+      let requestBaseSha = capturedBaseSha
+
+      return enqueueAgentSave(
+        targetAgent,
+        async () => {
+          try {
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            // P1-04 & R2-P1-06: Abort stale managed save and clean up queuedIntent when a real source switch occurred.
+            if (
+              slot.queuedIntent.externalPath !== undefined ||
+              slot.sourceSeq !== capturedSourceSeq
+            ) {
+              if (slot.queuedIntent.managedContent === text) {
+                delete slot.queuedIntent.managedContent
+              }
+              if (slot.queuedIntent.personaMode === 'managed') {
+                delete slot.queuedIntent.personaMode
+              }
+              return
+            }
+            // R3-P1-03 & R3-P1-05: If a growth accept/rollback or external conflict advanced personaEpoch
+            // before our turn, never overwrite the newer server content with stale M — preserve newest draft as conflict!
+            if (
+              slot.personaEpoch !== capturedPersonaEpoch ||
+              slot.conflictFields.has('persona')
+            ) {
+              const latestText = resolveLatestDraftOnConflict()
+              if (slot.queuedIntent.managedContent === text) {
+                delete slot.queuedIntent.managedContent
+              }
+              if (slot.queuedIntent.personaMode === 'managed') {
+                delete slot.queuedIntent.personaMode
+              }
+              coordinator.markAgentConflict(
+                targetAgent,
+                'persona',
+                { managedContent: latestText },
+                slot,
+              )
+              if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+                conflictSuspendedFieldsRef.current.add('persona')
+                setExternalConflict(true)
+              }
+              return
+            }
+            if (slot.lastCommittedPersona !== null && slot.lastCommittedPersona === text) {
+              coordinator.clearAgentFailedFields(targetAgent, ['managedContent'], slot)
+              if (slot.queuedIntent.managedContent === text) {
+                delete slot.queuedIntent.managedContent
+              }
+              if (
+                mountedRef.current &&
+                currentAgentIdRef.current === targetAgent &&
+                agentSessionTokenRef.current === sessionToken &&
+                fieldVersionsRef.current.persona === commitVersion
+              ) {
+                committedVersionsRef.current.persona = commitVersion
+                localTouchedFieldsRef.current.delete('persona')
+              }
+              return
+            }
+
+            if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+              setActionError(null)
+            }
+
+            const snapBefore =
+              adapter.state.getSnapshot().profiles.find(p => p.agentId === targetAgent) ??
+              snapshotProfileRef.current
+            const snapKeyBefore =
+              snapBefore && snapBefore.agentId === targetAgent
+                ? serializePersonaSourceKey(snapBefore.personaSource, snapBefore.personaStatus)
+                : null
+            // Use the base SHA captured at enqueue time (`R3-P1-03`), OR latest sequential local commit SHA if another
+            // local write in the same epoch already succeeded cleanly right before us.
+            const effectiveBaseSha =
+              slot.lastPersonaCommitOrigin === 'local'
+                ? (slot.lastCommittedPersonaSha256 ?? capturedBaseSha)
+                : capturedBaseSha
+            requestBaseSha = effectiveBaseSha
+            const res = effectiveBaseSha
+              ? await adapter.profiles.writeManagedPersona(targetAgent, text, {
+                  expectedBaseSha256: effectiveBaseSha,
+                })
+              : await adapter.profiles.writeManagedPersona(targetAgent, text)
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            if (slot.queuedIntent.managedContent === text) {
+              delete slot.queuedIntent.managedContent
+            }
+            if (slot.latestUnsavedPersonaDraft === text) {
+              slot.latestUnsavedPersonaDraft = null
+            }
+            const resSha = extractPersonaSha256(res.status)
+            if (slot.sourceSeq === capturedSourceSeq) {
+              // P1-03 & R3-P1-02: Preserve full submitted text and tag commit origin as 'local'.
+              slot.lastCommittedPersona = text
+              slot.lastCommittedPersonaSha256 = resSha
+              slot.lastPersonaCommitOrigin = 'local'
+            }
+            // R4-P2-05: Saving managed content cleanly clears any stale failed externalPath banner too.
+            coordinator.clearAgentFailedFields(
+              targetAgent,
+              ['managedContent', 'externalPath', 'personaMode'],
+              slot,
+            )
+
+            // R3-P1-06 & R4-P1-03: Check LIVE adapter snapshot for divergence while write B was in flight,
+            // preserving any newer debounced C draft instead of reverting to B!
+            const snapAfter =
+              adapter.state.getSnapshot().profiles.find(p => p.agentId === targetAgent) ??
+              snapshotProfileRef.current
+            const snapKeyAfter =
+              snapAfter && snapAfter.agentId === targetAgent
+                ? serializePersonaSourceKey(snapAfter.personaSource, snapAfter.personaStatus)
+                : null
+            const resKey = serializePersonaSourceKey(res.source, res.status)
+            const remoteDivergedDuringWrite =
+              snapKeyAfter !== null &&
+              snapKeyAfter !== snapKeyBefore &&
+              snapKeyAfter !== resKey
+
+            if (remoteDivergedDuringWrite) {
+              const latestText = resolveLatestDraftOnConflict()
+              slot.personaEpoch += 1
+              coordinator.markAgentConflict(
+                targetAgent,
+                'persona',
+                { managedContent: latestText },
+                slot,
+              )
+              if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+                conflictSuspendedFieldsRef.current.add('persona')
+                setExternalConflict(true)
+              }
+              return
+            }
+
+            if (
+              !mountedRef.current ||
+              currentAgentIdRef.current !== targetAgent ||
+              agentSessionTokenRef.current !== sessionToken
+            ) {
+              return
+            }
+
+            applyPersonaReadResult(targetAgent, res, {
+              fullContentOverride: text,
+              expectedPersonaVersion: commitVersion,
+              expectedSourceSeq: capturedSourceSeq,
+            })
+            conflictSuspendedFieldsRef.current.delete('persona')
+            coordinator.clearAgentConflictField(targetAgent, 'persona', slot)
+            notifySaved()
+            void refreshPersonaVersions(targetAgent)
+          } catch (err) {
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            if (slot.queuedIntent.managedContent === text) {
+              delete slot.queuedIntent.managedContent
+            }
+            // R3-P1-06 & R4-P1-03: Strict backend 409 CAS conflict preserves latest local/debounced draft C!
+            if (isPersonaConflictError(err)) {
+              const latestText = resolveLatestDraftOnConflict()
+              slot.personaEpoch += 1
+              coordinator.markAgentConflict(
+                targetAgent,
+                'persona',
+                { managedContent: latestText },
+                slot,
+              )
+              if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+                conflictSuspendedFieldsRef.current.add('persona')
+                setExternalConflict(true)
+              }
+              return
+            }
+            const errMsg = formatActionError(err, tRef.current)
+            // R4-P1-01 & R5-P2-04: Record the ACTUAL `requestBaseSha` used by this write!
+            coordinator.recordAgentFailure(
+              targetAgent,
+              {
+                personaMode: 'managed',
+                managedContent: text,
+                basePersonaSha256: requestBaseSha,
+                basePersonaEpoch: capturedPersonaEpoch,
+              },
+              errMsg,
+              slot,
+            )
+            if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+              setActionError(errMsg)
+            }
+          } finally {
+            // Cleanup runs in outer `.finally()` below so skipped generation-gated tasks still release counter.
+          }
+        },
+        { isPersonaOp: true, incarnationKey: taskIncarnation, slot },
+      ).finally(() => {
+        if (agentSessionTokenRef.current === sessionToken) {
+          inFlightFieldsRef.current.persona = Math.max(0, inFlightFieldsRef.current.persona - 1)
+        }
+      })
+    },
+    [
+      adapter.profiles,
+      adapter.state,
+      applyPersonaReadResult,
+      cancelPersonaDebounce,
+      coordinator,
+      enqueueAgentSave,
+      notifySaved,
+      refreshPersonaVersions,
+    ],
+  )
+
+  const commitExternalPersonaPath = useCallback(
+    (targetAgent: string, rawPath: string, commitVersion: number): Promise<void> => {
+      const trimmed = rawPath.trim()
+      if (!trimmed) return Promise.resolve()
+
+      // P1-04: Cancel any pending managed debounce and bump sourceSeq so older managed writes cannot undo this link.
+      cancelPersonaDebounce()
+      const taskIncarnation =
+        currentAgentIdRef.current === targetAgent ? incarnationKeyRef.current : null
+      const slot = coordinator.getAgentSlot(targetAgent, taskIncarnation)
+      slot.intendedPersonaMode = 'external'
+      slot.sourceSeq += 1
+      const capturedSourceSeq = slot.sourceSeq
+      const capturedQueueGen = slot.queueGeneration
+      const baseSourceKeyAtEnqueue =
+        loadedProfileRef.current?.agentId === targetAgent
+          ? serializePersonaSourceKey(loadedProfileRef.current.personaSource)
+          : snapshotProfileRef.current?.agentId === targetAgent
+            ? serializePersonaSourceKey(snapshotProfileRef.current.personaSource)
+            : null
+      slot.queuedIntent.personaMode = 'external'
+      slot.queuedIntent.externalPath = trimmed
+      delete slot.queuedIntent.managedContent
+      coordinator.clearAgentFailedFields(targetAgent, ['externalPath'], slot)
+
+      const sessionToken = agentSessionTokenRef.current
+      if (currentAgentIdRef.current === targetAgent) {
+        inFlightFieldsRef.current.externalPath += 1
+        setLinkingExternal(true)
+      }
+
+      return enqueueAgentSave(
+        targetAgent,
+        async () => {
+          try {
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            if (slot.sourceSeq !== capturedSourceSeq) {
+              if (slot.queuedIntent.externalPath === trimmed) {
+                delete slot.queuedIntent.externalPath
+              }
+              if (slot.queuedIntent.personaMode === 'external') {
+                delete slot.queuedIntent.personaMode
+              }
+              return
+            }
+            // R6-P1-03: Re-verify live adapter persona source before linking so a queued external
+            // link behind a slow name save never silently overwrites a remote source switch D!
+            const liveSnapBeforeLink =
+              adapter.state.getSnapshot().profiles.find(p => p.agentId === targetAgent) ?? null
+            if (liveSnapBeforeLink && baseSourceKeyAtEnqueue !== null) {
+              const liveSourceKey = serializePersonaSourceKey(liveSnapBeforeLink.personaSource)
+              const ownExpectedSourceKey = slot.lastCommittedExternalPath
+                ? `external:${slot.lastCommittedExternalPath}`
+                : 'managed'
+              if (
+                liveSourceKey !== baseSourceKeyAtEnqueue &&
+                liveSourceKey !== ownExpectedSourceKey
+              ) {
+                if (slot.queuedIntent.externalPath === trimmed) {
+                  delete slot.queuedIntent.externalPath
+                }
+                coordinator.markAgentConflict(
+                  targetAgent,
+                  'externalPath',
+                  { externalPath: trimmed },
+                  slot,
+                )
+                if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+                  conflictSuspendedFieldsRef.current.add('externalPath')
+                  setExternalConflict(true)
+                }
+                return
+              }
+            }
+            if (slot.lastCommittedExternalPath === trimmed) {
+              coordinator.clearAgentFailedFields(targetAgent, ['externalPath'], slot)
+              if (slot.queuedIntent.externalPath === trimmed) {
+                delete slot.queuedIntent.externalPath
+              }
+              if (
+                mountedRef.current &&
+                currentAgentIdRef.current === targetAgent &&
+                agentSessionTokenRef.current === sessionToken &&
+                fieldVersionsRef.current.externalPath === commitVersion
+              ) {
+                committedVersionsRef.current.externalPath = commitVersion
+                localTouchedFieldsRef.current.delete('externalPath')
+              }
+              return
+            }
+
+            if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+              setActionError(null)
+            }
+
+            const res = await adapter.profiles.linkExternalPersona(targetAgent, trimmed)
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            if (slot.queuedIntent.externalPath === trimmed) {
+              delete slot.queuedIntent.externalPath
+            }
+            // R3-P2-01: ALWAYS advance `lastCommittedExternalPath` to what the server actually committed
+            // even when a newer link request (A -> B -> A) already incremented `sourceSeq`, so A is not skipped!
+            slot.lastCommittedExternalPath =
+              res.source?.kind === 'external' ? (res.source.filePath ?? '').trim() : ''
+            slot.lastCommittedPersona = res.content
+            slot.lastCommittedPersonaSha256 = null
+            slot.personaEpoch += 1
+            slot.lastPersonaCommitOrigin = 'external'
+            coordinator.clearAgentFailedFields(targetAgent, ['externalPath', 'personaMode'], slot)
+
+            if (
+              !mountedRef.current ||
+              currentAgentIdRef.current !== targetAgent ||
+              agentSessionTokenRef.current !== sessionToken
+            ) {
+              return
+            }
+
+            applyPersonaReadResult(targetAgent, res, {
+              forceSyncPersonaDraft: true,
+              expectedExternalPathVersion: commitVersion,
+              expectedSourceSeq: capturedSourceSeq,
+            })
+            conflictSuspendedFieldsRef.current.delete('externalPath')
+            coordinator.clearAgentConflictField(targetAgent, 'externalPath', slot)
+            setHistoryOpen(false)
+            setSelectedVersionId(null)
+            setSelectedVersionDetail(null)
+            notifySaved()
+          } catch (err) {
+            if (
+              !coordinator.isCurrentAgentSlot(targetAgent, slot) ||
+              slot.queueGeneration !== capturedQueueGen
+            ) {
+              return
+            }
+            const errMsg = formatActionError(err, tRef.current)
+            if (slot.queuedIntent.externalPath === trimmed) {
+              delete slot.queuedIntent.externalPath
+            }
+            // R3-P1-01: Failed external link must restore intendedPersonaMode so switching back to Managed still saves!
+            if (slot.queuedIntent.externalPath === undefined) {
+              const currentKind =
+                loadedProfileRef.current?.agentId === targetAgent
+                  ? loadedProfileRef.current.personaSource?.kind
+                  : snapshotProfileRef.current?.agentId === targetAgent
+                    ? snapshotProfileRef.current.personaSource?.kind
+                    : undefined
+              slot.intendedPersonaMode = currentKind === 'external' ? 'external' : 'managed'
+            }
+            coordinator.recordAgentFailure(
+              targetAgent,
+              { personaMode: 'external', externalPath: trimmed },
+              errMsg,
+              slot,
+            )
+            if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+              setActionError(errMsg)
+            }
+          } finally {
+            // Cleanup runs in outer `.finally()` below so skipped generation-gated tasks still release UI state (`R5-P2-01`).
+          }
+        },
+        { isPersonaOp: true, incarnationKey: taskIncarnation, slot },
+      ).finally(() => {
+        if (agentSessionTokenRef.current === sessionToken) {
+          inFlightFieldsRef.current.externalPath = Math.max(
+            0,
+            inFlightFieldsRef.current.externalPath - 1,
+          )
+          if (inFlightFieldsRef.current.externalPath === 0 && mountedRef.current) {
+            setLinkingExternal(false)
+          }
+        }
+      })
+    },
+    [
+      adapter.profiles,
+      applyPersonaReadResult,
+      cancelPersonaDebounce,
+      coordinator,
+      enqueueAgentSave,
+      notifySaved,
+    ],
+  )
+
+  const flushPendingForAgent = useCallback(
+    (boundAgentId: string) => {
+      cancelPersonaDebounce()
+      if (detailLoadedForAgentIdRef.current !== boundAgentId) return
+      const boundProfile = loadedProfileRef.current
+      const boundBaseline = baselineRef.current
+      if (!boundProfile || boundProfile.agentId !== boundAgentId || !boundBaseline) return
+
+      // R3-P1-07: Never flush or recreate a coordinator slot if this partner was deleted or recreated externally!
+      const liveProfile = adapter.state
+        .getSnapshot()
+        .profiles.find(p => p.agentId === boundAgentId)
+      if (!liveProfile) return
+      if (
+        boundProfile.createdAt &&
+        liveProfile.createdAt &&
+        liveProfile.createdAt !== boundProfile.createdAt
+      ) {
+        return
+      }
+
+      const slot = coordinator.getAgentSlot(boundAgentId, boundProfile.createdAt ?? null)
+      const suspended = conflictSuspendedFieldsRef.current
+      // R2-P1-01: Only flush fields actually edited during this mounted instance so a stale mount
+      // never overwrites background growth/saves on unmount.
+      const touched = localTouchedFieldsRef.current
+      const d = draftsRef.current
+      const versions = fieldVersionsRef.current
+      const committed = committedVersionsRef.current
+
+      // P2-01: Compare against newest queued intent (not just acknowledged baseline) so A -> B(in-flight) -> A flushes A!
+      const effectiveName =
+        slot.queuedIntent.displayName ?? slot.lastCommittedBaseline?.displayName ?? boundBaseline.displayName
+      const effectiveBio =
+        slot.queuedIntent.bio ?? slot.lastCommittedBaseline?.bio ?? boundBaseline.bio
+      const effectiveGreeting =
+        slot.queuedIntent.homeGreeting ??
+        slot.lastCommittedBaseline?.homeGreeting ??
+        boundBaseline.homeGreeting
+      const effectiveAccent =
+        slot.queuedIntent.accentColor ?? slot.lastCommittedBaseline?.accentColor ?? boundBaseline.accentColor
+      const effectiveModel =
+        slot.queuedIntent.primaryModelKey ??
+        slot.lastCommittedBaseline?.primaryModelKey ??
+        boundBaseline.primaryModelKey
+
+      const trimmedName = d.displayNameDraft.trim()
+      const shouldCommitName =
+        touched.has('displayName') &&
+        !suspended.has('displayName') &&
+        trimmedName.length > 0 &&
+        trimmedName !== effectiveName
+      if (touched.has('displayName') && trimmedName === effectiveName && slot.failedDraft?.displayName !== undefined) {
+        coordinator.clearAgentFailedFields(boundAgentId, ['displayName'])
+      }
+
+      const trimmedBio = d.bioDraft.trim()
+      const shouldCommitBio =
+        touched.has('bio') && !suspended.has('bio') && trimmedBio !== effectiveBio
+      if (touched.has('bio') && trimmedBio === effectiveBio && slot.failedDraft?.bio !== undefined) {
+        coordinator.clearAgentFailedFields(boundAgentId, ['bio'])
+      }
+
+      const trimmedGreeting = sanitizeHomeGreeting(d.homeGreetingDraft).trim()
+      const shouldCommitGreeting =
+        touched.has('homeGreeting') && !suspended.has('homeGreeting') && trimmedGreeting !== effectiveGreeting
+      if (
+        touched.has('homeGreeting') &&
+        trimmedGreeting === effectiveGreeting &&
+        slot.failedDraft?.homeGreeting !== undefined
+      ) {
+        coordinator.clearAgentFailedFields(boundAgentId, ['homeGreeting'])
+      }
+
+      const normalizedAccent = normalizeHexColor(d.accentDraft)
+      const shouldCommitAccent =
+        touched.has('accentColor') &&
+        !suspended.has('accentColor') &&
+        normalizedAccent !== null &&
+        normalizedAccent.toUpperCase() !== effectiveAccent
+      if (
+        touched.has('accentColor') &&
+        normalizedAccent !== null &&
+        normalizedAccent.toUpperCase() === effectiveAccent &&
+        slot.failedDraft?.accentColor !== undefined
+      ) {
+        coordinator.clearAgentFailedFields(boundAgentId, ['accentColor'])
+      }
+
+      const shouldCommitModel =
+        touched.has('primaryModel') &&
+        !suspended.has('primaryModel') &&
+        d.primaryModelKeyDraft !== effectiveModel
+      if (
+        touched.has('primaryModel') &&
+        d.primaryModelKeyDraft === effectiveModel &&
+        slot.failedDraft?.primaryModelKey !== undefined
+      ) {
+        coordinator.clearAgentFailedFields(boundAgentId, ['primaryModelKey'])
+      }
+
+      const patch: ApsisUpdateAgentProfileInputLike = {
+        ...(shouldCommitName ? { displayName: trimmedName } : {}),
+        ...(shouldCommitBio ? { bio: trimmedBio } : {}),
+        ...(shouldCommitGreeting
+          ? { homeGreeting: trimmedGreeting.length > 0 ? trimmedGreeting : null }
+          : {}),
+        ...(shouldCommitAccent && normalizedAccent ? { accentColor: normalizedAccent } : {}),
+        ...(shouldCommitModel ? { primaryModel: parseModelRoute(d.primaryModelKeyDraft) } : {}),
+      }
+
+      const patchVersions: Partial<Record<EditableProfileField, number>> = {
+        ...(shouldCommitName ? { displayName: versions.displayName } : {}),
+        ...(shouldCommitBio ? { bio: versions.bio } : {}),
+        ...(shouldCommitGreeting ? { homeGreeting: versions.homeGreeting } : {}),
+        ...(shouldCommitAccent ? { accentColor: versions.accentColor } : {}),
+        ...(shouldCommitModel ? { primaryModel: versions.primaryModel } : {}),
+      }
+
+      if (Object.keys(patch).length > 0) {
+        void commitProfilePatch(boundAgentId, patch, patchVersions)
+      }
+
+      const boundPersistedTrack: 'managed' | 'external' =
+        boundProfile.personaSource?.kind === 'external' ? 'external' : 'managed'
+      const effectiveExternalPath =
+        slot.queuedIntent.externalPath ??
+        slot.lastCommittedExternalPath ??
+        (boundProfile.personaSource?.kind === 'external'
+          ? (boundProfile.personaSource.filePath ?? '').trim()
+          : '')
+      const effectiveManagedContent =
+        slot.queuedIntent.managedContent ??
+        slot.lastCommittedPersona ??
+        savedPersonaContentRef.current
+
+      // P1-04, P1-06, R2-P1-01 & R2-P1-06: Only switch to external mode on unmount when the user
+      // actually entered an external path; simply peeking at the External tab never drops managed edits.
+      const nextExt = d.externalPathDraft.trim()
+      const shouldFlushExternal =
+        (d.personaTrackTab === 'external' || slot.intendedPersonaMode === 'external') &&
+        touched.has('externalPath') &&
+        !suspended.has('externalPath') &&
+        nextExt.length > 0 &&
+        (boundPersistedTrack !== 'external' || nextExt !== effectiveExternalPath)
+      if (shouldFlushExternal) {
+        void commitExternalPersonaPath(boundAgentId, nextExt, versions.externalPath)
+      } else if (
+        d.personaTrackTab === 'external' &&
+        touched.has('externalPath') &&
+        nextExt === effectiveExternalPath &&
+        slot.failedDraft?.externalPath !== undefined
+      ) {
+        coordinator.clearAgentFailedFields(boundAgentId, ['externalPath'])
+      } else if (
+        slot.intendedPersonaMode !== 'external' &&
+        touched.has('persona') &&
+        boundPersistedTrack === 'managed' &&
+        !suspended.has('persona') &&
+        personaDraftRef.current !== effectiveManagedContent
+      ) {
+        void commitManagedPersona(boundAgentId, personaDraftRef.current, versions.persona)
+      } else if (
+        touched.has('persona') &&
+        boundPersistedTrack === 'managed' &&
+        personaDraftRef.current === effectiveManagedContent
+      ) {
+        if (versions.persona !== committed.persona) {
+          committed.persona = versions.persona
+        }
+        if (slot.failedDraft?.managedContent !== undefined) {
+          coordinator.clearAgentFailedFields(boundAgentId, ['managedContent'])
+        }
+      }
+    },
+    [
+      adapter.state,
+      cancelPersonaDebounce,
+      commitExternalPersonaPath,
+      commitManagedPersona,
+      commitProfilePatch,
+      coordinator,
+    ],
+  )
+  flushPendingForAgentRef.current = flushPendingForAgent
+
+  const handleDisplayNameBlur = (): void => {
+    if (!isDetailLoaded) return
+    // R2-P1-04a: Blur must never clear SSE conflict suspension and overwrite remote value.
+    if (conflictSuspendedFieldsRef.current.has('displayName')) return
+    const trimmed = displayNameDraft.trim()
+    if (trimmed.length === 0) {
+      setDisplayNameValidationError(true)
+      return
+    }
+    setDisplayNameValidationError(false)
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    const effective =
+      slot.queuedIntent.displayName ??
+      slot.lastCommittedBaseline?.displayName ??
+      baselineRef.current?.displayName
+    if (trimmed !== effective) {
+      void commitProfilePatch(
+        agentId,
+        { displayName: trimmed },
+        { displayName: fieldVersionsRef.current.displayName },
+      )
+    } else {
+      // P1-06 & R2-P1-02: Reverting back to baseline settles dirty version and clears failedDraft.
+      committedVersionsRef.current.displayName = fieldVersionsRef.current.displayName
+      localTouchedFieldsRef.current.delete('displayName')
+      if (slot.failedDraft?.displayName !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['displayName'])
+        if (!coordinator.getAgentSlot(agentId, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
+
+  const handleBioBlur = (): void => {
+    if (!isDetailLoaded) return
+    if (conflictSuspendedFieldsRef.current.has('bio')) return
+    const trimmed = bioDraft.trim()
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    const effective =
+      slot.queuedIntent.bio ?? slot.lastCommittedBaseline?.bio ?? baselineRef.current?.bio
+    if (trimmed !== effective) {
+      void commitProfilePatch(
+        agentId,
+        { bio: trimmed },
+        { bio: fieldVersionsRef.current.bio },
+      )
+    } else {
+      committedVersionsRef.current.bio = fieldVersionsRef.current.bio
+      localTouchedFieldsRef.current.delete('bio')
+      if (slot.failedDraft?.bio !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['bio'])
+        if (!coordinator.getAgentSlot(agentId, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
+
+  const handleHomeGreetingBlur = (): void => {
+    if (!isDetailLoaded) return
+    if (conflictSuspendedFieldsRef.current.has('homeGreeting')) return
+    const trimmed = sanitizeHomeGreeting(homeGreetingDraft).trim()
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    const effective =
+      slot.queuedIntent.homeGreeting ??
+      slot.lastCommittedBaseline?.homeGreeting ??
+      baselineRef.current?.homeGreeting
+    if (trimmed !== effective) {
+      void commitProfilePatch(
+        agentId,
+        { homeGreeting: trimmed.length > 0 ? trimmed : null },
+        { homeGreeting: fieldVersionsRef.current.homeGreeting },
+      )
+    } else {
+      committedVersionsRef.current.homeGreeting = fieldVersionsRef.current.homeGreeting
+      localTouchedFieldsRef.current.delete('homeGreeting')
+      if (slot.failedDraft?.homeGreeting !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['homeGreeting'])
+        if (!coordinator.getAgentSlot(agentId, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
+
+  const handleSelectAccentPreset = (hex: string): void => {
+    if (!isDetailLoaded) return
+    fieldVersionsRef.current.accentColor += 1
+    const editVersion = fieldVersionsRef.current.accentColor
+    localTouchedFieldsRef.current.add('accentColor')
+    conflictSuspendedFieldsRef.current.delete('accentColor')
+    coordinator.clearAgentConflictField(agentId, 'accentColor')
+    setAccentDraft(hex)
+    draftsRef.current = { ...draftsRef.current, accentDraft: hex }
+    const normalized = normalizeHexColor(hex)
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    const effective =
+      slot.queuedIntent.accentColor ??
+      slot.lastCommittedBaseline?.accentColor ??
+      baselineRef.current?.accentColor
+    if (normalized && normalized.toUpperCase() !== effective) {
+      void commitProfilePatch(
+        agentId,
+        { accentColor: normalized },
+        { accentColor: editVersion },
+      )
+    } else if (normalized) {
+      committedVersionsRef.current.accentColor = editVersion
+      localTouchedFieldsRef.current.delete('accentColor')
+      if (slot.failedDraft?.accentColor !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['accentColor'])
+        if (!coordinator.getAgentSlot(agentId, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
+
+  const handleAccentCustomBlur = (): void => {
+    if (!isDetailLoaded) return
+    if (conflictSuspendedFieldsRef.current.has('accentColor')) return
+    const trimmed = accentDraft.trim()
+    if (trimmed.length === 0 || !isValidHexColor(trimmed)) return
+    const normalized = normalizeHexColor(trimmed)
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    const effective =
+      slot.queuedIntent.accentColor ??
+      slot.lastCommittedBaseline?.accentColor ??
+      baselineRef.current?.accentColor
+    if (normalized && normalized.toUpperCase() !== effective) {
+      void commitProfilePatch(
+        agentId,
+        { accentColor: normalized },
+        { accentColor: fieldVersionsRef.current.accentColor },
+      )
+    } else if (normalized) {
+      committedVersionsRef.current.accentColor = fieldVersionsRef.current.accentColor
+      localTouchedFieldsRef.current.delete('accentColor')
+      if (slot.failedDraft?.accentColor !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['accentColor'])
+        if (!coordinator.getAgentSlot(agentId, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
+
+  const handleSelectPrimaryModel = (nextKey: string): void => {
+    if (!isDetailLoaded) return
+    fieldVersionsRef.current.primaryModel += 1
+    const editVersion = fieldVersionsRef.current.primaryModel
+    localTouchedFieldsRef.current.add('primaryModel')
+    conflictSuspendedFieldsRef.current.delete('primaryModel')
+    coordinator.clearAgentConflictField(agentId, 'primaryModel')
+    setPrimaryModelKeyDraft(nextKey)
+    draftsRef.current = { ...draftsRef.current, primaryModelKeyDraft: nextKey }
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    const effective =
+      slot.queuedIntent.primaryModelKey ??
+      slot.lastCommittedBaseline?.primaryModelKey ??
+      baselineRef.current?.primaryModelKey
+    if (nextKey !== effective) {
+      void commitProfilePatch(
+        agentId,
+        { primaryModel: parseModelRoute(nextKey) },
+        { primaryModel: editVersion },
+      )
+    } else {
+      committedVersionsRef.current.primaryModel = editVersion
+      localTouchedFieldsRef.current.delete('primaryModel')
+      if (slot.failedDraft?.primaryModelKey !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['primaryModelKey'])
+        if (!coordinator.getAgentSlot(agentId, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
+
+  const handleSwitchPersonaTrack = (nextTrack: 'managed' | 'external'): void => {
+    // R2-P1-06 & R3-P1-01: Clicking the already-selected track is a no-op; previewing External
+    // without linking never bumps `sourceSeq`, and returning to Managed when persisted is Managed
+    // clears any stale failed external intent so subsequent managed edits always save.
+    if (nextTrack === draftsRef.current.personaTrackTab) return
+    if (nextTrack === 'external') {
+      cancelPersonaDebounce()
+    } else if (persistedTrack === 'managed') {
+      const slot = coordinator.peekAgentSlot(agentId)
+      if (slot && slot.queuedIntent.externalPath === undefined) {
+        slot.intendedPersonaMode = 'managed'
+      }
+    }
+    setPersonaTrackTab(nextTrack)
+    draftsRef.current = { ...draftsRef.current, personaTrackTab: nextTrack }
+  }
+
+  const handlePersonaDraftChange = (nextText: string): void => {
+    if (!isDetailLoaded || persistedTrack !== 'managed' || !managedBodyReady) return
+    fieldVersionsRef.current.persona += 1
+    const editVersion = fieldVersionsRef.current.persona
+    localTouchedFieldsRef.current.add('persona')
+    conflictSuspendedFieldsRef.current.delete('persona')
+    coordinator.clearAgentConflictField(agentId, 'persona')
+    setPersonaDraft(nextText)
+    personaDraftRef.current = nextText
+    cancelPersonaDebounce()
+    const targetAgent = agentId
+    const slot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
+    // R5-P1-03: Persist newest unsaved draft on shared slot so any remounted/unmounted 409 callback preserves it.
+    slot.latestUnsavedPersonaDraft = nextText
+    const effective =
+      slot.queuedIntent.managedContent ?? slot.lastCommittedPersona ?? savedPersonaContentRef.current
+    if (nextText === effective) {
+      committedVersionsRef.current.persona = editVersion
+      localTouchedFieldsRef.current.delete('persona')
+      slot.latestUnsavedPersonaDraft = null
+      if (slot.failedDraft?.managedContent !== undefined) {
+        coordinator.clearAgentFailedFields(targetAgent, ['managedContent'])
+        if (!coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+      return
+    }
+    personaDebounceTimerRef.current = setTimeout(() => {
+      personaDebounceTimerRef.current = null
+      if (conflictSuspendedFieldsRef.current.has('persona')) return
+      void commitManagedPersona(targetAgent, nextText, editVersion)
+    }, PERSONA_DEBOUNCE_MS)
+  }
+
+  const handlePersonaDraftBlur = (): void => {
+    cancelPersonaDebounce()
+    if (!isDetailLoaded || persistedTrack !== 'managed') return
+    if (conflictSuspendedFieldsRef.current.has('persona')) return
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    const effective =
+      slot.queuedIntent.managedContent ?? slot.lastCommittedPersona ?? savedPersonaContentRef.current
+    if (personaDraftRef.current !== effective) {
+      void commitManagedPersona(
+        agentId,
+        personaDraftRef.current,
+        fieldVersionsRef.current.persona,
+      )
+    } else {
+      committedVersionsRef.current.persona = fieldVersionsRef.current.persona
+      localTouchedFieldsRef.current.delete('persona')
+      if (slot.failedDraft?.managedContent !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['managedContent'])
+        if (!coordinator.getAgentSlot(agentId, incarnationKeyRef.current).failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
+
+  const handleExternalPathBlur = (): void => {
+    if (!isDetailLoaded) return
+    if (conflictSuspendedFieldsRef.current.has('externalPath')) return
+    const trimmed = externalPathDraft.trim()
+    const slot = coordinator.getAgentSlot(agentId, incarnationKeyRef.current)
+    // R4-P2-05: Clearing an invalid external path back to empty clears its stale failedDraft & error banner.
+    if (!trimmed) {
+      if (persistedTrack === 'managed' && slot.failedDraft?.externalPath !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['externalPath'], slot)
+        if (!slot.failedDraft) setActionError(null)
+      }
+      return
+    }
+    const effective = slot.queuedIntent.externalPath ?? slot.lastCommittedExternalPath ?? savedExternalPath
+    if (persistedTrack !== 'external' || trimmed !== effective) {
+      void commitExternalPersonaPath(agentId, trimmed, fieldVersionsRef.current.externalPath)
+    } else {
+      committedVersionsRef.current.externalPath = fieldVersionsRef.current.externalPath
+      localTouchedFieldsRef.current.delete('externalPath')
+      if (slot.failedDraft?.externalPath !== undefined) {
+        coordinator.clearAgentFailedFields(agentId, ['externalPath'], slot)
+        if (!slot.failedDraft) {
+          setActionError(null)
+        }
+      }
+    }
+  }
 
   const handleSetActive = async (): Promise<void> => {
     const targetAgent = agentId
@@ -855,15 +3048,27 @@ export function AgentProfileTab({
     try {
       const prepared = await prepareAvatarUploadPayload(file)
       if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      const uploaded = await adapter.profiles.uploadAvatar({
-        agentId: targetAgent,
-        mimeType: prepared.mimeType,
-        dataBase64: prepared.dataBase64,
+      await enqueueAgentSave(targetAgent, async () => {
+        const uploaded = await adapter.profiles.uploadAvatar({
+          agentId: targetAgent,
+          mimeType: prepared.mimeType,
+          dataBase64: prepared.dataBase64,
+        })
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, uploaded.profile))
+        if (
+          lastObservedSnapshotRef.current &&
+          lastObservedSnapshotRef.current.agentId === targetAgent
+        ) {
+          lastObservedSnapshotRef.current = {
+            ...lastObservedSnapshotRef.current,
+            avatar: uploaded.profile.avatar,
+          }
+        }
+        setAvatarImgFailed(false)
+        notifySaved()
+        void refreshProfileStatusSilently(targetAgent)
       })
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, uploaded.profile))
-      setAvatarImgFailed(false)
-      void refreshProfileStatusSilently(targetAgent)
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setAvatarError(mapAvatarError(err, t))
@@ -881,11 +3086,23 @@ export function AgentProfileTab({
     setActionError(null)
     setBusyAction('select-avatar')
     try {
-      const updated = await adapter.profiles.updateProfile(targetAgent, { avatar: presetValue })
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, updated))
-      setAvatarImgFailed(false)
-      void refreshProfileStatusSilently(targetAgent)
+      await enqueueAgentSave(targetAgent, async () => {
+        const updated = await adapter.profiles.updateProfile(targetAgent, { avatar: presetValue })
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, updated))
+        if (
+          lastObservedSnapshotRef.current &&
+          lastObservedSnapshotRef.current.agentId === targetAgent
+        ) {
+          lastObservedSnapshotRef.current = {
+            ...lastObservedSnapshotRef.current,
+            avatar: updated.avatar,
+          }
+        }
+        setAvatarImgFailed(false)
+        notifySaved()
+        void refreshProfileStatusSilently(targetAgent)
+      })
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setAvatarError(formatActionError(err, t))
@@ -903,11 +3120,23 @@ export function AgentProfileTab({
     setActionError(null)
     setBusyAction('clear-avatar')
     try {
-      const updated = await adapter.profiles.updateProfile(targetAgent, { avatar: null })
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, updated))
-      setAvatarImgFailed(false)
-      void refreshProfileStatusSilently(targetAgent)
+      await enqueueAgentSave(targetAgent, async () => {
+        const updated = await adapter.profiles.updateProfile(targetAgent, { avatar: null })
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, updated))
+        if (
+          lastObservedSnapshotRef.current &&
+          lastObservedSnapshotRef.current.agentId === targetAgent
+        ) {
+          lastObservedSnapshotRef.current = {
+            ...lastObservedSnapshotRef.current,
+            avatar: updated.avatar,
+          }
+        }
+        setAvatarImgFailed(false)
+        notifySaved()
+        void refreshProfileStatusSilently(targetAgent)
+      })
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setAvatarError(formatActionError(err, t))
@@ -919,133 +3148,9 @@ export function AgentProfileTab({
     }
   }
 
-  const applyPersonaReadResult = useCallback(
-    (
-      targetAgent: string,
-      res: {
-        readonly content: string
-        readonly source: ApsisAgentProfileSummaryLike['personaSource']
-        readonly status: ApsisAgentProfileSummaryLike['personaStatus']
-      },
-    ) => {
-      // Invalidate any earlier silent status refresh so stale responses never clobber new persona state
-      statusRefreshSeqRef.current += 1
-      setSavedPersonaContent(res.content)
-      setPersonaDraft(res.content)
-      const nextTrack = res.source?.kind === 'external' ? 'external' : 'managed'
-      setPersonaTrackTab(nextTrack)
-      setCopyCachedToManaged(false)
-      if (res.source?.kind === 'external') {
-        setExternalPathDraft(res.source.filePath ?? '')
-      } else {
-        setExternalPathDraft('')
-      }
-      if (lastObservedSnapshotRef.current && lastObservedSnapshotRef.current.agentId === targetAgent) {
-        lastObservedSnapshotRef.current = {
-          ...lastObservedSnapshotRef.current,
-          personaKey: serializePersonaSourceKey(res.source),
-        }
-      }
-      setLoadedProfile(prev => {
-        const base =
-          prev && prev.agentId === targetAgent
-            ? prev
-            : (snapshotProfile ?? { agentId: targetAgent, displayName: targetAgent })
-        return {
-          ...base,
-          ...(res.source ? { personaSource: res.source } : {}),
-          ...(res.status ? { personaStatus: res.status } : {}),
-        }
-      })
-    },
-    [snapshotProfile],
-  )
-
-  // Single unified Save button: commits modified profile metadata and/or persona edits together
-  const handleSaveAll = async (): Promise<void> => {
-    if (!effectiveProfile || !canSaveAll) return
-    const targetAgent = agentId
-
-    const trimmedName = displayNameDraft.trim()
-    const trimmedGreeting = sanitizeHomeGreeting(homeGreetingDraft).trim()
-    const normalizedAccent = normalizeHexColor(accentDraft)
-    const parsedModel = parseModelRoute(primaryModelKeyDraft)
-
-    const patch: ApsisUpdateAgentProfileInputLike = {
-      ...(dirtyFields.displayName ? { displayName: trimmedName } : {}),
-      ...(dirtyFields.bio ? { bio: bioDraft.trim() } : {}),
-      ...(dirtyFields.homeGreeting
-        ? { homeGreeting: trimmedGreeting.length > 0 ? trimmedGreeting : null }
-        : {}),
-      ...(dirtyFields.accentColor && normalizedAccent ? { accentColor: normalizedAccent } : {}),
-      ...(dirtyFields.primaryModel ? { primaryModel: parsedModel } : {}),
-    }
-
-    const shouldSaveProfile = Object.keys(patch).length > 0
-    const shouldSaveManagedPersona = isPersonaDirty && personaTrackTab === 'managed'
-    const shouldLinkExternal = isExternalPathDirty && personaTrackTab === 'external'
-
-    if (!shouldSaveProfile && !shouldSaveManagedPersona && !shouldLinkExternal) return
-
-    setActionError(null)
-    setBusyAction('save-all')
-
-    try {
-      if (shouldSaveProfile) {
-        const updated = await adapter.profiles.updateProfile(targetAgent, patch)
-        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-        const merged = mergeUpdatedProfilePreservingStatus(loadedProfileRef.current, updated)
-        const savedBase = extractProfileBaseline(merged)
-        setLoadedProfile(merged)
-        setProfileBaseline(savedBase)
-        setExternalConflict(false)
-        setDisplayNameDraft(merged.displayName ?? '')
-        setBioDraft(merged.bio ?? '')
-        setHomeGreetingDraft(sanitizeHomeGreeting(merged.homeGreeting ?? ''))
-        setAccentDraft(merged.accentColor ?? '')
-        setPrimaryModelKeyDraft(serializeModelRoute(merged.primaryModel))
-        lastObservedSnapshotRef.current = {
-          agentId: targetAgent,
-          base: savedBase,
-          avatar: merged.avatar,
-          personaKey: serializePersonaSourceKey(merged.personaSource),
-        }
-      }
-
-      if (shouldSaveManagedPersona) {
-        const res = await adapter.profiles.writeManagedPersona(targetAgent, personaDraft)
-        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-        applyPersonaReadResult(targetAgent, res)
-        void refreshPersonaVersions(targetAgent)
-      } else if (shouldLinkExternal) {
-        const res = await adapter.profiles.linkExternalPersona(
-          targetAgent,
-          externalPathDraft.trim(),
-        )
-        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-        applyPersonaReadResult(targetAgent, res)
-        setHistoryOpen(false)
-        setSelectedVersionId(null)
-        setSelectedVersionDetail(null)
-      }
-
-      flashSavedNotice()
-      if (shouldSaveProfile) {
-        void refreshProfileStatusSilently(targetAgent)
-      }
-    } catch (err) {
-      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
-        setActionError(formatActionError(err, t))
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(prev => (prev === 'save-all' ? null : prev))
-      }
-    }
-  }
-
   const handlePickExternalFile = async (): Promise<void> => {
     if (!canPickFile || pickingFile || busyAction !== null) return
+    const targetAgent = agentId
     setPickingFile(true)
     setActionError(null)
     try {
@@ -1054,14 +3159,28 @@ export function AgentProfileTab({
         defaultPath: externalPathDraft.trim() || undefined,
         filters: [{ name: t('agentProfile.persona.browseFileFilter'), extensions: ['md', 'markdown'] }],
       })
-      if (!mountedRef.current) return
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
       if (res.ok && !res.canceled && res.path) {
+        fieldVersionsRef.current.externalPath += 1
+        const editVersion = fieldVersionsRef.current.externalPath
+        localTouchedFieldsRef.current.add('externalPath')
+        conflictSuspendedFieldsRef.current.delete('externalPath')
+        coordinator.clearAgentConflictField(targetAgent, 'externalPath')
         setExternalPathDraft(res.path)
+        draftsRef.current = { ...draftsRef.current, externalPathDraft: res.path }
+        const trimmed = res.path.trim()
+        // R4-P2-04: Compare against newest queued external path so A -> B(in-flight) -> A via picker submits A!
+        const slot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
+        const effectiveExternal =
+          slot.queuedIntent.externalPath ?? slot.lastCommittedExternalPath ?? savedExternalPath
+        if (trimmed && (persistedTrack !== 'external' || trimmed !== effectiveExternal)) {
+          void commitExternalPersonaPath(targetAgent, trimmed, editVersion)
+        }
       } else if (!res.ok && res.error) {
         setActionError(res.error)
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
       }
     } finally {
@@ -1073,12 +3192,25 @@ export function AgentProfileTab({
 
   const handleRefreshExternalPersona = async (): Promise<void> => {
     const targetAgent = agentId
+    cancelPersonaDebounce()
+    const slot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
+    const capturedSourceSeq = slot.sourceSeq
     setActionError(null)
     setBusyAction('refresh-external')
     try {
-      const res = await adapter.profiles.refreshExternalPersona(targetAgent)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      applyPersonaReadResult(targetAgent, res)
+      await enqueueAgentSave(
+        targetAgent,
+        async () => {
+          const res = await adapter.profiles.refreshExternalPersona(targetAgent)
+          if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+          applyPersonaReadResult(targetAgent, res, {
+            forceSyncPersonaDraft: true,
+            forceSyncExternalPath: true,
+            expectedSourceSeq: capturedSourceSeq,
+          })
+        },
+        { isPersonaOp: true },
+      )
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
@@ -1093,15 +3225,43 @@ export function AgentProfileTab({
   const handleUnlinkExternalPersona = async (): Promise<void> => {
     const targetAgent = agentId
     const shouldCopy = canCopyExternalOnUnlink && copyCachedToManaged
+    cancelPersonaDebounce()
+    const slot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
+    slot.intendedPersonaMode = 'managed'
+    slot.sourceSeq += 1
+    const capturedSourceSeq = slot.sourceSeq
+    delete slot.queuedIntent.externalPath
     setActionError(null)
     setBusyAction('unlink-external')
     try {
-      const res = await adapter.profiles.unlinkExternalPersona(targetAgent, shouldCopy)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      applyPersonaReadResult(targetAgent, res)
-      setCopyCachedToManaged(false)
-      void refreshPersonaVersions(targetAgent)
-      flashSavedNotice()
+      await enqueueAgentSave(
+        targetAgent,
+        async () => {
+          const res = await adapter.profiles.unlinkExternalPersona(targetAgent, shouldCopy)
+          slot.lastCommittedPersona = res.content
+          slot.lastCommittedPersonaSha256 = extractPersonaSha256(res.status)
+          slot.lastCommittedExternalPath = ''
+          slot.personaEpoch += 1
+          slot.lastPersonaCommitOrigin = 'external'
+          coordinator.clearAgentFailedFields(
+            targetAgent,
+            ['externalPath', 'managedContent', 'personaMode'],
+            slot,
+          )
+          coordinator.clearAgentConflictField(targetAgent, 'persona', slot)
+          coordinator.clearAgentConflictField(targetAgent, 'externalPath', slot)
+          if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+          applyPersonaReadResult(targetAgent, res, {
+            forceSyncPersonaDraft: true,
+            forceSyncExternalPath: true,
+            expectedSourceSeq: capturedSourceSeq,
+          })
+          setCopyCachedToManaged(false)
+          void refreshPersonaVersions(targetAgent)
+          notifySaved()
+        },
+        { isPersonaOp: true, slot },
+      )
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
@@ -1120,26 +3280,103 @@ export function AgentProfileTab({
     const proposalId = proposal.id?.trim()
     if (!proposalId || !state.memoryAvailable || !state.memoryEnabled) return
     const targetAgent = agentId
+    cancelPersonaDebounce()
     setActionError(null)
     const actionKey = `review-suggestion:${proposalId}`
     setBusyAction(actionKey)
+    const boundSlot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
     try {
-      await adapter.memory.reviewGrowthProposal(proposalId, {
-        agentId: targetAgent,
-        decision,
-        ...(decision === 'accept'
-          ? { targetRelPath: proposal.targetRelPath?.trim() || 'cognition/self.md' }
-          : {}),
-      })
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      if (decision === 'accept') {
-        await Promise.all([
-          loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
-          refreshPersonaVersions(targetAgent),
-        ])
-        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-        flashSavedNotice()
-      }
+      // P1-05, R2-P1-03, R3-P1-03 & R3-P1-04: Serialize growth accept/reject, bump personaEpoch,
+      // and persist conflict state in coordinator if an unresolved manual draft exists.
+      await enqueueAgentSave(
+        targetAgent,
+        async () => {
+          if (!coordinator.isCurrentAgentSlot(targetAgent, boundSlot)) return
+          await adapter.memory.reviewGrowthProposal(proposalId, {
+            agentId: targetAgent,
+            decision,
+            ...(decision === 'accept'
+              ? { targetRelPath: proposal.targetRelPath?.trim() || 'cognition/self.md' }
+              : {}),
+          })
+          if (decision === 'accept') {
+            const refreshed = await adapter.profiles.getProfile(targetAgent, {
+              includePersonaContent: true,
+            })
+            if (!coordinator.isCurrentAgentSlot(targetAgent, boundSlot)) return
+            const nextContent = refreshed.personaContent ?? ''
+            // R4-P1-04: Preserve recovered conflict drafts & queued edits too (not just failedDraft / localTouched).
+            const hadUnresolvedConflictDraft =
+              boundSlot.conflictFields.has('persona') ||
+              boundSlot.conflictDrafts.managedContent !== undefined
+            const hadUnresolvedFailedDraft = boundSlot.failedDraft?.managedContent !== undefined
+            const hadQueuedManualDraft = boundSlot.queuedIntent.managedContent !== undefined
+            const hasUnsavedLocalPersona =
+              mountedRef.current &&
+              currentAgentIdRef.current === targetAgent &&
+              localTouchedFieldsRef.current.has('persona') &&
+              personaDraftRef.current !== savedPersonaContentRef.current
+            const preserveManualDraft =
+              hadUnresolvedConflictDraft ||
+              hadUnresolvedFailedDraft ||
+              hadQueuedManualDraft ||
+              hasUnsavedLocalPersona
+            const preservedManualText = hasUnsavedLocalPersona
+              ? personaDraftRef.current
+              : (boundSlot.queuedIntent.managedContent ??
+                  boundSlot.conflictDrafts.managedContent ??
+                  boundSlot.failedDraft?.managedContent ??
+                  personaDraftRef.current)
+
+            boundSlot.lastCommittedPersona = nextContent
+            boundSlot.lastCommittedPersonaSha256 = extractPersonaSha256(
+              refreshed.profile.personaStatus,
+            )
+            boundSlot.personaEpoch += 1
+            boundSlot.lastPersonaCommitOrigin = 'growth'
+            delete boundSlot.queuedIntent.managedContent
+            if (!preserveManualDraft) {
+              coordinator.clearAgentFailedFields(targetAgent, ['managedContent'], boundSlot)
+            } else if (nextContent !== preservedManualText) {
+              // R3-P1-04: Persist conflict & manual draft in coordinator so it survives tab switches!
+              coordinator.markAgentConflict(
+                targetAgent,
+                'persona',
+                { managedContent: preservedManualText },
+                boundSlot,
+              )
+            }
+            if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+            setLoadedProfile(refreshed.profile)
+            setSavedPersonaContent(nextContent)
+            savedPersonaContentRef.current = nextContent
+            if (lastObservedSnapshotRef.current?.agentId === targetAgent) {
+              lastObservedSnapshotRef.current = {
+                ...lastObservedSnapshotRef.current,
+                personaKey: serializePersonaSourceKey(
+                  refreshed.profile.personaSource,
+                  refreshed.profile.personaStatus,
+                ),
+              }
+            }
+            if (preserveManualDraft && nextContent !== preservedManualText) {
+              conflictSuspendedFieldsRef.current.add('persona')
+              setExternalConflict(true)
+            } else {
+              setPersonaDraft(nextContent)
+              personaDraftRef.current = nextContent
+              committedVersionsRef.current.persona = fieldVersionsRef.current.persona
+              localTouchedFieldsRef.current.delete('persona')
+              conflictSuspendedFieldsRef.current.delete('persona')
+              coordinator.clearAgentConflictField(targetAgent, 'persona', boundSlot)
+            }
+            await refreshPersonaVersions(targetAgent)
+            if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+            notifySaved()
+          }
+        },
+        { isPersonaOp: true, slot: boundSlot },
+      )
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
@@ -1153,19 +3390,94 @@ export function AgentProfileTab({
 
   const handleRollbackGrowthBackup = async (versionId: string): Promise<void> => {
     const targetAgent = agentId
+    cancelPersonaDebounce()
     setActionError(null)
     const actionKey = `rollback-growth:${versionId}`
     setBusyAction(actionKey)
+    const boundSlot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
     try {
-      await adapter.memory.rollbackGrowthPersonaVersion(versionId, targetAgent)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      setConfirmRollbackGrowthId(null)
-      await Promise.all([
-        loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
-        refreshPersonaVersions(targetAgent),
-      ])
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      flashSavedNotice()
+      // P1-05, R2-P1-03, R3-P1-03 & R3-P1-04: Serialize growth rollback, bump personaEpoch,
+      // and preserve unresolved drafts in coordinator across remounts.
+      await enqueueAgentSave(
+        targetAgent,
+        async () => {
+          if (!coordinator.isCurrentAgentSlot(targetAgent, boundSlot)) return
+          await adapter.memory.rollbackGrowthPersonaVersion(versionId, targetAgent)
+          const refreshed = await adapter.profiles.getProfile(targetAgent, {
+            includePersonaContent: true,
+          })
+          if (!coordinator.isCurrentAgentSlot(targetAgent, boundSlot)) return
+          const nextContent = refreshed.personaContent ?? ''
+          const hadUnresolvedConflictDraft =
+            boundSlot.conflictFields.has('persona') ||
+            boundSlot.conflictDrafts.managedContent !== undefined
+          const hadUnresolvedFailedDraft = boundSlot.failedDraft?.managedContent !== undefined
+          const hadQueuedManualDraft = boundSlot.queuedIntent.managedContent !== undefined
+          const hasUnsavedLocalPersona =
+            mountedRef.current &&
+            currentAgentIdRef.current === targetAgent &&
+            localTouchedFieldsRef.current.has('persona') &&
+            personaDraftRef.current !== savedPersonaContentRef.current
+          const preserveManualDraft =
+            hadUnresolvedConflictDraft ||
+            hadUnresolvedFailedDraft ||
+            hadQueuedManualDraft ||
+            hasUnsavedLocalPersona
+          const preservedManualText = hasUnsavedLocalPersona
+            ? personaDraftRef.current
+            : (boundSlot.queuedIntent.managedContent ??
+                boundSlot.conflictDrafts.managedContent ??
+                boundSlot.failedDraft?.managedContent ??
+                personaDraftRef.current)
+
+          boundSlot.lastCommittedPersona = nextContent
+          boundSlot.lastCommittedPersonaSha256 = extractPersonaSha256(
+            refreshed.profile.personaStatus,
+          )
+          boundSlot.personaEpoch += 1
+          boundSlot.lastPersonaCommitOrigin = 'growth'
+          delete boundSlot.queuedIntent.managedContent
+          if (!preserveManualDraft) {
+            coordinator.clearAgentFailedFields(targetAgent, ['managedContent'], boundSlot)
+          } else if (nextContent !== preservedManualText) {
+            coordinator.markAgentConflict(
+              targetAgent,
+              'persona',
+              { managedContent: preservedManualText },
+              boundSlot,
+            )
+          }
+          if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+          setConfirmRollbackGrowthId(null)
+          setLoadedProfile(refreshed.profile)
+          setSavedPersonaContent(nextContent)
+          savedPersonaContentRef.current = nextContent
+          if (lastObservedSnapshotRef.current?.agentId === targetAgent) {
+            lastObservedSnapshotRef.current = {
+              ...lastObservedSnapshotRef.current,
+              personaKey: serializePersonaSourceKey(
+                refreshed.profile.personaSource,
+                refreshed.profile.personaStatus,
+              ),
+            }
+          }
+          if (preserveManualDraft && nextContent !== preservedManualText) {
+            conflictSuspendedFieldsRef.current.add('persona')
+            setExternalConflict(true)
+          } else {
+            setPersonaDraft(nextContent)
+            personaDraftRef.current = nextContent
+            committedVersionsRef.current.persona = fieldVersionsRef.current.persona
+            localTouchedFieldsRef.current.delete('persona')
+            conflictSuspendedFieldsRef.current.delete('persona')
+            coordinator.clearAgentConflictField(targetAgent, 'persona', boundSlot)
+          }
+          await refreshPersonaVersions(targetAgent)
+          if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+          notifySaved()
+        },
+        { isPersonaOp: true, slot: boundSlot },
+      )
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
@@ -1215,15 +3527,42 @@ export function AgentProfileTab({
 
   const handleRollbackPersonaVersion = async (versionId: string): Promise<void> => {
     const targetAgent = agentId
+    cancelPersonaDebounce()
+    const slot = coordinator.getAgentSlot(targetAgent, incarnationKeyRef.current)
+    const capturedSourceSeq = slot.sourceSeq
     setActionError(null)
     setBusyAction(`rollback-version:${versionId}`)
     try {
-      const res = await adapter.profiles.rollbackPersonaVersion(targetAgent, versionId)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      applyPersonaReadResult(targetAgent, res.persona)
-      setConfirmRollbackVersionId(null)
-      flashSavedNotice()
-      void refreshPersonaVersions(targetAgent)
+      await enqueueAgentSave(
+        targetAgent,
+        async () => {
+          const res = await adapter.profiles.rollbackPersonaVersion(targetAgent, versionId)
+          if (!coordinator.isCurrentAgentSlot(targetAgent, slot)) return
+          // R2-P1-02 & R3-P1-03: Explicit rollback advances personaEpoch and supersedes stale failed/conflict drafts.
+          delete slot.queuedIntent.managedContent
+          slot.lastCommittedPersona = res.persona.content
+          slot.lastCommittedPersonaSha256 = extractPersonaSha256(res.persona.status)
+          slot.personaEpoch += 1
+          slot.lastPersonaCommitOrigin = 'rollback'
+          coordinator.clearAgentFailedFields(
+            targetAgent,
+            ['managedContent', 'externalPath', 'personaMode'],
+            slot,
+          )
+          coordinator.clearAgentConflictField(targetAgent, 'persona', slot)
+          if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+          applyPersonaReadResult(targetAgent, res.persona, {
+            forceSyncPersonaDraft: true,
+            forceSyncExternalPath: true,
+            expectedSourceSeq: capturedSourceSeq,
+          })
+          conflictSuspendedFieldsRef.current.delete('persona')
+          setConfirmRollbackVersionId(null)
+          notifySaved()
+          void refreshPersonaVersions(targetAgent)
+        },
+        { isPersonaOp: true, slot },
+      )
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
@@ -1247,6 +3586,7 @@ export function AgentProfileTab({
       const res = await adapter.profiles.deleteProfile(targetAgent, {
         purgeMemory: opts.purgeMemory,
       })
+      coordinator.deleteAgentSlot(targetAgent)
       if (!mountedRef.current) return
       setDeleteModalOpen(false)
       onDirtyChange?.(false)
@@ -1335,13 +3675,27 @@ export function AgentProfileTab({
 
   return (
     <div className={css.root} data-testid="agent-profile-tab" data-agent-id={agentId}>
+      {savedNotice.visible && (
+        <div className={css.transientNoticeFloat}>
+          <MemoryTransientNotice
+            notice={savedNotice}
+            dismissLabel={t('memoryPage.common.close')}
+            className={css.savedNotice}
+            data-testid="agent-profile-saved-badge"
+            dismissTestId="agent-profile-saved-badge-dismiss"
+          />
+        </div>
+      )}
+
       {loadError && (
         <SettingsBanner
           tone="danger"
           action={
             <SettingsButton
               size="sm"
-              onClick={() => void loadAgentData(agentId, { hydrateForm: true })}
+              onClick={() =>
+                void loadAgentData(agentId, { hydrateForm: true, forceOverwriteLocalDrafts: true })
+              }
             >
               {t('memoryPage.common.retry')}
             </SettingsButton>
@@ -1362,7 +3716,9 @@ export function AgentProfileTab({
               size="sm"
               disabled={busyAction !== null}
               data-testid="agent-profile-external-conflict-reload"
-              onClick={() => void loadAgentData(agentId, { hydrateForm: true })}
+              onClick={() =>
+                void loadAgentData(agentId, { hydrateForm: true, forceOverwriteLocalDrafts: true })
+              }
             >
               {t('memoryPage.memories.casConflictReload')}
             </SettingsButton>
@@ -1478,7 +3834,7 @@ export function AgentProfileTab({
             <button
               type="button"
               className={cx(css.avatarBtn, !showAvatarImage && css.avatarPreviewTinted)}
-              style={!showAvatarImage ? avatarTintStyle : undefined}
+              style={avatarTintStyle}
               disabled={busyAction !== null}
               aria-expanded={avatarPickerOpen}
               aria-haspopup="dialog"
@@ -1487,24 +3843,40 @@ export function AgentProfileTab({
               data-testid="agent-profile-avatar-upload"
               onClick={() => setAvatarPickerOpen(prev => !prev)}
             >
-              {showAvatarImage ? (
-                <img
-                  src={effectiveProfile.avatar}
-                  alt={effectiveProfile.displayName}
-                  className={css.avatarImg}
-                  draggable={false}
-                  data-testid="agent-profile-avatar-preview"
-                  onError={() => setAvatarImgFailed(true)}
-                />
-              ) : (
-                <span
-                  className={css.avatarGlyph}
+              <span className={css.avatarMedia}>
+                {showAvatarImage ? (
+                  <img
+                    src={effectiveProfile.avatar}
+                    alt={effectiveProfile.displayName}
+                    className={css.avatarImg}
+                    draggable={false}
+                    data-testid="agent-profile-avatar-preview"
+                    onError={() => setAvatarImgFailed(true)}
+                  />
+                ) : (
+                  <span
+                    className={css.avatarGlyph}
+                    aria-hidden="true"
+                    data-testid="agent-profile-avatar-preview"
+                  >
+                    {avatarGlyph}
+                  </span>
+                )}
+              </span>
+              <span className={css.avatarEditBadge} aria-hidden="true">
+                <svg
+                  className={css.avatarEditIcon}
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                   aria-hidden="true"
-                  data-testid="agent-profile-avatar-preview"
                 >
-                  {avatarGlyph}
-                </span>
-              )}
+                  <path d="M11.2 2.8a1.4 1.4 0 0 1 2 2L6 12l-3 .8.8-3 7.4-7Z" />
+                </svg>
+              </span>
             </button>
             <AvatarPickerPopover
               open={avatarPickerOpen}
@@ -1535,10 +3907,21 @@ export function AgentProfileTab({
             <SettingsInput
               id={displayNameId}
               value={displayNameDraft}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || !isDetailLoaded}
               placeholder={t('agentProfile.field.displayNamePlaceholder')}
               data-testid="agent-profile-display-name"
-              onChange={e => setDisplayNameDraft(e.target.value)}
+              onChange={e => {
+                const next = e.target.value
+                fieldVersionsRef.current.displayName += 1
+                localTouchedFieldsRef.current.add('displayName')
+                conflictSuspendedFieldsRef.current.delete('displayName')
+                coordinator.clearAgentConflictField(agentId, 'displayName')
+                setDisplayNameDraft(next)
+                if (next.trim().length > 0) {
+                  setDisplayNameValidationError(false)
+                }
+              }}
+              onBlur={handleDisplayNameBlur}
             />
           </div>
 
@@ -1556,6 +3939,15 @@ export function AgentProfileTab({
             </div>
           )}
         </div>
+        {displayNameValidationError && (
+          <p
+            className={css.fieldError}
+            role="alert"
+            data-testid="agent-profile-display-name-error"
+          >
+            {t('agentProfile.field.displayNameRequired')}
+          </p>
+        )}
         {avatarError && (
           <p className={css.fieldError} role="alert" data-testid="agent-profile-avatar-error">
             {avatarError}
@@ -1598,13 +3990,13 @@ export function AgentProfileTab({
           <SettingsSegment<'managed' | 'external'>
             compact
             value={personaTrackTab}
-            disabled={busyAction !== null}
+            disabled={busyAction !== null || !isDetailLoaded}
             ariaLabel={t('agentProfile.persona.title')}
             options={[
               { value: 'managed', label: t('agentProfile.persona.modeManaged') },
               { value: 'external', label: t('agentProfile.persona.modeExternal') },
             ]}
-            onChange={setPersonaTrackTab}
+            onChange={handleSwitchPersonaTrack}
           />
         </div>
 
@@ -1643,11 +4035,19 @@ export function AgentProfileTab({
               id={managedPersonaId}
               className={css.personaEditor}
               value={personaDraft}
-              disabled={busyAction !== null || persistedTrack === 'external'}
+              disabled={
+                busyAction !== null ||
+                !isDetailLoaded ||
+                !managedBodyReady ||
+                persistedTrack === 'external' ||
+                linkingExternal ||
+                coordinator.peekAgentSlot(agentId)?.queuedIntent.externalPath !== undefined
+              }
               aria-label={t('agentProfile.persona.modeManaged')}
               placeholder={t('agentProfile.persona.managedPlaceholder')}
               data-testid="agent-persona-managed-editor"
-              onChange={e => setPersonaDraft(e.target.value)}
+              onChange={e => handlePersonaDraftChange(e.target.value)}
+              onBlur={handlePersonaDraftBlur}
             />
           </>
         ) : (
@@ -1666,7 +4066,7 @@ export function AgentProfileTab({
                 id={externalPathId}
                 mono
                 value={externalPathDraft}
-                disabled={busyAction !== null}
+                disabled={busyAction !== null || !isDetailLoaded}
                 placeholder={
                   canPickFile
                     ? t('agentProfile.persona.externalPathPlaceholder')
@@ -1674,13 +4074,28 @@ export function AgentProfileTab({
                 }
                 className={css.externalPathInput}
                 data-testid="agent-persona-external-path"
-                onChange={e => setExternalPathDraft(e.target.value)}
+                onChange={e => {
+                  const nextPath = e.target.value
+                  fieldVersionsRef.current.externalPath += 1
+                  localTouchedFieldsRef.current.add('externalPath')
+                  conflictSuspendedFieldsRef.current.delete('externalPath')
+                  coordinator.clearAgentConflictField(agentId, 'externalPath')
+                  setExternalPathDraft(nextPath)
+                  if (!nextPath.trim() && persistedTrack === 'managed') {
+                    const slot = coordinator.peekAgentSlot(agentId)
+                    if (slot?.failedDraft?.externalPath !== undefined) {
+                      coordinator.clearAgentFailedFields(agentId, ['externalPath'], slot)
+                      if (!slot.failedDraft) setActionError(null)
+                    }
+                  }
+                }}
+                onBlur={handleExternalPathBlur}
               />
               {canPickFile && (
                 <SettingsButton
                   size="sm"
                   variant="default"
-                  disabled={busyAction !== null || pickingFile}
+                  disabled={busyAction !== null || pickingFile || !isDetailLoaded}
                   data-testid="agent-persona-external-browse"
                   onClick={() => void handlePickExternalFile()}
                 >
@@ -1740,11 +4155,11 @@ export function AgentProfileTab({
           </>
         )}
 
-        {/* ── Single Unified Save & History Footer ── */}
-        <div className={css.saveFooter}>
-          <div className={css.footerLeft}>
-            {((personaTrackTab === 'managed' && persistedTrack === 'managed') ||
-              growthBackups.length > 0) && (
+        {/* ── Version History Toggle ── */}
+        {((personaTrackTab === 'managed' && persistedTrack === 'managed') ||
+          growthBackups.length > 0) && (
+          <div className={css.saveFooter}>
+            <div className={css.footerLeft}>
               <SettingsButton
                 size="sm"
                 variant="ghost"
@@ -1765,29 +4180,9 @@ export function AgentProfileTab({
                       : growthBackups.length,
                 })}
               </SettingsButton>
-            )}
-            {savedNoticeVisible && (
-              <span data-testid="agent-profile-saved-badge">
-                <SettingsBadge tone="success" dot>
-                  {t('memoryPage.common.saved')}
-                </SettingsBadge>
-              </span>
-            )}
+            </div>
           </div>
-
-          <div className={css.actionGroup}>
-            <SettingsButton
-              variant={canSaveAll ? 'primary' : 'default'}
-              disabled={!canSaveAll}
-              data-testid="agent-profile-save"
-              onClick={() => void handleSaveAll()}
-            >
-              {busyAction === 'save-all'
-                ? t('memoryPage.common.saving')
-                : t('agentProfile.action.saveProfile')}
-            </SettingsButton>
-          </div>
-        </div>
+        )}
 
         {/* ── Inline Version History (auto-scrolls into view) ── */}
         {historyOpen &&
@@ -2007,10 +4402,17 @@ export function AgentProfileTab({
               className={css.textarea}
               rows={2}
               value={bioDraft}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || !isDetailLoaded}
               placeholder={t('agentProfile.field.bioPlaceholder')}
               data-testid="agent-profile-bio"
-              onChange={e => setBioDraft(e.target.value)}
+              onChange={e => {
+                fieldVersionsRef.current.bio += 1
+                localTouchedFieldsRef.current.add('bio')
+                conflictSuspendedFieldsRef.current.delete('bio')
+                coordinator.clearAgentConflictField(agentId, 'bio')
+                setBioDraft(e.target.value)
+              }}
+              onBlur={handleBioBlur}
             />
           </div>
 
@@ -2031,10 +4433,17 @@ export function AgentProfileTab({
               id={greetingId}
               value={homeGreetingDraft}
               maxLength={MAX_HOME_GREETING_LENGTH}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || !isDetailLoaded}
               placeholder={t('agentProfile.field.homeGreetingPlaceholder')}
               data-testid="agent-profile-home-greeting"
-              onChange={e => setHomeGreetingDraft(sanitizeHomeGreeting(e.target.value))}
+              onChange={e => {
+                fieldVersionsRef.current.homeGreeting += 1
+                localTouchedFieldsRef.current.add('homeGreeting')
+                conflictSuspendedFieldsRef.current.delete('homeGreeting')
+                coordinator.clearAgentConflictField(agentId, 'homeGreeting')
+                setHomeGreetingDraft(sanitizeHomeGreeting(e.target.value))
+              }}
+              onBlur={handleHomeGreetingBlur}
             />
           </div>
 
@@ -2062,11 +4471,11 @@ export function AgentProfileTab({
                       aria-checked={isSelected}
                       aria-label={t(preset.labelKey)}
                       title={t(preset.labelKey)}
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || !isDetailLoaded}
                       className={cx(css.swatchBtn, isSelected && css.swatchBtnActive)}
                       style={swatchStyle}
                       data-testid={`agent-profile-swatch-${preset.id}`}
-                      onClick={() => setAccentDraft(preset.hex)}
+                      onClick={() => handleSelectAccentPreset(preset.hex)}
                     />
                   )
                 })}
@@ -2079,11 +4488,18 @@ export function AgentProfileTab({
                   mono
                   maxLength={7}
                   value={accentDraft}
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || !isDetailLoaded}
                   placeholder={t('agentProfile.field.accentCustomPlaceholder')}
                   className={css.customHexInput}
                   data-testid="agent-profile-accent-input"
-                  onChange={e => setAccentDraft(e.target.value)}
+                  onChange={e => {
+                    fieldVersionsRef.current.accentColor += 1
+                    localTouchedFieldsRef.current.add('accentColor')
+                    conflictSuspendedFieldsRef.current.delete('accentColor')
+                    coordinator.clearAgentConflictField(agentId, 'accentColor')
+                    setAccentDraft(e.target.value)
+                  }}
+                  onBlur={handleAccentCustomBlur}
                 />
               </div>
             </div>
@@ -2102,12 +4518,12 @@ export function AgentProfileTab({
             <SettingsSelect
               id={primaryModelId}
               value={primaryModelKeyDraft}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || !isDetailLoaded}
               aria-label={t('agentProfile.field.primaryModel')}
               data-testid="agent-profile-primary-model"
-              onChange={e => setPrimaryModelKeyDraft(e.target.value)}
+              onChange={e => handleSelectPrimaryModel(e.target.value)}
             >
-              <option value="">{t('agentProfile.field.primaryModelFollowDefault')}</option>
+              <option value="">{followDefaultModelLabel}</option>
               {fallbackModelRoute && (
                 <option value={primaryModelKeyDraft}>{fallbackModelRoute.model}</option>
               )}

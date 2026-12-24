@@ -76,6 +76,7 @@ import {
   type LiveMemoryPageAdapterOptions,
   type LiveMemoryPageContextLike,
   type MemoryPageAdapterState,
+  type MemoryPageDefaultModelSelection,
   type MemoryPageLocale,
   type MemoryPageLocaleSource,
   type MemoryPageModelCatalogGroup,
@@ -173,7 +174,10 @@ interface LocaleServiceLike {
 
 interface RemoteSessionLike {
   modelCatalog?(): Promise<
-    RemoteResultLike<{ readonly groups: readonly MemoryPageModelCatalogGroup[] }>
+    RemoteResultLike<{
+      readonly groups: readonly MemoryPageModelCatalogGroup[]
+      readonly default?: { readonly provider?: unknown; readonly model?: unknown } | null
+    }>
   >
 }
 
@@ -200,6 +204,49 @@ interface RemoteSettingsLike {
 interface RemoteLike {
   readonly session?: RemoteSessionLike
   readonly settings?: RemoteSettingsLike
+  $on?(event: string, listener: (...args: unknown[]) => void): () => void
+}
+
+const MODEL_CATALOG_REALTIME_EVENTS = Object.freeze([
+  'llm/adapters-updated',
+  'llm/models-updated',
+  'settings/document-updated',
+  'credentials/record-updated',
+  'credentials/reference-updated',
+] as const)
+
+const MODEL_CATALOG_RELOAD_DEBOUNCE_MS = 120
+
+function normalizeDefaultModelSelection(raw: unknown): MemoryPageDefaultModelSelection | null {
+  if (!isRecord(raw)) return null
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) return null
+  return { provider, model }
+}
+
+function deriveDefaultModelFromCatalog(
+  groups: readonly MemoryPageModelCatalogGroup[],
+): MemoryPageDefaultModelSelection | null {
+  for (const group of groups) {
+    const firstModel = group.models[0]
+    const provider = typeof group.id === 'string' ? group.id.trim() : ''
+    const model = typeof firstModel?.id === 'string' ? firstModel.id.trim() : ''
+    if (provider && model) {
+      return { provider, model }
+    }
+  }
+  return null
+}
+
+function readRemoteOnFn(remote: RemoteLike | undefined): RemoteLike['$on'] | undefined {
+  if (!remote) return undefined
+  try {
+    return typeof remote.$on === 'function' ? remote.$on : undefined
+  } catch {
+    // Cordis 4 proxies throw on uninjected properties.
+    return undefined
+  }
 }
 
 function softService<T>(
@@ -298,12 +345,22 @@ export function createLiveMemoryPageAdapter(
   }
 
   let catalogGroups: readonly MemoryPageModelCatalogGroup[] = []
+  let catalogDefaultModel: MemoryPageDefaultModelSelection | null = null
   let catalogStatus: MemoryPageAdapterState['modelCatalogStatus'] = 'idle'
   let catalogError: string | null = null
   let catalogLoadGeneration = 0
   let catalogRequested = false
   let activeCatalogPromise: Promise<readonly MemoryPageModelCatalogGroup[]> | null = null
+  let pendingCatalogReload = false
+  let catalogReloadTimer: ReturnType<typeof setTimeout> | null = null
   let remoteSettingsWritableHint: boolean | null = null
+
+  const clearCatalogReloadTimer = (): void => {
+    if (catalogReloadTimer !== null) {
+      clearTimeout(catalogReloadTimer)
+      catalogReloadTimer = null
+    }
+  }
 
   const readState = (): MemoryPageAdapterState => {
     const clients = getClients()
@@ -354,6 +411,7 @@ export function createLiveMemoryPageAdapter(
       memoryEnabledWritable,
       autoDreamOnIdle,
       modelCatalogGroups: catalogGroups,
+      defaultModel: catalogDefaultModel,
       modelCatalogStatus: catalogStatus,
       modelCatalogError: catalogError,
       profiles,
@@ -402,12 +460,15 @@ export function createLiveMemoryPageAdapter(
   const loadModelCatalog = async (): Promise<readonly MemoryPageModelCatalogGroup[]> => {
     if (disposed) return catalogGroups
     catalogRequested = true
+    clearCatalogReloadTimer()
     const remoteSession = readRemoteSub(ctx, 'session')
     if (!remoteSession || typeof remoteSession.modelCatalog !== 'function') {
       // Do not permanently lock as `ready` with `[]` before `remote.session` is registered;
       // keep `idle` so late Cordis registration via `internal/service` reloads cleanly.
       activeCatalogPromise = null
+      pendingCatalogReload = false
       catalogGroups = []
+      catalogDefaultModel = null
       catalogStatus = 'idle'
       catalogError = null
       syncState()
@@ -429,7 +490,8 @@ export function createLiveMemoryPageAdapter(
         if (!res.ok) {
           throw new Error(res.error.message)
         }
-        catalogGroups = Array.isArray(res.value.groups) ? res.value.groups : []
+        catalogGroups = Array.isArray(res.value?.groups) ? res.value.groups : []
+        catalogDefaultModel = normalizeDefaultModelSelection(res.value?.default)
         catalogStatus = 'ready'
         catalogError = null
         syncState()
@@ -443,6 +505,10 @@ export function createLiveMemoryPageAdapter(
       } finally {
         if (generation === catalogLoadGeneration) {
           activeCatalogPromise = null
+          if (pendingCatalogReload && !disposed && catalogRequested) {
+            pendingCatalogReload = false
+            void loadModelCatalog().catch(() => {})
+          }
         }
       }
     })()
@@ -451,11 +517,46 @@ export function createLiveMemoryPageAdapter(
     return run
   }
 
+  const scheduleCatalogReload = (): void => {
+    if (disposed || !catalogRequested) return
+    if (activeCatalogPromise) {
+      pendingCatalogReload = true
+      return
+    }
+    clearCatalogReloadTimer()
+    catalogReloadTimer = setTimeout(() => {
+      catalogReloadTimer = null
+      if (disposed || !catalogRequested) return
+      if (activeCatalogPromise) {
+        pendingCatalogReload = true
+        return
+      }
+      void loadModelCatalog().catch(() => {})
+    }, MODEL_CATALOG_RELOAD_DEBOUNCE_MS)
+  }
+
   // Dynamic Cordis service rebinding (handles hot-reloads & late plugin mounting cleanly).
   type DynamicSubEntry = { readonly target: unknown; readonly unsub: () => void }
   const dynamicSubs: Partial<
     Record<'memory' | 'agentProfile' | 'triggers' | 'memoryForm' | 'locale', DynamicSubEntry>
   > = {}
+
+  let boundRemoteForEvents: RemoteLike | undefined
+  let boundRemoteOnFn: RemoteLike['$on'] | undefined
+  let remoteEventUnsubs: (() => void)[] = []
+
+  const clearRemoteEventSubscriptions = (): void => {
+    for (let i = remoteEventUnsubs.length - 1; i >= 0; i -= 1) {
+      try {
+        remoteEventUnsubs[i]!()
+      } catch {
+        // Ignore remote listener teardown errors.
+      }
+    }
+    remoteEventUnsubs = []
+    boundRemoteForEvents = undefined
+    boundRemoteOnFn = undefined
+  }
 
   let lastRemoteRef: unknown = softService(ctx, 'remote')
   let lastRemoteSessionRef = readRemoteSub(ctx, 'session')
@@ -524,13 +625,38 @@ export function createLiveMemoryPageAdapter(
       )
     }
 
-    const nextRemoteRef = softService(ctx, 'remote')
+    const nextRemoteRef = softService<RemoteLike>(ctx, 'remote')
+    const nextRemoteOnFn = readRemoteOnFn(nextRemoteRef)
     const nextRemoteSessionRef = readRemoteSub(ctx, 'session')
     const nextRemoteSessionCatalogFn = nextRemoteSessionRef?.modelCatalog
     const nextRemoteSettingsRef = readRemoteSub(ctx, 'settings')
     const nextRemoteSettingsMutateFn = nextRemoteSettingsRef?.mutate
     const nextRemoteSettingsDescribeFn = nextRemoteSettingsRef?.describe
     const nextConfigFormsRef = softService(ctx, 'configForms')
+
+    if (
+      Boolean(hints?.forceRemoteReset) ||
+      nextRemoteRef !== boundRemoteForEvents ||
+      nextRemoteOnFn !== boundRemoteOnFn
+    ) {
+      clearRemoteEventSubscriptions()
+      if (nextRemoteRef && nextRemoteOnFn && !disposed) {
+        boundRemoteForEvents = nextRemoteRef
+        boundRemoteOnFn = nextRemoteOnFn
+        for (const eventName of MODEL_CATALOG_REALTIME_EVENTS) {
+          try {
+            const unsub = nextRemoteOnFn.call(nextRemoteRef, eventName, () => {
+              scheduleCatalogReload()
+            })
+            if (typeof unsub === 'function') {
+              remoteEventUnsubs.push(unsub)
+            }
+          } catch {
+            // Ignore unsupported remote event subscriptions.
+          }
+        }
+      }
+    }
 
     const remoteChanged = Boolean(hints?.forceRemoteReset) || nextRemoteRef !== lastRemoteRef
     const remoteSessionChanged =
@@ -556,7 +682,10 @@ export function createLiveMemoryPageAdapter(
     if (remoteChanged || remoteSessionChanged) {
       catalogLoadGeneration += 1
       activeCatalogPromise = null
+      pendingCatalogReload = false
+      clearCatalogReloadTimer()
       catalogGroups = []
+      catalogDefaultModel = null
       catalogStatus = 'idle'
       catalogError = null
     }
@@ -578,6 +707,9 @@ export function createLiveMemoryPageAdapter(
 
   rebindServices()
   cleanups.push(() => {
+    clearCatalogReloadTimer()
+    pendingCatalogReload = false
+    clearRemoteEventSubscriptions()
     for (const key of Object.keys(dynamicSubs) as (keyof typeof dynamicSubs)[]) {
       dynamicSubs[key]?.unsub()
       delete dynamicSubs[key]
@@ -1176,16 +1308,21 @@ export function createLiveMemoryPageAdapter(
         }
         throw new Error('Agent profile client does not support uploadUserAvatar')
       },
-      async writeManagedPersona(agentId, content) {
+      async writeManagedPersona(agentId, content, options) {
         const client = requireAgentProfileClient()
         if (typeof client.writeManagedPersona === 'function') {
-          return client.writeManagedPersona(agentId, content)
+          return options?.expectedBaseSha256 !== undefined
+            ? client.writeManagedPersona(agentId, content, options)
+            : client.writeManagedPersona(agentId, content)
         }
         if (typeof client.invokeAction === 'function') {
           return client.invokeAction<ApsisPersonaReadResultLike>({
             action: 'write_managed_persona',
             agentId,
             content,
+            ...(options?.expectedBaseSha256 !== undefined
+              ? { expectedBaseSha256: options.expectedBaseSha256 }
+              : {}),
           })
         }
         throw new Error('Agent profile client does not support writeManagedPersona')
@@ -1328,6 +1465,8 @@ export function createLiveMemoryPageAdapter(
       if (disposed) return
       disposed = true
       catalogLoadGeneration += 1
+      pendingCatalogReload = false
+      clearCatalogReloadTimer()
       for (let i = cleanups.length - 1; i >= 0; i -= 1) {
         try {
           cleanups[i]!()
@@ -1546,6 +1685,10 @@ export function createMockMemoryPageAdapter(
   const autoDreamOnIdle = true
   let activeAgentId = 'default'
   const defaultAgentId = 'default'
+  const mockDefaultModel: MemoryPageDefaultModelSelection | null =
+    options.defaultModel !== undefined
+      ? normalizeDefaultModelSelection(options.defaultModel)
+      : deriveDefaultModelFromCatalog(MOCK_MODEL_CATALOG)
   let lastMemoryError: ApsisLastErrorLike | null = isErrorInit
     ? {
         at: nowMs - 4 * 60_000,
@@ -2519,6 +2662,7 @@ export function createMockMemoryPageAdapter(
       memoryEnabledWritable: true,
       autoDreamOnIdle,
       modelCatalogGroups: MOCK_MODEL_CATALOG,
+      defaultModel: mockDefaultModel,
       modelCatalogStatus: 'ready',
       modelCatalogError: null,
       profiles: agentsWithOrphans.profiles ?? [],

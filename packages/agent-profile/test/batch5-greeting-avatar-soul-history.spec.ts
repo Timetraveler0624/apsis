@@ -45,6 +45,7 @@ import ApsisAgentProfile, {
   MAX_HOME_GREETING_LENGTH,
   MAX_MANAGED_PERSONA_VERSIONS,
   mountAgentProfileWebRoutes,
+  SOUL_MANUAL_EDIT_MERGE_WINDOW_MS,
   SAFE_AVATAR_FILENAME_RE,
   type ManagedPersonaVersionDetail,
   type ManagedPersonaVersionSummary,
@@ -60,7 +61,20 @@ function makeTempDir(prefix: string): string {
   return dir
 }
 
+// UX-7.9: consecutive `manual_edit` SOUL.md writes merge into the newest snapshot within
+// `SOUL_MANUAL_EDIT_MERGE_WINDOW_MS`; tests asserting one snapshot per edit step the clock past it.
+const realDateNow = Date.now.bind(Date)
+let soulClockOffsetMs = 0
+function stepPastSoulMergeWindow(): void {
+  soulClockOffsetMs += SOUL_MANUAL_EDIT_MERGE_WINDOW_MS + 1_000
+  if (!vi.isMockFunction(Date.now)) {
+    vi.spyOn(Date, 'now').mockImplementation(() => realDateNow() + soulClockOffsetMs)
+  }
+}
+
 afterEach(() => {
+  if (vi.isMockFunction(Date.now)) vi.mocked(Date.now).mockRestore()
+  soulClockOffsetMs = 0
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!
     rmSync(dir, { recursive: true, force: true })
@@ -767,6 +781,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
       // Perform 25 distinct edits -> max 20 retained, newest first, oldest pruned on disk!
       for (let i = 1; i <= 25; i += 1) {
+        stepPastSoulMergeWindow()
         ap.writeManagedPersona('liora', `# Iteration ${String(i)}\nBody line ${String(i)}`)
       }
       const listResp = await harness.postAction({
@@ -1172,6 +1187,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
       // Populate exactly 20 retained versions (current SOUL.md is Seed 20, snapshots are Seed 19..Seed 0)
       for (let i = 1; i <= MAX_MANAGED_PERSONA_VERSIONS; i += 1) {
+        stepPastSoulMergeWindow()
         ap.writeManagedPersona('liora', `# Seed ${String(i)}`)
       }
       const baselineVersions = ap.listPersonaVersions('liora')
@@ -1195,6 +1211,8 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       }
 
       // A. Simulate SOUL.md write failure during writeManagedPersona -> all 20 original versions intact & staged file removed!
+      // Step past the 3-minute manual_edit merge window so staging of a fresh snapshot file is actually exercised.
+      stepPastSoulMergeWindow()
       const storeInternals = store as unknown as {
         writeManagedSoulFileSync: (filePath: string, content: string) => void
         updateProfile: AgentProfileStore['updateProfile']

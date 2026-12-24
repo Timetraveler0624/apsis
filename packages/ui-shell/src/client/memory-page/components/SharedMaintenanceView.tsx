@@ -24,9 +24,13 @@ import {
 } from '../types.js'
 import {
   formatErrorMessage,
+  MemoryButtonGlyph,
+  MemoryFileInspectorDrawer,
   memorySourceLabelKey,
   MemoryTextarea,
+  MemoryTransientNotice,
   useMemoryPageState,
+  useMemoryTransientNotice,
 } from './MemoryPageShared.js'
 import css from './SharedMaintenanceView.module.css'
 
@@ -35,7 +39,6 @@ function cx(...parts: readonly (string | false | null | undefined)[]): string {
 }
 
 const SHARED_PAGE_LIMIT = 20
-const TRANSIENT_NOTICE_DISMISS_MS = 3500
 
 export interface SharedMaintenanceViewProps {
   readonly adapter: ApsisMemoryPageAdapter
@@ -43,8 +46,8 @@ export interface SharedMaintenanceViewProps {
   readonly onDirtyChange?: (dirty: boolean) => void
 }
 
-interface NoticeState {
-  readonly tone: 'info' | 'warn' | 'danger' | 'success'
+interface AlertNoticeState {
+  readonly tone: 'warn' | 'danger'
   readonly message: string
 }
 
@@ -84,7 +87,8 @@ export function SharedMaintenanceView({
   const [addOpen, setAddOpen] = useState(false)
   const [addText, setAddText] = useState('')
   const [addBusy, setAddBusy] = useState(false)
-  const [notice, setNotice] = useState<NoticeState | null>(null)
+  const [alertNotice, setAlertNotice] = useState<AlertNoticeState | null>(null)
+  const transientNotice = useMemoryTransientNotice()
 
   // Inline edit + CAS conflict state
   const [editingItem, setEditingItem] = useState<ApsisMemoryBrowserItemLike | null>(null)
@@ -92,6 +96,9 @@ export function SharedMaintenanceView({
   const [editBusy, setEditBusy] = useState(false)
   const [editError, setEditError] = useState<string | null>(null)
   const [editCasConflict, setEditCasConflict] = useState(false)
+
+  // Raw files inspector drawer
+  const [filesDrawerOpen, setFilesDrawerOpen] = useState(false)
 
   const hasUnsavedDraft =
     (addOpen && addText.trim().length > 0) ||
@@ -109,17 +116,6 @@ export function SharedMaintenanceView({
     readonly expectedText: string
   } | null>(null)
   const [forgetBusyId, setForgetBusyId] = useState<string | null>(null)
-
-  // Auto-dismiss transient success/info notices after 3500ms; keep warn/danger persistent
-  useEffect(() => {
-    if (!notice || (notice.tone !== 'success' && notice.tone !== 'info')) return
-    const timer = setTimeout(() => {
-      setNotice(prev => (prev === notice ? null : prev))
-    }, TRANSIENT_NOTICE_DISMISS_MS)
-    return () => {
-      clearTimeout(timer)
-    }
-  }, [notice])
 
   const factsReqRef = useRef(0)
   const searchReqRef = useRef(0)
@@ -276,7 +272,8 @@ export function SharedMaintenanceView({
     if (!trimmed) return
 
     setAddBusy(true)
-    setNotice(null)
+    setAlertNotice(null)
+    transientNotice.clear()
     try {
       const res = await adapter.memory.rememberItem({
         text: trimmed,
@@ -284,27 +281,27 @@ export function SharedMaintenanceView({
       })
       if (!res.saved) {
         if (res.rejectedReason === 'blocked_by_tombstone') {
-          setNotice({ tone: 'warn', message: t('memoryPage.memories.addBlockedByTombstone') })
+          setAlertNotice({ tone: 'warn', message: t('memoryPage.memories.addBlockedByTombstone') })
         } else {
-          setNotice({ tone: 'danger', message: res.hint || t('settings.common.errorPrefix') })
+          setAlertNotice({ tone: 'danger', message: res.hint || t('settings.common.errorPrefix') })
         }
         return
       }
       if (res.deduplicated) {
-        setNotice({ tone: 'info', message: t('memoryPage.memories.addDeduplicated') })
+        transientNotice.notify(t('memoryPage.memories.addDeduplicated'), 'info')
       } else if (res.redactedSecrets && res.redactedSecrets > 0) {
-        setNotice({
+        setAlertNotice({
           tone: 'warn',
           message: t('memoryPage.memories.addRedactedSecrets', { count: res.redactedSecrets }),
         })
       } else {
-        setNotice({ tone: 'success', message: t('memoryPage.common.saved') })
+        transientNotice.notify(t('memoryPage.common.saved'), 'success')
       }
       setAddText('')
       setAddOpen(false)
       triggerRefreshActiveView()
     } catch (err) {
-      setNotice({ tone: 'danger', message: formatErrorMessage(err) })
+      setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
     } finally {
       setAddBusy(false)
     }
@@ -333,7 +330,8 @@ export function SharedMaintenanceView({
     setEditBusy(true)
     setEditError(null)
     setEditCasConflict(false)
-    setNotice(null)
+    setAlertNotice(null)
+    transientNotice.clear()
     try {
       const res = await adapter.memory.updateItem({
         itemId: editingItem.itemId,
@@ -344,7 +342,7 @@ export function SharedMaintenanceView({
         pinned: editingItem.pinned,
       })
       if (res.derivedRefreshDegraded) {
-        setNotice({
+        setAlertNotice({
           tone: 'warn',
           message:
             res.redactedSecrets && res.redactedSecrets > 0
@@ -352,12 +350,12 @@ export function SharedMaintenanceView({
               : t('memoryPage.memories.derivedDegraded'),
         })
       } else if (res.redactedSecrets && res.redactedSecrets > 0) {
-        setNotice({
+        setAlertNotice({
           tone: 'warn',
           message: t('memoryPage.memories.addRedactedSecrets', { count: res.redactedSecrets }),
         })
       } else {
-        setNotice({ tone: 'success', message: t('memoryPage.common.saved') })
+        transientNotice.notify(t('memoryPage.common.saved'), 'success')
       }
       cancelEdit()
       triggerRefreshActiveView()
@@ -414,14 +412,15 @@ export function SharedMaintenanceView({
     if (forgetBusyId) return
     setConfirmingForget(null)
     setForgetBusyId(target.itemId)
-    setNotice(null)
+    setAlertNotice(null)
+    transientNotice.clear()
     try {
       const res = await adapter.memory.forgetItem(target.itemId, {
         scope: 'shared',
         expectedText: target.expectedText,
       })
       if (!res.found) {
-        setNotice({ tone: 'warn', message: t('memoryPage.shared.forgetNotFound') })
+        setAlertNotice({ tone: 'warn', message: t('memoryPage.shared.forgetNotFound') })
         triggerRefreshActiveView()
         return
       }
@@ -435,10 +434,10 @@ export function SharedMaintenanceView({
       if (editingItem?.itemId === target.itemId) {
         cancelEdit()
       }
-      setNotice({ tone: 'info', message: t('memoryPage.memories.forgottenMovedNotice') })
+      transientNotice.notify(t('memoryPage.memories.forgottenMovedNotice'), 'info')
       triggerRefreshActiveView()
     } catch (err) {
-      setNotice({ tone: 'danger', message: formatErrorMessage(err) })
+      setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
     } finally {
       setForgetBusyId(prev => (prev === target.itemId ? null : prev))
     }
@@ -499,16 +498,26 @@ export function SharedMaintenanceView({
             <div />
           )}
 
-          <SettingsButton
-            size="sm"
-            variant={addOpen ? 'default' : 'primary'}
-            disabled={!memoryEnabled}
-            title={!memoryEnabled ? t('memoryPage.memories.addDisabledHint') : undefined}
-            data-testid="shared-fact-add-toggle"
-            onClick={() => setAddOpen(prev => !prev)}
-          >
-            {t('memoryPage.memories.addButton')}
-          </SettingsButton>
+          <div className={css.toolbarActions}>
+            <SettingsButton
+              size="sm"
+              variant="default"
+              data-testid="shared-inspect-files-btn"
+              onClick={() => setFilesDrawerOpen(true)}
+            >
+              {t('memoryPage.memories.filesButton')}
+            </SettingsButton>
+            <SettingsButton
+              size="sm"
+              variant={addOpen ? 'default' : 'primary'}
+              disabled={!memoryEnabled}
+              title={!memoryEnabled ? t('memoryPage.memories.addDisabledHint') : undefined}
+              data-testid="shared-fact-add-toggle"
+              onClick={() => setAddOpen(prev => !prev)}
+            >
+              {t('memoryPage.memories.addButton')}
+            </SettingsButton>
+          </div>
         </div>
 
         {(isSearchMode || factsTotal > 0 || facts.length > 0) && (
@@ -564,22 +573,22 @@ export function SharedMaintenanceView({
         </SettingsCard>
       )}
 
-      {notice && (
+      {alertNotice && (
         <SettingsBanner
-          tone={notice.tone}
+          tone={alertNotice.tone}
           data-testid="shared-notice-banner"
           action={
             <SettingsButton
               size="sm"
               variant="ghost"
               data-testid="shared-notice-dismiss"
-              onClick={() => setNotice(null)}
+              onClick={() => setAlertNotice(null)}
             >
               {t('memoryPage.memories.dismissNotice')}
             </SettingsButton>
           }
         >
-          {notice.message}
+          {alertNotice.message}
         </SettingsBanner>
       )}
 
@@ -619,82 +628,15 @@ export function SharedMaintenanceView({
               return (
                 <article
                   key={item.itemId}
-                  className={cx(css.factRow, item.pinned && css.factRowPinned)}
+                  className={cx(
+                    css.factRow,
+                    item.pinned && css.factRowPinned,
+                    (isEditing || isConfirmingForget) && css.factRowEditing,
+                  )}
+                  data-editing={isEditing ? 'true' : undefined}
                   data-testid={`shared-fact-${item.itemId}`}
                 >
-                  <div className={css.factTop}>
-                    <div className={css.factMain}>
-                      <p className={css.factText}>{item.text}</p>
-                      <div className={css.factMeta}>
-                        {item.pinned && (
-                          <SettingsBadge tone="neutral">
-                            {t('memoryPage.memories.badge.pinned')}
-                          </SettingsBadge>
-                        )}
-                        <span>{t(memorySourceLabelKey(item.sourceKind))}</span>
-                        {item.since && (
-                          <span>{t('memoryPage.memories.meta.since', { date: item.since })}</span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className={css.factActions}>
-                      {isConfirmingForget ? (
-                        <>
-                          <SettingsButton
-                            size="sm"
-                            variant="danger"
-                            disabled={isForgetting}
-                            data-testid={`shared-fact-forget-confirm-${item.itemId}`}
-                            onClick={() => {
-                              if (!confirmingForget) return
-                              void handleConfirmForget(confirmingForget)
-                            }}
-                          >
-                            {t('chat.recall.forgetConfirm')}
-                          </SettingsButton>
-                          <SettingsButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={isForgetting}
-                            data-testid={`shared-fact-forget-cancel-${item.itemId}`}
-                            onClick={() => setConfirmingForget(null)}
-                          >
-                            {t('memoryPage.common.cancel')}
-                          </SettingsButton>
-                        </>
-                      ) : (
-                        <>
-                          <SettingsButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={!memoryEnabled || isEditing || isForgetting}
-                            onClick={() => startEdit(item)}
-                          >
-                            {t('memoryPage.memories.action.edit')}
-                          </SettingsButton>
-                          <SettingsButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={isForgetting}
-                            data-testid={`shared-fact-forget-btn-${item.itemId}`}
-                            onClick={() =>
-                              setConfirmingForget({
-                                itemId: item.itemId,
-                                expectedText: item.text,
-                              })
-                            }
-                          >
-                            {isForgetting
-                              ? t('memoryPage.memories.forgetDialog.forgetting')
-                              : t('memoryPage.memories.action.forget')}
-                          </SettingsButton>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  {isEditing && (
+                  {isEditing ? (
                     <div className={css.inlineEditor} data-testid={`shared-edit-${item.itemId}`}>
                       <MemoryTextarea
                         rows={3}
@@ -731,16 +673,90 @@ export function SharedMaintenanceView({
                           disabled={editBusy}
                           onClick={cancelEdit}
                         >
+                          <MemoryButtonGlyph kind="close" />
                           {t('memoryPage.common.cancel')}
                         </SettingsButton>
                         <SettingsButton
                           size="sm"
-                          variant="default"
+                          variant="primary"
                           disabled={editBusy || !editText.trim()}
                           onClick={() => void handleSaveEdit()}
                         >
+                          <MemoryButtonGlyph kind="check" />
                           {editBusy ? t('memoryPage.common.saving') : t('memoryPage.common.save')}
                         </SettingsButton>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className={css.factTop}>
+                      <div className={css.factMain}>
+                        <p className={css.factText}>{item.text}</p>
+                        <div className={css.factMeta}>
+                          {item.pinned && (
+                            <SettingsBadge tone="neutral">
+                              {t('memoryPage.memories.badge.pinned')}
+                            </SettingsBadge>
+                          )}
+                          <span>{t(memorySourceLabelKey(item.sourceKind))}</span>
+                          {item.since && (
+                            <span>{t('memoryPage.memories.meta.since', { date: item.since })}</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className={css.factActions}>
+                        {isConfirmingForget ? (
+                          <>
+                            <SettingsButton
+                              size="sm"
+                              variant="danger"
+                              disabled={isForgetting}
+                              data-testid={`shared-fact-forget-confirm-${item.itemId}`}
+                              onClick={() => {
+                                if (!confirmingForget) return
+                                void handleConfirmForget(confirmingForget)
+                              }}
+                            >
+                              {t('chat.recall.forgetConfirm')}
+                            </SettingsButton>
+                            <SettingsButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={isForgetting}
+                              data-testid={`shared-fact-forget-cancel-${item.itemId}`}
+                              onClick={() => setConfirmingForget(null)}
+                            >
+                              {t('memoryPage.common.cancel')}
+                            </SettingsButton>
+                          </>
+                        ) : (
+                          <>
+                            <SettingsButton
+                              size="sm"
+                              variant="default"
+                              disabled={!memoryEnabled || isForgetting}
+                              onClick={() => startEdit(item)}
+                            >
+                              {t('memoryPage.memories.action.edit')}
+                            </SettingsButton>
+                            <SettingsButton
+                              size="sm"
+                              variant="danger"
+                              disabled={isForgetting}
+                              data-testid={`shared-fact-forget-btn-${item.itemId}`}
+                              onClick={() =>
+                                setConfirmingForget({
+                                  itemId: item.itemId,
+                                  expectedText: item.text,
+                                })
+                              }
+                            >
+                              {isForgetting
+                                ? t('memoryPage.memories.forgetDialog.forgetting')
+                                : t('memoryPage.memories.action.forget')}
+                            </SettingsButton>
+                          </>
+                        )}
                       </div>
                     </div>
                   )}
@@ -764,6 +780,28 @@ export function SharedMaintenanceView({
           </div>
         )}
       </SettingsCard>
+
+      {transientNotice.visible && (
+        <div className={css.transientNoticeFloat}>
+          <MemoryTransientNotice
+            notice={transientNotice}
+            dismissLabel={t('memoryPage.memories.dismissNotice')}
+            className={css.transientNoticePill}
+            data-testid="shared-notice-banner"
+            dismissTestId="shared-notice-dismiss"
+          />
+        </div>
+      )}
+
+      {/* Raw Memory Files Inspector Drawer */}
+      <MemoryFileInspectorDrawer
+        adapter={adapter}
+        scope="shared"
+        open={filesDrawerOpen}
+        onClose={() => setFilesDrawerOpen(false)}
+        t={t}
+        data-testid="shared-files-drawer"
+      />
     </div>
   )
 }

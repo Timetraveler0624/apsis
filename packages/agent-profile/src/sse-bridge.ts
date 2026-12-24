@@ -223,6 +223,7 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       action: z.const('write_managed_persona').required(),
       agentId: z.string().required(),
       content: z.string().required(),
+      expectedBaseSha256: z.string(),
     }),
   },
   link_external_persona: {

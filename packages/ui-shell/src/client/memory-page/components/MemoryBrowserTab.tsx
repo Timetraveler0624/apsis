@@ -5,6 +5,7 @@ import {
   SettingsBanner,
   SettingsButton,
   SettingsCard,
+  SettingsCheckbox,
   SettingsEmptyState,
   SettingsInput,
   SettingsSegment,
@@ -22,12 +23,15 @@ import {
 import css from './MemoryBrowserTab.module.css'
 import {
   formatErrorMessage,
+  MemoryButtonGlyph,
   memoryCategoryLabelKey,
   memoryChannelLabelKey,
   MemoryFileInspectorDrawer,
   memorySourceLabelKey,
   MemoryTextarea,
+  MemoryTransientNotice,
   useMemoryPageState,
+  useMemoryTransientNotice,
 } from './MemoryPageShared.js'
 
 function cx(...parts: readonly (string | false | null | undefined)[]): string {
@@ -35,7 +39,6 @@ function cx(...parts: readonly (string | false | null | undefined)[]): string {
 }
 
 const PAGE_LIMIT = 50
-const TRANSIENT_NOTICE_DISMISS_MS = 3500
 
 type CategoryFilter = 'all' | 'facts_and_prefs' | 'experiences' | 'observations' | 'passersby'
 type AgentRememberCategory = Exclude<ApsisRememberActionCategory, 'shared_facts'>
@@ -47,8 +50,8 @@ export interface MemoryBrowserTabProps {
   readonly onDirtyChange?: (dirty: boolean) => void
 }
 
-interface NoticeState {
-  readonly tone: 'info' | 'warn' | 'danger' | 'success'
+interface AlertNoticeState {
+  readonly tone: 'warn' | 'danger'
   readonly message: string
 }
 
@@ -100,7 +103,8 @@ export function MemoryBrowserTab({
   const [editCasConflict, setEditCasConflict] = useState(false)
   const [pinBusyId, setPinBusyId] = useState<string | null>(null)
   const [pinCasConflict, setPinCasConflict] = useState(false)
-  const [notice, setNotice] = useState<NoticeState | null>(null)
+  const [alertNotice, setAlertNotice] = useState<AlertNoticeState | null>(null)
+  const transientNotice = useMemoryTransientNotice({ resetKey: agentId })
 
   // Inline 2-click forget confirmation (frozen snapshot prevents stale CAS overwrite across SSE refreshes)
   const [confirmingForget, setConfirmingForget] = useState<{
@@ -127,17 +131,6 @@ export function MemoryBrowserTab({
       onDirtyChange?.(false)
     }
   }, [hasUnsavedDraft, onDirtyChange])
-
-  // Auto-dismiss transient success/info notices after 3500ms; keep warn/danger persistent
-  useEffect(() => {
-    if (!notice || (notice.tone !== 'success' && notice.tone !== 'info')) return
-    const timer = setTimeout(() => {
-      setNotice(prev => (prev === notice ? null : prev))
-    }, TRANSIENT_NOTICE_DISMISS_MS)
-    return () => {
-      clearTimeout(timer)
-    }
-  }, [notice])
 
   // Monotonic request tokens & lifecycle guards to prevent stale async overwrites
   const mountedRef = useRef(true)
@@ -170,7 +163,7 @@ export function MemoryBrowserTab({
     setEditError(null)
     setEditCasConflict(false)
     setPinCasConflict(false)
-    setNotice(null)
+    setAlertNotice(null)
     setAddOpen(false)
     setAddError(null)
     setConfirmingForget(null)
@@ -395,7 +388,8 @@ export function MemoryBrowserTab({
 
     setAddBusy(true)
     setAddError(null)
-    setNotice(null)
+    setAlertNotice(null)
+    transientNotice.clear()
     try {
       const res = await adapter.memory.rememberItem({
         text: trimmed,
@@ -412,14 +406,14 @@ export function MemoryBrowserTab({
         return
       }
       if (res.deduplicated) {
-        setNotice({ tone: 'info', message: t('memoryPage.memories.addDeduplicated') })
+        transientNotice.notify(t('memoryPage.memories.addDeduplicated'), 'info')
       } else if (res.redactedSecrets && res.redactedSecrets > 0) {
-        setNotice({
+        setAlertNotice({
           tone: 'warn',
           message: t('memoryPage.memories.addRedactedSecrets', { count: res.redactedSecrets }),
         })
       } else {
-        setNotice({ tone: 'success', message: t('memoryPage.common.saved') })
+        transientNotice.notify(t('memoryPage.common.saved'), 'success')
       }
       setAddText('')
       setAddPinned(false)
@@ -456,7 +450,8 @@ export function MemoryBrowserTab({
     setEditBusy(true)
     setEditError(null)
     setEditCasConflict(false)
-    setNotice(null)
+    setAlertNotice(null)
+    transientNotice.clear()
     try {
       const res = await adapter.memory.updateItem({
         itemId: editingItem.itemId,
@@ -468,7 +463,7 @@ export function MemoryBrowserTab({
         pinned: editPinned,
       })
       if (res.derivedRefreshDegraded) {
-        setNotice({
+        setAlertNotice({
           tone: 'warn',
           message:
             res.redactedSecrets && res.redactedSecrets > 0
@@ -476,12 +471,12 @@ export function MemoryBrowserTab({
               : t('memoryPage.memories.derivedDegraded'),
         })
       } else if (res.redactedSecrets && res.redactedSecrets > 0) {
-        setNotice({
+        setAlertNotice({
           tone: 'warn',
           message: t('memoryPage.memories.addRedactedSecrets', { count: res.redactedSecrets }),
         })
       } else {
-        setNotice({ tone: 'success', message: t('memoryPage.common.saved') })
+        transientNotice.notify(t('memoryPage.common.saved'), 'success')
       }
       cancelEdit()
       await refreshActiveView()
@@ -548,7 +543,8 @@ export function MemoryBrowserTab({
     if (!memoryEnabled || pinBusyId) return
     setPinBusyId(item.itemId)
     setPinCasConflict(false)
-    setNotice(null)
+    setAlertNotice(null)
+    transientNotice.clear()
     try {
       const res = await adapter.memory.updateItem({
         itemId: item.itemId,
@@ -560,14 +556,14 @@ export function MemoryBrowserTab({
         pinned: !item.pinned,
       })
       if (res.derivedRefreshDegraded) {
-        setNotice({ tone: 'warn', message: t('memoryPage.memories.derivedDegraded') })
+        setAlertNotice({ tone: 'warn', message: t('memoryPage.memories.derivedDegraded') })
       }
       await refreshActiveView()
     } catch (err) {
       if (isMemoryCasConflictError(err)) {
         setPinCasConflict(true)
       } else {
-        setNotice({ tone: 'danger', message: formatErrorMessage(err) })
+        setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
       }
     } finally {
       setPinBusyId(prev => (prev === item.itemId ? null : prev))
@@ -586,7 +582,8 @@ export function MemoryBrowserTab({
     if (forgetBusyKey) return
     setConfirmingForget(null)
     setForgetBusyKey(rowKey)
-    setNotice(null)
+    setAlertNotice(null)
+    transientNotice.clear()
     try {
       const targetScope = target.scope
       const res = await adapter.memory.forgetItem(target.itemId, {
@@ -595,7 +592,7 @@ export function MemoryBrowserTab({
         expectedText: target.expectedText,
       })
       if (!res.found) {
-        setNotice({
+        setAlertNotice({
           tone: 'warn',
           message:
             targetScope === 'shared'
@@ -616,10 +613,10 @@ export function MemoryBrowserTab({
       if (editingItem?.itemId === target.itemId) {
         cancelEdit()
       }
-      setNotice({ tone: 'info', message: t('memoryPage.memories.forgottenMovedNotice') })
+      transientNotice.notify(t('memoryPage.memories.forgottenMovedNotice'), 'info')
       await refreshActiveView()
     } catch (err) {
-      setNotice({ tone: 'danger', message: formatErrorMessage(err) })
+      setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
     } finally {
       setForgetBusyKey(prev => (prev === rowKey ? null : prev))
     }
@@ -692,7 +689,7 @@ export function MemoryBrowserTab({
           <div className={css.toolbarActions}>
             <SettingsButton
               size="sm"
-              variant="ghost"
+              variant="default"
               onClick={() => setFilesDrawerOpen(true)}
               data-testid="memory-inspect-files-btn"
             >
@@ -717,65 +714,123 @@ export function MemoryBrowserTab({
         {!isFreshEmpty && (
           <div className={css.toolbarFilterRow}>
             {!isSearchMode && (
-              <SettingsSegment<CategoryFilter>
-                compact
-                value={categoryFilter}
-                ariaLabel={t('memoryPage.memories.addCategory')}
-                options={[
-                  { value: 'all', label: t('memoryPage.memories.filterAll') },
-                  {
-                    value: 'facts_and_prefs',
-                    label: t('memoryPage.memories.category.facts_and_prefs'),
-                  },
-                  {
-                    value: 'experiences',
-                    label: t('memoryPage.memories.category.experiences'),
-                  },
-                  {
-                    value: 'observations',
-                    label: t('memoryPage.memories.category.observations'),
-                  },
-                  {
-                    value: 'passersby',
-                    label: t('memoryPage.memories.category.passersby'),
-                  },
-                ]}
-                onChange={next => setCategoryFilter(next)}
-              />
+              <div className={css.filterPrimaryGroup}>
+                <SettingsSegment<CategoryFilter>
+                  compact
+                  value={categoryFilter}
+                  ariaLabel={t('memoryPage.memories.addCategory')}
+                  options={[
+                    { value: 'all', label: t('memoryPage.memories.filterAll') },
+                    {
+                      value: 'facts_and_prefs',
+                      label: t('memoryPage.memories.category.facts_and_prefs'),
+                    },
+                    {
+                      value: 'experiences',
+                      label: t('memoryPage.memories.category.experiences'),
+                    },
+                    {
+                      value: 'observations',
+                      label: t('memoryPage.memories.category.observations'),
+                    },
+                    {
+                      value: 'passersby',
+                      label: t('memoryPage.memories.category.passersby'),
+                    },
+                  ]}
+                  onChange={next => setCategoryFilter(next)}
+                />
+              </div>
             )}
 
-            <div className={css.filterChips}>
-              {isSearchMode && (
+            {!isSearchMode && <span className={css.filterDivider} aria-hidden="true" />}
+
+            <div
+              className={css.filterOverlayGroup}
+              role="group"
+              aria-label={t('memoryPage.memories.filterOverlayLabel')}
+            >
+              <span className={css.filterOverlayLabel}>
+                {t('memoryPage.memories.filterOverlayLabel')}
+              </span>
+              <div className={css.filterChips}>
+                {isSearchMode && (
+                  <button
+                    type="button"
+                    aria-pressed={includeSharedInSearch}
+                    className={cx(css.toggleChip, includeSharedInSearch && css.toggleChipActive)}
+                    onClick={() => setIncludeSharedInSearch(prev => !prev)}
+                  >
+                    <span className={css.toggleChipCheck} aria-hidden="true">
+                      {includeSharedInSearch && (
+                        <svg
+                          className={css.toggleChipCheckIcon}
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
+                        </svg>
+                      )}
+                    </span>
+                    <span>{t('memoryPage.memories.includeShared')}</span>
+                  </button>
+                )}
                 <button
                   type="button"
-                  aria-pressed={includeSharedInSearch}
-                  className={cx(css.toggleChip, includeSharedInSearch && css.toggleChipActive)}
-                  onClick={() => setIncludeSharedInSearch(prev => !prev)}
+                  aria-pressed={includeInvalidated}
+                  title={t('memoryPage.memories.includeInvalidatedHint')}
+                  className={cx(css.toggleChip, includeInvalidated && css.toggleChipActive)}
+                  data-testid="memory-filter-invalidated"
+                  onClick={() => setIncludeInvalidated(prev => !prev)}
                 >
-                  {t('memoryPage.memories.includeShared')}
+                  <span className={css.toggleChipCheck} aria-hidden="true">
+                    {includeInvalidated && (
+                      <svg
+                        className={css.toggleChipCheckIcon}
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
+                      </svg>
+                    )}
+                  </span>
+                  <span>{t('memoryPage.memories.includeInvalidated')}</span>
                 </button>
-              )}
-              <button
-                type="button"
-                aria-pressed={includeInvalidated}
-                title={t('memoryPage.memories.includeInvalidatedHint')}
-                className={cx(css.toggleChip, includeInvalidated && css.toggleChipActive)}
-                data-testid="memory-filter-invalidated"
-                onClick={() => setIncludeInvalidated(prev => !prev)}
-              >
-                {t('memoryPage.memories.includeInvalidated')}
-              </button>
-              {!isSearchMode && (
-                <button
-                  type="button"
-                  aria-pressed={includeArchived}
-                  className={cx(css.toggleChip, includeArchived && css.toggleChipActive)}
-                  data-testid="memory-filter-archived"
-                  onClick={() => setIncludeArchived(prev => !prev)}
-                >
-                  {t('memoryPage.memories.includeArchived')}
-                </button>
-              )}
+                {!isSearchMode && (
+                  <button
+                    type="button"
+                    aria-pressed={includeArchived}
+                    className={cx(css.toggleChip, includeArchived && css.toggleChipActive)}
+                    data-testid="memory-filter-archived"
+                    onClick={() => setIncludeArchived(prev => !prev)}
+                  >
+                    <span className={css.toggleChipCheck} aria-hidden="true">
+                      {includeArchived && (
+                        <svg
+                          className={css.toggleChipCheckIcon}
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
+                        </svg>
+                      )}
+                    </span>
+                    <span>{t('memoryPage.memories.includeArchived')}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}
@@ -824,22 +879,22 @@ export function MemoryBrowserTab({
         </SettingsBanner>
       )}
 
-      {notice && (
+      {alertNotice && (
         <SettingsBanner
-          tone={notice.tone}
+          tone={alertNotice.tone}
           data-testid="memory-notice-banner"
           action={
             <SettingsButton
               size="sm"
               variant="ghost"
               data-testid="memory-notice-dismiss"
-              onClick={() => setNotice(null)}
+              onClick={() => setAlertNotice(null)}
             >
               {t('memoryPage.memories.dismissNotice')}
             </SettingsButton>
           }
         >
-          {notice.message}
+          {alertNotice.message}
         </SettingsBanner>
       )}
 
@@ -889,16 +944,12 @@ export function MemoryBrowserTab({
                   </SettingsSelect>
                 </div>
 
-                <label className={css.checkboxLabel}>
-                  <input
-                    type="checkbox"
-                    className={css.checkboxInput}
-                    checked={addPinned}
-                    disabled={addBusy}
-                    onChange={event => setAddPinned(event.target.checked)}
-                  />
-                  <span>{t('memoryPage.memories.addPinned')}</span>
-                </label>
+                <SettingsCheckbox
+                  checked={addPinned}
+                  disabled={addBusy}
+                  label={t('memoryPage.memories.addPinned')}
+                  onChange={setAddPinned}
+                />
               </div>
 
               <MemoryTextarea
@@ -962,7 +1013,7 @@ export function MemoryBrowserTab({
             ) : isFreshEmpty && !includeArchived ? (
               <SettingsButton
                 size="sm"
-                variant="ghost"
+                variant="default"
                 data-testid="memory-empty-view-archived"
                 onClick={() => setIncludeArchived(true)}
               >
@@ -997,134 +1048,7 @@ export function MemoryBrowserTab({
                   data-editing={isEditing ? 'true' : undefined}
                   data-testid={`memory-item-${item.itemId}`}
                 >
-                  <div className={css.itemTop}>
-                    <div className={css.itemContent}>
-                      <p className={css.itemText}>{item.text}</p>
-                      <div className={css.itemMeta}>
-                        <SettingsBadge tone="neutral">
-                          {t(memoryCategoryLabelKey(item.category))}
-                        </SettingsBadge>
-                        {item.scope === 'shared' && (
-                          <SettingsBadge tone="neutral">
-                            {t('memoryPage.memories.badge.shared')}
-                          </SettingsBadge>
-                        )}
-                        {item.pinned && (
-                          <SettingsBadge tone="neutral">
-                            {t('memoryPage.memories.badge.pinned')}
-                          </SettingsBadge>
-                        )}
-                        {isInvalidated && (
-                          <SettingsBadge tone="neutral">
-                            {item.invalidReason
-                              ? `${t('memoryPage.memories.badge.invalidated')} · ${item.invalidReason}`
-                              : t('memoryPage.memories.badge.invalidated')}
-                          </SettingsBadge>
-                        )}
-                        {item.archived && (
-                          <SettingsBadge tone="neutral">
-                            {t('memoryPage.memories.badge.archived')}
-                          </SettingsBadge>
-                        )}
-                        {searchChannel && (
-                          <SettingsBadge tone="neutral">
-                            {t(memoryChannelLabelKey(searchChannel))}
-                          </SettingsBadge>
-                        )}
-                        <span className={css.metaToken}>
-                          {t(memorySourceLabelKey(item.sourceKind))}
-                        </span>
-                        {item.since && (
-                          <span className={css.metaToken}>
-                            {t('memoryPage.memories.meta.since', { date: item.since })}
-                          </span>
-                        )}
-                        {item.invalidAt && (
-                          <span className={css.metaToken}>
-                            {t('memoryPage.memories.meta.invalidAt', { date: item.invalidAt })}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className={css.itemActions}>
-                      {isConfirmingForget ? (
-                        <>
-                          <SettingsButton
-                            size="sm"
-                            variant="danger"
-                            disabled={isForgetting}
-                            data-testid={`memory-forget-confirm-${item.itemId}`}
-                            onClick={() => {
-                              if (!confirmingForget) return
-                              void handleConfirmForget(confirmingForget)
-                            }}
-                          >
-                            {t('chat.recall.forgetConfirm')}
-                          </SettingsButton>
-                          <SettingsButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={isForgetting}
-                            data-testid={`memory-forget-cancel-${item.itemId}`}
-                            onClick={() => setConfirmingForget(null)}
-                          >
-                            {t('memoryPage.common.cancel')}
-                          </SettingsButton>
-                        </>
-                      ) : (
-                        <>
-                          {!isInactive && (
-                            <SettingsButton
-                              size="sm"
-                              variant="ghost"
-                              disabled={!memoryEnabled || pinBusyId === item.itemId || isEditing || isForgetting}
-                              onClick={() => void handleTogglePin(item)}
-                            >
-                              {item.pinned
-                                ? t('memoryPage.memories.action.unpin')
-                                : t('memoryPage.memories.action.pin')}
-                            </SettingsButton>
-                          )}
-                          {!isInactive && (
-                            <SettingsButton
-                              size="sm"
-                              variant="ghost"
-                              disabled={!memoryEnabled || isEditing || isForgetting}
-                              onClick={() => {
-                                setConfirmingForget(null)
-                                startEdit(item)
-                              }}
-                            >
-                              {t('memoryPage.memories.action.edit')}
-                            </SettingsButton>
-                          )}
-                          <SettingsButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={isForgetting}
-                            data-testid={`memory-forget-btn-${item.itemId}`}
-                            onClick={() =>
-                              setConfirmingForget({
-                                key: rowKey,
-                                itemId: item.itemId,
-                                scope: targetScope,
-                                ...(targetScope === 'shared' ? {} : { agentId: item.agentId }),
-                                category: item.category,
-                                expectedText: item.text,
-                              })
-                            }
-                          >
-                            {isForgetting
-                              ? t('memoryPage.memories.forgetDialog.forgetting')
-                              : t('memoryPage.memories.action.forget')}
-                          </SettingsButton>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  {isEditing && (
+                  {isEditing ? (
                     <div className={css.inlineEditor} data-testid={`memory-edit-${item.itemId}`}>
                       <MemoryTextarea
                         rows={3}
@@ -1155,16 +1079,12 @@ export function MemoryBrowserTab({
                       {editError && <SettingsBanner tone="danger">{editError}</SettingsBanner>}
 
                       <div className={css.inlineEditorFooter}>
-                        <label className={css.checkboxLabel}>
-                          <input
-                            type="checkbox"
-                            className={css.checkboxInput}
-                            checked={editPinned}
-                            disabled={editBusy}
-                            onChange={event => setEditPinned(event.target.checked)}
-                          />
-                          <span>{t('memoryPage.memories.addPinned')}</span>
-                        </label>
+                        <SettingsCheckbox
+                          checked={editPinned}
+                          disabled={editBusy}
+                          label={t('memoryPage.memories.addPinned')}
+                          onChange={setEditPinned}
+                        />
                         <div className={css.formActions}>
                           <SettingsButton
                             size="sm"
@@ -1172,19 +1092,148 @@ export function MemoryBrowserTab({
                             disabled={editBusy}
                             onClick={cancelEdit}
                           >
+                            <MemoryButtonGlyph kind="close" />
                             {t('memoryPage.common.cancel')}
                           </SettingsButton>
                           <SettingsButton
                             size="sm"
-                            variant="default"
+                            variant="primary"
                             disabled={editBusy || !editText.trim()}
                             onClick={() => void handleSaveEdit()}
                           >
+                            <MemoryButtonGlyph kind="check" />
                             {editBusy
                               ? t('memoryPage.common.saving')
                               : t('memoryPage.common.save')}
                           </SettingsButton>
                         </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className={css.itemTop}>
+                      <div className={css.itemContent}>
+                        <p className={css.itemText}>{item.text}</p>
+                        <div className={css.itemMeta}>
+                          <SettingsBadge tone="neutral">
+                            {t(memoryCategoryLabelKey(item.category))}
+                          </SettingsBadge>
+                          {item.scope === 'shared' && (
+                            <SettingsBadge tone="neutral">
+                              {t('memoryPage.memories.badge.shared')}
+                            </SettingsBadge>
+                          )}
+                          {item.pinned && (
+                            <SettingsBadge tone="neutral">
+                              {t('memoryPage.memories.badge.pinned')}
+                            </SettingsBadge>
+                          )}
+                          {isInvalidated && (
+                            <SettingsBadge tone="neutral">
+                              {item.invalidReason
+                                ? `${t('memoryPage.memories.badge.invalidated')} · ${item.invalidReason}`
+                                : t('memoryPage.memories.badge.invalidated')}
+                            </SettingsBadge>
+                          )}
+                          {item.archived && (
+                            <SettingsBadge tone="neutral">
+                              {t('memoryPage.memories.badge.archived')}
+                            </SettingsBadge>
+                          )}
+                          {searchChannel && (
+                            <SettingsBadge tone="neutral">
+                              {t(memoryChannelLabelKey(searchChannel))}
+                            </SettingsBadge>
+                          )}
+                          <span className={css.metaToken}>
+                            {t(memorySourceLabelKey(item.sourceKind))}
+                          </span>
+                          {item.since && (
+                            <span className={css.metaToken}>
+                              {t('memoryPage.memories.meta.since', { date: item.since })}
+                            </span>
+                          )}
+                          {item.invalidAt && (
+                            <span className={css.metaToken}>
+                              {t('memoryPage.memories.meta.invalidAt', { date: item.invalidAt })}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className={css.itemActions}>
+                        {isConfirmingForget ? (
+                          <>
+                            <SettingsButton
+                              size="sm"
+                              variant="danger"
+                              disabled={isForgetting}
+                              data-testid={`memory-forget-confirm-${item.itemId}`}
+                              onClick={() => {
+                                if (!confirmingForget) return
+                                void handleConfirmForget(confirmingForget)
+                              }}
+                            >
+                              {t('chat.recall.forgetConfirm')}
+                            </SettingsButton>
+                            <SettingsButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={isForgetting}
+                              data-testid={`memory-forget-cancel-${item.itemId}`}
+                              onClick={() => setConfirmingForget(null)}
+                            >
+                              {t('memoryPage.common.cancel')}
+                            </SettingsButton>
+                          </>
+                        ) : (
+                          <>
+                            {!isInactive && (
+                              <SettingsButton
+                                size="sm"
+                                variant="default"
+                                disabled={!memoryEnabled || pinBusyId === item.itemId || isForgetting}
+                                onClick={() => void handleTogglePin(item)}
+                              >
+                                {item.pinned
+                                  ? t('memoryPage.memories.action.unpin')
+                                  : t('memoryPage.memories.action.pin')}
+                              </SettingsButton>
+                            )}
+                            {!isInactive && (
+                              <SettingsButton
+                                size="sm"
+                                variant="default"
+                                disabled={!memoryEnabled || isForgetting}
+                                onClick={() => {
+                                  setConfirmingForget(null)
+                                  startEdit(item)
+                                }}
+                              >
+                                {t('memoryPage.memories.action.edit')}
+                              </SettingsButton>
+                            )}
+                            <SettingsButton
+                              size="sm"
+                              variant="danger"
+                              disabled={isForgetting}
+                              data-testid={`memory-forget-btn-${item.itemId}`}
+                              onClick={() =>
+                                setConfirmingForget({
+                                  key: rowKey,
+                                  itemId: item.itemId,
+                                  scope: targetScope,
+                                  ...(targetScope === 'shared' ? {} : { agentId: item.agentId }),
+                                  category: item.category,
+                                  expectedText: item.text,
+                                })
+                              }
+                            >
+                              {isForgetting
+                                ? t('memoryPage.memories.forgetDialog.forgetting')
+                                : t('memoryPage.memories.action.forget')}
+                            </SettingsButton>
+                          </>
+                        )}
                       </div>
                     </div>
                   )}
@@ -1208,6 +1257,18 @@ export function MemoryBrowserTab({
           </div>
         )}
       </SettingsCard>
+
+      {transientNotice.visible && (
+        <div className={css.transientNoticeFloat}>
+          <MemoryTransientNotice
+            notice={transientNotice}
+            dismissLabel={t('memoryPage.memories.dismissNotice')}
+            className={css.transientNoticePill}
+            data-testid="memory-notice-banner"
+            dismissTestId="memory-notice-dismiss"
+          />
+        </div>
+      )}
 
       {/* Raw Memory Files Inspector Drawer */}
       <MemoryFileInspectorDrawer

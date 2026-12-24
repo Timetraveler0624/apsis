@@ -99,7 +99,7 @@ export type WebProvidersLocaleKey =
   | 'fields.searxngCategories.hint'
 
 export const zh: Record<WebProvidersLocaleKey, string> = {
-  title: '联网搜索与原生检索路由',
+  title: '联网检索',
   subtitle: '统一管理 apsis-auto 防歧义智能路由、御三家与 OpenRouter 幕后原生联网（路线 A）以及博查 / Tavily / Brave / SearXNG 第三方引擎。',
   enableWebSearchLabel: '启用联网搜索能力（web_search）',
   enableWebSearchHint: '关闭此项仅隐藏搜索工具并保持 ctx.web 总线活跃，本地免费网页抓取（web_fetch）始终不受影响。',
@@ -115,7 +115,7 @@ export const zh: Record<WebProvidersLocaleKey, string> = {
   statusReady: '已就绪',
   statusUnconfigured: '未配置密钥/地址',
   statusDisabled: '已关闭',
-  thirdPartyCardTitle: '第三方搜索引擎密钥与地址',
+  thirdPartyCardTitle: '第三方搜索引擎',
   saveKeyButton: '安全保存密钥',
   clearKeyButton: '清除',
   testButton: '连通性测试',
@@ -198,7 +198,7 @@ export const zh: Record<WebProvidersLocaleKey, string> = {
 }
 
 export const en: Record<WebProvidersLocaleKey, string> = {
-  title: 'Web Search & Native Grounding Router',
+  title: 'Web Search',
   subtitle:
     'Manage apsis-auto routing, Route-A model-native grounding (Gemini, OpenAI, Claude API-key-only, OpenRouter :online), and third-party search engines (Bocha, Tavily, Brave, SearXNG).',
   enableWebSearchLabel: 'Enable web search tool (web_search)',
@@ -217,7 +217,7 @@ export const en: Record<WebProvidersLocaleKey, string> = {
   statusReady: 'Ready',
   statusUnconfigured: 'Not Configured',
   statusDisabled: 'Disabled',
-  thirdPartyCardTitle: 'Third-Party Search Credentials & Endpoints',
+  thirdPartyCardTitle: 'Third-Party Search Engines',
   saveKeyButton: 'Save Key',
   clearKeyButton: 'Clear',
   testButton: 'Test',

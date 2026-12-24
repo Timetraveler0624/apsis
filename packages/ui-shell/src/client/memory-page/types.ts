@@ -1,3 +1,5 @@
+import type { ShellTranslate } from '../i18n.js'
+import { formatCatalogGroupLabel, formatProviderDisplayName } from '../shared/provider-display.js'
 import type {
   ApsisAgentDefaultMode,
   ApsisAgentMemoryViewLike,
@@ -404,6 +406,9 @@ export function normalizePersonaStatus(
             ? (source.filePath ?? '')
             : (source?.relPath ?? 'SOUL.md'),
       charCount: typeof status.charCount === 'number' && Number.isFinite(status.charCount) ? status.charCount : 0,
+      ...(typeof status.contentSha256 === 'string' && status.contentSha256.trim()
+        ? { contentSha256: status.contentSha256.trim() }
+        : {}),
       ...(typeof status.warning === 'string' && status.warning.trim() ? { warning: status.warning } : {}),
       ...(typeof status.lastSyncedAt === 'string' && status.lastSyncedAt.trim()
         ? { lastSyncedAt: status.lastSyncedAt }
@@ -453,6 +458,79 @@ export interface MemoryPageModelCatalogGroup {
   readonly models: readonly { readonly id: string; readonly name: string }[]
 }
 
+export interface MemoryPageDefaultModelSelection {
+  readonly provider: string
+  readonly model: string
+}
+
+export interface FormatFollowGlobalDefaultModelLabelInput {
+  readonly defaultModel: MemoryPageDefaultModelSelection | null | undefined
+  readonly modelCatalogGroups: readonly MemoryPageModelCatalogGroup[]
+  readonly locale?: MemoryPageLocale
+  readonly t?: ShellTranslate
+}
+
+/**
+ * Formats the "Follow global default" `<option>` label for partner model pickers:
+ * - When the model catalog has 0 available models: concise `Follow global default`.
+ * - When `defaultModel` matches an available catalog entry: includes friendly provider + model name.
+ * - When `defaultModel` is configured but missing from available groups: honestly marks it as unavailable.
+ * - Otherwise falls back to concise `Follow global default`.
+ */
+export function formatFollowGlobalDefaultModelLabel(
+  input: FormatFollowGlobalDefaultModelLabelInput,
+): string {
+  const { defaultModel, modelCatalogGroups, locale = 'zh', t } = input
+  const fallback = t
+    ? t('agentProfile.field.primaryModelFollowDefault')
+    : locale === 'en'
+      ? 'Follow global default'
+      : '跟随全局默认'
+
+  const hasAvailableModel = modelCatalogGroups.some(group => group.models.length > 0)
+  if (!hasAvailableModel) {
+    return fallback
+  }
+
+  const providerId = typeof defaultModel?.provider === 'string' ? defaultModel.provider.trim() : ''
+  const modelId = typeof defaultModel?.model === 'string' ? defaultModel.model.trim() : ''
+  if (!providerId || !modelId) {
+    return fallback
+  }
+
+  const matchedGroup = modelCatalogGroups.find(group => group.id === providerId)
+  const matchedModel = matchedGroup?.models.find(entry => entry.id === modelId)
+
+  const providerDisplayName = matchedGroup
+    ? t
+      ? formatCatalogGroupLabel(matchedGroup, [], t, modelCatalogGroups)
+      : formatProviderDisplayName(matchedGroup.id, matchedGroup.name)
+    : t
+      ? formatCatalogGroupLabel({ id: providerId, name: providerId }, [], t, modelCatalogGroups)
+      : formatProviderDisplayName(providerId)
+
+  if (matchedModel) {
+    const modelDisplayName = matchedModel.name.trim() || matchedModel.id
+    return t
+      ? t('agentProfile.field.primaryModelFollowDefaultWithModel', {
+          provider: providerDisplayName,
+          model: modelDisplayName,
+        })
+      : locale === 'en'
+        ? `Follow global default (${providerDisplayName} · ${modelDisplayName})`
+        : `跟随全局默认（${providerDisplayName} · ${modelDisplayName}）`
+  }
+
+  return t
+    ? t('agentProfile.field.primaryModelFollowDefaultUnavailable', {
+        provider: providerDisplayName,
+        model: modelId,
+      })
+    : locale === 'en'
+      ? `Follow global default (${providerDisplayName} · ${modelId} · unavailable)`
+      : `跟随全局默认（${providerDisplayName} · ${modelId} · 未就绪）`
+}
+
 export interface MemoryPageAdapterState {
   readonly memoryAvailable: boolean
   readonly profilesAvailable: boolean
@@ -464,6 +542,7 @@ export interface MemoryPageAdapterState {
   readonly memoryEnabledWritable: boolean
   readonly autoDreamOnIdle: boolean
   readonly modelCatalogGroups: readonly MemoryPageModelCatalogGroup[]
+  readonly defaultModel: MemoryPageDefaultModelSelection | null
   readonly modelCatalogStatus: 'idle' | 'loading' | 'ready' | 'error'
   readonly modelCatalogError: string | null
   readonly profiles: readonly ApsisAgentProfileSummaryLike[]
@@ -572,7 +651,11 @@ export interface MemoryPageAgentProfileActions {
   uploadUserAvatar(
     input: ApsisUploadUserPersonaAvatarInputLike,
   ): Promise<ApsisUploadUserPersonaAvatarResultLike>
-  writeManagedPersona(agentId: string, content: string): Promise<ApsisPersonaReadResultLike>
+  writeManagedPersona(
+    agentId: string,
+    content: string,
+    options?: { readonly expectedBaseSha256?: string },
+  ): Promise<ApsisPersonaReadResultLike>
   linkExternalPersona(agentId: string, filePath: string): Promise<ApsisPersonaReadResultLike>
   unlinkExternalPersona(
     agentId: string,
@@ -618,6 +701,7 @@ export interface MockMemoryPageAdapterOptions {
   readonly localeObservable?: MemoryPageLocaleSource
   readonly nowMs?: number
   readonly dreamingStepDelayMs?: number
+  readonly defaultModel?: MemoryPageDefaultModelSelection | null
   readonly openTriggersSettings?: (agentId: string) => void
 }
 

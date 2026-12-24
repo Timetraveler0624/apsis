@@ -829,6 +829,7 @@ export interface ApsisPersonaStatusLike {
   readonly state: ApsisPersonaStatusState
   readonly targetFilePath: string
   readonly charCount: number
+  readonly contentSha256?: string
   readonly warning?: string
   readonly lastSyncedAt?: string
 }
@@ -1188,7 +1189,11 @@ export interface ApsisAgentProfileClientLike {
   uploadUserAvatar?(
     input: ApsisUploadUserPersonaAvatarInputLike,
   ): Promise<ApsisUploadUserPersonaAvatarResultLike>
-  writeManagedPersona?(agentId: string, content: string): Promise<ApsisPersonaReadResultLike>
+  writeManagedPersona?(
+    agentId: string,
+    content: string,
+    options?: { readonly expectedBaseSha256?: string },
+  ): Promise<ApsisPersonaReadResultLike>
   linkExternalPersona?(agentId: string, filePath: string): Promise<ApsisPersonaReadResultLike>
   unlinkExternalPersona?(
     agentId: string,

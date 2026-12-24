@@ -1746,4 +1746,105 @@ describe('createMockMemoryPageAdapter', () => {
 
     adapter.dispose()
   })
+
+  it('UX-7.9: live adapter captures modelCatalog().default and refreshes on all 5 remote.$on events with clean disposal', async () => {
+    vi.useFakeTimers()
+    try {
+      const listeners = new Map<string, Set<() => void>>()
+      const unsubCalls: string[] = []
+      let catalogCallCount = 0
+      const remote = {
+        $on(eventName: string, handler: () => void) {
+          let set = listeners.get(eventName)
+          if (!set) {
+            set = new Set()
+            listeners.set(eventName, set)
+          }
+          set.add(handler)
+          return () => {
+            set!.delete(handler)
+            unsubCalls.push(eventName)
+          }
+        },
+        session: {
+          modelCatalog: vi.fn(async () => {
+            catalogCallCount += 1
+            if (catalogCallCount === 1) {
+              return {
+                ok: true as const,
+                value: {
+                  default: { provider: 'openai', model: 'gpt-5-mini' },
+                  groups: [
+                    {
+                      id: 'openai',
+                      label: 'OpenAI',
+                      models: [{ id: 'gpt-5-mini', name: 'GPT-5 Mini' }],
+                    },
+                  ],
+                },
+              }
+            }
+            return {
+              ok: true as const,
+              value: {
+                default: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
+                groups: [
+                  {
+                    id: 'anthropic',
+                    label: 'Anthropic',
+                    models: [{ id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }],
+                  },
+                ],
+              },
+            }
+          }),
+        },
+      }
+
+      const adapter = createLiveMemoryPageAdapter({
+        get(name) {
+          if (name === 'remote') return remote
+          return undefined
+        },
+      })
+
+      await adapter.loadModelCatalog()
+      expect(adapter.state.getSnapshot().defaultModel).toEqual({
+        provider: 'openai',
+        model: 'gpt-5-mini',
+      })
+
+      const expectedEvents = [
+        'llm/adapters-updated',
+        'llm/models-updated',
+        'settings/document-updated',
+        'credentials/record-updated',
+        'credentials/reference-updated',
+      ]
+      for (const evt of expectedEvents) {
+        expect(listeners.get(evt)?.size).toBe(1)
+      }
+
+      // Emit all 5 remote.$on events -> each triggers debounced reload and updates defaultModel live
+      for (const evt of expectedEvents) {
+        const beforeCalls = remote.session.modelCatalog.mock.calls.length
+        for (const fn of listeners.get(evt) ?? []) fn()
+        await vi.advanceTimersByTimeAsync(200)
+        await Promise.resolve()
+        expect(remote.session.modelCatalog.mock.calls.length).toBeGreaterThan(beforeCalls)
+      }
+      expect(adapter.state.getSnapshot().defaultModel).toEqual({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+      })
+
+      adapter.dispose()
+      for (const evt of expectedEvents) {
+        expect(listeners.get(evt)?.size).toBe(0)
+      }
+      expect(unsubCalls).toEqual(expect.arrayContaining(expectedEvents))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

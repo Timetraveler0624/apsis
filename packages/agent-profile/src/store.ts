@@ -94,6 +94,11 @@ export const MAX_AVATAR_DECODED_BYTES = 300 * 1024
 
 /** Maximum number of managed `SOUL.md` snapshots retained per agent. */
 export const MAX_MANAGED_PERSONA_VERSIONS = 20
+/**
+ * UX-7.9: consecutive `manual_edit` SOUL.md writes within this window of the newest `manual_edit`
+ * snapshot reuse it as the rollback baseline (no redundant snapshot; protects the 20-entry cap).
+ */
+export const SOUL_MANUAL_EDIT_MERGE_WINDOW_MS = 180_000
 
 /** Maximum persona content size loaded into prompt/cache (matches upstream `agent-instructions` 64 KiB cap). */
 export const MAX_PERSONA_BYTES = 64 * 1024
@@ -498,6 +503,10 @@ function decodeBoundedUtf8(buf: Buffer, bytesRead: number, maxBytes: number): {
   }
   const content = buf.subarray(0, end).toString('utf8').replace(/^\uFEFF/, '')
   return { content, truncated }
+}
+
+function normalizeManagedPersonaForHash(raw: string): string {
+  return raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
 }
 
 function readBoundedUtf8Sync(
@@ -1154,11 +1163,22 @@ function directoryContainsSymlink(dirPath: string, maxDepth = 4): boolean {
   return false
 }
 
+interface StoredManagedPersonaVersionEntry extends ManagedPersonaVersionSummary {
+  /** SHA-256 of the normalized SOUL.md content written when opening/extending a manual_edit merge window. */
+  readonly mergedTargetSha256?: string
+}
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/
+
+function sha256Utf8Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
 interface StagedManagedPersonaVersion {
   readonly agentId: string
   readonly versionFilePath: string
-  readonly summary: ManagedPersonaVersionSummary
-  readonly existingEntries: readonly ManagedPersonaVersionSummary[]
+  readonly summary: StoredManagedPersonaVersionEntry
+  readonly existingEntries: readonly StoredManagedPersonaVersionEntry[]
 }
 
 interface PendingStaleAvatarEntry {
@@ -1235,6 +1255,11 @@ export class AgentProfileStore {
 
   // In-memory external persona cache & in-flight async refreshes (`A-P1-02`, `P3R2-P1-06`)
   private readonly externalMemoryCache = new Map<string, ExternalPersonaMemoryEntry>()
+  // Cached `(path, mtimeMs, size) -> contentSha256` for managed SOUL.md status reads (`R3-P2-07`)
+  private readonly managedShaCache = new Map<
+    string,
+    { readonly path: string; readonly mtimeMs: number; readonly size: number; readonly sha256: string }
+  >()
   private readonly inFlightExternalRefreshes = new Map<
     string,
     {
@@ -2316,6 +2341,17 @@ export class AgentProfileStore {
       this.bumpPersonaGeneration(agentId)
       this.externalMemoryCache.delete(agentId)
     }
+    // R3-P2-04: Any personaSource transition committed via updateProfile closes any open
+    // managed manual_edit merge window so subsequent managed writes snapshot cleanly.
+    const personaSourceChanged =
+      patch.personaSource !== undefined &&
+      (current.personaSource.kind !== updated.personaSource.kind ||
+        (current.personaSource.kind === 'external' &&
+          updated.personaSource.kind === 'external' &&
+          current.personaSource.filePath !== updated.personaSource.filePath))
+    if (personaSourceChanged) {
+      this.clearManualEditMergeWindowBestEffort(agentId)
+    }
 
     if (switchedToExternalPath !== null) {
       if (isUncNetworkPath(switchedToExternalPath)) {
@@ -2880,6 +2916,7 @@ export class AgentProfileStore {
       profiles: [...state.profiles, restored],
     })
     this.clearArchivedProfileSnapshotBestEffort(agentId)
+    this.clearManualEditMergeWindowBestEffort(agentId)
 
     if (personaSource.kind === 'external') {
       if (isUncNetworkPath(personaSource.filePath)) {
@@ -2896,7 +2933,11 @@ export class AgentProfileStore {
     }
   }
 
-  writeManagedPersona(rawAgentId: string, content: string): PersonaReadResult {
+  writeManagedPersona(
+    rawAgentId: string,
+    content: string,
+    options?: { readonly expectedBaseSha256?: string },
+  ): PersonaReadResult {
     this.assertWritable()
     const profile = this.requireProfile(rawAgentId)
     const normalized = content.replace(/\r\n/g, '\n')
@@ -2905,15 +2946,62 @@ export class AgentProfileStore {
     })
     const hadPrevSoul = soulInfo.exists
     const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulInfo.canonicalPath) : null
+    const prevNormalized =
+      prevSoulContent !== null ? normalizeManagedPersonaForHash(prevSoulContent) : null
+    const prevSha256 = sha256Utf8Hex(prevNormalized ?? '')
     const shouldSnapshotPrev =
       prevSoulContent !== null &&
       prevSoulContent.trim().length > 0 &&
-      prevSoulContent.replace(/\r\n/g, '\n') !== normalized
+      prevNormalized !== normalizeManagedPersonaForHash(normalized)
+    const nextSha256 = sha256Utf8Hex(normalizeManagedPersonaForHash(normalized))
+
+    // UX-7.9 (`R3-P1-06`, `R4-P2-03`): When `expectedBaseSha256` is explicitly provided (even `""`),
+    // validate format and enforce strict CAS against external switches and concurrent edits.
+    if (options?.expectedBaseSha256 !== undefined) {
+      const expected = options.expectedBaseSha256.trim().toLowerCase()
+      if (!SHA256_HEX_RE.test(expected)) {
+        throw new AgentProfileError(
+          'Invalid expectedBaseSha256: must be a 64-character SHA-256 hex digest.',
+          'APSIS_AGENT_BAD_REQUEST',
+          400,
+        )
+      }
+      if (profile.personaSource.kind !== 'managed') {
+        throw new AgentProfileError(
+          'Managed persona conflict: partner is currently linked to an external persona file.',
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+      if (prevSha256 !== expected) {
+        throw new AgentProfileError(
+          'Managed persona conflict: SOUL.md was modified concurrently.',
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+    }
+
+    // UX-7.9 (`P1-02`, `R2-P1-05`): `.soul-history/` stores the PRE-edit content. Consecutive
+    // same-source `manual_edit` writes within `SOUL_MANUAL_EDIT_MERGE_WINDOW_MS` reuse that
+    // window-start snapshot ONLY when the current SOUL.md content still matches the SHA-256
+    // written by the previous manual_edit in this burst.
+    const mergeIntoOpenWindow =
+      shouldSnapshotPrev &&
+      profile.personaSource.kind === 'managed' &&
+      prevNormalized !== null &&
+      this.hasOpenManualEditMergeWindow(profile.agentId, prevSha256)
 
     // Phase 1 (`P1-11`): Stage new snapshot file ONLY (do NOT mutate index.json or prune prior versions yet)
-    const staged = shouldSnapshotPrev
-      ? this.stageManagedPersonaVersion(profile.agentId, prevSoulContent, 'manual_edit')
-      : null
+    const staged =
+      shouldSnapshotPrev && !mergeIntoOpenWindow
+        ? this.stageManagedPersonaVersion(
+            profile.agentId,
+            prevSoulContent,
+            'manual_edit',
+            nextSha256,
+          )
+        : null
 
     // Phase 2: Write SOUL.md and commit profiles.json (if switching from external -> managed)
     this.ensureContainedAgentSubdir(profile.agentId)
@@ -2938,11 +3026,15 @@ export class AgentProfileStore {
     }
 
     // Phase 3: ONLY AFTER both SOUL.md and profiles.json succeed, commit index.json and prune >20 snapshots
-    this.commitStagedManagedPersonaVersion(staged)
+    if (staged) {
+      this.commitStagedManagedPersonaVersion(staged)
+    } else if (mergeIntoOpenWindow) {
+      this.updateOpenManualEditMergeTargetShaBestEffort(profile.agentId, nextSha256)
+    }
     if (profile.personaSource.kind !== 'managed') {
       this.clearExternalCacheFilesAndMemory(profile.agentId)
     }
-    return this.readPersonaPrompt(profile.agentId)
+    return this.readPersonaForEditor(profile.agentId)
   }
 
   linkExternalPersona(rawAgentId: string, externalFilePath: string): PersonaReadResult {
@@ -2957,6 +3049,8 @@ export class AgentProfileStore {
     this.updateProfile(profile.agentId, {
       personaSource: { kind: 'external', filePath: validPath },
     })
+    // R2-P1-08: Source transitions must close any open pre-link manual_edit merge window.
+    this.clearManualEditMergeWindowBestEffort(profile.agentId)
     return this.readPersonaPrompt(profile.agentId)
   }
 
@@ -3009,8 +3103,11 @@ export class AgentProfileStore {
 
     // Commit staged history & remove stale external cache ONLY after SOUL.md + registry commit succeed (`P1-11`, `P3R3-P1-03`)
     this.commitStagedManagedPersonaVersion(staged)
+    // R2-P1-08: Even when `copyCachedToManaged` is false (no `unlink_copy` snapshot staged),
+    // leaving external mode closes any prior manual_edit merge window so the next edit snapshots B.
+    this.clearManualEditMergeWindowBestEffort(profile.agentId)
     this.clearExternalCacheFilesAndMemory(profile.agentId)
-    return this.readPersonaPrompt(profile.agentId)
+    return this.readPersonaForEditor(profile.agentId)
   }
 
   // --- Local Avatar Upload, Static Read & Best-Effort Cleanup (Batch 5) ---
@@ -3248,7 +3345,7 @@ export class AgentProfileStore {
     }
   }
 
-  private readManagedPersonaVersionIndex(agentId: string): ManagedPersonaVersionSummary[] {
+  private readManagedPersonaVersionIndex(agentId: string): StoredManagedPersonaVersionEntry[] {
     const indexInfo = this.assertContainedAgentSubpath(agentId, ['.soul-history', 'index.json'], {
       expectLeafKind: 'file',
     })
@@ -3285,7 +3382,7 @@ export class AgentProfileStore {
       )
     }
 
-    const out: ManagedPersonaVersionSummary[] = []
+    const out: StoredManagedPersonaVersionEntry[] = []
     const seenIds = new Set<string>()
     for (let idx = 0; idx < parsed.length; idx += 1) {
       const raw = parsed[idx]
@@ -3325,6 +3422,10 @@ export class AgentProfileStore {
         )
       }
       seenIds.add(rec.versionId)
+      const mergedTargetSha256 =
+        typeof rec.mergedTargetSha256 === 'string' && SHA256_HEX_RE.test(rec.mergedTargetSha256)
+          ? rec.mergedTargetSha256
+          : undefined
       out.push({
         versionId: rec.versionId,
         agentId,
@@ -3332,15 +3433,77 @@ export class AgentProfileStore {
         reason: rec.reason,
         charCount: rec.charCount,
         preview: rec.preview,
+        ...(mergedTargetSha256 ? { mergedTargetSha256 } : {}),
       })
     }
     return out
+  }
+
+  /**
+   * UX-7.9 (`P1-02`): `true` ONLY when the newest `.soul-history` entry is a `manual_edit`
+   * snapshot created less than `SOUL_MANUAL_EDIT_MERGE_WINDOW_MS` ago, its snapshot file is still
+   * on disk, AND the current SOUL.md SHA-256 matches `head.mergedTargetSha256` from the last
+   * manual write in this burst. Out-of-band growth writes, disk edits, or partner restores break
+   * the fingerprint match and force a fresh snapshot.
+   */
+  private hasOpenManualEditMergeWindow(agentId: string, currentSoulSha256: string): boolean {
+    const head = this.readManagedPersonaVersionIndex(agentId)[0]
+    if (!head || head.reason !== 'manual_edit') return false
+    const age = Date.now() - head.createdAt
+    if (age < 0 || age >= SOUL_MANUAL_EDIT_MERGE_WINDOW_MS) return false
+    if (!head.mergedTargetSha256 || head.mergedTargetSha256 !== currentSoulSha256) return false
+    if (!SAFE_PERSONA_VERSION_ID_RE.test(head.versionId)) return false
+    const headFile = this.assertContainedAgentSubpath(
+      agentId,
+      ['.soul-history', `${head.versionId}.md`],
+      { expectLeafKind: 'file' },
+    )
+    return headFile.exists
+  }
+
+  private updateOpenManualEditMergeTargetShaBestEffort(
+    agentId: string,
+    nextTargetSha256: string,
+  ): void {
+    try {
+      const entries = this.readManagedPersonaVersionIndex(agentId)
+      const head = entries[0]
+      if (!head || head.reason !== 'manual_edit') return
+      const indexInfo = this.assertContainedAgentSubpath(agentId, ['.soul-history', 'index.json'], {
+        expectLeafKind: 'file',
+      })
+      const nextEntries: StoredManagedPersonaVersionEntry[] = [
+        { ...head, mergedTargetSha256: nextTargetSha256 },
+        ...entries.slice(1),
+      ]
+      writeJsonAtomicSync(indexInfo.canonicalPath, nextEntries, { mode: PRIVATE_FILE_MODE })
+    } catch {
+      // Best-effort: failing to update the fingerprint conservatively forces a fresh snapshot next time.
+    }
+  }
+
+  private clearManualEditMergeWindowBestEffort(agentId: string): void {
+    try {
+      const entries = this.readManagedPersonaVersionIndex(agentId)
+      const head = entries[0]
+      if (!head || !head.mergedTargetSha256) return
+      const indexInfo = this.assertContainedAgentSubpath(agentId, ['.soul-history', 'index.json'], {
+        expectLeafKind: 'file',
+      })
+      const { mergedTargetSha256: _cleared, ...restHead } = head
+      writeJsonAtomicSync(indexInfo.canonicalPath, [restHead, ...entries.slice(1)], {
+        mode: PRIVATE_FILE_MODE,
+      })
+    } catch {
+      // Best-effort
+    }
   }
 
   private stageManagedPersonaVersion(
     agentId: string,
     content: string,
     reason: ManagedPersonaVersionReason,
+    mergedTargetSha256?: string,
   ): StagedManagedPersonaVersion {
     // Validate existing index & directory containment BEFORE staging anything (`P1-02`, `P1-11`)
     const existingEntries = this.readManagedPersonaVersionIndex(agentId)
@@ -3362,13 +3525,14 @@ export class AgentProfileStore {
     const trimmed = content.trim()
     const collapsed = trimmed.replace(/\s+/g, ' ')
     const preview = collapsed.length > 120 ? `${collapsed.slice(0, 120)}…` : collapsed
-    const summary: ManagedPersonaVersionSummary = {
+    const summary: StoredManagedPersonaVersionEntry = {
       versionId,
       agentId,
       createdAt,
       reason,
       charCount: trimmed.length,
       preview,
+      ...(mergedTargetSha256 ? { mergedTargetSha256 } : {}),
     }
 
     writeUtf8AtomicSync(fileInfo.canonicalPath, content, { mode: PRIVATE_FILE_MODE })
@@ -3443,7 +3607,9 @@ export class AgentProfileStore {
 
   listManagedPersonaVersions(rawAgentId: string): readonly ManagedPersonaVersionSummary[] {
     const profile = this.requireProfile(rawAgentId)
-    return this.readManagedPersonaVersionIndex(profile.agentId)
+    return this.readManagedPersonaVersionIndex(profile.agentId).map(
+      ({ mergedTargetSha256: _internal, ...summary }) => summary,
+    )
   }
 
   getManagedPersonaVersion(rawAgentId: string, rawVersionId: string): ManagedPersonaVersionDetail {
@@ -3473,7 +3639,8 @@ export class AgentProfileStore {
     }
 
     const content = readUtf8SyncWithRetry(fileInfo.canonicalPath)
-    return { version, content }
+    const { mergedTargetSha256: _internal, ...publicVersion } = version
+    return { version: publicVersion, content }
   }
 
   rollbackManagedPersonaVersion(
@@ -3533,7 +3700,7 @@ export class AgentProfileStore {
 
     return {
       version,
-      persona: this.readPersonaPrompt(profile.agentId),
+      persona: this.readPersonaForEditor(profile.agentId),
     }
   }
 
@@ -3959,15 +4126,60 @@ export class AgentProfileStore {
     }
   }
 
-  private readManagedPersonaInternal(profile: AgentProfileRecord): PersonaReadResult {
+  private readManagedPersonaInternal(
+    profile: AgentProfileRecord,
+    options: { readonly unboundedForEditor?: boolean } = {},
+  ): PersonaReadResult {
     const soulPath = this.ensureManagedFileExists(profile.agentId)
     let content = ''
     let truncated = false
+    let contentSha256: string | undefined
     try {
-      const read = readBoundedUtf8Sync(soulPath, MAX_PERSONA_BYTES)
-      content = read.content
-      truncated = read.truncated
-    } catch {
+      const st = statSync(soulPath)
+      const cached = this.managedShaCache.get(profile.agentId)
+      const cacheHit =
+        cached !== undefined &&
+        cached.path === soulPath &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.size === st.size
+
+      if (options.unboundedForEditor) {
+        // R4-P2-02: Always hash the exact full text read for the editor using unified BOM/CRLF normalization.
+        const full = readUtf8SyncWithRetry(soulPath)
+        content = full
+        truncated = Buffer.byteLength(full, 'utf8') > MAX_PERSONA_BYTES
+        contentSha256 = sha256Utf8Hex(normalizeManagedPersonaForHash(full))
+      } else {
+        const read = readBoundedUtf8Sync(soulPath, MAX_PERSONA_BYTES)
+        content = read.content
+        truncated = read.truncated
+        if (cacheHit) {
+          contentSha256 = cached.sha256
+        } else if (!truncated) {
+          contentSha256 = sha256Utf8Hex(normalizeManagedPersonaForHash(content))
+        } else {
+          // Only read full file on cold/changed >64 KiB managed SOUL.md so steady-state snapshot reads stay bounded (`R3-P2-07`).
+          const full = readUtf8SyncWithRetry(soulPath)
+          contentSha256 = sha256Utf8Hex(normalizeManagedPersonaForHash(full))
+        }
+      }
+      if (contentSha256) {
+        this.managedShaCache.set(profile.agentId, {
+          path: soulPath,
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          sha256: contentSha256,
+        })
+      }
+    } catch (err) {
+      // R4-P1-02: Editor reads must NEVER silently degrade an unreadable SOUL.md into empty text without CAS!
+      if (options.unboundedForEditor) {
+        throw new AgentProfileError(
+          `Failed to read managed SOUL.md for editor: ${err instanceof Error ? err.message : String(err)}`,
+          'APSIS_AGENT_SERVICE_UNAVAILABLE',
+          503,
+        )
+      }
       content = ''
     }
     const trimmed = content.trim()
@@ -3975,6 +4187,7 @@ export class AgentProfileStore {
       state: trimmed.length > 0 ? 'ready' : 'empty',
       targetFilePath: soulPath,
       charCount: trimmed.length,
+      ...(contentSha256 ? { contentSha256 } : {}),
       ...(truncated
         ? { warning: `Managed SOUL.md exceeded 64 KiB cap and was truncated to 64 KiB.` }
         : {}),
@@ -3985,6 +4198,19 @@ export class AgentProfileStore {
       source: profile.personaSource,
       status,
     }
+  }
+
+  /**
+   * UX-7.9 (`P1-03`): Editor-facing read returns the FULL untruncated managed SOUL.md content
+   * so autosave never silently truncates documents > 64 KiB, while keeping the 64 KiB warning in
+   * `status.warning` and preserving the bounded 64 KiB cap in `readPersonaPrompt*` for LLM prompts.
+   */
+  readPersonaForEditor(rawAgentId?: string): PersonaReadResult {
+    const profile = this.requireProfile(rawAgentId ?? this.getActiveAgentId())
+    if (profile.personaSource.kind === 'managed') {
+      return this.readManagedPersonaInternal(profile, { unboundedForEditor: true })
+    }
+    return this.readPersonaForProfile(profile, { preferCache: false })
   }
 
   private readPersonaForProfile(

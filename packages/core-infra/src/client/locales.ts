@@ -65,7 +65,7 @@ export type CoreInfraLocaleKey =
   | 'compactionResetDefault'
 
 export const zh: Record<CoreInfraLocaleKey, string> = {
-  title: '后台任务与辅助模型',
+  title: '后台调度',
   subtitle: '管理忙时让路后台调度、辅助小任务模型槽位与后台 Token 用量账本。',
   groupModels: '辅助模型槽位',
   auxiliaryLabel: '辅助模型（整理 / 裁决 / 自动起标题）',
@@ -130,7 +130,7 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
 }
 
 export const en: Record<CoreInfraLocaleKey, string> = {
-  title: 'Background Tasks & Auxiliary Models',
+  title: 'Background Runtime',
   subtitle: 'Configure foreground-yielding scheduler, auxiliary model slots, and background token usage ledger.',
   groupModels: 'Auxiliary Model Slots',
   auxiliaryLabel: 'Auxiliary Model (Consolidation, Routing & Auto-Title)',

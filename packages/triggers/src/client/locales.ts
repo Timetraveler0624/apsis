@@ -17,13 +17,13 @@ export type TriggersLocaleKey =
   | 'fields.defaultFileDebounceMs.hint'
 
 export const zh: Record<TriggersLocaleKey, string> = {
-  title: '定时与触发引擎',
+  title: '自动化引擎',
   subtitle:
     '管理跨伙伴定时任务、自然浮动心跳、0 Token 脚本探针、本地文件监听、本机 Webhook 与可插拔多端触达策略。',
   globalPausedLabel: '全局暂停后台触发',
   maxConcurrencyLabel: '全局最大并发任务数',
   activeRulesTitle: '已配置触发规则',
-  noRulesNotice: '当前暂无触发规则，可在设置页「定时与触发」中从模板创建，或在对话中直接让助手帮你配置。',
+  noRulesNotice: '当前暂无触发规则，可在设置页「自动化」中从模板创建，或在对话中直接让助手帮你配置。',
   'fields.globalPaused': '全局暂停后台触发',
   'fields.globalPaused.hint': '一键暂停所有定时、心跳、探针、文件监听与 Webhook 触发规则（保留现有规则配置）。',
   'fields.maxConcurrency': '全局并发上限',
@@ -35,14 +35,14 @@ export const zh: Record<TriggersLocaleKey, string> = {
 }
 
 export const en: Record<TriggersLocaleKey, string> = {
-  title: 'Schedules & Triggers Engine',
+  title: 'Automation Engine',
   subtitle:
     'Manage multi-partner schedules, natural jitter heartbeats, 0-token script probes, local file watchers, loopback webhooks, and pluggable delivery channels.',
   globalPausedLabel: 'Pause All Background Triggers',
   maxConcurrencyLabel: 'Global Concurrency Cap',
   activeRulesTitle: 'Configured Trigger Rules',
   noRulesNotice:
-    'No trigger rules configured yet. Create one from templates in Settings -> Schedules & Triggers, or ask your assistant in chat.',
+    'No trigger rules configured yet. Create one from templates in Settings -> Automation, or ask your assistant in chat.',
   'fields.globalPaused': 'Pause All Background Triggers',
   'fields.globalPaused.hint':
     'Master switch to pause all schedule, heartbeat, probe, file-watch, and webhook rules without deleting them.',

@@ -129,7 +129,11 @@ export interface ApsisAgentProfileClientService {
     personaId: string | null,
   ): Promise<{ readonly activeUserPersonaId: string | null }>
   uploadUserAvatar(input: UploadUserPersonaAvatarInput): Promise<UploadUserPersonaAvatarResult>
-  writeManagedPersona(agentId: string, content: string): Promise<PersonaReadResult>
+  writeManagedPersona(
+    agentId: string,
+    content: string,
+    options?: { readonly expectedBaseSha256?: string },
+  ): Promise<PersonaReadResult>
   linkExternalPersona(agentId: string, filePath: string): Promise<PersonaReadResult>
   unlinkExternalPersona(agentId: string, copyCachedToManaged?: boolean): Promise<PersonaReadResult>
   refreshExternalPersona(agentId: string): Promise<PersonaReadResult>
@@ -502,8 +506,15 @@ export function apply(ctx: Context): () => void {
         personaId,
       }),
     uploadUserAvatar,
-    writeManagedPersona: (agentId, content) =>
-      invokeAction<PersonaReadResult>({ action: 'write_managed_persona', agentId, content }),
+    writeManagedPersona: (agentId, content, options) =>
+      invokeAction<PersonaReadResult>({
+        action: 'write_managed_persona',
+        agentId,
+        content,
+        ...(options?.expectedBaseSha256 !== undefined
+          ? { expectedBaseSha256: options.expectedBaseSha256 }
+          : {}),
+      }),
     linkExternalPersona: (agentId, filePath) =>
       invokeAction<PersonaReadResult>({ action: 'link_external_persona', agentId, filePath }),
     unlinkExternalPersona: (agentId, copyCachedToManaged) =>

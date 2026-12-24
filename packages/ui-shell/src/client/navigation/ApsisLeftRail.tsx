@@ -221,10 +221,10 @@ const LOUNGE_ICON = (
   </svg>
 )
 
-const MEMORY_ICON = (
+const PARTNER_ICON = (
   <svg viewBox="0 0 24 24" className={css.iconSvg} aria-hidden="true">
-    <path d="M5 6.5A2.5 2.5 0 0 1 7.5 4H19v15H7.5A2.5 2.5 0 0 0 5 21V6.5z" />
-    <path d="M5 17.5A2.5 2.5 0 0 1 7.5 15H19" />
+    <circle cx="12" cy="8.6" r="3.4" />
+    <path d="M5.5 19.5c.8-3.3 3.3-5.2 6.5-5.2s5.7 1.9 6.5 5.2" />
   </svg>
 )
 
@@ -1362,7 +1362,7 @@ export function ApsisLeftRail({
           onSelectMemory?.()
         }}
       >
-        {MEMORY_ICON}
+        {PARTNER_ICON}
       </button>
 
       <button

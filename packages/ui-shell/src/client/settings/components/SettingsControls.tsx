@@ -55,6 +55,7 @@ export function useTransientSavedNotice(options?: {
     readonly seq: number
   }>({ visible: false, label: null, seq: 0 })
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
   const prevResetKeyRef = useRef<string | undefined>(resetKey)
 
   const clearTimer = useCallback(() => {
@@ -66,16 +67,19 @@ export function useTransientSavedNotice(options?: {
 
   const clear = useCallback(() => {
     clearTimer()
+    if (!mountedRef.current) return
     setState(prev => (prev.visible || prev.label !== null ? { ...prev, visible: false, label: null } : prev))
   }, [clearTimer])
 
   const notifySaved = useCallback(
     (label?: string) => {
       clearTimer()
+      if (!mountedRef.current) return
       const normalized = typeof label === 'string' && label.trim().length > 0 ? label.trim() : null
       setState(prev => ({ visible: true, label: normalized, seq: prev.seq + 1 }))
       timerRef.current = setTimeout(() => {
         timerRef.current = null
+        if (!mountedRef.current) return
         setState(prev => (prev.visible ? { ...prev, visible: false } : prev))
       }, durationMs)
     },
@@ -89,7 +93,13 @@ export function useTransientSavedNotice(options?: {
     }
   }, [resetKey, clear])
 
-  useEffect(() => clearTimer, [clearTimer])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearTimer()
+    }
+  }, [clearTimer])
 
   return {
     visible: state.visible,
@@ -1332,7 +1342,7 @@ function hasBlockingPageOverlay(doc: Document | undefined): boolean {
 }
 
 /**
- * Closes a full-page Apsis overlay (`Settings`, `Partners & Memory`, `Lounge`) on `Escape`,
+ * Closes a full-page Apsis overlay (`Settings`, `Partners`, `Lounge`) on `Escape`,
  * while staying strictly passive inside inputs/editors, hotkey recorders, or open modals/drawers.
  */
 export function usePageEscapeToClose(onClose?: () => void): void {

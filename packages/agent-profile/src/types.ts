@@ -148,6 +148,8 @@ export interface PersonaStatusView {
   readonly charCount: number
   readonly warning?: string
   readonly lastSyncedAt?: string
+  /** SHA-256 of the normalized managed SOUL.md content on disk (used for same-source conflict detection). */
+  readonly contentSha256?: string
 }
 
 /** Read result returned by `readPersonaPrompt(agentId)`. */
@@ -518,6 +520,7 @@ export type AgentProfileClientActionRequest =
       readonly action: 'write_managed_persona'
       readonly agentId: string
       readonly content: string
+      readonly expectedBaseSha256?: string
     }
   | {
       readonly action: 'link_external_persona'

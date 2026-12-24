@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -16,11 +17,11 @@ import {
   type ShellTranslate,
 } from '../../i18n.js'
 import {
-  SettingsBadge,
   SettingsBanner,
   SettingsButton,
   SettingsEmptyState,
   SettingsInput,
+  useTransientSavedNotice,
 } from '../../settings/components/SettingsControls.js'
 import { normalizeHexColor } from '../avatar-utils.js'
 import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
@@ -171,6 +172,221 @@ export function memoryFileKindLabelKey(kind: ApsisMemoryFileKind): ApsisShellLoc
 }
 
 // ---------------------------------------------------------------------------
+// Raw memory file scope helpers (distinguish same-named files across partitions)
+// ---------------------------------------------------------------------------
+
+export type MemoryFileScope = 'agent' | 'shared' | 'other'
+
+export interface MemoryFileScopeInfo {
+  readonly scope: MemoryFileScope
+  /** Path relative to its own partition root (e.g. `CORE.md`, `items/facts_and_prefs.md`). */
+  readonly innerPath: string
+}
+
+export function resolveMemoryFileScope(relPath: string, agentId?: string): MemoryFileScopeInfo {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/u, '')
+  const agentPrefix = agentId ? `agents/${agentId}/` : ''
+  if (agentPrefix && normalized.startsWith(agentPrefix)) {
+    return { scope: 'agent', innerPath: normalized.slice(agentPrefix.length) }
+  }
+  if (normalized.startsWith('agents/')) {
+    const segments = normalized.split('/')
+    return { scope: 'agent', innerPath: segments.slice(2).join('/') || normalized }
+  }
+  if (normalized.startsWith('shared/')) {
+    return { scope: 'shared', innerPath: normalized.slice('shared/'.length) || normalized }
+  }
+  return { scope: 'other', innerPath: normalized }
+}
+
+export function memoryFileScopeLabelKey(scope: MemoryFileScope): ApsisShellLocaleKey {
+  switch (scope) {
+    case 'agent':
+      return 'memoryPage.memories.filesDrawer.scope.agent'
+    case 'shared':
+      return 'memoryPage.memories.filesDrawer.scope.shared'
+    case 'other':
+      return 'memoryPage.memories.filesDrawer.scope.other'
+  }
+}
+
+const MEMORY_FILE_SCOPE_ORDER: Readonly<Record<MemoryFileScope, number>> = {
+  agent: 0,
+  shared: 1,
+  other: 2,
+}
+
+// ---------------------------------------------------------------------------
+// Inline glyphs for memory action buttons (icon only; label text stays plain)
+// ---------------------------------------------------------------------------
+
+export function MemoryButtonGlyph({ kind }: { readonly kind: 'check' | 'close' }): ReactNode {
+  return (
+    <svg
+      className={css.buttonGlyph}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-apsis-memory-glyph={kind}
+    >
+      {kind === 'check' ? <path d="M3.5 8.5L6.5 11.5L12.5 5" /> : <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />}
+    </svg>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Transient fade-out notice (success / info). Warn & danger stay persistent banners.
+// ---------------------------------------------------------------------------
+
+export const MEMORY_TRANSIENT_NOTICE_MS = 3500
+/** Mirrors `--apsis-dur-base`: the pill starts fading this long before it unmounts. */
+const MEMORY_TRANSIENT_NOTICE_FADE_MS = 240
+
+export type MemoryTransientNoticeTone = 'success' | 'info'
+
+export interface MemoryTransientNoticeHandle {
+  readonly visible: boolean
+  readonly leaving: boolean
+  readonly message: string | null
+  readonly tone: MemoryTransientNoticeTone
+  readonly seq: number
+  readonly notify: (message: string, tone?: MemoryTransientNoticeTone) => void
+  readonly clear: () => void
+}
+
+/**
+ * Thin wrapper over the shared settings `useTransientSavedNotice` timer: adds a tone and a
+ * "leaving" phase so the pill can fade out before it unmounts.
+ */
+export function useMemoryTransientNotice(options?: {
+  readonly durationMs?: number
+  readonly resetKey?: string
+}): MemoryTransientNoticeHandle {
+  const durationMs = options?.durationMs ?? MEMORY_TRANSIENT_NOTICE_MS
+  const { visible, label, seq, notifySaved, clear } = useTransientSavedNotice({
+    durationMs,
+    resetKey: options?.resetKey,
+  })
+  const [tone, setTone] = useState<MemoryTransientNoticeTone>('success')
+  const [leavingSeq, setLeavingSeq] = useState<number | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!visible) return
+    const timer = setTimeout(() => {
+      if (!mountedRef.current) return
+      setLeavingSeq(seq)
+    }, Math.max(0, durationMs - MEMORY_TRANSIENT_NOTICE_FADE_MS))
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [visible, seq, durationMs])
+
+  const notify = useCallback(
+    (message: string, nextTone: MemoryTransientNoticeTone = 'success') => {
+      if (!mountedRef.current) return
+      setTone(nextTone)
+      notifySaved(message)
+    },
+    [notifySaved],
+  )
+
+  return {
+    visible,
+    leaving: visible && leavingSeq === seq,
+    message: label,
+    tone,
+    seq,
+    notify,
+    clear,
+  }
+}
+
+export interface MemoryTransientNoticeProps {
+  readonly notice: MemoryTransientNoticeHandle
+  readonly dismissLabel: string
+  readonly className?: string
+  readonly 'data-testid'?: string
+  readonly dismissTestId?: string
+}
+
+export function MemoryTransientNotice({
+  notice,
+  dismissLabel,
+  className,
+  'data-testid': testId,
+  dismissTestId,
+}: MemoryTransientNoticeProps): ReactNode {
+  if (!notice.visible || !notice.message) return null
+  return (
+    <div
+      key={notice.seq}
+      role="status"
+      aria-live="polite"
+      data-testid={testId}
+      data-apsis-memory-transient=""
+      data-tone={notice.tone}
+      data-leaving={notice.leaving ? 'true' : undefined}
+      className={cx(
+        css.transientNotice,
+        notice.tone === 'success' && css.transientNoticeSuccess,
+        notice.leaving && css.transientNoticeLeaving,
+        className,
+      )}
+    >
+      {notice.tone === 'success' ? (
+        <svg
+          className={css.transientNoticeIcon}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.9"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M3.5 8.5L6.5 11.5L12.5 5" />
+        </svg>
+      ) : (
+        <span className={css.transientNoticeDot} aria-hidden="true" />
+      )}
+      <span className={css.transientNoticeText}>{notice.message}</span>
+      <button
+        type="button"
+        className={css.transientNoticeDismiss}
+        aria-label={dismissLabel}
+        title={dismissLabel}
+        data-testid={dismissTestId}
+        onClick={notice.clear}
+      >
+        <svg
+          className={css.transientNoticeDismissIcon}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          aria-hidden="true"
+        >
+          <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+        </svg>
+      </button>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // AgentAvatarBadge
 // ---------------------------------------------------------------------------
 
@@ -279,6 +495,8 @@ export interface MemoryInspectorDrawerProps {
   readonly subtitle?: string
   readonly closeLabel: string
   readonly onClose: () => void
+  /** Quiet, non-interactive status text beside the close button (e.g. 「只读」). */
+  readonly statusLabel?: string
   readonly headerActions?: ReactNode
   readonly children: ReactNode
   readonly className?: string
@@ -291,6 +509,7 @@ export function MemoryInspectorDrawer({
   subtitle,
   closeLabel,
   onClose,
+  statusLabel,
   headerActions,
   children,
   className,
@@ -336,6 +555,7 @@ export function MemoryInspectorDrawer({
         aria-describedby={subtitle ? subtitleId : undefined}
         tabIndex={-1}
         className={cx(css.drawerPanel, className)}
+        data-apsis-memory-drawer=""
         data-testid={testId}
       >
         <header className={css.drawerHeader}>
@@ -350,15 +570,46 @@ export function MemoryInspectorDrawer({
             )}
           </div>
           <div className={css.drawerHeaderActions}>
+            {statusLabel && (
+              <span className={css.drawerStatus} data-testid="memory-drawer-status">
+                <svg
+                  className={css.drawerStatusIcon}
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="3.5" y="7" width="9" height="6.5" rx="1.5" />
+                  <path d="M5.5 7V5.25a2.5 2.5 0 0 1 5 0V7" />
+                </svg>
+                <span>{statusLabel}</span>
+              </span>
+            )}
             {headerActions}
-            <SettingsButton
-              size="sm"
-              variant="ghost"
-              ariaLabel={closeLabel}
+            <button
+              type="button"
+              className={css.drawerCloseBtn}
+              aria-label={closeLabel}
+              title={closeLabel}
+              data-testid="memory-drawer-close"
               onClick={onClose}
             >
-              {closeLabel}
-            </SettingsButton>
+              <svg
+                className={css.drawerCloseIcon}
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M4 4l8 8M12 4l-8 8" />
+              </svg>
+            </button>
           </div>
         </header>
         <div className={css.drawerBody}>{children}</div>
@@ -629,6 +880,8 @@ export function MemoryConfirmBar({
 export interface MemoryFileInspectorDrawerProps {
   readonly adapter: ApsisMemoryPageAdapter
   readonly agentId?: string
+  /** Optional explicit scope filter (`'shared'` hides partner-private files so Shared Memory never opens default agent CORE.md). */
+  readonly scope?: 'agent' | 'shared'
   readonly open: boolean
   readonly initialRelPath?: string | null
   readonly singleFileOnly?: boolean
@@ -640,6 +893,7 @@ export interface MemoryFileInspectorDrawerProps {
 export function MemoryFileInspectorDrawer({
   adapter,
   agentId,
+  scope,
   open,
   initialRelPath = null,
   singleFileOnly = false,
@@ -676,12 +930,22 @@ export function MemoryFileInspectorDrawer({
       .listFiles(agentId)
       .then(result => {
         if (reqId !== listReqRef.current) return
-        const nextFiles = result.files.filter(f => f.exists)
+        const existingFiles = result.files.filter(f => f.exists)
+        const nextFiles =
+          scope === 'shared'
+            ? existingFiles.filter(f => resolveMemoryFileScope(f.relPath, agentId).scope === 'shared')
+            : existingFiles
         setFiles(nextFiles)
         setFilesLoading(false)
         setSelectedRelPath(prev => {
-          if (initialRelPath) return initialRelPath
+          if (initialRelPath && (scope !== 'shared' || nextFiles.some(f => f.relPath === initialRelPath))) {
+            return initialRelPath
+          }
           if (prev && nextFiles.some(f => f.relPath === prev)) return prev
+          if (scope === 'shared') {
+            const sharedEntry = nextFiles.find(f => f.kind === 'shared')
+            return sharedEntry?.relPath ?? nextFiles[0]?.relPath ?? null
+          }
           const core = nextFiles.find(f => f.kind === 'core')
           return core?.relPath ?? nextFiles[0]?.relPath ?? null
         })
@@ -692,7 +956,7 @@ export function MemoryFileInspectorDrawer({
         setFilesError(formatErrorMessage(err))
         setFilesLoading(false)
       })
-  }, [adapter, agentId, open, initialRelPath, singleFileOnly])
+  }, [adapter, agentId, scope, open, initialRelPath, singleFileOnly])
 
   // Sync explicit initialRelPath when drawer re-opens on another file
   useEffect(() => {
@@ -728,20 +992,37 @@ export function MemoryFileInspectorDrawer({
       })
   }, [adapter, agentId, open, selectedRelPath])
 
-  const formatDisplayRelPath = (relPath: string): string => {
-    const agentPrefix = agentId ? `agents/${agentId}/` : ''
-    return agentPrefix && relPath.startsWith(agentPrefix)
-      ? relPath.slice(agentPrefix.length)
-      : relPath
+  const formatScopedName = (relPath: string): { readonly scopeLabel: string; readonly innerPath: string } => {
+    const info = resolveMemoryFileScope(relPath, agentId)
+    return { scopeLabel: t(memoryFileScopeLabelKey(info.scope)), innerPath: info.innerPath }
   }
+
+  const orderedFiles = useMemo(
+    () =>
+      files
+        .map((entry, index) => ({
+          entry,
+          index,
+          order: MEMORY_FILE_SCOPE_ORDER[resolveMemoryFileScope(entry.relPath, agentId).scope],
+        }))
+        .sort((a, b) => a.order - b.order || a.index - b.index)
+        .map(row => row.entry),
+    [files, agentId],
+  )
+
+  const selectedScoped = selectedRelPath ? formatScopedName(selectedRelPath) : null
 
   const previewNode = (
     <div className={css.filePreviewPane}>
-      {selectedRelPath ? (
+      {selectedRelPath && selectedScoped ? (
         <>
           <div className={css.filePreviewMeta}>
             <span className={css.filePreviewPath} title={selectedRelPath}>
-              {formatDisplayRelPath(selectedRelPath)}
+              <span className={css.fileScopeLabel}>{selectedScoped.scopeLabel}</span>
+              <span className={css.fileScopeSep} aria-hidden="true">
+                ·
+              </span>
+              <span className={css.fileScopePath}>{selectedScoped.innerPath}</span>
             </span>
             {fileData && (
               <span>
@@ -778,9 +1059,7 @@ export function MemoryFileInspectorDrawer({
       closeLabel={t('memoryPage.common.close')}
       onClose={onClose}
       className={!singleFileOnly ? css.drawerPanelWide : undefined}
-      headerActions={
-        <SettingsBadge tone="neutral">{t('memoryPage.common.readOnly')}</SettingsBadge>
-      }
+      statusLabel={t('memoryPage.common.readOnly')}
       data-testid={testId ?? 'memory-files-drawer'}
     >
       {filesError && <SettingsBanner tone="danger">{filesError}</SettingsBanner>}
@@ -794,9 +1073,9 @@ export function MemoryFileInspectorDrawer({
       ) : (
         <div className={css.fileInspectorSplit}>
           <div className={css.fileListPane} role="listbox" aria-label={t('memoryPage.memories.filesDrawer.title')}>
-            {files.map(entry => {
+            {orderedFiles.map(entry => {
               const active = entry.relPath === selectedRelPath
-              const displayPath = formatDisplayRelPath(entry.relPath)
+              const scoped = formatScopedName(entry.relPath)
               return (
                 <button
                   key={entry.relPath}
@@ -808,8 +1087,12 @@ export function MemoryFileInspectorDrawer({
                   onClick={() => setSelectedRelPath(entry.relPath)}
                 >
                   <span className={css.fileListKind}>{t(memoryFileKindLabelKey(entry.kind))}</span>
-                  <span className={css.fileListPath} title={entry.relPath}>
-                    {displayPath}
+                  <span className={css.fileListPath} data-apsis-memory-file-scope={resolveMemoryFileScope(entry.relPath, agentId).scope}>
+                    <span className={css.fileScopeLabel}>{scoped.scopeLabel}</span>
+                    <span className={css.fileScopeSep} aria-hidden="true">
+                      ·
+                    </span>
+                    <span className={css.fileScopePath}>{scoped.innerPath}</span>
                   </span>
                 </button>
               )

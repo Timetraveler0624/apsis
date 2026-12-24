@@ -4117,8 +4117,8 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
     }
 
     // Spot-check key global renames
-    expect(APSIS_SHELL_ZH['rail.memory']).toBe('伙伴与记忆')
-    expect(APSIS_SHELL_EN['rail.memory']).toBe('Partners & Memory')
+    expect(APSIS_SHELL_ZH['rail.memory']).toBe('伙伴')
+    expect(APSIS_SHELL_EN['rail.memory']).toBe('Partners')
     expect(APSIS_SHELL_ZH['memoryPage.tab.profile']).toBe('档案')
     expect(APSIS_SHELL_EN['memoryPage.tab.profile']).toBe('Profile')
     expect(APSIS_SHELL_ZH['memoryPage.tab.settings']).toBe('设定')

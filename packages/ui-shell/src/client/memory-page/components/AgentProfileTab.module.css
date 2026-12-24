@@ -11,6 +11,36 @@
     display: none;
   }
 
+  .transientNoticeFloat {
+    position: fixed;
+    right: var(--apsis-space-5);
+    bottom: var(--apsis-space-5);
+    z-index: var(--apsis-z-drawer);
+    max-width: min(var(--apsis-dialog-max-w), calc(100vw - var(--apsis-space-6)));
+    pointer-events: none;
+  }
+
+  .savedNotice {
+    pointer-events: auto;
+    padding: var(--apsis-space-1) var(--apsis-space-2) var(--apsis-space-1) var(--apsis-space-3);
+    background: color-mix(in srgb, var(--apsis-surface-2) 88%, transparent);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-shadow-float);
+  }
+
+  .savedNotice[data-tone='success'] {
+    box-shadow: var(--apsis-success-ring), var(--apsis-shadow-float);
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .savedNotice {
+      background: var(--apsis-surface-2);
+    }
+  }
+
   /* ── Compact Top Row: Avatar + Name + Set Default ── */
   .topRow {
     display: flex;
@@ -37,7 +67,6 @@
     border-radius: var(--apsis-radius-full);
     display: grid;
     place-items: center;
-    overflow: hidden;
     flex: none;
     background: var(--apsis-fill-3);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
@@ -51,8 +80,16 @@
     transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .avatarBtn:hover:not(:disabled) {
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+  .avatarBtn:hover:not(:disabled),
+  .avatarBtn[aria-expanded='true']:not(:disabled) {
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3),
+      0 0 0 var(--apsis-focus-ring-offset)
+        color-mix(
+          in srgb,
+          var(--apsis-char-accent, var(--apsis-focus-ring)) 24%,
+          transparent
+        );
   }
 
   .avatarBtn:focus-visible {
@@ -75,6 +112,15 @@
       color-mix(in srgb, var(--apsis-char-accent, var(--apsis-agent-accent-2)) 42%, var(--apsis-line-2));
   }
 
+  .avatarMedia {
+    width: 100%;
+    height: 100%;
+    border-radius: var(--apsis-radius-full);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+  }
+
   .avatarImg {
     width: 100%;
     height: 100%;
@@ -85,6 +131,43 @@
   .avatarGlyph {
     line-height: 1;
     letter-spacing: var(--apsis-tracking-meta);
+  }
+
+  .avatarEditBadge {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: var(--apsis-swatch-chip-size);
+    height: var(--apsis-swatch-chip-size);
+    border-radius: var(--apsis-radius-full);
+    display: grid;
+    place-items: center;
+    background: var(--apsis-surface-3);
+    color: var(--apsis-text-dim);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      0 0 0 var(--apsis-line-width) var(--apsis-canvas);
+    pointer-events: none;
+    opacity: 0;
+    transform: scale(0.92);
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .avatarBtn:hover:not(:disabled) .avatarEditBadge,
+  .avatarBtn:focus-visible:not(:disabled) .avatarEditBadge,
+  .avatarBtn[aria-expanded='true']:not(:disabled) .avatarEditBadge {
+    opacity: 1;
+    transform: scale(1);
+    color: var(--apsis-text-strong);
+  }
+
+  .avatarEditIcon {
+    width: 62%;
+    height: 62%;
+    display: block;
   }
 
   .nameInputWrap {
@@ -720,13 +803,8 @@
     .swatchBtn,
     .textarea,
     .personaEditor,
-    .avatarAnchor {
-    position: relative;
-    flex: none;
-    display: inline-flex;
-  }
-
-  .avatarBtn {
+    .avatarBtn,
+    .avatarEditBadge {
       transition: none;
     }
   }

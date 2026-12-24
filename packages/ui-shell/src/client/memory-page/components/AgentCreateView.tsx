@@ -23,6 +23,7 @@ import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
 import { AvatarPickerPopover } from '../../shared/AvatarPickerPopover.js'
 import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
 import { canPickLocalFile, pickLocalFile } from '../../shared/local-path-picker.js'
+import { formatCatalogGroupLabel } from '../../shared/provider-display.js'
 import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
@@ -34,6 +35,7 @@ import {
   type PreparedAvatarPayload,
 } from '../avatar-utils.js'
 import {
+  formatFollowGlobalDefaultModelLabel,
   isValidAgentSlug,
   type ApsisCreateAgentProfileInputLike,
   type ApsisMemoryPageAdapter,
@@ -125,6 +127,11 @@ export function AgentCreateView({
     adapter.state.subscribe,
     adapter.state.getSnapshot,
     adapter.state.getSnapshot,
+  )
+  const locale = useSyncExternalStore(
+    adapter.locale.subscribe,
+    adapter.locale.getSnapshot,
+    adapter.locale.getSnapshot,
   )
 
   const [displayName, setDisplayName] = useState('')
@@ -658,9 +665,41 @@ export function AgentCreateView({
                 data-testid="agent-create-primary-model"
                 onChange={e => setPrimaryModelKey(e.target.value)}
               >
-                <option value="">{t('agentProfile.field.primaryModelFollowDefault')}</option>
+                <option value="">
+                  {formatFollowGlobalDefaultModelLabel({
+                    defaultModel: state.defaultModel,
+                    modelCatalogGroups: state.modelCatalogGroups,
+                    locale,
+                    t,
+                  })}
+                </option>
+                {primaryModelKey &&
+                  !state.modelCatalogGroups.some(group =>
+                    group.models.some(
+                      model => `${group.id}${MODEL_VALUE_SEPARATOR}${model.id}` === primaryModelKey,
+                    ),
+                  ) && (() => {
+                    const sepIdx = primaryModelKey.indexOf(MODEL_VALUE_SEPARATOR)
+                    const missingProvider = sepIdx > 0 ? primaryModelKey.slice(0, sepIdx) : ''
+                    const missingModel =
+                      sepIdx > 0
+                        ? primaryModelKey.slice(sepIdx + MODEL_VALUE_SEPARATOR.length)
+                        : primaryModelKey
+                    const label = missingProvider
+                      ? `${missingProvider} · ${missingModel}`
+                      : missingModel
+                    const suffix = locale === 'zh' ? '（当前不可用）' : ' (unavailable)'
+                    return (
+                      <option value={primaryModelKey} data-testid="agent-create-missing-model-option">
+                        {`${label}${suffix}`}
+                      </option>
+                    )
+                  })()}
                 {state.modelCatalogGroups.map(group => (
-                  <optgroup key={group.id} label={group.name}>
+                  <optgroup
+                    key={group.id}
+                    label={formatCatalogGroupLabel(group, [], t, state.modelCatalogGroups)}
+                  >
                     {group.models.map(model => {
                       const value = `${group.id}${MODEL_VALUE_SEPARATOR}${model.id}`
                       return (

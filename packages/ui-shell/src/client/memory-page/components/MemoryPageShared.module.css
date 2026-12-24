@@ -110,38 +110,67 @@
     font-size: var(--apsis-type-xs);
   }
 
-  /* ── Frosted Right-Aligned Inspector Drawer ── */
+  /* ── Crystal Glass Right-Aligned Inspector Drawer ── */
   .drawerBackdrop {
     position: fixed;
     inset: 0;
     z-index: var(--apsis-z-drawer);
     display: flex;
     justify-content: flex-end;
-    background: var(--apsis-dialog-backdrop);
+    background: color-mix(in srgb, var(--apsis-dialog-backdrop) 52%, transparent);
     box-sizing: border-box;
   }
 
   .drawerPanel {
     position: relative;
+    isolation: isolate;
     display: flex;
     flex-direction: column;
     width: min(var(--apsis-memory-drawer-w), 92vw);
     max-width: 100%;
     height: 100%;
-    background: var(--apsis-surface-2);
-    border-left: var(--apsis-line-width) solid var(--apsis-line-2);
-    box-shadow: var(--apsis-shadow-float);
+    background: color-mix(in srgb, var(--apsis-surface-2) 88%, transparent);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow: var(--apsis-glass-elevation);
     color: var(--apsis-text);
     font-family: var(--apsis-font-sans);
     box-sizing: border-box;
     outline: none;
   }
 
+  .drawerPanel::before,
+  .drawerPanel::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .drawerPanel::before {
+    z-index: -1;
+    background: var(--apsis-glass-sheen);
+  }
+
+  .drawerPanel::after {
+    padding: 0 0 0 var(--apsis-line-width);
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
   .drawerPanelWide {
     width: min(var(--apsis-memory-file-drawer-w), 92vw);
   }
 
-  @supports not (backdrop-filter: blur(1px)) {
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
     .drawerPanel {
       background: var(--apsis-surface-2);
     }
@@ -185,7 +214,67 @@
   .drawerHeaderActions {
     display: flex;
     align-items: center;
-    gap: var(--apsis-space-2);
+    gap: var(--apsis-space-3);
+    flex: none;
+  }
+
+  /* Quiet read-only status: plain muted text + lock glyph, no button chrome */
+  .drawerStatus {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    letter-spacing: var(--apsis-tracking-meta);
+    color: var(--apsis-text-muted);
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .drawerStatusIcon {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    flex: none;
+  }
+
+  /* Clearly bounded icon close button */
+  .drawerCloseBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-icon-btn);
+    height: var(--apsis-icon-btn);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .drawerCloseBtn:hover {
+    background: var(--apsis-fill-3);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .drawerCloseBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .drawerCloseIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
     flex: none;
   }
 
@@ -431,15 +520,38 @@
   }
 
   .fileListPath {
-    font-family: var(--apsis-font-mono);
+    display: flex;
+    align-items: baseline;
+    gap: var(--apsis-space-1);
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
     white-space: nowrap;
     overflow: hidden;
-    text-overflow: ellipsis;
     min-width: 0;
     max-width: 100%;
+  }
+
+  .fileScopeLabel {
+    flex: none;
+    font-family: var(--apsis-font-sans);
+    color: var(--apsis-text-dim);
+  }
+
+  .fileListBtnActive .fileScopeLabel {
+    color: var(--apsis-warm);
+  }
+
+  .fileScopeSep {
+    flex: none;
+    color: var(--apsis-text-faint);
+  }
+
+  .fileScopePath {
+    min-width: 0;
+    font-family: var(--apsis-font-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .filePreviewPane {
@@ -462,11 +574,21 @@
   }
 
   .filePreviewPath {
-    font-family: var(--apsis-font-mono);
+    display: inline-flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--apsis-space-1);
     color: var(--apsis-text-dim);
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+
+  .filePreviewPath .fileScopePath {
+    overflow: visible;
     overflow-wrap: anywhere;
   }
 
+  /* Light glass well (no dead dark slab on the crystal drawer) */
   .filePreviewCode {
     margin: 0;
     flex: 1 1 auto;
@@ -474,8 +596,8 @@
     overflow: auto;
     padding: var(--apsis-code-block-pad);
     border-radius: var(--apsis-code-block-radius);
-    background: var(--apsis-code-block-fill);
-    box-shadow: var(--apsis-code-block-ring);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
     color: var(--apsis-text);
     font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
@@ -498,6 +620,124 @@
       padding-bottom: var(--apsis-space-2);
       border-right: 0;
       border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    }
+  }
+
+  /* ── Inline action glyphs (✓ save / × cancel) ── */
+  .buttonGlyph {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    flex: none;
+  }
+
+  /* ── Transient fade-out notice pill (success / info) ── */
+  .transientNotice {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    max-width: 100%;
+    min-width: 0;
+    padding: 0 calc(var(--apsis-space-1) / 2) 0 var(--apsis-space-2);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    opacity: 1;
+    transform: translateY(0);
+    animation: memoryTransientNoticeIn var(--apsis-dur-base) var(--apsis-ease-out) backwards;
+    transition:
+      opacity var(--apsis-dur-base) var(--apsis-ease-out),
+      transform var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .transientNoticeSuccess {
+    box-shadow: var(--apsis-success-ring);
+    color: var(--apsis-success);
+  }
+
+  .transientNoticeLeaving {
+    opacity: 0;
+    transform: translateY(calc(var(--apsis-space-1) * -1));
+  }
+
+  .transientNoticeIcon {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    flex: none;
+  }
+
+  .transientNoticeDot {
+    width: var(--apsis-space-1);
+    height: var(--apsis-space-1);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
+  .transientNoticeText {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .transientNoticeDismiss {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-space-4);
+    height: var(--apsis-space-4);
+    border-radius: var(--apsis-radius-full);
+    background: transparent;
+    color: inherit;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    opacity: var(--apsis-memory-invalid-opacity);
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .transientNoticeDismiss:hover {
+    background: var(--apsis-hover);
+    opacity: 1;
+  }
+
+  .transientNoticeDismiss:focus-visible {
+    opacity: 1;
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .transientNoticeDismissIcon {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+  }
+
+  @keyframes memoryTransientNoticeIn {
+    from {
+      opacity: 0;
+      transform: translateY(calc(var(--apsis-space-1) * -1));
+    }
+
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .transientNotice {
+      animation: none;
+      transition: none;
     }
   }
 }

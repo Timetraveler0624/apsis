@@ -17,6 +17,7 @@ import {
   usePageEscapeToClose,
 } from '../../settings/components/SettingsControls.js'
 import { DEFAULT_AGENT_ACCENT_HEX, normalizeHexColor } from '../avatar-utils.js'
+import { getAutosaveCoordinator } from '../autosave-coordinator.js'
 import {
   MEMORY_PAGE_TABS,
   resolveMemoryPageDeepLink,
@@ -160,7 +161,7 @@ export function ApsisMemoryPage({
   const activeViewDirtyRef = useRef(false)
   activeViewDirtyRef.current = activeViewDirty
   const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(null)
-  const detailPaneRef = useRef<HTMLElement | null>(null)
+  const detailPaneRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     if (!pendingAvatarWarning) return
@@ -202,6 +203,19 @@ export function ApsisMemoryPage({
   )
 
   // Keep selected agent valid if the roster changes (e.g. deleted from another window or refresh)
+  // and prune autosave coordinator slots for deleted or recreated (`createdAt` changed) partners & personas (`R4-P1-07`).
+  useEffect(() => {
+    if (state.agentsSnapshot !== null) {
+      const coord = getAutosaveCoordinator(adapter)
+      coord.pruneRemovedAgents(
+        new Map(state.profiles.map(profile => [profile.agentId, profile.createdAt ?? null])),
+      )
+      coord.pruneRemovedPersonas(
+        new Map(state.userPersonas.map(persona => [persona.personaId, persona.createdAt ?? null])),
+      )
+    }
+  }, [adapter, state.agentsSnapshot, state.profiles, state.userPersonas])
+
   useEffect(() => {
     if (selection.kind !== 'agent') return
     if (state.profiles.length === 0) return
@@ -613,7 +627,7 @@ export function ApsisMemoryPage({
       </aside>
 
       {/* Right Detail Pane */}
-      <main ref={detailPaneRef} className={css.detailPane}>
+      <div ref={detailPaneRef} className={css.detailPane}>
         <div className={cx(css.detailInner, onClose && css.detailInnerWithClose)}>
           {toggleError && (
             <SettingsBanner tone="danger" data-testid="memory-page-toggle-error">
@@ -765,13 +779,12 @@ export function ApsisMemoryPage({
                         </SettingsBanner>
                       )}
                     <AgentProfileTab
-                      key={`${selection.agentId}:profile`}
+                      key={`${selection.agentId}:${selectedProfile?.createdAt ?? ''}:profile`}
                       adapter={adapter}
                       agentId={selection.agentId}
                       t={t}
                       onRequestDeletePartner={onRequestDeletePartner}
                       onAgentDeleted={handleAgentDeleted}
-                      onDirtyChange={setActiveViewDirty}
                     />
                   </>
                 )}
@@ -811,7 +824,7 @@ export function ApsisMemoryPage({
             />
           )}
         </div>
-      </main>
+      </div>
 
       {onClose && (
         <ApsisPageCloseButton

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Schedules & Triggers Engine",
+    "title": "Automation Engine",
     "description": "Multi-partner scheduled runs, natural jitter heartbeats, 0-token script probes, local file watch, loopback webhooks, and pluggable delivery channels."
   }
 }

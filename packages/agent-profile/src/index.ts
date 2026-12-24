@@ -341,7 +341,11 @@ export interface ApsisAgentProfileService {
   setActiveUserPersona(personaId: string | null): string | null
   uploadUserAvatar(input: UploadUserPersonaAvatarInput): UploadUserPersonaAvatarResult
 
-  writeManagedPersona(agentId: string, content: string): PersonaReadResult
+  writeManagedPersona(
+    agentId: string,
+    content: string,
+    options?: { readonly expectedBaseSha256?: string },
+  ): PersonaReadResult
   linkExternalPersona(agentId: string, filePath: string): PersonaReadResult
   unlinkExternalPersona(agentId: string, copyCachedToManaged?: boolean): PersonaReadResult
   refreshExternalPersona(
@@ -4596,8 +4600,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       emitChange()
       return res
     },
-    writeManagedPersona(agentId, content) {
-      const res = store.writeManagedPersona(agentId, content)
+    writeManagedPersona(agentId, content, options) {
+      const res = store.writeManagedPersona(agentId, content, options)
       notifyPersonaMutated(res.agentId)
       return res
     },
@@ -5834,7 +5838,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         case 'get_profile': {
           const profile = store.requireProfile(payload.agentId)
-          const persona = store.readPersonaPrompt(profile.agentId)
+          const persona = payload.includePersonaContent
+            ? store.readPersonaForEditor(profile.agentId)
+            : store.readPersonaPrompt(profile.agentId)
           return {
             profile: { ...profile, personaStatus: persona.status },
             ...(payload.includePersonaContent ? { personaContent: persona.content } : {}),
@@ -5870,7 +5876,13 @@ export function apply(ctx: Context, config: Config = {}): void {
               : undefined,
           )
         case 'write_managed_persona':
-          return service.writeManagedPersona(payload.agentId, payload.content)
+          return service.writeManagedPersona(
+            payload.agentId,
+            payload.content,
+            payload.expectedBaseSha256 !== undefined
+              ? { expectedBaseSha256: payload.expectedBaseSha256 }
+              : undefined,
+          )
         case 'link_external_persona':
           return service.linkExternalPersona(payload.agentId, payload.filePath)
         case 'unlink_external_persona':

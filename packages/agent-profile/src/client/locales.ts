@@ -27,7 +27,7 @@ export type AgentProfileLocaleKey =
   | 'fields.allowUncExternalPersona.hint'
 
 export const zh: Record<AgentProfileLocaleKey, string> = {
-  title: '多角色档案与会话模式',
+  title: '伙伴档案',
   subtitle: '管理不可变身份角色档案、外部 Markdown 人设关联、对话/任务/创造开窗预设与自定义快照备份。',
   autoApplyLabel: '新开空白对话自动绑定当前活跃角色与专属主模型',
   rosterTitle: '已登记角色档案',
@@ -55,7 +55,7 @@ export const zh: Record<AgentProfileLocaleKey, string> = {
 }
 
 export const en: Record<AgentProfileLocaleKey, string> = {
-  title: 'Agent Profiles & Session Modes',
+  title: 'Partner Profiles',
   subtitle:
     'Manage immutable agent identities, linked external Markdown personas, Chat/Task/Creator session presets, and custom bundle backups.',
   autoApplyLabel: 'Auto-bind newly opened blank sessions to active agent & primary model',

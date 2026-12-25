@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -34,6 +36,11 @@ import {
 } from '../src/index.js'
 
 const tempDirs: string[] = []
+
+async function mountLiveSessionStore(ctx: Context): Promise<void> {
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionStore)
+}
 
 function makeTempDir(prefix = 'apsis-triggers-test-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -497,7 +504,7 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
   it('supports true silent no-op, stateless surface replacement preserving full user timeline, and custom channels', async () => {
     const root = makeTempDir('apsis-silent-stateless-')
     const ctx = new Context()
-    const sessions = new SessionStore(ctx)
+    await mountLiveSessionStore(ctx)
 
     const customDeliveries: TriggerDeliveryPayload[] = []
     const customChannel: TriggerDeliveryChannel = {
@@ -558,7 +565,7 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
       expect(svc.getSnapshot().awayDeliveries[0]?.text).toBe('Finished morning digest')
 
       // Test real DSH Session stateless surface replacement (`surfaceOp: replace` keeps full append history!)
-      const session = sessions.create('session-hb-1' as SessionId)
+      const session = await createLiveSession(ctx, { id: 'session-hb-1' as SessionId })
       session.append(
         'system/message',
         { turn: 1, step: 1, message: createSystemMessage('System prompt') },
@@ -607,7 +614,7 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
     mkdirSync(secretDir, { recursive: true })
 
     const ctx = new Context()
-    const sessions = new SessionStore(ctx)
+    await mountLiveSessionStore(ctx)
 
     // Mock native `dsh-schedule` service
     const nativeItems = [
@@ -664,7 +671,7 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
       await svc.runNow(rule.id)
 
       // Construct a real Session with `tool/call` events so callId arg lookup is exercised end-to-end
-      const session = sessions.create('session-pol-1' as SessionId)
+      const session = await createLiveSession(ctx, { id: 'session-pol-1' as SessionId })
       session.append('tool/call', {
         turn: 1,
         step: 1,
@@ -748,7 +755,7 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
       ).toBe('rejected')
 
       // Respect DSH session `approval/policy: 'never'` even during an active wake
-      const neverSession = sessions.create('session-pol-1-never' as SessionId)
+      const neverSession = await createLiveSession(ctx, { id: 'session-pol-1-never' as SessionId })
       ;(neverSession as unknown as { append(t: string, d: unknown): void }).append('approval/policy', {
         policy: 'never',
       })
@@ -1506,34 +1513,44 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
   it('correlates live wake turns accurately (final [SILENT] after preamble, error -> failed not silent, home_summary delivery, stateless intermediate system/message & no human-turn interference)', async () => {
     const root = makeTempDir('apsis-live-turn-')
     const ctx = new Context()
-    const sessions = new SessionStore(ctx)
-    const sessionMap = new Map<string, ReturnType<SessionStore['create']>>()
+    await mountLiveSessionStore(ctx)
+    const sessionMap = new Map<string, Session>()
 
-    type TurnBehavior = (agent: { id: SessionId; session: ReturnType<SessionStore['create']> }, wakeMsg: unknown) => Promise<void>
+    type TurnBehavior = (agent: { id: SessionId; session: Session }, wakeMsg: unknown) => Promise<void>
     let nextBehavior: TurnBehavior = async () => {}
 
-    const emitSessionEvent = (session: ReturnType<SessionStore['create']>, ev: unknown) => {
+    const emitSessionEvent = (session: Session, ev: unknown) => {
       ;(ctx as unknown as { emit(name: string, ...args: unknown[]): void }).emit('session/event', session, ev)
     }
 
-    const agents = new Map<string, { id: SessionId; session: ReturnType<SessionStore['create']>; followup(m: unknown): void; whenIdle(): Promise<void> }>()
-    const ensureAgent = (sid: string) => {
+    const agents = new Map<string, { id: SessionId; session: Session; followup(m: unknown): void; whenIdle(): Promise<void> }>()
+    const pendingAgents = new Map<string, Promise<void>>()
+    const ensureAgent = async (sid: string) => {
+      const pending = pendingAgents.get(sid)
+      if (pending) await pending
       let ag = agents.get(sid)
       if (!ag) {
-        const session = sessionMap.get(sid) ?? sessions.create(sid as SessionId)
-        sessionMap.set(sid, session)
-        let pendingTurn: Promise<void> = Promise.resolve()
-        ag = {
-          id: sid as SessionId,
-          session,
-          followup(msg: unknown) {
-            pendingTurn = pendingTurn.then(() => nextBehavior(ag!, msg))
-          },
-          whenIdle() {
-            return pendingTurn
-          },
+        let release!: () => void
+        pendingAgents.set(sid, new Promise<void>(resolvePending => { release = resolvePending }))
+        try {
+          const session = sessionMap.get(sid) ?? (await createLiveSession(ctx, { id: sid as SessionId }))
+          sessionMap.set(sid, session)
+          let pendingTurn: Promise<void> = Promise.resolve()
+          ag = {
+            id: sid as SessionId,
+            session,
+            followup(msg: unknown) {
+              pendingTurn = pendingTurn.then(() => nextBehavior(ag!, msg))
+            },
+            whenIdle() {
+              return pendingTurn
+            },
+          }
+          agents.set(sid, ag)
+        } finally {
+          pendingAgents.delete(sid)
+          release()
         }
-        agents.set(sid, ag)
       }
       return ag
     }
@@ -1542,14 +1559,14 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
     ctx.provide('sessionController' as never, {
       async create(opts: { sessionId?: SessionId }) {
         const sid = String(opts.sessionId ?? `session-${Date.now()}`)
-        ensureAgent(sid)
+        await ensureAgent(sid)
         return { sessionId: sid as SessionId }
       },
       async resolveAgent(sid: SessionId) {
         if (failResolveError) {
           return { error: Object.assign(new Error(failResolveError.message), { code: failResolveError.code }) }
         }
-        return { agent: ensureAgent(String(sid)) }
+        return { agent: await ensureAgent(String(sid)) }
       },
     } as never)
 
@@ -1675,7 +1692,7 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
       failResolveError = null
 
       // Case E: `stateless` replacement with an intermediate `system/message` (index > 0) succeeds without throwing
-      const sessionWithMidSystem = sessions.create('session-mid-sys' as SessionId)
+      const sessionWithMidSystem = await createLiveSession(ctx, { id: 'session-mid-sys' as SessionId })
       sessionWithMidSystem.append(
         'system/message',
         { turn: 1, step: 1, message: createSystemMessage('Initial system prompt') },

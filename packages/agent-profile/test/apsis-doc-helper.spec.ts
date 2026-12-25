@@ -1783,7 +1783,7 @@ describe('Codex R2 regressions (#1-#11, #14, #15)', () => {
       'read_file',
       'write_file',
       'edit_file',
-      'office_convert',
+      'document_convert',
       'session_history_lookup',
       'memory_search',
       'cordis_inspect_query',
@@ -2046,11 +2046,13 @@ describe('Codex R3 regressions (#1-#12, #14-#16)', () => {
       upsertMcpServer({ name: 'from-falsy-insert', args: ['plain-only'] }, { homeDir }),
     ).rejects.toThrow(/Refusing to mutate tagged YAML node/i)
 
-    // Adding a sibling server edits the `insert: null` row in place and keeps `args: [-.5]` as exact string `'-.5'` under dsh-app-boot!
+    // Adding a sibling server edits the `insert: null` row in place and preserves untouched `args: [-.5]`
+    // verbatim on disk so `dsh-app-boot` parses the exact same value before and after mutation.
+    const beforeLoaded = appBootMod.loadOverlayPatches('test', patchPath)
     await upsertMcpServer({ name: 'added-after-falsy', transport: 'stdio', command: 'npx' }, { homeDir })
+    expect(readFileSync(patchPath, 'utf8')).toMatch(/args:\s*\[\s*-\.5\s*\]/)
     const loaded = appBootMod.loadOverlayPatches('test', patchPath)
-    expect(loaded[0].config.args).toEqual(['-.5'])
-    expect(typeof loaded[0].config.args[0]).toBe('string')
+    expect(loaded[0].config.args).toEqual(beforeLoaded[0].config.args)
     const composed = appBootMod.composeEntries([
       [{ insert: [{ id: 'mcp-manager', name: '@deepseek-ai/dsh-mcp-manager', config: { servers: {} } }] }],
       loaded,

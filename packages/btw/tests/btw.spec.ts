@@ -25,15 +25,16 @@ import {
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import {
-  appendPluginRecord,
-  pluginRecordOf,
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   SessionLogOffset,
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { appendPluginRecord, pluginRecordOf, Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import ApsisBtwClient from '../src/client/index.js'
 import ApsisBtw, {
@@ -67,13 +68,34 @@ interface FakeAgentRecord {
   readonly createOptions?: CreateAgentOptions
 }
 
+const sharedTestDataService = new MemorySessionDataService(new Context())
+
+function createTestSession(
+  id: SessionId,
+  seed: readonly SessionEvent[] | undefined,
+  header: SessionHeader | undefined,
+  inheritedEventCount?: SessionLogOffset,
+  mode: 'create' | 'restore' = 'create',
+  dataService: MemorySessionDataService = sharedTestDataService,
+): Session {
+  const log = checkSessionLog(id, header, seed, inheritedEventCount, 'snapshot')
+  const data = new ArraySessionData(log, dataService)
+  return Session.fromData(data, { mode })
+}
+
 function makeFakeHost(sandboxDir: string) {
   const root = new Context()
+  const sessionDataSvc = new MemorySessionDataService(root)
   const sessions = new Map<string, Session>()
   const agents = new Map<string, FakeAgentRecord>()
   const persisted = new Map<
     string,
-    { header: SessionHeader; events: SessionEvent[]; inheritedEventCount?: SessionLogOffset }
+    {
+      header: SessionHeader
+      events: SessionEvent[]
+      inheritedEventCount?: SessionLogOffset
+      persistedEventCount?: SessionLogOffset
+    }
   >()
   const routes = new Map<string, WebRoute>()
   const workspaces = [
@@ -210,11 +232,13 @@ function makeFakeHost(sandboxDir: string) {
         ...(opts.meta?.origin ? { origin: opts.meta.origin } : {}),
         ...(opts.meta?.agentPreset ? { agentPreset: opts.meta.agentPreset } : {}),
       }
-      const session = Session.create(
+      const session = createTestSession(
         opts.sessionId,
         opts.seed,
         header,
         opts.inheritedEventCount,
+        'create',
+        sessionDataSvc,
       )
       sessions.set(String(session.id), session)
 
@@ -256,11 +280,13 @@ function makeFakeHost(sandboxDir: string) {
         (stored.header.isSeeded
           ? SessionLogOffset(endSeedEv ? Number(endSeedEv.seq) : 0)
           : undefined)
-      const session = Session.create(
+      const session = createTestSession(
         opts.resumeSessionId,
         stored.events,
         stored.header,
         inheritedOffset,
+        'restore',
+        sessionDataSvc,
       )
       sessions.set(String(session.id), session)
       const rec = makeAgentObject(session)
@@ -320,6 +346,9 @@ function makeFakeHost(sandboxDir: string) {
         events: [...stored.events],
         ...(stored.inheritedEventCount !== undefined
           ? { inheritedEventCount: stored.inheritedEventCount }
+          : {}),
+        ...(stored.persistedEventCount !== undefined
+          ? { persistedEventCount: stored.persistedEventCount }
           : {}),
         [Symbol.dispose]: () => undefined,
       }
@@ -446,14 +475,14 @@ function makeFakeHost(sandboxDir: string) {
     readonly completedTurns?: number
   }): { readonly session: Session; readonly agent: FakeAgentRecord['agent'] } => {
     const sid = SessionId(opts.id)
-    const session = Session.create(sid, undefined, {
+    const session = createTestSession(sid, undefined, {
       version: SESSION_FORMAT_VERSION,
       id: sid,
       cwd: opts.cwd ?? '/workspace/demo',
       createdAt: Date.now(),
       isSeeded: false,
       agentPreset: opts.preset ?? 'apsis-task',
-    })
+    }, undefined, 'create', sessionDataSvc)
     if (opts.agentId) {
       boundProfiles.set(opts.id, { agentId: opts.agentId })
       appendPluginRecord(
@@ -638,6 +667,10 @@ describe('@apsis-ai/btw side-question branches', () => {
       // 2. Child metadata & KV-cache prefix invariants
       const childRec = host.agents.get(created.branch.sessionId)!
       expect(childRec).toBeDefined()
+      expect(childRec.createOptions?.parentSource).toEqual({
+        sessionId: SessionId('parent-running'),
+        endSeq: SessionLogOffset(Number(expectedBoundary!) + 1),
+      })
       const childSession = childRec.agent.session
       expect(childSession.header.parentSession).toBe('parent-running')
       expect(childSession.header.isSeeded).toBe(true)
@@ -986,7 +1019,7 @@ describe('@apsis-ai/btw side-question branches', () => {
   })
 
   it('extractBtwMessagesFromEvents strictly ignores inherited events and updates tool status from running -> done/error', () => {
-    const s = Session.create(
+    const s = createTestSession(
       SessionId('slice-test'),
       undefined,
       {
@@ -1068,7 +1101,7 @@ describe('@apsis-ai/btw side-question branches', () => {
     try {
       // Cold parent only in `persisted`, NOT in live `sessions`/`agents`
       const coldParentId = SessionId('parent-cold-1')
-      const coldParent = Session.create(coldParentId, undefined, {
+      const coldParent = createTestSession(coldParentId, undefined, {
         version: SESSION_FORMAT_VERSION,
         id: coldParentId,
         cwd: '/workspace/cold',
@@ -1225,7 +1258,7 @@ describe('@apsis-ai/btw side-question branches', () => {
     try {
       // Cold parent NOT in live sessions, NOT in memory lineage ledger, while active profile fallback is 'liora'
       const coldId = SessionId('parent-cold-incog-clair')
-      const coldSession = Session.create(coldId, undefined, {
+      const coldSession = createTestSession(coldId, undefined, {
         version: SESSION_FORMAT_VERSION,
         id: coldId,
         cwd: '/workspace/secret',
@@ -1470,7 +1503,7 @@ describe('@apsis-ai/btw side-question branches', () => {
   >()
 
     const coldBtwId = SessionId('btw-late-query')
-    const coldBtw = Session.create(coldBtwId, undefined, {
+    const coldBtw = createTestSession(coldBtwId, undefined, {
       version: SESSION_FORMAT_VERSION,
       id: coldBtwId,
       parentSession: SessionId('parent-late'),
@@ -1521,6 +1554,75 @@ describe('@apsis-ai/btw side-question branches', () => {
       expect(snap.branches.some(b => b.sessionId === 'btw-late-query')).toBe(true)
     } finally {
       await btwFork.dispose()
+    }
+  })
+
+  it('caps parentSource.endSeq to cold persistedEventCount and omits parentSource on empty-seed parent', async () => {
+    const sandbox = makeSandbox()
+    const host = makeFakeHost(sandbox)
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    try {
+      // 1. Cold parent with 1 completed turn whose final `turn/end` was synthesized in memory (persistedEventCount < boundary + 1)
+      const coldId = SessionId('parent-cold-repaired')
+      const coldSession = createTestSession(coldId, undefined, {
+        version: SESSION_FORMAT_VERSION,
+        id: coldId,
+        cwd: '/workspace/demo',
+        createdAt: Date.now() - 1_000,
+        isSeeded: false,
+        agentPreset: 'apsis-task',
+      })
+      coldSession.append('turn/start', { turn: 1 })
+      coldSession.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: 'Q1' }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      coldSession.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: createAssistantMessage({
+            content: [{ type: 'text', text: 'A1' }],
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-reasoner' },
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      )
+      coldSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+      const coldEvents = [...coldSession.snapshotEvents()]
+      // Simulate cold read where the last event (turn/end) was an in-memory closer not on disk
+      const persistedCount = SessionLogOffset(coldEvents.length - 1)
+      host.persisted.set('parent-cold-repaired', {
+        header: coldSession.header,
+        events: coldEvents,
+        persistedEventCount: persistedCount,
+      })
+
+      const coldChild = await host.root.apsisBtw.createBranch('parent-cold-repaired', 'Cold repaired fork?')
+      const coldChildRec = host.agents.get(coldChild.branch.sessionId)!
+      expect(coldChildRec.createOptions?.inheritedEventCount).toBe(SessionLogOffset(coldEvents.length))
+      expect(coldChildRec.createOptions?.parentSource).toEqual({
+        sessionId: coldId,
+        endSeq: persistedCount,
+      })
+
+      // 2. Empty parent (0 completed turns) -> empty seed, no `parentSource`, no `session/end-seed` at seq 0
+      host.createLiveParent({
+        id: 'parent-empty',
+        completedTurns: 0,
+      })
+      const emptyChild = await host.root.apsisBtw.createBranch('parent-empty', 'Empty parent side Q?')
+      const emptyChildRec = host.agents.get(emptyChild.branch.sessionId)!
+      expect(emptyChildRec.createOptions?.seed).toBeUndefined()
+      expect(emptyChildRec.createOptions?.parentSource).toBeUndefined()
+      expect(emptyChildRec.agent.session.header.isSeeded).toBe(false)
+      expect(emptyChildRec.agent.session.snapshotEvents()[0]?.type).not.toBe('session/end-seed')
+    } finally {
+      await host.dispose()
     }
   })
 })

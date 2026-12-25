@@ -21,7 +21,7 @@ By default, subagents inherit the parent's model route (`enabled: false`). To al
 
 ## 2. Official Experimental External Subagents (Codex & Claude Code)
 
-DSH `0.2.2-rc.3` ships two official on-demand external coding subagents exposed natively in Apsis:
+DSH `0.3.0-rc.5` ships two official on-demand external coding subagents exposed natively in Apsis:
 
 - **UI Path**: **Workshop → Plugins → Experimental Plugins** (`工坊 → 插件 → 实验性插件`, click **More / 更多** if not yet enabled).
 - **Packages & Global Tool Names**:

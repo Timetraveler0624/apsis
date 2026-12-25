@@ -336,12 +336,43 @@ export function apply(ctx: Context): void {
   ctx.inject(['apsisBrowser' as never], child => {
     const service = (child as unknown as { apsisBrowser?: BrowserServiceApi }).apsisBrowser
     if (!service) return
+    // DSH 0.3.0 removed `tools.register(def, { when })`. `apsisBrowser.enabled` is a global
+    // (not per-agent) switch, so we register/dispose the tool dynamically whenever the volatile
+    // settings change instead of filtering per call.
+    const isEnabled = (): boolean => {
+      if (typeof service.getSnapshot !== 'function') return true
+      try {
+        return Boolean(service.getSnapshot().enabled)
+      } catch {
+        return false
+      }
+    }
     child.effect(() => {
-      const dispose = child.tools.register(createBrowserToolDefinition(service, child), {
-        when: () => (typeof service.getSnapshot === 'function' ? service.getSnapshot().enabled : true),
-      })
+      let dispose: (() => void) | undefined
+      let active = true
+      const sync = (): void => {
+        if (!active) return
+        if (isEnabled()) {
+          if (!dispose) {
+            const handle = child.tools.register(createBrowserToolDefinition(service, child))
+            dispose = typeof handle === 'function' ? handle : () => {}
+          }
+        } else if (dispose) {
+          const current = dispose
+          dispose = undefined
+          current()
+        }
+      }
+      sync()
+      const offVolatile = child.on('loader/volatile-update' as never, (() => sync()) as never)
       return () => {
-        if (typeof dispose === 'function') dispose()
+        active = false
+        if (typeof offVolatile === 'function') offVolatile()
+        if (dispose) {
+          const current = dispose
+          dispose = undefined
+          current()
+        }
       }
     })
   })

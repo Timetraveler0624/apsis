@@ -20,16 +20,20 @@ import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import {
-  appendPluginRecord,
-  pluginRecordOf,
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import SessionStore, { appendPluginRecord, pluginRecordOf, Session } from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import ToolsService, { defineTool } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
+import * as NativeToolRegistryPlugin from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, it } from 'vitest'
-import ApsisChatSkills from '../src/chat-skills.js'
+import ApsisChatSkills, { APSIS_CHAT_ALLOWED_TOOL_NAMES } from '../src/chat-skills.js'
+import { mountSystemPromptDeps } from './_dsh-test-setup.js'
 import ApsisAgentProfile, {
   AgentProfileError,
   AgentProfileStore,
@@ -41,6 +45,7 @@ import ApsisAgentProfile, {
 } from '../src/index.js'
 
 const tempDirs: string[] = []
+const sharedTestSessionData = new MemorySessionDataService(new Context())
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -61,15 +66,27 @@ function makeMockSession(
   opts: { started?: boolean; parent?: string; presetId?: string } = {},
 ): Session {
   const sid = SessionId(id)
-  const s = Session.create(sid, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    cwd,
-    createdAt: Date.now(),
-    isSeeded: false,
-    agentPreset: opts.presetId ?? 'apsis-chat',
-    ...(opts.parent ? { parentSession: SessionId(opts.parent) } : {}),
-  })
+  const s = Session.fromData(
+    new ArraySessionData(
+      checkSessionLog(
+        sid,
+        {
+          version: SESSION_FORMAT_VERSION,
+          id: sid,
+          cwd,
+          createdAt: Date.now(),
+          isSeeded: false,
+          agentPreset: opts.presetId ?? 'apsis-chat',
+          ...(opts.parent ? { parentSession: SessionId(opts.parent) } : {}),
+        },
+        undefined,
+        undefined,
+        'snapshot',
+      ),
+      sharedTestSessionData,
+    ),
+    { mode: 'create' },
+  )
   if (opts.started) {
     s.append('turn/start', { turn: 1 })
   }
@@ -251,6 +268,7 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     const live = new Map<string, Session>()
     const boot = async () => {
       const ctx = new Context()
+      await mountSystemPromptDeps(ctx)
       ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, personaPrefix: '' })
       ctx.provide('sessions', {
         get: (id: string) => live.get(String(id)),
@@ -336,13 +354,10 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     )
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
+    await ctx.plugin(SessionStore)
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
     ctx.plugin(ToolsService)
-    const live = new Map<string, Session>()
-    ctx.provide('sessions', {
-      get: (id: string) => live.get(String(id)),
-      list: () => [...live.values()],
-    } as never)
 
     const rawSkills = [
       {
@@ -378,16 +393,14 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     ctx.tools.register(dummyTool('memory_search'))
     ctx.tools.register(dummyTool('working_directory'))
     ctx.tools.register(dummyTool('mcp_github_list_issues'))
-    ctx.tools.setExecutor({
-      describe: defs => ({
-        schemas: defs.map(d => ({ name: d.name, description: d.description, parameters: d.parameters as never })),
-      }),
-      execute: async () => ({ results: [] }) as never,
-    })
+    ctx.tools.setRoot(new NativeToolRegistry())
 
-    // Mount apsis-chat scope with ApsisChatSkills + preset-scoped web_search
+    // Mount apsis-chat scope with preset-scoped tool-registry-native allowlist + ApsisChatSkills + web_search
     const presetKey = {}
     const presetScope = createScope(ctx, presetKey)
+    presetScope.ctx.plugin(NativeToolRegistryPlugin, {
+      allow: [...APSIS_CHAT_ALLOWED_TOOL_NAMES],
+    })
     presetScope.ctx.plugin({
       name: 'mock-preset-web',
       inject: ['tools'],
@@ -411,12 +424,18 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       },
     })
 
-    const session = makeMockSession('sess-chatty', root, { presetId: 'apsis-chat' })
-    live.set('sess-chatty', session)
+    const session = await createLiveSession(ctx, {
+      id: SessionId('sess-chatty'),
+      meta: { cwd: root, agentPreset: 'apsis-chat' },
+    })
     const agent = { id: session.id, session, ctx: undefined as unknown as Context } as unknown as Agent
     const agentScope = createScope(ctx, agent)
     bindScopeParent(agent, presetKey)
     ;(agent as { ctx: Context }).ctx = agentScope.ctx
+    ctx.provide('agents', {
+      get: (id: SessionId) => (String(id) === String(session.id) ? agent : undefined),
+      list: () => [agent],
+    } as never)
 
     await ctx.apsisAgentProfile.bindSessionToAgent(session, 'chatty', { preservePreset: true })
 
@@ -426,29 +445,16 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     expect(await (ctx.get('skills') as typeof skillsProvider).get('heavy-refactor', { scope: agent } as never)).toBeUndefined()
 
     // A-P2-08: apsis-chat sees ONLY allowlisted global + preset tools (no working_directory, no MCP tools!)
-    const ac = new AbortController()
     session.append('turn/start', { turn: 1 })
-    const toolSet1 = await ctx.tools.resolve({
-      agent,
-      modelSelection: { provider: 'gemini', model: 'gemini-2.5-flash' },
-      signal: ac.signal,
-    })
-    const visibleNames1 = ctx.tools.schemas(agent, toolSet1).map(t => t.name).sort()
+    const visibleNames1 = ctx.tools.getAll(agent).map(t => t.name).sort()
     expect(visibleNames1).toEqual(['memory_search', 'skill', 'web_search'])
     expect(visibleNames1).not.toContain('working_directory')
     expect(visibleNames1).not.toContain('mcp_github_list_issues')
     expect(visibleNames1).not.toContain('mcp_late_calendar_tool')
-    toolSet1.dispose()
 
     // A-P2-07: mutating chatAllowedSkills AFTER session started does NOT drop `skill` mid-session!
     ctx.apsisAgentProfile.updateProfile('chatty', { skillFilter: { chatAllowedSkills: [] } })
-    const toolSet2 = await ctx.tools.resolve({
-      agent,
-      modelSelection: { provider: 'gemini', model: 'gemini-2.5-flash' },
-      signal: ac.signal,
-    })
-    expect(ctx.tools.schemas(agent, toolSet2).map(t => t.name)).toContain('skill')
-    toolSet2.dispose()
+    expect(ctx.tools.getAll(agent).map(t => t.name)).toContain('skill')
 
     await agentScope.dispose()
     await presetScope.dispose()
@@ -1049,13 +1055,25 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       },
     } as never)
 
-    const source = Session.create('cold-src' as SessionId, [], {
-      version: SESSION_FORMAT_VERSION,
-      id: 'cold-src' as SessionId,
-      createdAt: Date.now(),
-      cwd: root,
-      isSeeded: false,
-    })
+    const source = Session.fromData(
+      new ArraySessionData(
+        checkSessionLog(
+          'cold-src' as SessionId,
+          {
+            version: SESSION_FORMAT_VERSION,
+            id: 'cold-src' as SessionId,
+            createdAt: Date.now(),
+            cwd: root,
+            isSeeded: false,
+          },
+          [],
+          undefined,
+          'snapshot',
+        ),
+        sharedTestSessionData,
+      ),
+      { mode: 'create' },
+    )
     source.append('turn/start', { turn: 1 })
     const u1 = source.append(
       'user/message',

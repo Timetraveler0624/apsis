@@ -363,7 +363,7 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
     }
   })
 
-  it('keeps @apsis-ai/browser/tools loosely coupled, hides tool via `when` when disabled, forwards workspace/session context, and attaches native screenshot image without Base64 text bloat', async () => {
+  it('keeps @apsis-ai/browser/tools loosely coupled, unregisters the tool on volatile disable and re-registers on enable, forwards workspace/session context, and attaches native screenshot image without Base64 text bloat', async () => {
     const tempDir = makeTempDir('apsis-browser-tools-')
     const shotFile = join(tempDir, 'shot-1.jpg')
     const shotBytes = Buffer.from('fake-jpeg-binary')
@@ -375,16 +375,15 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
       string,
       {
         readonly def: ReturnType<typeof createBrowserToolDefinition>
-        readonly when?: () => boolean
       }
     >()
+    const registerArgCounts: number[] = []
 
     ctx.provide('tools' as never, {
-      register(
-        tool: ReturnType<typeof createBrowserToolDefinition>,
-        opts?: { when?: () => boolean },
-      ) {
-        registeredTools.set(tool.name, { def: tool, ...(opts?.when ? { when: opts.when } : {}) })
+      register(tool: ReturnType<typeof createBrowserToolDefinition>, ...rest: unknown[]) {
+        registerArgCounts.push(1 + rest.length)
+        if (registeredTools.has(tool.name)) throw new Error(`duplicate tool ${tool.name}`)
+        registeredTools.set(tool.name, { def: tool })
         return () => registeredTools.delete(tool.name)
       },
     } as never)
@@ -421,7 +420,7 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
     await new Promise(r => setTimeout(r, 20))
     expect(registeredTools.size).toBe(0)
 
-    // 2. Provide apsisBrowser dynamically -> `browser` tool registers immediately with conditional `when`!
+    // 2. Provide apsisBrowser dynamically -> `browser` tool registers immediately (no `when` option in DSH 0.3.0)
     const capturedExecContexts: Array<BrowserToolExecutionContext | undefined> = []
     const executeSpy = vi.fn(async (input, _signal, execContext?: BrowserToolExecutionContext) => {
       capturedExecContexts.push(execContext)
@@ -461,14 +460,20 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
     try {
       await new Promise(r => setTimeout(r, 20))
       expect(registeredTools.size).toBe(1)
-      const entry = registeredTools.get('browser')!
-      expect(entry.when?.()).toBe(true)
+      expect(registerArgCounts.every(n => n === 1)).toBe(true)
 
-      // When browser is disabled, `when()` hides tool completely!
+      // Volatile disable unregisters the tool completely; re-enable registers it again exactly once.
       browserEnabled = false
-      expect(entry.when?.()).toBe(false)
+      ctx.emit('loader/volatile-update' as never)
+      expect(registeredTools.size).toBe(0)
+      ctx.emit('loader/volatile-update' as never)
+      expect(registeredTools.size).toBe(0)
       browserEnabled = true
-      expect(entry.when?.()).toBe(true)
+      ctx.emit('loader/volatile-update' as never)
+      expect(registeredTools.size).toBe(1)
+      ctx.emit('loader/volatile-update' as never)
+      expect(registeredTools.size).toBe(1)
+      const entry = registeredTools.get('browser')!
 
       // Verify compact schema character budget (description + compiled parameters JSON <= 550 chars!)
       const def = createBrowserToolDefinition(fakeService, ctx)

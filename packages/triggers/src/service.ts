@@ -8,7 +8,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { dshHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord, type Session, type SessionId, type SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import type { PreToolDecision, ToolExecution } from '@deepseek-ai/dsh-tools'
 import {
   createBuiltInTriggerChannels,

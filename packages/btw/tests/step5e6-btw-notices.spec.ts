@@ -10,14 +10,16 @@ import {
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import {
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
-  appendPluginRecord,
-  pluginRecordOf,
   type SessionEvent,
   type SessionHeader,
+  type SessionLogOffset,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { appendPluginRecord, pluginRecordOf, Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisBtw, {
   BTW_CONTEXT_SOURCE_KIND,
@@ -47,8 +49,20 @@ afterEach(() => {
 
 function makeBtwTestHost(sandboxDir: string) {
   const ctx = new Context()
+  const sessionDataSvc = new MemorySessionDataService(ctx)
   const sessions = new Map<string, Session>()
   const agents = new Map<string, Agent>()
+
+  const createTestSession = (
+    id: SessionId,
+    seed: readonly SessionEvent[] | undefined,
+    header: SessionHeader | undefined,
+    inheritedEventCount?: SessionLogOffset,
+  ): Session => {
+    const log = checkSessionLog(id, header, seed, inheritedEventCount, 'snapshot')
+    const data = new ArraySessionData(log, sessionDataSvc)
+    return Session.fromData(data, { mode: 'create' })
+  }
 
   const makeAgent = (session: Session): { agent: Agent; handle: AgentHandle } => {
     const followups: UserMessage[] = []
@@ -98,7 +112,7 @@ function makeBtwTestHost(sandboxDir: string) {
         ...(opts.meta?.origin ? { origin: opts.meta.origin } : {}),
         ...(opts.meta?.agentPreset ? { agentPreset: opts.meta.agentPreset } : {}),
       }
-      const session = Session.create(opts.sessionId, opts.seed, header, opts.inheritedEventCount)
+      const session = createTestSession(opts.sessionId, opts.seed, header, opts.inheritedEventCount)
       sessions.set(String(session.id), session)
       const { agent, handle } = makeAgent(session)
       agents.set(String(session.id), agent)
@@ -118,7 +132,7 @@ function makeBtwTestHost(sandboxDir: string) {
     },
   ) => {
     const sid = SessionId(id)
-    const session = Session.create(sid, undefined, {
+    const session = createTestSession(sid, undefined, {
       version: SESSION_FORMAT_VERSION,
       id: sid,
       cwd: sandboxDir,
@@ -403,17 +417,22 @@ describe('Step 5E-6: /btw Zero-KV-Cache-Break Notices, Promotion Recovery & Guar
     await host.ctx.fiber.dispose()
   })
 
-  it('rejects shared group-chat sessions as /btw parents and builds exact notice payloads', async () => {
+  it('rejects subagent, native side, and shared group-chat sessions as /btw parents and builds exact notice payloads', async () => {
     const dir = makeTempDir()
     const host = makeBtwTestHost(dir)
     await new Promise(resolve => setTimeout(resolve, 30))
 
     host.createParentSession('subagent-parent', { origin: 'subagent' })
+    host.createParentSession('side-parent', { origin: 'side' })
     host.createParentSession('group-record', { markAsGroupRecord: true })
 
     await expect(host.ctx.apsisBtw.createBranch('subagent-parent', 'Side Q?')).rejects.toThrow(
       BtwError,
     )
+    await expect(host.ctx.apsisBtw.createBranch('side-parent', 'Side Q?')).rejects.toMatchObject({
+      statusCode: 400,
+      code: 'APSIS_BTW_INVALID_PARENT',
+    })
     await expect(host.ctx.apsisBtw.createBranch('group-record', 'Side Q?')).rejects.toMatchObject({
       statusCode: 400,
       code: 'APSIS_BTW_INVALID_PARENT',

@@ -1,10 +1,14 @@
+import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   SessionSeq,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { describe, expect, it } from 'vitest'
 import { APSIS_CHAT_ALLOWED_TOOL_NAMES } from '../src/chat-skills.js'
 import {
@@ -12,14 +16,28 @@ import {
   isOrdinaryUserSurfaceEvent,
 } from '../src/turn-versions.js'
 
+const sharedTestSessionData = new MemorySessionDataService(new Context())
+
 function makeSession(id: string): Session {
   const sid = SessionId(id)
-  return Session.create(sid, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    createdAt: Date.now(),
-    isSeeded: false,
-  })
+  return Session.fromData(
+    new ArraySessionData(
+      checkSessionLog(
+        sid,
+        {
+          version: SESSION_FORMAT_VERSION,
+          id: sid,
+          createdAt: Date.now(),
+          isSeeded: false,
+        },
+        undefined,
+        undefined,
+        'snapshot',
+      ),
+      sharedTestSessionData,
+    ),
+    { mode: 'create' },
+  )
 }
 
 describe('Step 5B turn-versions trigger source exclusion', () => {

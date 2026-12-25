@@ -1786,6 +1786,7 @@ describe('Codex R2 regressions (#1-#11, #14, #15)', () => {
       'edit_file',
       'document_convert',
       'session_history_lookup',
+      'draft_feedback',
       'memory_search',
       'cordis_inspect_query',
     ]) {

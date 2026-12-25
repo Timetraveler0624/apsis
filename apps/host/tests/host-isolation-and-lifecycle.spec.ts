@@ -798,6 +798,8 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
 
         const chatAgent = await createAndResolveForPreset('apsis-chat')
         const chatAsm = await assembleForAgent(chatAgent)
+        expect(chatAsm.tools.some(t => t.name === 'draft_feedback')).toBe(true)
+        expect(chatAsm.sections.some(s => s.name === 'apsis:feedback-guidance')).toBe(true)
         const chatJoined = chatAsm.sections.map(s => s.text).join('\n')
         expect(chatJoined).toContain('<apsis-session-mode mode="chat">')
         expect(chatJoined).not.toContain('pnpm run dev:web')
@@ -834,6 +836,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(taskJoined).not.toContain('pnpm run dev:web')
         expect(taskAsm.sections.some(s => s.name === 'ui:deliverable-file-references')).toBe(true)
         expect(taskAsm.tools.some(t => t.name === 'present')).toBe(true)
+        expect(taskAsm.tools.some(t => t.name === 'draft_feedback')).toBe(true)
         expect(taskAsm.tools.some(t => t.name === 'read')).toBe(true)
         expect(taskAsm.tools.some(t => t.name === 'lsp')).toBe(true)
         expect(taskAsm.sections.some(s => s.name === 'tool:lsp')).toBe(true)
@@ -870,6 +873,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(creatorJoined).toContain('<apsis-session-mode mode="creator">')
         expect(creatorJoined).not.toContain('pnpm run dev:web')
         expect(creatorAsm.tools.some(t => t.name === 'lsp')).toBe(true)
+        expect(creatorAsm.tools.some(t => t.name === 'draft_feedback')).toBe(true)
         await agentTeamsSvc.setEnabled(creatorAgent, true)
         const creatorAsmTeamOn = await assembleForAgent(creatorAgent)
         for (const teamTool of TEAM_TOOLS) {
@@ -924,6 +928,25 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           .filter(Boolean)
           .join('; ')
         expect(authCookie.length, 'expected authenticated session cookie from entryUrl').toBeGreaterThan(0)
+
+        const feedbackProbe = (headers: Record<string, string>) => fetch(`${host.url}api/apsis/feedback/submit`, {
+          method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}',
+        })
+        expect([401, 403]).toContain((await feedbackProbe({})).status)
+        expect((await feedbackProbe({ cookie: authCookie, origin: 'https://other.invalid' })).status).toBe(403)
+        expect((await feedbackProbe({ cookie: authCookie })).status).toBe(400)
+
+        const settings = getService('settings') as { update(ns: string, patch: object): Promise<void> }
+        const preferences = getService('apsisCoreInfra') as { feedbackProactiveSuggest(): boolean }
+        expect(preferences.feedbackProactiveSuggest()).toBe(true)
+        await settings.update('apsis-core-infra', { feedbackProactiveSuggest: false })
+        expect(preferences.feedbackProactiveSuggest()).toBe(false)
+        expect(readFileSync(join(host.profileDir, 'cordis.patch.yml'), 'utf8')).toContain('feedbackProactiveSuggest: false')
+        const muted = await assembleForAgent(await createAndResolveForPreset('apsis-chat'))
+        expect(muted.sections.some(s => s.name === 'apsis:feedback-guidance')).toBe(false)
+        expect(muted.tools.some(t => t.name === 'draft_feedback')).toBe(true)
+        await settings.update('apsis-core-infra', { feedbackProactiveSuggest: true })
+        expect(preferences.feedbackProactiveSuggest()).toBe(true)
 
         const authTriggersRes = await fetch(`${host.url}api/apsis/triggers/snapshot`, {
           headers: { cookie: authCookie },

@@ -113,10 +113,57 @@ function createMockSessionAndAgent(options: {
 }
 
 describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagent Isolation', () => {
+  it('freezes both enabled and silent feedback guidance, including after record hydration', async () => {
+    const root = makeTempDir()
+    const ctx = new Context()
+    let enabled = true
+    await mountSystemPromptDeps(ctx)
+    ctx.provide('apsisCoreInfra', {
+      feedbackProactiveSuggest: () => enabled,
+      registerStreamTopic: () => () => {},
+      publishStreamTopic: () => {},
+    } as never)
+    await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
+    const config = { dshHomeDir: join(root, 'dsh'), userHomeDir: root }
+    const plugin = ctx.plugin(AgentProfilePlugin, config)
+    await plugin
+    const make = (id: string) => createMockSessionAndAgent({ id, cwd: root, presetId: 'apsis-chat' })
+    const first = make('feedback-first')
+    const silent = make('feedback-silent')
+    const prompt = async ({ agent }: typeof first) => renderPrompt(await ctx.systemPrompt.assemble({ agent, scope: agent } as never))
+    const guidance = AgentProfilePlugin.FEEDBACK_GUIDANCE
+    try {
+      first.startTurn()
+      expect(await prompt(first)).toContain(guidance)
+      expect(await prompt(silent)).toContain(guidance) // previewing a blank session does not freeze it
+      enabled = false
+      silent.startTurn()
+      expect(await prompt(silent)).not.toContain('feedback-guidance')
+      expect(await prompt(first)).toContain(guidance)
+      enabled = true
+      expect(await prompt(silent)).not.toContain('feedback-guidance')
+      expect(await prompt(make('feedback-enabled-again'))).toContain(guidance)
+      for (const session of [first, silent]) {
+        const frozen = session.events.filter(e => pluginRecordOf(e)?.type === 'plugin:apsis-agent-profile/frozen-mode-guidance')
+        expect(frozen).toHaveLength(1)
+        expect(frozen[0]?.ignorable).toBe(true)
+      }
+      await plugin.dispose()
+      await ctx.plugin(AgentProfilePlugin, config)
+      expect(await prompt(silent)).not.toContain('feedback-guidance')
+      enabled = false
+      expect(await prompt(first)).toContain(guidance)
+      expect(AgentProfilePlugin.stripSubagentForegroundBlocks('base\n' + guidance)).toBe('base')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('excludes `present` from APSIS_CHAT_ALLOWED_TOOL_NAMES and trims present guidance cleanly', () => {
     expect(APSIS_CHAT_ALLOWED_TOOL_NAMES.has('present')).toBe(false)
     expect(APSIS_CHAT_ALLOWED_TOOL_NAMES.has('ask_user_question')).toBe(true)
     expect(APSIS_CHAT_ALLOWED_TOOL_NAMES.has('session_history_lookup')).toBe(true)
+    expect(APSIS_CHAT_ALLOWED_TOOL_NAMES.has('draft_feedback')).toBe(true)
 
     const sample =
       'Prefer showing the primary results within your final response alongside a brief explanation. ' +
@@ -272,6 +319,10 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
     expect(creatorPrompt).toContain('dsh-doc')
 
     // Unknown custom preset, subagent, and group sessions omit apsis:mode-guidance
+    for (const { agent } of [subagent, groupSession]) {
+      const assembled = await ctx.systemPrompt.assemble({ agent, scope: agent } as never)
+      expect(renderPrompt(assembled)).not.toContain('feedback-guidance')
+    }
     expect(
       renderPrompt(
         await ctx.systemPrompt.assemble({

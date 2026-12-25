@@ -160,12 +160,22 @@ export interface FrozenUserPersonaRecord {
 export const MODE_GUIDANCE_VERSION = 1
 
 export interface FrozenModeGuidanceRecord {
+  /** Frozen alongside the mode on turn one. Missing in pre-feedback sessions means silent. */
+  readonly feedbackGuidance?: string
   readonly version: number
   readonly presetId: string | null
   readonly sha256: string
   readonly text: string
   readonly frozenAt: string
 }
+
+export const FEEDBACK_GUIDANCE = [
+  '<apsis-feedback-guidance>',
+  'If the user encounters a clear Apsis application bug, repeated runtime failure, or explicitly expresses frustration with Apsis itself, you may briefly offer to draft a feedback report via `draft_feedback` (which only opens an editable review dialog for the user and never sends anything automatically).',
+  '- Propose this at most once per session; if the user declines or ignores it, do not bring it up again.',
+  '- Never suggest feedback during ordinary chat, coding, or routine tasks unrelated to Apsis defects.',
+  '</apsis-feedback-guidance>',
+].join('\n')
 
 const USER_PROFILE_TAG_TEST_RE = /<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/i
 const USER_PROFILE_TAG_STRIP_RE = /<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/gi
@@ -253,6 +263,12 @@ export function stripModeGuidanceBlocks(text: string): string {
  */
 export function stripSubagentForegroundBlocks(text: string): string {
   return stripModeGuidanceBlocks(stripUserProfileBlocks(text))
+    .replace(/<apsis-feedback-guidance>[\s\S]*?<\/apsis-feedback-guidance>/gi, '').trim()
+}
+
+function hasForegroundBlocks(text: string): boolean {
+  return USER_PROFILE_TAG_TEST_RE.test(text) || MODE_GUIDANCE_TAG_TEST_RE.test(text)
+    || /<apsis-feedback-guidance>/i.test(text)
 }
 
 /**
@@ -863,6 +879,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const presetId =
           typeof data.presetId === 'string' && data.presetId.trim() ? data.presetId.trim() : null
         frozenModeGuidanceBySession.set(sid, {
+          feedbackGuidance: typeof data.feedbackGuidance === 'string' ? data.feedbackGuidance : '',
           version:
             typeof data.version === 'number' && Number.isFinite(data.version)
               ? data.version
@@ -1382,10 +1399,10 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     let frozen = findInheritedFrozenModeGuidance(session, resolvedPresetId)
     if (!frozen) {
-      const text = isLegacyPreFeatureModeGuidanceLineage(session)
-        ? ''
-        : renderModeGuidancePrompt(resolvedPresetId)
+      const legacy = isLegacyPreFeatureModeGuidanceLineage(session)
+      const text = legacy ? '' : renderModeGuidancePrompt(resolvedPresetId)
       frozen = {
+        feedbackGuidance: legacy || getCoreInfra()?.feedbackProactiveSuggest?.() === false ? '' : FEEDBACK_GUIDANCE,
         version: MODE_GUIDANCE_VERSION,
         presetId: resolvedPresetId,
         sha256: createHash('sha256').update(text).digest('hex'),
@@ -5083,6 +5100,25 @@ export function apply(ctx: Context, config: Config = {}): void {
       }),
     )
 
+    child.effect(() =>
+      child.systemPrompt.section({
+        name: 'apsis:feedback-guidance',
+        order: 260,
+        interpolate: false,
+        text({ agent }) {
+          if (!isForegroundAgent(agent) || isSharedGroupSession(agent.session)) return ''
+          const session = agent.session
+          if (hasSessionStarted(session)) {
+            return ensureSessionModeGuidanceFrozen(session, agent)?.feedbackGuidance ?? ''
+          }
+          const inherited = findInheritedFrozenModeGuidance(session, resolvePresetForSession(session, agent))
+          if (inherited) return inherited.feedbackGuidance ?? ''
+          return isLegacyPreFeatureModeGuidanceLineage(session) || getCoreInfra()?.feedbackProactiveSuggest?.() === false
+            ? '' : FEEDBACK_GUIDANCE
+        },
+      }),
+    )
+
     // Mount `apsis:mode-guidance` (`order: 200`, `interpolate: false`, foreground non-group only, durably frozen per started session)
     child.effect(() =>
       child.systemPrompt.section({
@@ -5174,6 +5210,10 @@ export function apply(ctx: Context, config: Config = {}): void {
 
         let sectionsChanged = false
         const nextSections = presented.sections.flatMap(sec => {
+          if (sec.name === 'apsis:feedback-guidance' && !sec.text) {
+            sectionsChanged = true
+            return []
+          }
           if (sec.name === 'ui:deliverable-file-references') {
             if (!hasReadTool && !hasPresentTool) {
               sectionsChanged = true
@@ -5422,7 +5462,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const needsStrip = msg.content.some(
         b =>
           b.type === 'text' &&
-          (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text)),
+          hasForegroundBlocks(b.text),
       )
       if (!needsStrip) continue
 
@@ -5473,8 +5513,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const hasSystemTag =
         typeof options.system === 'string' &&
-        (USER_PROFILE_TAG_TEST_RE.test(options.system) ||
-          MODE_GUIDANCE_TAG_TEST_RE.test(options.system))
+        hasForegroundBlocks(options.system)
       const hasMessageMutation =
         Array.isArray(options.messages) &&
         options.messages.some(m => {
@@ -5482,7 +5521,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             return m.content.some(
               b =>
                 b.type === 'text' &&
-                (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text)),
+                hasForegroundBlocks(b.text),
             )
           }
           if (m.role === 'user') {
@@ -5513,13 +5552,13 @@ export function apply(ctx: Context, config: Config = {}): void {
             const needsStrip = m.content.some(
               b =>
                 b.type === 'text' &&
-                (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text)),
+                hasForegroundBlocks(b.text),
             )
             if (!needsStrip) return [m]
             const nextContent = m.content
               .map(b =>
                 b.type === 'text' &&
-                (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text))
+                hasForegroundBlocks(b.text)
                   ? { ...b, text: stripSubagentForegroundBlocks(b.text) }
                   : b,
               )

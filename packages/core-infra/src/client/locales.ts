@@ -56,6 +56,8 @@ export type CoreInfraLocaleKey =
   | 'fields.dailyForegroundTokenBudget.hint'
   | 'fields.autoCompactionThresholdRatio'
   | 'fields.autoCompactionThresholdRatio.hint'
+  | 'fields.feedbackProactiveSuggest'
+  | 'fields.feedbackProactiveSuggest.hint'
   | 'compactionGroup'
   | 'compactionThresholdLabel'
   | 'compactionThresholdHint'
@@ -116,6 +118,8 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   'fields.dailyForegroundTokenBudget': '每日前台辅助 Token 预算上限',
   'fields.dailyForegroundTokenBudget.hint': '限制联网检索、群聊路由与交接摘要等前台辅助调用的每日消耗（默认 0 不设限），与后台预算彼此独立。',
   'fields.autoCompactionThresholdRatio': '自动压缩触发阈值',
+  'fields.feedbackProactiveSuggest': '允许 AI 主动提议反馈',
+  'fields.feedbackProactiveSuggest.hint': '开启后，遇到软件异常或体验问题时，助手可轻声提议帮你起草反馈；每段对话最多提一次，关闭后新对话不再向助手提供此引导。',
   'fields.autoCompactionThresholdRatio.hint': '上下文占用达到窗口容量的该比例时触发自动压缩（15%–85%，默认 30%）；滑块实时生效并自动适配不同窗口大小的模型。',
   compactionGroup: '上下文自动压缩',
   compactionThresholdLabel: '自动压缩触发阈值',
@@ -178,6 +182,8 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   'fields.dailyForegroundTokenBudget': 'Daily Foreground Auxiliary Token Budget',
   'fields.dailyForegroundTokenBudget.hint': 'Optional daily token cap for foreground auxiliary calls (web grounding, group routing/compaction, handoff; default 0 for unlimited), isolated from background budget.',
   'fields.autoCompactionThresholdRatio': 'Auto-Compaction Threshold',
+  'fields.feedbackProactiveSuggest': 'Allow AI to suggest sending feedback',
+  'fields.feedbackProactiveSuggest.hint': 'If you run into an app error or a usability issue, the assistant may offer to draft feedback once per conversation. Turn this off to omit that guidance from new conversations.',
   'fields.autoCompactionThresholdRatio.hint': 'Trigger automatic context compaction when prompt usage reaches this share of the context window (15%–85%, default 30%); applies live and adapts safely to smaller windows.',
   compactionGroup: 'Automatic Context Compaction',
   compactionThresholdLabel: 'Auto-Compaction Trigger Threshold',

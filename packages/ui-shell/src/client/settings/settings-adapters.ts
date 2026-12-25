@@ -3682,6 +3682,7 @@ export function createLiveSettingsAdapter(
   const chatForm = getForm<Record<string, unknown>>('ui-chat')
 
   const readGeneralHostPrefs = (): SettingsGeneralHostPrefs => {
+    const feedback = coreInfraForm?.getSnapshot()
     const chatSnap = chatForm?.getSnapshot()
     const chatVal = isRecord(chatSnap?.value) ? chatSnap.value : undefined
     const devTools = configForms?.developerTools
@@ -3703,6 +3704,8 @@ export function createLiveSettingsAdapter(
       ...(transcriptView ? { transcriptView } : {}),
       ...(chatForm ? { chatPrefsAvailable: chatSnap?.status !== 'unavailable' } : {}),
       chatPrefsWritable: isFormEditable(chatSnap),
+      feedbackProactiveSuggest: feedback?.value?.feedbackProactiveSuggest !== false,
+      feedbackWritable: isFormEditable(feedback),
       ...(devTools ? { developerTools: Boolean(devTools.enabled.getSnapshot()) } : {}),
       developerToolsWritable: Boolean(devTools),
     }
@@ -3810,6 +3813,7 @@ export function createLiveSettingsAdapter(
     }
   }
   if (chatForm) cleanups.push(chatForm.subscribe(syncGeneralPrefs))
+  if (coreInfraForm) cleanups.push(coreInfraForm.subscribe(syncGeneralPrefs))
   if (configForms?.developerTools) {
     cleanups.push(configForms.developerTools.enabled.subscribe(syncGeneralPrefs))
   }
@@ -4494,6 +4498,13 @@ export function createLiveSettingsAdapter(
           return
         }
         options.openWorkshopPanel?.('plugins')
+      },
+      async setFeedbackProactiveSuggest(enabled) {
+        if (!coreInfraForm || !isFormEditable(coreInfraForm.getSnapshot()) ||
+          !await coreInfraForm.set('feedbackProactiveSuggest', enabled)) {
+          throw new Error('Feedback setting unavailable')
+        }
+        syncGeneralPrefs()
       },
       async setLinkOpening(value) {
         if (!chatForm || !isFormEditable(chatForm.getSnapshot())) {

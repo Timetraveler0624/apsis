@@ -143,6 +143,7 @@ export const RESERVED_TOOL_NAMES = new Set([
   'session_event_search',
   'session_event_trace',
   'session_history_lookup',
+  'draft_feedback',
   'session_search',
   'session_send_message',
   'session_trace',

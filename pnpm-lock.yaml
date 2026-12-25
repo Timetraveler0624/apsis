@@ -760,6 +760,12 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 4.1.11(@opentelemetry/api@1.9.1)(@types/node@24.19.2)(vite@8.3.8(@types/node@24.19.2)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
+      yaml:
+        specifier: 'catalog:'
+        version: 2.9.1
 
   packages/core-infra:
     dependencies:
@@ -835,6 +841,9 @@ importers:
       '@deepseek-ai/dsh-token-meter':
         specifier: 'catalog:'
         version: 0.3.0-rc.5(653fd802227b921953692e07fffdce56)
+      '@deepseek-ai/dsh-tools':
+        specifier: 'catalog:'
+        version: 0.3.0-rc.5(2588ea8eb3ccfdbedf12c4741e01317a)
       '@deepseek-ai/schemastery':
         specifier: 3.20.1
         version: 3.20.1
@@ -1285,6 +1294,9 @@ importers:
         specifier: 'catalog:'
         version: 19.3.1(react@19.3.1)
     devDependencies:
+      '@apsis-ai/core-infra':
+        specifier: workspace:*
+        version: link:../core-infra
       '@deepseek-ai/dsh-client-locale':
         specifier: 'catalog:'
         version: 0.3.0-rc.5(@deepseek-ai/cordis@4.2.1)

@@ -279,6 +279,8 @@ export interface ApsisCompactionConfigSnapshotLike {
 }
 
 export interface ApsisCoreInfraSnapshotLike {
+  readonly feedbackRedaction?: import('@apsis-ai/core-infra/feedback-shared').FeedbackRedactionHints
+  readonly feedbackEnvironment?: import('@apsis-ai/core-infra/feedback-shared').FeedbackEnvironment
   readonly revision?: number
   readonly runtime?: ApsisRuntimeInfoLike
   readonly scheduler?: ApsisSchedulerSnapshotLike

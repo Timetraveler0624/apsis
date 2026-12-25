@@ -1330,6 +1330,8 @@ export function createMockSettingsAdapter(
     canOpenSettingsDocument: true,
     canOpenClassicSettings: true,
     generalPrefs: {
+      feedbackProactiveSuggest: true,
+      feedbackWritable: true,
       linkOpening: 'sidebar',
       transcriptView: 'detailed',
       chatPrefsAvailable: true,
@@ -2541,6 +2543,12 @@ export function createMockSettingsAdapter(
       },
       openPluginManager() {
         // No-op in mock adapter.
+      },
+      async setFeedbackProactiveSuggest(enabled) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          generalPrefs: { ...prev.generalPrefs, feedbackProactiveSuggest: enabled },
+        }))
       },
       async setLinkOpening(value) {
         pluginsBox.update(prev => ({

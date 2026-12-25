@@ -281,6 +281,8 @@ export interface CompactionConfigSnapshot {
 }
 
 export interface ApsisCoreInfraSnapshot {
+  readonly feedbackRedaction?: import('./feedback-shared.js').FeedbackRedactionHints
+  readonly feedbackEnvironment?: import('./feedback-shared.js').FeedbackEnvironment
   readonly revision: number
   readonly runtime: ApsisRuntimeInfo
   readonly scheduler: SchedulerSnapshot

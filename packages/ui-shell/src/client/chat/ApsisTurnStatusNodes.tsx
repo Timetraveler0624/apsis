@@ -1,16 +1,10 @@
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { sanitizeApsisDiagnosticText } from '@apsis-ai/core-infra/feedback-shared'
+import { errorFeedback, FeedbackContext } from '../feedback/entries.js'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import styles from './ApsisTurnStatusNodes.module.css'
 
-/**
- * Replaces leaked upstream host branding (`DSH`, `dsh web`) with `Apsis` in user-visible
- * diagnostics and error messages while preserving underlying technical codes/details.
- */
-export function sanitizeApsisDiagnosticText(raw: string): string {
-  return raw
-    .replace(/\bdsh\s+web\b/gi, 'Apsis')
-    .replace(/\bDSH\b/g, 'Apsis')
-}
+export { sanitizeApsisDiagnosticText }
 
 export interface TurnErrorNodeDataLike {
   readonly message: string
@@ -484,6 +478,7 @@ export function createApsisTurnErrorNodeSlot(
   deps: ApsisTurnStatusActionDeps,
 ): (props: ApsisTurnErrorSlotProps) => ReactNode {
   return memo(function ApsisTurnErrorNodeSlot(props: ApsisTurnErrorSlotProps): ReactNode {
+    const openFeedback = useContext(FeedbackContext)
     const t = deps.resolveT(props.t)
     const sessionId = props.sessionId
     const mountedRef = useRef(true)
@@ -658,6 +653,19 @@ export function createApsisTurnErrorNodeSlot(
               {t('chat.error.retryBtn')}
             </button>
           ) : null}
+
+          {classified.category !== 'interrupted' && (
+            <button
+              type="button"
+              className={styles.actionBtn}
+              data-apsis-error-action="feedback"
+              onClick={() => openFeedback(errorFeedback(
+                sessionId, classified.category, props.node.data.code, classified.humanMessage, t('chat.error.title'),
+              ))}
+            >
+              {t('feedback.report')}
+            </button>
+          )}
 
           {classified.technicalDetails ? (
             <button

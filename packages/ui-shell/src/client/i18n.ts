@@ -1,3 +1,4 @@
+import { FEEDBACK_EN, FEEDBACK_ZH } from './feedback/i18n.js'
 import { ONBOARDING_EN, ONBOARDING_ZH } from './onboarding/onboarding-i18n.js'
 import { MCP_SETTINGS_EN, MCP_SETTINGS_ZH } from './settings/mcp-i18n.js'
 
@@ -2264,6 +2265,7 @@ export const APSIS_SHELL_ZH = {
   'atlas.toast.loungeArchiveAllRunning': '活跃客厅群聊正在发言中，暂不可归档',
   'atlas.toast.loungeDeleteBlocked': '客厅入口不可删除；拖至黑洞外圈可批量归档群聊',
   ...MCP_SETTINGS_ZH,
+  ...FEEDBACK_ZH,
   ...ONBOARDING_ZH,
 } as const
 
@@ -4531,6 +4533,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'atlas.toast.loungeArchiveAllRunning': 'Active Lounge rooms are currently speaking and cannot be archived yet',
   'atlas.toast.loungeDeleteBlocked': 'Lounge cannot be deleted; drag to outer ring to batch-archive rooms',
   ...MCP_SETTINGS_EN,
+  ...FEEDBACK_EN,
   ...ONBOARDING_EN,
 }
 

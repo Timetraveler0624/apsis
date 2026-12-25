@@ -5,6 +5,7 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HostObservable } from '../src/client/chat/apsis-stores.js'
+import { FeedbackContext } from '../src/client/feedback/entries.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { createApsisDraftStore } from '../src/client/navigation/draft-store.js'
 import { ApsisLeftRail } from '../src/client/navigation/ApsisLeftRail.js'
@@ -1101,6 +1102,27 @@ describe('ApsisLoungePage — LoungeRelayBar Idle-Hidden & §5 Single-Protagonis
 // ---------------------------------------------------------------------------
 
 describe('ApsisLoungePage — LoungeComposer IME-safe @mention, @all Hint & Metal Key', () => {
+  it('opens /feedback locally without sending the command to the room', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter({ scenario: 'active-chat' })
+      const room = adapter.state.getSnapshot().rooms[0]!
+      const open = vi.fn()
+      const onSend = vi.fn()
+      await act(async () => {
+        root.render(createElement(FeedbackContext.Provider, { value: open },
+          createElement(LoungeComposer, {
+            room, adapter, draftStore: createApsisDraftStore(), onSend, onStopRelay: async () => {}, t: tEn,
+          })))
+      })
+      const textarea = container.querySelector('[data-testid="lounge-composer-input"]')!
+      act(() => changeInputValue(textarea, '/feedback room draft', 20))
+      act(() => container.querySelector('[data-apsis-metal-send="true"] button')!.click())
+      expect(open).toHaveBeenCalledWith({ source: 'slash', sessionId: room.sessionId, description: 'room draft' })
+      expect(onSend).not.toHaveBeenCalled()
+      expect(textarea.value).toBe('')
+    })
+  })
+
   it('ignores Enter/ArrowDown during IME composition, inserts mention on non-composing keyboard selection, shows @all hop-cap hint, and handles send/stop metal key', async () => {
     await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchKeyDown }) => {
       const adapter = makeAdapter({ scenario: 'mention-picker' })

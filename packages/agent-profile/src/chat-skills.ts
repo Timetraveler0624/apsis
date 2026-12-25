@@ -42,6 +42,7 @@ export const APSIS_CHAT_ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'web_fetch',
   'ask_user_question',
   'session_history_lookup',
+  'draft_feedback',
   'skill',
   'trigger_control',
 ])

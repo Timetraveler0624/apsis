@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -22,6 +23,7 @@ import { ApsisBorderBeam } from '../../fx/ApsisBorderBeam.js'
 import { ApsisMetalSend } from '../../fx/ApsisMetalSend.js'
 import { APSIS_ATTACH_MENU_DEFAULTS } from '../../fx/stage.js'
 import { normalizeApsisSessionId } from '../../chat/apsis-stores.js'
+import { FeedbackContext, parseFeedbackCommand } from '../../feedback/entries.js'
 import {
   ApsisContextVial,
   resolveContextVialLevel,
@@ -570,6 +572,7 @@ export function LoungeComposer({
   onStopRelay,
   t,
 }: LoungeComposerProps): ReactNode {
+  const openFeedback = useContext(FeedbackContext)
   const draftStore = useMemo(
     () => providedDraftStore ?? getSharedApsisDraftStore(),
     [providedDraftStore],
@@ -1159,6 +1162,16 @@ export function LoungeComposer({
       return
     }
     const targetRoomId = room.sessionId
+    const feedback = parseFeedbackCommand(trimmed)
+    if (feedback !== undefined) {
+      openFeedback({ source: 'slash', sessionId: targetRoomId, description: feedback })
+      textRef.current = ''
+      setText('')
+      clearPersistedLocalDraft(targetRoomId)
+      bumpLoungeDraftRevision(draftStore, targetRoomId)
+      setMentionSpan(null)
+      return
+    }
     const targetGen = roomGenRef.current
     const snapshotText = trimmed
     const snapshotAttachments = attachments
@@ -1252,6 +1265,7 @@ export function LoungeComposer({
     pendingAttachmentCount,
     room.sessionId,
     onSend,
+    openFeedback,
     draftStore,
     adapter,
     clearPersistedLocalDraft,

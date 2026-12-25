@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { FeedbackContext } from '../../feedback/entries.js'
 import type {
   SettingsLinkOpeningMode,
   SettingsTranscriptViewMode,
@@ -11,6 +12,7 @@ import {
   SettingsSectionHeader,
   SettingsSegment,
   SettingsSlider,
+  SettingsToggle,
   settingsControlsCss,
   useSettingsObservable,
   useSettingsTranslator,
@@ -45,6 +47,8 @@ export function GeneralSection({
   const pluginsState = useSettingsObservable(adapter.plugins.state)
   const memoryState = useSettingsObservable(adapter.memory.state)
   const { generalPrefs } = pluginsState
+  const openFeedback = useContext(FeedbackContext)
+  const [savingFeedback, setSavingFeedback] = useState(false)
 
   const [fieldErrors, setFieldErrors] = useState<Readonly<Record<string, string>>>({})
   const [compactionSaving, setCompactionSaving] = useState(false)
@@ -279,6 +283,36 @@ export function GeneralSection({
             }
           />
         )}
+      </SettingsCard>
+      <SettingsCard title={t('feedback.group')} data-testid="settings-feedback">
+        <SettingsRow label={t('feedback.send')} control={
+          <SettingsButton size="sm" onClick={() => openFeedback({ source: 'settings' })}>
+            {t('feedback.open')}
+          </SettingsButton>
+        } />
+        <SettingsRow
+          label={t('feedback.proactive')}
+          helpTip={t('feedback.help')}
+          control={
+            <SettingsToggle
+              ariaLabel={t('feedback.proactive')}
+              checked={generalPrefs.feedbackProactiveSuggest}
+              disabled={savingFeedback || !generalPrefs.feedbackWritable}
+              onChange={enabled => {
+                setSavingFeedback(true)
+                void runPrefAction('feedback', async () => {
+                  try {
+                    await adapter.plugins.setFeedbackProactiveSuggest(enabled)
+                  } catch {
+                    throw new Error(t('feedback.saveFailed'))
+                  } finally {
+                    if (mountedRef.current) setSavingFeedback(false)
+                  }
+                })
+              }}
+            />
+          }
+        />
       </SettingsCard>
     </div>
   )

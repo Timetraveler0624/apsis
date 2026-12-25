@@ -23,6 +23,14 @@
       "types": "./lib/session-history-lookup.d.ts",
       "default": "./lib/session-history-lookup.js"
     },
+    "./feedback": {
+      "types": "./lib/feedback.d.ts",
+      "default": "./lib/feedback.js"
+    },
+    "./feedback-shared": {
+      "types": "./lib/feedback-shared.d.ts",
+      "default": "./lib/feedback-shared.js"
+    },
     "./lsp-auto": {
       "types": "./lib/lsp-auto.d.ts",
       "default": "./lib/lsp-auto.js"
@@ -82,6 +90,7 @@
     "@deepseek-ai/dsh-subprocess": "catalog:",
     "@deepseek-ai/dsh-timeout": "catalog:",
     "@deepseek-ai/dsh-token-meter": "catalog:",
+    "@deepseek-ai/dsh-tools": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",

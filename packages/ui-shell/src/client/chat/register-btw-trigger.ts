@@ -72,7 +72,7 @@ export interface InputTriggerSourceLike {
     session: InputTriggerSessionProjectionLike,
     req: InputTriggerCandidateRequestLike,
   ): Promise<readonly InputTriggerCandidateLike[]>
-  onPick(pick: InputTriggerPickLike): InputTriggerPickOutcomeLike
+  onPick(pick: InputTriggerPickLike): InputTriggerPickOutcomeLike | { readonly text: string }
   matchSpace?(session: InputTriggerSessionProjectionLike, token: string): InputTriggerPickOutcomeLike
   matchEnter?(
     session: InputTriggerSessionProjectionLike,
@@ -513,6 +513,13 @@ export function registerBtwInputTrigger(
     onBranchCreated: options.onBranchCreated,
   })
 
+  return registerShellInputSource(ctx, source)
+}
+
+export function registerShellInputSource(
+  ctx: BtwInputTriggerContextLike,
+  source: InputTriggerSourceLike,
+): () => void {
   const bindOn = (targetCtx: BtwInputTriggerContextLike): (() => void) => {
     try {
       const svc =
@@ -537,7 +544,7 @@ export function registerBtwInputTrigger(
             activeCleanup?.()
             activeCleanup = null
           }
-        }, 'apsis-ui-shell: /btw input trigger')
+        }, `apsis-ui-shell: ${source.name} input trigger`)
       } else {
         activeCleanup = bindOn(child)
       }

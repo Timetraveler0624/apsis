@@ -1,6 +1,9 @@
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { join } from 'node:path'
+import { mountFeedbackSubmit } from './feedback-submit.js'
+import { feedbackRedactionHints } from './feedback-shared.js'
+import { localIdentity } from './feedback-identity.js'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
@@ -134,6 +137,7 @@ export interface ApsisCoreInfraService {
   isDailyForegroundBudgetExceeded(): boolean
   /** Current live automatic context-compaction trigger ratio (`0.15–0.85`, default `0.3`). */
   getAutoCompactionThresholdRatio(): number
+  feedbackProactiveSuggest(): boolean
   /** Record that context compaction started for `sessionId` (published over SSE for live UI feedback). */
   reportCompactionStart(sessionId: string, trigger: CompactionTriggerKind): void
   /** Record that context compaction ended for `sessionId` (clears active state; optionally records error). */
@@ -176,6 +180,10 @@ const ModelRouteSchema = z.object({
 export const Config = z.object({
   version: z.string().default('0.1.0').hidden(),
   storageDir: z.string().hidden(),
+  feedbackProactiveSuggest: z.boolean().default(true).volatile().extra(
+    'apsisUi',
+    uiMeta({ group: 'feedback', order: 60, i18nKey: 'apsis.coreInfra.fields.feedbackProactiveSuggest' }),
+  ),
   auxiliaryModel: ModelRouteSchema.default({ provider: '', model: '' })
     .volatile()
     .extra(
@@ -271,6 +279,7 @@ export const Config = z.object({
 export interface Config {
   version?: string
   storageDir?: string
+  feedbackProactiveSuggest?: Volatile<boolean> | boolean
   auxiliaryModel?: Volatile<ModelRouteConfig> | ModelRouteConfig
   organizerModel?: Volatile<ModelRouteConfig> | ModelRouteConfig
   judgeModel?: Volatile<ModelRouteConfig> | ModelRouteConfig
@@ -760,6 +769,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         instanceId: coreInstanceId,
       })
 
+      const disposeFeedback = mountFeedbackSubmit(child.webServer, admitRequest)
       const disposeUiModeRoute = mountUiModeWebRoute({
         webServer: child.webServer,
         controller: uiModeController,
@@ -789,6 +799,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       return () => {
         disposeOpenDirectoryRoute()
+        disposeFeedback()
         disposeNativePickerRoute()
         disposeUiModeRoute()
         for (const entry of externalTopics.values()) {
@@ -806,6 +817,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     startedAt: Date.now(),
   })
 
+  const feedbackRedaction = feedbackRedactionHints(localIdentity(), randomInt(2 ** 32))
   function buildSnapshot(): ApsisCoreInfraSnapshot {
     const { auxiliary, organizer, judge, sig } = computeModelSlotsViews()
     if (sig !== lastModelSlotsSig) {
@@ -816,6 +828,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     return {
       revision: snapshotRevision,
       runtime: info,
+      feedbackRedaction,
+      feedbackEnvironment: {
+        appVersion: info.version,
+        platform: process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux',
+        arch: process.arch,
+      },
       scheduler: scheduler.getSnapshot(),
       modelSlots: {
         revision: modelSlotsRevision,
@@ -869,6 +887,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     isDailyForegroundBudgetExceeded: () =>
       ledger.isDailyForegroundBudgetExceeded(getDailyForegroundTokenBudget()),
     getAutoCompactionThresholdRatio,
+    feedbackProactiveSuggest: () => readVolatile(config.feedbackProactiveSuggest, true),
     reportCompactionStart,
     reportCompactionEnd,
     clearCompactionError,

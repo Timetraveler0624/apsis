@@ -4,6 +4,10 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildProcessSummary } from '../src/client/chat/process-model.js'
+import { createApsisTurnErrorNodeSlot } from '../src/client/chat/ApsisTurnStatusNodes.js'
+import { FeedbackProvider } from '../src/client/feedback/FeedbackProvider.js'
+import { createFeedbackBridge } from '../src/client/feedback/entries.js'
+import { feedbackRedactionHints, type AssistantDraft } from '@apsis-ai/core-infra/feedback-shared'
 import { APSIS_SHELL_EN, APSIS_SHELL_ZH, createShellTranslator, type ApsisShellLocaleKey } from '../src/client/i18n.js'
 import {
   APSIS_THEME_CATALOG,
@@ -5818,6 +5822,157 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
     } finally {
       live.dispose()
     }
+  })
+})
+
+describe('Transparent feedback', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('persists the general switch through the live core config form', async () => {
+    let enabled = true
+    const set = vi.fn(async (_key: string, value: boolean) => { enabled = value; return true })
+    const form = {
+      getSnapshot: () => ({ value: { feedbackProactiveSuggest: enabled }, status: 'ready', writable: true }),
+      subscribe: () => () => {}, set,
+    }
+    const live = createLiveSettingsAdapter({ ctx: {
+      configForms: { get: (name: string) => name === 'apsis-core-infra' ? form : undefined } as never,
+    } })
+    try {
+      expect(live.plugins.state.getSnapshot().generalPrefs.feedbackProactiveSuggest).toBe(true)
+      await live.plugins.setFeedbackProactiveSuggest(false)
+      expect(set).toHaveBeenCalledWith('feedbackProactiveSuggest', false)
+      expect(live.plugins.state.getSnapshot().generalPrefs.feedbackProactiveSuggest).toBe(false)
+    } finally {
+      live.dispose()
+    }
+  })
+
+  it('reviews a private draft, protects edits, supports offline fallbacks and retries only on confirmation', async () => {
+    await withMountedDom(async ({ root, doc, win, changeInputValue, dispatchWindowKeyDown }) => {
+      const adapter = makeAdapter()
+      const network = vi.fn()
+      vi.stubGlobal('fetch', network)
+      const github = vi.fn()
+      win.open = github
+      const blob = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:local')
+      let topic: { drafts: AssistantDraft[] } = { drafts: [] }
+      const listeners = new Set<() => void>()
+      const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
+      const env = { appVersion: '0.1.0', platform: 'darwin', arch: 'arm64' }
+      const feedbackRedaction = feedbackRedactionHints({ username: 'fixture-login' }, 456)
+      const services = {
+        apsisCoreInfraClient: {
+          store: { getSnapshot: () => ({ feedbackEnvironment: env, feedbackRedaction }), subscribe },
+          getTopicStatus: () => 'unavailable',
+          topicStore: () => ({ getSnapshot: () => topic, subscribe }),
+        },
+        apsisAgentProfileClient: {
+          store: { getSnapshot: () => ({ sessions: { main: { presetId: 'apsis-chat' } } }), subscribe },
+        },
+        sessions: { list: { subscribe } },
+        modelDirectories: { directoryFor: () => ({ store: {
+          getSnapshot: () => ({ current: { provider: 'example', model: 'model-one' } }),
+        } }) },
+      }
+      const ErrorCard = createApsisTurnErrorNodeSlot({ resolveT: () => tZh })
+      const ctx = { get: (key: string) => services[key as keyof typeof services] }
+      const bridge = createFeedbackBridge(ctx, () => 'main', tZh)
+      await act(async () => {
+        root.render(createElement(FeedbackProvider, {
+          ctx, settings: adapter, bridge, t: tZh,
+          children: [
+            createElement(GeneralSection, { key: 'settings', adapter, t: tZh }),
+            ...['NETWORK', 'INTERRUPTED'].map(code => createElement(ErrorCard, {
+              key: code, sessionId: 's_main',
+              node: { kind: 'turn-error', data: { code, message: 'DSH sk-private echoed-conversation' } },
+            })),
+          ],
+        }))
+      })
+      const button = (text: string) => {
+        const item = doc.body.querySelectorAll('button').find(b => b.textContent === text)
+        if (!item) throw new Error('Missing button ' + text + ': ' + doc.body.textContent)
+        return item
+      }
+      const click = async (text: string) => act(async () => { button(text).click(); await flushMicrotasks() })
+      const editor = () => doc.body.querySelector('[data-apsis-feedback]')!
+      const preview = () => JSON.parse(editor().querySelector('pre')!.textContent)
+      const toggle = doc.body.querySelector('[data-testid="settings-feedback"]')!.querySelector('[role="switch"]')!
+      expect(toggle.getAttribute('aria-label')).toBe(tZh('feedback.proactive'))
+      expect(toggle.getAttribute('aria-checked')).toBe('true')
+      await act(async () => toggle.click())
+      expect(toggle.getAttribute('aria-checked')).toBe('false')
+      await act(async () => toggle.click())
+      await click('打开反馈')
+      expect(button('确认提交').disabled).toBe(true)
+      await click('查看将发送的内容')
+      expect(preview()).toMatchObject({ source: 'settings', includeDiagnostics: true, diagnostics: env })
+      const titleInput = editor().querySelectorAll('input').find(field => field.type === 'text')!
+      act(() => changeInputValue(titleInput, 'My edits by fixture-login'))
+      expect(preview().title).toBe('My edits by <USER>')
+      expect(preview().diagnostics).not.toHaveProperty('feedbackRedaction')
+      act(() => { dispatchWindowKeyDown({ key: 'Escape', isComposing: true }) })
+      expect(editor()).toBeTruthy()
+      topic = { drafts: [{
+        id: 'draft', sessionId: 'main', expiresAt: Date.now() + 60000,
+        category: 'feature', title: 'New draft', description: 'sk-private',
+      }] }
+      act(() => listeners.forEach(fn => fn()))
+      expect(titleInput.value).toBe('My edits by fixture-login')
+      expect(doc.activeElement).toBe(titleInput)
+      await click('载入草稿')
+      expect(editor().textContent).toContain(tZh('feedback.assistant'))
+      await click('查看将发送的内容')
+      expect(preview()).toMatchObject({ title: 'New draft', category: 'feature', description: '[REDACTED]' })
+      await click('不再主动提议')
+      expect(toggle.getAttribute('aria-checked')).toBe('false')
+      expect(editor().textContent).toContain(tZh('feedback.muted'))
+      expect(preview().title).toBe('New draft')
+      act(() => { dispatchWindowKeyDown({ key: 'Escape' }) })
+      expect(editor()).toBeNull()
+      expect(doc.body.querySelectorAll('[data-apsis-error-action="feedback"]')).toHaveLength(1)
+      await click('反馈此问题')
+      await click('查看将发送的内容')
+      expect(preview()).toMatchObject({ source: 'error-card', category: 'bug', diagnostics: {
+        ...env, preset: 'apsis-chat', modelProvider: 'example', modelId: 'model-one',
+        errorCode: 'NETWORK', errorCategory: 'network', errorSummary: tZh('chat.error.network'),
+      } })
+      expect(editor().textContent).not.toMatch(/echoed-conversation|private/)
+      act(() => editor().querySelector('input[type="checkbox"]')!.click())
+      expect(preview().includeDiagnostics).toBe(false)
+      expect(preview()).not.toHaveProperty('diagnostics')
+      await click('GitHub 提交')
+      expect(github).toHaveBeenCalledOnce()
+      expect(github.mock.calls[0]![0]).not.toContain('errorSummary')
+      await click('导出诊断包')
+      expect(JSON.parse(await (blob.mock.calls[0]![0] as Blob).text())).toEqual(preview())
+      expect(network).not.toHaveBeenCalled()
+      const before = preview()
+      let resolve!: (res: Response) => void
+      network.mockReturnValueOnce(new Promise<Response>(done => { resolve = done }))
+      await click('确认提交')
+      expect(button('提交中…').disabled).toBe(true)
+      act(() => { dispatchWindowKeyDown({ key: 'Escape' }) })
+      expect(editor()).toBeTruthy()
+      await act(async () => resolve(Response.json({ ok: false }, { status: 504 })))
+      expect(editor().textContent).toContain('你的内容已保留')
+      expect(preview()).toEqual(before)
+      network.mockResolvedValueOnce(Response.json({ ok: true, issueNumber: 123 }))
+      await click('确认提交')
+      expect(network).toHaveBeenCalledTimes(2)
+      expect(network.mock.calls[1]![0]).toBe('/api/apsis/feedback/submit')
+      expect(JSON.parse(network.mock.calls[1]![1].body)).toEqual(before)
+      expect(editor().textContent).toContain('反馈已收到，谢谢你的帮助（#123）')
+      await click('关闭')
+      act(() => root.render(null))
+      bridge.dispose()
+      expect(listeners.size).toBe(0)
+      expect(editor()).toBeNull()
+    })
   })
 })
 

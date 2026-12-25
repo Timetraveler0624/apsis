@@ -113,6 +113,8 @@ import {
 } from './onboarding/index.js'
 import { registerBatch2PrismSlots, type PrismModelDirectoryLike } from './prism/index.js'
 import { createArtifactsController, type ArtifactsControllerHandle } from './artifacts/index.js'
+import { FeedbackProvider } from './feedback/FeedbackProvider.js'
+import { createFeedbackBridge } from './feedback/entries.js'
 import {
   AppearanceProvider,
   ApsisSettingsPage,
@@ -1950,7 +1952,7 @@ export function apply(ctx: ClientContextLike): void {
     })
     const loungeRightbarBridge = createLoungeRightbarBridge()
 
-    const getMainSessionIdForOnboarding = (): string | undefined => {
+    const getMainSessionId = (): string | undefined => {
       try {
         const sessionsSvc = safeGetService<{
           readonly list?: {
@@ -1979,9 +1981,10 @@ export function apply(ctx: ClientContextLike): void {
       }
     }
 
+    const feedbackBridge = createFeedbackBridge(ctx, getMainSessionId, defaultTranslate)
     const onboardingController = createApsisOnboardingController({
       modelsAdapter: settingsAdapter.models,
-      getActiveSessionId: getMainSessionIdForOnboarding,
+      getActiveSessionId: getMainSessionId,
       getModelDirectory: sessionId => {
         const directories = safeGetService<{
           directoryFor?(id: string): PrismModelDirectoryLike | null | undefined
@@ -2161,30 +2164,32 @@ export function apply(ctx: ClientContextLike): void {
           <ApsisMetalContextKeeper />
           <AppearanceProvider store={appearanceStore}>
             <WindowEnvironmentProvider store={windowEnvironmentStore}>
-              <ConnectedApsisShellBody
-                ctx={ctx}
-                rootProps={props}
-                layoutStore={layoutStore}
-                layout={layout}
-                supervisor={supervisor}
-                getSidebarRight={getSidebarRight}
-                navigationBridge={heroNavigationBridge}
-                sessionActionsBridge={sessionActionsBridge}
-                workspaceActionsBridge={workspaceActionsBridge}
-                partnerActionsBridge={partnerActionsBridge}
-                environmentStore={windowEnvironmentStore}
-                appearanceStore={appearanceStore}
-                onOpenLoungeRoom={openLoungeRoom}
-                onOpenLoungeCreate={openLoungeCreate}
-                onOpenUserPersonas={openUserPersonasFromLounge}
-                loungeAdapter={liveLoungeAdapter}
-                loungeRightbarBridge={loungeRightbarBridge}
-                onOpenArtifactInFocus={openArtifactInFocus}
-                atlasMinimizeBridge={atlasMinimizeBridge}
-                draftStore={draftStore}
-                onboardingController={onboardingController}
-                t={t}
-              />
+              <FeedbackProvider ctx={ctx} settings={settingsAdapter} bridge={feedbackBridge} t={t}>
+                <ConnectedApsisShellBody
+                  ctx={ctx}
+                  rootProps={props}
+                  layoutStore={layoutStore}
+                  layout={layout}
+                  supervisor={supervisor}
+                  getSidebarRight={getSidebarRight}
+                  navigationBridge={heroNavigationBridge}
+                  sessionActionsBridge={sessionActionsBridge}
+                  workspaceActionsBridge={workspaceActionsBridge}
+                  partnerActionsBridge={partnerActionsBridge}
+                  environmentStore={windowEnvironmentStore}
+                  appearanceStore={appearanceStore}
+                  onOpenLoungeRoom={openLoungeRoom}
+                  onOpenLoungeCreate={openLoungeCreate}
+                  onOpenUserPersonas={openUserPersonasFromLounge}
+                  loungeAdapter={liveLoungeAdapter}
+                  loungeRightbarBridge={loungeRightbarBridge}
+                  onOpenArtifactInFocus={openArtifactInFocus}
+                  atlasMinimizeBridge={atlasMinimizeBridge}
+                  draftStore={draftStore}
+                  onboardingController={onboardingController}
+                  t={t}
+                />
+              </FeedbackProvider>
             </WindowEnvironmentProvider>
           </AppearanceProvider>
         </ShellErrorBoundary>
@@ -2817,6 +2822,7 @@ export function apply(ctx: ClientContextLike): void {
       loungeDeepLink.clear()
       liveMemoryPageAdapter.dispose()
       memoryDeepLink.clear()
+      feedbackBridge.dispose()
       settingsAdapter.dispose()
       settingsDeepLink.clear()
       automationDeepLink.clear()

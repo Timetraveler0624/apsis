@@ -862,6 +862,8 @@ export type SettingsLinkOpeningMode = 'sidebar' | 'new-tab'
 export type SettingsTranscriptViewMode = 'compact' | 'standard' | 'detailed' | 'verbose'
 
 export interface SettingsGeneralHostPrefs {
+  readonly feedbackProactiveSuggest: boolean
+  readonly feedbackWritable: boolean
   readonly linkOpening?: SettingsLinkOpeningMode
   readonly transcriptView?: SettingsTranscriptViewMode
   readonly chatPrefsAvailable?: boolean
@@ -921,6 +923,7 @@ export interface SettingsPluginsSectionAdapter {
   setPluginEnabled(entryId: string, enabled: boolean): Promise<void>
   openPluginManager(): void
   setLinkOpening(value: SettingsLinkOpeningMode): Promise<void>
+  setFeedbackProactiveSuggest(enabled: boolean): Promise<void>
   setTranscriptView(value: SettingsTranscriptViewMode): Promise<void>
   setDeveloperTools(enabled: boolean): Promise<void>
   openSettingsDocument(): Promise<void>

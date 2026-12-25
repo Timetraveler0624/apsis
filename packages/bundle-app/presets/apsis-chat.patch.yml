@@ -33,6 +33,7 @@
                 - web_fetch
                 - ask_user_question
                 - session_history_lookup
+                - draft_feedback
                 - skill
                 - trigger_control
           - id: time-context

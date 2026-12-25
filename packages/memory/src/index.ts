@@ -6,10 +6,12 @@ import {
   PreemptedByForegroundError,
   SchedulerDisposedError,
   StaleGenerationError,
+  resolveConnectionRequestRejection,
   TaskCancelledError,
   writeJsonAtomicSync,
   type ApsisFieldUiMeta,
   type ApsisLastError,
+  type HostConnectionAuthLike,
   type ModelRouteConfig,
 } from '@apsis-ai/core-infra'
 import { Context, symbols as cordisSymbols, type Volatile } from '@deepseek-ai/cordis'
@@ -864,10 +866,6 @@ export interface Config {
 }
 
 export const name = 'apsis-memory'
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
-}
 
 interface AgentRuntimeState {
   revision: number
@@ -13516,11 +13514,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
-        const conn = (ctx as unknown as { get(k: 'connection'): HostConnectionGate | undefined }).get('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') {
-          return 503
-        }
-        return conn.requestRejection(req)
+        const conn = (ctx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }).get('connection')
+        return resolveConnectionRequestRejection(conn, req, 503)
       }
       webBridge = mountMemoryWebRoutes(
         child.webServer,

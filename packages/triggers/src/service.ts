@@ -2,7 +2,11 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { join } from 'node:path'
 import type { ApsisAgentProfileService } from '@apsis-ai/agent-profile'
-import type { ApsisCoreInfraService } from '@apsis-ai/core-infra'
+import {
+  resolveConnectionRequestRejection,
+  type ApsisCoreInfraService,
+  type HostConnectionAuthLike,
+} from '@apsis-ai/core-infra'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -186,10 +190,6 @@ export interface ApsisTriggersService {
   }): PreToolDecision | undefined
   refreshNativeSchedules(): Promise<void>
   dispose(): void
-}
-
-interface OptionalHostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
 }
 
 interface OptionalMemoryService {
@@ -2180,10 +2180,9 @@ export function createApsisTriggersService(
     webCtx.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
         const conn = (
-          webCtx as unknown as { get(k: 'connection'): OptionalHostConnectionGate | undefined }
+          webCtx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }
         ).get('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') return 401
-        return conn.requestRejection(req)
+        return resolveConnectionRequestRejection(conn, req, 401)
       }
 
       webBridge = mountTriggersWebRoutes({

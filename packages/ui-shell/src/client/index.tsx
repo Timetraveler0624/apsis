@@ -598,16 +598,6 @@ function ConnectedApsisShellBody({
     () => (onboardingController ? onboardingController.store.getSnapshot() : null),
     () => (onboardingController ? onboardingController.store.getSnapshot() : null),
   )
-  const onboardingSuppressed =
-    layoutState.posture === 'page' || layoutState.posture === 'atlas'
-  const onboardingCardOpen = Boolean(
-    onboardingSnapshot &&
-      onboardingSnapshot.status === 'ready' &&
-      onboardingSnapshot.needsModel &&
-      onboardingSnapshot.presentation === 'open' &&
-      !onboardingSuppressed,
-  )
-
   const shellRef = useRef<HTMLDivElement>(null)
   const rightbarRef = useRef<HTMLElement>(null)
   const [metrics, setMetrics] = useState<ShellMetrics>(DEFAULT_SHELL_METRICS)
@@ -665,6 +655,15 @@ function ConnectedApsisShellBody({
     : layoutState.panelInfo.activePanelId
   const activePanelId = normalizeWorkshopPanelId(rawActivePanelId)
   const isLoungeActive = isLoungePanelId(activePanelId)
+  const onboardingSuppressed =
+    layoutState.posture === 'page' || layoutState.posture === 'atlas' || isLoungeActive
+  const onboardingCardOpen = Boolean(
+    onboardingSnapshot &&
+      onboardingSnapshot.status === 'ready' &&
+      onboardingSnapshot.needsModel &&
+      onboardingSnapshot.presentation === 'open' &&
+      !onboardingSuppressed,
+  )
 
   const loungeRightbarState = useSyncExternalStore(
     useCallback(

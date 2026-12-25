@@ -20,8 +20,10 @@ import z from '@deepseek-ai/schemastery'
 import {
   createApsisActionHandler,
   createApsisSnapshotHandler,
+  resolveConnectionRequestRejection,
   type ApsisCoreInfraService,
   type ApsisFieldUiMeta,
+  type HostConnectionAuthLike,
 } from '@apsis-ai/core-infra'
 import {
   ANTHROPIC_FORBIDDEN_OAUTH_REFS,
@@ -657,10 +659,6 @@ export interface WebProvidersRuntimeOverrides {
 
 export const name = 'apsis-web-providers'
 export const inject = ['web']
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
-}
 
 const MAX_RECENT_SEARCHES = 20
 export const DEFAULT_REQUEST_TIMEOUT_MS = 55_000
@@ -1599,9 +1597,8 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
-        const conn = getOptionalService<HostConnectionGate>(ctx, 'connection')
-        if (!conn || typeof conn.requestRejection !== 'function') return 503
-        return conn.requestRejection(req)
+        const conn = getOptionalService<HostConnectionAuthLike>(ctx, 'connection')
+        return resolveConnectionRequestRejection(conn, req, 503)
       }
 
       const offSnapshot = child.webServer.register({

@@ -16,6 +16,10 @@ import {
   MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
 } from './compaction-policy.js'
 import {
+  resolveConnectionRequestRejection,
+  type HostConnectionAuthLike,
+} from './http-action.js'
+import {
   AuxiliaryModelGateway,
   type AuxiliaryModelCallResult,
   type AuxiliaryModelPromptInput,
@@ -276,10 +280,6 @@ export interface Config {
 }
 
 export const name = 'apsis-core-infra'
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
-}
 
 export function apply(ctx: Context, config: Config = {}): void {
   const profileCtx = (ctx as unknown as { get(key: string): { name?: string } | undefined }).get('profileContext')
@@ -704,12 +704,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
-        const conn = (ctx as unknown as { get(k: 'connection'): HostConnectionGate | undefined }).get('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') {
-          // Fail closed when Host authentication gate is not ready
-          return 503
-        }
-        return conn.requestRejection(req)
+        const conn = (ctx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }).get('connection')
+        return resolveConnectionRequestRejection(conn, req, 503)
       }
 
       sseBridge = mountCoreInfraWebRoutes({

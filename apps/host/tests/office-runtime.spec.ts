@@ -14,6 +14,7 @@ import { bootApsisHost } from '../src/index.js'
 const requireFromHost = createRequire(import.meta.url)
 const dshBasePatchPath = requireFromHost.resolve('@deepseek-ai/dsh-base/cordis.patch.yml')
 const dshWebAppPatchPath = requireFromHost.resolve('@deepseek-ai/dsh-web-app/cordis.patch.yml')
+const dshWebAppCuaPatchPath = requireFromHost.resolve('@deepseek-ai/dsh-web-app/cua.patch.yml')
 const apsisBundlePatchPath = requireFromHost.resolve('@apsis-ai/bundle-app/cordis.patch.yml')
 
 const requireFromWebApp = createRequire(requireFromHost.resolve('@deepseek-ai/dsh-web-app/package.json'))
@@ -56,6 +57,7 @@ function loadComposedOfficeRows(): ComposedOfficeRows {
     [
       loadOverlayPatches('apsis-test', dshBasePatchPath),
       loadOverlayPatches('apsis-test', dshWebAppPatchPath),
+      loadOverlayPatches('apsis-test', dshWebAppCuaPatchPath),
       loadOverlayPatches('apsis-test', apsisBundlePatchPath),
     ],
     message => warnings.push(message),
@@ -126,7 +128,7 @@ async function evaluateOfficeRowsWithRealLoader(options: EvaluateOfficeRowsOptio
         cwd: options.dshHome,
         home: options.dshHome,
         startedBundles: [],
-        overlays: [],
+        overlayPaths: [],
         telemetryDisabledEnv: undefined,
       })
     }
@@ -621,15 +623,15 @@ describe('Office managed runtime (`workspace-dependencies` & `skill-office`) com
         })
 
         const toolsSvc = (desktopHost.ctx as unknown as {
-          get(name: 'tools'): { schemas(): readonly { name: string }[] } | undefined
+          get(name: 'tools'): { getAll(): readonly { name: string }[] } | undefined
         }).get('tools')
-        expect(toolsSvc?.schemas().map(t => t.name)).toContain('load_workspace_dependencies')
+        expect(toolsSvc?.getAll().map(t => t.name)).toContain('load_workspace_dependencies')
 
         const skillsSvc = (desktopHost.ctx as unknown as {
           get(name: 'skills'): { get(name: string): Promise<{ content: string } | undefined> } | undefined
         }).get('skills')
-        const docxSkill = await skillsSvc?.get('office-docx')
-        expect(docxSkill?.content).toMatch(/## Python environment\n\n.*`load_workspace_dependencies`/u)
+        const officeSkill = await skillsSvc?.get('office')
+        expect(officeSkill?.content).toMatch(/## Python environment\n\n.*`load_workspace_dependencies`/u)
 
         const officeKitSvc = (desktopHost.ctx as unknown as {
           get(name: 'officeKit'): { outputDirectory: string } | undefined
@@ -660,16 +662,16 @@ describe('Office managed runtime (`workspace-dependencies` & `skill-office`) com
         expect(skillEntry?.fiber?.effectiveConfig).toStrictEqual({ pythonEnvironment: 'user' })
 
         const toolsSvc = (relativeHost.ctx as unknown as {
-          get(name: 'tools'): { schemas(): readonly { name: string }[] } | undefined
+          get(name: 'tools'): { getAll(): readonly { name: string }[] } | undefined
         }).get('tools')
-        expect(toolsSvc?.schemas().map(t => t.name)).not.toContain('load_workspace_dependencies')
+        expect(toolsSvc?.getAll().map(t => t.name)).not.toContain('load_workspace_dependencies')
 
         const skillsSvc = (relativeHost.ctx as unknown as {
           get(name: 'skills'): { get(name: string): Promise<{ content: string } | undefined> } | undefined
         }).get('skills')
-        const docxSkill = await skillsSvc?.get('office-docx')
-        expect(docxSkill?.content).toMatch(/## Python environment\n\n.*`python3` or `python` on PATH/u)
-        expect(docxSkill?.content).not.toContain('load_workspace_dependencies')
+        const officeSkill = await skillsSvc?.get('office')
+        expect(officeSkill?.content).toMatch(/## Python environment\n\n.*`python3` or `python` on PATH/u)
+        expect(officeSkill?.content).not.toContain('load_workspace_dependencies')
       } finally {
         await relativeHost.stop()
       }

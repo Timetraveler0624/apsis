@@ -3,7 +3,13 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSy
 import type { IncomingMessage } from 'node:http'
 import { basename, dirname, resolve } from 'node:path'
 import type { ApsisAgentProfileService } from '@apsis-ai/agent-profile'
-import type { ApsisCoreInfraService, ApsisFieldUiMeta, ApsisLastError } from '@apsis-ai/core-infra'
+import {
+  resolveConnectionRequestRejection,
+  type ApsisCoreInfraService,
+  type ApsisFieldUiMeta,
+  type ApsisLastError,
+  type HostConnectionAuthLike,
+} from '@apsis-ai/core-infra'
 import { symbols as cordisSymbols, type Context, type Volatile } from '@deepseek-ai/cordis'
 import {
   emitAgentEvent,
@@ -310,7 +316,8 @@ export const Config = z.object({
     .min(1)
     .max(10)
     .default(3)
-    .volatile(),
+    .volatile()
+    .hidden(),
   humanDisplayName: z
     .string()
     .default('User')
@@ -382,10 +389,6 @@ export const name = 'apsis-group-chat'
  * runtime `ctx.get(...)` / child `ctx.inject(...)` scopes to guarantee zero-crash degradation.
  */
 export const inject = ['sessions', 'llm', 'apsisAgentProfile'] as const
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
-}
 
 interface OptionalSessionHandle {
   readonly id: SessionId
@@ -1768,6 +1771,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     ).get('sessions')
     if (store && typeof store.flush === 'function') {
       await store.flush(session).catch(() => {})
+      // Second barrier after microtask settlement: defeats DSH 0.3.0 `JsonlSessionHandle.drainLive()`
+      // reusing a stale already-resolved empty `this.draining` promise before its `.finally()` runs.
+      if (!disposed && lookupLiveSession(session) === session) {
+        await store.flush(session).catch(() => {})
+      }
     }
   }
 
@@ -5386,25 +5394,38 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       // Durably flush the initial group envelope, title, and memory mode records when persistence
       // is mounted so every resolved `createGroupSession()` room is immediately durable on disk.
+      // Note: DSH 0.3.0 `SessionProjectionCache` triggers an empty synchronous `sessions.flush()`
+      // inside `sessionsStore.announce(session)`, leaving `JsonlSessionHandle.draining` set to an
+      // already-resolved empty promise until its `.finally()` microtask clears it. Running a second
+      // `sessionsStore.flush(session)` across the `await` boundary guarantees that any records
+      // appended in the same turn are drained to durable storage before `createGroupSession` resolves.
       if (hasDurablePersistence && typeof sessionsStore.flush === 'function') {
+        const assertCreateFlushSourceStable = (): void => {
+          if (
+            disposed ||
+            !isContextFiberActive(ctx) ||
+            persistenceSourceGeneration !== createSourceGen ||
+            getPersistedIndexSource() !== createSource
+          ) {
+            throw new GroupChatError(
+              `Cannot create group chat session "${sid}": session persistence source changed during creation.`,
+              'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+              503,
+            )
+          }
+        }
         try {
           await sessionsStore.flush(session)
+          assertCreateFlushSourceStable()
+          if (lookupLiveSession(session) === session) {
+            await sessionsStore.flush(session)
+          }
         } catch (flushErr) {
+          if (flushErr instanceof GroupChatError) throw flushErr
           reportError('group-chat:persistence-create', flushErr)
           throw flushErr
         }
-        if (
-          disposed ||
-          !isContextFiberActive(ctx) ||
-          persistenceSourceGeneration !== createSourceGen ||
-          getPersistedIndexSource() !== createSource
-        ) {
-          throw new GroupChatError(
-            `Cannot create group chat session "${sid}": session persistence source changed during creation.`,
-            'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
-            503,
-          )
-        }
+        assertCreateFlushSourceStable()
         rec.persisted = true
         rec.indexedFromPrimary = true
         rec.indexedSourceGeneration = createSourceGen
@@ -9702,13 +9723,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
         const conn = (
-          ctx as unknown as { get(k: 'connection'): HostConnectionGate | undefined }
+          ctx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }
         ).get('connection')
         // Fail-closed: never admit unauthenticated traffic when the host connection gate is absent.
-        if (!conn || typeof conn.requestRejection !== 'function') {
-          return 503
-        }
-        return conn.requestRejection(req)
+        return resolveConnectionRequestRejection(conn, req, 503)
       }
 
       webBridge?.dispose()

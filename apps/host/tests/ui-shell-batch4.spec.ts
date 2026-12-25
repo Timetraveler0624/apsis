@@ -227,8 +227,11 @@ describe('Phase 4 Batch 4 — Live Settings Page, Weather Route & Zero-Residue H
           await page.locator('[data-apsis-settings-nav-item="appearance"]').first().click()
           await page.waitForSelector('[data-apsis-settings-section="appearance"]', { timeout: 10_000 })
 
-          // Reference city console MUST stay hidden/collapsed by default
-          expect(await page.locator('[data-testid="reference-city-console"]').count()).toBe(0)
+          // Live Weather card is visible on Appearance with real-weather sync OFF by default (UX-7.2)
+          await page.waitForSelector('[data-testid="reference-city-console"]', { timeout: 10_000 })
+          expect(
+            await page.locator('[data-testid="live-weather-sync-toggle"]').getAttribute('aria-checked'),
+          ).toBe('false')
 
           // 3. Switch theme to `warm-charcoal` and verify live DOM attribute + persistence
           await page.locator('[data-apsis-theme-option="warm-charcoal"]').click()

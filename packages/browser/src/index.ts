@@ -771,8 +771,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (!conn) {
           return { ok: false, status: 401 }
         }
-        if (typeof conn.admit === 'function') {
-          const admitted = conn.admit(req)
+        const target =
+          (conn as unknown as Record<symbol, HostConnectionGate | undefined>)[Symbol.for('cordis.original')] ??
+          conn
+        if (typeof target.admit === 'function') {
+          const admitted = target.admit(req)
           if (typeof admitted.rejection === 'number') {
             return { ok: false, status: admitted.rejection }
           }
@@ -782,8 +785,8 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           return { ok: true, peer }
         }
-        if (typeof conn.requestRejection === 'function') {
-          const rejection = conn.requestRejection(req)
+        if (typeof target.requestRejection === 'function') {
+          const rejection = target.requestRejection(req)
           if (rejection !== undefined) {
             return { ok: false, status: rejection }
           }

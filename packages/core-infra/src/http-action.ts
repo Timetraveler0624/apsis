@@ -43,6 +43,54 @@ export function sendApsisJson(
   res.end(JSON.stringify(payload))
 }
 
+/** Structural slice of DSH `ctx.connection` supporting both 0.3.0+ `admit(req)` and legacy `requestRejection(req)`. */
+export interface HostConnectionAuthLike {
+  admit?(req: IncomingMessage):
+    | {
+        readonly peer?: {
+          readonly principal?: { readonly kind?: string }
+          readonly signal?: { readonly aborted?: boolean }
+        }
+        readonly rejection?: number
+      }
+    | undefined
+  requestRejection?(req: IncomingMessage): number | undefined
+}
+
+const CORDIS_ORIGINAL_SYMBOL = Symbol.for('cordis.original')
+
+/**
+ * Resolve the fail-closed HTTP rejection status for an incoming Host request using DSH 0.3.0+
+ * `connection.admit(req)` (enforcing owner principal + live peer) with fallback to legacy
+ * `connection.requestRejection(req)` for older mocks/tests.
+ */
+export function resolveConnectionRequestRejection(
+  conn: HostConnectionAuthLike | undefined,
+  req: IncomingMessage,
+  missingStatus: 401 | 503 = 503,
+): number | undefined {
+  if (!conn) return missingStatus
+  // Unwrap Cordis 4.2.1 service proxy so `HostConnection.admit()` can read its own
+  // `this.authentication` property without triggering an uninjected `connection.authentication` error.
+  const target =
+    (conn as unknown as Record<symbol, HostConnectionAuthLike | undefined>)[CORDIS_ORIGINAL_SYMBOL] ??
+    conn
+  if (typeof target.admit === 'function') {
+    const admission = target.admit(req)
+    if (!admission || typeof admission !== 'object') return 403
+    if (typeof admission.rejection === 'number') return admission.rejection
+    const peer = admission.peer
+    if (!peer || peer.signal?.aborted) return 401
+    const kind = peer.principal?.kind
+    if (kind !== undefined && kind !== 'owner') return 403
+    return undefined
+  }
+  if (typeof target.requestRejection === 'function') {
+    return target.requestRejection(req)
+  }
+  return missingStatus
+}
+
 /**
  * Fail-closed Host authentication gate shared across all Apsis HTTP endpoints.
  */

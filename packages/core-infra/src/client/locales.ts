@@ -45,10 +45,6 @@ export type CoreInfraLocaleKey =
   | 'uiMode.switchFailedPrefix'
   | 'fields.auxiliaryModel'
   | 'fields.auxiliaryModel.hint'
-  | 'fields.organizerModel'
-  | 'fields.organizerModel.hint'
-  | 'fields.judgeModel'
-  | 'fields.judgeModel.hint'
   | 'fields.yieldCooldownMs'
   | 'fields.yieldCooldownMs.hint'
   | 'fields.maxConcurrentTasks'
@@ -109,10 +105,6 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   'uiMode.switchFailedPrefix': '切换界面失败',
   'fields.auxiliaryModel': '辅助模型',
   'fields.auxiliaryModel.hint': '用于后台记忆整理、客厅路由裁决与会话自动起标题；留空则自动跟随默认模型。',
-  'fields.organizerModel': '后台整理模型',
-  'fields.organizerModel.hint': '用于空闲期记忆巩固与结构化提取；留空则自动跟随默认主模型。',
-  'fields.judgeModel': '轻量判断模型',
-  'fields.judgeModel.hint': '用于群聊低延迟接话选路与交接微摘要；留空则自动跟随默认主模型。',
   'fields.yieldCooldownMs': '前台空闲冷却时间（毫秒）',
   'fields.yieldCooldownMs.hint': '前台对话结束后等待多少毫秒再恢复后台任务（0–60000，默认 1500）。',
   'fields.maxConcurrentTasks': '最大后台并发任务数',
@@ -174,10 +166,6 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   'uiMode.switchFailedPrefix': 'Failed to switch UI mode',
   'fields.auxiliaryModel': 'Auxiliary Model',
   'fields.auxiliaryModel.hint': 'Used for background memory consolidation, Lounge routing, and automatic session titles. Leave empty to follow the default model.',
-  'fields.organizerModel': 'Background Organizer Model',
-  'fields.organizerModel.hint': 'Used for idle-time memory consolidation and structured extraction. Leave empty to follow the default primary model.',
-  'fields.judgeModel': 'Lightweight Judge Model',
-  'fields.judgeModel.hint': 'Used for low-latency group routing and handoff micro-summaries. Leave empty to follow the default primary model.',
   'fields.yieldCooldownMs': 'Foreground Idle Cooldown (ms)',
   'fields.yieldCooldownMs.hint': 'Delay in milliseconds after foreground activity ends before resuming background tasks (0–60000, default 1500).',
   'fields.maxConcurrentTasks': 'Max Concurrent Background Tasks',

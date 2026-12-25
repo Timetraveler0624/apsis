@@ -3,7 +3,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, rmdirSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { dirname, resolve } from 'node:path'
-import { isUncNetworkPath, type ApsisFieldUiMeta, type ApsisLastError } from '@apsis-ai/core-infra'
+import {
+  isUncNetworkPath,
+  resolveConnectionRequestRejection,
+  type ApsisFieldUiMeta,
+  type ApsisLastError,
+  type HostConnectionAuthLike,
+} from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
@@ -545,10 +551,6 @@ interface LooseMemoryService {
     readonly replacedTurnNumbers: readonly number[]
     readonly rewindDreamSeqTo?: number
   }): Promise<unknown>
-}
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
 }
 
 interface LooseSkillsRegistry {
@@ -5983,10 +5985,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         buildSnapshot,
         req => {
           const conn = (
-            child as unknown as { get(k: 'connection'): HostConnectionGate | undefined }
+            child as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }
           ).get('connection')
-          if (!conn || typeof conn.requestRejection !== 'function') return 503
-          return conn.requestRejection(req)
+          return resolveConnectionRequestRejection(conn, req, 503)
         },
         dispatchClientAction,
         {

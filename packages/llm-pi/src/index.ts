@@ -159,6 +159,15 @@ declare module '@deepseek-ai/cordis' {
 }
 
 interface HostConnectionGate {
+  admit?(req: IncomingMessage):
+    | {
+        readonly peer?: {
+          readonly principal?: { readonly kind?: string }
+          readonly signal?: { readonly aborted?: boolean }
+        }
+        readonly rejection?: number
+      }
+    | undefined
   requestRejection?(req: IncomingMessage): number | undefined
 }
 
@@ -685,8 +694,24 @@ export function apply(ctx: Context, config: Config): void {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
         const conn = (ctx as unknown as { get?(k: 'connection'): HostConnectionGate | undefined }).get?.('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') return 503
-        return conn.requestRejection(req)
+        if (!conn) return 503
+        const target =
+          (conn as unknown as Record<symbol, HostConnectionGate | undefined>)[Symbol.for('cordis.original')] ??
+          conn
+        if (typeof target.admit === 'function') {
+          const admission = target.admit(req)
+          if (!admission || typeof admission !== 'object') return 403
+          if (typeof admission.rejection === 'number') return admission.rejection
+          const peer = admission.peer
+          if (!peer || peer.signal?.aborted) return 401
+          const kind = peer.principal?.kind
+          if (kind !== undefined && kind !== 'owner') return 403
+          return undefined
+        }
+        if (typeof target.requestRejection === 'function') {
+          return target.requestRejection(req)
+        }
+        return 503
       }
       webBridge = mountLlmPiWebRoutes(child.webServer, service, rejectUnauthorized, (where, err) => {
         ctx.logger.warn('llm-pi-ai: HTTP route error (%s): %s', where, String(err))

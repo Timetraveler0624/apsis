@@ -1,5 +1,9 @@
 import type { IncomingMessage } from 'node:http'
-import type { ApsisFieldUiMeta } from '@apsis-ai/core-infra'
+import {
+  resolveConnectionRequestRejection,
+  type ApsisFieldUiMeta,
+  type HostConnectionAuthLike,
+} from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -19,10 +23,6 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     apsisBtw: ApsisBtwService
   }
-}
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
 }
 
 function uiMeta(meta: ApsisFieldUiMeta): ApsisFieldUiMeta {
@@ -122,12 +122,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
         const conn = (
-          ctx as unknown as { get?(k: 'connection'): HostConnectionGate | undefined }
+          ctx as unknown as { get?(k: 'connection'): HostConnectionAuthLike | undefined }
         ).get?.('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') {
-          return 503
-        }
-        return conn.requestRejection(req)
+        return resolveConnectionRequestRejection(conn, req, 503)
       }
 
       webBridge = mountBtwWebRoutes(child.webServer, service, rejectUnauthorized, (where, err) => {

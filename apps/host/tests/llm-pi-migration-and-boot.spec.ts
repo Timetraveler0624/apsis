@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { readProfilePatches, type ProfileContext } from '@deepseek-ai/dsh-app-boot'
 import {
   bootApsisHost,
   migrateLegacyLlmPiPatch,
@@ -204,6 +205,7 @@ describe('@apsis-ai/llm-pi pre-boot migration & live Host boot', () => {
       expect(nestedAnchorTest.changed).toBe(true)
       expect(nestedAnchorTest.content).toContain(join(externalOverlayDir, '..', 'sibling', 'plugin.mjs'))
 
+      let stagedPathForStopCheck: string | undefined
       const host = await bootApsisHost({
         mode: 'custom',
         customHome,
@@ -237,9 +239,24 @@ describe('@apsis-ai/llm-pi pre-boot migration & live Host boot', () => {
         const googleRow = llmSvc?.listConfigurableProviders().find(row => row.provider === 'google')
         expect(googleRow?.settingsNs).toBe('llm-pi-ai')
         expect(googleRow?.displayName).toBe('External Overlay Google')
+
+        // DSH 0.3.0-rc.5 (`overlayPaths`): staged overlay patch file must stay readable on disk
+        // throughout Host lifetime so HMR / ui-mode / plugin-manager re-reads never hit ENOENT.
+        const profileCtx = (host.ctx as unknown as {
+          get(name: 'profileContext'): ProfileContext | undefined
+        }).get('profileContext')
+        expect(profileCtx?.overlayPaths.length).toBe(1)
+        const stagedOverlayPath = profileCtx!.overlayPaths[0]!
+        expect(existsSync(stagedOverlayPath)).toBe(true)
+        const reloadedPatches = readProfilePatches('apsis', profileCtx!)
+        expect(reloadedPatches.length).toBeGreaterThan(0)
+        // Track staged overlay path to assert cleanup after host.stop()
+        stagedPathForStopCheck = stagedOverlayPath
       } finally {
         await host.stop()
       }
+      expect(stagedPathForStopCheck).toBeDefined()
+      expect(existsSync(stagedPathForStopCheck!)).toBe(false)
     },
     60_000,
   )

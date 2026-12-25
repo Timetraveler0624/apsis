@@ -19,7 +19,7 @@ const PACKAGES: readonly ApsisPackageContract[] = [
     dirName: 'core-infra',
     pkgName: '@apsis-ai/core-infra',
     expectedNs: 'apsis.coreInfra',
-    minFieldCount: 7,
+    minFieldCount: 6,
   },
   {
     dirName: 'memory',
@@ -43,7 +43,7 @@ const PACKAGES: readonly ApsisPackageContract[] = [
     dirName: 'group-chat',
     pkgName: '@apsis-ai/group-chat',
     expectedNs: 'apsis.groupChat',
-    minFieldCount: 6,
+    minFieldCount: 5,
   },
   {
     dirName: 'triggers',
@@ -390,6 +390,6 @@ describe('Cross-Package Bilingual i18n Contract (C-P2-01)', () => {
       totalUiFieldsVerified += uiFields.length
     }
 
-    expect(totalUiFieldsVerified).toBe(74)
+    expect(totalUiFieldsVerified).toBe(73)
   })
 })

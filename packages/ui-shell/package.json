@@ -64,6 +64,8 @@
   "devDependencies": {
     "@deepseek-ai/dsh-client-locale": "catalog:",
     "@deepseek-ai/dsh-client-shortcuts": "catalog:",
+    "@deepseek-ai/dsh-client-ui-dockkit": "catalog:",
+    "@deepseek-ai/dsh-client-ui-primitives": "catalog:",
     "@deepseek-ai/dsh-client-ui-renderer": "catalog:",
     "@fontsource/inter": "catalog:",
     "@fontsource/jetbrains-mono": "catalog:",

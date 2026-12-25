@@ -69,13 +69,16 @@
     "@deepseek-ai/dsh-host-webserver": "catalog:",
     "@deepseek-ai/dsh-llm": "catalog:",
     "@deepseek-ai/dsh-session": "catalog:",
+    "@deepseek-ai/dsh-session-data": "catalog:",
     "@deepseek-ai/dsh-session-query": "catalog:",
+    "@deepseek-ai/dsh-session-store": "catalog:",
     "@deepseek-ai/dsh-settings": "catalog:",
     "@deepseek-ai/schemastery": "catalog:"
   },
   "devDependencies": {
     "@apsis-ai/agent-profile": "workspace:*",
     "@apsis-ai/memory": "workspace:*",
+    "@deepseek-ai/dsh-agent-loop-testkit": "catalog:",
     "@deepseek-ai/dsh-client-locale": "catalog:",
     "@deepseek-ai/dsh-client-ui-slots": "catalog:",
     "@types/node": "catalog:",

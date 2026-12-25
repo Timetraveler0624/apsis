@@ -29,6 +29,7 @@ import CoreInfraPlugin, {
   normalizeDisjointTokenUsage,
   PreemptedByForegroundError,
   registerApsisSessionTitleProvider,
+  resolveConnectionRequestAdmission,
   StaleGenerationError,
   TaskCancelledError,
   validateApsisExternalPath,
@@ -2349,6 +2350,180 @@ describe('UX-7.4: Unified auxiliaryModel, Cross-Fiber agent-default-model Sync &
       expect(unpricedSearchLedger.getRecordsPage(0, 5).records[0]?.extraCostUsd).toBeCloseTo(0.004, 6)
       expect(unpricedSearchLedger.getRecordsPage(0, 5).records[0]?.tokenCostPriced).toBe(false)
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('[P1-01] preserves admitted peer.signal via resolveConnectionRequestAdmission and terminates /api/apsis/stream immediately on login revocation', async () => {
+    const reqDummy = { headers: {} } as IncomingMessage
+    const livePeerCtrl = new AbortController()
+    const revokedPeerCtrl = new AbortController()
+    revokedPeerCtrl.abort()
+
+    // 1. Direct unit coverage of resolveConnectionRequestAdmission (including Cordis proxy unwrap)
+    const rawConn = {
+      admit: (req: IncomingMessage) => {
+        const token = req.headers['x-peer']
+        if (token === 'owner-live') {
+          return { peer: { principal: { kind: 'owner' }, signal: livePeerCtrl.signal } }
+        }
+        if (token === 'owner-revoked') {
+          return { peer: { principal: { kind: 'owner' }, signal: revokedPeerCtrl.signal } }
+        }
+        if (token === 'guest') {
+          return { peer: { principal: { kind: 'guest' }, signal: livePeerCtrl.signal } }
+        }
+        return { rejection: 401 }
+      },
+    }
+    const wrappedProxy = { [Symbol.for('cordis.original')]: rawConn }
+
+    const admitted = resolveConnectionRequestAdmission(
+      wrappedProxy as never,
+      { headers: { 'x-peer': 'owner-live' } } as unknown as IncomingMessage,
+      503,
+    )
+    expect(admitted.ok).toBe(true)
+    if (admitted.ok) {
+      expect(admitted.peer?.signal).toBe(livePeerCtrl.signal)
+    }
+
+    expect(
+      resolveConnectionRequestAdmission(
+        wrappedProxy as never,
+        { headers: { 'x-peer': 'owner-revoked' } } as unknown as IncomingMessage,
+        503,
+      ),
+    ).toEqual({ ok: false, status: 401 })
+
+    expect(
+      resolveConnectionRequestAdmission(
+        wrappedProxy as never,
+        { headers: { 'x-peer': 'guest' } } as unknown as IncomingMessage,
+        503,
+      ),
+    ).toEqual({ ok: false, status: 403 })
+
+    expect(resolveConnectionRequestAdmission(undefined, reqDummy, 503)).toEqual({ ok: false, status: 503 })
+    expect(
+      resolveConnectionRequestAdmission({ requestRejection: () => undefined }, reqDummy, 503),
+    ).toEqual({ ok: true })
+
+    // 2. End-to-end CoreInfraPlugin integration: aborting Peer A stops pushes & ends stream while Peer B stays live
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-core-infra-sse-revoke-'))
+    const ctx = new Context()
+    const handlers = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const fakeWebServer = {
+      register(entry: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+        handlers.set(entry.path, entry.handler)
+        return () => handlers.delete(entry.path)
+      },
+    } as unknown as WebServer
+
+    const peerA = new AbortController()
+    const peerB = new AbortController()
+    ctx.provide('webServer' as never, fakeWebServer as never)
+    ctx.provide('connection' as never, {
+      admit: (req: IncomingMessage) => {
+        const who = req.headers['x-peer']
+        if (who === 'A') return { peer: { principal: { kind: 'owner' }, signal: peerA.signal } }
+        if (who === 'B') return { peer: { principal: { kind: 'owner' }, signal: peerB.signal } }
+        return { rejection: 401 }
+      },
+    } as never)
+
+    const fork = ctx.plugin(CoreInfraPlugin, {
+      version: '0.1.0-sse-revoke',
+      storageDir: dir,
+      yieldCooldownMs: 20,
+      maxConcurrentTasks: 1,
+    })
+
+    try {
+      await sleep(30)
+      const streamHandler = handlers.get(APSIS_MULTIPLEX_STREAM_PATH)
+      expect(streamHandler).toBeDefined()
+
+      let topicValue = 1
+      ctx.apsisCoreInfra.registerStreamTopic('revoke-test', () => ({ seq: topicValue }))
+
+      const openClient = (peerName: string) => {
+        const chunks: string[] = []
+        let statusCode = 0
+        let endCount = 0
+        const req = Readable.from([]) as unknown as IncomingMessage
+        req.method = 'GET'
+        req.url = APSIS_MULTIPLEX_STREAM_PATH
+        req.headers = { 'x-peer': peerName }
+        const res = {
+          writableEnded: false,
+          destroyed: false,
+          writeHead(code: number) {
+            statusCode = code
+            return res
+          },
+          flushHeaders: () => {},
+          write(chunk: string) {
+            chunks.push(String(chunk))
+            return true
+          },
+          once: () => {},
+          removeListener: () => {},
+          end(chunk?: string) {
+            if (chunk !== undefined) chunks.push(String(chunk))
+            endCount += 1
+            res.writableEnded = true
+          },
+        } as unknown as ServerResponse
+        streamHandler!(req, res)
+        return { chunks, res, getStatus: () => statusCode, getEndCount: () => endCount }
+      }
+
+      const clientA = openClient('A')
+      const clientB = openClient('B')
+      expect(clientA.getStatus()).toBe(200)
+      expect(clientB.getStatus()).toBe(200)
+      expect(clientA.chunks.join('')).toContain('"type":"welcome"')
+      expect(clientB.chunks.join('')).toContain('"type":"welcome"')
+
+      // Baseline topic push reaches both live peers
+      topicValue = 2
+      ctx.apsisCoreInfra.publishStreamTopic('revoke-test')
+      await sleep(190)
+      expect(clientA.chunks.join('')).toContain('"seq":2')
+      expect(clientB.chunks.join('')).toContain('"seq":2')
+
+      // Schedule a throttled update and immediately revoke Peer A's login before the flush fires
+      topicValue = 3
+      ctx.apsisCoreInfra.publishStreamTopic('revoke-test')
+      const chunksBeforeAbortA = clientA.chunks.length
+      peerA.abort()
+
+      // Peer A's SSE response terminates synchronously on abort
+      expect(clientA.res.writableEnded).toBe(true)
+      expect(clientA.getEndCount()).toBe(1)
+      expect(clientB.res.writableEnded).toBe(false)
+
+      // Pending throttled update + subsequent updates MUST NOT be written to revoked Peer A, while Peer B receives them
+      await sleep(190)
+      topicValue = 4
+      ctx.apsisCoreInfra.publishStreamTopic('revoke-test')
+      await sleep(190)
+
+      expect(clientA.chunks.length).toBe(chunksBeforeAbortA)
+      expect(clientA.chunks.join('')).not.toContain('"seq":3')
+      expect(clientA.chunks.join('')).not.toContain('"seq":4')
+      expect(clientB.chunks.join('')).toContain('"seq":3')
+      expect(clientB.chunks.join('')).toContain('"seq":4')
+
+      // Reconnect attempt with revoked Peer A is rejected with 401
+      const reconnectA = openClient('A')
+      expect(reconnectA.getStatus()).toBe(401)
+      expect(reconnectA.res.writableEnded).toBe(true)
+    } finally {
+      fork.dispose()
+      await sleep(25)
+      await ctx.fiber.dispose()
       rmSync(dir, { recursive: true, force: true })
     }
   })

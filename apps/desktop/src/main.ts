@@ -235,7 +235,7 @@ function verifyNodeRuntimeVersion(nodeBin: string): void {
   if (!isSupportedNodeVersion(versionText)) {
     throw new Error(
       `[apsis-desktop] System Node.js "${nodeBin}" is v${versionText}, which does not satisfy the required ` +
-        `${REQUIRED_NODE_RANGE} (Node 25.x and releases below 24.22.3 / 26.13.1 are unsupported).`,
+        `${REQUIRED_NODE_RANGE} (pre-release builds, Node 25.x, and releases below 24.22.3 / 26.13.1 are unsupported).`,
     )
   }
 }

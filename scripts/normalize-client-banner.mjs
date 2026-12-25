@@ -44,6 +44,122 @@ const CSS_VIRTUAL_SUFFIX = '.mjs'
 const APSIS_STYLES_RUNTIME_SOURCE = `
 export const apsisStyles = [];
 const byId = new Map();
+const TAIL_COORDINATOR_KEY = Symbol.for('apsis.styles.tailCoordinator');
+
+function getOrCreateTailCoordinator(targetDoc) {
+  const head = targetDoc.head;
+  let coordinator = targetDoc[TAIL_COORDINATOR_KEY];
+  if (coordinator && coordinator.head === head) {
+    return coordinator;
+  }
+  if (coordinator && typeof coordinator.disposeAll === 'function') {
+    coordinator.disposeAll();
+  }
+  const groups = [];
+  let syncing = false;
+  let observer = null;
+
+  const collectOrderedTailElements = () => {
+    const ordered = [];
+    for (const group of groups) {
+      for (const el of group) {
+        if (el.isConnected || el.parentNode === head) {
+          ordered.push(el);
+        }
+      }
+    }
+    return ordered;
+  };
+
+  const ensureTailOrder = () => {
+    if (syncing) return;
+    const ordered = collectOrderedTailElements();
+    if (ordered.length === 0) return;
+    // Check whether all active tail elements (in group registration order) are already
+    // the final contiguous element children of head.
+    let node = head.lastElementChild;
+    let alreadyAtTail = true;
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      if (node !== ordered[i]) {
+        alreadyAtTail = false;
+        break;
+      }
+      node = node ? node.previousElementSibling : null;
+    }
+    if (alreadyAtTail) return;
+    syncing = true;
+    try {
+      for (const el of ordered) {
+        if (el.isConnected || el.parentNode === head) {
+          head.appendChild(el);
+        }
+      }
+    } finally {
+      if (observer && typeof observer.takeRecords === 'function') {
+        observer.takeRecords();
+      }
+      syncing = false;
+    }
+  };
+
+  const ensureObserver = () => {
+    if (observer || groups.length === 0) return;
+    const ObserverCtor =
+      targetDoc.defaultView && typeof targetDoc.defaultView.MutationObserver === 'function'
+        ? targetDoc.defaultView.MutationObserver
+        : typeof MutationObserver === 'function'
+          ? MutationObserver
+          : null;
+    if (!ObserverCtor) return;
+    observer = new ObserverCtor(() => {
+      ensureTailOrder();
+    });
+    observer.observe(head, { childList: true });
+  };
+
+  const teardownIfEmpty = () => {
+    if (groups.length > 0) return;
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (targetDoc[TAIL_COORDINATOR_KEY] === coordinator) {
+      delete targetDoc[TAIL_COORDINATOR_KEY];
+    }
+  };
+
+  coordinator = {
+    head,
+    register(tailElements) {
+      if (!tailElements || tailElements.length === 0) {
+        return () => {};
+      }
+      const group = tailElements.slice();
+      groups.push(group);
+      ensureObserver();
+      ensureTailOrder();
+      let unregistered = false;
+      return () => {
+        if (unregistered) return;
+        unregistered = true;
+        const idx = groups.indexOf(group);
+        if (idx !== -1) groups.splice(idx, 1);
+        if (groups.length === 0) {
+          teardownIfEmpty();
+        } else {
+          ensureTailOrder();
+        }
+      };
+    },
+    disposeAll() {
+      groups.length = 0;
+      teardownIfEmpty();
+    },
+  };
+
+  targetDoc[TAIL_COORDINATOR_KEY] = coordinator;
+  return coordinator;
+}
 
 export function registerStyle(id, css, options) {
   const prepend = Boolean(options && options.prepend);
@@ -101,48 +217,15 @@ export function mountApsisStyles(doc) {
   }
 
   let disposed = false;
-  let syncingTail = false;
-  let tailObserver = null;
-
-  const ensureTailOrder = () => {
-    if (disposed || syncingTail || tailMounted.length === 0) return;
-    // Check whether tailMounted are already the final contiguous children of head in exact order.
-    let node = head.lastElementChild;
-    let alreadyAtTail = true;
-    for (let i = tailMounted.length - 1; i >= 0; i--) {
-      if (node !== tailMounted[i]) {
-        alreadyAtTail = false;
-        break;
-      }
-      node = node ? node.previousElementSibling : null;
-    }
-    if (alreadyAtTail) return;
-    syncingTail = true;
-    try {
-      for (const el of tailMounted) {
-        if (el.isConnected || el.parentNode === head) {
-          head.appendChild(el);
-        }
-      }
-    } finally {
-      syncingTail = false;
-    }
-  };
-
-  if (tailMounted.length > 0 && typeof MutationObserver === 'function') {
-    tailObserver = new MutationObserver(() => {
-      ensureTailOrder();
-    });
-    tailObserver.observe(head, { childList: true });
-  }
+  const unregisterTail =
+    tailMounted.length > 0
+      ? getOrCreateTailCoordinator(targetDoc).register(tailMounted)
+      : () => {};
 
   return () => {
     if (disposed) return;
     disposed = true;
-    if (tailObserver) {
-      tailObserver.disconnect();
-      tailObserver = null;
-    }
+    unregisterTail();
     for (const el of mounted) {
       el.remove();
     }

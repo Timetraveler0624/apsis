@@ -74,6 +74,25 @@ export interface RoomAttachmentReadResult {
   readonly bytes: Buffer
 }
 
+export interface GroupChatPeerSignalLike {
+  readonly aborted: boolean
+  addEventListener?(
+    type: 'abort',
+    listener: () => void,
+    options?: { readonly once?: boolean },
+  ): void
+  removeEventListener?(type: 'abort', listener: () => void): void
+}
+
+export interface GroupChatPeerLike {
+  readonly principal?: { readonly kind?: string }
+  readonly signal?: GroupChatPeerSignalLike
+}
+
+export type GroupChatAuthAdmission =
+  | { readonly ok: true; readonly peer?: GroupChatPeerLike }
+  | { readonly ok: false; readonly status: number }
+
 export interface GroupChatWebExtraHandlers {
   /** Return initial relay state for a known room (`loaded` or `indexed`), or `null` if unknown. */
   getInitialRoomRelay(sessionId: string): GroupRelayLiveState | null
@@ -82,6 +101,11 @@ export interface GroupChatWebExtraHandlers {
     sessionId: string,
     attachmentId: string,
   ): Promise<RoomAttachmentReadResult | null> | RoomAttachmentReadResult | null
+  /**
+   * Optional peer-retaining request admission (`connection.admit(req)` in DSH 0.3.0+) so long-lived
+   * SSE streams immediately unsubscribe and call `res.end()` when `peer.signal` aborts on logout/revocation.
+   */
+  admitRequest?(req: IncomingMessage): GroupChatAuthAdmission
 }
 
 export interface GroupChatWebBridgeHandle {
@@ -351,8 +375,43 @@ export function mountGroupChatWebRoutes(
   const roomSubscribers = new Map<string, Set<ServerResponse>>()
   const subscriberStates = new WeakMap<
     ServerResponse,
-    { backpressureWrites: number; onDrain?: () => void }
+    {
+      backpressureWrites: number
+      onDrain?: () => void
+      req?: IncomingMessage
+      onClose?: () => void
+      peerSignal?: GroupChatPeerSignalLike
+      onPeerAbort?: () => void
+    }
   >()
+
+  const enforceStreamAuth = (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): GroupChatAuthAdmission => {
+    if (typeof extras?.admitRequest === 'function') {
+      let admission: GroupChatAuthAdmission
+      try {
+        admission = extras.admitRequest(req)
+      } catch {
+        admission = { ok: false, status: 403 }
+      }
+      if (!admission.ok) {
+        const message =
+          admission.status === 401
+            ? 'Authentication required'
+            : admission.status === 503
+              ? 'Service unavailable'
+              : 'Forbidden'
+        sendApsisJson(res, admission.status, { ok: false, error: message })
+      }
+      return admission
+    }
+    if (!enforceApsisAuth(req, res, rejectUnauthorized)) {
+      return { ok: false, status: 403 }
+    }
+    return { ok: true }
+  }
 
   const snapshotHandler = createApsisSnapshotHandler({
     rejectUnauthorized,
@@ -506,10 +565,25 @@ export function mountGroupChatWebRoutes(
       if (set.size === 0) roomSubscribers.delete(sid)
     }
     const st = subscriberStates.get(res)
-    if (st?.onDrain) {
-      res.off?.('drain', st.onDrain)
-      res.removeListener?.('drain', st.onDrain)
-      st.onDrain = undefined
+    if (st) {
+      if (st.onDrain) {
+        res.off?.('drain', st.onDrain)
+        res.removeListener?.('drain', st.onDrain)
+        st.onDrain = undefined
+      }
+      if (st.onClose) {
+        st.req?.off?.('close', st.onClose)
+        st.req?.removeListener?.('close', st.onClose)
+        res.off?.('close', st.onClose)
+        res.removeListener?.('close', st.onClose)
+        st.onClose = undefined
+        st.req = undefined
+      }
+      if (st.peerSignal && st.onPeerAbort) {
+        st.peerSignal.removeEventListener?.('abort', st.onPeerAbort)
+        st.onPeerAbort = undefined
+        st.peerSignal = undefined
+      }
     }
     if (disconnect && !res.writableEnded && !res.destroyed) {
       try {
@@ -600,7 +674,8 @@ export function mountGroupChatWebRoutes(
   heartbeatInterval.unref?.()
 
   const streamHandler = (req: IncomingMessage, res: ServerResponse): void => {
-    if (!enforceApsisAuth(req, res, rejectUnauthorized)) return
+    const auth = enforceStreamAuth(req, res)
+    if (!auth.ok) return
     if (!enforceApsisMethod(req, res, 'GET')) return
     if (disposed || !extras) {
       sendApsisJson(res, 503, {
@@ -637,6 +712,12 @@ export function mountGroupChatWebRoutes(
       return
     }
 
+    const peerSignal = auth.peer?.signal
+    if (peerSignal?.aborted) {
+      sendApsisJson(res, 401, { ok: false, error: 'Authentication required' })
+      return
+    }
+
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-cache, no-transform',
@@ -652,8 +733,23 @@ export function mountGroupChatWebRoutes(
     }
     set.add(res)
 
-    const subState: { backpressureWrites: number; onDrain?: () => void } = {
+    const cleanup = (): void => {
+      removeRoomSubscriber(sid, res, false)
+    }
+    const onPeerAbort = (): void => {
+      removeRoomSubscriber(sid, res, true)
+    }
+    const subState: {
+      backpressureWrites: number
+      onDrain?: () => void
+      req?: IncomingMessage
+      onClose?: () => void
+      peerSignal?: GroupChatPeerSignalLike
+      onPeerAbort?: () => void
+    } = {
       backpressureWrites: 0,
+      req,
+      onClose: cleanup,
     }
     const onDrain = (): void => {
       subState.backpressureWrites = 0
@@ -661,18 +757,24 @@ export function mountGroupChatWebRoutes(
     subState.onDrain = onDrain
     subscriberStates.set(res, subState)
     res.on?.('drain', onDrain)
+    req.once?.('close', cleanup)
+    res.once?.('close', cleanup)
+
+    if (peerSignal) {
+      if (peerSignal.aborted) {
+        onPeerAbort()
+        return
+      }
+      subState.peerSignal = peerSignal
+      subState.onPeerAbort = onPeerAbort
+      peerSignal.addEventListener?.('abort', onPeerAbort, { once: true })
+    }
 
     writeSseEvent(sid, res, {
       type: 'relay_phase',
       sessionId: sid,
       relay: initialRelay,
     })
-
-    const cleanup = (): void => {
-      removeRoomSubscriber(sid, res, false)
-    }
-    req.once?.('close', cleanup)
-    res.once?.('close', cleanup)
   }
 
   const attachmentHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {

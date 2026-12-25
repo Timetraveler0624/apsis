@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import { createSystemMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import {
   appendPluginRecord,
   createStoreSession,
@@ -3160,6 +3160,178 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       await mem.deleteSessionCascade('s_from_data_030')
       expect(host.ctx.agents.get('s_from_data_030' as SessionId)).toBeUndefined()
       expect(host.ctx.sessions.get('s_from_data_030' as SessionId)).toBeUndefined()
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('P2-04 & P1-06: ignores <apsis-memory-snapshot> example text in unrelated structured sections after retirement AND preserves peer method hooks on out-of-order memory hot-unload', async () => {
+    const root = makeSandbox('p204-p106')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const fakeExampleSnap =
+        '<apsis-memory-snapshot>\n### Core Memory\n- FAKE_DOC_EXAMPLE_DO_NOT_EXTRACT\n</apsis-memory-snapshot>'
+      const realSnap =
+        '<apsis-memory-snapshot>\n### Core Memory\n- REAL_COMMITTED_MEMORY_FACT\n</apsis-memory-snapshot>'
+      const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
+
+      // 1) Structured message where `apsis:memory-core` is retired while `skill:docs` carries an example block
+      const retiredWithDocExampleEvents = [
+        {
+          seq: SessionSeq(0),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append' as const,
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              ...createSystemMessage('placeholder'),
+              content: [
+                { type: 'text' as const, text: `Skill doc example:\n${fakeExampleSnap}` },
+                { type: 'text' as const, text: realSnap },
+              ],
+              source: {
+                kind: 'system-prompt' as const,
+                reset: true,
+                sections: [
+                  { name: 'skill:docs', state: 'active' as const, order: 100, contentIndex: 0 },
+                  { name: 'apsis:memory-core', state: 'active' as const, order: 250, contentIndex: 1 },
+                ],
+              },
+            },
+          },
+        },
+        {
+          seq: SessionSeq(1),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append' as const,
+          data: {
+            turn: 2,
+            step: 1,
+            message: {
+              ...createSystemMessage('placeholder'),
+              content: [{ type: 'text' as const, text: 'Memory section retired' }],
+              source: {
+                kind: 'system-prompt' as const,
+                sections: [{ name: 'apsis:memory-core', state: 'retired' as const, noticeIndex: [0] }],
+              },
+            },
+          },
+        },
+      ]
+
+      // 2) Legacy unstructured `system/message` (no `source.sections`) still extracts full-text snapshot
+      const legacyUnstructuredEvents = [
+        {
+          seq: SessionSeq(0),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append' as const,
+          data: {
+            message: createSystemMessage(`Base\n\n${realSnap}`),
+          },
+        },
+      ]
+
+      ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+        async id => {
+          const sid = String(id)
+          const events = sid.includes('legacy')
+            ? legacyUnstructuredEvents
+            : retiredWithDocExampleEvents
+          return {
+            header: { origin: 'foreground' },
+            events,
+            inheritedEventCount: 0,
+            [Symbol.dispose]: () => {},
+          } as never
+        }
+
+      try {
+        // Inspector path (`getSessionOpeningMemory`): retired `apsis:memory-core` MUST yield empty coreMarkdown
+        const retiredSnap = await mem.getSessionOpeningMemory('s_p204_retired_with_example')
+        expect(retiredSnap.status).toBe('committed')
+        expect(retiredSnap.coreMarkdown).toBe('')
+        expect(retiredSnap.coreMarkdown).not.toContain('FAKE_DOC_EXAMPLE_DO_NOT_EXTRACT')
+
+        // Legacy whole-prompt path still extracts `<apsis-memory-snapshot>`
+        const legacySnap = await mem.getSessionOpeningMemory('s_p204_legacy_fulltext')
+        expect(legacySnap.status).toBe('committed')
+        expect(legacySnap.coreMarkdown).toContain('REAL_COMMITTED_MEMORY_FACT')
+      } finally {
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          origObserve
+      }
+
+      // Live seeded fork path (`extractCommittedMemorySnapshotFromSession` inside `apsis:memory-core` contributor):
+      // Seed a live fork session whose structured system/message retired `apsis:memory-core` while `skill:docs`
+      // still contains an example `<apsis-memory-snapshot>`; assembling systemPrompt MUST NOT inherit the fake doc example!
+      const liveForkSession = await createStoreSession(
+        host.ctx,
+        's_p204_live_fork_retired' as SessionId,
+        {
+          seed: retiredWithDocExampleEvents as never,
+          inheritedEventCount: SessionLogOffset(retiredWithDocExampleEvents.length),
+          meta: { isSeeded: true, parentSession: 's_p204_parent' as SessionId },
+        },
+      )
+      const forkAgent = { id: liveForkSession.id, session: liveForkSession }
+      const assembled = await host.ctx.systemPrompt.assemble(forkAgent as never)
+      const memorySectionText = assembled.sections
+        .filter((s: { name: string }) => s.name === 'apsis:memory-core')
+        .map((s: { content?: string }) => s.content ?? '')
+        .join('\n')
+      expect(memorySectionText).not.toContain('FAKE_DOC_EXAMPLE_DO_NOT_EXTRACT')
+
+      // P1-06 (shared Symbol hook chain): attach a peer hook on `agents.create` & `sessions.enter` AFTER memory loaded,
+      // then hot-unload memory — peer hook MUST keep receiving callbacks and restore original once peer also unloads!
+      const hookSym = Symbol.for('apsis.lifecycle.methodHookChain.v1')
+      const rawAgents = (
+        (host.ctx.agents as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')] ??
+        host.ctx.agents
+      ) as Record<PropertyKey, unknown>
+      const rawSessions = (
+        (host.ctx.sessions as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')] ??
+        host.ctx.sessions
+      ) as Record<PropertyKey, unknown>
+      const agentsRegistry = rawAgents[hookSym] as
+        | Map<string, { hooks: Set<{ after?: (r: unknown, a: readonly unknown[]) => void }> }>
+        | undefined
+      const sessionsRegistry = rawSessions[hookSym] as
+        | Map<string, { hooks: Set<{ after?: (r: unknown, a: readonly unknown[]) => void }> }>
+        | undefined
+      expect(agentsRegistry?.has('create')).toBe(true)
+      expect(agentsRegistry?.has('createFromData')).toBe(true)
+      expect(sessionsRegistry?.has('enter')).toBe(true)
+
+      const peerSeenCreates: string[] = []
+      const peerCreateHook = {
+        after(res: unknown) {
+          const id = (res as { agent?: { id?: unknown } } | undefined)?.agent?.id
+          if (id) peerSeenCreates.push(String(id))
+        },
+      }
+      agentsRegistry!.get('create')!.hooks.add(peerCreateHook)
+
+      // Hot-unload ApsisMemory while peer hook is still registered
+      const memDisposer = (host.ctx as unknown as { registry: Map<unknown, { dispose: () => Promise<void> }> }).registry
+      for (const [plugin, fork] of memDisposer.entries()) {
+        if (plugin === ApsisMemory) {
+          await fork.dispose()
+        }
+      }
+
+      // Peer hook MUST still be active after memory unloaded!
+      const createdAfterUnload = await host.ctx.agents.create({
+        sessionId: 's_p106_after_mem_unload' as SessionId,
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      expect(peerSeenCreates).toContain('s_p106_after_mem_unload')
+      await createdAfterUnload.dispose()
+      agentsRegistry!.get('create')!.hooks.delete(peerCreateHook)
     } finally {
       await host.dispose()
     }

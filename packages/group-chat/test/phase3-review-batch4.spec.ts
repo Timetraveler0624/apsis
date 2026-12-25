@@ -2312,11 +2312,13 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = await boot()
       try {
         let seedFaults = 0
+        let totalFlushCalls = 0
         let markFailed!: () => void
         const failed = new Promise<void>(r => {
           markFailed = r
         })
         const unsubFlushFault = ctx.on('session/flush', async () => {
+          totalFlushCalls += 1
           if (++seedFaults === 1) {
             markFailed()
             throw Object.assign(new Error('simulated seed append EIO'), { code: 'EIO' })
@@ -2332,8 +2334,31 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
           unsubFlushFault()
         }
 
-        // Failed seed flush rolled back cleanly with 0 stranded sessions; next create + turn persists durably
+        // P1-05: Creation rollback MUST NEVER trigger a second flush or leave an uncommitted ghost
+        // room on disk that resurrects after rescanning!
+        expect(totalFlushCalls).toBe(1)
         expect(ctx.sessions.list()).toHaveLength(0)
+        expect(ctx.agents.list()).toHaveLength(0)
+        await ctx.apsisGroupChat.refreshPersistedGroups()
+        expect(ctx.apsisGroupChat.listGroups()).toHaveLength(0)
+        const persistenceAfterFail = (
+          ctx as unknown as {
+            sessionPersistence: { list: () => Promise<readonly unknown[]> }
+          }
+        ).sessionPersistence
+        expect(await persistenceAfterFail.list()).toHaveLength(0)
+
+        // Fresh boot rescan on the same JSONL directory MUST ALSO observe 0 ghost rooms!
+        {
+          const verifyZeroCtx = await boot()
+          try {
+            await verifyZeroCtx.apsisGroupChat.refreshPersistedGroups()
+            expect(verifyZeroCtx.apsisGroupChat.listGroups()).toHaveLength(0)
+          } finally {
+            await verifyZeroCtx.fiber.dispose()
+          }
+        }
+
         roomId = (
           await ctx.apsisGroupChat.createGroupSession({ memberAgentIds: ['alpha', 'beta'] })
         ).sessionId
@@ -2346,6 +2371,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     }
 
     // Reopen and verify all events (including group envelope and completed turn 1) survived on disk
+    // and ONLY the single committed room exists (0 ghosts from the failed creation).
     {
       const ctx = await boot()
       try {
@@ -2374,6 +2400,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
           await reader.close()
         }
         await ctx.apsisGroupChat.refreshPersistedGroups()
+        expect(ctx.apsisGroupChat.listGroups()).toHaveLength(1)
         expect(ctx.apsisGroupChat.getGroup(roomId)).not.toBeNull()
       } finally {
         await ctx.fiber.dispose()

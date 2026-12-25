@@ -34,17 +34,23 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import {
   SessionLogOffset,
+  checkSessionLog,
   interruptedTurnClosers,
+  type CheckSessionLogResult,
   type Session,
   type SessionEvent,
   type SessionId,
   type SessionSeedEventState,
+  type SessionSeedMode,
   type SessionStore,
 } from '@deepseek-ai/dsh-session'
 import {
+  ReadonlyArraySessionData,
   SESSION_DATA_SERVICE_UNAVAILABLE,
+  buildForkCreation,
   type SessionData,
   type SessionDataService,
+  type SessionForkOptions,
 } from '@deepseek-ai/dsh-session-data'
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -88,6 +94,8 @@ import {
   GROUP_CHAT_SNAPSHOT_PATH,
   GROUP_CHAT_STREAM_PATH,
   mountGroupChatWebRoutes,
+  type GroupChatAuthAdmission,
+  type GroupChatPeerLike,
   type GroupChatWebBridgeHandle,
   type RoomAttachmentReadResult,
 } from './sse-bridge.js'
@@ -412,11 +420,74 @@ interface OptionalSessionPersistence {
     header: Session['header'],
     options?: { readonly inheritedEventCount?: number },
   ): Promise<OptionalSessionHandle>
-  open(id: SessionId, access: 'read' | 'write'): Promise<OptionalSessionHandle>
+  open(
+    id: SessionId,
+    access: 'read' | 'write',
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<OptionalSessionHandle>
   stat?(
     id: SessionId,
   ): Promise<{ readonly location?: { readonly kind: string; readonly path: string } } | undefined>
   delete?(id: SessionId): Promise<void>
+}
+
+/**
+ * Writable `SessionData` backed directly by an exclusively owned `SessionHandle` obtained from
+ * `sessionPersistence.open(id, 'write')`, mirroring `PersistedSessionData` so cold group opens
+ * can verify `(origin, groupId)` under the write lock BEFORE any `interruptedTurnClosers` append
+ * reaches disk (`P1-03`), while still binding the live `SessionDataService` for state reads & forks.
+ */
+class HandleBackedSessionData extends ReadonlyArraySessionData implements SessionData {
+  private readonly handle: OptionalSessionHandle
+  private storedCount: number
+  private queue: Promise<void> = Promise.resolve()
+  private closing: Promise<void> | undefined
+
+  constructor(
+    log: CheckSessionLogResult,
+    service: SessionDataService,
+    handle: OptionalSessionHandle,
+    storedCount: number,
+  ) {
+    super(log, service)
+    this.handle = handle
+    this.storedCount = storedCount
+  }
+
+  protected override get writable(): boolean {
+    return true
+  }
+
+  override flush(): Promise<void> {
+    return this.serial(async () => {
+      const suffix = this.snapshotEvents(SessionLogOffset(this.storedCount))
+      if (suffix.length > 0) await this.handle.append(suffix)
+      this.storedCount += suffix.length
+    })
+  }
+
+  override close(): Promise<void> {
+    return (this.closing ??= this.serial(() => this.handle.close()))
+  }
+
+  override async fork(childId: SessionId, options: SessionForkOptions): Promise<SessionData> {
+    const { header, options: creation } = buildForkCreation(this, childId, options)
+    return await this.service.create(header, creation)
+  }
+
+  private serial(operation: () => Promise<void>): Promise<void> {
+    const run = this.queue.then(operation)
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+}
+
+/** DSH child origins that are never independent group chats (`subagent` delegations & native `side` forks, `P2-03`). */
+function isExcludedNonGroupOrigin(origin: unknown): boolean {
+  return origin === 'subagent' || origin === 'side'
 }
 
 interface OptionalSessionQuery {
@@ -853,10 +924,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly session?: Session
   }
   interface RoomLifecycleDisposerEntry {
-    readonly dispose: () => Promise<void> | void
+    readonly dispose: (options?: { readonly skipFlush?: boolean }) => Promise<void> | void
     readonly sourceGen: number
     readonly session?: Session
   }
+  /** SIDs currently inside `createGroupSession` before publication completes (`P1-04`). */
+  const creatingSessionIds = new Set<string>()
   /** Owned writable `SessionData` instances bound to sourceGen & exact `Session` (replaces manual persistence handles). */
   const ownedSessionData = new Map<string, OwnedSessionDataEntry>()
   /** Late-settling aborted `sessionData.open` close promises tracked so hot-disable drains them cleanly (`P1-05`). */
@@ -1113,125 +1186,200 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Capture real `AgentHandle.dispose()` & `sessions.enter()` teardown closures for natively resumed/created
   // rooms so `delete_group` can cleanly release `agent.scope`, close JSONL write handles, and vacate BOTH
   // `agents` and `sessions` registries even when `@apsis-ai/memory` is disabled (`P1-01`).
+  // Uses the shared Symbol-keyed method hook chain on the underlying target service so `@apsis-ai/memory`
+  // and `@apsis-ai/group-chat` can load/unload in ANY order without clobbering each other's hooks (`P1-06`).
+  const APSIS_LIFECYCLE_METHOD_HOOK_CHAIN_SYM = Symbol.for('apsis.lifecycle.methodHookChain.v1')
+  interface SharedLifecycleMethodHookEntry {
+    readonly before?: (args: readonly unknown[]) => (() => void) | void
+    readonly after?: (result: unknown, args: readonly unknown[]) => void
+  }
+  interface SharedLifecycleMethodHookSlot {
+    readonly original: (...args: unknown[]) => unknown
+    readonly hadOwnProperty: boolean
+    readonly wrapper: (...args: unknown[]) => unknown
+    readonly isAsync: boolean
+    readonly hooks: Set<SharedLifecycleMethodHookEntry>
+  }
+  const attachSharedLifecycleMethodHook = (
+    raw: Record<PropertyKey, unknown>,
+    methodName: string,
+    isAsync: boolean,
+    hook: SharedLifecycleMethodHookEntry,
+  ): (() => void) => {
+    let registry = raw[APSIS_LIFECYCLE_METHOD_HOOK_CHAIN_SYM] as
+      | Map<string, SharedLifecycleMethodHookSlot>
+      | undefined
+    if (!registry) {
+      registry = new Map<string, SharedLifecycleMethodHookSlot>()
+      Object.defineProperty(raw, APSIS_LIFECYCLE_METHOD_HOOK_CHAIN_SYM, {
+        value: registry,
+        configurable: true,
+        writable: true,
+      })
+    }
+    let slot = registry.get(methodName)
+    if (!slot) {
+      const original = raw[methodName]
+      if (typeof original !== 'function') {
+        return () => {}
+      }
+      const hadOwnProperty = Object.prototype.hasOwnProperty.call(raw, methodName)
+      const origFn = original as (...args: unknown[]) => unknown
+      const hooks = new Set<SharedLifecycleMethodHookEntry>()
+      const wrapper = isAsync
+        ? async function (this: unknown, ...args: unknown[]) {
+            const cleanups: Array<() => void> = []
+            for (const h of [...hooks]) {
+              try {
+                const cleanup = h.before?.(args)
+                if (typeof cleanup === 'function') cleanups.push(cleanup)
+              } catch {
+                // Observer isolation
+              }
+            }
+            try {
+              const result = await Reflect.apply(origFn, this, args)
+              for (const h of [...hooks]) {
+                try {
+                  h.after?.(result, args)
+                } catch {
+                  // Observer isolation
+                }
+              }
+              return result
+            } finally {
+              for (const fn of cleanups) {
+                try {
+                  fn()
+                } catch {
+                  // Cleanup isolation
+                }
+              }
+            }
+          }
+        : function (this: unknown, ...args: unknown[]) {
+            const cleanups: Array<() => void> = []
+            for (const h of [...hooks]) {
+              try {
+                const cleanup = h.before?.(args)
+                if (typeof cleanup === 'function') cleanups.push(cleanup)
+              } catch {
+                // Observer isolation
+              }
+            }
+            try {
+              const result = Reflect.apply(origFn, this, args)
+              for (const h of [...hooks]) {
+                try {
+                  h.after?.(result, args)
+                } catch {
+                  // Observer isolation
+                }
+              }
+              return result
+            } finally {
+              for (const fn of cleanups) {
+                try {
+                  fn()
+                } catch {
+                  // Cleanup isolation
+                }
+              }
+            }
+          }
+      slot = { original: origFn, hadOwnProperty, wrapper, isAsync, hooks }
+      registry.set(methodName, slot)
+      raw[methodName] = wrapper
+    }
+    slot.hooks.add(hook)
+    const activeSlot = slot
+    const activeRegistry = registry
+    let removed = false
+    return () => {
+      if (removed) return
+      removed = true
+      activeSlot.hooks.delete(hook)
+      if (activeSlot.hooks.size === 0) {
+        if (activeRegistry.get(methodName) === activeSlot) {
+          activeRegistry.delete(methodName)
+        }
+        if (raw[methodName] === activeSlot.wrapper) {
+          if (activeSlot.hadOwnProperty) {
+            raw[methodName] = activeSlot.original
+          } else {
+            delete raw[methodName]
+          }
+        }
+        if (activeRegistry.size === 0) {
+          delete raw[APSIS_LIFECYCLE_METHOD_HOOK_CHAIN_SYM]
+        }
+      }
+    }
+  }
+
   ctx.inject(['agents'], child => {
     child.effect(() => {
       const svc = child.agents as unknown as Record<PropertyKey, unknown>
-      const raw = (svc[cordisSymbols.original] ?? svc) as {
-        create?: (
-          ...args: unknown[]
-        ) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
-        resume?: (
-          ...args: unknown[]
-        ) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
-        createFromData?: (
-          ...args: unknown[]
-        ) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
-        register?: (agent: { id?: unknown }) => () => Promise<void> | void
-        enter?: (agent: { id?: unknown }) => () => void
-      }
-      const origCreate = raw.create
-      const origResume = raw.resume
-      const origCreateFromData = raw.createFromData
-      const origRegister = raw.register
-      const origEnter = raw.enter
+      const raw = (svc[cordisSymbols.original] ?? svc) as Record<PropertyKey, unknown>
       let hookActive = true
+      const detachFns: Array<() => void> = []
 
-      const wrappedCreate =
-        typeof origCreate === 'function'
-          ? async function (this: unknown, ...args: unknown[]) {
-              const handle = await Reflect.apply(origCreate, this, args)
-              if (hookActive && handle?.agent?.id && typeof handle.dispose === 'function') {
-                const sid = String(handle.agent.id).trim().replace(/^s_/, '')
-                if (sid) {
-                  capturedExternalAgentDisposers.set(sid, {
-                    agent: handle.agent,
-                    dispose: () => handle.dispose!(),
-                  })
-                }
-              }
-              return handle
-            }
-          : undefined
-      if (wrappedCreate) raw.create = wrappedCreate
+      const captureHandleDispose = (result: unknown): void => {
+        if (!hookActive) return
+        const handle = result as
+          | { agent?: { id?: unknown }; dispose?: () => Promise<void> }
+          | undefined
+        if (handle?.agent?.id && typeof handle.dispose === 'function') {
+          const sid = String(handle.agent.id).trim().replace(/^s_/, '')
+          if (sid) {
+            capturedExternalAgentDisposers.set(sid, {
+              agent: handle.agent,
+              dispose: () => handle.dispose!(),
+            })
+          }
+        }
+      }
 
-      const wrappedResume =
-        typeof origResume === 'function'
-          ? async function (this: unknown, ...args: unknown[]) {
-              const handle = await Reflect.apply(origResume, this, args)
-              if (hookActive && handle?.agent?.id && typeof handle.dispose === 'function') {
-                const sid = String(handle.agent.id).trim().replace(/^s_/, '')
-                if (sid) {
-                  capturedExternalAgentDisposers.set(sid, {
-                    agent: handle.agent,
-                    dispose: () => handle.dispose!(),
-                  })
-                }
+      detachFns.push(
+        attachSharedLifecycleMethodHook(raw, 'create', true, { after: captureHandleDispose }),
+        attachSharedLifecycleMethodHook(raw, 'resume', true, { after: captureHandleDispose }),
+        attachSharedLifecycleMethodHook(raw, 'createFromData', true, {
+          after: captureHandleDispose,
+        }),
+        attachSharedLifecycleMethodHook(raw, 'register', false, {
+          after(result, args) {
+            if (!hookActive) return
+            const agent = args[0] as { id?: unknown } | undefined
+            const disposer = result as (() => Promise<void> | void) | undefined
+            if (agent?.id && typeof disposer === 'function') {
+              const sid = String(agent.id).trim().replace(/^s_/, '')
+              const existing = sid ? capturedExternalAgentDisposers.get(sid) : undefined
+              if (sid && (!existing || existing.agent !== agent)) {
+                capturedExternalAgentDisposers.set(sid, { agent, dispose: disposer })
               }
-              return handle
             }
-          : undefined
-      if (wrappedResume) raw.resume = wrappedResume
-
-      const wrappedCreateFromData =
-        typeof origCreateFromData === 'function'
-          ? async function (this: unknown, ...args: unknown[]) {
-              const handle = await Reflect.apply(origCreateFromData, this, args)
-              if (hookActive && handle?.agent?.id && typeof handle.dispose === 'function') {
-                const sid = String(handle.agent.id).trim().replace(/^s_/, '')
-                if (sid) {
-                  capturedExternalAgentDisposers.set(sid, {
-                    agent: handle.agent,
-                    dispose: () => handle.dispose!(),
-                  })
-                }
+          },
+        }),
+        attachSharedLifecycleMethodHook(raw, 'enter', false, {
+          after(result, args) {
+            if (!hookActive) return
+            const agent = args[0] as { id?: unknown } | undefined
+            const detach = result as (() => void) | undefined
+            if (agent?.id && typeof detach === 'function') {
+              const sid = String(agent.id).trim().replace(/^s_/, '')
+              if (sid) {
+                capturedExternalAgentDetachers.set(sid, { agent, detach })
               }
-              return handle
             }
-          : undefined
-      if (wrappedCreateFromData) raw.createFromData = wrappedCreateFromData
-
-      const wrappedRegister =
-        typeof origRegister === 'function'
-          ? function (this: unknown, agent: { id?: unknown }) {
-              const disposer = Reflect.apply(origRegister, this, [agent]) as
-                | (() => Promise<void> | void)
-                | undefined
-              if (hookActive && agent?.id && typeof disposer === 'function') {
-                const sid = String(agent.id).trim().replace(/^s_/, '')
-                const existing = sid ? capturedExternalAgentDisposers.get(sid) : undefined
-                if (sid && (!existing || existing.agent !== agent)) {
-                  capturedExternalAgentDisposers.set(sid, { agent, dispose: disposer })
-                }
-              }
-              return disposer!
-            }
-          : undefined
-      if (wrappedRegister) raw.register = wrappedRegister
-
-      const wrappedEnter =
-        typeof origEnter === 'function'
-          ? function (this: unknown, agent: { id?: unknown }) {
-              const detach = Reflect.apply(origEnter, this, [agent]) as () => void
-              if (hookActive && agent?.id && typeof detach === 'function') {
-                const sid = String(agent.id).trim().replace(/^s_/, '')
-                if (sid) {
-                  capturedExternalAgentDetachers.set(sid, { agent, detach })
-                }
-              }
-              return detach
-            }
-          : undefined
-      if (wrappedEnter) raw.enter = wrappedEnter
+          },
+        }),
+      )
 
       return () => {
         hookActive = false
-        if (wrappedCreate && raw.create === wrappedCreate) raw.create = origCreate
-        if (wrappedResume && raw.resume === wrappedResume) raw.resume = origResume
-        if (wrappedCreateFromData && raw.createFromData === wrappedCreateFromData) {
-          raw.createFromData = origCreateFromData
+        for (const detach of detachFns) {
+          detach()
         }
-        if (wrappedRegister && raw.register === wrappedRegister) raw.register = origRegister
-        if (wrappedEnter && raw.enter === wrappedEnter) raw.enter = origEnter
       }
     })
   })
@@ -1239,29 +1387,25 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.inject(['sessions'], child => {
     child.effect(() => {
       const svc = child.sessions as unknown as Record<PropertyKey, unknown>
-      const raw = (svc[cordisSymbols.original] ?? svc) as {
-        enter?: (session: { id?: unknown }) => () => void
-      }
-      const origEnter = raw.enter
+      const raw = (svc[cordisSymbols.original] ?? svc) as Record<PropertyKey, unknown>
       let hookActive = true
-      const wrappedEnter =
-        typeof origEnter === 'function'
-          ? function (this: unknown, session: { id?: unknown }) {
-              const detach = Reflect.apply(origEnter, this, [session]) as () => void
-              if (hookActive && session?.id && typeof detach === 'function') {
-                const sid = String(session.id).trim().replace(/^s_/, '')
-                if (sid) {
-                  bumpSessionCreatedSeq(sid)
-                  capturedExternalSessionDetachers.set(sid, { session, detach })
-                }
-              }
-              return detach
+      const detachEnter = attachSharedLifecycleMethodHook(raw, 'enter', false, {
+        after(result, args) {
+          if (!hookActive) return
+          const session = args[0] as { id?: unknown } | undefined
+          const detach = result as (() => void) | undefined
+          if (session?.id && typeof detach === 'function') {
+            const sid = String(session.id).trim().replace(/^s_/, '')
+            if (sid) {
+              bumpSessionCreatedSeq(sid)
+              capturedExternalSessionDetachers.set(sid, { session, detach })
             }
-          : undefined
-      if (wrappedEnter) raw.enter = wrappedEnter
+          }
+        },
+      })
       return () => {
         hookActive = false
-        if (wrappedEnter && raw.enter === wrappedEnter) raw.enter = origEnter
+        detachEnter()
       }
     })
   })
@@ -1511,6 +1655,22 @@ export function apply(ctx: Context, config: Config = {}): void {
       return (svc as Record<PropertyKey, unknown>)[cordisSymbols.original] ?? svc
     }
     return svc
+  }
+
+  /**
+   * Verify that the exact `SessionDataService` instance frozen before an async create/open
+   * is STILL the active mounted `ctx.sessionData` instance (preventing binding to an expired
+   * service across a `sessionData` hot-reload, `P2-01`).
+   */
+  const isSessionDataInstanceLive = (expectedIdentity: unknown): boolean => {
+    if (expectedIdentity === undefined) return false
+    const current = getSessionDataSvc()
+    if (!current) return false
+    const currentIdentity = unwrapServiceIdentity(current)
+    if (currentIdentity !== expectedIdentity) return false
+    const svcCtx = (currentIdentity as { readonly ctx?: Context } | undefined)?.ctx
+    if (svcCtx && !isContextFiberActive(svcCtx)) return false
+    return true
   }
 
   const getPersistedIndexSource = (): unknown => {
@@ -2155,12 +2315,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   const hydrateGroupFromSession = (session: Session): InternalGroupRecord | undefined => {
     if (disposed) return undefined
     const sid = normalizeSessionId(session)
-    if (!sid || isDeletingInActiveSource(sid)) return undefined
+    if (!sid || isDeletingInActiveSource(sid) || creatingSessionIds.has(sid)) return undefined
     // R5-A-P2-01: Refuse hydrating a stale/detached `Session` reference no longer live in `SessionStore`.
     if (lookupLiveSession(session) !== session) {
       return undefined
     }
-    if (session.header.origin === 'subagent') {
+    if (isExcludedNonGroupOrigin(session.header.origin)) {
       nonGroupSessionIds.add(sid)
       verifiedGroupSessionObjects.delete(session)
       verifiedNonGroupSessionObjects.add(session)
@@ -2228,14 +2388,23 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (typeof sessionOrId !== 'string') {
       // R5-A-P2-01: A caller passing a `Session` handle must still hold the live `SessionStore`
       // instance and not target a room currently being deleted.
-      if (isDeletingInActiveSource(sid) || lookupLiveSession(sessionOrId) !== sessionOrId) {
+      if (
+        isDeletingInActiveSource(sid) ||
+        creatingSessionIds.has(sid) ||
+        isExcludedNonGroupOrigin(sessionOrId.header.origin) ||
+        lookupLiveSession(sessionOrId) !== sessionOrId
+      ) {
         return undefined
       }
     }
+    if (creatingSessionIds.has(sid)) return undefined
     // R3-P0-01: Whenever a live `Session` exists in `SessionStore`, it is authoritative over any
     // stale cold `indexed` cache! Never fall back to `?? cached` if the live session lacks a group envelope.
     const live = lookupLiveSession(sessionOrId)
     if (live) {
+      if (isExcludedNonGroupOrigin(live.header.origin)) {
+        return hydrateGroupFromSession(live)
+      }
       const cached = groupsBySessionId.get(sid)
       if (!cached && verifiedNonGroupSessionObjects.has(live)) {
         return undefined
@@ -2365,7 +2534,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               continue
             }
             seenPersistedIds.add(sid)
-            if (snap.header.origin === 'subagent') {
+            if (isExcludedNonGroupOrigin(snap.header.origin)) {
               const w = ensureScanWatcher(sid)
               const proof: StagedScanProof = {
                 genBefore: getDeleteGeneration(sid),
@@ -2430,7 +2599,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               const handle = await persistence.open(snap.header.id, 'read')
               try {
                 if (isStaleScan()) return
-                if (handle.header.origin === 'subagent') {
+                if (isExcludedNonGroupOrigin(handle.header.origin)) {
                   isSubagent = true
                 } else {
                   const res = await handle.read(0)
@@ -2476,7 +2645,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                       sessionQueryGeneration === fallbackQueryGen &&
                       unwrapServiceIdentity(getSessionQuerySvc()) === fallbackQueryId
                     ) {
-                      if (obs.header.origin === 'subagent') {
+                      if (isExcludedNonGroupOrigin(obs.header.origin)) {
                         obsSubagent = true
                       } else {
                         obsEvents = obs.events
@@ -2625,7 +2794,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               continue
             }
             seenPersistedIds.add(sid)
-            if (item.header.origin === 'subagent') {
+            if (isExcludedNonGroupOrigin(item.header.origin)) {
               const w = ensureScanWatcher(sid)
               const proof: StagedScanProof = {
                 genBefore: getDeleteGeneration(sid),
@@ -2660,7 +2829,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               const obs = await sessionQuery.observeSession(rawSessionId)
               try {
                 if (isStaleScan()) return
-                if (obs.header.origin === 'subagent') {
+                if (isExcludedNonGroupOrigin(obs.header.origin)) {
                   obsSubagent = true
                 } else {
                   obsEvents = obs.events
@@ -3379,7 +3548,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (disposed || isDeletingInActiveSource(sid)) return null
     const live = lookupLiveSession(sid)
     if (live) {
-      if (live.header.origin === 'subagent') {
+      if (isExcludedNonGroupOrigin(live.header.origin)) {
         nonGroupSessionIds.add(sid)
         verifiedGroupSessionObjects.delete(live)
         groupsBySessionId.delete(sid)
@@ -3418,8 +3587,8 @@ export function apply(ctx: Context, config: Config = {}): void {
           const handle = await persistence.open(sid as SessionId, 'read')
           try {
             if (isSourceUnchanged()) {
-              // P1-04: Reject DSH subagent child logs from header BEFORE reading or caching
-              if (handle.header.origin === 'subagent') {
+              // P1-04 & P2-03: Reject DSH subagent/side child logs from header BEFORE reading or caching
+              if (isExcludedNonGroupOrigin(handle.header.origin)) {
                 isSubagent = true
               } else {
                 const readRes = await handle.read(0)
@@ -3537,7 +3706,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           const obs = await sessionQuery.observeSession(sid as SessionId)
           try {
             if (isQuerySourceUnchanged()) {
-              if (obs.header.origin === 'subagent') {
+              if (isExcludedNonGroupOrigin(obs.header.origin)) {
                 isSubagent = true
               } else if (!isDeletedOrDeleting(sid, genBefore, sourceGenBefore)) {
                 obsEvents = obs.events
@@ -4527,6 +4696,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     // AND validate any live session shadowing an unverified cached group entry (`R3-P0-01`).
     for (const session of getSessionsSvc().list()) {
       const sid = normalizeSessionId(session)
+      if (creatingSessionIds.has(sid)) continue
       if (groupsBySessionId.has(sid)) {
         const cached = groupsBySessionId.get(sid)
         const verifiedId = verifiedGroupSessionObjects.get(session)
@@ -4885,6 +5055,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     const agents = getAgentsSvc()
     if (!agents) return undefined
     const sid = rec.sessionId
+    // P1-04: Never register an owned `GroupSessionAgent` for a detached/dead `Session`.
+    if (lookupLiveSession(session) !== session) return undefined
     if (ownedGroupAgents.has(sid) || agents.get(session.id)) return undefined
 
     const ownerCtx = getRoomOwnerCtx()
@@ -5048,10 +5220,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     clearDetachSession: () => void,
     getFallbackOwnedAgent: () => GroupSessionAgent | undefined,
     lifecycleMeta?: { readonly sourceGen: number; readonly session?: Session },
-  ): (() => Promise<void>) => {
+  ): ((options?: { readonly skipFlush?: boolean }) => Promise<void>) => {
     const ownerCtx = getRoomOwnerCtx()
     const lifecycleSourceGen = lifecycleMeta?.sourceGen ?? syncPersistenceSourceState().generation
     const lifecycleSession = lifecycleMeta?.session
+    let skipTeardownFlush = false
     const matchesLifecycleOwnership = (entry: {
       readonly sourceGen: number
       readonly session?: Session
@@ -5066,8 +5239,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`, `A-P2-01`, `R5-P0-01`):
     // 1. Abort active init/turn & wait for `whenIdle()` + `turn/end (aborted)` while session & writer stay live
     // 2. Dispose & detach GroupSessionAgent and its scope
-    // 3. Flush live buffered events via `sessions.flush(session)` (never post-entry `data.flush()`, which
-    //    only flushes pre-entry suffix and would re-append live events!) and close owned `SessionData` write lock
+    // 3. Flush live buffered events via `sessions.flush(session)` (unless rolling back a failed create/open, `P1-05`)
+    //    and close owned `SessionData` write lock
     // 4. Detach session from SessionStore last (after write lock is cleanly drained & released)
     const disposeEffect = ownerCtx.effect(function* () {
       yield () => {
@@ -5092,7 +5265,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (dataEntry && matchesLifecycleOwnership(dataEntry)) {
           ownedSessionData.delete(sid)
           try {
-            if (lifecycleSession && lookupLiveSession(lifecycleSession) === lifecycleSession) {
+            if (
+              !skipTeardownFlush &&
+              lifecycleSession &&
+              lookupLiveSession(lifecycleSession) === lifecycleSession
+            ) {
               await flushSessionSafe(lifecycleSession)
             }
           } catch {
@@ -5168,7 +5345,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }, `apsisGroupChat.room(${sid})`)
 
-    const disposeRoom = async (): Promise<void> => {
+    const disposeRoom = async (options?: { readonly skipFlush?: boolean }): Promise<void> => {
+      if (options?.skipFlush) {
+        skipTeardownFlush = true
+      }
       await disposeEffect()
     }
     lifecycleEntry = {
@@ -5238,13 +5418,22 @@ export function apply(ctx: Context, config: Config = {}): void {
         503,
       )
     }
+    const createSessionDataIdentity = unwrapServiceIdentity(sessionData)
+    if (!isSessionDataInstanceLive(createSessionDataIdentity)) {
+      throw new GroupChatError(
+        'Cannot create group chat session: session data service is unavailable.',
+        'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        503,
+      )
+    }
     const createSourceSync = syncPersistenceSourceState()
     if (createSourceSync.changed) {
       emitChange()
     }
     const createSource = createSourceSync.source
     const createSourceGen = createSourceSync.generation
-    const hasDurablePersistence = getSessionPersistenceSvc() !== undefined
+    const createPersistence = getSessionPersistenceSvc()
+    const hasDurablePersistence = createPersistence !== undefined
 
     const groupId = `grp_${randomUUID().slice(0, 8)}`
     const createdAt = new Date().toISOString()
@@ -5262,12 +5451,105 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const sessionId = brandString<SessionId>(randomUUID())
     const sid = normalizeSessionId(sessionId)
+    const createDeleteGen = getDeleteGeneration(sid)
     let acquiredData: SessionData | undefined
+    let createdPersistentData = false
     let session: Session | undefined
     let detachSession: (() => void) | undefined
-    let disposeLifecycle: (() => Promise<void>) | undefined
+    let disposeLifecycle: ((options?: { readonly skipFlush?: boolean }) => Promise<void>) | undefined
     let ownedAgent: GroupSessionAgent | undefined
     let rec: InternalGroupRecord | undefined
+
+    // P1-04: Shield the newly minted SID from concurrent external deletion or premature
+    // `session/event` publication until durability flush & ownership checks pass.
+    creatingSessionIds.add(sid)
+
+    const assertCreateStateStable = (phase: 'pre-enter' | 'post-enter'): void => {
+      const currentOwnerCtx = getRoomOwnerCtx()
+      if (disposed || !isContextFiberActive(ctx) || !isContextFiberActive(currentOwnerCtx)) {
+        throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+      }
+      if (
+        persistenceSourceGeneration !== createSourceGen ||
+        getPersistedIndexSource() !== createSource
+      ) {
+        throw new GroupChatError(
+          `Cannot create group chat session "${sid}": session persistence source changed during creation.`,
+          'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          503,
+        )
+      }
+      if (!isSessionDataInstanceLive(createSessionDataIdentity)) {
+        throw new GroupChatError(
+          `Cannot create group chat session "${sid}": session data service reloaded during creation.`,
+          'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          503,
+        )
+      }
+      if (
+        isDeletingInActiveSource(sid, createSourceGen) ||
+        getDeleteGeneration(sid) !== createDeleteGen
+      ) {
+        throw new GroupChatError(
+          `Cannot create group chat session "${sid}": session was deleted during creation.`,
+          'APSIS_GROUP_NOT_FOUND',
+          404,
+        )
+      }
+      if (phase === 'post-enter') {
+        const ownedDataEntry = ownedSessionData.get(sid)
+        const lifecycleEntry = roomLifecycleDisposers.get(sid)
+        if (
+          !session ||
+          lookupLiveSession(session) !== session ||
+          !ownedDataEntry ||
+          ownedDataEntry.session !== session ||
+          ownedDataEntry.sourceGen !== createSourceGen ||
+          !lifecycleEntry ||
+          lifecycleEntry.session !== session ||
+          lifecycleEntry.sourceGen !== createSourceGen ||
+          lookupLiveAgent(sid) !== undefined ||
+          ownedGroupAgents.has(sid)
+        ) {
+          throw new GroupChatError(
+            `Cannot create group chat session "${sid}": session lifecycle was detached or superseded during creation.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+      }
+    }
+
+    const cleanupUncommittedPersistedArtifact = async (): Promise<void> => {
+      if (!createdPersistentData || !createPersistence) return
+      if (lookupLiveSession(sid) !== undefined || ownedSessionData.has(sid)) return
+      try {
+        if (typeof createPersistence.delete === 'function') {
+          await createPersistence.delete(sessionId).catch(() => {})
+        } else if (typeof createPersistence.stat === 'function') {
+          const snap = await createPersistence.stat(sessionId).catch(() => undefined)
+          const locPath = snap?.location?.path
+          if (locPath && existsSync(locPath)) {
+            const absLoc = resolve(locPath)
+            const parentDir = dirname(absLoc)
+            const parentName = basename(parentDir)
+            const targetToRemove = matchesDedicatedSessionDirName(parentName, sid)
+              ? parentDir
+              : absLoc
+            rmSync(targetToRemove, {
+              recursive: targetToRemove === parentDir,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 60,
+            })
+          }
+        }
+      } catch {
+        // Best-effort cleanup of uncommitted creation artifact
+      }
+      persistedScannedRevisions.delete(sid)
+      primaryVerifiedNonGroupRevisions.delete(sid)
+    }
 
     try {
       try {
@@ -5275,6 +5557,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           agentPreset: 'apsis-chat',
           cwd: resolvedCwd,
         })
+        createdPersistentData = hasDurablePersistence
       } catch (createErr) {
         reportError('group-chat:persistence-create', createErr)
         if (isSessionDataServiceUnavailableError(createErr)) {
@@ -5287,39 +5570,14 @@ export function apply(ctx: Context, config: Config = {}): void {
         throw createErr
       }
 
-      const ownerCtx = getRoomOwnerCtx()
-      if (disposed || !isContextFiberActive(ctx) || !isContextFiberActive(ownerCtx)) {
-        throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
-      }
-      if (
-        persistenceSourceGeneration !== createSourceGen ||
-        getPersistedIndexSource() !== createSource
-      ) {
-        throw new GroupChatError(
-          `Cannot create group chat session "${sid}": session persistence source changed during creation.`,
-          'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
-          503,
-        )
-      }
+      assertCreateStateStable('pre-enter')
 
       session = sessionsStore.prepare(acquiredData, { mode: 'create' })
       // Flush any constructor-buffered prefix BEFORE entering the store so live `session/event`
       // routing takes over cleanly at the exact post-prefix cursor.
       await acquiredData.flush()
 
-      if (disposed || !isContextFiberActive(ctx) || !isContextFiberActive(ownerCtx)) {
-        throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
-      }
-      if (
-        persistenceSourceGeneration !== createSourceGen ||
-        getPersistedIndexSource() !== createSource
-      ) {
-        throw new GroupChatError(
-          `Cannot create group chat session "${sid}": session persistence source changed during creation.`,
-          'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
-          503,
-        )
-      }
+      assertCreateStateStable('pre-enter')
 
       ownedSessionData.set(sid, {
         data: acquiredData,
@@ -5335,7 +5593,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         () => ownedAgent,
         { sourceGen: createSourceGen, session },
       )
-      if (disposed || !roomLifecycleDisposers.has(sid) || !isContextFiberActive(ownerCtx)) {
+      if (
+        disposed ||
+        !roomLifecycleDisposers.has(sid) ||
+        !isContextFiberActive(getRoomOwnerCtx())
+      ) {
         throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
       }
 
@@ -5389,8 +5651,6 @@ export function apply(ctx: Context, config: Config = {}): void {
         speakerByMessageId: new Map(),
         humanSpeakerByMessageId: new Map(),
       }
-      nonGroupSessionIds.delete(sid)
-      groupsBySessionId.set(sid, rec)
 
       // Durably flush the initial group envelope, title, and memory mode records when persistence
       // is mounted so every resolved `createGroupSession()` room is immediately durable on disk.
@@ -5400,39 +5660,33 @@ export function apply(ctx: Context, config: Config = {}): void {
       // `sessionsStore.flush(session)` across the `await` boundary guarantees that any records
       // appended in the same turn are drained to durable storage before `createGroupSession` resolves.
       if (hasDurablePersistence && typeof sessionsStore.flush === 'function') {
-        const assertCreateFlushSourceStable = (): void => {
-          if (
-            disposed ||
-            !isContextFiberActive(ctx) ||
-            persistenceSourceGeneration !== createSourceGen ||
-            getPersistedIndexSource() !== createSource
-          ) {
-            throw new GroupChatError(
-              `Cannot create group chat session "${sid}": session persistence source changed during creation.`,
-              'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
-              503,
-            )
-          }
-        }
         try {
           await sessionsStore.flush(session)
-          assertCreateFlushSourceStable()
-          if (lookupLiveSession(session) === session) {
-            await sessionsStore.flush(session)
-          }
+          assertCreateStateStable('post-enter')
+          await sessionsStore.flush(session)
         } catch (flushErr) {
           if (flushErr instanceof GroupChatError) throw flushErr
+          assertCreateStateStable('post-enter')
           reportError('group-chat:persistence-create', flushErr)
           throw flushErr
         }
-        assertCreateFlushSourceStable()
+        assertCreateStateStable('post-enter')
         rec.persisted = true
         rec.indexedFromPrimary = true
         rec.indexedSourceGeneration = createSourceGen
         rec.persistedVerifiedAtGeneration = createSourceGen
+      } else {
+        assertCreateStateStable('post-enter')
       }
 
+      nonGroupSessionIds.delete(sid)
+      verifiedNonGroupSessionObjects.delete(session)
+      verifiedGroupSessionObjects.set(session, groupId)
+      groupsBySessionId.set(sid, rec)
+      bumpRoomRecordVersion(sid)
+
       ownedAgent = registerOwnedGroupAgent(session, rec)
+      creatingSessionIds.delete(sid)
       probeGroupVisionModels(rec, ownedAgent)
       emitChange()
       return toGroupView(rec, { includeAllSpeakers: true })
@@ -5443,7 +5697,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         await toClose.close().catch(() => {})
       }
       if (disposeLifecycle) {
-        await disposeLifecycle().catch(() => {})
+        // P1-05: Creation rollback MUST NEVER invoke `flushSessionSafe()` (avoiding a second flush
+        // that resurrects an uncommitted ghost room on disk).
+        await disposeLifecycle({ skipFlush: true }).catch(() => {})
       } else {
         const ownedDataEntry = ownedSessionData.get(sid)
         if (ownedDataEntry && (session === undefined || ownedDataEntry.session === session)) {
@@ -5459,7 +5715,13 @@ export function apply(ctx: Context, config: Config = {}): void {
         groupsBySessionId.delete(sid)
         bumpRoomRecordVersion(sid)
       }
+      if (session) {
+        verifiedGroupSessionObjects.delete(session)
+      }
+      await cleanupUncommittedPersistedArtifact()
       throw err
+    } finally {
+      creatingSessionIds.delete(sid)
     }
   }
 
@@ -5611,8 +5873,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         return toGroupView(recAfterProbe, { includeAllSpeakers: true })
       }
 
-      // 2. Cold room hydration via `ctx.sessionData` (backed by durable `sessionPersistence`)
-      //    P2-01: Never promote a query-only room without durable write capability.
+      // 2. Cold room hydration via durable `sessionPersistence` + `ctx.sessionData`
+      //    P2-01: Never promote a query-only room without durable write capability, and freeze
+      //    `sessionData` instance identity so a hot-reload mid-open closes handles and returns 503.
       const persistence = getSessionPersistenceSvc()
       const sessionData = getSessionDataSvc()
       const sessionQuery = getSessionQuerySvc()
@@ -5623,6 +5886,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         enter: SessionStore['enter']
         announce: SessionStore['announce']
       }
+      let openSessionDataIdentity: unknown = undefined
 
       const genBefore = getDeleteGeneration(sid)
       const assertOpenStillValid = (): void => {
@@ -5643,12 +5907,24 @@ export function apply(ctx: Context, config: Config = {}): void {
             503,
           )
         }
+        if (
+          openSessionDataIdentity !== undefined &&
+          !isSessionDataInstanceLive(openSessionDataIdentity)
+        ) {
+          throw new GroupChatError(
+            `Cannot open group chat session "${sid}": session data service reloaded during open.`,
+            'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+            503,
+          )
+        }
       }
 
       let session: Session | undefined
       let detachSession: (() => void) | undefined
       let ownedAgent: GroupSessionAgent | undefined
-      let disposeLifecycle: (() => Promise<void>) | undefined
+      let disposeLifecycle:
+        | ((options?: { readonly skipFlush?: boolean }) => Promise<void>)
+        | undefined
       let openedData: SessionData | undefined
       let transferredData: SessionData | undefined
 
@@ -5668,6 +5944,22 @@ export function apply(ctx: Context, config: Config = {}): void {
         )
       }
 
+      const evictStaleIndexedOnGroupMismatch = (mismatchExpectedGroupId: string | undefined): void => {
+        if (mismatchExpectedGroupId === undefined) return
+        if (!isOpenSourceStillActive() || lookupLiveSession(sid)) return
+        const existingRec = groupsBySessionId.get(sid)
+        if (
+          existingRec &&
+          existingRec.state === 'indexed' &&
+          existingRec.indexedSourceGeneration === openSourceGen &&
+          existingRec.groupId === mismatchExpectedGroupId
+        ) {
+          groupsBySessionId.delete(sid)
+          persistedScannedRevisions.delete(sid)
+          bumpRoomRecordVersion(sid)
+        }
+      }
+
       try {
         if (persistence && unwrapServiceIdentity(persistence) === openSource) {
           if (!sessionData) {
@@ -5677,13 +5969,32 @@ export function apply(ctx: Context, config: Config = {}): void {
               503,
             )
           }
+          openSessionDataIdentity = unwrapServiceIdentity(sessionData)
+          if (!isSessionDataInstanceLive(openSessionDataIdentity)) {
+            throw new GroupChatError(
+              `Cannot open group chat session "${sid}": session data service is unavailable.`,
+              'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+              503,
+            )
+          }
 
-          // P1-04: Read-only preflight BEFORE taking any write lock or letting `open({ mode: 'write' })`
-          // append synthetic recovery closers onto a subagent or ordinary solo session log.
+          const cachedIndexedAtStart = groupsBySessionId.get(sid)
+          let expectedGroupId: string | undefined =
+            cachedIndexedAtStart &&
+            cachedIndexedAtStart.state === 'indexed' &&
+            cachedIndexedAtStart.indexedSourceGeneration === openSourceGen
+              ? cachedIndexedAtStart.groupId
+              : undefined
+
+          // P1-04 & P1-03: Read-only preflight BEFORE taking any write lock so ordinary single chats,
+          // subagents, and `side` forks reject cleanly without write-lock contention, AND lock in
+          // `expectedGroupId` so a TOCTOU swap to another group B is rejected before any write!
           if (typeof persistence.open === 'function') {
             let preHandle: OptionalSessionHandle | undefined
             try {
-              const rawPreOpen = persistence.open(sid as SessionId, 'read')
+              const rawPreOpen = persistence.open(sid as SessionId, 'read', {
+                signal: openAbort.signal,
+              })
               rawPreOpen.catch(() => {})
               let preAdopted = false
               try {
@@ -5720,7 +6031,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             try {
               assertOpenStillValid()
-              if (preHandle.header.origin === 'subagent') {
+              if (isExcludedNonGroupOrigin(preHandle.header.origin)) {
                 if (isOpenSourceStillActive()) {
                   nonGroupSessionIds.add(sid)
                 }
@@ -5747,13 +6058,18 @@ export function apply(ctx: Context, config: Config = {}): void {
                 'loaded',
                 true,
               )
-              if (!preVerified) {
+              if (
+                !preVerified ||
+                (expectedGroupId !== undefined && preVerified.groupId !== expectedGroupId)
+              ) {
+                evictStaleIndexedOnGroupMismatch(expectedGroupId)
                 throw new GroupChatError(
                   `Group chat session "${sid}" was not found.`,
                   'APSIS_GROUP_NOT_FOUND',
                   404,
                 )
               }
+              expectedGroupId = preVerified.groupId
             } finally {
               await preHandle.close().catch(() => {})
             }
@@ -5764,7 +6080,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                 openAbort.signal,
               )
               assertOpenStillValid()
-              if (readData.header.origin === 'subagent') {
+              if (isExcludedNonGroupOrigin(readData.header.origin)) {
                 if (isOpenSourceStillActive()) {
                   nonGroupSessionIds.add(sid)
                 }
@@ -5781,13 +6097,18 @@ export function apply(ctx: Context, config: Config = {}): void {
                 'loaded',
                 true,
               )
-              if (!preVerified) {
+              if (
+                !preVerified ||
+                (expectedGroupId !== undefined && preVerified.groupId !== expectedGroupId)
+              ) {
+                evictStaleIndexedOnGroupMismatch(expectedGroupId)
                 throw new GroupChatError(
                   `Group chat session "${sid}" was not found.`,
                   'APSIS_GROUP_NOT_FOUND',
                   404,
                 )
               }
+              expectedGroupId = preVerified.groupId
             } catch (err) {
               if (openAbort.signal.aborted) {
                 assertOpenStillValid()
@@ -5808,89 +6129,217 @@ export function apply(ctx: Context, config: Config = {}): void {
 
           assertOpenStillValid()
 
-          // Acquire exclusive writable `SessionData` via `ctx.sessionData.open(..., { mode: 'write' })`.
-          // R3-P2-03 & R4-P2-02: Attach late-settlement `.close()` directly so aborted opens ALWAYS
-          // release their write lock with 0 handle leaks on any microtask.
-          try {
-            const rawOpenPromise = sessionData.open(sid as SessionId, {
-              mode: 'write',
-              signal: openAbort.signal,
-            })
-            rawOpenPromise.catch(() => {})
-            let dataAdopted = false
+          // P1-03: Acquire exclusive write ownership via `persistence.open(sid, 'write')` directly
+          // when available so we verify `(origin, groupId === expectedGroupId)` UNDER the exclusive
+          // write lock BEFORE any `interruptedTurnClosers` append ever touches disk!
+          if (typeof persistence.open === 'function') {
+            let writeHandle: OptionalSessionHandle | undefined
             try {
-              openedData = await waitWithAbort(rawOpenPromise, openAbort.signal)
-              dataAdopted = true
-            } catch (openWaitErr) {
-              if (!dataAdopted) {
-                const lateClose = rawOpenPromise.then(
-                  lateData => lateData.close().catch(() => {}),
-                  () => {},
+              const rawWriteOpen = persistence.open(sid as SessionId, 'write', {
+                signal: openAbort.signal,
+              })
+              rawWriteOpen.catch(() => {})
+              let writeAdopted = false
+              try {
+                writeHandle = await waitWithAbort(rawWriteOpen, openAbort.signal)
+                writeAdopted = true
+              } catch (openWaitErr) {
+                if (!writeAdopted) {
+                  const lateClose = rawWriteOpen.then(
+                    lateHandle => lateHandle.close().catch(() => {}),
+                    () => {},
+                  )
+                  pendingLateDataCloses.add(lateClose)
+                  void lateClose.finally(() => {
+                    pendingLateDataCloses.delete(lateClose)
+                  })
+                }
+                if (openAbort.signal.aborted) {
+                  assertOpenStillValid()
+                }
+                throw openWaitErr
+              }
+            } catch (err) {
+              if (isSessionNotFoundError(err)) {
+                handleNotFoundOnOpen()
+              }
+              if (isSessionDataServiceUnavailableError(err)) {
+                throw new GroupChatError(
+                  `Cannot open group chat session "${sid}": session data service is unavailable.`,
+                  'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+                  503,
                 )
-                pendingLateDataCloses.add(lateClose)
-                void lateClose.finally(() => {
-                  pendingLateDataCloses.delete(lateClose)
-                })
               }
-              if (openAbort.signal.aborted) {
-                assertOpenStillValid()
+              throw err
+            }
+
+            try {
+              assertOpenStillValid()
+              if (isExcludedNonGroupOrigin(writeHandle.header.origin)) {
+                if (isOpenSourceStillActive()) {
+                  nonGroupSessionIds.add(sid)
+                }
+                throw new GroupChatError(
+                  `Group chat session "${sid}" was not found.`,
+                  'APSIS_GROUP_NOT_FOUND',
+                  404,
+                )
               }
-              throw openWaitErr
+              let writeRead: Awaited<ReturnType<OptionalSessionHandle['read']>>
+              try {
+                writeRead = await waitWithAbort(writeHandle.read(0), openAbort.signal)
+              } catch (readErr) {
+                if (openAbort.signal.aborted) {
+                  assertOpenStillValid()
+                }
+                if (isSessionNotFoundError(readErr)) {
+                  handleNotFoundOnOpen()
+                }
+                if (isSessionDataServiceUnavailableError(readErr)) {
+                  throw new GroupChatError(
+                    `Cannot open group chat session "${sid}": session data service is unavailable.`,
+                    'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+                    503,
+                  )
+                }
+                throw readErr
+              }
+              assertOpenStillValid()
+              const verifiedGroup = buildGroupRecordFromEvents(
+                sid,
+                writeHandle.header.createdAt,
+                writeRead.events,
+                'loaded',
+                true,
+              )
+              if (
+                !verifiedGroup ||
+                (expectedGroupId !== undefined && verifiedGroup.groupId !== expectedGroupId)
+              ) {
+                evictStaleIndexedOnGroupMismatch(expectedGroupId)
+                throw new GroupChatError(
+                  `Group chat session "${sid}" was not found.`,
+                  'APSIS_GROUP_NOT_FOUND',
+                  404,
+                )
+              }
+
+              // Verified group + exact `expectedGroupId` under exclusive write lock: now prepare
+              // crash-recovery closers in memory; `openedData.flush()` persists `[closers, ...markers]`
+              // only AFTER `sessionsStore.prepare()` validates the complete log!
+              const closers = interruptedTurnClosers(writeRead.events)
+              const hasHeaderVersion =
+                typeof (writeHandle.header as { readonly version?: unknown }).version === 'number'
+              const seedMode: SessionSeedMode =
+                writeRead.eventState ?? (hasHeaderVersion ? 'detached' : 'snapshot')
+              const log = checkSessionLog(
+                sid as SessionId,
+                structuredClone(writeHandle.header),
+                [...writeRead.events, ...closers],
+                writeHandle.inheritedEventCount ?? SessionLogOffset(0),
+                seedMode,
+              )
+              openedData = new HandleBackedSessionData(
+                log,
+                openSessionDataIdentity as SessionDataService,
+                writeHandle,
+                writeRead.events.length,
+              )
+              writeHandle = undefined // Ownership transferred to `openedData`
+            } finally {
+              if (writeHandle) {
+                const toClose = writeHandle
+                writeHandle = undefined
+                await toClose.close().catch(() => {})
+              }
             }
-          } catch (err) {
-            if (isSessionNotFoundError(err)) {
-              handleNotFoundOnOpen()
+          } else {
+            // Fallback for custom `SessionDataService` without a direct `persistence.open()` handle API.
+            // R3-P2-03 & R4-P2-02: Attach late-settlement `.close()` directly so aborted opens ALWAYS
+            // release their write lock with 0 handle leaks on any microtask.
+            try {
+              const rawOpenPromise = sessionData.open(sid as SessionId, {
+                mode: 'write',
+                signal: openAbort.signal,
+              })
+              rawOpenPromise.catch(() => {})
+              let dataAdopted = false
+              try {
+                openedData = await waitWithAbort(rawOpenPromise, openAbort.signal)
+                dataAdopted = true
+              } catch (openWaitErr) {
+                if (!dataAdopted) {
+                  const lateClose = rawOpenPromise.then(
+                    lateData => lateData.close().catch(() => {}),
+                    () => {},
+                  )
+                  pendingLateDataCloses.add(lateClose)
+                  void lateClose.finally(() => {
+                    pendingLateDataCloses.delete(lateClose)
+                  })
+                }
+                if (openAbort.signal.aborted) {
+                  assertOpenStillValid()
+                }
+                throw openWaitErr
+              }
+            } catch (err) {
+              if (isSessionNotFoundError(err)) {
+                handleNotFoundOnOpen()
+              }
+              if (isSessionDataServiceUnavailableError(err)) {
+                throw new GroupChatError(
+                  `Cannot open group chat session "${sid}": session data service is unavailable.`,
+                  'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+                  503,
+                )
+              }
+              throw err
             }
-            if (isSessionDataServiceUnavailableError(err)) {
+
+            assertOpenStillValid()
+
+            // Re-verify on the write-locked `SessionData` to eliminate TOCTOU; on ANY mismatch,
+            // immediately `await openedData.close()` to release the write lock!
+            if (isExcludedNonGroupOrigin(openedData.header.origin)) {
+              if (isOpenSourceStillActive()) {
+                nonGroupSessionIds.add(sid)
+              }
+              await openedData.close().catch(() => {})
+              openedData = undefined
               throw new GroupChatError(
-                `Cannot open group chat session "${sid}": session data service is unavailable.`,
-                'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
-                503,
+                `Group chat session "${sid}" was not found.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
               )
             }
-            throw err
-          }
 
-          assertOpenStillValid()
-
-          // Re-verify on the write-locked `SessionData` to eliminate TOCTOU; on ANY mismatch,
-          // immediately `await openedData.close()` to release the write lock!
-          if (openedData.header.origin === 'subagent') {
-            if (isOpenSourceStillActive()) {
-              nonGroupSessionIds.add(sid)
+            const verifiedGroup = buildGroupRecordFromEvents(
+              sid,
+              openedData.header.createdAt,
+              openedData.snapshotEvents(),
+              'loaded',
+              true,
+            )
+            if (
+              !verifiedGroup ||
+              (expectedGroupId !== undefined && verifiedGroup.groupId !== expectedGroupId)
+            ) {
+              evictStaleIndexedOnGroupMismatch(expectedGroupId)
+              await openedData.close().catch(() => {})
+              openedData = undefined
+              throw new GroupChatError(
+                `Group chat session "${sid}" was not found.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
+              )
             }
-            await openedData.close().catch(() => {})
-            openedData = undefined
-            throw new GroupChatError(
-              `Group chat session "${sid}" was not found.`,
-              'APSIS_GROUP_NOT_FOUND',
-              404,
-            )
-          }
 
-          const verifiedGroup = buildGroupRecordFromEvents(
-            sid,
-            openedData.header.createdAt,
-            openedData.snapshotEvents(),
-            'loaded',
-            true,
-          )
-          if (!verifiedGroup) {
-            await openedData.close().catch(() => {})
-            openedData = undefined
-            throw new GroupChatError(
-              `Group chat session "${sid}" was not found.`,
-              'APSIS_GROUP_NOT_FOUND',
-              404,
-            )
-          }
-
-          // `PersistedSessionDataService.open({ mode: 'write' })` already closes & persists any
-          // interrupted final turn; defensively append closers onto `openedData` BEFORE `prepare`
-          // (respecting the announce-before-write Session contract) for any custom `SessionDataService`.
-          const defensiveClosers = interruptedTurnClosers(openedData.snapshotEvents())
-          if (defensiveClosers.length > 0) {
-            openedData.append(defensiveClosers)
+            // Defensively append closers onto `openedData` BEFORE `prepare` for custom `SessionDataService`.
+            const defensiveClosers = interruptedTurnClosers(openedData.snapshotEvents())
+            if (defensiveClosers.length > 0) {
+              openedData.append(defensiveClosers)
+            }
           }
 
           const ownerCtx = getRoomOwnerCtx()
@@ -5899,7 +6348,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
 
           session = sessionsStore.prepare(openedData, { mode: 'restore' })
-          // Persist constructor-appended resume marker (`session/end-seed`) & any defensive closers
+          // Persist interrupted-turn closers & constructor-appended resume marker (`session/end-seed`)
           // BEFORE entering the store so live `session/event` routing continues from the exact cursor.
           await openedData.flush()
           assertOpenStillValid()
@@ -5938,7 +6387,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           openedData = undefined // Ownership transferred ONLY after lifecycle & session registration succeeded
         } else if (sessionQuery?.observeSession || groupsBySessionId.has(sid)) {
           // P2-01: Query-only fallback cannot persist writes — verify whether the room actually exists
-          // (so unknown/subagent IDs still return 404), then fail closed with 503!
+          // (so unknown/subagent/side IDs still return 404), then fail closed with 503!
           const cachedRec = groupsBySessionId.get(sid)
           let existsAsGroup = Boolean(
             cachedRec && cachedRec.indexedSourceGeneration === openSourceGen,
@@ -5955,7 +6404,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                   sessionQueryGeneration === queryGenAtStart &&
                   unwrapServiceIdentity(getSessionQuerySvc()) === queryIdentityAtStart
                 ) {
-                  if (obs.header.origin === 'subagent') {
+                  if (isExcludedNonGroupOrigin(obs.header.origin)) {
                     obsSubagent = true
                   } else {
                     obsIsGroup =
@@ -6065,7 +6514,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           await toClose.close().catch(() => {})
         }
         if (disposeLifecycle) {
-          await disposeLifecycle().catch(() => {})
+          await disposeLifecycle({ skipFlush: true }).catch(() => {})
         } else {
           if (ownedAgent) {
             const entry = ownedGroupAgents.get(sid)
@@ -6273,17 +6722,35 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const ensureNoActivePersistenceWriter = async (
-    _persistence: OptionalSessionPersistence,
+    persistence: OptionalSessionPersistence,
     sid: string,
   ): Promise<void> => {
-    const sessionData = getSessionDataSvc()
-    if (!sessionData) return
+    // P1-02: Never bypass write-lock verification when `ctx.sessionData` is absent!
+    // Prefer direct exclusive write probe on the bound `persistence` instance (zero recovery writes),
+    // and fail closed with 503 whenever neither `persistence.open` nor `ctx.sessionData` is available.
+    const tryOpenWrite = async (): Promise<{ close(): Promise<void> }> => {
+      if (typeof persistence.open === 'function') {
+        return await persistence.open(sid as SessionId, 'write')
+      }
+      const sessionData = getSessionDataSvc()
+      if (!sessionData) {
+        throw new GroupChatError(
+          `Cannot delete group chat session "${sid}": session data service is unavailable to verify active persistence writers.`,
+          'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          503,
+        )
+      }
+      return await sessionData.open(sid as SessionId, { mode: 'write' })
+    }
     for (let attempt = 0; attempt < 6; attempt += 1) {
       try {
-        const probe = await sessionData.open(sid as SessionId, { mode: 'write' })
+        const probe = await tryOpenWrite()
         await probe.close().catch(() => {})
         return
       } catch (err) {
+        if (err instanceof GroupChatError) {
+          throw err
+        }
         if (isSessionNotFoundError(err)) {
           return
         }
@@ -6378,9 +6845,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
-    // P1-04: Reject live subagent child immediately as non-group (404)
+    // P1-04: Protect an in-flight `createGroupSession(sid)` from being torn down before publication.
+    if (creatingSessionIds.has(sid)) {
+      throw new GroupChatError(
+        `Cannot delete group chat session "${sid}": group creation is still in progress.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
+
+    // P1-04 & P2-03: Reject live subagent/side child immediately as non-group (404)
     const liveBeforeDelete = requiredLiveSession ?? lookupLiveSession(sid)
-    if (liveBeforeDelete && liveBeforeDelete.header.origin === 'subagent') {
+    if (liveBeforeDelete && isExcludedNonGroupOrigin(liveBeforeDelete.header.origin)) {
       nonGroupSessionIds.add(sid)
       verifiedGroupSessionObjects.delete(liveBeforeDelete)
       if (groupsBySessionId.delete(sid)) {
@@ -6541,7 +7017,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                   result = 'source_changed'
                 } else if (hasForbiddenLive()) {
                   result = 'live_conflict'
-                } else if (handle.header.origin === 'subagent') {
+                } else if (isExcludedNonGroupOrigin(handle.header.origin)) {
                   result = 'not_group'
                 } else {
                   const readRes = await handle.read(0)
@@ -6591,7 +7067,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
         const resolveLiveSessionGroupIdForDelete = (liveSession: Session): string | undefined => {
           if (lookupLiveSession(liveSession) !== liveSession) return undefined
-          if (liveSession.header.origin === 'subagent') return undefined
+          if (isExcludedNonGroupOrigin(liveSession.header.origin)) return undefined
           const verifiedId = verifiedGroupSessionObjects.get(liveSession)
           if (verifiedId !== undefined) return verifiedId
           if (verifiedNonGroupSessionObjects.has(liveSession)) return undefined
@@ -8924,10 +9400,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('session/created', session => {
     const sid = normalizeSessionId(session)
     bumpSessionCreatedSeq(sid)
+    if (creatingSessionIds.has(sid)) return
     const hadCached = groupsBySessionId.has(sid)
-    if (session.header.origin === 'subagent') {
+    if (isExcludedNonGroupOrigin(session.header.origin)) {
       nonGroupSessionIds.add(sid)
       verifiedGroupSessionObjects.delete(session)
+      verifiedNonGroupSessionObjects.add(session)
       if (hadCached) {
         groupsBySessionId.delete(sid)
         persistedScannedRevisions.delete(sid)
@@ -8944,8 +9422,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   // keeps the negative cache & live attribution index accurate without full-log rescans (`G-P2-03`),
   // and settles external `sendGroupMessage` waiters if a claimed native turn aborts before `agent/pre-step` (`P3R4-P1-04`).
   ctx.on('session/event', (session, event) => {
-    if (session.header.origin === 'subagent') return
+    if (isExcludedNonGroupOrigin(session.header.origin)) return
     const sid = normalizeSessionId(session)
+    if (creatingSessionIds.has(sid)) return
     if (event.type === 'turn/start') {
       const existing = groupsBySessionId.get(sid)
       if (
@@ -9058,6 +9537,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const rec = pluginRecordOf(event)
     if (!rec) return
     if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
+      if (creatingSessionIds.has(sid)) return
       nonGroupSessionIds.delete(sid)
       verifiedNonGroupSessionObjects.delete(session)
       const env = rec.data as GroupSessionEnvelope
@@ -9332,7 +9812,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // 0. Keep mixed-roster vision admission synced before cold-resumed ReactLoopAgent publication completes (`P3R4-P2-03`)
   ctx.on('agent/created', async ({ agent }) => {
     try {
-      if (agent.session.header.origin === 'subagent') return
+      if (isExcludedNonGroupOrigin(agent.session.header.origin)) return
       const sid = normalizeSessionId(agent.session)
       if (ownedGroupAgents.get(sid)?.agent === agent) return
       const rec = ensureGroupRecord(agent.session)
@@ -9346,7 +9826,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // 1. Millisecond human-interruption brake when a user submits a new message into a live ReactLoopAgent group inbox
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     try {
-      if (agent.session.header.origin === 'subagent') return
+      if (isExcludedNonGroupOrigin(agent.session.header.origin)) return
       if (message.source.kind !== 'user') return
       const sid = normalizeSessionId(agent.session)
       if (ownedGroupAgents.get(sid)?.agent === agent) return
@@ -9510,6 +9990,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on(
     'agent/pre-step',
     async (payload, next) => {
+      if (isExcludedNonGroupOrigin(payload.agent.session.header.origin)) {
+        return next()
+      }
       const rec = ensureGroupRecord(payload.agent.session)
       if (!rec) {
         return next()
@@ -9718,9 +10201,47 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
   })
 
-  // 5. Mount authenticated HTTP endpoints (`GET /api/apsis/groups/snapshot`, `POST /api/apsis/groups/actions`)
+  // 5. Mount authenticated HTTP endpoints (`GET /api/apsis/groups/snapshot`, `POST /api/apsis/groups/actions`, `GET /api/apsis/groups/stream`)
   ctx.inject(['webServer'], child => {
     child.effect(() => {
+      const admitRequest = (req: IncomingMessage): GroupChatAuthAdmission => {
+        const conn = (
+          ctx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }
+        ).get('connection')
+        // Fail-closed: never admit unauthenticated traffic when the host connection gate is absent.
+        if (!conn) return { ok: false, status: 503 }
+        const target =
+          (conn as unknown as Record<PropertyKey, HostConnectionAuthLike | undefined>)[
+            cordisSymbols.original
+          ] ?? conn
+        if (typeof target.admit === 'function') {
+          const admission = target.admit(req)
+          if (!admission || typeof admission !== 'object') {
+            return { ok: false, status: 403 }
+          }
+          if (typeof admission.rejection === 'number') {
+            return { ok: false, status: admission.rejection }
+          }
+          const peer = admission.peer as GroupChatPeerLike | undefined
+          if (!peer || peer.signal?.aborted) {
+            return { ok: false, status: 401 }
+          }
+          const kind = peer.principal?.kind
+          if (kind !== undefined && kind !== 'owner') {
+            return { ok: false, status: 403 }
+          }
+          return { ok: true, peer }
+        }
+        if (typeof target.requestRejection === 'function') {
+          const rejection = target.requestRejection(req)
+          if (rejection !== undefined) {
+            return { ok: false, status: rejection }
+          }
+          return { ok: true }
+        }
+        return { ok: false, status: 503 }
+      }
+
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
         const conn = (
           ctx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }
@@ -9848,6 +10369,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             return orchestrator.getRelayState(sid)
           },
           readRoomAttachment,
+          admitRequest,
         },
       )
 

@@ -466,6 +466,301 @@ describe('normalize-client-banner.mjs CSS Modules & lifecycle-managed styles', (
     }
   }, 30_000)
 
+  it('coordinates overlapping .css?tail mounts via a single per-Document MutationObserver with zero ping-pong loop (P2-05)', async () => {
+    const fixtureDirA = mkdtempSync(join(tmpdir(), 'apsis-banner-tail-a-'))
+    const fixtureDirB = mkdtempSync(join(tmpdir(), 'apsis-banner-tail-b-'))
+    try {
+      for (const [dir, pkgName, tailFile] of [
+        [fixtureDirA, '@apsis-ai/test-tail-a', 'tail-a.css'],
+        [fixtureDirB, '@apsis-ai/test-tail-b', 'tail-b.css'],
+      ] as const) {
+        mkdirSync(join(dir, 'src', 'client'), { recursive: true })
+        writeFileSync(
+          join(dir, 'package.json'),
+          JSON.stringify({ name: pkgName, type: 'module' }, null, 2),
+          'utf8',
+        )
+        writeFileSync(join(dir, 'src', 'client', 'base.css'), '.base { display: block; }\n', 'utf8')
+        writeFileSync(join(dir, 'src', 'client', tailFile), `.${pkgName.replace(/[^a-z]/g, '')} { color: red; }\n`, 'utf8')
+        writeFileSync(
+          join(dir, 'src', 'client', 'index.ts'),
+          [
+            "import './base.css'",
+            `import './${tailFile}?tail'`,
+            "import { mountApsisStyles } from 'virtual:apsis-styles'",
+            'export { mountApsisStyles }',
+            '',
+          ].join('\n'),
+          'utf8',
+        )
+      }
+
+      const [builtA, builtB] = await Promise.all([
+        buildClientBundle({ pkgDir: fixtureDirA }),
+        buildClientBundle({ pkgDir: fixtureDirB }),
+      ])
+      const codeA = readFileSync(builtA.outPath, 'utf8')
+      const codeB = readFileSync(builtB.outPath, 'utf8')
+
+      interface AsyncTailEl {
+        tagName: 'STYLE'
+        attrs: Record<string, string>
+        textContent: string
+        parentNode: AsyncTailHead | null
+        readonly isConnected: boolean
+        readonly previousElementSibling: AsyncTailEl | null
+        setAttribute(name: string, value: string): void
+        getAttribute(name: string): string | undefined
+        remove(): void
+      }
+
+      interface AsyncTailHead {
+        children: AsyncTailEl[]
+        readonly firstChild: AsyncTailEl | null
+        readonly lastElementChild: AsyncTailEl | null
+        insertBefore(el: AsyncTailEl, ref: AsyncTailEl | null): void
+        appendChild(el: AsyncTailEl): void
+      }
+
+      const activeObservers = new Set<{
+        target: AsyncTailHead
+        callback: () => void
+        pending: boolean
+        disconnected: boolean
+      }>()
+      let totalObserversCreated = 0
+      let totalDisconnectCalls = 0
+      let totalCallbackInvocations = 0
+      let totalHeadMutations = 0
+      const pendingMicrotasks: Array<() => void> = []
+
+      const drainMicrotasks = (maxTicks = 50): number => {
+        let ticks = 0
+        while (pendingMicrotasks.length > 0) {
+          ticks += 1
+          if (ticks > maxTicks) {
+            throw new Error(`Infinite MutationObserver ping-pong detected after ${String(maxTicks)} ticks`)
+          }
+          const task = pendingMicrotasks.shift()!
+          task()
+        }
+        return ticks
+      }
+
+      // Async microtask MutationObserver matching real browser scheduling (reproduces old ping-pong loop!)
+      class AsyncFakeMutationObserver {
+        private readonly cb: () => void
+        private entry: { target: AsyncTailHead; callback: () => void; pending: boolean; disconnected: boolean } | null = null
+        constructor(cb: () => void) {
+          this.cb = cb
+          totalObserversCreated += 1
+        }
+        observe(target: AsyncTailHead): void {
+          this.entry = { target, callback: this.cb, pending: false, disconnected: false }
+          activeObservers.add(this.entry)
+        }
+        takeRecords(): unknown[] {
+          if (this.entry) this.entry.pending = false
+          return []
+        }
+        disconnect(): void {
+          totalDisconnectCalls += 1
+          if (this.entry) {
+            this.entry.disconnected = true
+            this.entry.pending = false
+            activeObservers.delete(this.entry)
+            this.entry = null
+          }
+        }
+      }
+
+      const scheduleMutation = (target: AsyncTailHead): void => {
+        totalHeadMutations += 1
+        for (const obs of [...activeObservers]) {
+          if (obs.disconnected || obs.target !== target) continue
+          if (obs.pending) continue
+          obs.pending = true
+          pendingMicrotasks.push(() => {
+            if (obs.disconnected || !obs.pending) return
+            obs.pending = false
+            totalCallbackInvocations += 1
+            obs.callback()
+          })
+        }
+      }
+
+      const head: AsyncTailHead = {
+        children: [],
+        get firstChild() {
+          return this.children[0] ?? null
+        },
+        get lastElementChild() {
+          return this.children[this.children.length - 1] ?? null
+        },
+        insertBefore(el, ref) {
+          const prevIdx = this.children.indexOf(el)
+          if (prevIdx !== -1) this.children.splice(prevIdx, 1)
+          el.parentNode = this
+          if (ref === null) this.children.push(el)
+          else {
+            const idx = this.children.indexOf(ref)
+            if (idx === -1) this.children.push(el)
+            else this.children.splice(idx, 0, el)
+          }
+          scheduleMutation(this)
+        },
+        appendChild(el) {
+          const prevIdx = this.children.indexOf(el)
+          if (prevIdx !== -1) this.children.splice(prevIdx, 1)
+          el.parentNode = this
+          this.children.push(el)
+          scheduleMutation(this)
+        },
+      }
+
+      const createStyleEl = (): AsyncTailEl => {
+        const el: AsyncTailEl = {
+          tagName: 'STYLE',
+          attrs: {},
+          textContent: '',
+          parentNode: null,
+          get isConnected() {
+            return this.parentNode === head
+          },
+          get previousElementSibling() {
+            if (!this.parentNode) return null
+            const idx = this.parentNode.children.indexOf(this)
+            return idx > 0 ? (this.parentNode.children[idx - 1] ?? null) : null
+          },
+          setAttribute(name, value) {
+            this.attrs[name] = value
+          },
+          getAttribute(name) {
+            return this.attrs[name]
+          },
+          remove() {
+            if (!this.parentNode) return
+            const p = this.parentNode
+            const idx = p.children.indexOf(this)
+            if (idx !== -1) p.children.splice(idx, 1)
+            this.parentNode = null
+            scheduleMutation(p)
+          },
+        }
+        return el
+      }
+
+      const doc = {
+        head,
+        createElement(tag: string) {
+          if (tag.toLowerCase() !== 'style') throw new Error(`Unexpected tag ${tag}`)
+          return createStyleEl()
+        },
+      } as unknown as Document
+
+      const loadBundle = (bundleCode: string): { mountApsisStyles: (d?: Document) => () => void } => {
+        let reg: { factory: (req: (id: string) => unknown) => Record<string, unknown> } | undefined
+        vm.runInNewContext(bundleCode, {
+          window: {
+            __ModuleLoader__: {
+              load(r: typeof reg) {
+                reg = r
+              },
+            },
+          },
+          document: doc,
+          MutationObserver: AsyncFakeMutationObserver,
+        })
+        return reg!.factory(() => {
+          throw new Error('Unexpected external require')
+        }) as { mountApsisStyles: (d?: Document) => () => void }
+      }
+
+      // Separate VM contexts share the exact same targetDoc & Symbol.for('apsis.styles.tailCoordinator')
+      const bundleA = loadBundle(codeA)
+      const bundleB = loadBundle(codeB)
+
+      // 1. Overlapping mount of bundleA + bundleB + a second instance of bundleA
+      const disposeA1 = bundleA.mountApsisStyles(doc)
+      const disposeB1 = bundleB.mountApsisStyles(doc)
+      const disposeA2 = bundleA.mountApsisStyles(doc)
+
+      expect(totalObserversCreated).toBe(1)
+      expect(activeObservers.size).toBe(1)
+      expect((doc as unknown as Record<symbol, unknown>)[Symbol.for('apsis.styles.tailCoordinator')]).toBeDefined()
+
+      // Draining async microtasks MUST terminate cleanly with zero ping-pong loop!
+      drainMicrotasks()
+      const ids = () => head.children.map(el => el.getAttribute('data-apsis-style') ?? el.getAttribute('data-plugin'))
+      expect(ids()).toEqual([
+        '@apsis-ai/test-tail-a/src/client/base.css',
+        '@apsis-ai/test-tail-b/src/client/base.css',
+        '@apsis-ai/test-tail-a/src/client/base.css',
+        '@apsis-ai/test-tail-a/src/client/tail-a.css',
+        '@apsis-ai/test-tail-b/src/client/tail-b.css',
+        '@apsis-ai/test-tail-a/src/client/tail-a.css',
+      ])
+
+      // 2. Dynamic DSH plugin stylesheet triggers a single bounded reorder keeping all active tails in registration order
+      const mutationsBeforeDsh = totalHeadMutations
+      const dshStyle = createStyleEl()
+      dshStyle.setAttribute('data-plugin', '@deepseek-ai/dsh-client-ui-chat')
+      head.appendChild(dshStyle)
+      const ticksAfterDsh = drainMicrotasks()
+      expect(ticksAfterDsh).toBeLessThanOrEqual(2)
+      expect(totalHeadMutations - mutationsBeforeDsh).toBe(4) // 1 append + 3 active tail moves, zero ping-pong!
+      expect(ids()).toEqual([
+        '@apsis-ai/test-tail-a/src/client/base.css',
+        '@apsis-ai/test-tail-b/src/client/base.css',
+        '@apsis-ai/test-tail-a/src/client/base.css',
+        '@deepseek-ai/dsh-client-ui-chat',
+        '@apsis-ai/test-tail-a/src/client/tail-a.css',
+        '@apsis-ai/test-tail-b/src/client/tail-b.css',
+        '@apsis-ai/test-tail-a/src/client/tail-a.css',
+      ])
+
+      // 3. Disposing first two mounts keeps the single observer active for the remaining mount
+      disposeA1()
+      disposeA2()
+      drainMicrotasks()
+      expect(totalDisconnectCalls).toBe(0)
+      expect(activeObservers.size).toBe(1)
+
+      const dshStyle2 = createStyleEl()
+      dshStyle2.setAttribute('data-plugin', '@deepseek-ai/dsh-client-ui-conversation')
+      head.appendChild(dshStyle2)
+      drainMicrotasks()
+      expect(ids()).toEqual([
+        '@apsis-ai/test-tail-b/src/client/base.css',
+        '@deepseek-ai/dsh-client-ui-chat',
+        '@deepseek-ai/dsh-client-ui-conversation',
+        '@apsis-ai/test-tail-b/src/client/tail-b.css',
+      ])
+
+      // 4. Disposing the final active mount disconnects the shared observer and deletes the Symbol coordinator
+      disposeB1()
+      disposeB1() // idempotent
+      drainMicrotasks()
+      expect(totalDisconnectCalls).toBe(1)
+      expect(activeObservers.size).toBe(0)
+      expect((doc as unknown as Record<symbol, unknown>)[Symbol.for('apsis.styles.tailCoordinator')]).toBeUndefined()
+      expect(ids()).toEqual([
+        '@deepseek-ai/dsh-client-ui-chat',
+        '@deepseek-ai/dsh-client-ui-conversation',
+      ])
+
+      const callbacksAfterAllDisposed = totalCallbackInvocations
+      const lateStyle = createStyleEl()
+      lateStyle.setAttribute('data-plugin', '@deepseek-ai/dsh-late')
+      head.appendChild(lateStyle)
+      drainMicrotasks()
+      expect(totalCallbackInvocations).toBe(callbacksAfterAllDisposed)
+    } finally {
+      rmSync(fixtureDirA, { recursive: true, force: true })
+      rmSync(fixtureDirB, { recursive: true, force: true })
+    }
+  }, 30_000)
+
   it('compiles the real migrated src/styles/tokens.css cleanly via ?prepend preserving color-mix and layer order', async () => {
     const tokensPath = join(repoRoot, 'packages', 'ui-shell', 'src', 'styles', 'tokens.css')
     expect(existsSync(tokensPath)).toBe(true)

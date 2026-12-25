@@ -16,7 +16,8 @@ import {
   MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
 } from './compaction-policy.js'
 import {
-  resolveConnectionRequestRejection,
+  resolveConnectionRequestAdmission,
+  type ConnectionRequestAdmission,
   type HostConnectionAuthLike,
 } from './http-action.js'
 import {
@@ -703,9 +704,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Mount authenticated multiplexed SSE, JSON snapshot, and atomic UI-mode endpoints when `webServer` is active
   ctx.inject(['webServer'], child => {
     child.effect(() => {
-      const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
+      const admitRequest = (req: IncomingMessage): ConnectionRequestAdmission => {
         const conn = (ctx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }).get('connection')
-        return resolveConnectionRequestRejection(conn, req, 503)
+        return resolveConnectionRequestAdmission(conn, req, 503)
+      }
+      const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
+        const decision = admitRequest(req)
+        return decision.ok ? undefined : decision.status
       }
 
       sseBridge = mountCoreInfraWebRoutes({
@@ -719,6 +724,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           ).get('apsisLspAuto')
           return typeof svc?.getSnapshot === 'function' ? svc.getSnapshot() : null
         },
+        admitRequest,
         rejectUnauthorized,
         topicRevisions: topicRevisionHighWater,
       })

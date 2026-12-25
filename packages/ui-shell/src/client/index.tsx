@@ -1420,41 +1420,74 @@ export function apply(ctx: ClientContextLike): void {
 
   ctx.effect(() => {
     const disposeStyles = mountApsisStyles()
-    const disposeFavicons = mountApsisBrandFavicons()
-    let disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
-    let refreshingOverrides = false
+    let disposeFavicons: (() => void) | null = null
+    let disposeOverrides: (() => void) | null = null
+    let presenter: ApsisThemePresenter | null = null
+    let offTheme: (() => void) | null = null
 
-    const refreshOverrides = (): void => {
-      if (refreshingOverrides) return
-      refreshingOverrides = true
+    const cleanup = (): void => {
+      refreshThemeOverrides = null
       try {
-        // Atomic replacement keeps the override layer continuously mounted (no intermediate native flash)
-        // while bumping `ThemeRuntime.revision` so xterm `TerminalScreen` repaints its palette immediately.
-        disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+        offTheme?.()
       } finally {
-        refreshingOverrides = false
+        offTheme = null
+        try {
+          presenter?.dispose()
+        } finally {
+          presenter = null
+          try {
+            disposeOverrides?.()
+          } finally {
+            disposeOverrides = null
+            try {
+              disposeFavicons?.()
+            } finally {
+              disposeFavicons = null
+              disposeStyles()
+            }
+          }
+        }
       }
     }
-    refreshThemeOverrides = refreshOverrides
 
-    const presenter = new ApsisThemePresenter({
-      onApsisThemeChange: refreshOverrides,
-    })
-    presenter.start()
-    presenter.apply(ctx.theme.getTheme())
+    try {
+      disposeFavicons = mountApsisBrandFavicons()
+      disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+      let refreshingOverrides = false
 
-    const offTheme = ctx.on('theme/change', (snapshot) => {
-      presenter.apply(snapshot)
-    })
+      const refreshOverrides = (): void => {
+        if (refreshingOverrides) return
+        refreshingOverrides = true
+        try {
+          // Atomic replacement keeps the override layer continuously mounted (no intermediate native flash)
+          // while bumping `ThemeRuntime.revision` so xterm `TerminalScreen` repaints its palette immediately.
+          disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+        } finally {
+          refreshingOverrides = false
+        }
+      }
+      refreshThemeOverrides = refreshOverrides
 
-    return () => {
-      refreshThemeOverrides = null
-      offTheme()
-      presenter.dispose()
-      disposeOverrides()
-      disposeFavicons()
-      disposeStyles()
+      const activePresenter = new ApsisThemePresenter({
+        onApsisThemeChange: refreshOverrides,
+      })
+      presenter = activePresenter
+      activePresenter.start()
+      activePresenter.apply(ctx.theme.getTheme())
+
+      offTheme = ctx.on('theme/change', (snapshot) => {
+        activePresenter.apply(snapshot)
+      })
+    } catch (err) {
+      try {
+        cleanup()
+      } catch {
+        // Preserve original theme-init error while rolling back mounted styles and observers
+      }
+      throw err
     }
+
+    return cleanup
   }, 'apsis-ui-shell: styles and theme takeover')
 
   // 3. Layout service, 6-passthrough-slot indirection for per-slot ErrorBoundary reload, & shortcuts.

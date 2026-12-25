@@ -43,21 +43,72 @@ export function sendApsisJson(
   res.end(JSON.stringify(payload))
 }
 
+/** Structural slice of DSH `peer.signal` supporting abort checks and live revocation listeners. */
+export interface HostConnectionSignalLike {
+  readonly aborted?: boolean
+  addEventListener?(type: 'abort', listener: () => void, options?: { once?: boolean }): void
+  removeEventListener?(type: 'abort', listener: () => void): void
+}
+
+/** Structural slice of an admitted DSH peer returned by `connection.admit(req)`. */
+export interface HostConnectionPeerLike {
+  readonly principal?: { readonly kind?: string }
+  readonly signal?: HostConnectionSignalLike
+}
+
 /** Structural slice of DSH `ctx.connection` supporting both 0.3.0+ `admit(req)` and legacy `requestRejection(req)`. */
 export interface HostConnectionAuthLike {
   admit?(req: IncomingMessage):
     | {
-        readonly peer?: {
-          readonly principal?: { readonly kind?: string }
-          readonly signal?: { readonly aborted?: boolean }
-        }
+        readonly peer?: HostConnectionPeerLike
         readonly rejection?: number
       }
     | undefined
   requestRejection?(req: IncomingMessage): number | undefined
 }
 
+export type ConnectionRequestAdmission =
+  | { readonly ok: true; readonly peer?: HostConnectionPeerLike }
+  | { readonly ok: false; readonly status: number }
+
+export type ApsisAuthEnforcementResult =
+  | { readonly ok: true; readonly peer?: HostConnectionPeerLike }
+  | { readonly ok: false }
+
 const CORDIS_ORIGINAL_SYMBOL = Symbol.for('cordis.original')
+
+/**
+ * Resolve the fail-closed HTTP admission decision (preserving the admitted DSH peer & `peer.signal`)
+ * for an incoming Host request using DSH 0.3.0+ `connection.admit(req)` (enforcing owner principal
+ * + live peer) with fallback to legacy `connection.requestRejection(req)` for older mocks/tests.
+ */
+export function resolveConnectionRequestAdmission(
+  conn: HostConnectionAuthLike | undefined,
+  req: IncomingMessage,
+  missingStatus: 401 | 503 = 503,
+): ConnectionRequestAdmission {
+  if (!conn) return { ok: false, status: missingStatus }
+  // Unwrap Cordis 4.2.1 service proxy so `HostConnection.admit()` can read its own
+  // `this.authentication` property without triggering an uninjected `connection.authentication` error.
+  const target =
+    (conn as unknown as Record<symbol, HostConnectionAuthLike | undefined>)[CORDIS_ORIGINAL_SYMBOL] ??
+    conn
+  if (typeof target.admit === 'function') {
+    const admission = target.admit(req)
+    if (!admission || typeof admission !== 'object') return { ok: false, status: 403 }
+    if (typeof admission.rejection === 'number') return { ok: false, status: admission.rejection }
+    const peer = admission.peer
+    if (!peer || peer.signal?.aborted) return { ok: false, status: 401 }
+    const kind = peer.principal?.kind
+    if (kind !== undefined && kind !== 'owner') return { ok: false, status: 403 }
+    return { ok: true, peer }
+  }
+  if (typeof target.requestRejection === 'function') {
+    const rejection = target.requestRejection(req)
+    return rejection === undefined ? { ok: true } : { ok: false, status: rejection }
+  }
+  return { ok: false, status: missingStatus }
+}
 
 /**
  * Resolve the fail-closed HTTP rejection status for an incoming Host request using DSH 0.3.0+
@@ -69,26 +120,47 @@ export function resolveConnectionRequestRejection(
   req: IncomingMessage,
   missingStatus: 401 | 503 = 503,
 ): number | undefined {
-  if (!conn) return missingStatus
-  // Unwrap Cordis 4.2.1 service proxy so `HostConnection.admit()` can read its own
-  // `this.authentication` property without triggering an uninjected `connection.authentication` error.
-  const target =
-    (conn as unknown as Record<symbol, HostConnectionAuthLike | undefined>)[CORDIS_ORIGINAL_SYMBOL] ??
-    conn
-  if (typeof target.admit === 'function') {
-    const admission = target.admit(req)
-    if (!admission || typeof admission !== 'object') return 403
-    if (typeof admission.rejection === 'number') return admission.rejection
-    const peer = admission.peer
-    if (!peer || peer.signal?.aborted) return 401
-    const kind = peer.principal?.kind
-    if (kind !== undefined && kind !== 'owner') return 403
-    return undefined
+  const decision = resolveConnectionRequestAdmission(conn, req, missingStatus)
+  return decision.ok ? undefined : decision.status
+}
+
+/**
+ * Fail-closed Host admission gate returning the admitted peer (including live `peer.signal`) so
+ * long-lived SSE endpoints can terminate streams immediately upon login revocation.
+ */
+export function enforceApsisAdmission(
+  req: IncomingMessage,
+  res: ServerResponse,
+  admitRequest: (req: IncomingMessage) => ConnectionRequestAdmission,
+): ApsisAuthEnforcementResult {
+  let decision: ConnectionRequestAdmission
+  try {
+    decision = admitRequest(req)
+  } catch {
+    decision = { ok: false, status: 403 }
   }
-  if (typeof target.requestRejection === 'function') {
-    return target.requestRejection(req)
+  if (decision.ok) {
+    const peer = decision.peer
+    if (peer?.signal?.aborted) {
+      sendApsisJson(res, 401, { ok: false, error: 'Authentication required' })
+      return { ok: false }
+    }
+    const kind = peer?.principal?.kind
+    if (kind !== undefined && kind !== 'owner') {
+      sendApsisJson(res, 403, { ok: false, error: 'Forbidden' })
+      return { ok: false }
+    }
+    return peer ? { ok: true, peer } : { ok: true }
   }
-  return missingStatus
+  const status = decision.status
+  const message =
+    status === 401
+      ? 'Authentication required'
+      : status === 503
+        ? 'Service unavailable'
+        : 'Forbidden'
+  sendApsisJson(res, status, { ok: false, error: message })
+  return { ok: false }
 }
 
 /**
@@ -99,21 +171,10 @@ export function enforceApsisAuth(
   res: ServerResponse,
   rejectUnauthorized: (req: IncomingMessage) => number | undefined,
 ): boolean {
-  let status: number | undefined
-  try {
-    status = rejectUnauthorized(req)
-  } catch {
-    status = 403
-  }
-  if (status === undefined) return true
-  const message =
-    status === 401
-      ? 'Authentication required'
-      : status === 503
-        ? 'Service unavailable'
-        : 'Forbidden'
-  sendApsisJson(res, status, { ok: false, error: message })
-  return false
+  return enforceApsisAdmission(req, res, incoming => {
+    const status = rejectUnauthorized(incoming)
+    return status === undefined ? { ok: true } : { ok: false, status }
+  }).ok
 }
 
 export function enforceApsisMethod(

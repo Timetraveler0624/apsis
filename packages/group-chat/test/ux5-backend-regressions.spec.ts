@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -8065,7 +8065,9 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       }
     }
 
-    // 2) TOCTOU write-open validation failure immediately closes `SessionData` write lock & returns 404
+    // 2) P1-03: TOCTOU write-open validation failure (swapped to interrupted ordinary session OR
+    //    swapped to a DIFFERENT group B with interrupted turn) MUST perform ZERO `append()` writes,
+    //    immediately close the write lock, and return 404!
     // 3) Reloaded/expired `SessionDataService` (`SESSION_DATA_SERVICE_UNAVAILABLE`) maps to 503 on create & open
     {
       const ctx3 = new Context()
@@ -8076,24 +8078,47 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const now = Date.now()
       const validGroupEvents = createTestSession(toctouSid, undefined, { agentPreset: 'apsis-chat' })
       appendPluginRecord(validGroupEvents, 'plugin:apsis-group-chat/session', {
-        groupId: 'grp_toctou',
-        title: 'TOCTOU Room',
+        groupId: 'grp_toctou_A',
+        title: 'TOCTOU Room A',
         memberAgentIds: ['alpha', 'beta'],
         maxRelayHops: 2,
         routingMode: 'mention_only',
         memoryMode: 'readonly',
       })
-      const groupSnapshot = validGroupEvents.snapshotEvents()
+      const groupASnapshot = validGroupEvents.snapshotEvents()
+
+      // Ordinary solo session with an INTERRUPTED turn (turn/start 1 without turn/end 1!)
       const ordinarySess = createTestSession(toctouSid, undefined, { agentPreset: 'apsis-chat' })
+      ordinarySess.append('turn/start', { turn: 1 })
       ordinarySess.append(
         'user/message',
-        createUserMessage({ content: [{ type: 'text', text: 'became ordinary' }], source: { kind: 'user' } }),
+        createUserMessage({ content: [{ type: 'text', text: 'became ordinary mid-turn' }], source: { kind: 'user' } }),
         { surfaceOp: 'append' },
       )
-      const ordinarySnapshot = ordinarySess.snapshotEvents()
+      const ordinaryInterruptedSnapshot = ordinarySess.snapshotEvents()
+
+      // Replacement Group B with a DIFFERENT `groupId` AND an interrupted turn!
+      const groupBSess = createTestSession(toctouSid, undefined, { agentPreset: 'apsis-chat' })
+      appendPluginRecord(groupBSess, 'plugin:apsis-group-chat/session', {
+        groupId: 'grp_toctou_B',
+        title: 'TOCTOU Room B',
+        memberAgentIds: ['alpha', 'beta'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
+        memoryMode: 'readonly',
+      })
+      groupBSess.append('turn/start', { turn: 1 })
+      groupBSess.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: 'group B mid-turn' }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      const groupBInterruptedSnapshot = groupBSess.snapshotEvents()
 
       let writeCloseCount = 0
       let failUnavailable = false
+      let writeSwapMode: 'ordinary' | 'group_b' = 'ordinary'
+      const recordedWriteAppends: unknown[][] = []
       ctx3.provide('sessionPersistence' as never, {
         async list() {
           return [{ header: makeMockSessionHeader(toctouSid, { createdAt: now }), revision: 'r1' }]
@@ -8105,15 +8130,23 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
           if (failUnavailable) {
             throw Object.assign(new Error('expired'), { code: 'SESSION_DATA_SERVICE_UNAVAILABLE' })
           }
-          // Read preflight sees group events, write open observes TOCTOU swap to ordinary non-group!
+          // Read preflight sees Group A; write open observes TOCTOU swap to interrupted ordinary session or Group B!
           return {
             id,
             header: makeMockSessionHeader(id, { createdAt: now }),
             inheritedEventCount: ZERO_OFFSET,
             async read() {
-              return { events: access === 'read' ? groupSnapshot : ordinarySnapshot }
+              if (access === 'read') return { events: groupASnapshot }
+              return {
+                events:
+                  writeSwapMode === 'ordinary'
+                    ? ordinaryInterruptedSnapshot
+                    : groupBInterruptedSnapshot,
+              }
             },
-            async append() {},
+            async append(batch: readonly unknown[]) {
+              recordedWriteAppends.push([...batch])
+            },
             async flush() {},
             async close() {
               if (access === 'write') writeCloseCount += 1
@@ -8126,14 +8159,27 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       ctx3.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
       await sleep(60)
       try {
+        // 2a) Swapped to interrupted ordinary session -> 404, write handle closed, ZERO `turn/end` writes!
+        writeSwapMode = 'ordinary'
         await expect(ctx3.apsisGroupChat.openGroupSession(toctouSid)).rejects.toMatchObject({
           code: 'APSIS_GROUP_NOT_FOUND',
           statusCode: 404,
         })
         expect(writeCloseCount).toBe(1)
+        expect(recordedWriteAppends).toHaveLength(0)
         expect(ctx3.sessions.get(toctouSid)).toBeUndefined()
 
-        // SESSION_DATA_SERVICE_UNAVAILABLE -> structured 503 APSIS_GROUP_PERSISTENCE_UNAVAILABLE on create & open
+        // 2b) Swapped to replaced Group B (`grp_toctou_B` !== `grp_toctou_A`) -> 404, write handle closed, ZERO writes!
+        writeSwapMode = 'group_b'
+        await expect(ctx3.apsisGroupChat.openGroupSession(toctouSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+        expect(writeCloseCount).toBe(2)
+        expect(recordedWriteAppends).toHaveLength(0)
+        expect(ctx3.sessions.get(toctouSid)).toBeUndefined()
+
+        // 3) SESSION_DATA_SERVICE_UNAVAILABLE -> structured 503 APSIS_GROUP_PERSISTENCE_UNAVAILABLE on create & open
         await expect(
           ctx3.apsisGroupChat.createGroupSession({ memberAgentIds: ['alpha', 'beta'] }),
         ).rejects.toMatchObject({
@@ -8147,6 +8193,856 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         })
       } finally {
         await ctx3.fiber.dispose()
+      }
+    }
+  })
+
+  it('Codex Review R1 (P1-01/P1-02/P1-04/P1-06/P2-01/P2-03): closes SSE on peer.signal abort, fail-closes writer lock without sessionData, guards create-vs-delete race, isolates out-of-order hook unload, rejects hot-reloaded sessionData, and excludes origin:side forks', async () => {
+    const root = makeTempDir('apsis-codex-r1-')
+    const dshHome = join(root, 'dsh')
+
+    class SimpleAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string) {
+        return Promise.resolve({ provider, id: model, name: model })
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'Single-agent side reply.' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Single-agent side reply.' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 1) P1-01: SSE room stream uses unwrapped `connection.admit()` and immediately
+    //    unsubscribes + ends response when `peer.signal` aborts (zero listener leaks)
+    // ------------------------------------------------------------------
+    {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new SimpleAdapter()))
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(AgentRegistry)
+
+      const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+      ctx.provide('webServer' as never, {
+        register(route: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+          routes.set(route.path, route.handler)
+          return () => {
+            routes.delete(route.path)
+          }
+        },
+      })
+
+      // Cordis-style proxy that throws if `admit()` is invoked on the proxy without unwrapping `cordis.original`!
+      const ac1 = new AbortController()
+      const ac2 = new AbortController()
+      let currentAc = ac1
+      let currentKind: string = 'owner'
+      let removedAbortListeners = 0
+      const makeTrackedSignal = (ac: AbortController) => ({
+        get aborted() {
+          return ac.signal.aborted
+        },
+        addEventListener(type: 'abort', fn: () => void, opts?: { once?: boolean }) {
+          ac.signal.addEventListener(type, fn, opts)
+        },
+        removeEventListener(type: 'abort', fn: () => void) {
+          removedAbortListeners += 1
+          ac.signal.removeEventListener(type, fn)
+        },
+      })
+      const rawConnection = {
+        authentication: 'internal-secret',
+        admit(this: { authentication?: string }) {
+          if (this.authentication !== 'internal-secret') {
+            throw new Error('Cordis proxy was not unwrapped before calling connection.admit()')
+          }
+          return {
+            peer: {
+              principal: { kind: currentKind },
+              signal: makeTrackedSignal(currentAc),
+            },
+          }
+        },
+      }
+      const proxiedConnection = new Proxy(rawConnection, {
+        get(target, prop, receiver) {
+          if (prop === Symbol.for('cordis.original')) return target
+          if (prop === 'authentication') {
+            throw new Error('uninjected connection.authentication on proxy')
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+      ctx.provide('connection' as never, proxiedConnection)
+      await ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra-p101') })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p101') })
+      await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(50)
+
+      try {
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'alpha',
+          displayName: 'Alpha',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'beta',
+          displayName: 'Beta',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+        const room = await ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+          title: 'SSE Revoke Room',
+        })
+        const streamHandler = routes.get(GROUP_CHAT_STREAM_PATH)!
+        expect(streamHandler).toBeTypeOf('function')
+
+        const openSse = () => {
+          const req = new EventEmitter() as IncomingMessage
+          req.method = 'GET'
+          req.url = `${GROUP_CHAT_STREAM_PATH}?sessionId=${encodeURIComponent(room.sessionId)}`
+          req.headers = {}
+          const chunks: string[] = []
+          let status = 200
+          let ended = false
+          const emitter = new EventEmitter()
+          const res = Object.assign(emitter, {
+            writableEnded: false,
+            destroyed: false,
+            writeHead(code: number) {
+              status = code
+              return this
+            },
+            flushHeaders() {
+              return this
+            },
+            write(chunk: string | Buffer) {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
+              return true
+            },
+            end(chunk?: string | Buffer) {
+              if (chunk !== undefined) {
+                chunks.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
+              }
+              ended = true
+              ;(this as { writableEnded: boolean }).writableEnded = true
+              emitter.emit('close')
+              return this
+            },
+          }) as unknown as ServerResponse
+          streamHandler(req, res)
+          return {
+            req,
+            res: emitter,
+            getStatus: () => status,
+            getChunks: () => chunks,
+            isEnded: () => ended,
+          }
+        }
+
+        // Open client 1 -> admitted via unwrapped `admit()`, receives initial relay_phase
+        const c1 = openSse()
+        expect(c1.getStatus()).toBe(200)
+        expect(c1.isEnded()).toBe(false)
+        expect(c1.getChunks().join('')).toContain('relay_phase')
+
+        // Revoke login (`ac1.abort()`) -> stream ends immediately and stops receiving room events!
+        const chunksAtAbort = c1.getChunks().length
+        ac1.abort()
+        expect(c1.isEnded()).toBe(true)
+        await ctx.apsisGroupChat.updateGroupRoster(room.sessionId, { title: 'After Revoke' })
+        expect(c1.getChunks().length).toBe(chunksAtAbort)
+
+        // Already-aborted peer -> rejected 401 before streaming
+        const cRejected = openSse()
+        expect(cRejected.getStatus()).toBe(401)
+        expect(cRejected.isEnded()).toBe(true)
+
+        // Non-owner principal -> rejected 403
+        currentAc = ac2
+        currentKind = 'guest'
+        const cForbidden = openSse()
+        expect(cForbidden.getStatus()).toBe(403)
+
+        // Client 2 closes normally BEFORE peer aborts -> abort listener detached cleanly (no leak)
+        currentKind = 'owner'
+        const c2 = openSse()
+        expect(c2.getStatus()).toBe(200)
+        const removedBeforeClose = removedAbortListeners
+        c2.req.emit('close')
+        expect(removedAbortListeners).toBeGreaterThan(removedBeforeClose)
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 2) P1-02: Missing `sessionData` MUST NEVER bypass active write-lock check on delete
+    // ------------------------------------------------------------------
+    {
+      const jsonlDir = join(root, 'p102-jsonl')
+      // Seed a durable persisted group room first
+      let targetSid = ''
+      let persistedFilePath = ''
+      {
+        const seedCtx = new Context()
+        await seedCtx.plugin(LlmRuntime)
+        await seedCtx.plugin(SessionStore)
+        await seedCtx.plugin(PersistedSessionDataService)
+        await seedCtx.plugin(Projections)
+        await seedCtx.plugin(JsonlPersistence, { root: jsonlDir })
+        await seedCtx.plugin(AgentRegistry)
+        await seedCtx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p102') })
+        await seedCtx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+        await sleep(50)
+        try {
+          seedCtx.apsisAgentProfile.createProfile({
+            agentId: 'alpha',
+            displayName: 'Alpha',
+            primaryModel: { provider: 'mock', model: 'm1' },
+          })
+          seedCtx.apsisAgentProfile.createProfile({
+            agentId: 'beta',
+            displayName: 'Beta',
+            primaryModel: { provider: 'mock', model: 'm1' },
+          })
+          const created = await seedCtx.apsisGroupChat.createGroupSession({
+            memberAgentIds: ['alpha', 'beta'],
+            title: 'P102 Locked Room',
+          })
+          targetSid = created.sessionId
+          const st = await (
+            seedCtx as unknown as {
+              sessionPersistence: { stat(id: string): Promise<{ location?: { path: string } } | undefined> }
+            }
+          ).sessionPersistence.stat(targetSid)
+          persistedFilePath = st?.location?.path ?? ''
+          expect(persistedFilePath && existsSync(persistedFilePath)).toBe(true)
+        } finally {
+          await seedCtx.fiber.dispose()
+        }
+      }
+
+      // 2a) Boot WITHOUT `PersistedSessionDataService`, hold real write lock on `JsonlPersistence`:
+      //     `deleteGroupSession` MUST check bound persistence write lock -> 409 BUSY, file intact!
+      {
+        const ctxNoData = new Context()
+        await ctxNoData.plugin(LlmRuntime)
+        await ctxNoData.plugin(SessionStore)
+        await ctxNoData.plugin(Projections)
+        await ctxNoData.plugin(JsonlPersistence, { root: jsonlDir })
+        await ctxNoData.plugin(AgentRegistry)
+        await ctxNoData.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p102') })
+        await ctxNoData.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+        await sleep(50)
+        try {
+          await ctxNoData.apsisGroupChat.refreshPersistedGroups()
+          expect(ctxNoData.apsisGroupChat.getGroup(targetSid)).toBeDefined()
+          const persist = (
+            ctxNoData as unknown as {
+              sessionPersistence: { open(id: string, access: 'write'): Promise<{ close(): Promise<void> }> }
+            }
+          ).sessionPersistence
+          const activeWriter = await persist.open(targetSid, 'write')
+          try {
+            await expect(ctxNoData.apsisGroupChat.deleteGroupSession(targetSid)).rejects.toMatchObject({
+              code: 'APSIS_GROUP_BUSY',
+              statusCode: 409,
+            })
+            expect(existsSync(persistedFilePath)).toBe(true)
+          } finally {
+            await activeWriter.close()
+          }
+        } finally {
+          await ctxNoData.fiber.dispose()
+        }
+      }
+
+      // 2b) Boot WITHOUT `sessionData` AND persistence lacking BOTH `delete` and `open` (stat-only):
+      //     `deleteGroupSession` MUST fail closed with 503 and preserve the file on disk!
+      {
+        const fakeFile = join(root, 'p102-stat-only.jsonl')
+        writeFileSync(fakeFile, '{"test":true}\n', 'utf8')
+        const ctxStatOnly = new Context()
+        await ctxStatOnly.plugin(LlmRuntime)
+        await ctxStatOnly.plugin(SessionStore)
+        await ctxStatOnly.plugin(AgentRegistry)
+        const statSid = 'p102-stat-only-sid' as SessionId
+        const groupSeed = createTestSession(statSid, undefined, { agentPreset: 'apsis-chat' })
+        appendPluginRecord(groupSeed, 'plugin:apsis-group-chat/session', {
+          groupId: 'grp_stat_only',
+          title: 'Stat Only Room',
+          memberAgentIds: ['alpha', 'beta'],
+          maxRelayHops: 2,
+          routingMode: 'mention_only',
+        })
+        ctxStatOnly.provide('sessionPersistence' as never, {
+          async list() {
+            return [{ header: makeMockSessionHeader(statSid), revision: 'r1' }]
+          },
+          async stat() {
+            return { location: { kind: 'file', path: fakeFile } }
+          },
+        })
+        await ctxStatOnly.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p102') })
+        await ctxStatOnly.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+        await sleep(50)
+        try {
+          const liveSess = await createStoreSession(ctxStatOnly, statSid, {
+            seed: groupSeed.snapshotEvents() as never,
+            meta: { agentPreset: 'apsis-chat' },
+          })
+          expect(ctxStatOnly.sessions.get(statSid)).toBe(liveSess)
+          await expect(ctxStatOnly.apsisGroupChat.deleteGroupSession(statSid)).rejects.toMatchObject({
+            code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+            statusCode: 503,
+          })
+          expect(existsSync(fakeFile)).toBe(true)
+        } finally {
+          await ctxStatOnly.fiber.dispose()
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 3) P1-04: Concurrent `createGroupSession` + delete / external detach during flush
+    //    NEVER leaves an orphaned `GroupSessionAgent` without a live `Session`!
+    // ------------------------------------------------------------------
+    {
+      const jsonlDir = join(root, 'p104-jsonl')
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(Projections)
+      await ctx.plugin(JsonlPersistence, { root: jsonlDir })
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p104') })
+      await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(50)
+      try {
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'alpha',
+          displayName: 'Alpha',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'beta',
+          displayName: 'Beta',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+
+        // 3a) External `deleteGroupSession(sid)` racing mid-flush is rejected with 409 BUSY;
+        //     `createGroupSession` completes cleanly with BOTH live Session AND live Agent!
+        let creatingSidA = ''
+        let hitFlushA!: () => void
+        const flushPausedA = new Promise<void>(r => {
+          hitFlushA = r
+        })
+        let releaseFlushA!: () => void
+        const flushGateA = new Promise<void>(r => {
+          releaseFlushA = r
+        })
+        let pausedOnceA = false
+        const unsubCreatedA = ctx.on('session/created', s => {
+          if (!creatingSidA) creatingSidA = String(s.id)
+        })
+        const unsubFlushA = ctx.on('session/flush', async () => {
+          if (!pausedOnceA) {
+            pausedOnceA = true
+            hitFlushA()
+            await flushGateA
+          }
+        })
+        const createPromiseA = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+          title: 'Race A',
+        })
+        await flushPausedA
+        expect(creatingSidA).toBeTruthy()
+        // Half-created room is NOT prematurely exposed in listGroups & cannot be torn apart by delete
+        expect(ctx.apsisGroupChat.listGroups().some(g => g.sessionId === creatingSidA)).toBe(false)
+        await expect(ctx.apsisGroupChat.deleteGroupSession(creatingSidA)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_BUSY',
+          statusCode: 409,
+        })
+        releaseFlushA()
+        unsubFlushA()
+        unsubCreatedA()
+        const roomA = await createPromiseA
+        expect(ctx.sessions.get(roomA.sessionId as SessionId)).toBeDefined()
+        expect(ctx.agents.get(roomA.sessionId as SessionId)).toBeDefined()
+
+        // 3b) Even if an external force detaches the live session mid-flush, `createGroupSession`
+        //     aborts after flush and registers ZERO orphaned Agents!
+        let creatingSidB = ''
+        let detachCreatingSessionB: (() => void) | undefined
+        let hitFlushB!: () => void
+        const flushPausedB = new Promise<void>(r => {
+          hitFlushB = r
+        })
+        let releaseFlushB!: () => void
+        const flushGateB = new Promise<void>(r => {
+          releaseFlushB = r
+        })
+        let pausedOnceB = false
+        const rawSessionsForDetach = (
+          (ctx.sessions as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')] ??
+          ctx.sessions
+        ) as { enter: (s: Session) => () => void }
+        const enterSpy = vi.spyOn(rawSessionsForDetach, 'enter')
+        const unsubCreatedB = ctx.on('session/created', s => {
+          if (String(s.id) !== roomA.sessionId && !creatingSidB) {
+            creatingSidB = String(s.id)
+            const lastRes = enterSpy.mock.results.at(-1)
+            if (lastRes?.type === 'return' && typeof lastRes.value === 'function') {
+              detachCreatingSessionB = lastRes.value as () => void
+            }
+          }
+        })
+        const unsubFlushB = ctx.on('session/flush', async () => {
+          if (!pausedOnceB) {
+            pausedOnceB = true
+            hitFlushB()
+            await flushGateB
+          }
+        })
+        const createPromiseB = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+          title: 'Race B Detached',
+        })
+        await flushPausedB
+        expect(creatingSidB).toBeTruthy()
+        expect(detachCreatingSessionB).toBeTypeOf('function')
+        detachCreatingSessionB!()
+        enterSpy.mockRestore()
+        releaseFlushB()
+        unsubFlushB()
+        unsubCreatedB()
+        await expect(createPromiseB).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+        expect(ctx.sessions.get(creatingSidB as SessionId)).toBeUndefined()
+        expect(ctx.agents.get(creatingSidB as SessionId)).toBeUndefined()
+        expect(ctx.apsisGroupChat.getGroup(creatingSidB)).toBeUndefined()
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 4) P1-06: Out-of-order hot-unload of `MemoryPlugin` & `GroupChatPlugin` in BOTH orders
+    //    never clobbers the remaining plugin's `agents.*` / `sessions.enter` interceptors!
+    // ------------------------------------------------------------------
+    {
+      const hookSym = Symbol.for('apsis.lifecycle.methodHookChain.v1')
+      // Order A: Memory loads 1st, GroupChat loads 2nd -> Memory unloads 1st -> GroupChat hooks survive!
+      {
+        const ctxA = new Context()
+        await ctxA.plugin(LlmRuntime)
+        ctxA.effect(() => ctxA.llm.registerAdapter(['mock'], new SimpleAdapter()))
+        await ctxA.plugin(SessionStore)
+        await ctxA.plugin(PersistedSessionDataService)
+        await ctxA.plugin(Projections)
+        await ctxA.plugin(SystemPrompt, {})
+        await ctxA.plugin(ToolRuntime)
+        await ctxA.plugin(NativeToolRegistry)
+        await ctxA.plugin(AgentRegistry)
+        await ctxA.plugin(AgentLoop, {})
+        await ctxA.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra-p106a') })
+        await ctxA.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p106a') })
+        const memFork = ctxA.plugin(MemoryPlugin, {
+          storageDir: join(root, 'mem-p106a'),
+          enableBackgroundDreaming: false,
+          enableIndexWorker: false,
+        })
+        await memFork
+        const gcFork = ctxA.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+        await gcFork
+        await sleep(50)
+        try {
+          ctxA.apsisAgentProfile.createProfile({
+            agentId: 'alpha',
+            displayName: 'Alpha',
+            primaryModel: { provider: 'mock', model: 'm1' },
+          })
+          ctxA.apsisAgentProfile.createProfile({
+            agentId: 'beta',
+            displayName: 'Beta',
+            primaryModel: { provider: 'mock', model: 'm1' },
+          })
+          // Hot-unload Memory FIRST while GroupChat stays mounted
+          await memFork.dispose()
+          await sleep(20)
+
+          // Create a native ReactLoopAgent group session AFTER Memory unloaded -> GroupChat hook MUST capture its disposer!
+          const created = await ctxA.agents.create({
+            sessionId: 'p106a-native-room' as SessionId,
+            agentOptions: { provider: 'mock', model: 'm1' },
+          })
+          appendPluginRecord(created.agent.session, 'plugin:apsis-group-chat/session', {
+            groupId: 'grp_p106a',
+            title: 'Surviving Hook Room',
+            memberAgentIds: ['alpha', 'beta'],
+            maxRelayHops: 2,
+            routingMode: 'mention_only',
+          })
+          await ctxA.apsisGroupChat.deleteGroupSession('p106a-native-room')
+          expect(ctxA.agents.get('p106a-native-room' as SessionId)).toBeUndefined()
+          expect(ctxA.sessions.get('p106a-native-room' as SessionId)).toBeUndefined()
+
+          // Unload GroupChat -> shared hook symbol cleanly removed from raw services!
+          await gcFork.dispose()
+          const rawAgents = (
+            (ctxA.agents as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')] ??
+            ctxA.agents
+          ) as Record<PropertyKey, unknown>
+          expect(rawAgents[hookSym]).toBeUndefined()
+        } finally {
+          await ctxA.fiber.dispose()
+        }
+      }
+
+      // Order B: GroupChat loads 1st, Memory loads 2nd -> GroupChat unloads 1st -> Memory hooks survive!
+      {
+        const ctxB = new Context()
+        await ctxB.plugin(LlmRuntime)
+        ctxB.effect(() => ctxB.llm.registerAdapter(['mock'], new SimpleAdapter()))
+        await ctxB.plugin(SessionStore)
+        await ctxB.plugin(PersistedSessionDataService)
+        await ctxB.plugin(Projections)
+        await ctxB.plugin(SystemPrompt, {})
+        await ctxB.plugin(ToolRuntime)
+        await ctxB.plugin(NativeToolRegistry)
+        await ctxB.plugin(AgentRegistry)
+        await ctxB.plugin(AgentLoop, {})
+        await ctxB.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra-p106b') })
+        await ctxB.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p106b') })
+        const gcFork = ctxB.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+        await gcFork
+        const memFork = ctxB.plugin(MemoryPlugin, {
+          storageDir: join(root, 'mem-p106b'),
+          enableBackgroundDreaming: false,
+          enableIndexWorker: false,
+        })
+        await memFork
+        await sleep(50)
+        try {
+          // Hot-unload GroupChat FIRST while Memory stays mounted
+          await gcFork.dispose()
+          await sleep(20)
+
+          // Create via `createFromData` AFTER GroupChat unloaded -> Memory hook MUST still capture handle.dispose!
+          const data = await ctxB.sessionData.create('p106b-mem-sess' as SessionId, { cwd: root })
+          await ctxB.agents.createFromData(data, {
+            mode: 'create',
+            agentOptions: { provider: 'mock', model: 'm1' },
+          })
+          expect(ctxB.agents.get('p106b-mem-sess' as SessionId)).toBeDefined()
+          await ctxB.apsisMemory.deleteSessionCascade('p106b-mem-sess')
+          expect(ctxB.agents.get('p106b-mem-sess' as SessionId)).toBeUndefined()
+          expect(ctxB.sessions.get('p106b-mem-sess' as SessionId)).toBeUndefined()
+
+          await memFork.dispose()
+          const rawAgents = (
+            (ctxB.agents as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')] ??
+            ctxB.agents
+          ) as Record<PropertyKey, unknown>
+          expect(rawAgents[hookSym]).toBeUndefined()
+        } finally {
+          await ctxB.fiber.dispose()
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 5) P2-01: `SessionDataService` hot-reload mid-create AND mid-cold-open immediately
+    //    closes acquired handles/data and fails closed with 503!
+    // ------------------------------------------------------------------
+    {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(AgentRegistry)
+      const sdFork1 = ctx.plugin(PersistedSessionDataService)
+      await sdFork1
+
+      const p201Sid = 'p201-reload-open-sid' as SessionId
+      const p201Seed = createTestSession(p201Sid, undefined, { agentPreset: 'apsis-chat' })
+      appendPluginRecord(p201Seed, 'plugin:apsis-group-chat/session', {
+        groupId: 'grp_p201',
+        title: 'P201 Reload Room',
+        memberAgentIds: ['alpha', 'beta'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
+      })
+      const p201Events = p201Seed.snapshotEvents()
+
+      let pauseCreate = false
+      let hitCreate!: () => void
+      let releaseCreate!: () => void
+      let createPaused = new Promise<void>(r => {
+        hitCreate = r
+      })
+      let createGate = new Promise<void>(r => {
+        releaseCreate = r
+      })
+      let createCloseCount = 0
+
+      let pauseWriteOpen = false
+      let hitWriteOpen!: () => void
+      let releaseWriteOpen!: () => void
+      let writeOpenPaused = new Promise<void>(r => {
+        hitWriteOpen = r
+      })
+      let writeOpenGate = new Promise<void>(r => {
+        releaseWriteOpen = r
+      })
+      let openWriteCloseCount = 0
+
+      ctx.provide('sessionPersistence' as never, {
+        async list() {
+          return [{ header: makeMockSessionHeader(p201Sid), revision: 'r1' }]
+        },
+        async create(header: { id: SessionId }) {
+          if (pauseCreate) {
+            hitCreate()
+            await createGate
+          }
+          return {
+            id: header.id,
+            header,
+            inheritedEventCount: ZERO_OFFSET,
+            async read() {
+              return { events: [] }
+            },
+            async append() {},
+            async flush() {},
+            async close() {
+              createCloseCount += 1
+            },
+          }
+        },
+        async open(id: SessionId, access: 'read' | 'write') {
+          if (access === 'write' && pauseWriteOpen) {
+            hitWriteOpen()
+            await writeOpenGate
+          }
+          return {
+            id,
+            header: makeMockSessionHeader(id),
+            inheritedEventCount: ZERO_OFFSET,
+            async read() {
+              return { events: p201Events }
+            },
+            async append() {},
+            async flush() {},
+            async close() {
+              if (access === 'write') openWriteCloseCount += 1
+            },
+          }
+        },
+      })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p201') })
+      await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(50)
+      try {
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'alpha',
+          displayName: 'Alpha',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'beta',
+          displayName: 'Beta',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+
+        // 5a) Hot-reload `SessionDataService` while `createGroupSession` awaits `sessionData.create()`
+        pauseCreate = true
+        const createP = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+          title: 'Stale Create',
+        })
+        await createPaused
+        await sdFork1.dispose()
+        const sdFork2 = ctx.plugin(PersistedSessionDataService)
+        await sdFork2
+        releaseCreate()
+        await expect(createP).rejects.toMatchObject({
+          code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          statusCode: 503,
+        })
+        expect(createCloseCount).toBe(1)
+        expect(ctx.sessions.list()).toHaveLength(0)
+
+        // 5b) Hot-reload `SessionDataService` while cold `openGroupSession` awaits write open
+        pauseCreate = false
+        pauseWriteOpen = true
+        const openP = ctx.apsisGroupChat.openGroupSession(p201Sid)
+        await writeOpenPaused
+        await sdFork2.dispose()
+        const sdFork3 = ctx.plugin(PersistedSessionDataService)
+        await sdFork3
+        releaseWriteOpen()
+        await expect(openP).rejects.toMatchObject({
+          code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          statusCode: 503,
+        })
+        expect(openWriteCloseCount).toBe(1)
+        expect(ctx.sessions.get(p201Sid)).toBeUndefined()
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 6) P2-03: Native `origin: 'side'` forks inheriting a group envelope are excluded across
+    //    live, cold, `listGroups`, `openGroupSession`, `deleteGroupSession`, and `agent/pre-step`!
+    // ------------------------------------------------------------------
+    {
+      const jsonlDir = join(root, 'p203-jsonl')
+      const liveSideSid = 'p203-live-side-fork' as SessionId
+      const coldSideSid = 'p203-cold-side-fork' as SessionId
+
+      // Seed a persisted `origin: 'side'` session carrying an inherited `plugin:apsis-group-chat/session` event
+      {
+        const seedCtx = new Context()
+        await seedCtx.plugin(LlmRuntime)
+        await seedCtx.plugin(SessionStore)
+        await seedCtx.plugin(PersistedSessionDataService)
+        await seedCtx.plugin(Projections)
+        await seedCtx.plugin(JsonlPersistence, { root: jsonlDir })
+        await sleep(30)
+        try {
+          const coldSide = await createStoreSession(seedCtx, coldSideSid, {
+            meta: { origin: 'side', agentPreset: 'apsis-chat' },
+          })
+          appendPluginRecord(coldSide, 'plugin:apsis-group-chat/session', {
+            groupId: 'grp_parent_inherited',
+            title: 'Parent Group Inherited In Side Fork',
+            memberAgentIds: ['alpha', 'beta'],
+            maxRelayHops: 2,
+            routingMode: 'mention_only',
+          })
+          await (seedCtx.sessions as unknown as { flush(s: Session): Promise<boolean> }).flush(
+            coldSide,
+          )
+        } finally {
+          await seedCtx.fiber.dispose()
+        }
+      }
+
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new SimpleAdapter()))
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(Projections)
+      await ctx.plugin(JsonlPersistence, { root: jsonlDir })
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(NativeToolRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(AgentLoop, {})
+      await ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra-p203') })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'p203') })
+      await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(50)
+      try {
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'alpha',
+          displayName: 'Alpha',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+        ctx.apsisAgentProfile.createProfile({
+          agentId: 'beta',
+          displayName: 'Beta',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+
+        // Cold `origin: 'side'` fork MUST NOT appear in `listGroups()`, and open/delete MUST reject 404!
+        await ctx.apsisGroupChat.refreshPersistedGroups()
+        expect(ctx.apsisGroupChat.listGroups().some(g => g.sessionId === coldSideSid)).toBe(false)
+        expect(ctx.apsisGroupChat.getGroup(coldSideSid)).toBeUndefined()
+        await expect(ctx.apsisGroupChat.openGroupSession(coldSideSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+        await expect(ctx.apsisGroupChat.deleteGroupSession(coldSideSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+        // Persisted cold side session MUST still exist untouched!
+        const persistedIds = (
+          await (
+            ctx as unknown as {
+              sessionPersistence: { list(): Promise<readonly { header: { id: string } }[]> }
+            }
+          ).sessionPersistence.list()
+        ).map(s => String(s.header.id))
+        expect(persistedIds).toContain(coldSideSid)
+
+        // Live `origin: 'side'` fork carrying inherited group envelope:
+        const sideData = await ctx.sessionData.create(liveSideSid, {
+          origin: 'side',
+          agentPreset: 'apsis-chat',
+          cwd: root,
+        })
+        const { agent: sideAgent } = await ctx.agents.createFromData(sideData, {
+          mode: 'create',
+          agentOptions: { provider: 'mock', model: 'm1' },
+        })
+        appendPluginRecord(sideAgent.session, 'plugin:apsis-group-chat/session', {
+          groupId: 'grp_parent_live_side',
+          title: 'Live Side Fork',
+          memberAgentIds: ['alpha', 'beta'],
+          maxRelayHops: 2,
+          routingMode: 'mention_only',
+        })
+
+        // Excluded from live `listGroups`, `getGroup`, `openGroupSession`, `deleteGroupSession`
+        expect(ctx.apsisGroupChat.listGroups().some(g => g.sessionId === liveSideSid)).toBe(false)
+        expect(ctx.apsisGroupChat.getGroup(liveSideSid)).toBeUndefined()
+        await expect(ctx.apsisGroupChat.openGroupSession(liveSideSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+        await expect(ctx.apsisGroupChat.deleteGroupSession(liveSideSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+        expect(ctx.sessions.get(liveSideSid)).toBe(sideAgent.session)
+
+        // `agent/pre-step` MUST pass through to native single-agent loop (NOT hijacked by group-chat!)
+        sideAgent.followup(
+          createUserMessage({
+            content: [{ type: 'text', text: 'Quick /btw side question' }],
+            source: { kind: 'user' },
+          }),
+        )
+        await sideAgent.whenIdle()
+        const assistantReplies = sideAgent.session
+          .snapshotEvents()
+          .filter(e => e.type === 'assistant/message')
+        expect(assistantReplies.length).toBeGreaterThanOrEqual(1)
+        const replyText = assistantReplies
+          .flatMap(e => e.data.message.content)
+          .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+          .map(b => b.text)
+          .join('\n')
+        expect(replyText).toContain('Single-agent side reply.')
+        // Zero group turn-speaker attributions emitted onto the side session!
+        const groupSpeakerRecs = sideAgent.session
+          .snapshotEvents()
+          .filter(e => pluginRecordOf(e)?.type === 'plugin:apsis-group-chat/turn-speaker')
+        expect(groupSpeakerRecs).toHaveLength(0)
+      } finally {
+        await ctx.fiber.dispose()
       }
     }
   })

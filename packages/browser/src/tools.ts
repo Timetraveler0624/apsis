@@ -337,9 +337,10 @@ export function apply(ctx: Context): void {
     const service = (child as unknown as { apsisBrowser?: BrowserServiceApi }).apsisBrowser
     if (!service) return
     // DSH 0.3.0 removed `tools.register(def, { when })`. `apsisBrowser.enabled` is a global
-    // (not per-agent) switch, so we register/dispose the tool dynamically whenever the volatile
-    // settings change instead of filtering per call.
-    const isEnabled = (): boolean => {
+    // (not per-agent) switch whose `loader/volatile-update` event fires only on the `apsis-browser`
+    // plugin fiber, so we subscribe directly to the service's lightweight enabled-state channel
+    // (without triggering `subscribeStream` screencast capture) to dynamically register/dispose.
+    const readEnabled = (): boolean => {
       if (typeof service.getSnapshot !== 'function') return true
       try {
         return Boolean(service.getSnapshot().enabled)
@@ -350,9 +351,9 @@ export function apply(ctx: Context): void {
     child.effect(() => {
       let dispose: (() => void) | undefined
       let active = true
-      const sync = (): void => {
+      const sync = (enabled: boolean = readEnabled()): void => {
         if (!active) return
-        if (isEnabled()) {
+        if (enabled) {
           if (!dispose) {
             const handle = child.tools.register(createBrowserToolDefinition(service, child))
             dispose = typeof handle === 'function' ? handle : () => {}
@@ -363,11 +364,14 @@ export function apply(ctx: Context): void {
           current()
         }
       }
+      const offEnabled =
+        typeof service.subscribeEnabled === 'function'
+          ? service.subscribeEnabled(enabled => sync(enabled))
+          : undefined
       sync()
-      const offVolatile = child.on('loader/volatile-update' as never, (() => sync()) as never)
       return () => {
         active = false
-        if (typeof offVolatile === 'function') offVolatile()
+        if (typeof offEnabled === 'function') offEnabled()
         if (dispose) {
           const current = dispose
           dispose = undefined

@@ -35,9 +35,9 @@ import { deriveAwaySummaryItems } from '../src/client/home/index.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import {
   ApsisMemoryPage,
-  createMockMemoryPageAdapter,
   type ApsisMemoryPageAdapter,
 } from '../src/client/memory-page/index.js'
+import { createMockMemoryPageAdapter } from '../src/client/memory-page/mock-adapters.js'
 import {
   ApsisSessionDrawer,
   ApsisWorkshopPageHeader,
@@ -46,7 +46,7 @@ import {
   resolveCharacterPresence,
   type NavigationSessionItem,
 } from '../src/client/navigation/index.js'
-import { createMockSettingsAdapter } from '../src/client/settings/index.js'
+import { createMockSettingsAdapter } from '../src/client/settings/mock-adapters.js'
 import { ApsisAutomationPage, buildRulePatchFromForm, formStateFromRule } from '../src/client/automation/index.js'
 import { createPanelDeepLink, createSettingsPanelOpener, type AutomationDeepLinkTarget } from '../src/client/navigation/panel-deep-link.js'
 import {
@@ -1929,10 +1929,11 @@ describe('Step 5B /btw Input Trigger & Floating Glass Card', () => {
       }),
       cancel: vi.fn(async () => ({ ok: true })),
       promote: vi.fn(async (sid: string) => {
+        const remaining = (btwStore.getSnapshot()?.branches ?? []).filter(b => b.sessionId !== sid)
         btwStore.set({
-          revision: 3,
-          hiddenSessionIds: ['btw-2'],
-          branches: [branch2],
+          revision: 5,
+          hiddenSessionIds: remaining.map(b => b.sessionId),
+          branches: remaining,
         })
         return { ok: true, branch: { ...branch1, sessionId: sid, promoted: true } }
       }),
@@ -2065,7 +2066,7 @@ describe('Step 5B /btw Input Trigger & Floating Glass Card', () => {
       await flushMicrotasks()
       expect(btwClient.deleteBranch).toHaveBeenCalledWith('btw-2')
 
-      // Promote remaining branch 1 -> closes card & opens promoted session
+      // Promote remaining branch 1 -> clears active branch & opens promoted session
       const promoteBtn = container.querySelector('[data-apsis-btw-action="promote"]')
       expect(promoteBtn).not.toBeNull()
       act(() => {
@@ -2074,7 +2075,7 @@ describe('Step 5B /btw Input Trigger & Floating Glass Card', () => {
       await flushMicrotasks()
       expect(btwClient.promote).toHaveBeenCalledWith('btw-1')
       expect(promotedSessions).toEqual(['btw-1'])
-      expect(getBtwCardUiState('sess-parent').open).toBe(false)
+      expect(getBtwCardUiState('sess-parent').activeBranchSessionId).toBeNull()
     })
 
     // Also verify ApsisBtwBranchBadge opens card when clicked

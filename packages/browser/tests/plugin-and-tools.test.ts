@@ -695,4 +695,38 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
       await ctx.fiber.dispose()
     }
   })
+
+  it('[B03] strips credentialed CDP URLs (userinfo, path, query token, fragment) from serialized browser tool JSON output', async () => {
+    const ctx = new Context()
+    const leakyError =
+      'Failed connecting to ws://admin:superpass@127.0.0.1:9222/devtools/browser/abc123?token=SECRET_TOOL_TOKEN#frag (HTTP 401)'
+    const fakeService = {
+      getSnapshot: () => ({ enabled: true }),
+      executeToolAction: vi.fn(async () => ({
+        ok: false,
+        action: 'open' as const,
+        url: 'about:blank',
+        title: '',
+        tabCount: 0,
+        mode: 'remote_cdp' as const,
+        summary: `Error: ${leakyError}`,
+        error: leakyError,
+      })),
+    } as unknown as BrowserServiceApi
+
+    const def = createBrowserToolDefinition(fakeService, ctx)
+    const rawResult = await def.execute(
+      { action: 'open', url: 'https://example.com' },
+      { signal: new AbortController().signal } as never,
+    )
+    expect(typeof rawResult).toBe('string')
+    const serialized = rawResult as string
+    expect(serialized).not.toContain('SECRET_TOOL_TOKEN')
+    expect(serialized).not.toContain('superpass')
+    expect(serialized).not.toContain('admin:')
+    expect(serialized).not.toContain('/devtools/browser/abc123')
+    expect(serialized).not.toContain('#frag')
+    expect(serialized).toContain('ws://127.0.0.1:9222')
+    await ctx.fiber.dispose()
+  })
 })

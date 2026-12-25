@@ -13,7 +13,6 @@ import type {
   ApsisAgentProfileSnapshot,
   CreateAgentProfileInput,
   CreateUserPersonaInput,
-  CustomBundleBackupSummary,
   DeleteAgentProfileOptions,
   DeleteAgentProfileResult,
   EditUserPromptInput,
@@ -53,6 +52,8 @@ export { en as localeEn, LOCALE_DICTS, LOCALE_NS, zh as localeZh, type AgentProf
 interface OptionalCoreInfraStreamClient {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
   refresh(topic?: string): Promise<void>
+  subscribeInstanceChange?(listener: (nextInstanceId: string) => void): () => void
+  subscribeTopicReset?(topic: string, listener: () => void): () => void
 }
 
 interface AgentProfileEditableSettings {
@@ -75,7 +76,6 @@ const READ_ONLY_ACTIONS = new Set<AgentProfileClientActionRequest['action']>([
   'list_turn_versions',
   'list_persona_versions',
   'get_persona_version',
-  'list_custom_bundle_backups',
   'list_user_personas',
 ])
 
@@ -158,9 +158,6 @@ export interface ApsisAgentProfileClientService {
     input: ActivateTurnVersionInput,
   ): Promise<ActivateTurnVersionResult>
   listTurnVersions(sessionId: string): Promise<TurnVersionsListResult>
-  listCustomBundleBackups(): Promise<readonly CustomBundleBackupSummary[]>
-  backupCustomBundle(bundleId: string, note?: string): Promise<CustomBundleBackupSummary>
-  rollbackCustomBundle(backupId: string): Promise<CustomBundleBackupSummary>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -185,6 +182,7 @@ export function apply(ctx: Context): () => void {
   let pendingOptimisticOrder: readonly string[] | null = null
   let activeInfraClient: OptionalCoreInfraStreamClient | undefined
   let detachImmediate: (() => void) | undefined
+  let sourceEpoch = 0
   let reorderQueue: Promise<unknown> = Promise.resolve()
   let reorderSeq = 0
 
@@ -224,14 +222,44 @@ export function apply(ctx: Context): () => void {
     store.set(projectWithPendingOrder(incoming))
   }
 
+  const resetRevisionWatermark = (clearVisibleStore: boolean): void => {
+    latestServerSnapshot = null
+    pendingOptimisticOrder = null
+    if (clearVisibleStore) {
+      store.set(null)
+    }
+  }
+
   const bindInfraStream = (infraClient: OptionalCoreInfraStreamClient): (() => void) => {
+    sourceEpoch += 1
     activeInfraClient = infraClient
     const upstream = infraClient.topicStore<ApsisAgentProfileSnapshot>('agents', SNAPSHOT_ENDPOINT)
-    acceptServerSnapshot(upstream.getSnapshot())
-    return upstream.subscribe(() => {
+    const handleReset = (): void => {
       if (disposed) return
-      acceptServerSnapshot(upstream.getSnapshot())
+      // Clear inner revision watermark only; do NOT re-read stale pre-swap data still sitting in
+      // `upstream` before the new generation's payload (or null on removal) is committed (`C05`).
+      resetRevisionWatermark(upstream.getSnapshot() === null)
+    }
+    const unsubTopicReset = infraClient.subscribeTopicReset?.('agents', handleReset)
+    const unsubInstance =
+      unsubTopicReset === undefined
+        ? infraClient.subscribeInstanceChange?.(() => handleReset())
+        : undefined
+    acceptServerSnapshot(upstream.getSnapshot())
+    const unsubUpstream = upstream.subscribe(() => {
+      if (disposed) return
+      const nextSnap = upstream.getSnapshot()
+      if (nextSnap === null) {
+        resetRevisionWatermark(true)
+        return
+      }
+      acceptServerSnapshot(nextSnap)
     })
+    return () => {
+      unsubUpstream()
+      unsubTopicReset?.()
+      unsubInstance?.()
+    }
   }
 
   const existingInfra = (
@@ -266,10 +294,12 @@ export function apply(ctx: Context): () => void {
       await activeInfraClient.refresh('agents')
       return
     }
+    const reqEpoch = sourceEpoch
     try {
       const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
-      if (!resp.ok || disposed) return
+      if (!resp.ok || disposed || reqEpoch !== sourceEpoch || activeInfraClient) return
       const data = (await resp.json()) as ApsisAgentProfileSnapshot
+      if (disposed || reqEpoch !== sourceEpoch || activeInfraClient) return
       acceptServerSnapshot(data)
     } catch {
       // Ignore transient errors
@@ -586,22 +616,6 @@ export function apply(ctx: Context): () => void {
         { action: 'list_turn_versions', sessionId },
         { skipRefresh: true },
       ),
-    listCustomBundleBackups: () =>
-      invokeAction<readonly CustomBundleBackupSummary[]>(
-        { action: 'list_custom_bundle_backups' },
-        { skipRefresh: true },
-      ),
-    backupCustomBundle: (bundleId, note) =>
-      invokeAction<CustomBundleBackupSummary>({
-        action: 'backup_custom_bundle',
-        bundleId,
-        ...(note === undefined ? {} : { note }),
-      }),
-    rollbackCustomBundle: backupId =>
-      invokeAction<CustomBundleBackupSummary>({
-        action: 'rollback_custom_bundle',
-        backupId,
-      }),
   })
   ctx.slots.provideRoot({ hooks: { apsisAgents: store } })
 

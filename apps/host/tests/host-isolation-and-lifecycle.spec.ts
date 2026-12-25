@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
@@ -11,14 +11,22 @@ import { Context } from '@deepseek-ai/cordis'
 import * as ApsisRuntimePlugin from '@apsis-ai/bundle-app'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  APSIS_HOME_ISOLATED_SUBPATHS,
+  APSIS_PROFILE_ISOLATED_SUBPATHS,
   ApsisHostHomeLockError,
+  ApsisHostProcessBusyError,
+  ApsisProfileWorkspacePolicyError,
   DEFAULT_APSIS_DEV_PORT,
   DEFAULT_APSIS_PROD_PORT,
   HOST_HOME_LOCK_FILENAME,
   acquireHostHomeLock,
   applyIsolatedEnvironment,
+  assertIsolatedHostTargetPath,
+  assertIsolatedProfileTargets,
   assertNotUpstreamDshHome,
   bootApsisHost,
+  createManagedHostShutdownController,
+  ensureProfileAutoInstallPeersDisabled,
   isAmbientLlmEnvKey,
   resolveBootedHostEndpoints,
   resolveCanonicalPath,
@@ -27,6 +35,7 @@ import {
   resolveHostBindPort,
   resolveIsolatedEnvironment,
   runDeepSeekAccountDesktopWatcher,
+  type BootedApsisHost,
   type DeepSeekAccountUpdateLike,
   type HostIpcAccountAuthMessage,
 } from '../src/index.js'
@@ -1716,4 +1725,374 @@ describe('Host-level physical $DSH_HOME lock & startup failure disposal (Codex #
     expect(workerBareHome.status).not.toBe(0)
     expect(`${workerBareHome.stdout}\n${workerBareHome.stderr}`).toMatch(/Missing value for --home/i)
   }, 30_000)
+
+  it('[H04] blocks symlink/junction escapes on derived agentsHomeDir and profileDir before creation or migration', () => {
+    const fakeUserHome = mkdtempSync(join(tmpdir(), 'apsis-h04-user-'))
+    const outsideRoot = mkdtempSync(join(tmpdir(), 'apsis-h04-outside-'))
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    try {
+      const upstreamDsh = join(fakeUserHome, '.dsh')
+      mkdirSync(upstreamDsh, { recursive: true })
+
+      // 1. Shared `~/.agents` symlinked/junctioned into `~/.dsh` -> rejected by resolveIsolatedEnvironment
+      const sharedAgents = join(fakeUserHome, '.agents')
+      symlinkSync(upstreamDsh, sharedAgents, linkType)
+      expect(() =>
+        resolveIsolatedEnvironment({
+          mode: 'dev',
+          userHomeDir: fakeUserHome,
+          shareExternalAgents: true,
+        }),
+      ).toThrow(/strictly off-limits/i)
+
+      // 2. Isolated `<homeDir>/.agents` escaping into `~/.dsh` or outside host root -> rejected
+      const customHome = join(fakeUserHome, 'custom-home')
+      mkdirSync(customHome, { recursive: true })
+      const isolatedAgents = join(customHome, '.agents')
+      symlinkSync(outsideRoot, isolatedAgents, linkType)
+      expect(() =>
+        resolveIsolatedEnvironment({
+          mode: 'custom',
+          customHome,
+          userHomeDir: fakeUserHome,
+          shareExternalAgents: false,
+        }),
+      ).toThrow(/escapes isolated host root/i)
+
+      // 3. Profile directory symlinked into `~/.dsh` or outside host root -> rejected by assertIsolatedHostTargetPath
+      const profilesDir = join(customHome, 'profiles')
+      mkdirSync(profilesDir, { recursive: true })
+      const dshProfileLink = join(profilesDir, 'apsis')
+      symlinkSync(upstreamDsh, dshProfileLink, linkType)
+      expect(() =>
+        assertIsolatedHostTargetPath({
+          targetPath: dshProfileLink,
+          label: 'profile directory',
+          userHomeDir: fakeUserHome,
+          mustStayWithinDir: customHome,
+        }),
+      ).toThrow(/strictly off-limits/i)
+
+      // 4. Virtual resolver: fails closed on canonical resolution failure and allows clean isolated/shared targets
+      const virtualUserHome = '/virtual/home/user'
+      const virtualHostRoot = '/virtual/home/user/.apsis-dev'
+      expect(
+        assertIsolatedHostTargetPath({
+          targetPath: '/virtual/home/user/.agents',
+          label: 'DSH_AGENTS_HOME',
+          userHomeDir: virtualUserHome,
+          platform: 'linux',
+          resolveCanonical: (p) => p,
+        }),
+      ).toBe('/virtual/home/user/.agents')
+
+      expect(() =>
+        assertIsolatedHostTargetPath({
+          targetPath: '/virtual/home/user/.apsis-dev/profiles/apsis',
+          label: 'profile directory',
+          userHomeDir: virtualUserHome,
+          platform: 'linux',
+          mustStayWithinDir: virtualHostRoot,
+          resolveCanonical: (p) => (p.endsWith('/apsis') ? '/virtual/outside/escaped' : p),
+        }),
+      ).toThrow(/escapes isolated host root/i)
+
+      expect(() =>
+        assertIsolatedHostTargetPath({
+          targetPath: '/virtual/home/user/.apsis-dev/profiles/apsis',
+          label: 'profile directory',
+          userHomeDir: virtualUserHome,
+          platform: 'linux',
+          mustStayWithinDir: virtualHostRoot,
+          resolveCanonical: () => {
+            throw new Error('ELOOP symlink cycle')
+          },
+        }),
+      ).toThrow(/ELOOP/)
+
+      // 5. Logical containment check rejects logically outside paths even if canonical target is inside root
+      expect(() =>
+        assertIsolatedHostTargetPath({
+          targetPath: '/virtual/outside-alias/package.json',
+          label: 'profile package.json',
+          userHomeDir: virtualUserHome,
+          platform: 'linux',
+          mustStayWithinDir: virtualHostRoot,
+          resolveCanonical: (p) =>
+            p.endsWith('/package.json') ? `${virtualHostRoot}/profiles/apsis/package.json` : p,
+        }),
+      ).toThrow(/logical path escapes isolated host root/i)
+
+      // 6. Pre-initProfile full target guard checks EVERY profile & home child target (including unmaterialized/dangling links)
+      const virtualProfileDir = `${virtualHostRoot}/profiles/apsis`
+      expect(APSIS_PROFILE_ISOLATED_SUBPATHS).toEqual(
+        expect.arrayContaining(['package.json', 'pnpm-workspace.yaml', 'cordis.patch.yml', '.npmrc']),
+      )
+      expect(APSIS_HOME_ISOLATED_SUBPATHS).toEqual(
+        expect.arrayContaining(['cordis.patch.yml', '.env']),
+      )
+
+      for (const subpath of APSIS_PROFILE_ISOLATED_SUBPATHS) {
+        // Redirecting any profile child into ~/.dsh MUST fail before initProfile()
+        expect(() =>
+          assertIsolatedProfileTargets(virtualProfileDir, virtualHostRoot, {
+            userHomeDir: virtualUserHome,
+            platform: 'linux',
+            resolveCanonical: (p) =>
+              p === `${virtualProfileDir}/${subpath}` ? `${virtualUserHome}/.dsh/${subpath}` : p,
+          }),
+        ).toThrow(/strictly off-limits/i)
+
+        // Redirecting any profile child outside isolated host root MUST fail before initProfile()
+        expect(() =>
+          assertIsolatedProfileTargets(virtualProfileDir, virtualHostRoot, {
+            userHomeDir: virtualUserHome,
+            platform: 'linux',
+            resolveCanonical: (p) =>
+              p === `${virtualProfileDir}/${subpath}` ? `/virtual/outside/${subpath}` : p,
+          }),
+        ).toThrow(/escapes isolated host root/i)
+      }
+
+      for (const subpath of APSIS_HOME_ISOLATED_SUBPATHS) {
+        expect(() =>
+          assertIsolatedProfileTargets(virtualProfileDir, virtualHostRoot, {
+            userHomeDir: virtualUserHome,
+            platform: 'linux',
+            resolveCanonical: (p) =>
+              p === `${virtualHostRoot}/${subpath}` ? `${virtualUserHome}/.dsh/${subpath}` : p,
+          }),
+        ).toThrow(/strictly off-limits/i)
+      }
+
+      // Clean profile & home subpaths pass without error
+      expect(() =>
+        assertIsolatedProfileTargets(virtualProfileDir, virtualHostRoot, {
+          userHomeDir: virtualUserHome,
+          platform: 'linux',
+          resolveCanonical: (p) => p,
+        }),
+      ).not.toThrow()
+    } finally {
+      rmSync(fakeUserHome, { recursive: true, force: true })
+      rmSync(outsideRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('[H04] bootApsisHost rejects escaping profile child junction BEFORE initProfile creates any profile files', async () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'apsis-h04-boot-'))
+    const outsideTarget = mkdtempSync(join(tmpdir(), 'apsis-h04-outside-target-'))
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    try {
+      const profileDir = join(sandbox, 'profiles', 'apsis')
+      mkdirSync(profileDir, { recursive: true })
+      // Plant an escaping junction at `node_modules` inside `profiles/apsis` before boot
+      symlinkSync(outsideTarget, join(profileDir, 'node_modules'), linkType)
+
+      await expect(
+        bootApsisHost({
+          mode: 'custom',
+          customHome: sandbox,
+          shareExternalAgents: false,
+          port: 0,
+          openBrowser: false,
+        }),
+      ).rejects.toThrow(/escapes isolated host root/i)
+
+      // Prove rejection occurred BEFORE upstream initProfile() could write package.json / pnpm-workspace.yaml / cordis.patch.yml
+      expect(existsSync(join(profileDir, 'package.json'))).toBe(false)
+      expect(existsSync(join(profileDir, 'pnpm-workspace.yaml'))).toBe(false)
+      expect(existsSync(join(profileDir, 'cordis.patch.yml'))).toBe(false)
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+      rmSync(outsideTarget, { recursive: true, force: true })
+    }
+  })
+
+  it('[H03] verifies and safely migrates existing profile pnpm-workspace.yaml autoInstallPeers: false while rejecting conflicts', () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'apsis-h03-policy-'))
+    try {
+      const profileDir = join(sandbox, 'profiles', 'apsis')
+      mkdirSync(profileDir, { recursive: true })
+      const wsPath = join(profileDir, 'pnpm-workspace.yaml')
+
+      // 1. Missing `autoInstallPeers` migrates in-place while preserving comments and other keys
+      writeFileSync(
+        wsPath,
+        '# User profile workspace comment\npackages:\n  - .\nnodeLinker: hoisted\n',
+        'utf8',
+      )
+      const migrated = ensureProfileAutoInstallPeersDisabled(profileDir, {
+        mustStayWithinDir: sandbox,
+      })
+      expect(migrated.status).toBe('migrated')
+      const afterMigrate = readFileSync(wsPath, 'utf8')
+      expect(afterMigrate).toContain('# User profile workspace comment')
+      expect(afterMigrate).toContain('nodeLinker: hoisted')
+      expect(afterMigrate).toContain('autoInstallPeers: false')
+
+      // 2. Subsequent check is a clean no-op (`status: 'ok'`)
+      const verified = ensureProfileAutoInstallPeersDisabled(profileDir, {
+        mustStayWithinDir: sandbox,
+      })
+      expect(verified.status).toBe('ok')
+
+      // 3. Explicit `autoInstallPeers: true` throws ApsisProfileWorkspacePolicyError
+      writeFileSync(
+        wsPath,
+        'packages:\n  - .\nnodeLinker: hoisted\nautoInstallPeers: true\n',
+        'utf8',
+      )
+      expect(() =>
+        ensureProfileAutoInstallPeersDisabled(profileDir, { mustStayWithinDir: sandbox }),
+      ).toThrow(ApsisProfileWorkspacePolicyError)
+
+      // 4. Malformed YAML throws ApsisProfileWorkspacePolicyError without overwriting user file
+      writeFileSync(wsPath, 'packages:\n  - [\nbroken', 'utf8')
+      expect(() =>
+        ensureProfileAutoInstallPeersDisabled(profileDir, { mustStayWithinDir: sandbox }),
+      ).toThrow(ApsisProfileWorkspacePolicyError)
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
+  })
+
+  it('[H02] enforces process-level single-instance mutex preventing overlapping multi-home bootApsisHost env corruption', async () => {
+    const homeA = mkdtempSync(join(tmpdir(), 'apsis-h02-home-a-'))
+    const homeB = mkdtempSync(join(tmpdir(), 'apsis-h02-home-b-'))
+    try {
+      const hostA = await bootApsisHost({
+        mode: 'custom',
+        customHome: homeA,
+        shareExternalAgents: false,
+        port: 0,
+        openBrowser: false,
+      })
+      try {
+        expect(process.env.DSH_HOME).toBe(homeA)
+
+        // Overlapping boot targeting a DIFFERENT home MUST reject with ApsisHostProcessBusyError without touching process.env
+        await expect(
+          bootApsisHost({
+            mode: 'custom',
+            customHome: homeB,
+            shareExternalAgents: false,
+            port: 0,
+            openBrowser: false,
+          }),
+        ).rejects.toBeInstanceOf(ApsisHostProcessBusyError)
+
+        // Host A's environment and Home B's directory remain completely untouched
+        expect(process.env.DSH_HOME).toBe(homeA)
+        expect(existsSync(join(homeB, HOST_HOME_LOCK_FILENAME))).toBe(false)
+      } finally {
+        await hostA.stop()
+      }
+
+      // After Host A stops cleanly, Host B can boot without interference
+      const hostB = await bootApsisHost({
+        mode: 'custom',
+        customHome: homeB,
+        shareExternalAgents: false,
+        port: 0,
+        openBrowser: false,
+      })
+      try {
+        expect(process.env.DSH_HOME).toBe(homeB)
+      } finally {
+        await hostB.stop()
+      }
+    } finally {
+      await removeTempDirBestEffort(homeA)
+      await removeTempDirBestEffort(homeB)
+    }
+  }, 90_000)
+
+  it('[D1-03/D1-04/D1-07] drains startup-window shutdown signals cleanly without unhandled rejections and runs compiled lib/ipc-worker.js on plain Node', async () => {
+    // 1. Startup-window signal race: shutdown requested BEFORE bootPromise settles waits and calls stop()
+    let resolveBoot!: (host: BootedApsisHost) => void
+    const bootDeferred = new Promise<BootedApsisHost>((r) => {
+      resolveBoot = r
+    })
+    let stopCalled = 0
+    let exitCodes: number[] = []
+    const ctrl = createManagedHostShutdownController({
+      onAfterStop: (code) => {
+        exitCodes.push(code)
+      },
+    })
+    ctrl.setBootPromise(bootDeferred)
+
+    const shutdownPending = ctrl.requestShutdown('SIGTERM')
+    expect(ctrl.isShutdownRequested()).toBe(true)
+    expect(stopCalled).toBe(0)
+
+    resolveBoot({
+      stop: async () => {
+        stopCalled += 1
+      },
+    } as unknown as BootedApsisHost)
+
+    const code = await shutdownPending
+    expect(code).toBe(0)
+    expect(stopCalled).toBe(1)
+    expect(exitCodes).toEqual([0])
+
+    // 2. Failing stop() is caught cleanly and reports exitCode = 1 (zero unhandled rejection)
+    const stopErrors: unknown[] = []
+    const failExitCodes: number[] = []
+    const failCtrl = createManagedHostShutdownController({
+      onStopError: (err) => stopErrors.push(err),
+      onAfterStop: (c) => {
+        failExitCodes.push(c)
+      },
+    })
+    failCtrl.setHostInstance({
+      stop: async () => {
+        throw new Error('simulated dispose failure')
+      },
+    } as unknown as BootedApsisHost)
+    expect(await failCtrl.requestShutdown('SIGINT')).toBe(1)
+    expect(stopErrors).toHaveLength(1)
+    expect(failExitCodes).toEqual([1])
+
+    // 3. Real compiled `lib/ipc-worker.js` runs directly via plain Node (no `--import tsx`!) and shuts down cleanly on IPC shutdown
+    const compiledWorkerPath = fileURLToPath(new URL('../lib/ipc-worker.js', import.meta.url))
+    expect(existsSync(compiledWorkerPath)).toBe(true)
+    const child = spawn(process.execPath, [compiledWorkerPath, '--mode', 'clean', '--port', '0'], {
+      env: { ...process.env },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      windowsHide: true,
+    })
+
+    const ready = await new Promise<{ pid: number; homeDir: string }>((resolveReady, rejectReady) => {
+      let stderr = ''
+      child.stderr?.setEncoding('utf8')
+      child.stderr?.on('data', (chunk: string) => {
+        stderr += chunk
+      })
+      child.on('message', (msg: unknown) => {
+        if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'ready') {
+          resolveReady(msg as { pid: number; homeDir: string })
+        } else if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'fatal') {
+          rejectReady(new Error(String((msg as { message?: string }).message)))
+        }
+      })
+      child.once('exit', (exitCode, signal) => {
+        rejectReady(new Error(`Compiled worker exited early (${String(exitCode)}, ${String(signal)}): ${stderr}`))
+      })
+    })
+
+    expect(ready.pid).toBe(child.pid)
+    expect(existsSync(ready.homeDir)).toBe(true)
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+      child.once('exit', (exitCode, signal) => resolveExit({ code: exitCode, signal }))
+    })
+    child.send({ type: 'shutdown' })
+    const exitInfo = await exitPromise
+    expect(exitInfo.code).toBe(0)
+    await new Promise((r) => setTimeout(r, 200))
+    expect(existsSync(ready.homeDir)).toBe(false)
+  }, 60_000)
 })

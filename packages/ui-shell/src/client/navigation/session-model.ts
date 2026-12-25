@@ -1,3 +1,4 @@
+import { isAvatarUrlLike } from '../shared/avatar-utils.js'
 import type { ShellTranslate } from '../i18n.js'
 import {
   includesSessionId,
@@ -141,23 +142,17 @@ function nonEmpty(value: string | null | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
-function isImageAvatarUrl(avatar: string | undefined): boolean {
-  if (!avatar) return false
-  return (
-    avatar.startsWith('http://') ||
-    avatar.startsWith('https://') ||
-    avatar.startsWith('data:image/') ||
-    avatar.startsWith('/')
-  )
-}
-
 /**
  * Standardizes non-image avatar fallback text to strictly 1 visible character:
  * first CJK / emoji / symbol code point, or uppercase first Latin letter.
  * Never returns 2+ characters.
  */
 export function formatSingleAvatarInitial(displayName: string, avatar?: string): string {
-  const customGlyph = avatar && !isImageAvatarUrl(avatar) ? avatar.trim() : ''
+  const trimmedAvatar = typeof avatar === 'string' ? avatar.trim() : ''
+  const customGlyph =
+    trimmedAvatar && !isAvatarUrlLike(trimmedAvatar) && !trimmedAvatar.startsWith('icon:')
+      ? trimmedAvatar
+      : ''
   const source = customGlyph || displayName.trim()
   if (!source) return '?'
   const firstChar = Array.from(source)[0]

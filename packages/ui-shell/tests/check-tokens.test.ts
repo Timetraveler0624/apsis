@@ -60,6 +60,15 @@ describe('check-tokens.mjs — visual-value token-hygiene auditor (synthetic fix
         :root {
           --apsis-p-base: #2e3440;
           --apsis-p-far-cool: rgba(136, 192, 208, .07);
+          --apsis-canvas: #2e3440;
+          --apsis-text: #ebe9e3;
+          --apsis-far-grain: .05;
+          --apsis-line-width: 1px;
+          --apsis-glass-edge: linear-gradient(155deg, #fff, transparent);
+          --apsis-surface-1: #323947;
+          --apsis-line-3: rgba(255, 255, 255, .16);
+          --apsis-ease-out: cubic-bezier(.22, 1, .36, 1);
+          --apsis-font-sans: sans-serif;
           --apsis-space-3: 12px;
           --apsis-dur-slow: 420ms;
         }
@@ -449,6 +458,55 @@ describe('check-tokens.mjs — visual-value token-hygiene auditor (synthetic fix
     const parsed = JSON.parse(failStdout);
     expect(parsed.ok).toBe(false);
     expect(parsed.violations).toHaveLength(2);
+  });
+
+  it('catches undefined var(--apsis-*) references while allowing tokens.css, local CSS declarations, and runtime TS injections', () => {
+    const root = createFixture({
+      'src/styles/tokens.css': `
+        :root {
+          --apsis-warm: #d2c5ac;
+          --apsis-weight-strong: 600;
+        }
+      `,
+      'src/client/sample.module.css': `
+        @property --apsis-local-angle {
+          syntax: "<angle>";
+          inherits: false;
+          initial-value: 0deg;
+        }
+        .ok {
+          --apsis-local-var: var(--apsis-warm);
+          color: var(--apsis-local-var);
+          background: var(--apsis-runtime-accent, var(--apsis-warm));
+          border-color: var(--apsis-dom-injected);
+          transform: rotate(var(--apsis-local-angle));
+          font-weight: var(--apsis-weight-strong);
+        }
+        .bad {
+          width: var(--apsis-space-10);
+          color: var(--apsis-runtime-accent, var(--apsis-accent));
+          font-weight: var(--apsis-weight-semibold);
+        }
+      `,
+      'src/client/sample.tsx': `
+        import React from 'react';
+        export function Sample({ el }: { el: HTMLElement }) {
+          el.style.setProperty('--apsis-dom-injected', 'var(--apsis-warm)');
+          // Merely mentioning '--apsis-accent' as a read string must NOT count as a declaration
+          const readOnly = ['--apsis-accent'];
+          return <div data-r={readOnly.length} style={{ '--apsis-runtime-accent': 'var(--apsis-warm)' } as React.CSSProperties} />;
+        }
+      `,
+    });
+
+    const result = auditUiShellTokens(root);
+    expect(result.ok).toBe(false);
+    const undefinedViolations = result.violations.filter((v) => v.kind === 'undefined-token');
+    expect(undefinedViolations.map((v) => v.value)).toEqual([
+      '--apsis-space-10',
+      '--apsis-accent',
+      '--apsis-weight-semibold',
+    ]);
   });
 
   it('passes with zero violations on the real @apsis-ai/ui-shell package', () => {

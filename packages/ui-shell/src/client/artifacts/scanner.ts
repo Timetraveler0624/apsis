@@ -551,15 +551,18 @@ export function extractAssistantTextsFromChatSnapshot(snapshot: unknown): string
     }
     return out
   }
+  if (Array.isArray(rec.nodes)) {
+    for (const node of rec.nodes) collectTextFromNodeOrEvent(node, out)
+    return out
+  }
   if (nodesStore && typeof nodesStore.values === 'function') {
     const values = nodesStore.values()
     if (Array.isArray(values)) {
       for (const node of values) collectTextFromNodeOrEvent(node, out)
+    } else if (values && typeof (values as Iterable<unknown>)[Symbol.iterator] === 'function') {
+      for (const node of values as Iterable<unknown>) collectTextFromNodeOrEvent(node, out)
     }
     return out
-  }
-  if (Array.isArray(rec.nodes)) {
-    for (const node of rec.nodes) collectTextFromNodeOrEvent(node, out)
   }
   return out
 }
@@ -626,7 +629,20 @@ function buildPresentedFileItem(rawPath: string): ArtifactPresentedFileItem | nu
   }
 }
 
-function collectPresentedItemsFromChat(snapshot: unknown): readonly ArtifactPresentedFileItem[] {
+const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/
+
+function buildPresentedFileDedupeKey(rawPath: string, workspaceCwd?: string | null): string {
+  const norm = rawPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  const isCaseInsensitiveWindows =
+    WINDOWS_DRIVE_PATH_RE.test(rawPath) ||
+    (typeof workspaceCwd === 'string' && WINDOWS_DRIVE_PATH_RE.test(workspaceCwd.trim()))
+  return isCaseInsensitiveWindows ? norm.toLowerCase() : norm
+}
+
+function collectPresentedItemsFromChat(
+  snapshot: unknown,
+  workspaceCwd?: string | null,
+): readonly ArtifactPresentedFileItem[] {
   if (!snapshot || typeof snapshot !== 'object') return []
   const timeline = (snapshot as { readonly timeline?: unknown }).timeline
   if (!timeline || typeof timeline !== 'object') return []
@@ -658,7 +674,7 @@ function collectPresentedItemsFromChat(snapshot: unknown): readonly ArtifactPres
       if (!item || typeof item !== 'object' || typeof item.path !== 'string') continue
       const parsed = buildPresentedFileItem(item.path)
       if (!parsed) continue
-      const key = parsed.path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+      const key = buildPresentedFileDedupeKey(parsed.path, workspaceCwd)
       if (!dedup.has(key)) order.push(key)
       dedup.set(key, parsed)
     }
@@ -666,7 +682,10 @@ function collectPresentedItemsFromChat(snapshot: unknown): readonly ArtifactPres
   return order.map((k) => dedup.get(k)!).filter(Boolean)
 }
 
-function collectPresentedItemsFromEventSource(snapshot: unknown): readonly ArtifactPresentedFileItem[] {
+function collectPresentedItemsFromEventSource(
+  snapshot: unknown,
+  workspaceCwd?: string | null,
+): readonly ArtifactPresentedFileItem[] {
   if (!snapshot || typeof snapshot !== 'object') return []
   const rec = snapshot as Record<string, unknown>
   const rawEvents: unknown[] = Array.isArray(rec.entries)
@@ -692,7 +711,7 @@ function collectPresentedItemsFromEventSource(snapshot: unknown): readonly Artif
       if (typeof rawPath !== 'string') continue
       const parsed = buildPresentedFileItem(rawPath)
       if (!parsed) continue
-      const key = parsed.path.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase()
+      const key = buildPresentedFileDedupeKey(parsed.path, workspaceCwd)
       if (!dedup.has(key)) order.push(key)
       dedup.set(key, parsed)
     }
@@ -703,14 +722,17 @@ function collectPresentedItemsFromEventSource(snapshot: unknown): readonly Artif
 /**
  * Resolve deduplicated `deliverables/presented` files from the active session so Artifact Canvas
  * empty state can link directly into DSH's native Document Preview tabs without duplicating renderers.
+ * Preserves exact filename case in case-sensitive or unknown workspaces (`U17`).
  */
 export function resolveSessionPresentedFiles(
   chatSnapshot: unknown,
   eventSourceSnapshot: unknown,
   filterPath?: (path: string) => boolean,
+  workspaceCwd?: string | null,
 ): readonly ArtifactPresentedFileItem[] {
-  const fromChat = collectPresentedItemsFromChat(chatSnapshot)
-  const raw = fromChat.length > 0 ? fromChat : collectPresentedItemsFromEventSource(eventSourceSnapshot)
+  const fromChat = collectPresentedItemsFromChat(chatSnapshot, workspaceCwd)
+  const raw =
+    fromChat.length > 0 ? fromChat : collectPresentedItemsFromEventSource(eventSourceSnapshot, workspaceCwd)
   if (raw.length === 0) return []
   return filterPath ? raw.filter((item) => filterPath(item.path)) : raw
 }
@@ -869,9 +891,17 @@ export interface ArtifactStore {
   readonly selectArtifact: (sessionId: string, selection: ArtifactSessionSelection) => void
   readonly getAllowExternal: (sessionId: string, artifactId: string) => boolean
   readonly setAllowExternal: (sessionId: string, artifactId: string, allow: boolean) => void
+  readonly setActiveSession?: (sessionId: string | null | undefined) => void
   readonly clearSession: (sessionId: string) => void
   readonly clear: () => void
 }
+
+export interface CreateArtifactStoreOptions {
+  /** Maximum number of inactive sessions retained in memory before LRU eviction (`U03`). */
+  readonly maxInactiveSessions?: number
+}
+
+export const DEFAULT_MAX_INACTIVE_ARTIFACT_SESSIONS = 32
 
 const DEFAULT_SESSION_BUCKET = '__default__'
 
@@ -888,12 +918,34 @@ export function makeArtifactExternalKey(
   return `${normalizeArtifactSessionKey(sessionId)}::${artifactId}`
 }
 
-export function createArtifactStore(): ArtifactStore {
+function expandSessionCleanupKeys(sessionId: string | null | undefined): readonly string[] {
+  const primary = normalizeArtifactSessionKey(sessionId)
+  if (primary === DEFAULT_SESSION_BUCKET) return [primary]
+  if (primary.startsWith('s_') && primary.length > 2) {
+    return [primary, primary.slice(2)]
+  }
+  return [primary, `s_${primary}`]
+}
+
+export function createArtifactStore(options: CreateArtifactStoreOptions = {}): ArtifactStore {
+  const maxInactiveSessions =
+    typeof options.maxInactiveSessions === 'number' &&
+    Number.isFinite(options.maxInactiveSessions) &&
+    options.maxInactiveSessions >= 1
+      ? Math.floor(options.maxInactiveSessions)
+      : DEFAULT_MAX_INACTIVE_ARTIFACT_SESSIONS
+
   const listeners = new Set<() => void>()
   let revision = 0
   let liveBySession: Record<string, readonly ArtifactLiveBlockRegistration[]> = {}
   let selectionBySession: Record<string, ArtifactSessionSelection> = {}
   let allowExternalByKey: Record<string, boolean> = {}
+  let activeSessionKey: string | null = null
+
+  // Per-session fingerprint -> index cache eliminates O(N) re-hashing on every `registerLiveBlock` (`U03`).
+  const fingerprintIndexBySession = new Map<string, Map<string, number>>()
+  // LRU insertion order of tracked session keys (oldest first).
+  const trackedSessionOrder = new Set<string>()
 
   let snapshot: ArtifactStoreSnapshot = {
     revision,
@@ -919,6 +971,59 @@ export function createArtifactStore(): ArtifactStore {
     }
   }
 
+  const deleteSessionKeyInternal = (key: string): boolean => {
+    const prefix = `${key}::`
+    let changed = false
+    trackedSessionOrder.delete(key)
+    fingerprintIndexBySession.delete(key)
+    if (Object.prototype.hasOwnProperty.call(liveBySession, key)) {
+      const nextLive = { ...liveBySession }
+      delete nextLive[key]
+      liveBySession = nextLive
+      changed = true
+    }
+    if (Object.prototype.hasOwnProperty.call(selectionBySession, key)) {
+      const nextSel = { ...selectionBySession }
+      delete nextSel[key]
+      selectionBySession = nextSel
+      changed = true
+    }
+    const remainingExternal: Record<string, boolean> = {}
+    let removedExternal = false
+    for (const [k, v] of Object.entries(allowExternalByKey)) {
+      if (k.startsWith(prefix)) {
+        removedExternal = true
+      } else {
+        remainingExternal[k] = v
+      }
+    }
+    if (removedExternal) {
+      allowExternalByKey = remainingExternal
+      changed = true
+    }
+    return changed
+  }
+
+  const touchSessionAndEvict = (key: string): void => {
+    trackedSessionOrder.delete(key)
+    trackedSessionOrder.add(key)
+
+    let inactiveCount = 0
+    for (const candidate of trackedSessionOrder) {
+      if (candidate !== activeSessionKey) {
+        inactiveCount += 1
+      }
+    }
+    if (inactiveCount <= maxInactiveSessions) return
+
+    for (const candidate of [...trackedSessionOrder]) {
+      if (inactiveCount <= maxInactiveSessions) break
+      if (candidate === activeSessionKey || candidate === key) continue
+      deleteSessionKeyInternal(candidate)
+      inactiveCount -= 1
+    }
+  }
+
   return {
     getSnapshot: () => snapshot,
     subscribe(listener: () => void): () => void {
@@ -927,14 +1032,32 @@ export function createArtifactStore(): ArtifactStore {
         listeners.delete(listener)
       }
     },
+    setActiveSession(sessionId: string | null | undefined): void {
+      activeSessionKey =
+        typeof sessionId === 'string' && sessionId.trim().length > 0
+          ? normalizeArtifactSessionKey(sessionId)
+          : null
+      if (activeSessionKey && trackedSessionOrder.has(activeSessionKey)) {
+        trackedSessionOrder.delete(activeSessionKey)
+        trackedSessionOrder.add(activeSessionKey)
+      }
+    },
     registerLiveBlock(sessionId: string, block: ArtifactLiveBlockRegistration): string {
       const key = normalizeArtifactSessionKey(sessionId)
       const fp = buildArtifactFingerprint(block.kind, block.lang, block.code, block.meta)
       const existing = liveBySession[key] ?? []
-      const existingIdx = existing.findIndex(
-        (item) => buildArtifactFingerprint(item.kind, item.lang, item.code, item.meta) === fp,
-      )
-      if (existingIdx !== -1) {
+      let fpIndex = fingerprintIndexBySession.get(key)
+      if (!fpIndex) {
+        fpIndex = new Map<string, number>()
+        for (let i = 0; i < existing.length; i += 1) {
+          const item = existing[i]!
+          fpIndex.set(buildArtifactFingerprint(item.kind, item.lang, item.code, item.meta), i)
+        }
+        fingerprintIndexBySession.set(key, fpIndex)
+      }
+      const existingIdx = fpIndex.get(fp)
+      if (existingIdx !== undefined) {
+        touchSessionAndEvict(key)
         const prevItem = existing[existingIdx]!
         if (prevItem.origin === block.origin || block.origin !== 'document') {
           return fp
@@ -945,10 +1068,13 @@ export function createArtifactStore(): ArtifactStore {
         emit()
         return fp
       }
+      const nextList = [...existing, block]
+      fpIndex.set(fp, nextList.length - 1)
       liveBySession = {
         ...liveBySession,
-        [key]: [...existing, block],
+        [key]: nextList,
       }
+      touchSessionAndEvict(key)
       emit()
       return fp
     },
@@ -961,18 +1087,21 @@ export function createArtifactStore(): ArtifactStore {
         prev.fingerprint === selection.fingerprint &&
         prev.groupKey === selection.groupKey
       ) {
+        touchSessionAndEvict(key)
         return
       }
       selectionBySession = {
         ...selectionBySession,
         [key]: selection,
       }
+      touchSessionAndEvict(key)
       emit()
     },
     getAllowExternal(sessionId: string, artifactId: string): boolean {
       return allowExternalByKey[makeArtifactExternalKey(sessionId, artifactId)] === true
     },
     setAllowExternal(sessionId: string, artifactId: string, allow: boolean): void {
+      const key = normalizeArtifactSessionKey(sessionId)
       const compositeKey = makeArtifactExternalKey(sessionId, artifactId)
       const normalized = Boolean(allow)
       if ((allowExternalByKey[compositeKey] === true) === normalized) return
@@ -985,37 +1114,16 @@ export function createArtifactStore(): ArtifactStore {
           ...allowExternalByKey,
           [compositeKey]: true,
         }
+        touchSessionAndEvict(key)
       }
       emit()
     },
     clearSession(sessionId: string): void {
-      const key = normalizeArtifactSessionKey(sessionId)
-      const prefix = `${key}::`
       let changed = false
-      if (Object.prototype.hasOwnProperty.call(liveBySession, key)) {
-        const nextLive = { ...liveBySession }
-        delete nextLive[key]
-        liveBySession = nextLive
-        changed = true
-      }
-      if (Object.prototype.hasOwnProperty.call(selectionBySession, key)) {
-        const nextSel = { ...selectionBySession }
-        delete nextSel[key]
-        selectionBySession = nextSel
-        changed = true
-      }
-      const remainingExternal: Record<string, boolean> = {}
-      let removedExternal = false
-      for (const [k, v] of Object.entries(allowExternalByKey)) {
-        if (k.startsWith(prefix)) {
-          removedExternal = true
-        } else {
-          remainingExternal[k] = v
+      for (const candidateKey of expandSessionCleanupKeys(sessionId)) {
+        if (deleteSessionKeyInternal(candidateKey)) {
+          changed = true
         }
-      }
-      if (removedExternal) {
-        allowExternalByKey = remainingExternal
-        changed = true
       }
       if (changed) emit()
     },
@@ -1023,6 +1131,9 @@ export function createArtifactStore(): ArtifactStore {
       liveBySession = {}
       selectionBySession = {}
       allowExternalByKey = {}
+      fingerprintIndexBySession.clear()
+      trackedSessionOrder.clear()
+      activeSessionKey = null
       emit()
     },
   }

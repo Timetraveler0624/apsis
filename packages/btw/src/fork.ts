@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import {
   installModelSelection,
   type Agent,
@@ -182,6 +182,7 @@ export interface ForkParentSnapshot {
   readonly liveSession?: Session
   readonly header?: SessionHeader
   readonly events: readonly SessionEvent[]
+  readonly inheritedEventCount?: number
   /**
    * Cold observations only (or read-only data views): number of parent events
    * durably stored before any in-memory interrupted-turn closers. Caps
@@ -769,6 +770,19 @@ function getService<T>(ctx: Context, name: string): T | undefined {
   return (ctx as unknown as { get?(key: string): T | undefined }).get?.(name)
 }
 
+/**
+ * Resolve the stable root Cordis context when available so promotable `/btw` sessions bind
+ * their DSH `AgentLoop` lifecycle to the host root fiber instead of `@apsis-ai/btw`'s ephemeral
+ * plugin fiber (preventing hot-unload of `btw` from terminating promoted formal sessions).
+ */
+export function resolveStableHostContext(ctx: Context): Context {
+  const rootCtx = (ctx as unknown as { [Context.root]?: Context })[Context.root]
+  if (rootCtx && rootCtx !== ctx && getService<Context['agents']>(rootCtx, 'agents')) {
+    return rootCtx
+  }
+  return ctx
+}
+
 function lookupLiveSessionAndAgent(
   ctx: Context,
   rawSessionId: string,
@@ -816,6 +830,7 @@ export async function snapshotParentForBtw(
       liveSession: live.session,
       header: live.session.header,
       events,
+      inheritedEventCount: Number(live.session.inheritedEventCount ?? 0),
       ...(livePersistedCount !== undefined
         ? { persistedEventCount: Number(livePersistedCount) }
         : {}),
@@ -828,6 +843,7 @@ export async function snapshotParentForBtw(
     ): Promise<{
       readonly header: SessionHeader
       readonly events: readonly SessionEvent[]
+      readonly inheritedEventCount?: number
       readonly persistedEventCount?: SessionLogOffset
       readonly data?: { readonly persistedEventCount?: SessionLogOffset }
       [Symbol.dispose]?: () => void
@@ -848,6 +864,9 @@ export async function snapshotParentForBtw(
             parentSessionId: String(obs.header?.id ?? candidate),
             header: obs.header,
             events: [...obs.events],
+            ...(typeof obs.inheritedEventCount === 'number'
+              ? { inheritedEventCount: obs.inheritedEventCount }
+              : {}),
             ...(persistedCount !== undefined
               ? { persistedEventCount: Number(persistedCount) }
               : {}),
@@ -932,7 +951,10 @@ async function resolvePresetAndSetup(
   ctx: Context,
   parent: ForkParentSnapshot,
 ): Promise<{ readonly agentPreset?: string; readonly setup: AgentSetup }> {
-  const presets = getService<AgentPresetRegistry>(ctx, 'agentPresets')
+  const stableCtx = resolveStableHostContext(ctx)
+  const presets =
+    getService<AgentPresetRegistry>(stableCtx, 'agentPresets') ??
+    getService<AgentPresetRegistry>(ctx, 'agentPresets')
   let presetId =
     (parent.liveAgent && presets?.composedPreset?.(parent.liveAgent.ctx)) ??
     (parent.liveSession && presets?.presetForSession?.(parent.liveSession)) ??
@@ -985,7 +1007,8 @@ export async function createBtwForkSession(
     readonly childSessionId?: string
   },
 ): Promise<CreatedBtwForkResult> {
-  const agentsSvc = getService<Context['agents']>(ctx, 'agents')
+  const stableCtx = resolveStableHostContext(ctx)
+  const agentsSvc = getService<Context['agents']>(stableCtx, 'agents')
   if (!agentsSvc || typeof agentsSvc.create !== 'function') {
     throw new BtwError(
       503,
@@ -1019,6 +1042,14 @@ export async function createBtwForkSession(
       400,
       'APSIS_BTW_INVALID_PARENT',
       'Cannot start a /btw side question from a shared group chat session.',
+    )
+  }
+  const parentBtwRecords = extractBtwRecordsFromEvents(parent.events, parent.inheritedEventCount)
+  if (parentBtwRecords.meta && !parentBtwRecords.promoted) {
+    throw new BtwError(
+      400,
+      'APSIS_BTW_INVALID_PARENT',
+      'Cannot start a /btw side question from an unpromoted /btw branch. Promote it first.',
     )
   }
 

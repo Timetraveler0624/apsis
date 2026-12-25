@@ -335,13 +335,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .hoverHint {
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-snug);
-    color: var(--apsis-text-faint);
-    padding: 0 var(--apsis-space-2);
-  }
-
   .compactBtn {
     appearance: none;
     border: 0;

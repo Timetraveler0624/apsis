@@ -171,7 +171,7 @@ async function bootMemoryHttpHost(options: {
       externalIndexRootDir: join(root, 'cache', 'memory-index'),
       externalModelsCacheDir: join(root, 'cache', 'models'),
       externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       enabled: { get: () => enabledRef.value } as never,
       autoDreamOnIdle: { get: () => autoDreamRef.value } as never,
       sharePublicFacts: { get: () => shareRef.value } as never,
@@ -269,8 +269,8 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
     })
     mkdirSync(join(root, 'memory'), { recursive: true })
-    upsertSessionLineageEntry(topology.sessionLineageFile, 'cold-sess-clair', {
-      agentId: 'clair',
+    upsertSessionLineageEntry(topology.sessionLineageFile, 'cold-sess-celia', {
+      agentId: 'celia',
       mode: 'readonly',
       modeReason: 'user',
     })
@@ -290,8 +290,8 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(snap1.enabled).toBe(false)
       expect(snap1.autoDreamOnIdle).toBe(false)
       expect(snap1.firstEnabledAt).toBeNull()
-      expect(snap1.sessionAgents['cold-sess-clair']).toBe('clair')
-      expect(snap1.sessionModes['cold-sess-clair']).toBe('readonly')
+      expect(snap1.sessionAgents['cold-sess-celia']).toBe('celia')
+      expect(snap1.sessionModes['cold-sess-celia']).toBe('readonly')
 
       // Disabled governance: add_quick_note, remember_item -> 409; removed reverse-approval actions -> 400 unknown action
       const qnDisabled = await host.postAction({ action: 'add_quick_note', text: 'should block' })
@@ -353,7 +353,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
         () => host.ctx.apsisMemory.getSnapshot(),
         () => undefined,
         async () => {
-          throw new CasConflictError('agents/liora/items/facts_and_prefs.md', 'sha-a', 'sha-b')
+          throw new CasConflictError('agents/lyra/items/facts_and_prefs.md', 'sha-a', 'sha-b')
         },
       )
       const srv = createServer((req, res) => {
@@ -395,7 +395,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // A. remember_item for agent category with pinned: true and secret scrubbing
       const rem1 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'facts_and_prefs',
         text: '每天早晨说早安并冲一杯焙火乌龙茶，顺便清理旧密钥 sk-proj-1234567890abcdefghij',
         pinned: true,
@@ -403,13 +403,13 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(rem1.status).toBe(200)
       expect(rem1.body.result?.saved).toBe(true)
       expect(rem1.body.result?.redactedSecrets).toBe(1)
-      expect(rem1.body.result?.fileRelPath).toBe('agents/liora/items/facts_and_prefs.md')
+      expect(rem1.body.result?.fileRelPath).toBe('agents/lyra/items/facts_and_prefs.md')
       const item1Id = rem1.body.result!.itemId!
 
       // Remember a second item and supersede it to create an invalidated item
       const remOld = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'experiences',
         text: '旧主机使用的是 RTX 3080 显卡进行本地推理',
       })
@@ -418,7 +418,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const remNew = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'experiences',
         text: '当前主力机已升级为 RTX 4090 显卡进行本地推理',
         supersedesItemId: oldId,
@@ -429,7 +429,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Remember a shared fact (`shared_facts`)
       const remShared = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'shared_facts',
         text: 'Apsis 仓库采用 MIT 协议与 pnpm monorepo 管理',
         pinned: true,
@@ -443,7 +443,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // B. list_memory_items: pagination, filtering, pinned metadata, shared scope, invalidated, archived
       const listAgentPage1 = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'agent',
         limit: 1,
         offset: 0,
@@ -462,7 +462,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const listWithInvalid = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
         includeInvalidated: true,
       })
       expect(listWithInvalid.body.result?.total).toBe(3)
@@ -472,7 +472,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const listShared = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'shared',
       })
       expect(listShared.body.result?.total).toBe(1)
@@ -494,7 +494,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Archive expired invalidated item & verify includeArchived
       const futureDate = '2099-01-01'
       const archRes = archiveExpiredInvalidatedItemsSync({
-        agentId: 'liora',
+        agentId: 'lyra',
         topology: host.ctx.apsisMemory.topology,
         cas: host.ctx.apsisMemory.cas,
         todayDate: futureDate,
@@ -504,17 +504,17 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const listArchived = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
         includeArchived: true,
       })
       const archivedHit = listArchived.body.result?.items.find(i => i.itemId === oldId)
       expect(archivedHit?.archived).toBe(true)
-      expect(archivedHit?.fileRelPath).toBe('agents/liora/items/archive/experiences.md')
+      expect(archivedHit?.fileRelPath).toBe('agents/lyra/items/archive/experiences.md')
 
       // C. search_memory: greeting short-circuit vs bypassGreetingShortCircuit: true + includeInvalidated
       const greetingBlocked = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '早安',
         bypassGreetingShortCircuit: false,
       })
@@ -524,7 +524,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       // Normal recall path stays strictly short-circuited
       const normalRecall = await host.ctx.apsisMemory.searchMemory({
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '早安',
       })
       expect(normalRecall.shortCircuitedGreeting).toBe(true)
@@ -533,7 +533,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Interactive search with bypassGreetingShortCircuit: true finds "早安" AND single term "茶" AND shared facts
       const greetingInteractive = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '早安',
         bypassGreetingShortCircuit: true,
       })
@@ -541,13 +541,13 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(greetingInteractive.body.result?.shortCircuitedGreeting).toBe(false)
       const hit1 = greetingInteractive.body.result?.hits.find(h => h.itemId === item1Id)
       expect(hit1).toBeDefined()
-      expect(hit1?.fileRelPath).toBe('agents/liora/items/facts_and_prefs.md')
+      expect(hit1?.fileRelPath).toBe('agents/lyra/items/facts_and_prefs.md')
       expect(hit1?.pinned).toBe(true)
       expect(hit1?.scope).toBe('agent')
 
       const singleCharSearch = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '茶',
         bypassGreetingShortCircuit: true,
       })
@@ -556,13 +556,13 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Create another superseded item (kept unarchived) to test includeInvalidated search
       const remV1 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'facts_and_prefs',
         text: '以前习惯使用 Sublimetext 编辑器写脚本',
       })
       const remV2 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'facts_and_prefs',
         text: '现在主力使用 Antigravity 编辑器写脚本',
         supersedesItemId: remV1.body.result!.itemId!,
@@ -571,7 +571,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const searchActiveOnly = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: 'Sublimetext',
         bypassGreetingShortCircuit: true,
         includeInvalidated: false,
@@ -580,7 +580,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const searchWithInvalidated = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: 'Sublimetext',
         bypassGreetingShortCircuit: true,
         includeInvalidated: true,
@@ -592,7 +592,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // D. update_memory_item: happy path, pinned toggle, secret scrubbing, CAS 409, empty/too-long 400, tombstone 409, disabled 409
       const beforeEditList = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'facts_and_prefs',
       })
       const targetBefore = beforeEditList.body.result!.items.find(i => i.itemId === item1Id)!
@@ -600,7 +600,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const editOk = await host.postAction<UpdateMemoryItemResult>({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'agent',
         itemId: item1Id,
         text: '每天早晨喝手冲乌龙茶并避开泄露 ghp_1234567890abcdefghij123456',
@@ -619,18 +619,18 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       // Verify CORE.md was refreshed cleanly
       const coreContent = host.ctx.apsisMemory.cas.read(
-        host.ctx.apsisMemory.topology.forAgent('liora').coreFile,
+        host.ctx.apsisMemory.topology.forAgent('lyra').coreFile,
       ).content
       expect(coreContent).toContain('每天早晨喝手冲乌龙茶')
 
       // CAS conflict on stale expectedFileMtimeMs -> 409 APSIS_MEMORY_CAS_CONFLICT
-      const factsAbs = host.ctx.apsisMemory.topology.forAgent('liora').itemFiles.facts_and_prefs
+      const factsAbs = host.ctx.apsisMemory.topology.forAgent('lyra').itemFiles.facts_and_prefs
       const bumpedTime = new Date(Date.now() + 10_000)
       utimesSync(factsAbs, bumpedTime, bumpedTime)
 
       const editCasFail = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: item1Id,
         text: '会被 CAS 拒绝的过期编辑',
         expectedFileMtimeMs: editOk.body.result!.item.fileMtimeMs,
@@ -641,7 +641,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Empty & too-long text -> 400
       const editEmpty = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: item1Id,
         text: '   ',
       })
@@ -649,7 +649,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const editTooLong = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: item1Id,
         text: '字'.repeat(501),
       })
@@ -658,7 +658,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Update shared_facts item in place
       const editShared = await host.postAction<UpdateMemoryItemResult>({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'shared',
         itemId: sharedId,
         text: 'Apsis 仓库采用 MIT 协议与 pnpm workspace 管理',
@@ -671,12 +671,12 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Forget an item to create a tombstone, then verify editing into tombstoned text is blocked with 409
       const remForget = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '极其私密的遗忘测试暗语青柠薄荷苏打水',
       })
       const forgetRes = await host.postAction({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: remForget.body.result!.itemId!,
         reason: '测试遗忘墓碑',
       })
@@ -684,7 +684,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const editTombstone = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: item1Id,
         text: '极其私密的遗忘测试暗语青柠薄荷苏打水',
       })
@@ -695,7 +695,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       enabledRef.value = false
       const editDisabled = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: item1Id,
         text: '关闭态不可编辑',
       })
@@ -715,41 +715,41 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
     try {
       const mem = host.ctx.apsisMemory
-      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
-      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const lyraPaths = mem.topology.ensureAgentScaffold('lyra')
+      const celiaPaths = mem.topology.ensureAgentScaffold('celia')
 
-      writeFileSync(join(lioraPaths.journalDir, '2026-12-01.md'), '# 2026-12-01\n\n雨夜手记。\n', 'utf8')
-      writeFileSync(join(lioraPaths.agentDir, 'CORE (1).md'), '# Conflict Copy\n', 'utf8')
-      writeFileSync(join(clairPaths.coreFile), '# Clair Secret Core\n', 'utf8')
+      writeFileSync(join(lyraPaths.journalDir, '2026-12-01.md'), '# 2026-12-01\n\n雨夜手记。\n', 'utf8')
+      writeFileSync(join(lyraPaths.agentDir, 'CORE (1).md'), '# Conflict Copy\n', 'utf8')
+      writeFileSync(join(celiaPaths.coreFile), '# Celia Secret Core\n', 'utf8')
       writeFileSync(join(root, 'outside-secret.md'), 'TOP_SECRET_OUTSIDE', 'utf8')
 
       // Create oversized (>128 KiB) Chinese UTF-8 journal file to verify safe UTF-8 truncation
       const hugeLine = '这是一段用于测试一百二十八字节上限安全截断的中文日志文本。\n'
       const hugeBody = hugeLine.repeat(2600)
-      writeFileSync(join(lioraPaths.journalDir, '2026-12-02.md'), hugeBody, 'utf8')
+      writeFileSync(join(lyraPaths.journalDir, '2026-12-02.md'), hugeBody, 'utf8')
 
       const listRes = await host.postAction<ListMemoryFilesResult>({
         action: 'list_memory_files',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(listRes.status).toBe(200)
       const relPaths = listRes.body.result!.files.map(f => f.relPath)
-      expect(relPaths).toContain('agents/liora/CORE.md')
-      expect(relPaths).toContain('agents/liora/HANDOFF.md')
-      expect(relPaths).toContain('agents/liora/cognition/self.md')
-      expect(relPaths).toContain('agents/liora/journal/2026-12-01.md')
-      expect(relPaths).toContain('agents/liora/.forgotten.jsonl')
+      expect(relPaths).toContain('agents/lyra/CORE.md')
+      expect(relPaths).toContain('agents/lyra/HANDOFF.md')
+      expect(relPaths).toContain('agents/lyra/cognition/self.md')
+      expect(relPaths).toContain('agents/lyra/journal/2026-12-01.md')
+      expect(relPaths).toContain('agents/lyra/.forgotten.jsonl')
       expect(relPaths).toContain('shared/facts.md')
       expect(relPaths).toContain('shared/.forgotten.jsonl')
-      expect(relPaths).toContain('agents/liora/CORE (1).md')
+      expect(relPaths).toContain('agents/lyra/CORE (1).md')
       // Never leak host absolute paths or `.snapshots`
       expect(relPaths.every(p => !p.includes(root) && !p.includes('.snapshots'))).toBe(true)
 
       // Read allowlisted files (both canonical root-relative and shorthand)
       const readJournal = await host.postAction<MemoryFileReadResult>({
         action: 'read_memory_file',
-        agentId: 'liora',
-        relPath: 'agents/liora/journal/2026-12-01.md',
+        agentId: 'lyra',
+        relPath: 'agents/lyra/journal/2026-12-01.md',
       })
       expect(readJournal.status).toBe(200)
       expect(readJournal.body.result?.content).toContain('雨夜手记')
@@ -757,16 +757,16 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const readShorthand = await host.postAction<MemoryFileReadResult>({
         action: 'read_memory_file',
-        agentId: 'liora',
+        agentId: 'lyra',
         relPath: 'CORE.md',
       })
       expect(readShorthand.status).toBe(200)
-      expect(readShorthand.body.result?.relPath).toBe('agents/liora/CORE.md')
+      expect(readShorthand.body.result?.relPath).toBe('agents/lyra/CORE.md')
 
       const readConflict = await host.postAction<MemoryFileReadResult>({
         action: 'read_memory_file',
-        agentId: 'liora',
-        relPath: 'agents/liora/CORE (1).md',
+        agentId: 'lyra',
+        relPath: 'agents/lyra/CORE (1).md',
       })
       expect(readConflict.status).toBe(200)
       expect(readConflict.body.result?.content).toContain('Conflict Copy')
@@ -774,8 +774,8 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Bounded 128 KiB UTF-8 safe truncation (no broken trailing UTF-8 U+FFFD!)
       const readHuge = await host.postAction<MemoryFileReadResult>({
         action: 'read_memory_file',
-        agentId: 'liora',
-        relPath: 'agents/liora/journal/2026-12-02.md',
+        agentId: 'lyra',
+        relPath: 'agents/lyra/journal/2026-12-02.md',
       })
       expect(readHuge.status).toBe(200)
       expect(readHuge.body.result?.truncated).toBe(true)
@@ -786,21 +786,21 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Reject path traversal, absolute paths, Windows drive prefixes, `.snapshots`, governance internals, and cross-agent paths
       const badPaths = [
         '../outside-secret.md',
-        'agents/liora/../../outside-secret.md',
+        'agents/lyra/../../outside-secret.md',
         '..\\outside-secret.md',
         '/etc/passwd',
         'C:\\Windows\\win.ini',
         'C:CORE.md',
-        'agents/liora/.snapshots/dreaming_state.json',
+        'agents/lyra/.snapshots/dreaming_state.json',
         '.snapshots/baseline/CORE.md',
         '.governance-meta.json',
         '.session-lineage.json',
-        'agents/clair/CORE.md',
+        'agents/celia/CORE.md',
       ]
       for (const badPath of badPaths) {
         const res = await host.postAction({
           action: 'read_memory_file',
-          agentId: 'liora',
+          agentId: 'lyra',
           relPath: badPath,
         })
         expect(res.status, `expected 403/400 for "${badPath}"`).toBeGreaterThanOrEqual(400)
@@ -808,7 +808,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       }
 
       // Symlink escape guard (skip gracefully only if OS blocks symlink creation without privileges)
-      const symlinkPath = join(lioraPaths.journalDir, 'escape-link.md')
+      const symlinkPath = join(lyraPaths.journalDir, 'escape-link.md')
       let symlinkCreated = false
       try {
         symlinkSync(join(root, 'outside-secret.md'), symlinkPath)
@@ -819,8 +819,8 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       if (symlinkCreated) {
         const symRes = await host.postAction({
           action: 'read_memory_file',
-          agentId: 'liora',
-          relPath: 'agents/liora/journal/escape-link.md',
+          agentId: 'lyra',
+          relPath: 'agents/lyra/journal/escape-link.md',
         })
         expect(symRes.status).toBe(403)
         expect(symRes.body.code).toBe('APSIS_MEMORY_PERMISSION_DENIED')
@@ -845,29 +845,29 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // A. Tombstones (agent + shared, newest first)
       const a1 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '测试墓碑记录第一条柠檬茶',
       })
       const a2 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '测试墓碑记录第二条桂花拿铁',
       })
       const s1 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'shared_facts',
         text: '测试共享墓碑记录旧服务器端口 8080',
       })
 
-      await host.postAction({ action: 'forget_item', agentId: 'liora', itemId: a1.body.result!.itemId!, reason: 'r1' })
+      await host.postAction({ action: 'forget_item', agentId: 'lyra', itemId: a1.body.result!.itemId!, reason: 'r1' })
       await sleep(15)
-      await host.postAction({ action: 'forget_item', agentId: 'liora', itemId: a2.body.result!.itemId!, reason: 'r2' })
-      await host.postAction({ action: 'forget_item', agentId: 'liora', itemId: s1.body.result!.itemId!, reason: 'rs1' })
+      await host.postAction({ action: 'forget_item', agentId: 'lyra', itemId: a2.body.result!.itemId!, reason: 'r2' })
+      await host.postAction({ action: 'forget_item', agentId: 'lyra', itemId: s1.body.result!.itemId!, reason: 'rs1' })
 
       const agentTombs = await host.postAction<ListTombstonesResult>({
         action: 'list_tombstones',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'agent',
         limit: 1,
       })
@@ -879,7 +879,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const sharedTombs = await host.postAction<ListTombstonesResult>({
         action: 'list_tombstones',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'shared',
       })
       expect(sharedTombs.status).toBe(200)
@@ -888,11 +888,11 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(sharedTombs.body.result?.entries[0]?.scope).toBe('shared')
 
       // B. Growth proposals (`agent_to_user`): list (all/pending) -> review accept -> list_persona_versions
-      const lioraPaths = host.ctx.apsisMemory.topology.ensureAgentScaffold('liora')
+      const lyraPaths = host.ctx.apsisMemory.topology.ensureAgentScaffold('lyra')
       const proposalId = 'gp_agent01'
       const nowIso = new Date().toISOString()
       host.ctx.apsisMemory.cas.write(
-        lioraPaths.growthProposalsFile,
+        lyraPaths.growthProposalsFile,
         serializeGrowthProposalRecords([
           {
             id: proposalId,
@@ -913,7 +913,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const pendingList = await host.postAction<GrowthProposalSummary[]>({
         action: 'list_growth_proposals',
-        agentId: 'liora',
+        agentId: 'lyra',
         status: 'pending',
       })
       expect(pendingList.status).toBe(200)
@@ -922,7 +922,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const acceptRes = await host.postAction<{ proposal: GrowthProposalSummary; applied: boolean }>({
         action: 'review_growth_proposal',
-        agentId: 'liora',
+        agentId: 'lyra',
         proposalId,
         decision: 'accept',
       })
@@ -931,13 +931,13 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const acceptedList = await host.postAction<GrowthProposalSummary[]>({
         action: 'list_growth_proposals',
-        agentId: 'liora',
+        agentId: 'lyra',
         status: 'accepted',
       })
       expect(acceptedList.body.result).toHaveLength(1)
       const rejectedList = await host.postAction<GrowthProposalSummary[]>({
         action: 'list_growth_proposals',
-        agentId: 'liora',
+        agentId: 'lyra',
         status: 'rejected',
       })
       expect(rejectedList.body.result).toHaveLength(0)
@@ -945,12 +945,12 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Also verify `forget_item` forwards `expectedText` through sse-bridge and rejects mismatches with 409
       const guardItem = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '当前最新版偏好：热美式不加糖',
       })
       const mismatchForget = await host.postAction({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: guardItem.body.result!.itemId!,
         expectedText: '过时旧文本：冰拿铁',
       })
@@ -959,7 +959,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const versionsRes = await host.postAction<PersonaVersionBackupSummary[]>({
         action: 'list_persona_versions',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(versionsRes.status).toBe(200)
       expect(versionsRes.body.result).toHaveLength(1)
@@ -1048,7 +1048,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Page 1 (limit=2)
       const p1 = await host.postAction<HistoricalSessionsPreview>({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         limit: 2,
       })
       expect(p1.status).toBe(200)
@@ -1074,7 +1074,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Page 2 (keyset cursor from Page 1, limit=2)
       const p2 = await host.postAction<HistoricalSessionsPreview>({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         cursor: r1.nextCursor!,
         limit: 2,
       })
@@ -1087,7 +1087,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Page 3 (keyset cursor from Page 2, limit=2)
       const p3 = await host.postAction<HistoricalSessionsPreview>({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         cursor: p2.body.result!.nextCursor!,
         limit: 2,
       })
@@ -1099,13 +1099,13 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       // Invalid cursor (including legacy numeric offset) -> 400
       const badCursor = await host.postAction({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         cursor: 'not-a-valid-cursor',
       })
       expect(badCursor.status).toBe(400)
       const legacyNumericCursor = await host.postAction({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         cursor: '2',
       })
       expect(legacyNumericCursor.status).toBe(400)
@@ -1129,7 +1129,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
             enabled: true,
             autoDreamOnIdle: true,
             firstEnabledAt: 1700000000000,
-            defaultAgentId: 'liora',
+            defaultAgentId: 'lyra',
             memoryRootDir: '/mem',
             externalIndexDir: '/idx',
             sharePublicFacts: true,
@@ -1175,15 +1175,15 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
       const client = ctx.apsisMemoryClient
       // Read-only convenience methods must NOT trigger redundant `/snapshot` refresh
-      await client.listMemoryItems({ agentId: 'liora', limit: 20, offset: 0 })
+      await client.listMemoryItems({ agentId: 'lyra', limit: 20, offset: 0 })
       await client.searchMemory({ query: '乌龙茶', bypassGreetingShortCircuit: true })
-      await client.listMemoryFiles('liora')
-      await client.readMemoryFile('agents/liora/CORE.md', 'liora')
-      await client.listTombstones({ agentId: 'liora', scope: 'agent', limit: 50 })
-      await client.listGrowthProposals({ agentId: 'liora', status: 'pending' })
-      await client.listPersonaVersions('liora')
-      await client.readDiagnosticTraces({ agentId: 'liora', kind: 'recall', limit: 30 })
-      await client.previewHistoricalSessions({ agentId: 'liora', cursor: '0', limit: 10 })
+      await client.listMemoryFiles('lyra')
+      await client.readMemoryFile('agents/lyra/CORE.md', 'lyra')
+      await client.listTombstones({ agentId: 'lyra', scope: 'agent', limit: 50 })
+      await client.listGrowthProposals({ agentId: 'lyra', status: 'pending' })
+      await client.listPersonaVersions('lyra')
+      await client.readDiagnosticTraces({ agentId: 'lyra', kind: 'recall', limit: 30 })
+      await client.previewHistoricalSessions({ agentId: 'lyra', cursor: '0', limit: 10 })
 
       expect(fetchCalls.filter(c => c.url.endsWith('/snapshot'))).toHaveLength(0)
       expect(fetchCalls.map(c => c.body?.action)).toEqual([
@@ -1208,7 +1208,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
         expectedFileMtimeMs: 123,
         expectedFileSha256: 'abc123',
       })
-      await client.forgetItem('m_2', { agentId: 'liora', scope: 'shared', reason: 'cleanup' })
+      await client.forgetItem('m_2', { agentId: 'lyra', scope: 'shared', reason: 'cleanup' })
       await client.clearLastError()
 
       const actionCalls = fetchCalls.filter(c => c.url.endsWith('/actions'))

@@ -96,17 +96,17 @@
     gap: var(--apsis-space-2);
     padding: var(--apsis-space-3);
     border-radius: var(--apsis-radius-lg);
-    background: var(--apsis-surface-2);
+    background: var(--apsis-glass-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
     box-shadow: var(--apsis-card-ring), var(--apsis-shadow-float);
     color: var(--apsis-text);
     font-family: var(--apsis-font-sans);
   }
 
-  @supports (backdrop-filter: blur(1px)) {
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
     .editorCard {
-      background: var(--apsis-glass-fill);
-      -webkit-backdrop-filter: var(--apsis-glass-filter);
-      backdrop-filter: var(--apsis-glass-filter);
+      background: var(--apsis-surface-2);
     }
   }
 

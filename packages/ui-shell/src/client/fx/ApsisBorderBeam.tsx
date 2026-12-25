@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react'
 import { BorderBeam } from 'border-beam'
+import { useEffectiveMotionLevel } from '../motion/index.js'
 import styles from './ApsisBorderBeam.module.css'
 import { usePrefersReducedMotion } from './reduced-motion.js'
 import { APSIS_BORDER_BEAM_DEFAULTS } from './stage.js'
@@ -40,7 +41,9 @@ export function ApsisBorderBeam({
   className,
   children,
 }: ApsisBorderBeamProps) {
-  const reducedMotion = usePrefersReducedMotion(reducedMotionOverride)
+  const prefersReduced = usePrefersReducedMotion(reducedMotionOverride)
+  const motionLevel = useEffectiveMotionLevel()
+  const reducedMotion = reducedMotionOverride ?? (prefersReduced || motionLevel === 'off')
   const coreBlurPx = Math.max(6, Math.round(spreadPx * 0.28))
   const bloomBlurPx = Math.max(16, Math.round(spreadPx * 0.92))
   const slowDurationSec = Number((durationSec * 1.333).toFixed(2))

@@ -5,15 +5,28 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./ipc-worker": "./src/ipc-worker.ts",
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./cli": {
+      "types": "./lib/cli.d.ts",
+      "default": "./lib/cli.js"
+    },
+    "./ipc-worker": {
+      "types": "./lib/ipc-worker.d.ts",
+      "default": "./lib/ipc-worker.js"
+    },
     "./package.json": "./package.json"
   },
   "scripts": {
+    "build": "tsc",
     "dev": "tsx src/cli.ts --mode dev",
     "dev:clean": "tsx src/cli.ts --mode clean",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit",
     "test": "vitest run"
   },
   "dependencies": {

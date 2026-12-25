@@ -41,6 +41,7 @@ import {
   hasBlockedPasswordEvalPattern,
   isSensitiveCredentialDescriptor,
   resolveConfinedWorkspaceFile,
+  sanitizeCdpErrorMessage,
   validateCustomCdpUrl,
   validateInterceptedRequestUrl,
   validateNavigationUrl,
@@ -89,10 +90,17 @@ type StreamEvent =
   | { readonly type: 'frame'; readonly data: BrowserFrameEvent }
 
 interface HandoffBaseline {
+  readonly ownerSessionKey: string | null
   readonly targetId: string | null
   readonly url: string
   readonly title: string
   readonly tabUrls: readonly string[]
+}
+
+interface PendingHandoffDeltaEntry {
+  readonly sessionKey: string
+  readonly targetId: string
+  readonly summary: string
 }
 
 const MAX_RETAINED_SCREENSHOTS = 20
@@ -453,7 +461,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
   private pauseReason: string | null = null
   private handoffBaseline: HandoffBaseline | null = null
   private readonly sessionTargets = new Map<string, string>()
-  private readonly pendingHandoffDeltaByTarget = new Map<string, string>()
+  private readonly pendingHandoffDeltaByOwner = new Map<string, PendingHandoffDeltaEntry>()
   private lastError: string | null = null
   private lastActivityAt: number | null = null
   private idleExpiresAt: number | null = null
@@ -464,13 +472,17 @@ export class ApsisBrowserManager implements BrowserServiceApi {
   private cdpFrameUnsub: (() => void) | null = null
   private cdpEventUnsub: (() => void) | null = null
   private launchGeneration = 0
+  private enableGeneration = 0
+  private lastEnabledForGen: boolean
   private launchAbortController: AbortController | null = null
+  private readonly disposeAbortController = new AbortController()
   private disposed = false
 
   private readonly streamListeners = new Set<(event: StreamEvent) => void>()
   private readonly enabledListeners = new Set<(enabled: boolean) => void>()
   private lastKnownEnabled: boolean
   private queueTail: Promise<void> = Promise.resolve()
+  private cleanupGate: Promise<void> = Promise.resolve()
 
   constructor(options: ApsisBrowserManagerOptions) {
     this.profileDir = resolveBrowserProfileDir(options.dshHomeDir)
@@ -480,7 +492,9 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     this.getBlockedLocalPorts = options.getBlockedLocalPorts ?? (() => [])
     this.onStateChange = options.onStateChange
     this.now = options.deps?.now ?? (() => Date.now())
-    this.lastKnownEnabled = Boolean(this.getConfig().enabled)
+    const initialEnabled = Boolean(this.getConfig().enabled)
+    this.lastKnownEnabled = initialEnabled
+    this.lastEnabledForGen = initialEnabled
     this.deps = {
       now: this.now,
       discoverExecutable: options.deps?.discoverExecutable ?? discoverBrowserExecutable,
@@ -502,6 +516,52 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     return this.screenshotsDir
   }
 
+  private syncEnableGeneration(): number {
+    const enabled = Boolean(this.getConfig().enabled)
+    if (enabled !== this.lastEnabledForGen) {
+      this.lastEnabledForGen = enabled
+      this.enableGeneration += 1
+    }
+    return this.enableGeneration
+  }
+
+  private assertEnabledGeneration(expectedGen: number): string | null {
+    if (this.disposed) return 'Browser service is disposed.'
+    const currentGen = this.syncEnableGeneration()
+    if (!this.getConfig().enabled) {
+      return 'Browser plugin is disabled in settings.'
+    }
+    if (currentGen !== expectedGen) {
+      return 'Browser plugin was disabled while action was queued; stale action discarded.'
+    }
+    return null
+  }
+
+  private formatSafeError(err: unknown, extraSensitiveUrls?: readonly (string | null | undefined)[]): string {
+    const customCdpUrl = this.getConfig().customCdpUrl?.trim()
+    const sensitive: Array<string | null | undefined> = [...(extraSensitiveUrls ?? [])]
+    if (customCdpUrl) sensitive.push(customCdpUrl)
+    const rawMsg = err instanceof Error ? err.message : String(err ?? 'Unknown error')
+    const shouldScrub =
+      (err instanceof Error && err.name === 'CdpError') ||
+      (extraSensitiveUrls !== undefined && extraSensitiveUrls.length > 0) ||
+      Boolean(customCdpUrl && rawMsg.includes(customCdpUrl)) ||
+      /\b(?:wss?:\/\/|(?:https?):\/\/[^/\s]*@|(?:https?):\/\/[^\s"'<>)]*[?#])/i.test(rawMsg)
+    if (shouldScrub) {
+      return sanitizeCdpErrorMessage(err, sensitive)
+    }
+    return rawMsg
+  }
+
+  private runCleanupSerialized(task: () => Promise<void>): Promise<void> {
+    const next = this.cleanupGate.then(task, task)
+    this.cleanupGate = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
   /**
    * React to volatile config updates: if `enabled` flipped to `false`, immediately shut down
    * any running browser/screencast and clear cached frames.
@@ -510,6 +570,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     if (this.disposed) return
     const cfg = this.getConfig()
     const enabled = Boolean(cfg.enabled)
+    this.syncEnableGeneration()
     this.notifyEnabledListeners(enabled)
     if (!enabled) {
       this.launchGeneration += 1
@@ -612,11 +673,25 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     readonly targetsCount?: number
     readonly error?: string
   }> {
+    if (this.disposed) {
+      return { ok: false, error: 'Browser service is disposed.' }
+    }
+    if (!this.getConfig().enabled) {
+      return { ok: false, error: 'Browser plugin is disabled in settings.' }
+    }
     const targetUrl = (cdpUrl ?? this.getConfig().customCdpUrl ?? '').trim()
-    return this.deps.probeCdp(targetUrl, {
+    const probed = await this.deps.probeCdp(targetUrl, {
+      blockedLocalPorts: this.getBlockedLocalPorts(),
       ...(this.deps.fetchFn ? { fetchFn: this.deps.fetchFn } : {}),
       ...(this.deps.webSocketFactory ? { webSocketFactory: this.deps.webSocketFactory } : {}),
     })
+    if (!probed.ok && probed.error) {
+      return {
+        ...probed,
+        error: sanitizeCdpErrorMessage(probed.error, [targetUrl]),
+      }
+    }
+    return probed
   }
 
   async closeBrowser(reason = 'manual_close'): Promise<void> {
@@ -629,12 +704,17 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     if (this.disposed) return
     this.disposed = true
     this.launchGeneration += 1
+    this.enableGeneration += 1
+    this.disposeAbortController.abort()
     this.launchAbortController?.abort()
     this.launchAbortController = null
     this.clearIdleTimer()
     this.streamListeners.clear()
     this.enabledListeners.clear()
-    await this.teardownBrowserInternal('plugin_disposed')
+    await this.enqueue(async () => {
+      await this.teardownBrowserInternal('plugin_disposed')
+    })
+    await this.cleanupGate
   }
 
   async executeToolAction(
@@ -643,33 +723,70 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     execContext?: BrowserToolExecutionContext,
   ): Promise<BrowserToolResult> {
     const action = input.action
+    if (this.disposed) {
+      return this.buildToolError(action, 'Browser service is disposed.')
+    }
+    const queuedEnableGen = this.syncEnableGeneration()
     const cfg = this.getConfig()
     if (!cfg.enabled) {
       return this.buildToolError(action, 'Browser plugin is disabled in settings.')
-    }
-    if (this.disposed) {
-      return this.buildToolError(action, 'Browser service is disposed.')
     }
 
     const sessionKey = execContext?.sessionId?.trim() || '__default__'
 
     return this.enqueue(async () => {
-      if (this.disposed) {
-        return this.buildToolError(action, 'Browser service is disposed.')
-      }
-      if (!this.getConfig().enabled) {
-        return this.buildToolError(action, 'Browser plugin is disabled in settings.')
+      const enabledErr = this.assertEnabledGeneration(queuedEnableGen)
+      if (enabledErr) {
+        return this.buildToolError(action, enabledErr)
       }
       signal?.throwIfAborted()
+      const effectiveSignal = signal
+        ? AbortSignal.any([signal, this.disposeAbortController.signal])
+        : this.disposeAbortController.signal
 
-      // Respect human takeover pause strictly (INCLUDING `close`!) so AI never fights or kills the user's active window!
-      if (this.pausedForHuman && action !== 'handoff') {
+      // Respect human takeover pause strictly (INCLUDING `close` and other sessions' `handoff`!)
+      // Check pause BEFORE switching/selecting any session target so the user's active tab is never hijacked.
+      if (this.pausedForHuman) {
         const snap = this.getSnapshot()
+        const ownerKey = this.handoffBaseline?.ownerSessionKey ?? null
+        const sameOwner = ownerKey === sessionKey
+        const existingOwnerOfActive = this.findSessionKeyByTargetId(this.activeTargetId)
+        const activeOwnedByOther = Boolean(
+          existingOwnerOfActive && existingOwnerOfActive !== sessionKey,
+        )
+        const sessionMeta =
+          sameOwner && !activeOwnedByOther
+            ? { url: snap.url, title: snap.title }
+            : this.getBoundTargetMeta(sessionKey)
+
+        if (action === 'handoff') {
+          if (sameOwner) {
+            return {
+              ok: true,
+              action: 'handoff',
+              url: sessionMeta.url,
+              title: sessionMeta.title,
+              tabCount: snap.tabs.length,
+              mode: snap.mode,
+              pausedForHuman: true,
+              summary: `Browser is already paused for human takeover for this session (${snap.pauseReason ?? 'human_takeover'}). Wait for the user to click "Hand back to AI".`,
+            }
+          }
+          return {
+            ...this.buildToolError(
+              'handoff',
+              `Browser is busy in human takeover (${snap.pauseReason ?? 'human_takeover'}) for another session. Wait for the user to hand back control before requesting handoff.`,
+              sessionMeta,
+            ),
+            pausedForHuman: true,
+          }
+        }
         if (action === 'close') {
           return {
             ...this.buildToolError(
               'close',
               `Refused to close browser while paused for human control (${snap.pauseReason ?? 'human_takeover'}). Wait for the user to click "Hand back to AI" or close the window themselves.`,
+              sessionMeta,
             ),
             pausedForHuman: true,
           }
@@ -677,8 +794,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
         return {
           ok: true,
           action,
-          url: snap.url,
-          title: snap.title,
+          url: sessionMeta.url,
+          title: sessionMeta.title,
           tabCount: snap.tabs.length,
           mode: snap.mode,
           pausedForHuman: true,
@@ -693,7 +810,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
       if (this.status === 'idle' && (action === 'console' || action === 'network' || action === 'downloads')) {
         return {
-          ...this.buildToolOk(action, `Browser is idle; no ${action} entries recorded.`),
+          ...this.buildToolOk(action, `Browser is idle; no ${action} entries recorded.`, { url: '', title: '' }),
           ...(action === 'console' ? { console: [] } : {}),
           ...(action === 'network' ? { network: [] } : {}),
           ...(action === 'downloads' ? { downloads: [] } : {}),
@@ -702,21 +819,38 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
       // Agent-initiated handoff (e.g., login / 2FA / CAPTCHA)
       if (action === 'handoff') {
-        if (this.status === 'idle') {
-          await this.ensureStarted({ headless: Boolean(this.getConfig().defaultHeadless), signal })
-        }
-        await this.ensureSessionTarget(sessionKey, signal)
-        await this.enterHandoffInternal(input.reason?.trim() || 'agent_requested')
-        const snap = this.getSnapshot()
-        return {
-          ok: true,
-          action: 'handoff',
-          url: snap.url,
-          title: snap.title,
-          tabCount: snap.tabs.length,
-          mode: snap.mode,
-          pausedForHuman: true,
-          summary: `Paused browser for human takeover (${snap.pauseReason ?? 'agent_requested'}). Wait for the user to complete login/verification and click "Hand back to AI".`,
+        try {
+          if (!this.cdp || this.cdp.isClosed || !this.activeSessionId || this.status === 'idle' || this.status === 'error') {
+            await this.ensureStarted({
+              headless: Boolean(this.getConfig().defaultHeadless),
+              signal: effectiveSignal,
+            })
+          }
+          const postStartErr = this.assertEnabledGeneration(queuedEnableGen)
+          if (postStartErr) {
+            return this.buildToolError('handoff', postStartErr)
+          }
+          await this.ensureSessionTarget(sessionKey, effectiveSignal)
+          if (!this.cdp || this.cdp.isClosed || !this.activeTargetId || !this.activeSessionId) {
+            return this.buildToolError(
+              'handoff',
+              'Cannot enter human handoff because browser connection or active page is unavailable.',
+            )
+          }
+          await this.enterHandoffInternal(input.reason?.trim() || 'agent_requested', sessionKey)
+          const snap = this.getSnapshot()
+          return {
+            ok: true,
+            action: 'handoff',
+            url: snap.url,
+            title: snap.title,
+            tabCount: snap.tabs.length,
+            mode: snap.mode,
+            pausedForHuman: true,
+            summary: `Paused browser for human takeover (${snap.pauseReason ?? 'agent_requested'}). Wait for the user to complete login/verification and click "Hand back to AI".`,
+          }
+        } catch (err) {
+          return this.buildToolError('handoff', this.formatSafeError(err))
         }
       }
 
@@ -751,17 +885,34 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
 
       try {
-        await this.ensureStarted({ signal })
-        if (action !== 'console' && action !== 'network' && action !== 'downloads') {
-          await this.ensureSessionTarget(sessionKey, signal, action === 'open')
+        await this.ensureStarted({ signal: effectiveSignal })
+        const postStartErr = this.assertEnabledGeneration(queuedEnableGen)
+        if (postStartErr) {
+          return this.buildToolError(action, postStartErr)
+        }
+        const isDiagnosticAction = action === 'console' || action === 'network' || action === 'downloads'
+        let targetForHandoff: string | null
+        if (!isDiagnosticAction) {
+          await this.ensureSessionTarget(sessionKey, effectiveSignal, action === 'open')
+          targetForHandoff = this.activeTargetId
+        } else {
+          targetForHandoff = this.getLiveBoundTargetId(sessionKey)
         }
         this.touchActivity()
-        const result = await this.dispatchToolActionConnected(input, sessionKey, signal, execContext)
-        const handoffDelta = this.consumePendingHandoffDelta(this.activeTargetId)
+        const result = await this.dispatchToolActionConnected(
+          input,
+          sessionKey,
+          effectiveSignal,
+          execContext,
+          targetForHandoff,
+        )
+        const handoffDelta =
+          targetForHandoff !== null
+            ? this.consumePendingHandoffDelta(sessionKey, targetForHandoff)
+            : null
         return handoffDelta ? { ...result, handoffDelta } : result
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        return this.buildToolError(action, message)
+        return this.buildToolError(action, this.formatSafeError(err))
       }
     })
   }
@@ -788,6 +939,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
     }
 
+    const queuedEnableGen = this.syncEnableGeneration()
     const cfg = this.getConfig()
     if (!cfg.enabled && req.action !== 'close') {
       return { ok: false, snapshot: this.getSnapshot(), error: 'Browser plugin is disabled in settings.' }
@@ -797,6 +949,17 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       if (this.disposed) {
         return { ok: false, snapshot: this.getSnapshot(), error: 'Browser service is disposed.' }
       }
+      if (req.action !== 'close') {
+        const enabledErr = this.assertEnabledGeneration(queuedEnableGen)
+        if (enabledErr) {
+          return { ok: false, snapshot: this.getSnapshot(), error: enabledErr }
+        }
+      }
+      const ensureStillEnabled = (): BrowserUiActionResponse | null => {
+        if (req.action === 'close') return null
+        const errMsg = this.assertEnabledGeneration(queuedEnableGen)
+        return errMsg ? { ok: false, snapshot: this.getSnapshot(), error: errMsg } : null
+      }
       try {
         switch (req.action) {
           case 'close': {
@@ -805,9 +968,11 @@ export class ApsisBrowserManager implements BrowserServiceApi {
           }
 
           case 'handoff': {
-            if (this.status === 'idle') {
+            if (!this.cdp || this.cdp.isClosed || !this.activeSessionId || this.status === 'idle' || this.status === 'error') {
               await this.ensureStarted({})
             }
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             await this.enterHandoffInternal(req.reason?.trim() || 'user_requested')
             this.touchActivity()
             return { ok: true, snapshot: this.getSnapshot(), summary: 'AI paused for human control.' }
@@ -821,6 +986,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'popOutVisible': {
             const summary = await this.popOutVisibleInternal()
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             this.touchActivity()
             return { ok: true, snapshot: this.getSnapshot(), summary }
           }
@@ -833,6 +1000,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
               return { ok: false, snapshot: this.getSnapshot(), error: check.reason }
             }
             await this.ensureStarted({})
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             this.touchActivity()
             await this.navigateActiveTab(check.normalizedUrl)
             await this.captureAndBroadcastSingleFrame()
@@ -846,6 +1015,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
           case 'goBack':
           case 'goForward': {
             await this.ensureStarted({})
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             this.touchActivity()
             const sid = this.requireActiveSession()
             const client = this.cdp!
@@ -941,6 +1112,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'reload': {
             await this.ensureStarted({})
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             this.touchActivity()
             const sid = this.requireActiveSession()
             const client = this.cdp!
@@ -964,6 +1137,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'selectTab': {
             await this.ensureStarted({})
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             this.touchActivity()
             await this.selectTabInternal(req.tabId)
             await this.captureAndBroadcastSingleFrame()
@@ -982,6 +1157,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
               targetUrl = check.normalizedUrl
             }
             await this.ensureStarted({})
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             this.touchActivity()
             await this.createAndActivateTab(targetUrl)
             await this.captureAndBroadcastSingleFrame()
@@ -992,6 +1169,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
             if (!this.cdp) {
               return { ok: true, snapshot: this.getSnapshot(), summary: 'Browser is idle.' }
             }
+            const stale = ensureStillEnabled()
+            if (stale) return stale
             this.touchActivity()
             await this.closeTabInternal(req.tabId)
             return { ok: true, snapshot: this.getSnapshot(), summary: `Closed tab ${req.tabId}.` }
@@ -999,7 +1178,11 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'clickAt': {
             await this.ensureStarted({})
+            const staleAfterStart = ensureStillEnabled()
+            if (staleAfterStart) return staleAfterStart
             await this.enterHandoffInternal('human_input')
+            const staleAfterHandoff = ensureStillEnabled()
+            if (staleAfterHandoff) return staleAfterHandoff
             this.touchActivity()
             const sid = this.requireActiveSession()
             const button = req.button ?? 'left'
@@ -1029,7 +1212,11 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'drag': {
             await this.ensureStarted({})
+            const staleAfterStart = ensureStillEnabled()
+            if (staleAfterStart) return staleAfterStart
             await this.enterHandoffInternal('human_input')
+            const staleAfterHandoff = ensureStillEnabled()
+            if (staleAfterHandoff) return staleAfterHandoff
             this.touchActivity()
             const sid = this.requireActiveSession()
             const client = this.cdp!
@@ -1087,7 +1274,11 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'scroll': {
             await this.ensureStarted({})
+            const staleAfterStart = ensureStillEnabled()
+            if (staleAfterStart) return staleAfterStart
             await this.enterHandoffInternal('human_input')
+            const staleAfterHandoff = ensureStillEnabled()
+            if (staleAfterHandoff) return staleAfterHandoff
             this.touchActivity()
             const sid = this.requireActiveSession()
             await this.cdp!.send(
@@ -1107,7 +1298,11 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'typeText': {
             await this.ensureStarted({})
+            const staleAfterStart = ensureStillEnabled()
+            if (staleAfterStart) return staleAfterStart
             await this.enterHandoffInternal('human_input')
+            const staleAfterHandoff = ensureStillEnabled()
+            if (staleAfterHandoff) return staleAfterHandoff
             this.touchActivity()
             const sid = this.requireActiveSession()
             await this.cdp!.send('Input.insertText', { text: req.text }, { sessionId: sid })
@@ -1117,7 +1312,11 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
           case 'keyPress': {
             await this.ensureStarted({})
+            const staleAfterStart = ensureStillEnabled()
+            if (staleAfterStart) return staleAfterStart
             await this.enterHandoffInternal('human_input')
+            const staleAfterHandoff = ensureStillEnabled()
+            if (staleAfterHandoff) return staleAfterHandoff
             this.touchActivity()
             const sid = this.requireActiveSession()
             await this.dispatchKeySpec(sid, req.key)
@@ -1130,7 +1329,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
         return {
           ok: false,
           snapshot: this.getSnapshot(),
-          error: err instanceof Error ? err.message : String(err),
+          error: this.formatSafeError(err),
         }
       }
     })
@@ -1186,7 +1385,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     const ts = this.now()
     this.lastActivityAt = ts
     this.clearIdleTimer()
-    if (this.status === 'idle' || this.disposed) return
+    if (this.status === 'idle' || this.disposed || this.pausedForHuman) return
 
     const idleMs = clampIdleMs(this.getConfig())
     const targetExpiry = ts + idleMs
@@ -1204,12 +1403,52 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     this.idleTimer.unref?.()
   }
 
-  private consumePendingHandoffDelta(targetId: string | null): string | null {
-    const key = targetId ?? '__global__'
-    const delta = this.pendingHandoffDeltaByTarget.get(key)
-    if (delta !== undefined) {
-      this.pendingHandoffDeltaByTarget.delete(key)
-      return delta
+  private makeHandoffDeltaKey(sessionKey: string, targetId: string): string {
+    return `${sessionKey}::${targetId}`
+  }
+
+  private findSessionKeyByTargetId(targetId: string | null): string | null {
+    if (!targetId) return null
+    for (const [k, tid] of this.sessionTargets.entries()) {
+      if (tid === targetId) return k
+    }
+    return null
+  }
+
+  private getLiveBoundTargetId(sessionKey: string): string | null {
+    const tid = this.sessionTargets.get(sessionKey)
+    if (!tid) return null
+    if (this.tabs.length > 0 && !this.tabs.some(t => t.id === tid)) {
+      return null
+    }
+    return tid
+  }
+
+  private getBoundTargetMeta(sessionKey: string): { readonly url: string; readonly title: string } {
+    const tid = this.getLiveBoundTargetId(sessionKey)
+    if (!tid) return { url: '', title: '' }
+    if (tid === this.activeTargetId) {
+      return { url: this.currentUrl, title: this.currentTitle }
+    }
+    const tab = this.tabs.find(t => t.id === tid)
+    return tab ? { url: tab.url, title: tab.title } : { url: '', title: '' }
+  }
+
+  private clearPendingHandoffDeltasForTarget(targetId: string): void {
+    for (const [key, entry] of this.pendingHandoffDeltaByOwner.entries()) {
+      if (entry.targetId === targetId) {
+        this.pendingHandoffDeltaByOwner.delete(key)
+      }
+    }
+  }
+
+  private consumePendingHandoffDelta(sessionKey: string, targetId: string | null): string | null {
+    if (!targetId) return null
+    const key = this.makeHandoffDeltaKey(sessionKey, targetId)
+    const entry = this.pendingHandoffDeltaByOwner.get(key)
+    if (entry && entry.sessionKey === sessionKey && entry.targetId === targetId) {
+      this.pendingHandoffDeltaByOwner.delete(key)
+      return entry.summary
     }
     return null
   }
@@ -1284,7 +1523,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     for (const [k, tid] of this.sessionTargets.entries()) {
       if (!liveById.has(tid)) {
         this.sessionTargets.delete(k)
-        this.pendingHandoffDeltaByTarget.delete(tid)
+        this.clearPendingHandoffDeltasForTarget(tid)
       }
     }
 
@@ -1342,6 +1581,16 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       return
     }
 
+    // Serialize against any in-flight unexpected disconnect / teardown process termination
+    // so Windows profile cleanup can NEVER kill a freshly launched browser instance!
+    await this.cleanupGate
+    if (this.disposed) {
+      throw new Error('Browser service is disposed.')
+    }
+    if (this.cdp && !this.cdp.isClosed && this.activeSessionId) {
+      return
+    }
+
     const cfg = this.getConfig()
     const viewport = clampViewport(cfg)
     const customCdpRaw = (cfg.customCdpUrl ?? '').trim()
@@ -1350,8 +1599,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     const launchCtrl = new AbortController()
     this.launchAbortController = launchCtrl
     const combinedSignal = options.signal
-      ? AbortSignal.any([options.signal, launchCtrl.signal])
-      : launchCtrl.signal
+      ? AbortSignal.any([options.signal, launchCtrl.signal, this.disposeAbortController.signal])
+      : AbortSignal.any([launchCtrl.signal, this.disposeAbortController.signal])
 
     this.status = 'starting'
     this.lastError = null
@@ -1365,22 +1614,38 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
     let launchedProc: ManagedBrowserProcess | null = null
     let client: CdpClient | undefined
+    let launchedProcOwned = false
+    let clientOwned = false
+    let resolvedWsUrl: string | undefined
+    let nextMode: BrowserRunMode = customCdpRaw
+      ? 'remote_cdp'
+      : options.forceVisible
+        ? 'visible'
+        : options.headless !== undefined
+          ? options.headless
+            ? 'headless'
+            : 'visible'
+          : cfg.defaultHeadless
+            ? 'headless'
+            : 'visible'
 
     try {
       let wsUrl: string
-      let nextMode: BrowserRunMode
       let nextExeLabel: string
 
       if (customCdpRaw) {
-        const validated = validateCustomCdpUrl(customCdpRaw)
+        const blockedLocalPorts = this.getBlockedLocalPorts()
+        const validated = validateCustomCdpUrl(customCdpRaw, { blockedLocalPorts })
         if (!validated.ok) {
           throw new Error(validated.reason)
         }
         const resolved = await this.deps.resolveEndpoint(validated.normalizedUrl, {
+          blockedLocalPorts,
           ...(this.deps.fetchFn ? { fetchFn: this.deps.fetchFn } : {}),
           signal: combinedSignal,
         })
         wsUrl = resolved.wsUrl
+        resolvedWsUrl = wsUrl
         nextMode = 'remote_cdp'
         nextExeLabel = resolved.browser ?? 'Remote CDP'
       } else {
@@ -1401,12 +1666,10 @@ export class ApsisBrowserManager implements BrowserServiceApi {
         nextMode = headless ? 'headless' : 'visible'
         nextExeLabel = exe.label
         wsUrl = launchedProc.wsUrl
+        resolvedWsUrl = wsUrl
       }
 
       if (this.disposed || this.launchGeneration !== myGen) {
-        if (launchedProc) {
-          await this.deps.terminateProcess(launchedProc.child, undefined, { profileDir: this.profileDir })
-        }
         throw new Error('Browser startup cancelled because service was disposed or superseded.')
       }
 
@@ -1427,33 +1690,29 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       })
 
       if (this.disposed || this.launchGeneration !== myGen) {
-        if (nextMode === 'remote_cdp') {
-          await client.close({ closeBrowser: false }).catch(() => undefined)
-        } else {
-          await this.deps.terminateProcess(
-            launchedProc?.child,
-            () => client!.close({ closeBrowser: true }),
-            { profileDir: this.profileDir },
-          )
-        }
         throw new Error('Browser startup cancelled because service was disposed or superseded.')
       }
 
+      // Transfer single-owner process/client handles to `this` so catch never double-terminates.
+      const ownedClient = client
       this.managedProcess = launchedProc
       this.mode = nextMode
       this.executableLabel = nextExeLabel
-      this.cdp = client
-      this.cdpFrameUnsub = client.onScreencastFrame(frame => {
+      this.cdp = ownedClient
+      launchedProcOwned = true
+      clientOwned = true
+
+      this.cdpFrameUnsub = ownedClient.onScreencastFrame(frame => {
         this.emitFrame(frame)
       })
-      this.cdpEventUnsub = client.onEvent(ev => {
+      this.cdpEventUnsub = ownedClient.onEvent(ev => {
         if (ev.method === 'Target.targetDestroyed') {
           const destroyedId = typeof ev.params?.targetId === 'string' ? ev.params.targetId : ''
           if (destroyedId) {
             for (const [k, tid] of this.sessionTargets.entries()) {
               if (tid === destroyedId) this.sessionTargets.delete(k)
             }
-            this.pendingHandoffDeltaByTarget.delete(destroyedId)
+            this.clearPendingHandoffDeltasForTarget(destroyedId)
           }
         }
         if (
@@ -1466,19 +1725,19 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       })
 
       // Attach ONLY to a target whose URL passes validateNavigationUrl; otherwise create a fresh about:blank tab!
-      const existingPages = await client.listPageTargets()
+      const existingPages = await ownedClient.listPageTargets()
       const firstSafePage = existingPages.find(t => this.isTargetUrlSafe(t.url))
       if (firstSafePage) {
         this.activeTargetId = firstSafePage.targetId
-        this.activeSessionId = await client.attachTarget(firstSafePage.targetId)
+        this.activeSessionId = await ownedClient.attachTarget(firstSafePage.targetId)
       } else {
-        const created = await client.createTarget('about:blank')
+        const created = await ownedClient.createTarget('about:blank')
         this.activeTargetId = created.targetId
         this.activeSessionId = created.sessionId
       }
 
       if (this.mode === 'headless') {
-        await client
+        await ownedClient
           .send(
             'Emulation.setDeviceMetricsOverride',
             {
@@ -1506,20 +1765,33 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       if (this.launchAbortController === launchCtrl) {
         this.launchAbortController = null
       }
-      if (launchedProc && this.managedProcess !== launchedProc) {
-        await this.deps.terminateProcess(
-          launchedProc.child,
-          client ? () => client!.close({ closeBrowser: true }) : undefined,
-          { profileDir: this.profileDir },
-        )
-      } else if (client && this.cdp !== client) {
-        await client.close({ closeBrowser: false }).catch(() => undefined)
+      // Single-owner idempotent cleanup for unowned launch resources (prevents double termination!)
+      const unownedProc = launchedProcOwned ? null : launchedProc
+      const unownedClient = clientOwned ? undefined : client
+      launchedProcOwned = true
+      clientOwned = true
+      if (unownedProc || unownedClient) {
+        await this.runCleanupSerialized(async () => {
+          if (nextMode === 'remote_cdp') {
+            if (unownedClient) {
+              await unownedClient.close({ closeBrowser: false }).catch(() => undefined)
+            }
+          } else if (unownedProc) {
+            await this.deps.terminateProcess(
+              unownedProc.child,
+              unownedClient ? () => unownedClient.close({ closeBrowser: true }) : undefined,
+              { profileDir: this.profileDir },
+            )
+          } else if (unownedClient) {
+            await unownedClient.close({ closeBrowser: false }).catch(() => undefined)
+          }
+        })
       }
-      const msg = err instanceof Error ? err.message : String(err)
+      const safeMsg = sanitizeCdpErrorMessage(err, [customCdpRaw, resolvedWsUrl])
       if (!this.disposed && this.launchGeneration === myGen) {
-        await this.teardownBrowserInternal('launch_failed', msg)
+        await this.teardownBrowserInternal('launch_failed', safeMsg)
       }
-      throw err
+      throw new Error(safeMsg)
     } finally {
       if (this.launchAbortController === launchCtrl) {
         this.launchAbortController = null
@@ -1531,6 +1803,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     if (this.disposed) return
     const proc = this.managedProcess
     const prevMode = this.mode
+    const safeReason = sanitizeCdpErrorMessage(reason, [this.getConfig().customCdpUrl])
 
     this.clearIdleTimer()
     this.cdpFrameUnsub?.()
@@ -1549,17 +1822,19 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     this.pauseReason = null
     this.handoffBaseline = null
     this.sessionTargets.clear()
-    this.pendingHandoffDeltaByTarget.clear()
+    this.pendingHandoffDeltaByOwner.clear()
     this.latestFrame = null
     this.status = 'idle'
-    this.lastError = reason
-
-    // Still reap locally owned browser child process so a crashed WS never leaks an orphan Chrome/Edge process!
-    if (prevMode !== 'remote_cdp' && proc) {
-      await this.deps.terminateProcess(proc.child, undefined, { profileDir: this.profileDir })
-    }
-
+    this.lastError = safeReason
     this.emitSnapshot()
+
+    // Reap locally owned browser child process strictly through `cleanupGate` so a subsequent
+    // start waits for old process + Windows profile cleanup to finish before spawning a new browser!
+    if (prevMode !== 'remote_cdp' && proc) {
+      await this.runCleanupSerialized(async () => {
+        await this.deps.terminateProcess(proc.child, undefined, { profileDir: this.profileDir })
+      })
+    }
   }
 
   private async teardownBrowserInternal(_reason: string, errorMessage?: string): Promise<void> {
@@ -1586,7 +1861,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     this.pauseReason = null
     this.handoffBaseline = null
     this.sessionTargets.clear()
-    this.pendingHandoffDeltaByTarget.clear()
+    this.pendingHandoffDeltaByOwner.clear()
     this.latestFrame = null
 
     if (currentMode === 'remote_cdp') {
@@ -1594,21 +1869,23 @@ export class ApsisBrowserManager implements BrowserServiceApi {
         await client.close({ closeBrowser: false }).catch(() => undefined)
       }
     } else if (proc || client) {
-      await this.deps.terminateProcess(
-        proc?.child,
-        client ? () => client.close({ closeBrowser: true }) : undefined,
-        { profileDir: this.profileDir },
-      )
+      await this.runCleanupSerialized(async () => {
+        await this.deps.terminateProcess(
+          proc?.child,
+          client ? () => client.close({ closeBrowser: true }) : undefined,
+          { profileDir: this.profileDir },
+        )
+      })
     }
 
     this.status = errorMessage && !this.disposed ? 'error' : 'idle'
-    this.lastError = this.disposed ? null : (errorMessage ?? null)
+    this.lastError = this.disposed ? null : (errorMessage ? this.formatSafeError(errorMessage) : null)
     this.emitSnapshot()
   }
 
   private async popOutVisibleInternal(): Promise<string> {
     const cfg = this.getConfig()
-    if (this.status === 'idle') {
+    if (this.status === 'idle' || this.status === 'error' || !this.cdp || this.cdp.isClosed) {
       await this.ensureStarted({ forceVisible: !cfg.customCdpUrl?.trim() })
       if (this.cdp && this.activeSessionId) {
         await this.cdp.send('Page.bringToFront', {}, { sessionId: this.activeSessionId }).catch(() => undefined)
@@ -1632,6 +1909,12 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     // Transition managed headless -> visible reusing `$DSH_HOME/browser-profile/` so logins/cookies persist
     await this.refreshTabsList()
     await this.refreshActivePageMeta()
+    const ownerSessionKey =
+      this.handoffBaseline?.ownerSessionKey ?? this.findSessionKeyByTargetId(this.activeTargetId)
+    const activeOwnerBeforePop = this.findSessionKeyByTargetId(this.activeTargetId)
+    const activeOwnedByOtherBeforePop = Boolean(
+      ownerSessionKey && activeOwnerBeforePop && activeOwnerBeforePop !== ownerSessionKey,
+    )
     const savedTabs = this.tabs
       .map(t => t.url)
       .filter(u => validateNavigationUrl(u, { blockedLocalPorts: this.getBlockedLocalPorts() }).ok)
@@ -1639,12 +1922,20 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       0,
       this.tabs.findIndex(t => t.id === this.activeTargetId),
     )
-    const preBaseline: HandoffBaseline = {
-      targetId: this.activeTargetId,
-      url: this.currentUrl,
-      title: this.currentTitle,
-      tabUrls: [...savedTabs],
-    }
+    const ownerMetaBeforePop =
+      activeOwnedByOtherBeforePop && ownerSessionKey ? this.getBoundTargetMeta(ownerSessionKey) : null
+    const preBaseline: HandoffBaseline = this.handoffBaseline
+      ? {
+          ...this.handoffBaseline,
+          tabUrls: [...savedTabs],
+        }
+      : {
+          ownerSessionKey,
+          targetId: activeOwnedByOtherBeforePop ? null : this.activeTargetId,
+          url: ownerMetaBeforePop ? ownerMetaBeforePop.url : this.currentUrl,
+          title: ownerMetaBeforePop ? ownerMetaBeforePop.title : this.currentTitle,
+          tabUrls: [...savedTabs],
+        }
 
     await this.teardownBrowserInternal('pop_out_relaunch')
     await this.ensureStarted({ forceVisible: true })
@@ -1670,6 +1961,10 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
     }
 
+    if (ownerSessionKey && this.activeTargetId) {
+      this.sessionTargets.set(ownerSessionKey, this.activeTargetId)
+    }
+
     if (this.cdp && this.activeSessionId) {
       await this.cdp.send('Page.bringToFront', {}, { sessionId: this.activeSessionId }).catch(() => undefined)
     }
@@ -1678,17 +1973,24 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     this.pausedForHuman = true
     this.pauseReason = 'visible_window'
     this.status = 'paused_for_human'
+    this.clearIdleTimer()
     await this.refreshTabsList()
     await this.refreshActivePageMeta()
     this.emitSnapshot()
     return `Reopened ${String(Math.max(1, savedTabs.length))} tab URL(s) in a visible window using the persistent profile (cookies/logins preserved; unsaved in-page form drafts are not preserved across headless-to-visible relaunch).`
   }
 
-  private async enterHandoffInternal(reason: string): Promise<void> {
+  private async enterHandoffInternal(reason: string, explicitOwnerSessionKey?: string): Promise<void> {
+    if (!this.cdp || this.cdp.isClosed || !this.activeTargetId || !this.activeSessionId) {
+      throw new Error('Cannot enter human handoff without an active browser connection and page.')
+    }
     if (!this.pausedForHuman) {
       await this.refreshTabsList().catch(() => undefined)
       await this.refreshActivePageMeta().catch(() => undefined)
+      const ownerSessionKey =
+        explicitOwnerSessionKey ?? this.findSessionKeyByTargetId(this.activeTargetId)
       this.handoffBaseline = {
+        ownerSessionKey,
         targetId: this.activeTargetId,
         url: this.currentUrl,
         title: this.currentTitle,
@@ -1697,28 +1999,53 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     }
     this.pausedForHuman = true
     this.pauseReason = reason
-    if (this.cdp && !this.cdp.isClosed) {
-      this.status = 'paused_for_human'
-    }
+    this.status = 'paused_for_human'
+    this.clearIdleTimer()
     this.emitSnapshot()
   }
 
   private async exitHandoffInternal(): Promise<string> {
     const baseline = this.handoffBaseline
+    const ownerSessionKey = baseline?.ownerSessionKey ?? null
     this.pausedForHuman = false
     this.pauseReason = null
     this.handoffBaseline = null
+
+    let latestTargets: ReadonlyArray<{
+      readonly targetId: string
+      readonly title: string
+      readonly url: string
+    }> = []
 
     if (this.cdp && !this.cdp.isClosed) {
       this.status = 'running'
       // Re-sync live page targets in case the user switched or closed tabs in the visible window!
       const liveTargets = await this.cdp.listPageTargets().catch(() => [])
+      const liveIds = new Set(liveTargets.map(t => t.targetId))
+      for (const [k, tid] of this.sessionTargets.entries()) {
+        if (!liveIds.has(tid)) {
+          this.sessionTargets.delete(k)
+          this.clearPendingHandoffDeltasForTarget(tid)
+        }
+      }
       const activeStillAlive =
         this.activeTargetId !== null &&
         liveTargets.some(t => t.targetId === this.activeTargetId && this.isTargetUrlSafe(t.url))
 
       if (!activeStillAlive) {
-        const safeFallback = liveTargets.find(t => this.isTargetUrlSafe(t.url))
+        const ownOrFreeFallback =
+          (ownerSessionKey
+            ? liveTargets.find(
+                t =>
+                  this.findSessionKeyByTargetId(t.targetId) === ownerSessionKey &&
+                  this.isTargetUrlSafe(t.url),
+              )
+            : undefined) ??
+          liveTargets.find(t => {
+            const owner = this.findSessionKeyByTargetId(t.targetId)
+            return (!owner || owner === ownerSessionKey) && this.isTargetUrlSafe(t.url)
+          })
+        const safeFallback = ownOrFreeFallback ?? liveTargets.find(t => this.isTargetUrlSafe(t.url))
         if (safeFallback) {
           this.activeTargetId = safeFallback.targetId
           this.activeSessionId = await this.cdp.attachTarget(safeFallback.targetId)
@@ -1735,26 +2062,83 @@ export class ApsisBrowserManager implements BrowserServiceApi {
 
       await this.refreshTabsList().catch(() => undefined)
       await this.refreshActivePageMeta().catch(() => undefined)
+      latestTargets = await this.cdp.listPageTargets().catch(() => liveTargets)
     }
 
-    const parts: string[] = []
-    if (baseline) {
-      if (baseline.url !== this.currentUrl) {
-        parts.push(`URL changed from "${baseline.url || 'about:blank'}" to "${this.currentUrl || 'about:blank'}"`)
-      }
-      if (baseline.title !== this.currentTitle) {
-        parts.push(`title is now "${this.currentTitle}"`)
-      }
-      const tabDelta = this.tabs.length - baseline.tabUrls.length
-      if (tabDelta > 0) parts.push(`opened ${String(tabDelta)} tab(s)`)
-      else if (tabDelta < 0) parts.push(`closed ${String(-tabDelta)} tab(s)`)
-    }
-    const deltaSummary =
-      parts.length > 0
-        ? `User handed back browser control: ${parts.join('; ')}.`
-        : `User handed back browser control on "${this.currentTitle || this.currentUrl || 'about:blank'}".`
+    const existingOwnerOfActive = this.findSessionKeyByTargetId(this.activeTargetId)
+    const activeOwnedByOther = Boolean(
+      ownerSessionKey &&
+        existingOwnerOfActive !== null &&
+        existingOwnerOfActive !== ownerSessionKey,
+    )
 
-    this.pendingHandoffDeltaByTarget.set(this.activeTargetId ?? '__global__', deltaSummary)
+    // B01: Determine the handoff owner's target FIRST. If the active tab belongs to another
+    // session, NEVER read that foreign tab's URL or title into the original session's summary.
+    let deltaSummary: string
+    if (activeOwnedByOther && ownerSessionKey) {
+      const ownerTargetId = this.getLiveBoundTargetId(ownerSessionKey)
+      const ownerLiveTarget = ownerTargetId
+        ? latestTargets.find(t => t.targetId === ownerTargetId)
+        : undefined
+      if (ownerLiveTarget) {
+        const ownerUrl = ownerLiveTarget.url || ''
+        const ownerTitle = ownerLiveTarget.title || ''
+        const parts: string[] = []
+        if (baseline) {
+          if (baseline.url !== ownerUrl) {
+            parts.push(
+              `URL changed from "${baseline.url || 'about:blank'}" to "${ownerUrl || 'about:blank'}"`,
+            )
+          }
+          if (baseline.title !== ownerTitle) {
+            parts.push(`title is now "${ownerTitle}"`)
+          }
+        }
+        deltaSummary =
+          parts.length > 0
+            ? `User handed back browser control: ${parts.join('; ')}.`
+            : `User handed back browser control on "${ownerTitle || ownerUrl || 'about:blank'}".`
+
+        const deltaKey = this.makeHandoffDeltaKey(ownerSessionKey, ownerLiveTarget.targetId)
+        this.pendingHandoffDeltaByOwner.set(deltaKey, {
+          sessionKey: ownerSessionKey,
+          targetId: ownerLiveTarget.targetId,
+          summary: deltaSummary,
+        })
+      } else {
+        deltaSummary = 'User handed back browser control (previous session tab is no longer open).'
+      }
+    } else {
+      const parts: string[] = []
+      if (baseline) {
+        if (baseline.url !== this.currentUrl) {
+          parts.push(
+            `URL changed from "${baseline.url || 'about:blank'}" to "${this.currentUrl || 'about:blank'}"`,
+          )
+        }
+        if (baseline.title !== this.currentTitle) {
+          parts.push(`title is now "${this.currentTitle}"`)
+        }
+        const tabDelta = this.tabs.length - baseline.tabUrls.length
+        if (tabDelta > 0) parts.push(`opened ${String(tabDelta)} tab(s)`)
+        else if (tabDelta < 0) parts.push(`closed ${String(-tabDelta)} tab(s)`)
+      }
+      deltaSummary =
+        parts.length > 0
+          ? `User handed back browser control: ${parts.join('; ')}.`
+          : `User handed back browser control on "${this.currentTitle || this.currentUrl || 'about:blank'}".`
+
+      if (ownerSessionKey && this.activeTargetId) {
+        this.sessionTargets.set(ownerSessionKey, this.activeTargetId)
+        const deltaKey = this.makeHandoffDeltaKey(ownerSessionKey, this.activeTargetId)
+        this.pendingHandoffDeltaByOwner.set(deltaKey, {
+          sessionKey: ownerSessionKey,
+          targetId: this.activeTargetId,
+          summary: deltaSummary,
+        })
+      }
+    }
+
     this.emitSnapshot()
     return deltaSummary
   }
@@ -2097,7 +2481,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     for (const [k, tid] of this.sessionTargets.entries()) {
       if (tid === tabId) this.sessionTargets.delete(k)
     }
-    this.pendingHandoffDeltaByTarget.delete(tabId)
+    this.clearPendingHandoffDeltasForTarget(tabId)
     await client.closeTarget(tabId)
     const remaining = await client.listPageTargets()
     if (remaining.length === 0) {
@@ -2185,6 +2569,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     sessionKey: string,
     signal?: AbortSignal,
     execContext?: BrowserToolExecutionContext,
+    boundTargetId?: string | null,
   ): Promise<BrowserToolResult> {
     const sid = this.requireActiveSession()
     const client = this.cdp!
@@ -2259,6 +2644,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
 
       case 'click': {
+        const blocked = await this.assertLiveActiveUrlSafe(sid, signal)
+        if (blocked) return this.buildToolError('click', blocked)
         if (!input.ref && !input.selector) {
           return this.buildToolError('click', 'click requires "ref" (e.g. "e3") or CSS "selector".')
         }
@@ -2303,6 +2690,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
 
       case 'type': {
+        const blocked = await this.assertLiveActiveUrlSafe(sid, signal)
+        if (blocked) return this.buildToolError('type', blocked)
         if (!input.ref && !input.selector) {
           return this.buildToolError('type', 'type requires "ref" or CSS "selector".')
         }
@@ -2353,6 +2742,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
 
       case 'press': {
+        const blocked = await this.assertLiveActiveUrlSafe(sid, signal)
+        if (blocked) return this.buildToolError('press', blocked)
         const key = input.key?.trim() ?? ''
         if (!key) return this.buildToolError('press', 'press requires non-empty "key" (e.g. "Enter", "Escape").')
         // Verify deep active element (across Shadow DOM) is NOT a sensitive credential field!
@@ -2380,6 +2771,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
 
       case 'scroll': {
+        const blocked = await this.assertLiveActiveUrlSafe(sid, signal)
+        if (blocked) return this.buildToolError('scroll', blocked)
         const dir = input.direction ?? 'down'
         const amount = Math.max(50, Math.min(5000, Math.floor(input.amount ?? 500)))
         const deltaX = dir === 'right' ? amount : dir === 'left' ? -amount : 0
@@ -2516,6 +2909,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
 
       case 'upload': {
+        const blocked = await this.assertLiveActiveUrlSafe(sid, signal)
+        if (blocked) return this.buildToolError('upload', blocked)
         if (this.mode === 'remote_cdp') {
           return this.buildToolError(
             'upload',
@@ -2579,25 +2974,28 @@ export class ApsisBrowserManager implements BrowserServiceApi {
       }
 
       case 'downloads': {
-        const downloads = client.getDownloads()
+        const meta = this.getBoundTargetMeta(sessionKey)
+        const downloads = boundTargetId ? client.getDownloads(50, { targetId: boundTargetId }) : []
         return {
-          ...this.buildToolOk('downloads', `Returned ${String(downloads.length)} download record(s).`),
+          ...this.buildToolOk('downloads', `Returned ${String(downloads.length)} download record(s).`, meta),
           downloads,
         }
       }
 
       case 'console': {
-        const consoleEntries = client.getConsoleLogs()
+        const meta = this.getBoundTargetMeta(sessionKey)
+        const consoleEntries = boundTargetId ? client.getConsoleLogs(50, { targetId: boundTargetId }) : []
         return {
-          ...this.buildToolOk('console', `Returned ${String(consoleEntries.length)} console entry(ies).`),
+          ...this.buildToolOk('console', `Returned ${String(consoleEntries.length)} console entry(ies).`, meta),
           console: consoleEntries,
         }
       }
 
       case 'network': {
-        const networkEntries = client.getNetworkLogs()
+        const meta = this.getBoundTargetMeta(sessionKey)
+        const networkEntries = boundTargetId ? client.getNetworkLogs(50, { targetId: boundTargetId }) : []
         return {
-          ...this.buildToolOk('network', `Returned ${String(networkEntries.length)} network entry(ies).`),
+          ...this.buildToolOk('network', `Returned ${String(networkEntries.length)} network entry(ies).`, meta),
           network: networkEntries,
         }
       }
@@ -2607,28 +3005,37 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     }
   }
 
-  private buildToolOk(action: BrowserToolAction, summary: string): BrowserToolResult {
+  private buildToolOk(
+    action: BrowserToolAction,
+    summary: string,
+    metaOverride?: { readonly url: string; readonly title: string },
+  ): BrowserToolResult {
     return {
       ok: true,
       action,
-      url: this.currentUrl,
-      title: this.currentTitle,
+      url: metaOverride ? metaOverride.url : this.currentUrl,
+      title: metaOverride ? metaOverride.title : this.currentTitle,
       tabCount: this.tabs.length,
       mode: this.mode,
       summary,
     }
   }
 
-  private buildToolError(action: BrowserToolAction, error: string): BrowserToolResult {
+  private buildToolError(
+    action: BrowserToolAction,
+    error: string,
+    metaOverride?: { readonly url: string; readonly title: string },
+  ): BrowserToolResult {
+    const safeError = this.formatSafeError(error)
     return {
       ok: false,
       action,
-      url: this.currentUrl,
-      title: this.currentTitle,
+      url: metaOverride ? metaOverride.url : this.currentUrl,
+      title: metaOverride ? metaOverride.title : this.currentTitle,
       tabCount: this.tabs.length,
       mode: this.mode,
-      summary: error,
-      error,
+      summary: safeError,
+      error: safeError,
     }
   }
 }

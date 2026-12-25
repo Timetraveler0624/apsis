@@ -157,9 +157,12 @@ export function GeneralSection({
   const errorMessages = Object.values(fieldErrors)
   const actionError = errorMessages.length > 0 ? errorMessages.join(' · ') : null
 
-  const showLinkOpening = generalPrefs.linkOpening !== undefined || generalPrefs.chatPrefsWritable
+  const chatPrefsUnavailable = generalPrefs.chatPrefsAvailable === false
+  const chatPrefsEditable = generalPrefs.chatPrefsWritable && !chatPrefsUnavailable
+  const showLinkOpening =
+    generalPrefs.linkOpening !== undefined || chatPrefsEditable || chatPrefsUnavailable
   const showTranscriptView =
-    generalPrefs.transcriptView !== undefined || generalPrefs.chatPrefsWritable
+    generalPrefs.transcriptView !== undefined || chatPrefsEditable || chatPrefsUnavailable
   const compactionReadOnly = !memoryState.compactionWritable
   const compactionBusy = compactionSaving
   const isDefaultCompaction =
@@ -181,13 +184,19 @@ export function GeneralSection({
       )}
 
       <SettingsCard title={t('settings.general.startupChat.title')} data-testid="settings-host-prefs">
+        {chatPrefsUnavailable && (
+          <SettingsBanner tone="info" data-testid="settings-chat-prefs-unavailable">
+            {t('settings.common.unavailable')}
+          </SettingsBanner>
+        )}
+
         {showLinkOpening && (
           <SettingsRow
             label={t('settings.plugins.hostPrefs.linkOpening')}
             control={
               <SettingsSegment<SettingsLinkOpeningMode>
                 value={generalPrefs.linkOpening ?? 'sidebar'}
-                disabled={!generalPrefs.chatPrefsWritable}
+                disabled={!chatPrefsEditable}
                 ariaLabel={t('settings.plugins.hostPrefs.linkOpening')}
                 data-testid="settings-general-link-opening"
                 options={[
@@ -211,7 +220,7 @@ export function GeneralSection({
               <SettingsSegment<SettingsTranscriptViewMode>
                 compact
                 value={generalPrefs.transcriptView ?? getDefaultTranscriptViewMode()}
-                disabled={!generalPrefs.chatPrefsWritable}
+                disabled={!chatPrefsEditable}
                 ariaLabel={t('settings.plugins.hostPrefs.transcriptView')}
                 data-testid="settings-general-transcript-view"
                 options={[

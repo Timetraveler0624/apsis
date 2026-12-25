@@ -11,9 +11,9 @@ import {
 import { createShellTranslator } from '../src/client/i18n.js'
 import {
   ApsisMemoryPage,
-  createMockMemoryPageAdapter,
   IdleMemoriesView,
 } from '../src/client/memory-page/index.js'
+import { createMockMemoryPageAdapter } from '../src/client/memory-page/mock-adapters.js'
 import {
   ApsisPartnerDeleteModal,
   collectPartnerOwnedSessions,

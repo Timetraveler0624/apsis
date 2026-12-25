@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import {
   includesSessionId,
   lookupBySessionId,
@@ -217,12 +217,24 @@ export function useSessionEvents(ctx: RightWingContextLike, options: RegisterRig
   }, [chat, live, props.sessionId, options])
 }
 
-function useSessionList(options: RegisterRightWingOptions, props: PanelRuntime) {
+export const MAX_CONCURRENT_CHANGES_SUMMARY_FETCHES = 4
+
+export interface ChangedFilesPanelState {
+  readonly files: readonly ReturnType<typeof normalizeChangedFiles>[number][]
+  readonly failedCount: number
+  readonly retryFailed: () => void
+}
+
+export function useSessionList(options: RegisterRightWingOptions, props: PanelRuntime) {
   const sessions = props.useSessions?.(extractSessionsListFromSnapshot)
   return sessions?.length ? sessions : options.getSessions?.() ?? EMPTY_SESSIONS
 }
 
-export function useChangedFiles(ctx: RightWingContextLike, options: RegisterRightWingOptions, props: PanelRuntime) {
+export function useChangedFilesState(
+  ctx: RightWingContextLike,
+  options: RegisterRightWingOptions,
+  props: PanelRuntime,
+): ChangedFilesPanelState {
   const { sessionId } = props
   const events = useSessionEvents(ctx, options, props)
   const timeline = props.useChat?.(extractChatTimelineFromSnapshot)
@@ -233,39 +245,144 @@ export function useChangedFiles(ctx: RightWingContextLike, options: RegisterRigh
   const workspaceCwd = session?.cwd ?? session?.workspaceRoot
   const announcements = useMemo(() =>
     extractWorkspaceChangesAnnouncements({ timeline, events }), [timeline, events])
-  const [summaries, setSummaries] = useState<Readonly<Record<number, WingHostChangesSummaryLike>>>({})
-  const pending = useRef(new Map<number, AbortController>())
 
-  // The slot is keyed by session. Appending a new announcement must not abort earlier
-  // requests, and changing sessions must never reuse a summary with the same seq.
+  const [summaries, setSummaries] = useState<Readonly<Record<number, WingHostChangesSummaryLike>>>({})
+  const [failedSeqs, setFailedSeqs] = useState<readonly number[]>([])
+  const [retryEpoch, setRetryEpoch] = useState(0)
+
+  // Separate settled successes from active in-flight AbortControllers and failed seqs (`U06`).
+  const settledRef = useRef<Set<number>>(new Set())
+  const inFlightRef = useRef<Map<number, AbortController>>(new Map())
+  const failedRef = useRef<Set<number>>(new Set())
+  const queuedSeqsRef = useRef<number[]>([])
+  const sessionIdRef = useRef(sessionId)
+  const fetchSummaryRef = useRef(options.fetchChangesSummary ?? defaultFetchHostChangesSummary)
+  fetchSummaryRef.current = options.fetchChangesSummary ?? defaultFetchHostChangesSummary
+
+  const syncFailedState = useCallback(() => {
+    const next = [...failedRef.current]
+    setFailedSeqs(prev =>
+      prev.length === next.length && prev.every((v, i) => v === next[i]) ? prev : next,
+    )
+  }, [])
+
+  const pumpQueue = useCallback((targetSessionId: string) => {
+    while (
+      inFlightRef.current.size < MAX_CONCURRENT_CHANGES_SUMMARY_FETCHES &&
+      queuedSeqsRef.current.length > 0
+    ) {
+      const seq = queuedSeqsRef.current.shift()!
+      if (
+        sessionIdRef.current !== targetSessionId ||
+        settledRef.current.has(seq) ||
+        inFlightRef.current.has(seq)
+      ) {
+        continue
+      }
+      const controller = new AbortController()
+      inFlightRef.current.set(seq, controller)
+      // Defer 1 microtask so synchronous StrictMode unmount aborts before issuing network I/O.
+      void Promise.resolve()
+        .then(() =>
+          controller.signal.aborted
+            ? undefined
+            : fetchSummaryRef.current(targetSessionId, seq, controller.signal),
+        )
+        .then(
+          summary => {
+            if (controller.signal.aborted || sessionIdRef.current !== targetSessionId) return
+            if (summary) {
+              settledRef.current.add(seq)
+              failedRef.current.delete(seq)
+              syncFailedState()
+              setSummaries(prev => (prev[seq] === summary ? prev : { ...prev, [seq]: summary }))
+            } else {
+              // Treat null / non-2xx as retryable rather than permanently pinning in `pending`.
+              failedRef.current.add(seq)
+              syncFailedState()
+            }
+          },
+          () => {
+            if (controller.signal.aborted || sessionIdRef.current !== targetSessionId) return
+            failedRef.current.add(seq)
+            syncFailedState()
+          },
+        )
+        .finally(() => {
+          if (inFlightRef.current.get(seq) === controller) {
+            inFlightRef.current.delete(seq)
+          }
+          if (sessionIdRef.current === targetSessionId && !controller.signal.aborted) {
+            pumpQueue(targetSessionId)
+          }
+        })
+    }
+  }, [syncFailedState])
+
+  // Abort all in-flight requests and clear per-session caches on session switch or unmount.
   useEffect(() => {
-    const requests = pending.current
+    sessionIdRef.current = sessionId
+    settledRef.current.clear()
+    failedRef.current.clear()
+    queuedSeqsRef.current = []
+    setSummaries({})
+    setFailedSeqs([])
+    const requests = inFlightRef.current
     return () => {
       for (const request of requests.values()) request.abort()
       requests.clear()
+      queuedSeqsRef.current = []
     }
-  }, [])
+  }, [sessionId])
+
   useEffect(() => {
-    const fetchSummary = options.fetchChangesSummary ?? defaultFetchHostChangesSummary
-    for (const { seq } of announcements) {
-      if (pending.current.has(seq)) continue
-      const request = new AbortController()
-      pending.current.set(seq, request)
-      // Skip requests cancelled by a synchronous unmount or StrictMode's first pass.
-      void Promise.resolve().then(() =>
-        request.signal.aborted ? null : fetchSummary(sessionId, seq, request.signal),
-      ).then(summary => {
-        if (!request.signal.aborted && summary) setSummaries(prev => ({ ...prev, [seq]: summary }))
-      }, () => {
-        // Keep the presented/produced fallback when a summary is unavailable.
-      })
+    // Prioritize newest turns first when loading long sessions under the concurrency cap.
+    const nextQueue: number[] = []
+    const seenInQueue = new Set<number>()
+    for (let i = announcements.length - 1; i >= 0; i -= 1) {
+      const seq = announcements[i]!.seq
+      if (
+        settledRef.current.has(seq) ||
+        inFlightRef.current.has(seq) ||
+        failedRef.current.has(seq) ||
+        seenInQueue.has(seq)
+      ) {
+        continue
+      }
+      seenInQueue.add(seq)
+      nextQueue.push(seq)
     }
-  }, [announcements, options, sessionId])
-  return useMemo(() => {
-    const files = extractChangedFilesFromDeliverables({ timeline, events, summariesBySeq: summaries, workspaceCwd })
+    queuedSeqsRef.current = nextQueue
+    pumpQueue(sessionId)
+  }, [announcements, sessionId, retryEpoch, pumpQueue])
+
+  const retryFailed = useCallback(() => {
+    if (failedRef.current.size === 0) return
+    failedRef.current.clear()
+    syncFailedState()
+    setRetryEpoch(n => n + 1)
+  }, [syncFailedState])
+
+  const files = useMemo(() => {
+    const extracted = extractChangedFilesFromDeliverables({
+      timeline,
+      events,
+      summariesBySeq: summaries,
+      workspaceCwd,
+    })
     const extra = options.getChangedFiles?.(sessionId) ?? projection ?? EMPTY_CHANGED_FILES
-    return normalizeChangedFiles([...files, ...extra])
+    return normalizeChangedFiles([...extracted, ...extra])
   }, [timeline, events, summaries, workspaceCwd, options, sessionId, projection])
+
+  return {
+    files,
+    failedCount: failedSeqs.length,
+    retryFailed,
+  }
+}
+
+export function useChangedFiles(ctx: RightWingContextLike, options: RegisterRightWingOptions, props: PanelRuntime) {
+  return useChangedFilesState(ctx, options, props).files
 }
 
 // Share a request for a given session/owner/revision across simultaneous Chat Views.

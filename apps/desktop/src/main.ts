@@ -1,8 +1,7 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import {
   app,
   BrowserWindow,
@@ -20,10 +19,12 @@ import {
 } from 'electron'
 import {
   assertDesktopPathNotUpstreamDshHome,
+  attachDesktopWebContentsGuards,
   buildDesktopPlatformLoginUrl,
   buildDesktopWindowChromeOptions,
   computeNextZoomFactor,
   createActiveNotificationTracker,
+  createBoundedDedupeSet,
   createDesktopDirectoryPickerIpcHandler,
   createDesktopFilePickerIpcHandler,
   createDesktopHotkeyManager,
@@ -32,15 +33,12 @@ import {
   createDesktopTitleBarOverlayIpcHandler,
   createDesktopWriteClipboardIpcHandler,
   createTrustedOriginPermissionHandlers,
-  DEFAULT_DESKTOP_DEV_HOTKEY,
-  DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_WINDOW_BG_COLOR,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
   DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
   DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_NAME,
-  DESKTOP_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
   DESKTOP_FLUSH_STORAGE_CHANNEL,
   DESKTOP_FULLSCREEN_CHANGE_CHANNEL,
@@ -56,19 +54,24 @@ import {
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
   extractDesktopCliArgv,
-  isSafeExternalBrowserUrl,
   isTrustedMainFrameIpcSender,
   migrateLegacyDesktopPrefsIfNeeded,
   normalizeDesktopAccountAuthMessage,
   normalizeDesktopNotificationMessage,
   parseDesktopFlags,
+  pruneStaleEphemeralUserDataDirs,
+  removeEphemeralUserDataDir,
   resolveDefaultDesktopHotkey,
   resolveDesktopAppUserModelId,
   resolveDesktopHostPort,
   resolveDesktopModeDisplaySuffix,
   resolveDesktopTitlebarMode,
   resolveDesktopUserDataTarget,
+  resolveDesktopWindowTitle,
+  resolveManagedHostWorkerLaunch,
   resolveZoomActionFromInput,
+  shutdownManagedHostChild,
+  writeEphemeralUserDataPidMarker,
   type DesktopFlags,
   type DesktopRunMode,
 } from './desktop-bridge.js'
@@ -171,6 +174,11 @@ try {
   throw error
 }
 mkdirSync(userDataTarget.userDataDir, { recursive: true })
+if (userDataTarget.isEphemeral) {
+  writeEphemeralUserDataPidMarker(userDataTarget.userDataDir)
+}
+// Reclaim stale clean userData dirs left by dead processes (e.g. Windows Chromium lock release after exit, D1-05)
+pruneStaleEphemeralUserDataDirs({ excludeDir: userDataTarget.userDataDir })
 app.setPath('userData', userDataTarget.userDataDir)
 if (userDataTarget.shouldMigrateLegacyPrefs) {
   migrateLegacyDesktopPrefsIfNeeded({
@@ -181,12 +189,16 @@ if (userDataTarget.shouldMigrateLegacyPrefs) {
 
 function cleanupEphemeralUserDataDir(): void {
   if (!userDataTarget.isEphemeral) return
-  try {
-    rmSync(userDataTarget.userDataDir, { recursive: true, force: true })
-  } catch {
-    // Ignore transient OS locks on Chromium profile files during shutdown
-  }
+  removeEphemeralUserDataDir(userDataTarget.userDataDir)
 }
+
+// Schedule final cleanup after Chromium releases LevelDB/Cache handles on quit/process exit (D1-05)
+app.once('will-quit', () => {
+  cleanupEphemeralUserDataDir()
+})
+process.once('exit', () => {
+  cleanupEphemeralUserDataDir()
+})
 
 if (flags.smoke) {
   app.disableHardwareAcceleration()
@@ -251,9 +263,9 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
   const nodeBin = resolveSystemNodeBinary()
   verifyNodeRuntimeVersion(nodeBin)
 
-  const requireFromDesktop = createRequire(import.meta.url)
-  const workerScriptPath = requireFromDesktop.resolve('@apsis-ai/host/ipc-worker')
-  const tsxLoaderUrl = pathToFileURL(requireFromDesktop.resolve('tsx')).href
+  // Prefer compiled `@apsis-ai/host/ipc-worker` (`lib/ipc-worker.js`) directly on system Node,
+  // falling back to `--import tsx` only in unbuilt source trees (`D1-07`).
+  const launchPlan = resolveManagedHostWorkerLaunch()
 
   // Resolve port policy: explicit `--port` wins; clean/custom/smoke force ephemeral `0`;
   // `prod` (3181 w/ busy fallback) and `dev` (3180) delegate default port selection to `@apsis-ai/host`.
@@ -263,11 +275,9 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
     smoke: desktopFlags.smoke,
   })
 
-  // Spawn a single Node process with `--import <tsx>` so IPC `disconnect` connects directly to the Host worker (no tsx/cli wrapper).
+  // Spawn a single Node process directly so IPC `disconnect` connects straight to the Host worker.
   const childArgs = [
-    '--import',
-    tsxLoaderUrl,
-    workerScriptPath,
+    ...launchPlan.execArgs,
     '--mode',
     desktopFlags.mode,
   ]
@@ -297,6 +307,11 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
     process.stderr.write(chunk)
   })
 
+  // Persistent post-ready error guard so async child process errors never crash the Electron main process (D1-05).
+  child.on('error', (err: Error) => {
+    console.error('[apsis-desktop] Managed Host process error:', err)
+  })
+
   const ready = new Promise<HostReadyPayload>((resolveReady, rejectReady) => {
     const onMessage = (msg: unknown) => {
       if (typeof msg !== 'object' || msg === null || !('type' in msg)) return
@@ -309,15 +324,21 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
         rejectReady(new Error(typed.message ?? 'Host process reported fatal error'))
       }
     }
+    const onError = (err: Error) => {
+      cleanup()
+      rejectReady(new Error(`Failed to spawn managed Host process: ${err.message}`))
+    }
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       cleanup()
       rejectReady(new Error(`Host process exited prematurely (code=${String(code)}, signal=${String(signal)})`))
     }
     const cleanup = () => {
       child.off('message', onMessage)
+      child.off('error', onError)
       child.off('exit', onExit)
     }
     child.on('message', onMessage)
+    child.on('error', onError)
     child.on('exit', onExit)
   })
 
@@ -325,29 +346,7 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
   let shutdownPromise: Promise<void> | undefined
   const shutdown = (): Promise<void> => {
     shuttingDownFlag = true
-    shutdownPromise ??= new Promise<void>((resolveShutdown) => {
-      if (child.exitCode !== null || child.killed) {
-        resolveShutdown()
-        return
-      }
-      const forceKillTimer = setTimeout(() => {
-        if (child.exitCode === null) {
-          child.kill('SIGKILL')
-        }
-        resolveShutdown()
-      }, 4000)
-
-      child.once('exit', () => {
-        clearTimeout(forceKillTimer)
-        resolveShutdown()
-      })
-
-      if (child.connected) {
-        child.send({ type: 'shutdown' })
-      } else {
-        child.kill('SIGTERM')
-      }
-    })
+    shutdownPromise ??= shutdownManagedHostChild(child)
     return shutdownPromise
   }
 
@@ -497,8 +496,8 @@ async function bootstrapDesktop(): Promise<void> {
     })
   }
 
-  const openedAccountAttempts = new Set<string>()
-  const focusedAccountAttempts = new Set<string>()
+  const openedAccountAttempts = createBoundedDedupeSet<string>(128)
+  const focusedAccountAttempts = createBoundedDedupeSet<string>(128)
   const attachHostAccountAuthMonitor = (handle: ManagedHostHandle): void => {
     handle.child.on('message', (rawMessage: unknown) => {
       if (isQuitting || flags.smoke) return
@@ -571,8 +570,33 @@ async function bootstrapDesktop(): Promise<void> {
   const titlebarDescriptor = resolveDesktopTitlebarMode(process.platform)
   const windowChromeOptions = buildDesktopWindowChromeOptions(process.platform)
 
+  // Global defense-in-depth WebContents guard (`D1-02`): every WebContents (main window and any
+  // derived/child contents) receives strict `setWindowOpenHandler`, `will-navigate`, and `will-frame-navigate`.
+  const openExternalSafely = (url: string): void => {
+    void shell.openExternal(url).catch((err: unknown) => {
+      console.warn('[apsis-desktop] Failed to open external URL in system browser:', err)
+    })
+  }
+  const handleWebContentsCreated = (
+    _event: Electron.Event,
+    contents: Electron.WebContents,
+  ): void => {
+    attachDesktopWebContentsGuards(contents, {
+      getHostOrigin: () => hostOrigin,
+      openExternal: openExternalSafely,
+    })
+  }
+  app.on('web-contents-created', handleWebContentsCreated)
+
+  // macOS Dock icon click restores the tray-hidden main window (`D1-09`).
+  const handleAppActivate = (): void => {
+    if (isQuitting) return
+    showAndFocusWindow()
+  }
+  app.on('activate', handleAppActivate)
+
   mainWindow = new BrowserWindow({
-    title: `Apsis · 星回${modeDisplaySuffix}`,
+    title: resolveDesktopWindowTitle(app.getLocale(), flags.mode),
     width: 1360,
     height: 860,
     minWidth: 960,
@@ -901,47 +925,11 @@ async function bootstrapDesktop(): Promise<void> {
     navigationBridge.markRendererUnready()
   })
 
-  // External HTTP(S) popup windows open in system default browser instead of hijacking the app window;
-  // non-HTTP(S) schemes such as `about:blank` (e.g. BrowserLogin popup preopen) are cleanly denied.
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    try {
-      if (new URL(url).origin !== hostOrigin) {
-        if (isSafeExternalBrowserUrl(url)) {
-          void shell.openExternal(url)
-        }
-        return { action: 'deny' }
-      }
-    } catch {
-      return { action: 'deny' }
-    }
-    return { action: 'allow' }
-  })
-
-  // Guard top-level in-window navigations (plain <a href> without target="_blank") as well
-  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    try {
-      if (new URL(navigationUrl).origin !== hostOrigin) {
-        event.preventDefault()
-        if (isSafeExternalBrowserUrl(navigationUrl)) {
-          void shell.openExternal(navigationUrl)
-        }
-      }
-    } catch {
-      event.preventDefault()
-    }
-  })
-
-  // Guard child iframe navigations (e.g. offline sandboxed srcDoc artifacts attempting self-navigation)
-  mainWindow.webContents.on('will-frame-navigate', (event) => {
-    if (event.isMainFrame) return
-    const url = event.url
-    if (url === 'about:srcdoc' || url === 'about:blank') return
-    try {
-      if (new URL(url).origin === hostOrigin) return
-    } catch {
-      // Fall through and block malformed URLs
-    }
-    event.preventDefault()
+  // Attach strict window-open (always deny, opening safe external HTTP(S) in system browser),
+  // top-level navigation, and child iframe navigation guards (`D1-02`).
+  attachDesktopWebContentsGuards(mainWindow.webContents, {
+    getHostOrigin: () => hostOrigin,
+    openExternal: openExternalSafely,
   })
 
   // H10 Lifecycle Rule: closing the window hides to tray; full quit terminates everything cleanly
@@ -1061,6 +1049,8 @@ async function bootstrapDesktop(): Promise<void> {
       isQuitting = true
       process.off('SIGINT', handleTerminationSignal)
       process.off('SIGTERM', handleTerminationSignal)
+      app.off('web-contents-created', handleWebContentsCreated)
+      app.off('activate', handleAppActivate)
       // Flush & close the renderer window first so `pagehide`/`beforeunload` handlers and pending
       // `localStorage` commits reach Chromium's StorageService and flush to LevelDB before exit.
       flushChromiumStorage()
@@ -1090,7 +1080,8 @@ async function bootstrapDesktop(): Promise<void> {
       tray = null
       await currentHost.shutdown()
       flushChromiumStorage()
-      cleanupEphemeralUserDataDir()
+      // Ephemeral userData cleanup also runs in `will-quit` / `process.once('exit')` after Chromium
+      // releases LevelDB handles, plus stale-dir pruning on next startup (`D1-05`).
       cleanupFinished = true
     })()
     return cleanupPromise

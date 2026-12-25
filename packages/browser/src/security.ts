@@ -268,10 +268,81 @@ export function validateInterceptedRequestUrl(
 }
 
 /**
+ * Format any CDP endpoint URL into a credential-free safe origin (`protocol//host`),
+ * stripping userinfo, path, query, and fragment so tokens/secrets can never leak into
+ * errors, status snapshots, or model tool results.
+ */
+export function formatSafeCdpEndpoint(rawUrl: string): string {
+  if (typeof rawUrl !== 'string') return '[redacted-url]'
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return '[redacted-url]'
+  try {
+    const parsed = new URL(trimmed)
+    const proto = parsed.protocol.toLowerCase()
+    if ((proto === 'http:' || proto === 'https:' || proto === 'ws:' || proto === 'wss:') && parsed.host) {
+      return `${proto}//${parsed.host}`
+    }
+  } catch {
+    // Fall through to redaction for malformed strings that may still carry ?token= or user:pass@
+  }
+  return '[redacted-url]'
+}
+
+const ANY_NETWORK_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>)\]}]+/gi
+
+/**
+ * Scrub any credentialed/full HTTP(S)/WS(S) URLs from CDP or transport error text,
+ * keeping only protocol, host, and port while stripping userinfo, path, query, fragment,
+ * and avoiding raw underlying `cause` leakage.
+ */
+export function sanitizeCdpErrorMessage(
+  raw: unknown,
+  sensitiveUrls?: readonly (string | null | undefined)[],
+): string {
+  let msg = raw instanceof Error ? raw.message : typeof raw === 'string' ? raw : String(raw ?? 'Unknown error')
+  if (!msg || !msg.trim()) {
+    msg = 'Unknown error'
+  }
+  if (sensitiveUrls && sensitiveUrls.length > 0) {
+    for (const candidate of sensitiveUrls) {
+      if (typeof candidate !== 'string') continue
+      const trimmed = candidate.trim()
+      if (!trimmed) continue
+      const safe = formatSafeCdpEndpoint(trimmed)
+      const variants = new Set<string>([trimmed, trimmed.replace(/\/+$/, '')])
+      try {
+        const parsed = new URL(trimmed)
+        variants.add(parsed.href)
+        variants.add(parsed.href.replace(/\/+$/, ''))
+      } catch {
+        // Ignore unparseable sensitive candidate
+      }
+      for (const variant of variants) {
+        if (variant && variant !== safe && msg.includes(variant)) {
+          msg = msg.split(variant).join(safe)
+        }
+      }
+    }
+  }
+  msg = msg.replace(ANY_NETWORK_URL_RE, matched => {
+    let trailing = ''
+    let core = matched
+    while (core.length > 0 && /[.,;:!?]$/.test(core)) {
+      trailing = core.slice(-1) + trailing
+      core = core.slice(0, -1)
+    }
+    return `${formatSafeCdpEndpoint(core)}${trailing}`
+  })
+  return msg
+}
+
+/**
  * Validate optional `customCdpUrl` setting (`http://`, `https://`, `ws://`, `wss://`, or empty string to disable).
+ * Enforces cloud metadata & Apsis host loopback port blocking just like navigation URLs.
  */
 export function validateCustomCdpUrl(
   rawUrl: string,
+  options?: UrlValidationOptions,
 ): { readonly ok: true; readonly normalizedUrl: string } | { readonly ok: false; readonly reason: string } {
   if (typeof rawUrl !== 'string') {
     return { ok: false, reason: 'Custom CDP URL must be a string.' }
@@ -287,7 +358,10 @@ export function validateCustomCdpUrl(
   try {
     parsed = new URL(trimmed)
   } catch {
-    return { ok: false, reason: `Invalid custom CDP URL "${trimmed}".` }
+    return {
+      ok: false,
+      reason: 'Invalid custom CDP URL. Include an explicit http://, https://, ws://, or wss:// scheme with a valid host.',
+    }
   }
   const proto = parsed.protocol.toLowerCase()
   if (proto !== 'http:' && proto !== 'https:' && proto !== 'ws:' && proto !== 'wss:') {
@@ -296,8 +370,9 @@ export function validateCustomCdpUrl(
       reason: `Unsupported custom CDP URL scheme "${proto}". Expected http://, https://, ws://, or wss://.`,
     }
   }
-  if (!parsed.hostname) {
-    return { ok: false, reason: 'Custom CDP URL is missing a hostname.' }
+  const hostBlock = checkHostAndPorts(parsed, proto, options)
+  if (hostBlock && !hostBlock.ok) {
+    return { ok: false, reason: hostBlock.reason }
   }
   return { ok: true, normalizedUrl: parsed.href.replace(/\/$/, '') }
 }

@@ -100,15 +100,15 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       ['truncated', (txt: string) => txt.slice(0, Math.floor(txt.length / 2))],
       [
         'profiles-not-array',
-        () => JSON.stringify({ schemaVersion: 1, activeAgentId: 'clair', profiles: {} }),
+        () => JSON.stringify({ schemaVersion: 1, activeAgentId: 'celia', profiles: {} }),
       ],
     ] as const) {
       const root = makeTempDir(`apsis-b3-p03-${label}-`)
       const dshHome = join(root, 'dsh')
       const s1 = new AgentProfileStore({ dshHomeDir: dshHome, userHomeDir: join(root, 'home') })
-      s1.createProfile({ agentId: 'clair', displayName: 'Clair' })
-      s1.createProfile({ agentId: 'liora', displayName: 'Liora' })
-      s1.setActiveAgentId('clair')
+      s1.createProfile({ agentId: 'celia', displayName: 'Celia' })
+      s1.createProfile({ agentId: 'lyra', displayName: 'Lyra' })
+      s1.setActiveAgentId('celia')
 
       const origText = readFileSync(s1.profilesFilePath, 'utf8')
       writeFileSync(s1.profilesFilePath, mutate(origText), 'utf8')
@@ -132,7 +132,7 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     const rootV2 = makeTempDir('apsis-b3-p03-v2-')
     const dshV2 = join(rootV2, 'dsh')
     const sv1 = new AgentProfileStore({ dshHomeDir: dshV2, userHomeDir: join(rootV2, 'home') })
-    sv1.createProfile({ agentId: 'liora', displayName: 'Liora' })
+    sv1.createProfile({ agentId: 'lyra', displayName: 'Lyra' })
     const rawObj = JSON.parse(readFileSync(sv1.profilesFilePath, 'utf8')) as {
       schemaVersion: number
       topFuture?: string
@@ -145,8 +145,8 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
 
     const sv2 = new AgentProfileStore({ dshHomeDir: dshV2, userHomeDir: join(rootV2, 'home') })
     expect(sv2.isReadOnlyDegraded()).toBe(true)
-    expect(sv2.listProfiles().map(p => p.agentId)).toEqual(['default', 'liora'])
-    expect(() => sv2.updateProfile('liora', { bio: 'should fail' })).toThrow(
+    expect(sv2.listProfiles().map(p => p.agentId)).toEqual(['default', 'lyra'])
+    expect(() => sv2.updateProfile('lyra', { bio: 'should fail' })).toThrow(
       /read-only degraded mode/i,
     )
     const afterV2 = JSON.parse(readFileSync(sv1.profilesFilePath, 'utf8')) as typeof rawObj
@@ -162,10 +162,10 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       userHomeDir: join(rootV2, 'home'),
     })
     expect(sv1Reloaded.isReadOnlyDegraded()).toBe(false)
-    sv1Reloaded.updateProfile('liora', { bio: 'updated bio' })
+    sv1Reloaded.updateProfile('lyra', { bio: 'updated bio' })
     const afterWrite = JSON.parse(readFileSync(sv1.profilesFilePath, 'utf8')) as typeof rawObj
     expect(afterWrite.topFuture).toBe('keep-me')
-    expect(afterWrite.profiles.find(p => p.agentId === 'liora')?.futureField).toBe('v2-meta')
+    expect(afterWrite.profiles.find(p => p.agentId === 'lyra')?.futureField).toBe('v2-meta')
   })
 
   it('A-P1-01 / A-P1-02 / A-P2-02: blocks device/trailing-dot/loopback-UNC/default-UNC paths, caps persona at 64 KiB, and never blocks event loop on UNC when enabled', () => {
@@ -173,11 +173,11 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     const dshHome = join(root, 'dsh')
     const home = join(root, 'home')
     const upstreamDsh = join(home, '.dsh')
-    const memCore = join(dshHome, 'memory', 'agents', 'liora', 'CORE.md')
+    const memCore = join(dshHome, 'memory', 'agents', 'lyra', 'CORE.md')
     mkdirSync(upstreamDsh, { recursive: true })
-    mkdirSync(join(dshHome, 'memory', 'agents', 'liora'), { recursive: true })
+    mkdirSync(join(dshHome, 'memory', 'agents', 'lyra'), { recursive: true })
     writeFileSync(join(upstreamDsh, 'secret.md'), 'SECRET', 'utf8')
-    writeFileSync(memCore, 'LIORA-CORE', 'utf8')
+    writeFileSync(memCore, 'LYRA-CORE', 'utf8')
 
     // Device prefixes, trailing dot/space, loopback/admin UNC, default UNC all blocked
     for (const badPath of [
@@ -210,18 +210,18 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     ).toThrow(/loopback or an administrative share/i)
 
     // Memory's resolveSafeTargetPersonaFile also blocks device paths, UNC, and cross-agent CORE.md
-    const clairPaths = {
-      agentId: 'clair',
-      agentDir: join(dshHome, 'memory', 'agents', 'clair'),
+    const celiaPaths = {
+      agentId: 'celia',
+      agentDir: join(dshHome, 'memory', 'agents', 'celia'),
     } as Parameters<typeof resolveSafeTargetPersonaFile>[0]
     expect(() =>
-      resolveSafeTargetPersonaFile(clairPaths, 'SOUL.md', `\\\\?\\${memCore}`, {
+      resolveSafeTargetPersonaFile(celiaPaths, 'SOUL.md', `\\\\?\\${memCore}`, {
         memoryRootDir: join(dshHome, 'memory'),
         userHomeDir: home,
       }),
     ).toThrow(/Refusing unsafe explicit persona target/i)
     expect(() =>
-      resolveSafeTargetPersonaFile(clairPaths, 'SOUL.md', memCore, {
+      resolveSafeTargetPersonaFile(celiaPaths, 'SOUL.md', memCore, {
         memoryRootDir: join(dshHome, 'memory'),
         userHomeDir: home,
       }),
@@ -282,14 +282,14 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     let ctx = await boot()
     ctx.apsisAgentProfile.writeManagedPersona('default', 'PERSONA=default-v1')
     ctx.apsisAgentProfile.createProfile({
-      agentId: 'clair',
-      displayName: 'Clair',
-      initialPersonaContent: 'PERSONA=clair-v1',
+      agentId: 'celia',
+      displayName: 'Celia',
+      initialPersonaContent: 'PERSONA=celia-v1',
     })
 
     // Cold / phantom session rejected with 404
     await expect(
-      ctx.apsisAgentProfile.bindSessionToAgent('not-live-session', 'clair'),
+      ctx.apsisAgentProfile.bindSessionToAgent('not-live-session', 'celia'),
     ).rejects.toMatchObject({ code: 'APSIS_AGENT_NOT_FOUND', statusCode: 404 })
 
     // Passive default session persists binding & frozen persona once started -> survives active switch & restart
@@ -302,7 +302,7 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     )
     expect(before).toContain('PERSONA=default-v1')
 
-    ctx.apsisAgentProfile.setActiveAgentId('clair')
+    ctx.apsisAgentProfile.setActiveAgentId('celia')
     await ctx.fiber.dispose()
 
     ctx = await boot()
@@ -316,28 +316,28 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     // Fork & agent recreation keep frozen v1 persona after editing to v2
     const parent = makeMockSession('sess-parent', root)
     live.set('sess-parent', parent)
-    await ctx.apsisAgentProfile.bindSessionToAgent(parent, 'clair', { preservePreset: true })
+    await ctx.apsisAgentProfile.bindSessionToAgent(parent, 'celia', { preservePreset: true })
     parent.append('turn/start', { turn: 1 })
     const pV1 = renderPrompt(
       await ctx.systemPrompt.assemble({ agent: { id: parent.id, session: parent, ctx } } as never),
     )
-    expect(pV1).toContain('PERSONA=clair-v1')
+    expect(pV1).toContain('PERSONA=celia-v1')
 
-    ctx.apsisAgentProfile.writeManagedPersona('clair', 'PERSONA=clair-v2')
+    ctx.apsisAgentProfile.writeManagedPersona('celia', 'PERSONA=celia-v2')
 
     const fork = makeMockSession('sess-fork', root, { started: true, parent: 'sess-parent' })
     live.set('sess-fork', fork)
     const forkRendered = renderPrompt(
       await ctx.systemPrompt.assemble({ agent: { id: fork.id, session: fork, ctx } } as never),
     )
-    expect(forkRendered).toContain('PERSONA=clair-v1')
+    expect(forkRendered).toContain('PERSONA=celia-v1')
 
     ctx.emit('agent/disposed', { agent: { id: parent.id, session: parent, ctx } as never })
     ctx.emit('agent/created', { agent: { id: parent.id, session: parent, ctx } as never })
     const recreatedRendered = renderPrompt(
       await ctx.systemPrompt.assemble({ agent: { id: parent.id, session: parent, ctx } } as never),
     )
-    expect(recreatedRendered).toContain('PERSONA=clair-v1')
+    expect(recreatedRendered).toContain('PERSONA=celia-v1')
 
     await ctx.fiber.dispose()
   })
@@ -540,25 +540,25 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
 
       // A-P2-09: growth proposal locks fileA at creation; relinking agent to fileB forces re-confirmation!
       ap.createProfile({
-        agentId: 'liora',
-        displayName: 'Liora',
+        agentId: 'lyra',
+        displayName: 'Lyra',
         personaSource: { kind: 'external', filePath: fileA },
       })
-      const lioraProposalFile = join(
+      const lyraProposalFile = join(
         dshHome,
         'memory',
         'agents',
-        'liora',
+        'lyra',
         'inbox',
         'growth_proposals.md',
       )
-      mkdirSync(dirname(lioraProposalFile), { recursive: true })
+      mkdirSync(dirname(lyraProposalFile), { recursive: true })
       writeFileSync(
-        lioraProposalFile,
+        lyraProposalFile,
         [
           '# Growth Proposals',
           '',
-          '## [pending] `gp_liora_retarget` · retarget guard test',
+          '## [pending] `gp_lyra_retarget` · retarget guard test',
           `<!-- proposal direction:agent_to_user created_at:2026-12-13T00:00:00.000Z agent_approved:true user_approved:false target:SOUL.md target_file:${encodeURIComponent(fileA)} -->`,
           '',
           'retarget guard test',
@@ -571,14 +571,14 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
         ].join('\n'),
         'utf8',
       )
-      const draft = mem.listGrowthProposals('liora').find(p => p.id === 'gp_liora_retarget')!
+      const draft = mem.listGrowthProposals('lyra').find(p => p.id === 'gp_lyra_retarget')!
       expect(draft.resolvedTargetFilePath).toBe(fileA)
 
-      // Relink liora from fileA to fileB before user finalizes acceptance!
-      ap.linkExternalPersona('liora', fileB)
+      // Relink lyra from fileA to fileB before user finalizes acceptance!
+      ap.linkExternalPersona('lyra', fileB)
 
       const retargetRes = await mem.reviewGrowthProposal(draft.id, {
-        agentId: 'liora',
+        agentId: 'lyra',
         actor: 'user',
         decision: 'accept',
         targetRelPath: 'SOUL.md',
@@ -592,7 +592,7 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
 
       // Once agent re-approves for fileB, it applies cleanly to fileB
       const finalRes = await mem.reviewGrowthProposal(draft.id, {
-        agentId: 'liora',
+        agentId: 'lyra',
         actor: 'agent',
         decision: 'accept',
         targetRelPath: 'SOUL.md',
@@ -779,29 +779,29 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       expect(ap.getDefaultAgentId()).toBe('default')
 
       // Create workspace with AGENTS.md matching external persona -> emits overlap warning!
-      const ws = join(root, 'liora-home')
+      const ws = join(root, 'lyra-home')
       mkdirSync(ws, { recursive: true })
       const wsAgentsMd = join(ws, 'AGENTS.md')
-      writeFileSync(wsAgentsMd, '# Liora workspace AGENTS.md\n', 'utf8')
+      writeFileSync(wsAgentsMd, '# Lyra workspace AGENTS.md\n', 'utf8')
       ap.createProfile({
-        agentId: 'liora',
-        displayName: 'Liora',
+        agentId: 'lyra',
+        displayName: 'Lyra',
         defaultWorkspace: ws,
         personaSource: { kind: 'external', filePath: wsAgentsMd },
       })
-      const overlapRead = ap.readPersonaPrompt('liora')
+      const overlapRead = ap.readPersonaPrompt('lyra')
       expect(overlapRead.status.warning).toMatch(/overlaps workspace AGENTS\.md/i)
 
       // Volatile defaultAgentId updates live in-place without plugin reload!
-      volatileDefaultId = 'liora'
-      expect(ap.getDefaultAgentId()).toBe('liora')
+      volatileDefaultId = 'lyra'
+      expect(ap.getDefaultAgentId()).toBe('lyra')
       volatileDefaultId = 'default'
 
       // unlinkExternalPersona removes stale `.external-persona.cache.md` & `.meta.json`
-      const cacheFile = join(dshHome, 'agents', 'liora', '.external-persona.cache.md')
-      const metaFile = join(dshHome, 'agents', 'liora', '.external-persona.meta.json')
+      const cacheFile = join(dshHome, 'agents', 'lyra', '.external-persona.cache.md')
+      const metaFile = join(dshHome, 'agents', 'lyra', '.external-persona.meta.json')
       expect(existsSync(cacheFile)).toBe(true)
-      ap.unlinkExternalPersona('liora', true)
+      ap.unlinkExternalPersona('lyra', true)
       expect(existsSync(cacheFile)).toBe(false)
       expect(existsSync(metaFile)).toBe(false)
 
@@ -812,11 +812,11 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       const agentCmd = registeredCommands.get('agent')!
       const useRes = await agentCmd.handler({
         agent: { id: blank.id, session: blank, ctx } as never,
-        rawInput: 'use liora',
+        rawInput: 'use lyra',
         attachments: [],
       } as never)
       expect(useRes).toMatchObject({ kind: 'success' })
-      expect(ap.resolveAgentIdForSession(blank)).toBe('liora')
+      expect(ap.resolveAgentIdForSession(blank)).toBe('lyra')
       expect(ap.getActiveAgentId()).toBe('default')
 
       // Delete & recreate same agentId overwrites old SOUL.md cleanly (`A-P2-03`)
@@ -870,8 +870,10 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       )
       expect(customRef).not.toContain('disable_bundle')
       expect(customRef).toContain('set_bundle')
-      expect(skillMd).toContain('index.json')
-      expect(skillMd).toMatch(/authentication/i)
+      expect(customRef).not.toContain('rollback_custom_bundle')
+      expect(skillMd).not.toContain('backup_custom_bundle')
+      expect(skillMd).toContain('cordis_inspect')
+      expect(skillMd).toContain('plugin_manager')
     } finally {
       await ctx.fiber.dispose()
     }

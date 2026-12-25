@@ -104,6 +104,32 @@ export class BtwIndexStore {
     return key ? this.records.get(key) : undefined
   }
 
+  /**
+   * Side-effect-free disk check of whether `sessionId` is already persisted as `promoted: true`
+   * in `apsis-btw-index.json` (used under the session lifecycle lock before destructive operations).
+   */
+  readPersistedPromotedFlag(sessionId: string): boolean {
+    const key = normalizeBtwSessionId(sessionId)
+    if (!key || !existsSync(this.filePath)) return false
+    try {
+      const rawText = readUtf8SyncWithRetry(this.filePath)
+      const parsed = JSON.parse(rawText) as Partial<PersistedBtwIndexFile>
+      if (!parsed || typeof parsed !== 'object' || !parsed.branches || typeof parsed.branches !== 'object') {
+        return false
+      }
+      const direct = parsed.branches[key]
+      if (isValidPersistedBranch(direct)) return direct.promoted
+      for (const entry of Object.values(parsed.branches)) {
+        if (isValidPersistedBranch(entry) && normalizeBtwSessionId(entry.sessionId) === key) {
+          return entry.promoted
+        }
+      }
+    } catch {
+      // Ignore unreadable index; in-memory store & session event log remain checked
+    }
+    return false
+  }
+
   list(): PersistedBtwBranchRecord[] {
     return [...this.records.values()]
   }

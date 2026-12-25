@@ -17,6 +17,8 @@ import type {
   ApsisMultiplexSseFrame,
   CoreInfraEditableSettings,
   ModelRouteConfig,
+  MultiplexTopicAvailability,
+  MultiplexTopicEnvelope,
 } from '../types.js'
 
 import {
@@ -82,6 +84,16 @@ export interface ApsisCoreInfraClientService {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
   refresh(topic?: string): Promise<void>
   clearCompactionError(sessionId: string): Promise<void>
+  /** Current host/bridge instance ID observed from `/api/apsis/stream` or `/api/apsis/snapshot` (`C05`). */
+  getInstanceId?(): string | null
+  /** Availability state for a topic (`loading` / `ready` / `unavailable` / `disconnected`, `C07`). */
+  getTopicStatus?(topic: string): MultiplexTopicAvailability
+  /** Subscribe to availability status changes for a specific topic (`C07`). */
+  subscribeTopicStatus?(topic: string, listener: () => void): () => void
+  /** Subscribe to host/core instance generation changes so domain clients reset inner revision watermarks (`C05`). */
+  subscribeInstanceChange?(listener: (nextInstanceId: string) => void): () => void
+  /** Subscribe to per-topic reset events (host restart, topic producer re-mount, or topic removal; `C05`/`C07`). */
+  subscribeTopicReset?(topic: string, listener: () => void): () => void
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -117,62 +129,339 @@ export const inject = ['slots', 'locale', 'configForms', 'remote']
 export function apply(ctx: Context): () => void {
   const topicStores = new Map<string, SnapshotStore<unknown>>()
   const topicRevisions = new Map<string, number>()
+  const topicProducerIds = new Map<string, string>()
+  const topicGenerations = new Map<string, number>()
+  const topicStatuses = new Map<string, MultiplexTopicAvailability>()
+  const topicStatusListeners = new Map<string, Set<() => void>>()
+  const topicResetListeners = new Map<string, Set<() => void>>()
+  const instanceChangeListeners = new Set<(nextInstanceId: string) => void>()
+  const inFlightTopicFetches = new Map<
+    string,
+    { readonly epoch: number; readonly promise: Promise<void> }
+  >()
+  let currentInstanceId: string | null = null
+  let streamEpoch = 0
   let disposed = false
   let eventSource: EventSource | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 
-  const applyTopicEnvelope = (topic: string, revision: number, data: unknown): void => {
+  const notifyTopicStatus = (topic: string): void => {
+    const set = topicStatusListeners.get(topic)
+    if (!set) return
+    for (const listener of [...set]) {
+      try {
+        listener()
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  const notifyTopicReset = (topic: string): void => {
+    const set = topicResetListeners.get(topic)
+    if (!set) return
+    for (const listener of [...set]) {
+      try {
+        listener()
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  const notifyInstanceChange = (nextId: string): void => {
+    for (const listener of [...instanceChangeListeners]) {
+      try {
+        listener(nextId)
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+    const allTopics = new Set<string>([
+      ...topicStores.keys(),
+      ...topicResetListeners.keys(),
+    ])
+    for (const topic of allTopics) {
+      notifyTopicReset(topic)
+    }
+  }
+
+  const setTopicStatus = (topic: string, nextStatus: MultiplexTopicAvailability): void => {
+    const prev = topicStatuses.get(topic)
+    if (prev === nextStatus) return
+    topicStatuses.set(topic, nextStatus)
+    notifyTopicStatus(topic)
+  }
+
+  const getTopicStatus = (topic: string): MultiplexTopicAvailability =>
+    topicStatuses.get(topic) ?? 'loading'
+
+  /**
+   * Pure store lookup/creation without triggering an HTTP fetch (`C04`).
+   * Used by SSE frames and full-snapshot refresh so topics already populated by welcome frames
+   * never issue redundant follow-up GET requests.
+   */
+  const ensureTopicStore = <T,>(topic: string): SnapshotStore<T | null> => {
+    let existing = topicStores.get(topic) as SnapshotStore<T | null> | undefined
+    if (!existing) {
+      existing = createSnapshotStore<T | null>(null)
+      topicStores.set(topic, existing as SnapshotStore<unknown>)
+      if (!topicStatuses.has(topic)) {
+        topicStatuses.set(topic, 'loading')
+      }
+    }
+    return existing
+  }
+
+  const reconcileInstanceId = (
+    incomingRaw: unknown,
+    source: 'sse' | 'fetch',
+    reqEpoch?: number,
+    reqInstanceId?: string | null,
+  ): boolean => {
+    const incoming =
+      typeof incomingRaw === 'string' && incomingRaw.trim().length > 0
+        ? incomingRaw.trim()
+        : null
+
+    if (source === 'fetch' && reqEpoch !== undefined && reqEpoch !== streamEpoch) {
+      // A newer host instance generation was already observed while this HTTP GET was in flight.
+      // Reject stale responses from the prior instance (or untagged responses from before the switch).
+      if (!incoming || incoming === reqInstanceId || (currentInstanceId !== null && incoming !== currentInstanceId)) {
+        return false
+      }
+    }
+
+    if (!incoming) return true
+
+    if (currentInstanceId === null) {
+      currentInstanceId = incoming
+      return true
+    }
+
+    if (incoming !== currentInstanceId) {
+      currentInstanceId = incoming
+      streamEpoch += 1
+      topicRevisions.clear()
+      topicProducerIds.clear()
+      topicGenerations.clear()
+      inFlightTopicFetches.clear()
+      notifyInstanceChange(incoming)
+    }
+    return true
+  }
+
+  const bumpTopicGeneration = (topic: string): number => {
+    const next = (topicGenerations.get(topic) ?? 0) + 1
+    topicGenerations.set(topic, next)
+    return next
+  }
+
+  const applyTopicEnvelope = (
+    topic: string,
+    revision: number,
+    data: unknown,
+    producerId?: unknown,
+    options?: {
+      readonly source?: 'sse' | 'fetch'
+      readonly reqTopicGen?: number
+      readonly reqTopicRev?: number
+    },
+  ): void => {
+    const prevRev = topicRevisions.get(topic) ?? 0
+    // Within a single host instanceId, topic revisions are strictly monotonic across producer
+    // re-mounts (`topicRevisionHighWater`). Compare revision BEFORE switching producers so a
+    // stale HTTP GET from an older producer (e.g. rev 4) can NEVER regress a newer producer's
+    // SSE frame (e.g. rev 5).
+    if (revision < prevRev) return
+
+    const curTopicGen = topicGenerations.get(topic) ?? 0
+    if (options?.source === 'fetch') {
+      const advancedDuringFetch =
+        (options.reqTopicGen !== undefined && options.reqTopicGen !== curTopicGen) ||
+        (options.reqTopicRev !== undefined && prevRev > options.reqTopicRev)
+      if (advancedDuringFetch && revision <= prevRev) {
+        return
+      }
+    }
+
+    const cleanProducerId =
+      typeof producerId === 'string' && producerId.trim().length > 0 ? producerId.trim() : null
+    if (cleanProducerId) {
+      const prevProducer = topicProducerIds.get(topic)
+      if (prevProducer !== undefined && prevProducer !== cleanProducerId) {
+        // Switching to a new producer within the same host requires a strictly newer revision
+        if (revision <= prevRev) return
+        topicProducerIds.set(topic, cleanProducerId)
+        bumpTopicGeneration(topic)
+        notifyTopicReset(topic)
+      } else if (prevProducer === undefined) {
+        topicProducerIds.set(topic, cleanProducerId)
+      }
+    }
     // Never overwrite valid snapshot data when a producer emitted `{ error }` without `data`
     if (data === undefined) return
+    const target = ensureTopicStore<unknown>(topic)
+    topicRevisions.set(topic, revision)
+    setTopicStatus(topic, 'ready')
+    target.set(data)
+  }
+
+  const applyTopicRemoved = (topic: string, revision: number): void => {
     const prevRev = topicRevisions.get(topic) ?? 0
     if (revision < prevRev) return
     topicRevisions.set(topic, revision)
+    topicProducerIds.delete(topic)
+    bumpTopicGeneration(topic)
     const target = topicStores.get(topic)
-    target?.set(data)
+    target?.set(null)
+    setTopicStatus(topic, 'unavailable')
+    notifyTopicReset(topic)
+  }
+
+  const reconcileTopicManifest = (
+    presentTopics: ReadonlySet<string>,
+    shouldSkipRemoval?: (topic: string) => boolean,
+  ): void => {
+    const knownTopics = new Set<string>([
+      ...topicStores.keys(),
+      ...topicStatuses.keys(),
+      ...topicRevisions.keys(),
+    ])
+    for (const topic of knownTopics) {
+      if (presentTopics.has(topic)) continue
+      if (shouldSkipRemoval?.(topic)) continue
+      topicProducerIds.delete(topic)
+      topicRevisions.delete(topic)
+      bumpTopicGeneration(topic)
+      topicStores.get(topic)?.set(null)
+      setTopicStatus(topic, 'unavailable')
+      notifyTopicReset(topic)
+    }
+  }
+
+  const fetchTopicOnce = (topic: string, fallbackUrl?: string): Promise<void> => {
+    const existing = inFlightTopicFetches.get(topic)
+    if (existing && existing.epoch === streamEpoch) {
+      return existing.promise
+    }
+    const reqEpoch = streamEpoch
+    const reqInstanceId = currentInstanceId
+    const reqTopicGen = topicGenerations.get(topic) ?? 0
+    const reqTopicRev = topicRevisions.get(topic) ?? 0
+    let inFlightPromise!: Promise<void>
+    inFlightPromise = (async () => {
+      try {
+        const envelopeUrl = `${MULTIPLEX_SNAPSHOT_ENDPOINT}?topic=${encodeURIComponent(topic)}`
+        const resp = await fetch(envelopeUrl, { credentials: 'same-origin' })
+        if (disposed) return
+        if (resp.ok) {
+          const payload = (await resp.json()) as {
+            instanceId?: unknown
+            producerId?: unknown
+            revision?: unknown
+            data?: unknown
+            error?: unknown
+          }
+          if (disposed || !payload || typeof payload !== 'object') return
+          if (!reconcileInstanceId(payload.instanceId, 'fetch', reqEpoch, reqInstanceId)) return
+          const switchedInstance = streamEpoch !== reqEpoch
+          if (typeof payload.revision === 'number' && payload.data !== undefined) {
+            applyTopicEnvelope(
+              topic,
+              payload.revision,
+              payload.data,
+              payload.producerId,
+              switchedInstance
+                ? { source: 'fetch' }
+                : { source: 'fetch', reqTopicGen, reqTopicRev },
+            )
+          }
+          return
+        }
+
+        if (resp.status === 404) {
+          let errPayload: { instanceId?: unknown } | undefined
+          try {
+            errPayload = (await resp.json()) as { instanceId?: unknown }
+          } catch {
+            // Non-JSON 404 body is fine
+          }
+          if (disposed) return
+          if (
+            errPayload &&
+            !reconcileInstanceId(errPayload.instanceId, 'fetch', reqEpoch, reqInstanceId)
+          ) {
+            return
+          }
+          const switchedInstance = streamEpoch !== reqEpoch
+          const topicAdvancedDuringFetch =
+            !switchedInstance &&
+            ((topicGenerations.get(topic) ?? 0) !== reqTopicGen ||
+              (topicRevisions.get(topic) ?? 0) > reqTopicRev)
+          if (topicAdvancedDuringFetch) return
+          const postReconcileEpoch = streamEpoch
+          if (fallbackUrl && postReconcileEpoch === streamEpoch && !topicRevisions.has(topic)) {
+            const fbResp = await fetch(fallbackUrl, { credentials: 'same-origin' })
+            if (disposed || postReconcileEpoch !== streamEpoch || topicRevisions.has(topic)) return
+            if (fbResp.ok) {
+              const fbPayload = (await fbResp.json()) as unknown
+              if (disposed || postReconcileEpoch !== streamEpoch || topicRevisions.has(topic)) return
+              setTopicStatus(topic, 'ready')
+              ensureTopicStore<unknown>(topic).set(fbPayload)
+              return
+            }
+          }
+          if (postReconcileEpoch === streamEpoch && !topicRevisions.has(topic)) {
+            topicProducerIds.delete(topic)
+            bumpTopicGeneration(topic)
+            topicStores.get(topic)?.set(null)
+            setTopicStatus(topic, 'unavailable')
+            notifyTopicReset(topic)
+          }
+          return
+        }
+
+        // Standalone fallback URL only when multiplex topic endpoint is unavailable AND no newer SSE frame arrived
+        if (
+          fallbackUrl &&
+          reqEpoch === streamEpoch &&
+          !topicRevisions.has(topic) &&
+          (topicGenerations.get(topic) ?? 0) === reqTopicGen
+        ) {
+          const fbResp = await fetch(fallbackUrl, { credentials: 'same-origin' })
+          if (!fbResp.ok || disposed || reqEpoch !== streamEpoch || topicRevisions.has(topic)) return
+          const fbPayload = (await fbResp.json()) as unknown
+          if (disposed || reqEpoch !== streamEpoch || topicRevisions.has(topic)) return
+          setTopicStatus(topic, 'ready')
+          ensureTopicStore<unknown>(topic).set(fbPayload)
+        }
+      } catch {
+        // Ignore transient bootstrap fetch errors; multiplexed SSE stream will sync
+      } finally {
+        const cur = inFlightTopicFetches.get(topic)
+        if (cur && cur.promise === inFlightPromise) {
+          inFlightTopicFetches.delete(topic)
+        }
+      }
+    })()
+
+    inFlightTopicFetches.set(topic, { epoch: reqEpoch, promise: inFlightPromise })
+    return inFlightPromise
   }
 
   const getOrCreateTopicStore = <T,>(
     topic: string,
     fallbackSnapshotUrl?: string,
   ): SnapshotStore<T | null> => {
-    let existing = topicStores.get(topic) as SnapshotStore<T | null> | undefined
-    if (!existing) {
-      existing = createSnapshotStore<T | null>(null)
-      topicStores.set(topic, existing as SnapshotStore<unknown>)
+    const store = ensureTopicStore<T>(topic)
+    const status = topicStatuses.get(topic)
+    const hasData = store.getSnapshot() !== null || topicRevisions.has(topic)
+    // Only cold-fetch when this topic has not yet received data and is not already known unavailable (`C04`).
+    if (!hasData && status !== 'unavailable') {
       void fetchTopicOnce(topic, fallbackSnapshotUrl)
     }
-    return existing
-  }
-
-  const fetchTopicOnce = async (topic: string, fallbackUrl?: string): Promise<void> => {
-    try {
-      const envelopeUrl = `${MULTIPLEX_SNAPSHOT_ENDPOINT}?topic=${encodeURIComponent(topic)}`
-      const resp = await fetch(envelopeUrl, { credentials: 'same-origin' })
-      if (disposed) return
-      if (resp.ok) {
-        const payload = (await resp.json()) as {
-          revision?: unknown
-          data?: unknown
-          error?: unknown
-        }
-        if (disposed || !payload || typeof payload !== 'object') return
-        if (typeof payload.revision === 'number' && payload.data !== undefined) {
-          applyTopicEnvelope(topic, payload.revision, payload.data)
-        }
-        return
-      }
-
-      // Standalone fallback URL only when multiplex topic endpoint is unavailable AND no newer SSE frame arrived
-      if (fallbackUrl && !topicRevisions.has(topic)) {
-        const fbResp = await fetch(fallbackUrl, { credentials: 'same-origin' })
-        if (!fbResp.ok || disposed || topicRevisions.has(topic)) return
-        const fbPayload = (await fbResp.json()) as unknown
-        if (disposed || topicRevisions.has(topic)) return
-        topicStores.get(topic)?.set(fbPayload)
-      }
-    } catch {
-      // Ignore transient bootstrap fetch errors; multiplexed SSE stream will sync
-    }
+    return store
   }
 
   const refreshAll = async (topic?: string): Promise<void> => {
@@ -180,17 +469,44 @@ export function apply(ctx: Context): () => void {
       await fetchTopicOnce(topic)
       return
     }
+    const reqEpoch = streamEpoch
+    const reqInstanceId = currentInstanceId
+    const reqTopicGens = new Map<string, number>(topicGenerations)
+    const reqTopicRevs = new Map<string, number>(topicRevisions)
     try {
       const resp = await fetch(MULTIPLEX_SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
       if (!resp.ok || disposed) return
       const body = (await resp.json()) as {
-        topics?: Record<string, { revision: number; data?: unknown }>
+        instanceId?: unknown
+        topics?: Record<string, MultiplexTopicEnvelope>
       }
-      if (disposed || !body.topics) return
+      if (disposed || !body || typeof body !== 'object' || !body.topics) return
+      if (!reconcileInstanceId(body.instanceId, 'fetch', reqEpoch, reqInstanceId)) return
+      const switchedInstance = streamEpoch !== reqEpoch
+      const present = new Set<string>(Object.keys(body.topics))
       for (const [topicName, env] of Object.entries(body.topics)) {
-        getOrCreateTopicStore<unknown>(topicName)
-        applyTopicEnvelope(topicName, env.revision, env.data)
+        applyTopicEnvelope(
+          topicName,
+          env.revision,
+          env.data,
+          env.producerId,
+          switchedInstance
+            ? { source: 'fetch' }
+            : {
+                source: 'fetch',
+                reqTopicGen: reqTopicGens.get(topicName) ?? 0,
+                reqTopicRev: reqTopicRevs.get(topicName) ?? 0,
+              },
+        )
       }
+      reconcileTopicManifest(
+        present,
+        switchedInstance
+          ? undefined
+          : topicName =>
+              (topicGenerations.get(topicName) ?? 0) > (reqTopicGens.get(topicName) ?? 0) ||
+              (topicRevisions.get(topicName) ?? 0) > (reqTopicRevs.get(topicName) ?? 0),
+      )
     } catch {
       // Ignore transient errors
     }
@@ -203,18 +519,21 @@ export function apply(ctx: Context): () => void {
     eventSource = es
 
     es.onmessage = ev => {
-      if (disposed) return
+      if (disposed || eventSource !== es) return
       try {
         const frame = JSON.parse(ev.data as string) as ApsisMultiplexSseFrame
         if (!frame || typeof frame !== 'object') return
+        if (!reconcileInstanceId(frame.instanceId, 'sse')) return
         if (frame.type === 'welcome' && frame.topics) {
+          const present = new Set<string>(Object.keys(frame.topics))
           for (const [topicName, env] of Object.entries(frame.topics)) {
-            getOrCreateTopicStore<unknown>(topicName)
-            applyTopicEnvelope(topicName, env.revision, env.data)
+            applyTopicEnvelope(topicName, env.revision, env.data, env.producerId)
           }
+          reconcileTopicManifest(present)
         } else if (frame.type === 'topic' && typeof frame.topic === 'string') {
-          getOrCreateTopicStore<unknown>(frame.topic)
-          applyTopicEnvelope(frame.topic, frame.revision, frame.data)
+          applyTopicEnvelope(frame.topic, frame.revision, frame.data, frame.producerId)
+        } else if (frame.type === 'topic-removed' && typeof frame.topic === 'string') {
+          applyTopicRemoved(frame.topic, frame.revision)
         }
       } catch {
         // Ignore malformed frame
@@ -223,11 +542,54 @@ export function apply(ctx: Context): () => void {
 
     es.onerror = () => {
       es.close()
-      if (disposed || reconnectTimer !== undefined) return
+      if (disposed || eventSource !== es) return
+      for (const [topicName, status] of [...topicStatuses.entries()]) {
+        if (status === 'ready') {
+          setTopicStatus(topicName, 'disconnected')
+        }
+      }
+      if (reconnectTimer !== undefined) return
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined
         connectStream()
       }, 2500)
+    }
+  }
+
+  const subscribeTopicStatus = (topic: string, listener: () => void): (() => void) => {
+    let set = topicStatusListeners.get(topic)
+    if (!set) {
+      set = new Set<() => void>()
+      topicStatusListeners.set(topic, set)
+    }
+    set.add(listener)
+    return () => {
+      set?.delete(listener)
+      if (set && set.size === 0) {
+        topicStatusListeners.delete(topic)
+      }
+    }
+  }
+
+  const subscribeTopicReset = (topic: string, listener: () => void): (() => void) => {
+    let set = topicResetListeners.get(topic)
+    if (!set) {
+      set = new Set<() => void>()
+      topicResetListeners.set(topic, set)
+    }
+    set.add(listener)
+    return () => {
+      set?.delete(listener)
+      if (set && set.size === 0) {
+        topicResetListeners.delete(topic)
+      }
+    }
+  }
+
+  const subscribeInstanceChange = (listener: (nextInstanceId: string) => void): (() => void) => {
+    instanceChangeListeners.add(listener)
+    return () => {
+      instanceChangeListeners.delete(listener)
     }
   }
 
@@ -254,6 +616,11 @@ export function apply(ctx: Context): () => void {
     topicStore: getOrCreateTopicStore,
     refresh: refreshAll,
     clearCompactionError,
+    getInstanceId: () => currentInstanceId,
+    getTopicStatus,
+    subscribeTopicStatus,
+    subscribeInstanceChange,
+    subscribeTopicReset,
   }
   ctx.provide('apsisCoreInfraClient', clientService)
   ctx.slots.provideRoot({ hooks: { apsisCoreInfra: coreStore } })
@@ -279,8 +646,12 @@ export function apply(ctx: Context): () => void {
   const getFormSnapshot = () => form.getSnapshot()
 
   const CoreInfraSettingsPanel: React.FC<{ readonly close?: () => void }> = (props) => {
-    const infraSnap = useSyncExternalStore(coreStore.subscribe, coreStore.getSnapshot)
-    const formSnap = useSyncExternalStore(subscribeForm, getFormSnapshot)
+    const infraSnap = useSyncExternalStore(
+      coreStore.subscribe,
+      coreStore.getSnapshot,
+      coreStore.getSnapshot,
+    )
+    const formSnap = useSyncExternalStore(subscribeForm, getFormSnapshot, getFormSnapshot)
     const [catalogGroups, setCatalogGroups] = useState<readonly CatalogProviderGroup[]>([])
     const [showAdvanced, setShowAdvanced] = useState(false)
 
@@ -322,6 +693,14 @@ export function apply(ctx: Context): () => void {
       return provider && model ? { provider, model } : undefined
     }
     const values: Partial<CoreInfraEditableSettings> = formSnap.value ?? {}
+    const isFormUnavailable = formSnap.status === 'unavailable'
+    const isFormReadOnly = formSnap.writable === false
+    const canEditForm = !isFormUnavailable && !isFormReadOnly
+    const [savingModels, setSavingModels] = useState(false)
+    const [modelsError, setModelsError] = useState<string | null>(null)
+    const [savingScheduler, setSavingScheduler] = useState(false)
+    const [schedulerError, setSchedulerError] = useState<string | null>(null)
+
     const auxiliaryEncoded = encodeModelRoute(
       normalizeNonEmptyRoute(values.auxiliaryModel) ??
         normalizeNonEmptyRoute(values.organizerModel) ??
@@ -331,6 +710,10 @@ export function apply(ctx: Context): () => void {
         normalizeNonEmptyRoute(infraSnap?.modelSlots.judge.configured),
     )
     const saveUnifiedAuxiliaryModel = (next: ModelRouteConfig): void => {
+      if (!canEditForm) {
+        setModelsError(t('settingsReadOnlyNotice'))
+        return
+      }
       const ops = [
         { op: 'set' as const, path: ['auxiliaryModel'] as const, value: next },
         { op: 'unset' as const, path: ['organizerModel'] as const },
@@ -345,14 +728,104 @@ export function apply(ctx: Context): () => void {
           }[],
         ): Promise<boolean>
       }
-      if (typeof formWithMutate.mutate === 'function') {
-        void formWithMutate.mutate(ops)
-        return
-      }
-      void form.set('auxiliaryModel', next)
+      setSavingModels(true)
+      setModelsError(null)
+      const writePromise =
+        typeof formWithMutate.mutate === 'function'
+          ? Promise.resolve(formWithMutate.mutate(ops))
+          : Promise.resolve(form.set('auxiliaryModel', next))
+      void writePromise
+        .then(accepted => {
+          if (accepted === false) {
+            throw new Error(t('saveFailedError'))
+          }
+        })
+        .catch(err => {
+          setModelsError(err instanceof Error && err.message ? err.message : t('saveFailedError'))
+        })
+        .finally(() => {
+          setSavingModels(false)
+        })
     }
+
     const cooldownVal = values.yieldCooldownMs ?? infraSnap?.scheduler.yieldCooldownMs ?? 1500
     const maxConcVal = values.maxConcurrentTasks ?? infraSnap?.scheduler.maxConcurrent ?? 1
+    const [cooldownDraft, setCooldownDraft] = useState<string>(String(cooldownVal))
+    const [maxConcDraft, setMaxConcDraft] = useState<string>(String(maxConcVal))
+
+    useEffect(() => {
+      setCooldownDraft(String(cooldownVal))
+    }, [cooldownVal])
+
+    useEffect(() => {
+      setMaxConcDraft(String(maxConcVal))
+    }, [maxConcVal])
+
+    const saveYieldCooldown = (rawValue: string): void => {
+      setCooldownDraft(rawValue)
+      if (!canEditForm) {
+        setSchedulerError(t('settingsReadOnlyNotice'))
+        return
+      }
+      const parsed = Number(rawValue)
+      if (!rawValue.trim() || !Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0 || parsed > 60_000) {
+        setSchedulerError(t('yieldCooldownRangeError'))
+        return
+      }
+      setSavingScheduler(true)
+      setSchedulerError(null)
+      void Promise.resolve(form.set('yieldCooldownMs', parsed))
+        .then(accepted => {
+          if (accepted === false) {
+            throw new Error(t('saveFailedError'))
+          }
+        })
+        .catch(err => {
+          const latest =
+            form.getSnapshot().value?.yieldCooldownMs ??
+            coreStore.getSnapshot()?.scheduler.yieldCooldownMs ??
+            1500
+          setCooldownDraft(String(latest))
+          setSchedulerError(err instanceof Error && err.message ? err.message : t('saveFailedError'))
+        })
+        .finally(() => {
+          setSavingScheduler(false)
+        })
+    }
+
+    const saveMaxConcurrent = (rawValue: string): void => {
+      setMaxConcDraft(rawValue)
+      if (!canEditForm) {
+        setSchedulerError(t('settingsReadOnlyNotice'))
+        return
+      }
+      const parsed = Number(rawValue)
+      if (!rawValue.trim() || !Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1 || parsed > 8) {
+        setSchedulerError(t('maxConcurrentRangeError'))
+        return
+      }
+      const clamped = Math.max(1, Math.min(8, parsed))
+      setSavingScheduler(true)
+      setSchedulerError(null)
+      void Promise.resolve(form.set('maxConcurrentTasks', clamped))
+        .then(accepted => {
+          if (accepted === false) {
+            throw new Error(t('saveFailedError'))
+          }
+        })
+        .catch(err => {
+          const latest =
+            form.getSnapshot().value?.maxConcurrentTasks ??
+            coreStore.getSnapshot()?.scheduler.maxConcurrent ??
+            1
+          setMaxConcDraft(String(latest))
+          setSchedulerError(err instanceof Error && err.message ? err.message : t('saveFailedError'))
+        })
+        .finally(() => {
+          setSavingScheduler(false)
+        })
+    }
+
     const committedThresholdRatio = clampAutoCompactionThresholdRatio(
       values.autoCompactionThresholdRatio ??
         infraSnap?.compaction?.autoThresholdRatio ??
@@ -373,6 +846,11 @@ export function apply(ctx: Context): () => void {
     }, [committedThresholdPct])
 
     const commitThresholdPct = (nextPct: number): void => {
+      if (!canEditForm) {
+        setThresholdError(t('settingsReadOnlyNotice'))
+        setThresholdDraftPct(lastCommittedThresholdPctRef.current)
+        return
+      }
       const clampedRatio = clampAutoCompactionThresholdRatio(nextPct / 100)
       const nextRoundedPct = Math.round(clampedRatio * 100)
       setThresholdDraftPct(nextRoundedPct)
@@ -383,7 +861,7 @@ export function apply(ctx: Context): () => void {
       void Promise.resolve(form.set('autoCompactionThresholdRatio', clampedRatio))
         .then(accepted => {
           if (accepted === false) {
-            throw new Error('Failed to save auto-compaction threshold')
+            throw new Error(t('compactionSaveFailedError'))
           }
         })
         .catch(err => {
@@ -398,7 +876,9 @@ export function apply(ctx: Context): () => void {
           )
           lastCommittedThresholdPctRef.current = latestPct
           setThresholdDraftPct(latestPct)
-          setThresholdError(err instanceof Error ? err.message : String(err))
+          setThresholdError(
+            err instanceof Error && err.message ? err.message : t('compactionSaveFailedError'),
+          )
         })
         .finally(() => {
           setSavingThreshold(false)
@@ -481,12 +961,18 @@ export function apply(ctx: Context): () => void {
 
         <section style={cardStyle}>
           <h3 style={{ margin: '0 0 12px', fontSize: '14px', fontWeight: 600 }}>{t('groupModels')}</h3>
+          {!canEditForm && (
+            <div style={{ fontSize: '12px', opacity: 0.78, marginBottom: '8px' }}>
+              {t('settingsReadOnlyNotice')}
+            </div>
+          )}
           <div>
             <div style={{ fontSize: '13px', fontWeight: 500 }}>{t('auxiliaryLabel')}</div>
             <div style={{ fontSize: '12px', opacity: 0.7 }}>{t('auxiliaryHint')}</div>
             <select
               style={selectStyle}
               value={auxiliaryEncoded}
+              disabled={!canEditForm || savingModels}
               onChange={e => saveUnifiedAuxiliaryModel(decodeModelRoute(e.target.value))}
             >
               {renderModelOptions()}
@@ -495,6 +981,11 @@ export function apply(ctx: Context): () => void {
               <div style={{ fontSize: '12px', opacity: 0.78, marginTop: '4px' }}>
                 {t('fallbackEffectiveNotice')}
                 <code>{auxiliaryEffective.provider}/{auxiliaryEffective.model}</code>
+              </div>
+            )}
+            {modelsError && (
+              <div role="alert" style={{ marginTop: '6px', fontSize: '12px', color: 'var(--dsw-alias-danger, #d9534f)' }}>
+                {modelsError}
               </div>
             )}
           </div>
@@ -518,31 +1009,40 @@ export function apply(ctx: Context): () => void {
               {t('advancedGroup')}
             </button>
             {showAdvanced && (
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '10px' }}>
-                <label style={{ fontSize: '12px' }}>
-                  {t('yieldCooldownLabel')}
-                  <input
-                    type="number"
-                    min={0}
-                    max={60000}
-                    step={100}
-                    style={selectStyle}
-                    value={cooldownVal}
-                    onChange={e => void form.set('yieldCooldownMs', Number(e.target.value) || 0)}
-                  />
-                </label>
-                <label style={{ fontSize: '12px' }}>
-                  {t('maxConcurrentLabel')}
-                  <input
-                    type="number"
-                    min={1}
-                    max={8}
-                    style={selectStyle}
-                    value={maxConcVal}
-                    onChange={e => void form.set('maxConcurrentTasks', Math.max(1, Number(e.target.value) || 1))}
-                  />
-                </label>
-              </div>
+              <>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '10px' }}>
+                  <label style={{ fontSize: '12px' }}>
+                    {t('yieldCooldownLabel')}
+                    <input
+                      type="number"
+                      min={0}
+                      max={60000}
+                      step={100}
+                      disabled={!canEditForm || savingScheduler}
+                      style={selectStyle}
+                      value={cooldownDraft}
+                      onChange={e => saveYieldCooldown(e.target.value)}
+                    />
+                  </label>
+                  <label style={{ fontSize: '12px' }}>
+                    {t('maxConcurrentLabel')}
+                    <input
+                      type="number"
+                      min={1}
+                      max={8}
+                      disabled={!canEditForm || savingScheduler}
+                      style={selectStyle}
+                      value={maxConcDraft}
+                      onChange={e => saveMaxConcurrent(e.target.value)}
+                    />
+                  </label>
+                </div>
+                {schedulerError && (
+                  <div role="alert" style={{ marginTop: '6px', fontSize: '12px', color: 'var(--dsw-alias-danger, #d9534f)' }}>
+                    {schedulerError}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </section>
@@ -561,7 +1061,7 @@ export function apply(ctx: Context): () => void {
               max={Math.round(MAX_AUTO_COMPACTION_THRESHOLD_RATIO * 100)}
               step={1}
               value={thresholdDraftPct}
-              disabled={savingThreshold}
+              disabled={!canEditForm || savingThreshold}
               style={{ flex: 1 }}
               aria-label={t('compactionThresholdLabel')}
               onChange={e => setThresholdDraftPct(Number(e.target.value))}
@@ -574,6 +1074,7 @@ export function apply(ctx: Context): () => void {
             <button
               type="button"
               disabled={
+                !canEditForm ||
                 savingThreshold ||
                 (thresholdDraftPct === defaultThresholdPct &&
                   committedThresholdPct === defaultThresholdPct)
@@ -661,8 +1162,14 @@ export function apply(ctx: Context): () => void {
     }
     eventSource?.close()
     eventSource = null
+    inFlightTopicFetches.clear()
     topicStores.clear()
     topicRevisions.clear()
+    topicProducerIds.clear()
+    topicStatuses.clear()
+    topicStatusListeners.clear()
+    topicResetListeners.clear()
+    instanceChangeListeners.clear()
   }
 }
 

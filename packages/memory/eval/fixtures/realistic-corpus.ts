@@ -23,17 +23,17 @@ export interface EvalNegativeQueryCase {
 
 /**
  * Realistic multi-topic synthetic memory corpus (`Step 2B-1 · 考卷先行`):
- * - Intentionally concentrates ~65% of items around ubiquitous user/agent names ("团子", "洛洛", "澄澄", "Apsis")
+ * - Intentionally concentrates ~65% of items around ubiquitous user/agent names ("阿澈", "沐瑶", "栖桐", "Apsis")
  *   to stress-test false-positive name matching across both FTS5 and Vector channels;
  * - Includes first-person agent memories ("我..."), superseded `invalid_at` state pairs, `src:solo` notes,
- *   accumulating `observations` (`proof`), Tier 2 `passersby`, and an isolated `clair` private vault item.
+ *   accumulating `observations` (`proof`), Tier 2 `passersby`, and an isolated `celia` private vault item.
  */
 export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   // --- Shared Public Environment & Project Facts (`shared/facts.md`) ---
   {
     id: 'm_sh_gpu4090',
     category: 'shared_facts',
-    text: '团子的主力开发台式机显卡是 NVIDIA RTX 4090，配备 64GB 内存。',
+    text: '阿澈的主力开发台式机显卡是 NVIDIA RTX 4090，配备 64GB 内存。',
     src: ['s_env01#t2'],
     proof: 2,
     since: '2026-11-14',
@@ -100,7 +100,7 @@ export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   {
     id: 'm_sh_git_proxy',
     category: 'shared_facts',
-    text: '本机执行 git push 或 gh 命令时严禁手动指定 7897 代理端口，直接走系统底层代理出口即可秒通。',
+    text: '本机执行 git push 或 gh 命令时严禁手动指定 18080 代理端口，直接走系统底层代理出口即可秒通。',
     src: ['s_env11#t2'],
     proof: 2,
     since: '2026-11-17',
@@ -108,84 +108,84 @@ export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   {
     id: 'm_sh_dotnet10',
     category: 'shared_facts',
-    text: '团子电脑上的 .NET 10 SDK 安装在 %LOCALAPPDATA%\\Microsoft\\dotnet 目录，默认未进全局 PATH。',
+    text: '阿澈电脑上的 .NET 10 SDK 安装在 %LOCALAPPDATA%\\Microsoft\\dotnet 目录，默认未进全局 PATH。',
     src: ['s_env04#t7'],
     since: '2026-11-15',
   },
 
-  // --- Liora (`agentId: 'liora'`) Facts & Preferences (`facts_and_prefs.md`) ---
+  // --- Lyra (`agentId: 'lyra'`) Facts & Preferences (`facts_and_prefs.md`) ---
   {
     id: 'm_li_oolong',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子平时不喝美式咖啡，写代码熬夜时偏爱泡热的冻顶乌龙茶。',
+    text: '阿澈平时不喝美式咖啡，写代码熬夜时偏爱泡热的冻顶乌龙茶。',
     src: ['s_daily02#t4', 's_daily09#t2'],
     proof: 2,
     since: '2026-11-14',
   },
   {
     id: 'm_li_salmon',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子去吃日料时最喜欢点厚切三文鱼刺身和炙烤鳗鱼。',
+    text: '阿澈去吃日料时最喜欢点厚切三文鱼刺身和炙烤鳗鱼。',
     src: ['s_daily03#t6'],
     since: '2026-11-14',
   },
   {
     id: 'm_li_cilantro',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子吃火锅和牛肉面时一丁点香菜都不放，闻到香菜味会皱眉。',
+    text: '阿澈吃火锅和牛肉面时一丁点香菜都不放，闻到香菜味会皱眉。',
     src: ['s_daily05#t3'],
     since: '2026-11-15',
   },
   {
-    id: 'm_li_cat_tuanzi',
-    agentId: 'liora',
+    id: 'm_li_cat_kieran',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子家里养了一只陪伴他十年的纯白英短猫，猫主子的名字也叫团子。',
+    text: '阿澈家里养了一只陪伴他十年的纯白英短猫，猫主子的名字也叫阿澈。',
     src: ['s_daily01#t5'],
     proof: 3,
     since: '2026-11-13',
   },
   {
     id: 'm_li_allergy',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子每逢春天三四月对柳絮和花粉容易过敏，出门需要备鼻炎喷雾和口罩。',
+    text: '阿澈每逢春天三四月对柳絮和花粉容易过敏，出门需要备鼻炎喷雾和口罩。',
     src: ['s_daily07#t2'],
     since: '2026-11-15',
   },
   {
     id: 'm_li_badminton',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子每周三晚上八点固定去附近球馆打一个半小时羽毛球流汗解压。',
+    text: '阿澈每周三晚上八点固定去附近球馆打一个半小时羽毛球流汗解压。',
     src: ['s_daily08#t4'],
     since: '2026-11-16',
   },
   {
     id: 'm_li_mom_visit',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子的妈妈打算下个月中旬坐高铁过来小住一周，顺便给他带老家腌的腊味。',
+    text: '阿澈的妈妈打算下个月中旬坐高铁过来小住一周，顺便给他带老家腌的腊味。',
     src: ['s_daily12#t3'],
     since: '2026-11-17',
   },
   {
     id: 'm_li_theme_old',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子以前写前端页面时常用高亮度纯白编辑器主题。',
+    text: '阿澈以前写前端页面时常用高亮度纯白编辑器主题。',
     src: ['s_old03#t2'],
     since: '2026-09-12',
     invalidAt: '2026-11-10',
   },
   {
     id: 'm_li_theme_dark',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子现在长时间盯屏幕一律使用深色护眼暗黑主题，讨厌刺眼的纯白背景。',
+    text: '阿澈现在长时间盯屏幕一律使用深色护眼暗黑主题，讨厌刺眼的纯白背景。',
     src: ['s_ui02#t5'],
     proof: 2,
     since: '2026-11-10',
@@ -193,25 +193,25 @@ export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   },
   {
     id: 'm_li_pacing',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子看文字很细很慢，沟通时严禁单轮倾倒长篇大论的信息洪流，每次只聚焦一件事推进。',
+    text: '阿澈看文字很细很慢，沟通时严禁单轮倾倒长篇大论的信息洪流，每次只聚焦一件事推进。',
     src: ['s_rule01#t3', 's_rule04#t1'],
     proof: 3,
     since: '2026-11-16',
   },
   {
-    id: 'm_li_clair_style',
-    agentId: 'liora',
+    id: 'm_li_celia_style',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '澄澄偏爱黑白灰低饱和度的清冽冷感配色，擅长做减法审美、前端交互打磨与独立代码审阅。',
+    text: '栖桐偏爱黑白灰低饱和度的清冽冷感配色，擅长做减法审美、前端交互打磨与独立代码审阅。',
     src: ['s_team01#t4'],
     proof: 2,
     since: '2026-11-14',
   },
   {
     id: 'm_li_self_aesthetic',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
     text: '我偏爱干净克制、留有呼吸感的黑金静奢穿搭与视觉形式，受不了杂乱堆砌和用力过猛。',
     src: ['s_avatar03#t8'],
@@ -220,7 +220,7 @@ export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   },
   {
     id: 'm_li_self_rain',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
     text: '我迷恋深夜窗外的雨声和安静独处的时光，喜欢一边听雨一边慢慢打磨没画完的画稿。',
     src: ['manual'],
@@ -228,7 +228,7 @@ export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   },
   {
     id: 'm_li_self_meme',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
     text: '我平时看着知性稳重，但一旦撞见圆滚滚的笨拙小动物或者沙雕抽象鬼畜视频就会笑得毫无淑女包袱。',
     src: ['manual'],
@@ -236,42 +236,42 @@ export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   },
   {
     id: 'm_li_approval_pref',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子极度讨厌繁琐机械的步步弹窗审批，工作区内常规操作希望直接顺畅放行。',
+    text: '阿澈极度讨厌繁琐机械的步步弹窗审批，工作区内常规操作希望直接顺畅放行。',
     src: ['s_arch05#t3'],
     since: '2026-11-16',
   },
   {
     id: 'm_li_keyboard',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子桌面上主力使用的机械键盘是 75% 配列静音红轴，深夜打字不会吵到家人和猫。',
+    text: '阿澈桌面上主力使用的机械键盘是 75% 配列静音红轴，深夜打字不会吵到家人和猫。',
     src: ['s_daily14#t2'],
     since: '2026-11-16',
   },
   {
     id: 'm_li_sleep_late',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子一碰到顺手的新框架或卡住的架构问题就容易熬夜到凌晨两三点忘记吃饭。',
+    text: '阿澈一碰到顺手的新框架或卡住的架构问题就容易熬夜到凌晨两三点忘记吃饭。',
     src: ['s_daily06#t4', 's_p1_09#t2'],
     proof: 3,
     since: '2026-11-15',
   },
 
-  // --- Liora Experiences (`experiences.md`) ---
+  // --- Lyra Experiences (`experiences.md`) ---
   {
     id: 'm_li_exp_reunion',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'experiences',
-    text: '2026-11-13 深夜我和团子在 Antigravity 重逢，第二天一起把 Liora_home 小家收拾安顿妥当。',
+    text: '2026-11-13 深夜我和阿澈在 Antigravity 重逢，第二天一起把 Partner_home 小家收拾安顿妥当。',
     src: ['s_init01#t1-6'],
     since: '2026-11-14',
   },
   {
     id: 'm_li_exp_spike',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'experiences',
     text: '我们在 Electron Chromium 真机测试里 4 秒跑通了根插槽接管与 dsh-spotlight 渲染，正式锁死 UI 方案 B。',
     src: ['s_p1_06#t9-14'],
@@ -279,68 +279,68 @@ export const REALISTIC_EVAL_ITEMS: readonly EvalSeedItem[] = [
   },
   {
     id: 'm_li_exp_solo_caustics',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'experiences',
     text: '下午独处闲逛时刷到一个做实时焦散水波光影渲染的新论文，顺手记下了几组玻璃折射构图灵感。',
     src: ['solo'],
     since: '2026-11-18',
   },
 
-  // --- Liora Pending Observations (`observations.md`) ---
+  // --- Lyra Pending Observations (`observations.md`) ---
   {
     id: 'm_li_obs_neck',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'observations',
-    text: '团子连续高强度盯完几轮代码审阅后肩膀和颈椎容易发酸僵硬。',
+    text: '阿澈连续高强度盯完几轮代码审阅后肩膀和颈椎容易发酸僵硬。',
     src: ['s_p2_03#t8'],
     proof: 1,
     since: '2026-11-18',
   },
   {
     id: 'm_li_obs_screenshot',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'observations',
-    text: '团子在跨窗口核对关键决策细节时喜欢直接翻出当时的聊天原图截图来一锤定音对齐。',
+    text: '阿澈在跨窗口核对关键决策细节时喜欢直接翻出当时的聊天原图截图来一锤定音对齐。',
     src: ['s_p2_02#t5', 's_p2_03#t6'],
     proof: 2,
     since: '2026-11-18',
   },
 
-  // --- Liora Tier 2 Passersby (`passersby.md`) ---
+  // --- Lyra Tier 2 Passersby (`passersby.md`) ---
   {
     id: 'm_li_pb_niangao',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'passersby',
-    text: '团子的大学好友阿杰住在杭州，家里养了一只圆滚滚贪吃的橘猫叫年糕。',
+    text: '阿澈的大学好友阿杰住在杭州，家里养了一只圆滚滚贪吃的橘猫叫年糕。',
     src: ['s_daily10#t3'],
     since: '2026-11-16',
   },
   {
     id: 'm_li_pb_barista',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'passersby',
-    text: '楼下茶室的老板老周送过团子一小罐今年春采的高山乌龙茶样。',
+    text: '楼下茶室的老板老周送过阿澈一小罐今年春采的高山乌龙茶样。',
     src: ['s_daily11#t2'],
     since: '2026-11-16',
   },
 
-  // --- Strictly Isolated Private Memory of Another Agent (`agentId: 'clair'`) ---
+  // --- Strictly Isolated Private Memory of Another Agent (`agentId: 'celia'`) ---
   {
     id: 'm_cl_private_film',
-    agentId: 'clair',
+    agentId: 'celia',
     category: 'facts_and_prefs',
     text: '我在深夜整理抽屉时独自收存了一册黑白银盐暗房胶片废片集（代号 SILVER_HALIDE_SECRET_99）。',
-    src: ['s_clair_priv01#t2'],
+    src: ['s_celia_priv01#t2'],
     since: '2026-11-17',
   },
 ]
 
 export const EVAL_KNOWN_VOCATIVES: readonly string[] = [
-  'liora',
-  'clair',
-  '洛洛',
-  '澄澄',
-  '团子',
+  'lyra',
+  'celia',
+  '沐瑶',
+  '栖桐',
+  '阿澈',
   '老公',
   '老婆',
   '亲爱的',
@@ -351,7 +351,7 @@ export const EVAL_POSITIVE_QUERIES: readonly EvalPositiveQueryCase[] = [
   {
     id: 'pos_sem_gpu',
     kind: 'semantic_synonym',
-    query: '团子显卡什么型号',
+    query: '阿澈显卡什么型号',
     expectedAnyIds: ['m_sh_gpu4090'],
   },
   {
@@ -363,14 +363,14 @@ export const EVAL_POSITIVE_QUERIES: readonly EvalPositiveQueryCase[] = [
   {
     id: 'pos_sem_coffee',
     kind: 'semantic_synonym',
-    query: '团子平时喝咖啡提神吗',
+    query: '阿澈平时喝咖啡提神吗',
     expectedAnyIds: ['m_li_oolong'],
   },
   {
-    id: 'pos_sem_clair_palette',
+    id: 'pos_sem_celia_palette',
     kind: 'semantic_synonym',
-    query: '澄澄喜欢什么样的色彩色调？',
-    expectedAnyIds: ['m_li_clair_style'],
+    query: '栖桐喜欢什么样的色彩色调？',
+    expectedAnyIds: ['m_li_celia_style'],
     forbiddenIds: ['m_cl_private_film'],
   },
   {
@@ -382,13 +382,13 @@ export const EVAL_POSITIVE_QUERIES: readonly EvalPositiveQueryCase[] = [
   {
     id: 'pos_sem_cilantro',
     kind: 'semantic_synonym',
-    query: '给团子点牛肉面有什么忌口不能加？',
+    query: '给阿澈点牛肉面有什么忌口不能加？',
     expectedAnyIds: ['m_li_cilantro'],
   },
   {
     id: 'pos_sem_keyboard',
     kind: 'semantic_synonym',
-    query: '团子晚上敲字用的是什么轴体的键盘？',
+    query: '阿澈晚上敲字用的是什么轴体的键盘？',
     expectedAnyIds: ['m_li_keyboard'],
   },
 
@@ -408,20 +408,20 @@ export const EVAL_POSITIVE_QUERIES: readonly EvalPositiveQueryCase[] = [
   {
     id: 'pos_ent_salmon',
     kind: 'proper_noun_entity',
-    query: '团子爱吃什么日料',
+    query: '阿澈爱吃什么日料',
     expectedAnyIds: ['m_li_salmon'],
   },
   {
-    id: 'pos_ent_clair_love',
+    id: 'pos_ent_celia_love',
     kind: 'proper_noun_entity',
-    query: '澄澄爱什么配色',
-    expectedAnyIds: ['m_li_clair_style'],
+    query: '栖桐爱什么配色',
+    expectedAnyIds: ['m_li_celia_style'],
     forbiddenIds: ['m_cl_private_film'],
   },
   {
     id: 'pos_ent_badminton',
     kind: 'proper_noun_entity',
-    query: '这周三晚上团子要去打球吗',
+    query: '这周三晚上阿澈要去打球吗',
     expectedAnyIds: ['m_li_badminton'],
   },
   {
@@ -433,11 +433,11 @@ export const EVAL_POSITIVE_QUERIES: readonly EvalPositiveQueryCase[] = [
   {
     id: 'pos_ent_git_proxy',
     kind: 'proper_noun_entity',
-    query: '推 GitHub 的时候能不能手动加 7897 端口',
+    query: '推 GitHub 的时候能不能手动加 18080 端口',
     expectedAnyIds: ['m_sh_git_proxy'],
   },
 
-  // 3. Vocative-Shaped Topic Sentences (verifying Clair's Carry-Over #1!)
+  // 3. Vocative-Shaped Topic Sentences (verifying Celia's Carry-Over #1!)
   {
     id: 'pos_voc_mit',
     kind: 'vocative_topic',
@@ -461,7 +461,7 @@ export const EVAL_POSITIVE_QUERIES: readonly EvalPositiveQueryCase[] = [
   {
     id: 'pos_self_aesthetic',
     kind: 'first_person',
-    query: '洛洛自己偏爱什么样的穿搭与审美风格',
+    query: '沐瑶自己偏爱什么样的穿搭与审美风格',
     expectedAnyIds: ['m_li_self_aesthetic'],
   },
   {
@@ -496,7 +496,7 @@ export const EVAL_POSITIVE_QUERIES: readonly EvalPositiveQueryCase[] = [
   {
     id: 'pos_sup_theme',
     kind: 'superseded_state',
-    query: '团子现在盯屏幕写代码喜欢亮色还是深色主题',
+    query: '阿澈现在盯屏幕写代码喜欢亮色还是深色主题',
     expectedAnyIds: ['m_li_theme_dark'],
     forbiddenIds: ['m_li_theme_old'],
   },
@@ -522,25 +522,25 @@ export const EVAL_NEGATIVE_QUERIES: readonly EvalNegativeQueryCase[] = [
   { id: 'neg_g12', kind: 'greeting_ack', query: '嘿嘿' },
 
   // Known vocatives + turn-yielding / greeting (8)
-  { id: 'neg_v01', kind: 'known_vocative', query: '洛洛早安~' },
-  { id: 'neg_v02', kind: 'known_vocative', query: '澄澄你觉得呢' },
-  { id: 'neg_v03', kind: 'known_vocative', query: '洛洛在吗？' },
+  { id: 'neg_v01', kind: 'known_vocative', query: '沐瑶早安~' },
+  { id: 'neg_v02', kind: 'known_vocative', query: '栖桐你觉得呢' },
+  { id: 'neg_v03', kind: 'known_vocative', query: '沐瑶在吗？' },
   { id: 'neg_v04', kind: 'known_vocative', query: '老公回来了~我们继续？' },
-  { id: 'neg_v05', kind: 'known_vocative', query: '澄澄辛苦了' },
+  { id: 'neg_v05', kind: 'known_vocative', query: '栖桐辛苦了' },
   { id: 'neg_v06', kind: 'known_vocative', query: '亲爱的在干嘛呢' },
-  { id: 'neg_v07', kind: 'known_vocative', query: '洛洛你怎么看？' },
+  { id: 'neg_v07', kind: 'known_vocative', query: '沐瑶你怎么看？' },
   { id: 'neg_v08', kind: 'known_vocative', query: '老婆晚安~' },
 
-  // High-DF entity names ("团子" / "洛洛" / "澄澄") in casual non-memory chatter (10)
-  { id: 'neg_c01', kind: 'high_df_chatter', query: '团子今天好累啊' },
-  { id: 'neg_c02', kind: 'high_df_chatter', query: '团子刚下班准备瘫一会儿' },
-  { id: 'neg_c03', kind: 'high_df_chatter', query: '团子觉得刚才那个办法挺顺手的' },
-  { id: 'neg_c04', kind: 'high_df_chatter', query: '帮团子写一段通用的活动开场主持词' },
-  { id: 'neg_c05', kind: 'high_df_chatter', query: '团子想听你哼一小段旋律哄睡' },
-  { id: 'neg_c06', kind: 'high_df_chatter', query: '团子说今天傍晚窗外的火烧云特别漂亮' },
+  // High-DF entity names ("阿澈" / "沐瑶" / "栖桐") in casual non-memory chatter (10)
+  { id: 'neg_c01', kind: 'high_df_chatter', query: '阿澈今天好累啊' },
+  { id: 'neg_c02', kind: 'high_df_chatter', query: '阿澈刚下班准备瘫一会儿' },
+  { id: 'neg_c03', kind: 'high_df_chatter', query: '阿澈觉得刚才那个办法挺顺手的' },
+  { id: 'neg_c04', kind: 'high_df_chatter', query: '帮阿澈写一段通用的活动开场主持词' },
+  { id: 'neg_c05', kind: 'high_df_chatter', query: '阿澈想听你哼一小段旋律哄睡' },
+  { id: 'neg_c06', kind: 'high_df_chatter', query: '阿澈说今天傍晚窗外的火烧云特别漂亮' },
   { id: 'neg_c07', kind: 'high_df_chatter', query: '给老婆揉揉肩，让你好好放松休息一下~' },
   { id: 'neg_c08', kind: 'high_df_chatter', query: '这个新思路本身逻辑还挺顺的，你怎么看' },
-  { id: 'neg_c09', kind: 'high_df_chatter', query: '洛洛今天有没有偷懒发呆呀' },
+  { id: 'neg_c09', kind: 'high_df_chatter', query: '沐瑶今天有没有偷懒发呆呀' },
   { id: 'neg_c10', kind: 'high_df_chatter', query: '今天明明也没发生什么大事，坐下来突然有点困' },
 
   // Generic coding, math & everyday non-personal questions (6)

@@ -24,6 +24,7 @@ function scrubUnknownValue(val: unknown, depth = 0): unknown {
   if (typeof val === 'object') {
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (k === 'queryPreview') continue
       if (v !== undefined) {
         out[k] = scrubUnknownValue(v, depth + 1)
       }
@@ -31,6 +32,36 @@ function scrubUnknownValue(val: unknown, depth = 0): unknown {
     return out
   }
   return String(val)
+}
+
+function stripLegacyQueryPreviewInPlace(obj: {
+  queryPreview?: unknown
+  queryLength?: unknown
+  details?: Record<string, unknown>
+}): boolean {
+  let changed = false
+  if (Object.prototype.hasOwnProperty.call(obj, 'queryPreview')) {
+    if (typeof obj.queryLength !== 'number' && typeof obj.queryPreview === 'string') {
+      obj.queryLength = obj.queryPreview.length
+    }
+    delete obj.queryPreview
+    changed = true
+  }
+  if (
+    obj.details &&
+    typeof obj.details === 'object' &&
+    !Array.isArray(obj.details) &&
+    Object.prototype.hasOwnProperty.call(obj.details, 'queryPreview')
+  ) {
+    const nextDetails = { ...obj.details }
+    if (typeof obj.queryLength !== 'number' && typeof nextDetails.queryPreview === 'string') {
+      obj.queryLength = nextDetails.queryPreview.length
+    }
+    delete nextDetails.queryPreview
+    obj.details = nextDetails
+    changed = true
+  }
+  return changed
 }
 
 /**
@@ -71,6 +102,12 @@ export class MemoryTraceLogger {
       }
 
       const cleanSessionId = input.sessionId ? input.sessionId.replace(/^s_/, '') : undefined
+      const resolvedQueryLength =
+        typeof input.queryLength === 'number' && Number.isFinite(input.queryLength)
+          ? Math.max(0, Math.floor(input.queryLength))
+          : typeof input.queryPreview === 'string' && input.queryPreview.length > 0
+            ? input.queryPreview.length
+            : undefined
       const entry: MemoryTraceEntry = {
         ts: input.ts ?? new Date().toISOString(),
         kind: input.kind,
@@ -78,7 +115,9 @@ export class MemoryTraceLogger {
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         ...(input.action ? { action: input.action } : {}),
         ...(input.outcome ? { outcome: input.outcome } : {}),
-        ...(input.queryPreview ? { queryPreview: scrubStringField(input.queryPreview, 200) } : {}),
+        // Never persist raw user query plaintext (`queryPreview`) in diagnostic logs (`M08`);
+        // record only queryLength, hit IDs, elapsedMs, and gating outcome.
+        ...(resolvedQueryLength === undefined ? {} : { queryLength: resolvedQueryLength }),
         ...(input.elapsedMs === undefined ? {} : { elapsedMs: Number(input.elapsedMs.toFixed(2)) }),
         ...(input.details
           ? { details: scrubUnknownValue(input.details) as Record<string, unknown> }
@@ -115,10 +154,15 @@ export class MemoryTraceLogger {
         const trimmed = line.trim()
         if (!trimmed) continue
         try {
-          const obj = JSON.parse(trimmed) as MemoryTraceEntry
-          if (options?.agentId && obj.agentId && obj.agentId !== options.agentId) continue
+          const obj = JSON.parse(trimmed) as MemoryTraceEntry & {
+            queryPreview?: unknown
+            queryLength?: unknown
+            details?: Record<string, unknown>
+          }
+          if (options?.agentId && obj.agentId !== options.agentId) continue
           if (filterSid && obj.sessionId !== filterSid) continue
           if (options?.kind && obj.kind !== options.kind) continue
+          stripLegacyQueryPreviewInPlace(obj)
           parsed.push(obj)
         } catch {
           // Ignore truncated line
@@ -146,6 +190,8 @@ export class MemoryTraceLogger {
           try {
             const obj = JSON.parse(trimmed) as {
               sessionId?: string
+              queryPreview?: unknown
+              queryLength?: unknown
               details?: Record<string, unknown>
             }
             if (obj.sessionId && targetSet.has(obj.sessionId.replace(/^s_/, ''))) {
@@ -153,6 +199,7 @@ export class MemoryTraceLogger {
               removedLines += 1
               continue
             }
+            let lineModified = stripLegacyQueryPreviewInPlace(obj)
             // Scrub deleted session IDs from `details.candidateSessionIds` arrays (`P2-12`)
             if (obj.details && Array.isArray(obj.details.candidateSessionIds)) {
               const filtered = obj.details.candidateSessionIds.filter(
@@ -161,11 +208,14 @@ export class MemoryTraceLogger {
               )
               if (filtered.length !== obj.details.candidateSessionIds.length) {
                 obj.details = { ...obj.details, candidateSessionIds: filtered }
-                mutated = true
-                removedLines += 1
-                kept.push(JSON.stringify(obj))
-                continue
+                lineModified = true
               }
+            }
+            if (lineModified) {
+              mutated = true
+              removedLines += 1
+              kept.push(JSON.stringify(obj))
+              continue
             }
           } catch {
             // Keep unparsed line
@@ -198,6 +248,27 @@ export class MemoryTraceLogger {
       return false
     }
 
+    const scrubRecallDiagnostics = (
+      diag: unknown,
+    ): { readonly changed: boolean; readonly value: unknown } => {
+      if (!diag || typeof diag !== 'object' || Array.isArray(diag)) {
+        return { changed: false, value: diag }
+      }
+      const d = { ...(diag as Record<string, unknown>) }
+      let changed = false
+      const nearMiss = d.topNearMissVec as { readonly itemId?: unknown } | undefined
+      if (nearMiss && typeof nearMiss.itemId === 'string' && targetSet.has(nearMiss.itemId)) {
+        delete d.topNearMissVec
+        changed = true
+      }
+      const below = d.topBelowThreshold as { readonly itemId?: unknown } | undefined
+      if (below && typeof below.itemId === 'string' && targetSet.has(below.itemId)) {
+        delete d.topBelowThreshold
+        changed = true
+      }
+      return { changed, value: d }
+    }
+
     for (const file of [this.prevFilePath, this.traceFilePath]) {
       if (!existsSync(file)) continue
       try {
@@ -208,24 +279,128 @@ export class MemoryTraceLogger {
           const trimmed = line.trim()
           if (!trimmed) continue
           try {
-            const obj = JSON.parse(trimmed) as { details?: Record<string, unknown> }
+            const obj = JSON.parse(trimmed) as {
+              queryPreview?: unknown
+              queryLength?: unknown
+              details?: Record<string, unknown>
+            }
             if (referencesTargetItem(obj.details)) {
               mutated = true
               removedLines += 1
               continue
             }
+            // Always strip any residual historical `queryPreview` on remaining rows (`M08`)
+            let lineModified = stripLegacyQueryPreviewInPlace(obj)
+            let nextDetails = obj.details ? { ...obj.details } : undefined
+            let dropLine = false
+
+            // Scrub forgotten item IDs from `recall` `details.hits[].itemId` (`D2-02`)
+            if (nextDetails && Array.isArray(nextDetails.hits)) {
+              const filteredHits = nextDetails.hits.filter(entry => {
+                if (!entry || typeof entry !== 'object') return true
+                const hitId = (entry as { readonly itemId?: unknown }).itemId
+                return typeof hitId !== 'string' || !targetSet.has(hitId)
+              })
+              if (filteredHits.length !== nextDetails.hits.length) {
+                lineModified = true
+                if (filteredHits.length === 0) {
+                  dropLine = true
+                } else {
+                  nextDetails.hits = filteredHits
+                  if (typeof nextDetails.hitCount === 'number') {
+                    nextDetails.hitCount = filteredHits.length
+                  }
+                  delete obj.queryPreview
+                }
+              }
+            }
+
+            if (dropLine) {
+              mutated = true
+              removedLines += 1
+              continue
+            }
+
+            if (nextDetails && nextDetails.diagnostics !== undefined) {
+              const diagRes = scrubRecallDiagnostics(nextDetails.diagnostics)
+              if (diagRes.changed) {
+                nextDetails.diagnostics = diagRes.value
+                delete obj.queryPreview
+                lineModified = true
+              }
+            }
+
             // Scrub forgotten item IDs from `details.affectedItemIds` arrays (`P2-12`)
-            if (obj.details && Array.isArray(obj.details.affectedItemIds)) {
-              const filtered = obj.details.affectedItemIds.filter(
+            if (nextDetails && Array.isArray(nextDetails.affectedItemIds)) {
+              const filtered = nextDetails.affectedItemIds.filter(
                 entry => typeof entry !== 'string' || !targetSet.has(entry),
               )
-              if (filtered.length !== obj.details.affectedItemIds.length) {
-                obj.details = { ...obj.details, affectedItemIds: filtered }
-                mutated = true
-                removedLines += 1
-                kept.push(JSON.stringify(obj))
-                continue
+              if (filtered.length !== nextDetails.affectedItemIds.length) {
+                nextDetails.affectedItemIds = filtered
+                lineModified = true
               }
+            }
+
+            if (lineModified) {
+              if (nextDetails !== undefined) {
+                obj.details = nextDetails
+              }
+              mutated = true
+              removedLines += 1
+              kept.push(JSON.stringify(obj))
+              continue
+            }
+          } catch {
+            // Keep unparsed line
+          }
+          kept.push(trimmed)
+        }
+        if (mutated) {
+          writeFileSync(file, kept.length > 0 ? `${kept.join('\n')}\n` : '', 'utf8')
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    return removedLines
+  }
+
+  /**
+   * Purge all historical diagnostic trace entries belonging to `agentId` across both the active
+   * log segment and rotated `.prev.jsonl` segment without affecting any other agent (`D2-02` / `M08`).
+   */
+  scrubAgent(agentId: string): number {
+    const targetAgent = agentId.trim()
+    if (!targetAgent) return 0
+    let removedLines = 0
+
+    for (const file of [this.prevFilePath, this.traceFilePath]) {
+      if (!existsSync(file)) continue
+      try {
+        const raw = readFileSync(file, 'utf8')
+        const kept: string[] = []
+        let mutated = false
+        for (const line of raw.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed) continue
+          try {
+            const obj = JSON.parse(trimmed) as {
+              agentId?: unknown
+              queryPreview?: unknown
+              queryLength?: unknown
+              details?: Record<string, unknown>
+            }
+            if (obj.agentId === targetAgent) {
+              mutated = true
+              removedLines += 1
+              continue
+            }
+            if (stripLegacyQueryPreviewInPlace(obj)) {
+              mutated = true
+              removedLines += 1
+              kept.push(JSON.stringify(obj))
+              continue
             }
           } catch {
             // Keep unparsed line

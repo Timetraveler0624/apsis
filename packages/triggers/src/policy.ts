@@ -42,6 +42,9 @@ const NON_FS_SAFE_READ_TOOLS = new Set([
 ])
 
 const WORKSPACE_WRITE_TOOLS = new Set([
+  'write',
+  'edit',
+  'multi_edit',
   'write_file',
   'edit_file',
   'str_replace_editor',
@@ -50,6 +53,13 @@ const WORKSPACE_WRITE_TOOLS = new Set([
   'patch_file',
   'apply_patch',
   'create_file',
+  'delete_file',
+  'remove_file',
+  'rm_file',
+  'move_file',
+  'rename_file',
+  'mkdir',
+  'make_directory',
 ])
 
 const PRIVILEGED_TRIGGER_MUTATION_TOOLS = new Set([
@@ -59,6 +69,39 @@ const PRIVILEGED_TRIGGER_MUTATION_TOOLS = new Set([
   'trigger_delete',
 ])
 
+export function isPrivilegedTriggerMutationTool(toolName: string): boolean {
+  return PRIVILEGED_TRIGGER_MUTATION_TOOLS.has(toolName.trim().toLowerCase())
+}
+
+const SANDBOX_ESCALATION_REASON_RE = /\bescalat(?:e|ing)\s+sandbox\b|\bsandbox_permissions\b/i
+
+/**
+ * Detect any `sandbox_permissions` escalation request carried in tool arguments
+ * (or surfaced via DSH `approval/request` reason text). Background trigger runs
+ * must hard-deny sandbox escalations across ALL modes (`convenient`/`strict`/`custom`).
+ */
+export function hasSandboxEscalationRequest(
+  args: Readonly<Record<string, unknown>> | undefined,
+  reason?: string,
+): boolean {
+  if (args) {
+    for (const key of ['sandbox_permissions', 'sandboxPermissions'] as const) {
+      if (!(key in args)) continue
+      const val = args[key]
+      if (val === undefined || val === null || val === false) continue
+      if (typeof val === 'string') {
+        if (val.trim().length > 0) return true
+        continue
+      }
+      return true
+    }
+  }
+  if (typeof reason === 'string' && SANDBOX_ESCALATION_REASON_RE.test(reason)) {
+    return true
+  }
+  return false
+}
+
 const SHELL_TOOLS = new Set([
   'bash',
   'pwsh',
@@ -67,16 +110,35 @@ const SHELL_TOOLS = new Set([
   'run_command',
   'exec',
   'terminal',
+  'cmd',
+  'sh',
+  'zsh',
 ])
 
 const DESTRUCTIVE_COMMAND_PATTERNS: readonly RegExp[] = [
   /\brm\s+-[^\s]*[rf]/i,
   /\bdel\s+\/[sqf]/i,
   /\brmdir\s+\/s/i,
-  /\bremove-item\b[^\n]*-recurse/i,
+  /\bremove-item\b[^\n]*-(?:recurse|force)/i,
   /\bformat\s+[a-z]:/i,
   /\bshutdown\b/i,
+  /\breboot\b/i,
+  /\bpoweroff\b/i,
+  /\bstop-computer\b/i,
+  /\brestart-computer\b/i,
   /\bmkfs\b/i,
+  /\bdd\s+if=/i,
+  /\bdiskpart\b/i,
+  /\bbcdedit\b/i,
+  /\breg\s+(?:delete|add)\b/i,
+  /\b(?:sudo|doas|runas)\b/i,
+  /\bsu\s+(?:-|root\b)/i,
+  /\b(?:chmod\s+(?:-R\b|[^\n]*\b777\b)|chown\b|icacls\b|takeown\b)/i,
+  /\bgit\s+(?:push\s+[^\n]*(?:--force\b|-f\b)|reset\s+--hard\b|clean\s+-[^\s]*f)/i,
+  /\b(?:invoke-expression|iex)\b/i,
+  /\b(?:curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(?:ba|z|da|a)?sh\b/i,
+  /\b(?:curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(?:pwsh|powershell|iex|invoke-expression)\b/i,
+  /\b(?:kill\s+-9|pkill|taskkill\s+\/f)\b/i,
 ]
 
 const SHELL_CHAINING_RE = /(?:&&|\|\||[;|`\r\n]|\$\()/
@@ -261,7 +323,20 @@ function matchesAllowCommand(command: string, patterns: readonly string[] | unde
   return matchesSingleCommandPattern(trimmed, patterns)
 }
 
-function extractCandidatePaths(args: Readonly<Record<string, unknown>> | undefined): string[] {
+function extractApplyPatchPaths(patchText: string): string[] {
+  const paths: string[] = []
+  const re = /^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+)$/gim
+  for (const match of patchText.matchAll(re)) {
+    const p = match[1]?.trim()
+    if (p) paths.push(p)
+  }
+  return paths
+}
+
+function extractCandidatePaths(
+  args: Readonly<Record<string, unknown>> | undefined,
+  toolName?: string,
+): string[] {
   if (!args) return []
   const paths: string[] = []
   const keys = [
@@ -274,8 +349,13 @@ function extractCandidatePaths(args: Readonly<Record<string, unknown>> | undefin
     'dir',
     'directory',
     'cwd',
+    'workdir',
+    'workingDirectory',
     'destination',
+    'dest',
     'src',
+    'source',
+    'target',
   ]
   for (const k of keys) {
     const v = args[k]
@@ -288,7 +368,98 @@ function extractCandidatePaths(args: Readonly<Record<string, unknown>> | undefin
       if (typeof item === 'string' && item.trim().length > 0) paths.push(item.trim())
     }
   }
+  const lowerTool = toolName?.trim().toLowerCase() ?? ''
+  if (lowerTool === 'apply_patch' || lowerTool === 'patch_file' || lowerTool.includes('patch')) {
+    for (const patchKey of ['input', 'patch'] as const) {
+      const raw = args[patchKey]
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        paths.push(...extractApplyPatchPaths(raw))
+      }
+    }
+  }
   return paths
+}
+
+function extractExplicitShellWorkdirs(
+  args: Readonly<Record<string, unknown>> | undefined,
+): string[] {
+  if (!args) return []
+  const dirs: string[] = []
+  for (const k of ['workdir', 'cwd', 'workingDirectory'] as const) {
+    const v = args[k]
+    if (typeof v === 'string' && v.trim().length > 0) {
+      dirs.push(v.trim())
+    }
+  }
+  return dirs
+}
+
+function isHighRiskShellCommand(command: string): boolean {
+  return splitShellSubCommands(command).some(seg =>
+    DESTRUCTIVE_COMMAND_PATTERNS.some(re => re.test(seg)),
+  )
+}
+
+function evaluateWritePathBoundary(
+  policy: TriggerPolicy,
+  ruleCwd: string | undefined,
+  toolName: string,
+  candidatePaths: readonly string[],
+): { readonly allowed: boolean; readonly reason?: string } {
+  const explicitAllowWriteRoots =
+    policy.allowWritePaths && policy.allowWritePaths.length > 0 ? policy.allowWritePaths : undefined
+  const trimmedCwd = ruleCwd?.trim() || undefined
+  const allowedRoots = explicitAllowWriteRoots ?? (trimmedCwd ? [trimmedCwd] : [])
+
+  if (allowedRoots.length === 0) {
+    return {
+      allowed: false,
+      reason: `Trigger rule policy blocks local file write tool "${toolName}" because neither rule workspace (cwd) nor policy.allowWritePaths is configured.`,
+    }
+  }
+  if (candidatePaths.length === 0) {
+    return {
+      allowed: false,
+      reason: `Trigger rule policy requires explicit target paths inside ${explicitAllowWriteRoots ? 'policy.allowWritePaths' : `rule workspace "${trimmedCwd}"`} for write tool "${toolName}".`,
+    }
+  }
+  if (!candidatePaths.every(p => isPathWithinAnyRoot(p, allowedRoots, trimmedCwd))) {
+    return {
+      allowed: false,
+      reason: explicitAllowWriteRoots
+        ? `Trigger rule policy restricts write tool "${toolName}" to configured allowWritePaths.`
+        : `Trigger rule policy restricts write tool "${toolName}" to rule workspace "${trimmedCwd}" (paths outside workspace must be explicitly listed in allowWritePaths).`,
+    }
+  }
+  return { allowed: true }
+}
+
+function evaluateShellWorkdirBoundary(
+  policy: TriggerPolicy,
+  ruleCwd: string | undefined,
+  toolName: string,
+  shellWorkdirs: readonly string[],
+): { readonly allowed: boolean; readonly reason?: string } {
+  if (shellWorkdirs.length === 0) return { allowed: true }
+  const trimmedCwd = ruleCwd?.trim() || undefined
+  const allowedRoots: string[] = [
+    ...(trimmedCwd ? [trimmedCwd] : []),
+    ...(policy.allowWritePaths ?? []),
+    ...(policy.allowReadPaths ?? []),
+  ]
+  if (allowedRoots.length === 0) {
+    return {
+      allowed: false,
+      reason: `Trigger rule policy blocks shell tool "${toolName}" workdir outside configured workspace (no cwd or allow paths configured).`,
+    }
+  }
+  if (!shellWorkdirs.every(d => isPathWithinAnyRoot(d, allowedRoots, trimmedCwd))) {
+    return {
+      allowed: false,
+      reason: `Trigger rule policy blocks shell tool "${toolName}" workdir outside allowed workspace paths.`,
+    }
+  }
+  return { allowed: true }
 }
 
 function extractCandidateCommand(args: Readonly<Record<string, unknown>> | undefined): string | null {
@@ -357,6 +528,8 @@ export function findToolCallArgsByCallId(
       } catch {
         return undefined
       }
+    } else if (data.arguments && typeof data.arguments === 'object' && !Array.isArray(data.arguments)) {
+      return data.arguments as Record<string, unknown>
     }
     return undefined
   }
@@ -372,12 +545,31 @@ export function findToolCallArgsByCallId(
 export function evaluateTriggerPreExecutePolicy(
   input: TriggerPolicyEvaluationInput,
 ): TriggerPreExecuteDecision {
-  const { policy, ruleCwd, toolName, toolArgs } = input
-  const candidatePaths = extractCandidatePaths(toolArgs)
+  const { policy, ruleCwd, toolName, toolArgs, reason } = input
+  const candidatePaths = extractCandidatePaths(toolArgs, toolName)
   const candidateCommand = extractCandidateCommand(toolArgs)
+  const shellWorkdirs = extractExplicitShellWorkdirs(toolArgs)
   const cls = classifyTool(toolName)
 
-  // 1. Explicit deny rules ALWAYS block
+  // 1. Privileged trigger mutation tools are NEVER permitted in background trigger runs
+  // across ALL modes (including default `convenient`), regardless of `policy.allowTools`.
+  if (cls.isPrivilegedTriggerMutation) {
+    return {
+      denied: true,
+      reason: `Background trigger runs cannot invoke privileged trigger mutation tool "${toolName}" or modify trigger policies/probe scripts.`,
+    }
+  }
+
+  // 1b. Sandbox permission escalation (`sandbox_permissions`) is NEVER permitted in background
+  // trigger runs across ALL modes (`convenient`, `strict`, `custom`), even with `allowTools: ['*']`.
+  if (hasSandboxEscalationRequest(toolArgs, reason)) {
+    return {
+      denied: true,
+      reason: `Background trigger runs cannot request sandbox_permissions escalation for tool "${toolName}".`,
+    }
+  }
+
+  // 2. Explicit deny rules ALWAYS block
   if (matchesToolPattern(toolName, policy.denyTools)) {
     return { denied: true, reason: `Trigger rule policy denies tool "${toolName}".` }
   }
@@ -392,7 +584,7 @@ export function evaluateTriggerPreExecutePolicy(
     return { denied: true, reason: `Trigger rule policy denies shell command "${candidateCommand.slice(0, 120)}".` }
   }
 
-  // 2. Explicit allowReadPaths / allowWritePaths hard boundaries (symmetrical across all modes)
+  // 3. Explicit allowReadPaths hard boundary (symmetrical across all modes)
   if (cls.isFsReadTool && policy.allowReadPaths && policy.allowReadPaths.length > 0) {
     if (
       candidatePaths.length === 0 ||
@@ -404,47 +596,47 @@ export function evaluateTriggerPreExecutePolicy(
       }
     }
   }
-  if (cls.isWriteTool && policy.allowWritePaths && policy.allowWritePaths.length > 0) {
-    if (
-      candidatePaths.length === 0 ||
-      !candidatePaths.every(p => isPathWithinAnyRoot(p, policy.allowWritePaths!, ruleCwd))
-    ) {
+
+  // 4. Hard write-path boundary across ALL modes (including `convenient` and `allowTools`):
+  // writes must stay inside `policy.allowWritePaths` (if configured) or `ruleCwd`.
+  // When NEITHER `ruleCwd` NOR `policy.allowWritePaths` is configured, block all local file writes!
+  if (cls.isWriteTool) {
+    const writeBoundary = evaluateWritePathBoundary(policy, ruleCwd, toolName, candidatePaths)
+    if (!writeBoundary.allowed) {
       return {
         denied: true,
-        reason: `Trigger rule policy restricts write tool "${toolName}" to configured allowWritePaths.`,
+        ...(writeBoundary.reason ? { reason: writeBoundary.reason } : {}),
       }
     }
   }
 
-  // 3. Fail-closed write path check when `ruleCwd` is set without explicit `allowWritePaths`
-  if (cls.isWriteTool && ruleCwd && (!policy.allowWritePaths || policy.allowWritePaths.length === 0)) {
+  // 5. Shell tool guardrails (high-risk commands, missing command, out-of-scope workdir)
+  if (cls.isShellTool) {
+    const workdirBoundary = evaluateShellWorkdirBoundary(policy, ruleCwd, toolName, shellWorkdirs)
+    if (!workdirBoundary.allowed) {
+      return {
+        denied: true,
+        ...(workdirBoundary.reason ? { reason: workdirBoundary.reason } : {}),
+      }
+    }
+    if (candidateCommand === null) {
+      return {
+        denied: true,
+        reason: `Trigger rule policy blocks shell tool "${toolName}" without an explicit command string.`,
+      }
+    }
     if (
-      candidatePaths.length === 0 ||
-      !candidatePaths.every(p => isPathWithinAnyRoot(p, [ruleCwd], ruleCwd))
+      !matchesAllowCommand(candidateCommand, policy.allowCommands) &&
+      isHighRiskShellCommand(candidateCommand)
     ) {
       return {
         denied: true,
-        reason: `Trigger rule policy restricts write tool "${toolName}" to rule workspace "${ruleCwd}" (paths must be explicit and inside workspace).`,
+        reason: `Trigger rule policy blocks high-risk/destructive shell command "${candidateCommand.slice(0, 120)}".`,
       }
     }
   }
 
-  // 4. Destructive shell commands in `convenient` mode
-  if (
-    cls.isShellTool &&
-    candidateCommand !== null &&
-    !matchesAllowCommand(candidateCommand, policy.allowCommands) &&
-    splitShellSubCommands(candidateCommand).some(seg =>
-      DESTRUCTIVE_COMMAND_PATTERNS.some(re => re.test(seg)),
-    )
-  ) {
-    return {
-      denied: true,
-      reason: `Trigger rule policy blocks destructive shell command "${candidateCommand.slice(0, 120)}".`,
-    }
-  }
-
-  // 5. In `strict` or `custom` mode, block disallowed tools up-front even if DSH would auto-allow
+  // 6. In `strict` or `custom` mode, block disallowed tools up-front even if DSH would auto-allow
   if (policy.mode === 'strict' || policy.mode === 'custom') {
     const decision = evaluateTriggerApprovalPolicy(input)
     if (decision === 'rejected') {
@@ -460,17 +652,32 @@ export function evaluateTriggerPreExecutePolicy(
 
 /**
  * Evaluate a trigger rule's structured `TriggerPolicy` for a DSH `approval/request` event.
- * Explicit deny rules always win before allow/mode defaults.
+ * Explicit deny rules, privileged tool blocks, sandbox escalation blocks, and write-path
+ * boundaries always win before allow/mode defaults. Fails closed (`'rejected'`) on unknown
+ * or privileged approval requests in ALL modes including `convenient`.
  */
 export function evaluateTriggerApprovalPolicy(
   input: TriggerPolicyEvaluationInput,
 ): TriggerApprovalOutcome {
-  const { policy, ruleCwd, toolName, toolArgs } = input
-  const candidatePaths = extractCandidatePaths(toolArgs)
+  const { policy, ruleCwd, toolName, toolArgs, reason } = input
+  const candidatePaths = extractCandidatePaths(toolArgs, toolName)
   const candidateCommand = extractCandidateCommand(toolArgs)
+  const shellWorkdirs = extractExplicitShellWorkdirs(toolArgs)
   const cls = classifyTool(toolName)
 
-  // 1. Explicit deny rules ALWAYS take precedence across all modes
+  // 1. Privileged trigger mutation tools are NEVER auto-approved in background trigger runs
+  // across ALL modes, even if `policy.allowTools` includes them or `*`.
+  if (cls.isPrivilegedTriggerMutation) {
+    return 'rejected'
+  }
+
+  // 1b. Sandbox permission escalation (`sandbox_permissions`) is NEVER auto-approved
+  // across ALL modes, even if `policy.allowTools` or `policy.allowCommands` includes `*`.
+  if (hasSandboxEscalationRequest(toolArgs, reason)) {
+    return 'rejected'
+  }
+
+  // 2. Explicit deny rules ALWAYS take precedence across all modes
   if (matchesToolPattern(toolName, policy.denyTools)) {
     return 'rejected'
   }
@@ -485,7 +692,7 @@ export function evaluateTriggerApprovalPolicy(
     return 'rejected'
   }
 
-  // 2. Hard path boundary checks (symmetrical for read & write across ALL modes!)
+  // 3. Hard path boundary checks (symmetrical for read & write across ALL modes, BEFORE allowTools!)
   if (cls.isFsReadTool && policy.allowReadPaths && policy.allowReadPaths.length > 0) {
     if (
       candidatePaths.length > 0 &&
@@ -495,24 +702,36 @@ export function evaluateTriggerApprovalPolicy(
     }
     return 'rejected'
   }
-  if (cls.isWriteTool && policy.allowWritePaths && policy.allowWritePaths.length > 0) {
-    if (
-      candidatePaths.length > 0 &&
-      candidatePaths.every(p => isPathWithinAnyRoot(p, policy.allowWritePaths!, ruleCwd))
-    ) {
+  if (cls.isWriteTool) {
+    const writeBoundary = evaluateWritePathBoundary(policy, ruleCwd, toolName, candidatePaths)
+    if (!writeBoundary.allowed) {
+      return 'rejected'
+    }
+    if (policy.allowWritePaths && policy.allowWritePaths.length > 0) {
       return 'allowed-once'
     }
-    return 'rejected'
+  }
+  if (cls.isShellTool) {
+    const workdirBoundary = evaluateShellWorkdirBoundary(policy, ruleCwd, toolName, shellWorkdirs)
+    if (!workdirBoundary.allowed) {
+      return 'rejected'
+    }
   }
 
-  // 3. Explicit allow rules
+  // 4. Explicit allow rules
   const explicitlyAllowedTool = matchesToolPattern(toolName, policy.allowTools)
   const explicitlyAllowedCommand =
     candidateCommand !== null && matchesAllowCommand(candidateCommand, policy.allowCommands)
 
   if (explicitlyAllowedTool) {
-    if (cls.isShellTool && policy.allowCommands && policy.allowCommands.length > 0 && !explicitlyAllowedCommand) {
-      return 'rejected'
+    if (cls.isShellTool) {
+      if (candidateCommand === null) return 'rejected'
+      if (policy.allowCommands && policy.allowCommands.length > 0 && !explicitlyAllowedCommand) {
+        return 'rejected'
+      }
+      if (!explicitlyAllowedCommand && isHighRiskShellCommand(candidateCommand)) {
+        return 'rejected'
+      }
     }
     return 'allowed-once'
   }
@@ -520,13 +739,7 @@ export function evaluateTriggerApprovalPolicy(
     return 'allowed-once'
   }
 
-  // Privileged trigger-mutation tools (`trigger_write_probe`, etc.) are NEVER silently auto-approved
-  // in background wake runs unless explicitly listed in `policy.allowTools`.
-  if (cls.isPrivilegedTriggerMutation) {
-    return 'rejected'
-  }
-
-  // 4. Mode-specific defaults
+  // 5. Mode-specific defaults
   if (policy.mode === 'strict') {
     return 'rejected'
   }
@@ -538,37 +751,28 @@ export function evaluateTriggerApprovalPolicy(
     if (cls.isFsReadTool) {
       return 'allowed-once'
     }
-    if (cls.isWriteTool && ruleCwd && !policy.allowWritePaths) {
-      if (candidatePaths.length === 0) return 'rejected'
-      return candidatePaths.every(p => isPathWithinAnyRoot(p, [ruleCwd], ruleCwd))
-        ? 'allowed-once'
-        : 'rejected'
+    if (cls.isWriteTool) {
+      // `evaluateWritePathBoundary` above already verified explicit paths inside `ruleCwd` / `allowWritePaths`.
+      return 'allowed-once'
     }
     return 'rejected'
   }
 
-  // `convenient` (default): frictionless for chat + workspace read/write, rejects destructive shell & pathless out-of-scope writes
+  // `convenient` (default): frictionless for safe reads, in-workspace writes (already verified above),
+  // and non-high-risk workspace shell commands; fails closed (`'rejected'`) on missing-command shell,
+  // high-risk shell, out-of-scope writes, sandbox escalations, and uncategorized/privileged tools!
   if (cls.isNonFsSafeReadTool || cls.isFsReadTool) {
     return 'allowed-once'
   }
   if (cls.isWriteTool) {
-    if (!ruleCwd) return 'allowed-once'
-    if (candidatePaths.length === 0) return 'rejected'
-    return candidatePaths.every(p => isPathWithinAnyRoot(p, [ruleCwd], ruleCwd))
-      ? 'allowed-once'
-      : 'rejected'
+    return 'allowed-once'
   }
   if (cls.isShellTool) {
-    if (
-      candidateCommand &&
-      splitShellSubCommands(candidateCommand).some(seg =>
-        DESTRUCTIVE_COMMAND_PATTERNS.some(re => re.test(seg)),
-      )
-    ) {
+    if (candidateCommand === null || isHighRiskShellCommand(candidateCommand)) {
       return 'rejected'
     }
     return 'allowed-once'
   }
 
-  return 'allowed-once'
+  return 'rejected'
 }

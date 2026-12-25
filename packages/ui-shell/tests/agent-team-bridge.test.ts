@@ -854,21 +854,21 @@ describe('Batch 3 Track B: SlotCore-Safe Model Menu Child Slot Bridge & Agent Te
       sessions: {
         'sess-task': {
           sessionId: 'sess-task',
-          agentId: 'liora',
+          agentId: 'lyra',
           presetId: 'apsis-task',
           modeKind: 'task',
           locked: false,
         },
         'sess-chat': {
           sessionId: 'sess-chat',
-          agentId: 'liora',
+          agentId: 'lyra',
           presetId: 'apsis-chat',
           modeKind: 'chat',
           locked: false,
         },
         'sess-group': {
           sessionId: 'sess-group',
-          agentId: 'liora',
+          agentId: 'lyra',
           presetId: 'apsis-task',
           modeKind: 'task',
           locked: false,

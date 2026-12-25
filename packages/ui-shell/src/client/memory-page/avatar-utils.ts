@@ -1,5 +1,8 @@
 import type { ApsisAllowedAvatarMimeType } from '../chat/apsis-stores.js'
 import type { ApsisShellLocaleKey } from '../i18n.js'
+import { isAvatarUrlLike, isSafeLocalAvatarSrc } from '../shared/avatar-utils.js'
+
+export { isSafeLocalAvatarSrc }
 
 // ---------------------------------------------------------------------------
 // Constants & Calm Agent Accent Presets
@@ -98,7 +101,6 @@ export const AGENT_ACCENT_PRESETS: readonly AgentAccentPreset[] = Object.freeze(
 /** Calm default partner accent color (`#88C0D0`, nord-ice) inside the 8-color palette. */
 export const DEFAULT_AGENT_ACCENT_HEX: string = AGENT_ACCENT_PRESETS[1]!.hex
 
-const SAFE_AVATAR_IMAGE_SRC_RE = /^(?:\/|https?:\/\/|data:image\/)/i
 const PRESET_ICON_PREFIX = 'icon:'
 
 function firstGrapheme(text: string): string {
@@ -129,7 +131,7 @@ export function computeAvatarInitial(
   const trimmedAvatar = typeof rawAvatar === 'string' ? rawAvatar.trim() : ''
   const nonImageAvatar =
     trimmedAvatar &&
-    !SAFE_AVATAR_IMAGE_SRC_RE.test(trimmedAvatar) &&
+    !isAvatarUrlLike(trimmedAvatar) &&
     !trimmedAvatar.startsWith(PRESET_ICON_PREFIX)
       ? trimmedAvatar
       : ''

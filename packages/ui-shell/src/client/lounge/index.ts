@@ -16,10 +16,6 @@ export {
   type ApsisEmbeddedLoungeProps,
 } from './components/ApsisEmbeddedLounge.js'
 export {
-  LoungeRoomList,
-  type LoungeRoomListProps,
-} from './components/LoungeRoomList.js'
-export {
   LoungeHeader,
   type LoungeHeaderProps,
 } from './components/LoungeHeader.js'

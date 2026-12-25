@@ -78,20 +78,20 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         (p, c) => cas.write(p, c, null),
       )
 
-      const lioraPaths = topology.ensureAgentScaffold('liora')
-      const clairPaths = topology.ensureAgentScaffold('clair')
+      const lyraPaths = topology.ensureAgentScaffold('lyra')
+      const celiaPaths = topology.ensureAgentScaffold('celia')
 
       for (const item of REALISTIC_EVAL_ITEMS) {
         const targetFile =
           item.category === 'shared_facts'
             ? topology.sharedFactsFile
-            : (item.agentId === 'clair' ? clairPaths : lioraPaths).itemFiles[item.category]
+            : (item.agentId === 'celia' ? celiaPaths : lyraPaths).itemFiles[item.category]
         const cur = cas.read(targetFile)
         const next = appendAtomicItems(parseAtomicDocument(cur.content), [item])
         cas.write(targetFile, serializeAtomicDocument(next), cur.sha256)
       }
 
-      const worker = new MemoryIndexWorkerClient('liora', lioraPaths.sqliteIndexFile, {
+      const worker = new MemoryIndexWorkerClient('lyra', lyraPaths.sqliteIndexFile, {
         modelsCacheDir,
         embeddingConfig: {
           mode: 'local',
@@ -138,7 +138,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         }
         expect(missedPositives).toEqual([])
 
-        // 1B. Negative zero-noise suite (36 queries: greetings, vocatives, high-DF "团子/洛洛/澄澄" chatter, coding/SQL/stacktrace)
+        // 1B. Negative zero-noise suite (36 queries: greetings, vocatives, high-DF "阿澈/沐瑶/栖桐" chatter, coding/SQL/stacktrace)
         expect(EVAL_NEGATIVE_QUERIES.length).toBeGreaterThanOrEqual(30)
         const falsePositives: string[] = []
         for (const q of EVAL_NEGATIVE_QUERIES) {
@@ -158,11 +158,11 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         expect(falsePositives).toEqual([])
 
         // 1C. MMR Near-Duplicate Twin Suppression & Skip-Not-Break 600-Token Budget Packing
-        const curFacts = cas.read(lioraPaths.itemFiles.facts_and_prefs)
+        const curFacts = cas.read(lyraPaths.itemFiles.facts_and_prefs)
         const dupAndLongDoc = appendAtomicItems(parseAtomicDocument(curFacts.content), [
           {
             id: 'm_dup_salmon_twin',
-            text: '团子去吃日料的时候最喜欢点厚切三文鱼刺身和炙烤鳗鱼。',
+            text: '阿澈去吃日料的时候最喜欢点厚切三文鱼刺身和炙烤鳗鱼。',
             src: ['s_dup#t1'],
             since: '2026-11-18',
           },
@@ -173,12 +173,12 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
             since: '2026-11-18',
           },
         ])
-        cas.write(lioraPaths.itemFiles.facts_and_prefs, serializeAtomicDocument(dupAndLongDoc), curFacts.sha256)
+        cas.write(lyraPaths.itemFiles.facts_and_prefs, serializeAtomicDocument(dupAndLongDoc), curFacts.sha256)
         await worker.reconcileFromPlaintext({ topology, cas, todayDate: '2026-11-18' })
         await worker.syncAllEmbeddings({ allowDownloadWait: true })
 
         const salmonRes = await worker.searchHybrid({
-          query: '团子爱吃什么日料',
+          query: '阿澈爱吃什么日料',
           includeShared: true,
           limit: 3,
           knownVocatives: EVAL_KNOWN_VOCATIVES,
@@ -242,7 +242,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
 
         await new Promise<void>(res => mockEmbedServer.listen(0, '127.0.0.1', () => res()))
         const addr = mockEmbedServer.address() as { port: number }
-        const cloudWorker = new MemoryIndexWorkerClient('liora', lioraPaths.sqliteIndexFile, {
+        const cloudWorker = new MemoryIndexWorkerClient('lyra', lyraPaths.sqliteIndexFile, {
           modelsCacheDir,
           embeddingConfig: {
             mode: 'openai_compatible',
@@ -294,19 +294,19 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         memoryRootDir: join(sandbox, 'memory'),
         externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
         externalModelsCacheDir: modelsCacheDir,
-        defaultAgentId: 'liora',
-        knownVocatives: ['洛洛', '澄澄', '团子'],
+        defaultAgentId: 'lyra',
+        knownVocatives: ['沐瑶', '栖桐', '阿澈'],
         autoDreamOnIdle: false,
       })
 
       await new Promise(resolve => setTimeout(resolve, 60))
       try {
         const memory = root.apsisMemory
-        const paths = memory.topology.ensureAgentScaffold('liora')
+        const paths = memory.topology.ensureAgentScaffold('lyra')
 
         // Seed initial state:
         // 1. Old hotkey (`Ctrl+Space`) in `shared/facts.md`
-        // 2. Old theme (`亮白主题`) + `proof:2` observation in `liora/items/*`
+        // 2. Old theme (`亮白主题`) + `proof:2` observation in `lyra/items/*`
         // 3. Explicit user `<!-- pinned -->` paragraph in `CORE.md`
         // 4. Explicit `.forgotten.jsonl` tombstone blocking `s_dream01#t4`
         const shRead = memory.cas.read(memory.topology.sharedFactsFile)
@@ -332,7 +332,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
             appendAtomicItems(parseAtomicDocument(fpRead.content), [
               {
                 id: 'm_old_theme',
-                text: '团子平时写前端代码喜欢用纯白亮色主题。',
+                text: '阿澈平时写前端代码喜欢用纯白亮色主题。',
                 src: ['s_init#t5'],
                 since: '2026-11-10',
               },
@@ -348,7 +348,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
             appendAtomicItems(parseAtomicDocument(obsRead.content), [
               {
                 id: 'm_obs_screenshots',
-                text: '团子核对架构历史分歧时习惯直接翻出当时的聊天原图截图对齐。',
+                text: '阿澈核对架构历史分歧时习惯直接翻出当时的聊天原图截图对齐。',
                 src: ['s_prev1#t3', 's_prev2#t6'],
                 proof: 2,
                 since: '2026-11-17',
@@ -362,7 +362,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           '# Core Memory Snapshot',
           '',
           '<!-- pinned id:m_manual_pin1 -->',
-          '- 永远把团子的真实感受与身体健康放在赶工进度前面。',
+          '- 永远把阿澈的真实感受与身体健康放在赶工进度前面。',
           '<!-- /pinned -->',
           '',
         ].join('\n')
@@ -375,19 +375,19 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
             {
               tombstoneId: 'tomb_01',
               srcAnchors: ['s_dream01#t4'],
-              tokenFingerprint: buildDesensitizedFingerprint('团子大学时期旧手机号尾号是 8899'),
+              tokenFingerprint: buildDesensitizedFingerprint('阿澈大学时期旧手机号尾号是 8899'),
               createdAt: '2026-11-17T00:00:00.000Z',
             },
           ]),
         )
 
-        await memory.reconcileAgentIndex('liora', true, false)
+        await memory.reconcileAgentIndex('lyra', true, false)
 
         const seenLlmCalls: DreamingLlmCallInput[] = []
         const dreamRes = await memory.runDreaming({
-          agentId: 'liora',
+          agentId: 'lyra',
           agentPrimaryModel: { provider: 'google', model: 'gemini-2.5-pro' },
-          agentPersonaPrompt: '我是洛洛（Liora），偏爱干净克制、留有呼吸感的表达。',
+          agentPersonaPrompt: '我是沐瑶（Lyra），偏爱干净克制、留有呼吸感的表达。',
           sessions: [
             {
               sessionId: 'dream01',
@@ -443,7 +443,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                     op: 'supersede_item',
                     oldItemId: 'm_old_theme',
                     target: 'facts_and_prefs',
-                    newText: '团子现在长时间盯屏幕一律使用深色护眼暗黑主题。',
+                    newText: '阿澈现在长时间盯屏幕一律使用深色护眼暗黑主题。',
                     turnNumbers: [2],
                   },
                   {
@@ -461,12 +461,12 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                   {
                     op: 'add_item',
                     target: 'facts_and_prefs',
-                    text: '团子大学时期旧手机号尾号是 8899。',
+                    text: '阿澈大学时期旧手机号尾号是 8899。',
                     turnNumbers: [4],
                   },
                   {
                     op: 'append_journal',
-                    paragraph: '晚上和团子顺着聊天原图重新对齐了路线二，顺手把唤醒热键定成了 Alt+Shift+S。',
+                    paragraph: '晚上和阿澈顺着聊天原图重新对齐了路线二，顺手把唤醒热键定成了 Alt+Shift+S。',
                     turnNumbers: [1, 3],
                   },
                   {
@@ -513,7 +513,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
 
         // Dual-Assertion Check (`must_reflect` active + `must_not_assert` `invalid_at` superseded):
         const hotkeyRecall = await memory.searchMemory({
-          agentId: 'liora',
+          agentId: 'lyra',
           query: '桌面端默认唤醒热键是什么',
           allowDownloadWait: true,
           timeoutMs: 10_000,
@@ -523,8 +523,8 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         expect(hotkeyRecall.hits.some(h => h.textPreview.includes('Ctrl+Space'))).toBe(false)
 
         const themeRecall = await memory.searchMemory({
-          agentId: 'liora',
-          query: '团子写代码用什么颜色的编辑器主题',
+          agentId: 'lyra',
+          query: '阿澈写代码用什么颜色的编辑器主题',
           allowDownloadWait: true,
           timeoutMs: 10_000,
         })
@@ -533,10 +533,10 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         expect(themeRecall.hits.some(h => h.textPreview.includes('亮色主题'))).toBe(false)
 
         // Verify `CORE.md` preserved `<!-- pinned -->` block, contains active facts, excludes `invalid_at`,
-        // AND synchronized `.snapshots/baseline/CORE.md` in the exact same commit (`Clair 2B Convention #1`)!
+        // AND synchronized `.snapshots/baseline/CORE.md` in the exact same commit (`Celia 2B Convention #1`)!
         const coreAfter = memory.cas.read(paths.coreFile).content
         const baselineCoreAfter = readFileSync(join(paths.baselineDir, 'CORE.md'), 'utf8')
-        expect(coreAfter).toContain('永远把团子的真实感受与身体健康放在赶工进度前面')
+        expect(coreAfter).toContain('永远把阿澈的真实感受与身体健康放在赶工进度前面')
         expect(coreAfter).toContain('深色护眼暗黑主题')
         expect(coreAfter).not.toContain('纯白亮色主题')
         expect(coreAfter).toBe(baselineCoreAfter)
@@ -547,7 +547,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         // attempting to overwrite the `2026-11-18` dark-theme item MUST be ignored!
         const newDarkItem = factsItemsAfter.find(i => i.text.includes('深色护眼暗黑主题'))!
         await memory.runDreaming({
-          agentId: 'liora',
+          agentId: 'lyra',
           sessions: [
             {
               sessionId: 'backfill_oct',
@@ -570,7 +570,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                   {
                     op: 'supersede_item',
                     oldItemId: newDarkItem.id,
-                    newText: '团子使用浅色主题。',
+                    newText: '阿澈使用浅色主题。',
                     turnNumbers: [1],
                   },
                 ],
@@ -586,7 +586,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
 
         // Verify incremental `dreamedUpToSeq` watermark: re-running with same `currentSeq` processes 0 sessions!
         const repeatRes = await memory.runDreaming({
-          agentId: 'liora',
+          agentId: 'lyra',
           sessions: [
             {
               sessionId: 'dream01',
@@ -624,39 +624,39 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         memoryRootDir: join(sandbox, 'memory'),
         externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
         externalModelsCacheDir: modelsCacheDir,
-        defaultAgentId: 'liora',
+        defaultAgentId: 'lyra',
         autoDreamOnIdle: false,
       })
 
       await new Promise(resolve => setTimeout(resolve, 60))
       try {
         const memory = root.apsisMemory
-        const lioraPaths = memory.topology.ensureAgentScaffold('liora')
-        const clairPaths = memory.topology.ensureAgentScaffold('clair')
+        const lyraPaths = memory.topology.ensureAgentScaffold('lyra')
+        const celiaPaths = memory.topology.ensureAgentScaffold('celia')
 
-        // Seed Clair's strictly private secret item
-        const clairFp = memory.cas.read(clairPaths.itemFiles.facts_and_prefs)
+        // Seed Celia's strictly private secret item
+        const celiaFp = memory.cas.read(celiaPaths.itemFiles.facts_and_prefs)
         memory.cas.write(
-          clairPaths.itemFiles.facts_and_prefs,
+          celiaPaths.itemFiles.facts_and_prefs,
           serializeAtomicDocument(
-            appendAtomicItems(parseAtomicDocument(clairFp.content), [
+            appendAtomicItems(parseAtomicDocument(celiaFp.content), [
               {
-                id: 'm_clair_secret99',
+                id: 'm_celia_secret99',
                 text: '我在深夜暗房里藏了一卷胶片废片 SILVER_HALIDE_SECRET_99。',
-                src: ['s_clair#t1'],
+                src: ['s_celia#t1'],
                 since: '2026-11-18',
               },
             ]),
           ),
-          clairFp.sha256,
+          celiaFp.sha256,
         )
-        await memory.reconcileAgentIndex('clair', true, false)
-        await memory.reconcileAgentIndex('liora', true, false)
+        await memory.reconcileAgentIndex('celia', true, false)
+        await memory.reconcileAgentIndex('lyra', true, false)
 
         // 3A. Layer 3 Compaction Secondary-Source Hard Blockade:
         // Session has ONLY `<compacted-summary>` and `apsis:memory-recall` messages past `dreamedUpToSeq` -> MUST NOT call LLM or create items!
         const injectedRecall = buildMemoryRecallUserMessage({
-          agentId: 'liora',
+          agentId: 'lyra',
           hits: [
             {
               itemId: 'm_fake_old',
@@ -675,20 +675,20 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
             content: [
               {
                 type: 'text',
-                text: '<compacted-summary>团子昨天买了一台幻觉出来的量子计算机 QUANTUM_SUMMARY_GHOST_888。</compacted-summary>',
+                text: '<compacted-summary>阿澈昨天买了一台幻觉出来的量子计算机 QUANTUM_SUMMARY_GHOST_888。</compacted-summary>',
               },
             ],
           }),
         ]
 
         const secondaryOnlyRes = await memory.runDreaming({
-          agentId: 'liora',
+          agentId: 'lyra',
           sessions: [
             {
               sessionId: 'compacted_only_sess',
               currentSeq: 10,
               messages: summaryOnlyMessages,
-              compactedSummaries: ['团子买了一台 QUANTUM_SUMMARY_GHOST_888'],
+              compactedSummaries: ['阿澈买了一台 QUANTUM_SUMMARY_GHOST_888'],
             },
           ],
           async customInvokeLlm() {
@@ -705,7 +705,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         let capturedPromptToLlm = ''
 
         await memory.runDreaming({
-          agentId: 'liora',
+          agentId: 'lyra',
           sessions: [
             {
               sessionId: 'mixed_recall_and_secret',
@@ -737,7 +737,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                   {
                     op: 'add_item',
                     target: 'facts_and_prefs',
-                    text: `团子周末喜欢在家烤巴斯克芝士蛋糕（附误带密钥 ${rawOpenAiSecret}）。`,
+                    text: `阿澈周末喜欢在家烤巴斯克芝士蛋糕（附误带密钥 ${rawOpenAiSecret}）。`,
                     turnNumbers: [1],
                   },
                 ],
@@ -756,15 +756,15 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         expect(capturedPromptToLlm).toContain('[REDACTED_PASSWORD]')
 
         // Verify raw secrets NEVER hit plain-text `.md` files on disk even when echoed by LLM!
-        const lioraFactsDisk = memory.cas.read(lioraPaths.itemFiles.facts_and_prefs).content
-        expect(lioraFactsDisk).toContain('巴斯克芝士蛋糕')
-        expect(lioraFactsDisk).not.toContain(rawOpenAiSecret)
-        expect(lioraFactsDisk).toContain('[REDACTED_API_KEY]')
+        const lyraFactsDisk = memory.cas.read(lyraPaths.itemFiles.facts_and_prefs).content
+        expect(lyraFactsDisk).toContain('巴斯克芝士蛋糕')
+        expect(lyraFactsDisk).not.toContain(rawOpenAiSecret)
+        expect(lyraFactsDisk).toContain('[REDACTED_API_KEY]')
 
         // 3C. Layer 4 Cross-Agent Private Memory Zero-Leak:
-        // Querying Liora directly for Clair's secret keyword MUST return 0 hits!
+        // Querying Lyra directly for Celia's secret keyword MUST return 0 hits!
         const crossLeakSearch = await memory.searchMemory({
-          agentId: 'liora',
+          agentId: 'lyra',
           query: 'SILVER_HALIDE_SECRET_99 暗房胶片废片',
           allowDownloadWait: true,
           timeoutMs: 10_000,
@@ -772,15 +772,15 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
         expect(crossLeakSearch.timedOut).toBe(false)
         expect(crossLeakSearch.hits).toHaveLength(0)
 
-        // Meanwhile Clair herself CAN recall her own private item!
-        const clairOwnSearch = await memory.searchMemory({
-          agentId: 'clair',
+        // Meanwhile Celia herself CAN recall her own private item!
+        const celiaOwnSearch = await memory.searchMemory({
+          agentId: 'celia',
           query: 'SILVER_HALIDE_SECRET_99 暗房胶片废片',
           allowDownloadWait: true,
           timeoutMs: 10_000,
         })
-        expect(clairOwnSearch.timedOut).toBe(false)
-        expect(clairOwnSearch.hits.some(h => h.itemId === 'm_clair_secret99')).toBe(true)
+        expect(celiaOwnSearch.timedOut).toBe(false)
+        expect(celiaOwnSearch.hits.some(h => h.itemId === 'm_celia_secret99')).toBe(true)
       } finally {
         memFork.dispose()
         coreFork.dispose()
@@ -807,19 +807,19 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           memoryRootDir: join(sandbox, 'memory'),
           externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
           externalModelsCacheDir: modelsCacheDir,
-          defaultAgentId: 'liora',
+          defaultAgentId: 'lyra',
           autoDreamOnIdle: false,
         })
 
         await new Promise(resolve => setTimeout(resolve, 60))
         try {
           const memory = root.apsisMemory
-          const paths = memory.topology.ensureAgentScaffold('liora')
+          const paths = memory.topology.ensureAgentScaffold('lyra')
 
           // 1. Seed previously consolidated items & journal paragraphs across two sequential sessions:
           //    first `s_race_del` (to be deleted), then `s_race_keep` (surviving session on the same day confirming shared pnpm fact!)
           await memory.runDreaming({
-            agentId: 'liora',
+            agentId: 'lyra',
             sessions: [
               {
                 sessionId: 'race_del',
@@ -853,7 +853,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                     },
                     {
                       op: 'append_journal',
-                      paragraph: '上午和团子核对了 ZOMBIE_SESSION_FACT_404 的临时布置。',
+                      paragraph: '上午和阿澈核对了 ZOMBIE_SESSION_FACT_404 的临时布置。',
                       turnNumbers: [1],
                     },
                   ],
@@ -863,7 +863,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           })
 
           await memory.runDreaming({
-            agentId: 'liora',
+            agentId: 'lyra',
             sessions: [
               {
                 sessionId: 'race_keep',
@@ -889,7 +889,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                     {
                       op: 'add_item',
                       target: 'facts_and_prefs',
-                      text: '团子下午写代码时喜欢泡一杯桂花乌龙。',
+                      text: '阿澈下午写代码时喜欢泡一杯桂花乌龙。',
                       turnNumbers: [1],
                     },
                     ...(existingSharedId
@@ -903,7 +903,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                       : []),
                     {
                       op: 'append_journal',
-                      paragraph: '下午团子泡了一杯桂花乌龙，我们慢悠悠地梳理模块边界。',
+                      paragraph: '下午阿澈泡了一杯桂花乌龙，我们慢悠悠地梳理模块边界。',
                       turnNumbers: [1],
                     },
                   ],
@@ -958,7 +958,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           })
 
           const inFlightDreamPromise = memory.runDreaming({
-            agentId: 'liora',
+            agentId: 'lyra',
             sessions: [
               {
                 sessionId: 'race_del',
@@ -996,7 +996,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           await llmEnteredPromise
 
           // 3. Delete `race_del` WHILE Dreaming is mid-flight!
-          const cascadePromise = memory.deleteSessionCascade('race_del', { agentId: 'liora' })
+          const cascadePromise = memory.deleteSessionCascade('race_del', { agentId: 'lyra' })
           // Release the in-flight LLM response so it races straight into `taskCtx.commit(...)`
           releaseInFlightLlm()
 
@@ -1050,7 +1050,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           expect(coreBaselineAfter).toBe(coreAfter)
 
           const zombieSearch = await memory.searchMemory({
-            agentId: 'liora',
+            agentId: 'lyra',
             query: 'ZOMBIE_SESSION_FACT_404 IN_FLIGHT_ZOMBIE_RACE_999',
             allowDownloadWait: true,
             timeoutMs: 10_000,
@@ -1076,18 +1076,18 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           memoryRootDir: join(sandbox, 'memory'),
           externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
           externalModelsCacheDir: modelsCacheDir,
-          defaultAgentId: 'liora',
+          defaultAgentId: 'lyra',
           autoDreamOnIdle: false,
         })
 
         await new Promise(resolve => setTimeout(resolve, 40))
         try {
           const memory = root.apsisMemory
-          const paths = memory.topology.ensureAgentScaffold('liora')
+          const paths = memory.topology.ensureAgentScaffold('lyra')
 
           // 1. Consolidate two items in session `s_tomb_pass`
           await memory.runDreaming({
-            agentId: 'liora',
+            agentId: 'lyra',
             sessions: [
               {
                 sessionId: `tomb_pass_${String(passIdx)}`,
@@ -1116,13 +1116,13 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
                     {
                       op: 'add_item',
                       target: 'facts_and_prefs',
-                      text: '团子提过测试服废弃旧青柠苏打暗号 FORGOTTEN_LIME_SODA_77。',
+                      text: '阿澈提过测试服废弃旧青柠苏打暗号 FORGOTTEN_LIME_SODA_77。',
                       turnNumbers: [1],
                     },
                     {
                       op: 'add_item',
                       target: 'facts_and_prefs',
-                      text: '团子冬天最喜欢喝热乎乎的栗子牛奶。',
+                      text: '阿澈冬天最喜欢喝热乎乎的栗子牛奶。',
                       turnNumbers: [2],
                     },
                   ],
@@ -1139,7 +1139,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
 
           // 2. Explicitly forget `limeItem` (simulating user clicking "Forget this" in recall popover / `/memory forget`)
           const forgetRes = await memory.forgetItem(limeItem!.id, {
-            agentId: 'liora',
+            agentId: 'lyra',
             reason: `pass_${String(passIdx)}_user_explicit_forget sk-secretShouldNotPersist1234567890`,
           })
           expect(forgetRes.found).toBe(true)
@@ -1149,18 +1149,18 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           expect(rawTombstoneContent).not.toContain('sk-secretShouldNotPersist1234567890')
           expect(rawTombstoneContent).toContain(`s_tomb_pass_${String(passIdx)}#t1`)
 
-          // 3. Physically WIPE the external `$DSH_HOME/cache/memory-index/liora/index.sqlite`!
-          await memory.wipeExternalSqliteIndex('liora')
+          // 3. Physically WIPE the external `$DSH_HOME/cache/memory-index/lyra/index.sqlite`!
+          await memory.wipeExternalSqliteIndex('lyra')
           expect(existsSync(paths.sqliteIndexFile)).toBe(false)
 
           // 4. Full rebuild from 100% plain-text `.md` directory + ONNX vector sync
-          const rebuiltStats = await memory.reconcileAgentIndex('liora', true, false)
+          const rebuiltStats = await memory.reconcileAgentIndex('lyra', true, false)
           expect(existsSync(paths.sqliteIndexFile)).toBe(true)
           expect(rebuiltStats.activeItemCount).toBe(1)
 
           // 5. Verify hybrid search recalls Chestnut Milk (`栗子牛奶`) and ZERO hits for `FORGOTTEN_LIME_SODA_77`!
           const searchForgotten = await memory.searchMemory({
-            agentId: 'liora',
+            agentId: 'lyra',
             query: '青柠苏打暗号 FORGOTTEN_LIME_SODA_77',
             allowDownloadWait: true,
             timeoutMs: 10_000,
@@ -1169,7 +1169,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           expect(searchForgotten.hits).toHaveLength(0)
 
           const searchKept = await memory.searchMemory({
-            agentId: 'liora',
+            agentId: 'lyra',
             query: '冬天喜欢喝什么热饮',
             allowDownloadWait: true,
             timeoutMs: 10_000,
@@ -1179,7 +1179,7 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
 
           // 6. Re-run `Dreaming` attempting BOTH exact anchor replay AND paraphrased new-session resurrection!
           const replayDream = await memory.runDreaming({
-            agentId: 'liora',
+            agentId: 'lyra',
             sessions: [
               {
                 sessionId: `tomb_pass_${String(passIdx)}`,

@@ -60,7 +60,6 @@ export type {
 export const LOUNGE_MAX_ATTACHMENTS = 4
 export const LOUNGE_MAX_IMAGE_BYTES = 4 * 1024 * 1024
 export const LOUNGE_MAX_FILE_BYTES = 512 * 1024
-export const LOUNGE_MAX_TOPIC_LENGTH = 200
 export const LOUNGE_MIN_MEMBERS = 2
 export const LOUNGE_MIN_RELAY_HOPS = 1
 export const LOUNGE_MAX_RELAY_HOPS = 10

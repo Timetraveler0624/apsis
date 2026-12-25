@@ -24,9 +24,11 @@ import {
   normalizeApsisSessionId,
   publishLoungeArchiveBridge,
   readApsisClients,
+  readApsisTopicStatus,
   resetLoungeArchiveBridge,
   resolveSessionAgentView,
   subscribeLoungeArchiveBridge,
+  useApsisTopicStatus,
   type ApsisAgentProfileSnapshotLike,
   type ApsisBtwSnapshotLike,
   type ApsisDeleteSessionPreviewLike,
@@ -104,6 +106,7 @@ import {
   type EdgeOutlineTurnItem,
   type InkFadeController,
 } from '../prism/index.js'
+import { clearRegisteredArtifactSessions } from '../artifacts/register-artifacts.js'
 import { isChatStreamCodeBlock } from '../prism/long-code-fold.js'
 import type { ApsisOnboardingController } from '../onboarding/onboarding-store.js'
 import {
@@ -307,15 +310,76 @@ export function attachApprovalKeyboardBridge(rootEl: Element): () => void {
 
   enhanceApprovals()
   let observer: MutationObserver | null = null
+  let pendingRafId: number | null = null
+  let pendingMicrotaskScheduled = false
+  let disposed = false
+
+  const nodeMayTouchApproval = (node: Node): boolean => {
+    if (node.nodeType !== 1) return false
+    const el = node as Element
+    if (typeof el.hasAttribute === 'function' && el.hasAttribute('data-approval-key')) return true
+    if (typeof el.querySelector === 'function' && el.querySelector('[data-approval-key]') !== null) {
+      return true
+    }
+    return false
+  }
+
+  const recordsMayAffectApprovals = (records: readonly MutationRecord[]): boolean => {
+    const hadActiveApprovals = focusedKeys.size > 0 || injectedKbds.size > 0
+    for (const record of records) {
+      const target = record.target
+      if (target && target.nodeType === 1) {
+        const targetEl = target as Element
+        if (
+          typeof targetEl.closest === 'function' &&
+          targetEl.closest('[data-approval-key]') !== null
+        ) {
+          return true
+        }
+      }
+      for (const added of Array.from(record.addedNodes)) {
+        if (nodeMayTouchApproval(added)) return true
+      }
+      if (hadActiveApprovals && record.removedNodes.length > 0) {
+        for (const removed of Array.from(record.removedNodes)) {
+          if (removed.nodeType === 1) return true
+        }
+      }
+    }
+    return false
+  }
+
+  const scheduleEnhance = (): void => {
+    if (disposed || pendingRafId !== null || pendingMicrotaskScheduled) return
+    if (typeof requestAnimationFrame === 'function') {
+      pendingRafId = requestAnimationFrame(() => {
+        pendingRafId = null
+        if (!disposed) enhanceApprovals()
+      })
+    } else {
+      pendingMicrotaskScheduled = true
+      queueMicrotask(() => {
+        pendingMicrotaskScheduled = false
+        if (!disposed) enhanceApprovals()
+      })
+    }
+  }
+
   if (typeof MutationObserver !== 'undefined') {
-    observer = new MutationObserver(() => {
-      enhanceApprovals()
+    observer = new MutationObserver((records) => {
+      if (!recordsMayAffectApprovals(records)) return
+      scheduleEnhance()
     })
     observer.observe(rootEl, { childList: true, subtree: true })
   }
 
   return () => {
+    disposed = true
     observer?.disconnect()
+    if (pendingRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pendingRafId)
+      pendingRafId = null
+    }
     for (const kbd of [...injectedKbds]) {
       kbd.remove()
     }
@@ -1108,6 +1172,13 @@ export function useSpatialShellBridge({
   const memorySnapshot = apsisHooks.useMemory()
   const coreInfraSnapshot = apsisHooks.useCoreInfra()
   const groupChatSnapshot = apsisHooks.useGroupChat ? apsisHooks.useGroupChat() : null
+  const coreInfraClient = getClients().coreInfra
+  const btwTopicStatus = useApsisTopicStatus(coreInfraClient, 'btw')
+  const triggersTopicStatus = useApsisTopicStatus(coreInfraClient, 'triggers')
+  const btwTopicStatusRef = useRef(btwTopicStatus)
+  btwTopicStatusRef.current = btwTopicStatus
+  const triggersTopicStatusRef = useRef(triggersTopicStatus)
+  triggersTopicStatusRef.current = triggersTopicStatus
   const triggersSnapshot = apsisHooks.useTriggers ? apsisHooks.useTriggers() : null
   const btwSnapshot = apsisHooks.useBtw ? apsisHooks.useBtw() : null
   const effectiveMotionLevel = useEffectiveMotionLevel()
@@ -1461,6 +1532,12 @@ export function useSpatialShellBridge({
 
   const cancelPendingHomeTransition = useCallback(() => {
     homeTransitionSeqRef.current += 1
+    // U18: Unify explicit navigation cancellation so any user navigation away (Settings, Memory,
+    // Lounge, Atlas, or another Session) immediately invalidates in-flight `startBlankSessionForAgent`
+    // RPCs and unsubscribes pending blank-session binding listeners.
+    newSessionSeqRef.current += 1
+    pendingBlankCleanupRef.current?.()
+    pendingBlankCleanupRef.current = null
     const pending = pendingHomeTransitionRef.current
     if (pending) {
       if (pending.timer !== null) {
@@ -1697,7 +1774,7 @@ export function useSpatialShellBridge({
           // Continue opening blank session even if global active-agent update fails.
         }
       }
-      if (newSessionSeqRef.current !== seq) return
+      if (!mountedRef.current || newSessionSeqRef.current !== seq) return
 
       // Step 2: Launch or reuse blank session.
       let startResult: unknown
@@ -1708,11 +1785,11 @@ export function useSpatialShellBridge({
           return
         }
       }
-      if (newSessionSeqRef.current !== seq || !cleanAgentId) return
+      if (!mountedRef.current || newSessionSeqRef.current !== seq || !cleanAgentId) return
       if (typeof agentClient?.bindSession !== 'function') return
 
       const bindIfFresh = async (sessionId: string): Promise<void> => {
-        if (newSessionSeqRef.current !== seq) return
+        if (!mountedRef.current || newSessionSeqRef.current !== seq) return
         try {
           await agentClient.bindSession?.(sessionId, cleanAgentId)
         } catch {
@@ -1878,6 +1955,7 @@ export function useSpatialShellBridge({
   }, [cancelPendingHomeTransition, layout, layoutStore, posture])
 
   const handleSelectLounge = useCallback(() => {
+    cancelPendingHomeTransition()
     setDrawerScope('lounge')
     if (posture === 'atlas') {
       // P2-10: When Group Chat is authoritatively ready with 0 active non-archived Lounge rooms,
@@ -1937,6 +2015,7 @@ export function useSpatialShellBridge({
     posture,
     effectiveDrawerPinnedInFlow,
     floatingDrawerOpen,
+    cancelPendingHomeTransition,
     trySelectRegisteredPanel,
     getClients,
     layout,
@@ -1968,6 +2047,7 @@ export function useSpatialShellBridge({
     (sessionId: string) => {
       const trimmed = sessionId.trim()
       if (!trimmed) return
+      cancelPendingHomeTransition()
       if (!effectiveDrawerPinnedInFlow) {
         layoutStore.setFloatingDrawerOpen(false)
       }
@@ -1977,12 +2057,13 @@ export function useSpatialShellBridge({
       }
       handleSelectLounge()
     },
-    [effectiveDrawerPinnedInFlow, layoutStore, onOpenLoungeRoom, handleSelectLounge],
+    [cancelPendingHomeTransition, effectiveDrawerPinnedInFlow, layoutStore, onOpenLoungeRoom, handleSelectLounge],
   )
 
   const handleSelectCharacter = useCallback(
     (agentId: string, latestSessionId: string | null) => {
       if (posture === 'atlas') {
+        cancelPendingHomeTransition()
         setDrawerCharacterId(agentId)
         setDrawerScope('character')
         if (!effectiveDrawerPinnedInFlow) {
@@ -2462,6 +2543,7 @@ export function useSpatialShellBridge({
       markLoungeRoomDraftDeleted(targetDraftStore, sessionId)
       targetDraftStore.clearLoungeDraft(sessionId)
       clearStagedLoungeAttachments(targetDraftStore, sessionId, { revokeBlobUrls: true })
+      clearRegisteredArtifactSessions([sessionId])
       try {
         await sessionsService?.refresh?.()
       } catch {
@@ -2474,6 +2556,7 @@ export function useSpatialShellBridge({
   const handleSelectSession = useCallback(
     (sessionId: string) => {
       if (posture === 'atlas') {
+        cancelPendingHomeTransition()
         if (!effectiveDrawerPinnedInFlow) {
           layoutStore.setFloatingDrawerOpen(false)
         }
@@ -2491,6 +2574,7 @@ export function useSpatialShellBridge({
     },
     [
       posture,
+      cancelPendingHomeTransition,
       effectiveDrawerPinnedInFlow,
       layoutStore,
       getClients,
@@ -2815,6 +2899,7 @@ export function useSpatialShellBridge({
       for (const cid of result?.cascadedSessionIds ?? []) {
         clearBtwStateForParent(cid)
       }
+      clearRegisteredArtifactSessions([sessionId, ...(result?.cascadedSessionIds ?? [])])
       if (!options?.skipNavigateHome) {
         try {
           await sessionsService?.refresh?.()
@@ -3025,7 +3110,11 @@ export function useSpatialShellBridge({
       return false
     }
     const clients = getClients()
-    if (clients.btw && btwSnapshotRef.current === null) return false
+    const liveBtwStatus =
+      readApsisTopicStatus(clients.coreInfra, 'btw') ?? btwTopicStatusRef.current
+    if (clients.btw && btwSnapshotRef.current === null && liveBtwStatus !== 'unavailable') {
+      return false
+    }
     if (clients.groupChat && groupChatSnapshotRef.current === null) return false
     if (clients.memory && memorySnapshotRef.current === null) return false
     if (clients.agentProfile && agentsSnapshotRef.current === null) return false
@@ -3164,6 +3253,7 @@ export function useSpatialShellBridge({
     void sessionsState
     void workspacesState
     void btwSnapshot
+    void btwTopicStatus
     void groupChatSnapshot
     void memorySnapshot
     void agentsSnapshot
@@ -3177,6 +3267,7 @@ export function useSpatialShellBridge({
     sessionsState,
     workspacesState,
     btwSnapshot,
+    btwTopicStatus,
     groupChatSnapshot,
     memorySnapshot,
     agentsSnapshot,
@@ -3387,6 +3478,7 @@ export function useSpatialShellBridge({
       for (const blankId of blankIdsToClear) {
         clearBtwStateForParent(blankId)
       }
+      clearRegisteredArtifactSessions(blankIdsToClear)
 
       try {
         await sessionsService?.refresh?.()
@@ -3730,14 +3822,19 @@ export function useSpatialShellBridge({
     void sessionsState
     void workspacesState
     void btwSnapshot
+    void btwTopicStatus
     void groupChatSnapshot
     void memorySnapshot
     void agentsSnapshot
     void triggersSnapshot
-    if (
-      !checkWorkspaceOwnershipSnapshotsReady() ||
-      (clients.triggers && triggersSnapshotRef.current === null)
-    ) {
+    void triggersTopicStatus
+    const liveTriggersStatus =
+      readApsisTopicStatus(clients.coreInfra, 'triggers') ?? triggersTopicStatusRef.current
+    const triggersBlocking =
+      Boolean(clients.triggers) &&
+      triggersSnapshotRef.current === null &&
+      liveTriggersStatus !== 'unavailable'
+    if (!checkWorkspaceOwnershipSnapshotsReady() || triggersBlocking) {
       return t('partner.delete.notReady')
     }
     const curProfiles = agentsSnapshotRef.current?.profiles
@@ -3754,10 +3851,12 @@ export function useSpatialShellBridge({
     sessionsState,
     workspacesState,
     btwSnapshot,
+    btwTopicStatus,
     groupChatSnapshot,
     memorySnapshot,
     agentsSnapshot,
     triggersSnapshot,
+    triggersTopicStatus,
     checkWorkspaceOwnershipSnapshotsReady,
     t,
   ])
@@ -3775,10 +3874,13 @@ export function useSpatialShellBridge({
         setPartnerDeleteError(t('partner.delete.serviceUnavailable'))
         return
       }
-      if (
-        !checkWorkspaceOwnershipSnapshotsReady() ||
-        (clients.triggers && triggersSnapshotRef.current === null)
-      ) {
+      const liveTriggersStatus =
+        readApsisTopicStatus(clients.coreInfra, 'triggers') ?? triggersTopicStatusRef.current
+      const triggersBlocking =
+        Boolean(clients.triggers) &&
+        triggersSnapshotRef.current === null &&
+        liveTriggersStatus !== 'unavailable'
+      if (!checkWorkspaceOwnershipSnapshotsReady() || triggersBlocking) {
         setPartnerDeleteError(t('partner.delete.notReady'))
         return
       }
@@ -4031,6 +4133,7 @@ export function useSpatialShellBridge({
         for (const blankId of blankIdsToClear) {
           clearBtwStateForParent(blankId)
         }
+        clearRegisteredArtifactSessions(blankIdsToClear)
         // P1-06: Rebind any surviving blank sessions that were bound to the deleted partner back to
         // the fallback active/default partner so sending a message later never resurrects the deleted partition.
         for (const blankId of blankIdsToClear) {
@@ -4927,7 +5030,7 @@ export function useSpatialShellBridge({
         onRenameSession={handleRenameSession}
         onTogglePinSession={handleTogglePinSession}
         onForkSession={handleForkSession}
-        onHandoffToTask={handleHandoffToTask}
+        onHandoffToTask={hasHandoffCapability ? handleHandoffToTask : undefined}
         onArchiveSession={handleArchiveSession}
         onUnarchiveSession={handleUnarchiveSession}
         onRestoreAndOpenSession={handleRestoreAndOpenSession}
@@ -4967,6 +5070,7 @@ export function useSpatialShellBridge({
       handleRenameSession,
       handleTogglePinSession,
       handleForkSession,
+      hasHandoffCapability,
       handleHandoffToTask,
       handleArchiveSession,
       handleUnarchiveSession,

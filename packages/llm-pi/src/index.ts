@@ -46,7 +46,13 @@ import {
   OMITTED_COST_SYMBOL,
   PiCatalogCacheManager,
 } from './catalog-cache.js'
-import { assertServiceable, Config, resolveConfinedCatalogCachePath, resolveProfiles } from './config.js'
+import {
+  assertSafeRawProviderConfig,
+  assertServiceable,
+  Config,
+  resolveConfinedCatalogCachePath,
+  resolveProfiles,
+} from './config.js'
 import type { ResolvedPiAiProviderProfile } from './config.js'
 import { discoverModels } from './discovery.js'
 import type { StoredModelDiscoveryProfile } from './discovery.js'
@@ -94,7 +100,18 @@ export {
   sanitizeUrlForDisplay,
 } from './catalog-cache.js'
 export type { CatalogRefreshConfig, ParsedCatalogOverlay, PiCatalogCacheDocument } from './catalog-cache.js'
-export { assertServiceable, assertValidExtensionConfig, Config, resolveConfinedCatalogCachePath, resolveProfiles } from './config.js'
+export {
+  assertSafeRawProviderConfig,
+  assertServiceable,
+  assertValidExtensionConfig,
+  Config,
+  CUSTOM_PROVIDER_ID_PATTERN,
+  FORBIDDEN_CONFIG_OBJECT_KEYS,
+  isForbiddenConfigObjectKey,
+  isForbiddenHeaderValue,
+  resolveConfinedCatalogCachePath,
+  resolveProfiles,
+} from './config.js'
 export type {
   GoogleAiUltraConfig,
   Options,
@@ -350,6 +367,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('internal/config', (fiber, next) => {
     const raw: unknown = next()
     if (fiber !== ctx.fiber) return raw
+    assertSafeRawProviderConfig(raw)
     const candidate = Config(raw as import('./config.js').Options)
     assertServiceable(
       {
@@ -739,7 +757,14 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.on('credentials/reference-updated', ref => {
     const ultraCfg = readVolatile(config.googleAiUltra, {})
-    if (ultraCfg.enabled === true && (ref === ultraCfg.clientIdEnv || ref === ultraCfg.clientSecretEnv)) {
+    const normalizedRef = typeof ref === 'string' ? ref.trim() : ''
+    const clientIdEnv = typeof ultraCfg.clientIdEnv === 'string' ? ultraCfg.clientIdEnv.trim() : ''
+    const clientSecretEnv = typeof ultraCfg.clientSecretEnv === 'string' ? ultraCfg.clientSecretEnv.trim() : ''
+    if (
+      ultraCfg.enabled === true
+      && normalizedRef.length > 0
+      && (normalizedRef === clientIdEnv || normalizedRef === clientSecretEnv)
+    ) {
       void syncGoogleAiUltra().catch(err => {
         ctx.logger.warn('llm-pi-ai: failed to sync google-ai-ultra after credential update: %s', String(err))
       })
@@ -758,6 +783,7 @@ export function apply(ctx: Context, config: Config): void {
     disposeGoogleAiUltraFlow = undefined
     webBridge?.dispose()
     webBridge = undefined
+    return cacheManager.dispose()
   })
 }
 

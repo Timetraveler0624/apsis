@@ -30,6 +30,8 @@ import {
   evaluateTriggerApprovalPolicy,
   evaluateTriggerPreExecutePolicy,
   findToolCallArgsByCallId,
+  hasSandboxEscalationRequest,
+  isPrivilegedTriggerMutationTool,
 } from './policy.js'
 import { runScriptProbe, writeProbeScriptFile } from './probe-runner.js'
 import {
@@ -54,14 +56,23 @@ import {
   type TriggerClientActionRequest,
   type TriggerDeliveryChannel,
   type TriggerKind,
+  type TriggerMemoryMode,
   type TriggerRuleView,
   type TriggerRunLogEntry,
+  type TriggerSessionMode,
   type TriggersSnapshotPayload,
   type UpdateTriggerRuleInput,
 } from './types.js'
 
 const MAX_TIMER_DELAY_MS = 2_147_483_647
 const SILENT_SENTINEL_RE = /^\s*(?:\[SILENT\]|<silent\s*\/>|NO_REPLY|SILENT_NOOP)\s*$/i
+
+class TriggerRunCancelledError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TriggerRunCancelledError'
+  }
+}
 
 interface ActiveRunControlState {
   readonly runId: string
@@ -77,7 +88,18 @@ interface ActiveWakeSessionState {
   readonly wakeMessageId?: string
   readonly stateless: boolean
   statelessApplied: boolean
+  /**
+   * Lifecycle phase for wake turn ownership (`B-P1-16` / `T02`):
+   * - `'queued'`: wake enqueued via `followup()`, waiting behind any active human turn;
+   *   background policy and approval hooks MUST NOT intercept until claimed!
+   * - `'claimed'`: this exact `runId` / `wakeMessageId` owns `claimedTurn`.
+   */
+  phase: 'queued' | 'claimed'
   claimedTurn?: number
+  completed?: boolean
+  revoked?: boolean
+  /** True only when `customExecuteTurn` runs without a live DSH turn lifecycle. */
+  readonly syntheticTurn?: boolean
 }
 
 interface DeferredRunRequest {
@@ -85,6 +107,35 @@ interface DeferredRunRequest {
   readonly payload?: unknown
   readonly bypassProbe?: boolean
   readonly sourceOverride?: TriggerKind
+  readonly triggeredByTool?: boolean
+}
+
+interface RuleSessionCoreSnapshot {
+  readonly mode: TriggerSessionMode
+  readonly customPresetId?: string
+  readonly cwd?: string
+  readonly agentId: string
+  readonly memoryMode: TriggerMemoryMode
+}
+
+function captureSessionCoreSnapshot(rule: StoredTriggerRule): RuleSessionCoreSnapshot {
+  return {
+    mode: rule.mode,
+    ...(rule.customPresetId ? { customPresetId: rule.customPresetId } : {}),
+    ...(rule.cwd ? { cwd: rule.cwd } : {}),
+    agentId: rule.agentId,
+    memoryMode: rule.memoryMode,
+  }
+}
+
+function isSameSessionCore(a: RuleSessionCoreSnapshot, b: RuleSessionCoreSnapshot): boolean {
+  return (
+    a.mode === b.mode &&
+    a.customPresetId === b.customPresetId &&
+    a.cwd === b.cwd &&
+    a.agentId === b.agentId &&
+    a.memoryMode === b.memoryMode
+  )
 }
 
 export interface TriggerTurnExecutionInput {
@@ -176,7 +227,9 @@ export interface ApsisTriggersService {
     readonly sessionId: string
     readonly session?: Session
     readonly toolName: string
+    readonly toolArgs?: Readonly<Record<string, unknown>>
     readonly callId?: string
+    readonly turn?: number
     readonly reason?: string
     /** Defaults to `true` in production; unit tests can pass `false` to evaluate rule policy directly. */
     readonly requireActiveWake?: boolean
@@ -184,8 +237,11 @@ export interface ApsisTriggersService {
   /** Exposed for direct unit testing of hard `tools/pre-execute` denial enforcement. */
   evaluatePreExecuteForSession(input: {
     readonly sessionId: string
+    readonly session?: Session
     readonly toolName: string
     readonly toolArgs?: Readonly<Record<string, unknown>>
+    readonly callId?: string
+    readonly turn?: number
     readonly requireActiveWake?: boolean
   }): PreToolDecision | undefined
   refreshNativeSchedules(): Promise<void>
@@ -195,6 +251,7 @@ export interface ApsisTriggersService {
 interface OptionalMemoryService {
   setSessionMode?(sessionOrId: Session | string, mode: 'write' | 'readonly' | 'incognito'): void
   getSessionMode?(sessionOrId: Session | string): 'write' | 'readonly' | 'incognito'
+  deleteSessionCascade?(sessionId: string, options?: { readonly forbidLive?: boolean }): Promise<unknown>
 }
 
 interface OptionalApprovalService {
@@ -217,6 +274,8 @@ interface OptionalSessionController {
   resolveAgent(
     sessionId: SessionId,
   ): Promise<{ readonly agent: Agent } | { readonly error: Error }>
+  delete?(sessionId: SessionId): Promise<unknown>
+  dispose?(sessionId: SessionId): Promise<unknown>
 }
 
 interface OptionalNativeScheduleService {
@@ -225,6 +284,97 @@ interface OptionalNativeScheduleService {
 
 function normalizeSessionKey(sessionId: string): string {
   return sessionId.trim().replace(/^s_/, '')
+}
+
+function matchesWakeMessageEnvelope(
+  msg: { readonly id?: unknown; readonly source?: { readonly kind?: unknown; readonly runId?: unknown } } | undefined,
+  runId: string,
+  wakeMessageId?: string,
+): boolean {
+  if (!msg) return false
+  if (msg.source?.kind === 'apsis:trigger-wake' && msg.source?.runId === runId) {
+    return true
+  }
+  if (wakeMessageId !== undefined && typeof msg.id === 'string' && msg.id === wakeMessageId) {
+    return true
+  }
+  return false
+}
+
+function findToolCallTurnByCallId(session: Session | undefined, callId: string | undefined): number | undefined {
+  if (!session || !callId) return undefined
+  try {
+    const events = session.snapshotEvents()
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (!ev || ev.type !== 'tool/call') continue
+      const data = ev.data as { readonly callId?: unknown; readonly turn?: unknown } | undefined
+      if (data?.callId !== callId) continue
+      return typeof data.turn === 'number' ? data.turn : undefined
+    }
+  } catch {
+    // Ignore lightweight test doubles
+  }
+  return undefined
+}
+
+function findOpenTurnInSession(session: Session | undefined): number | undefined {
+  if (!session) return undefined
+  try {
+    const events = session.snapshotEvents()
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (!ev) continue
+      if (ev.type === 'turn/end') return undefined
+      if (ev.type === 'turn/start') {
+        const turn = (ev.data as { readonly turn?: unknown } | undefined)?.turn
+        return typeof turn === 'number' ? turn : undefined
+      }
+    }
+  } catch {
+    // Ignore lightweight test doubles
+  }
+  return undefined
+}
+
+function findClaimedWakeTurnInSession(
+  session: Session | undefined,
+  runId: string,
+  wakeMessageId?: string,
+): number | undefined {
+  if (!session) return undefined
+  try {
+    const events = session.snapshotEvents()
+    let openTurnStartIdx = -1
+    let openTurn: number | undefined
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (!ev) continue
+      if (ev.type === 'turn/end') return undefined
+      if (ev.type === 'turn/start') {
+        const turn = (ev.data as { readonly turn?: unknown } | undefined)?.turn
+        if (typeof turn === 'number') {
+          openTurn = turn
+          openTurnStartIdx = i
+        }
+        break
+      }
+    }
+    if (openTurn === undefined || openTurnStartIdx < 0) return undefined
+    for (let i = openTurnStartIdx + 1; i < events.length; i += 1) {
+      const ev = events[i]
+      if (!ev || ev.type !== 'user/message') continue
+      const data = ev.data as
+        | { readonly id?: unknown; readonly source?: { readonly kind?: unknown; readonly runId?: unknown } }
+        | undefined
+      if (matchesWakeMessageEnvelope(data, runId, wakeMessageId)) {
+        return openTurn
+      }
+    }
+  } catch {
+    // Ignore lightweight test doubles
+  }
+  return undefined
 }
 
 function isSessionNotFoundError(err: unknown): boolean {
@@ -428,12 +578,13 @@ function extractTextFromAssistantEventData(data: unknown): string {
 }
 
 /**
- * Extract the final non-empty `assistant/message` text scoped strictly to `claimedTurn`
- * (or the latest assistant message after `afterSeq` when `claimedTurn` is unavailable in minimal mocks).
+ * Extract the final non-empty `assistant/message` text scoped STRICTLY to `claimedTurn`.
+ * Never falls back to scanning arbitrary/unscoped assistant messages (prevents leaking an
+ * unrelated human turn's reply when a wake was never claimed).
  */
 export function extractClaimedTurnFinalAssistantText(
   session: Session,
-  options: { readonly claimedTurn?: number; readonly afterSeq: number },
+  options: { readonly claimedTurn: number; readonly afterSeq: number },
 ): string {
   try {
     const events = session.snapshotEvents()
@@ -442,7 +593,7 @@ export function extractClaimedTurnFinalAssistantText(
       if (Number(ev.seq) <= options.afterSeq) continue
       if (ev.type !== 'assistant/message') continue
       const turn = (ev.data as { readonly turn?: unknown } | undefined)?.turn
-      if (options.claimedTurn !== undefined && typeof turn === 'number' && turn !== options.claimedTurn) {
+      if (typeof turn !== 'number' || turn !== options.claimedTurn) {
         continue
       }
       const text = extractTextFromAssistantEventData(ev.data)
@@ -533,12 +684,53 @@ export function createApsisTriggersService(
   })
 
   const channelRegistry = createTriggerChannelRegistry()
+  const instanceId = randomUUID()
   const runningRuleIds = new Set<string>()
   const activeRunControls = new Map<string, ActiveRunControlState>()
   const activeWakeBySession = new Map<string, ActiveWakeSessionState>()
+  const activeOpenTurnBySession = new Map<string, number>()
   const inFlightRunControllers = new Map<string, AbortController>()
   const deferredRunQueue = new Map<string, DeferredRunRequest>()
+  const deferredQueueGen = new Map<string, number>()
+  const revokedWakeMessageIds = new Set<string>()
+  const revokedWakeRunIds = new Set<string>()
   const listeners = new Set<(snapshot: TriggersSnapshotPayload) => void>()
+
+  const bumpDeferredQueueGen = (ruleId: string): number => {
+    const next = (deferredQueueGen.get(ruleId) ?? 0) + 1
+    deferredQueueGen.set(ruleId, next)
+    return next
+  }
+
+  const recordRevokedWake = (runId: string, wakeMessageId?: string): void => {
+    revokedWakeRunIds.add(runId)
+    if (revokedWakeRunIds.size > 500) {
+      const oldest = revokedWakeRunIds.values().next().value
+      if (oldest) revokedWakeRunIds.delete(oldest)
+    }
+    if (wakeMessageId) {
+      revokedWakeMessageIds.add(wakeMessageId)
+      if (revokedWakeMessageIds.size > 500) {
+        const oldest = revokedWakeMessageIds.values().next().value
+        if (oldest) revokedWakeMessageIds.delete(oldest)
+      }
+    }
+  }
+
+  const isRevokedWakeEnvelope = (
+    msg: { readonly id?: unknown; readonly source?: { readonly kind?: unknown; readonly runId?: unknown } } | undefined,
+  ): boolean => {
+    if (!msg) return false
+    if (typeof msg.id === 'string' && revokedWakeMessageIds.has(msg.id)) return true
+    if (
+      msg.source?.kind === 'apsis:trigger-wake' &&
+      typeof msg.source.runId === 'string' &&
+      revokedWakeRunIds.has(msg.source.runId)
+    ) {
+      return true
+    }
+    return false
+  }
 
   let nativeSchedules: NativeScheduleSummary[] = []
   let nativeScheduleGen = 0
@@ -596,6 +788,7 @@ export function createApsisTriggersService(
       }
     }
     return {
+      instanceId,
       revision,
       globalPaused: store.getGlobalPaused(),
       maxConcurrency: store.getMaxConcurrency(),
@@ -716,9 +909,84 @@ export function createApsisTriggersService(
     return true
   }
 
+  const isActiveWakeOwningCall = (
+    wakeState: ActiveWakeSessionState | undefined,
+    normSid: string,
+    callCtx: { readonly session?: Session; readonly callId?: string; readonly turn?: number },
+  ): boolean => {
+    if (!wakeState || wakeState.completed) return false
+    if (wakeState.syntheticTurn) return true
+
+    if (wakeState.phase !== 'claimed' || wakeState.claimedTurn === undefined) {
+      const detectedTurn = findClaimedWakeTurnInSession(
+        callCtx.session,
+        wakeState.runId,
+        wakeState.wakeMessageId,
+      )
+      if (detectedTurn === undefined) {
+        return false
+      }
+      wakeState.phase = 'claimed'
+      wakeState.claimedTurn = detectedTurn
+    }
+
+    const callTurn =
+      callCtx.turn ??
+      findToolCallTurnByCallId(callCtx.session, callCtx.callId) ??
+      findOpenTurnInSession(callCtx.session) ??
+      activeOpenTurnBySession.get(normSid)
+
+    if (callTurn !== undefined) {
+      return callTurn === wakeState.claimedTurn
+    }
+    return !wakeState.completed
+  }
+
   const ensureRuleSessionAndAgent = async (
-    rule: StoredTriggerRule,
+    ruleId: string,
+    signal: AbortSignal,
+    startedEnabled: boolean,
   ): Promise<{ readonly sessionId: string; readonly agent: Agent }> => {
+    const assertAlive = (): StoredTriggerRule => {
+      if (disposed || signal.aborted) {
+        throw new TriggerRunCancelledError('Cancelled: triggers service disposed or run aborted.')
+      }
+      const current = store.getRule(ruleId)
+      if (!current) {
+        throw new TriggerRunCancelledError('Cancelled: trigger rule was deleted.')
+      }
+      if (startedEnabled && !current.enabled) {
+        throw new TriggerRunCancelledError('Cancelled: trigger rule was disabled before wake.')
+      }
+      return current
+    }
+
+    const assertBindingPrerequisites = (
+      currentRule: StoredTriggerRule,
+    ): { readonly mem: OptionalMemoryService | undefined; readonly agentProfile: ApsisAgentProfileService | undefined } => {
+      const mem = getMemory()
+      if (currentRule.memoryMode !== 'write' && typeof mem?.setSessionMode !== 'function') {
+        throw new TriggersError(
+          'MEMORY_SERVICE_UNAVAILABLE',
+          `Trigger rule "${currentRule.id}" requires memoryMode "${currentRule.memoryMode}", but apsisMemory service is unavailable; refusing to bind session or wake model.`,
+          503,
+        )
+      }
+      const agentProfile = getAgentProfile()
+      if (
+        currentRule.agentId &&
+        currentRule.agentId !== 'default' &&
+        typeof agentProfile?.bindSessionToAgent !== 'function'
+      ) {
+        throw new TriggersError(
+          'AGENT_PROFILE_UNAVAILABLE',
+          `Trigger rule "${currentRule.id}" requires partner identity "${currentRule.agentId}", but apsisAgentProfile service is unavailable; refusing to bind session or wake model.`,
+          503,
+        )
+      }
+      return { mem, agentProfile }
+    }
+
     const controller = (
       ctx as unknown as { get(k: 'sessionController'): OptionalSessionController | undefined }
     ).get('sessionController')
@@ -730,89 +998,257 @@ export function createApsisTriggersService(
       )
     }
 
-    const resolveOrCreate = async (): Promise<{ readonly sessionId: string; readonly agent: Agent }> => {
-      if (rule.sessionId) {
-        const existing = await controller.resolveAgent(brandString<SessionId>(rule.sessionId))
-        if ('agent' in existing) {
-          return { sessionId: String(existing.agent.id), agent: existing.agent }
-        }
-        // Only recreate when the persisted session is truly missing (`session/not-found`).
-        // Transient I/O errors or `session/writer-held` MUST fail the run cleanly instead of spawning duplicates!
-        if (!isSessionNotFoundError(existing.error)) {
-          throw new TriggersError(
-            'SESSION_RESOLVE_FAILED',
-            `Failed to resolve trigger session "${rule.sessionId}": ${existing.error.message}`,
-            503,
-          )
-        }
-        delete rule.sessionId
-        store.saveRules()
-      }
-
-      const agentProfile = getAgentProfile()
-      const presetId =
-        rule.mode === 'custom' && rule.customPresetId
-          ? rule.customPresetId
-          : agentProfile?.resolvePresetIdForMode(rule.mode) ??
-            (rule.mode === 'chat' ? 'apsis-chat' : rule.mode === 'creator' ? 'apsis-creator' : 'apsis-task')
-
-      const mintedId = brandString<SessionId>(`session-${randomUUID()}`)
-      const created = await controller.create({
-        sessionId: mintedId,
-        ...(rule.cwd ? { cwd: rule.cwd } : {}),
-        ...(presetId ? { agentPreset: presetId } : {}),
-      })
-      const sessionId = String(created.sessionId)
-
-      const resolved = await controller.resolveAgent(created.sessionId)
-      if (!('agent' in resolved)) {
-        throw resolved.error
-      }
-      const agent = resolved.agent
-
-      // Hard-require partner identity and memory mode binding to succeed before running or persisting `sessionId`
-      if (agentProfile) {
-        await agentProfile.bindSessionToAgent(sessionId, rule.agentId, { preservePreset: true })
-      }
+    const discardStaleCreatedSession = async (staleSessionId: SessionId): Promise<void> => {
       const mem = getMemory()
-      if (mem?.setSessionMode) {
-        mem.setSessionMode(agent.session, rule.memoryMode)
-      }
-
-      // Persist sessionId only once identity & memory mode are durably locked
-      rule.sessionId = sessionId
-      store.saveRules()
-
-      // Attach to registered workspace if `cwd` matches (best-effort)
-      if (rule.cwd) {
-        const wsRegistry = (
-          ctx as unknown as {
-            get(k: 'workspaceRegistry'):
-              | { resolveByPath?(cwd: string): Promise<{ attachSession?(id: SessionId): Promise<void> } | undefined> }
-              | undefined
-          }
-        ).get('workspaceRegistry')
+      if (typeof mem?.deleteSessionCascade === 'function') {
         try {
-          const ws = await wsRegistry?.resolveByPath?.(rule.cwd)
-          await ws?.attachSession?.(created.sessionId)
+          await mem.deleteSessionCascade(String(staleSessionId), { forbidLive: false })
+          return
         } catch {
-          // Non-fatal workspace attach failure
+          // Fall back to direct controller/agent/persistence cleanup below
         }
       }
-
-      // Name the dedicated session after the rule (best-effort)
-      const titles = (
-        ctx as unknown as {
-          get(k: 'sessionTitle'): { rename?(session: Session, title: string): void } | undefined
-        }
-      ).get('sessionTitle')
       try {
-        titles?.rename?.(agent.session, rule.name)
+        if (typeof controller.delete === 'function') {
+          await controller.delete(staleSessionId)
+          return
+        }
+        if (typeof controller.dispose === 'function') {
+          await controller.dispose(staleSessionId)
+        }
       } catch {
-        // Non-fatal title rename failure
+        // Ignore best-effort controller cleanup failure
+      }
+      try {
+        const agentsRegistry = (
+          ctx as unknown as {
+            get(k: 'agents'): { dispose?(id: SessionId): Promise<unknown> | unknown } | undefined
+          }
+        ).get('agents')
+        await agentsRegistry?.dispose?.(staleSessionId)
+      } catch {
+        // Ignore best-effort agent dispose failure
+      }
+      try {
+        const persistence = (
+          ctx as unknown as {
+            get(k: 'sessionPersistence'): { delete?(id: SessionId): Promise<unknown> } | undefined
+          }
+        ).get('sessionPersistence')
+        await persistence?.delete?.(staleSessionId)
+      } catch {
+        // Ignore best-effort persistence delete failure
+      }
+    }
+
+    const resolveOrCreate = async (): Promise<{ readonly sessionId: string; readonly agent: Agent }> => {
+      let currentRule = assertAlive()
+      assertBindingPrerequisites(currentRule)
+
+      if (currentRule.sessionId) {
+        const persistedSid = currentRule.sessionId
+        const existing = await controller.resolveAgent(brandString<SessionId>(persistedSid))
+        currentRule = assertAlive()
+
+        if ('agent' in existing) {
+          const { mem, agentProfile } = assertBindingPrerequisites(currentRule)
+          let sessionCompliant = true
+
+          // Verify persisted session memory mode matches rule requirement (`B-P1-19` / `T04`)
+          if (mem?.getSessionMode) {
+            const actualMode = mem.getSessionMode(existing.agent.session)
+            if (actualMode !== currentRule.memoryMode) {
+              logWarn(
+                `[apsis-triggers] Session "${persistedSid}" memoryMode "${actualMode}" != rule "${currentRule.id}" required "${currentRule.memoryMode}"; creating a fresh compliant session.`,
+              )
+              sessionCompliant = false
+            }
+          } else if (mem?.setSessionMode) {
+            mem.setSessionMode(existing.agent.session, currentRule.memoryMode)
+          }
+
+          // Verify persisted session partner identity matches rule requirement
+          if (sessionCompliant && agentProfile?.resolveAgentIdForSession) {
+            const boundAgentId = agentProfile.resolveAgentIdForSession(existing.agent.session)
+            if (
+              (boundAgentId && boundAgentId !== currentRule.agentId) ||
+              (!boundAgentId && currentRule.agentId !== 'default')
+            ) {
+              logWarn(
+                `[apsis-triggers] Session "${persistedSid}" identity "${String(boundAgentId ?? 'unbound')}" != rule "${currentRule.id}" required "${currentRule.agentId}"; creating a fresh compliant session.`,
+              )
+              sessionCompliant = false
+            }
+          }
+
+          if (sessionCompliant) {
+            return { sessionId: String(existing.agent.id), agent: existing.agent }
+          }
+          // Fall through to mint a brand-new compliant session without reusing the non-compliant one
+        } else {
+          // Only recreate when the persisted session is truly missing (`session/not-found`).
+          // Transient I/O errors or `session/writer-held` MUST fail the run cleanly instead of spawning duplicates!
+          if (!isSessionNotFoundError(existing.error)) {
+            throw new TriggersError(
+              'SESSION_RESOLVE_FAILED',
+              `Failed to resolve trigger session "${persistedSid}": ${existing.error.message}`,
+              503,
+            )
+          }
+          if (currentRule.sessionId === persistedSid) {
+            delete currentRule.sessionId
+            store.saveRules()
+          }
+        }
       }
 
-      return { sessionId, agent }
+      // Snapshot core session fields before `controller.create()`; if any change while creation
+      // is pending, discard the stale session and recreate against the latest rule (`T04`).
+      const MAX_CREATE_ATTEMPTS = 4
+      for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
+        currentRule = assertAlive()
+        const { agentProfile: preCreateProfile } = assertBindingPrerequisites(currentRule)
+        const createSnapshot = captureSessionCoreSnapshot(currentRule)
+        const presetId =
+          createSnapshot.mode === 'custom' && createSnapshot.customPresetId
+            ? createSnapshot.customPresetId
+            : preCreateProfile?.resolvePresetIdForMode(createSnapshot.mode) ??
+              (createSnapshot.mode === 'chat'
+                ? 'apsis-chat'
+                : createSnapshot.mode === 'creator'
+                  ? 'apsis-creator'
+                  : 'apsis-task')
+
+        const mintedId = brandString<SessionId>(`session-${randomUUID()}`)
+        const created = await controller.create({
+          sessionId: mintedId,
+          ...(createSnapshot.cwd ? { cwd: createSnapshot.cwd } : {}),
+          ...(presetId ? { agentPreset: presetId } : {}),
+        })
+        const createdSessionId = created.sessionId
+        const sessionId = String(createdSessionId)
+
+        try {
+          currentRule = assertAlive()
+        } catch (err) {
+          await discardStaleCreatedSession(createdSessionId)
+          throw err
+        }
+
+        if (!isSameSessionCore(createSnapshot, captureSessionCoreSnapshot(currentRule))) {
+          logWarn(
+            `[apsis-triggers] Rule "${currentRule.id}" core session fields changed while creating "${sessionId}"; discarding stale session and recreating.`,
+          )
+          await discardStaleCreatedSession(createdSessionId)
+          continue
+        }
+
+        const resolved = await controller.resolveAgent(createdSessionId)
+        try {
+          currentRule = assertAlive()
+        } catch (err) {
+          await discardStaleCreatedSession(createdSessionId)
+          throw err
+        }
+        if (!isSameSessionCore(createSnapshot, captureSessionCoreSnapshot(currentRule))) {
+          logWarn(
+            `[apsis-triggers] Rule "${currentRule.id}" core session fields changed while resolving "${sessionId}"; discarding stale session and recreating.`,
+          )
+          await discardStaleCreatedSession(createdSessionId)
+          continue
+        }
+        if (!('agent' in resolved)) {
+          await discardStaleCreatedSession(createdSessionId)
+          throw resolved.error
+        }
+        const agent = resolved.agent
+
+        // Re-verify services AFTER async creation before binding or persisting `sessionId` (`T03` + `T04`)
+        const { agentProfile } = assertBindingPrerequisites(currentRule)
+        if (agentProfile?.bindSessionToAgent) {
+          await agentProfile.bindSessionToAgent(sessionId, createSnapshot.agentId, { preservePreset: true })
+          try {
+            currentRule = assertAlive()
+          } catch (err) {
+            await discardStaleCreatedSession(createdSessionId)
+            throw err
+          }
+          if (!isSameSessionCore(createSnapshot, captureSessionCoreSnapshot(currentRule))) {
+            logWarn(
+              `[apsis-triggers] Rule "${currentRule.id}" core session fields changed while binding "${sessionId}"; discarding stale session and recreating.`,
+            )
+            await discardStaleCreatedSession(createdSessionId)
+            continue
+          }
+        }
+
+        const { mem } = assertBindingPrerequisites(currentRule)
+        if (mem?.setSessionMode) {
+          mem.setSessionMode(agent.session, createSnapshot.memoryMode)
+          if (mem.getSessionMode && mem.getSessionMode(agent.session) !== createSnapshot.memoryMode) {
+            await discardStaleCreatedSession(createdSessionId)
+            throw new TriggersError(
+              'MEMORY_MODE_ENFORCEMENT_FAILED',
+              `Failed to enforce memoryMode "${createSnapshot.memoryMode}" on trigger session "${sessionId}".`,
+              503,
+            )
+          }
+        }
+
+        // Persist sessionId ONLY after liveness, core-field stability, identity, and memory mode are durably locked
+        try {
+          currentRule = assertAlive()
+        } catch (err) {
+          await discardStaleCreatedSession(createdSessionId)
+          throw err
+        }
+        if (!isSameSessionCore(createSnapshot, captureSessionCoreSnapshot(currentRule))) {
+          await discardStaleCreatedSession(createdSessionId)
+          continue
+        }
+        currentRule.sessionId = sessionId
+        store.saveRules()
+
+        // Attach to registered workspace if `cwd` matches (best-effort)
+        if (createSnapshot.cwd) {
+          const wsRegistry = (
+            ctx as unknown as {
+              get(k: 'workspaceRegistry'):
+                | { resolveByPath?(cwd: string): Promise<{ attachSession?(id: SessionId): Promise<void> } | undefined> }
+                | undefined
+            }
+          ).get('workspaceRegistry')
+          try {
+            const ws = await wsRegistry?.resolveByPath?.(createSnapshot.cwd)
+            currentRule = assertAlive()
+            await ws?.attachSession?.(createdSessionId)
+            currentRule = assertAlive()
+          } catch (err) {
+            if (err instanceof TriggerRunCancelledError) throw err
+            // Non-fatal workspace attach failure
+          }
+        }
+
+        // Name the dedicated session after the rule (best-effort)
+        const titles = (
+          ctx as unknown as {
+            get(k: 'sessionTitle'): { rename?(session: Session, title: string): void } | undefined
+          }
+        ).get('sessionTitle')
+        try {
+          titles?.rename?.(agent.session, currentRule.name)
+        } catch {
+          // Non-fatal title rename failure
+        }
+
+        return { sessionId, agent }
+      }
+
+      throw new TriggersError(
+        'SESSION_CREATE_CONTENTION',
+        `Trigger rule "${ruleId}" session configuration kept changing during session creation; retry after edits settle.`,
+        409,
+      )
     }
 
     const agentsSvc = (
@@ -830,18 +1266,36 @@ export function createApsisTriggersService(
     input: TriggerTurnExecutionInput,
   ): Promise<TriggerTurnExecutionResult> => {
     const { rule, runId, wakeSource, wakeText, signal } = input
-    const { sessionId, agent } = await ensureRuleSessionAndAgent(rule)
+    const startedEnabled = rule.enabled
+
+    const assertTurnAlive = (): StoredTriggerRule => {
+      if (disposed || signal.aborted) {
+        throw new TriggerRunCancelledError('Cancelled: triggers service disposed or run aborted.')
+      }
+      const current = store.getRule(rule.id)
+      if (!current) {
+        throw new TriggerRunCancelledError('Cancelled: trigger rule was deleted.')
+      }
+      if (startedEnabled && !current.enabled) {
+        throw new TriggerRunCancelledError('Cancelled: trigger rule was disabled before wake.')
+      }
+      return current
+    }
+
+    assertTurnAlive()
+    const { sessionId, agent } = await ensureRuleSessionAndAgent(rule.id, signal, startedEnabled)
+    const liveRule = assertTurnAlive()
     const normSid = normalizeSessionKey(sessionId)
     const beforeSeq = Number(agent.session.seq ?? -1)
 
-    // 1. Append durable `ignorable: true` wake record
+    // 1. Append durable `ignorable: true` wake record ONLY after liveness & compliance checks pass
     try {
       appendPluginRecord(agent.session, 'plugin:apsis-triggers/wake', {
         ruleId: wakeSource.ruleId,
-        ruleName: wakeSource.ruleName,
+        ruleName: liveRule.name,
         runId: wakeSource.runId,
         wakeKind: wakeSource.wakeKind,
-        label: wakeSource.label,
+        label: buildWakeLabel(wakeSource.wakeKind, liveRule.name),
         firedAt: wakeSource.firedAt,
         ...(wakeSource.summary ? { summary: wakeSource.summary } : {}),
       })
@@ -856,23 +1310,63 @@ export function createApsisTriggersService(
     })
 
     const wakeState: ActiveWakeSessionState = {
-      ruleId: rule.id,
+      ruleId: liveRule.id,
       runId,
       ...(typeof wakeMessage.id === 'string' ? { wakeMessageId: wakeMessage.id } : {}),
-      stateless: rule.contextMode === 'stateless',
+      stateless: liveRule.contextMode === 'stateless',
       statelessApplied: false,
+      phase: 'queued',
     }
     activeWakeBySession.set(normSid, wakeState)
 
-    // 3. Observe this EXACT claimed wake turn (`turn/start` -> our `apsis:trigger-wake` -> `assistant/message` -> `turn/end` / `agent/error`)
-    let currentOpenTurn: number | undefined
+    // 3. Observe this EXACT claimed wake turn (`agent/inbox/claimed` / `turn/start` -> our `apsis:trigger-wake` -> `assistant/message` -> `turn/end` / `agent/error`)
+    let currentOpenTurn: number | undefined = activeOpenTurnBySession.get(normSid)
     let claimedTurn: number | undefined
+    let claimedTurnEnded = false
     let lastTurnAssistantText = ''
     let turnFailureMessage: string | undefined
+    let wakeRevoked = false
+    let removedWhileQueued = false
+    let postCancelPurged = false
     let resolveTurnDone: (() => void) | undefined
     const turnDonePromise = new Promise<void>(resolve => {
       resolveTurnDone = resolve
     })
+    let resolveCancelUnwound: (() => void) | undefined
+    const cancelUnwoundPromise = new Promise<void>(resolve => {
+      resolveCancelUnwound = resolve
+    })
+
+    const purgeWakeFromInbox = (): boolean => {
+      if (!wakeMessage.id) return false
+      try {
+        return Boolean(agent.inbox?.remove?.(wakeMessage.id))
+      } catch {
+        return false
+      }
+    }
+
+    const revokeWake = (): void => {
+      wakeRevoked = true
+      wakeState.revoked = true
+      recordRevokedWake(runId, wakeState.wakeMessageId)
+    }
+
+    const markWakeClaimed = (turn: number): void => {
+      if (claimedTurn === undefined) {
+        claimedTurn = turn
+        wakeState.phase = 'claimed'
+        wakeState.claimedTurn = turn
+        lastTurnAssistantText = ''
+      }
+      if (wakeRevoked) {
+        try {
+          agent.cancel?.({ kind: 'hook', reason: 'trigger-cancelled' }, { keepInbox: true })
+        } catch {
+          // Ignore mocks without cancel
+        }
+      }
+    }
 
     const localDisposers: Array<() => void> = []
     const untypedOnLocal = (
@@ -883,6 +1377,25 @@ export function createApsisTriggersService(
 
     if (typeof untypedOnLocal === 'function') {
       localDisposers.push(
+        untypedOnLocal.call(ctx, 'agent/inbox/claimed', (...args: unknown[]) => {
+          const payload = args[0] as
+            | {
+                readonly agent?: Agent
+                readonly message?: {
+                  readonly id?: unknown
+                  readonly source?: { readonly kind?: unknown; readonly runId?: unknown }
+                }
+                readonly turn?: number
+              }
+            | undefined
+          if (!payload?.agent || normalizeSessionKey(String(payload.agent.id)) !== normSid) return
+          if (typeof payload.turn !== 'number') return
+          if (matchesWakeMessageEnvelope(payload.message, runId, wakeState.wakeMessageId)) {
+            markWakeClaimed(payload.turn)
+          }
+        }),
+      )
+      localDisposers.push(
         untypedOnLocal.call(ctx, 'session/event', (...args: unknown[]) => {
           const evSession = args[0] as Session | undefined
           const ev = args[1] as { type?: string; data?: Record<string, unknown> } | undefined
@@ -892,19 +1405,34 @@ export function createApsisTriggersService(
             currentOpenTurn = ev.data.turn
             return
           }
+          if (ev.type === 'agent/inbox/spliced') {
+            if (wakeRevoked && Array.isArray(ev.data?.inserted)) {
+              const inserted = ev.data.inserted as ReadonlyArray<{
+                readonly id?: unknown
+                readonly source?: { readonly kind?: unknown; readonly runId?: unknown }
+              }>
+              if (inserted.some(m => matchesWakeMessageEnvelope(m, runId, wakeState.wakeMessageId))) {
+                queueMicrotask(() => {
+                  purgeWakeFromInbox()
+                })
+              }
+            }
+            return
+          }
           if (ev.type === 'user/message') {
-            const src = ev.data?.source as { kind?: string; runId?: string } | undefined
-            if (src?.kind === 'apsis:trigger-wake' && src.runId === runId) {
-              if (currentOpenTurn !== undefined) {
-                claimedTurn = currentOpenTurn
-                wakeState.claimedTurn = currentOpenTurn
-                lastTurnAssistantText = ''
+            const msgData = ev.data as
+              | { readonly id?: unknown; readonly source?: { readonly kind?: unknown; readonly runId?: unknown } }
+              | undefined
+            if (matchesWakeMessageEnvelope(msgData, runId, wakeState.wakeMessageId)) {
+              const resolvedTurn = currentOpenTurn ?? findOpenTurnInSession(evSession)
+              if (resolvedTurn !== undefined) {
+                markWakeClaimed(resolvedTurn)
               }
             }
             return
           }
           if (ev.type === 'assistant/message') {
-            const turn = typeof ev.data?.turn === 'number' ? ev.data.turn : currentOpenTurn
+            const turn = typeof ev.data?.turn === 'number' ? ev.data.turn : undefined
             if (claimedTurn === undefined || turn !== claimedTurn) return
             const txt = extractTextFromAssistantEventData(ev.data)
             if (txt) lastTurnAssistantText = txt
@@ -913,8 +1441,21 @@ export function createApsisTriggersService(
           if (ev.type === 'turn/end') {
             const turn = typeof ev.data?.turn === 'number' ? ev.data.turn : undefined
             if (claimedTurn !== undefined && turn === claimedTurn) {
+              claimedTurnEnded = true
+              wakeState.completed = true
+              if (activeWakeBySession.get(normSid)?.runId === runId) {
+                activeWakeBySession.delete(normSid)
+              }
               const failReason = extractTurnEndFailureReason(ev.data?.reason)
               if (failReason) turnFailureMessage = failReason
+              if (wakeRevoked) {
+                // DSH `returnClaims()` runs just before `turn/end`; defer one microtask to exit
+                // `session.append` publication and purge any returned claim from `nextTurn`.
+                queueMicrotask(() => {
+                  purgeWakeFromInbox()
+                })
+                resolveCancelUnwound?.()
+              }
               resolveTurnDone?.()
             }
           }
@@ -940,20 +1481,102 @@ export function createApsisTriggersService(
     }
 
     const onAbort = (): void => {
+      revokeWake()
       turnFailureMessage = 'Trigger run cancelled.'
-      resolveTurnDone?.()
+      // If still queued behind an active human turn, withdraw ONLY our wake message from inbox
+      // without disturbing the user's running turn (`T03` + `T02`).
+      if (wakeState.phase === 'queued') {
+        if (purgeWakeFromInbox()) {
+          removedWhileQueued = true
+        }
+        resolveCancelUnwound?.()
+        resolveTurnDone?.()
+        return
+      }
+      const openTurn =
+        activeOpenTurnBySession.get(normSid) ?? currentOpenTurn ?? findOpenTurnInSession(agent.session)
+      if (
+        wakeState.claimedTurn !== undefined &&
+        (openTurn === undefined || openTurn === wakeState.claimedTurn)
+      ) {
+        try {
+          agent.cancel?.({ kind: 'hook', reason: 'trigger-cancelled' }, { keepInbox: true })
+        } catch {
+          // Ignore mocks without cancel
+        }
+      }
+      // First immediate removal attempt (if cancel returned claims synchronously).
+      // Keep waiting for `turn/end` / `whenIdle()` to unwind so async `returnClaims()` is purged too!
+      if (purgeWakeFromInbox()) {
+        postCancelPurged = true
+      }
+      if (claimedTurnEnded) {
+        resolveCancelUnwound?.()
+        resolveTurnDone?.()
+      }
     }
+
+    // Re-check liveness synchronously BEFORE installing abort listener or calling `followup` (`T03`)
+    if (disposed || signal.aborted || !store.getRule(rule.id) || (startedEnabled && !store.getRule(rule.id)?.enabled)) {
+      while (localDisposers.length > 0) {
+        try {
+          localDisposers.pop()?.()
+        } catch {
+          // Ignore teardown errors
+        }
+      }
+      if (activeWakeBySession.get(normSid)?.runId === runId) {
+        activeWakeBySession.delete(normSid)
+      }
+      throw new TriggerRunCancelledError('Cancelled before waking agent.')
+    }
+
     signal.addEventListener('abort', onAbort, { once: true })
 
     const runDriver = async (): Promise<void> => {
+      // Final synchronous liveness gate right before `followup`
+      if (disposed || signal.aborted || !store.getRule(rule.id) || (startedEnabled && !store.getRule(rule.id)?.enabled)) {
+        throw new TriggerRunCancelledError('Cancelled before agent.followup().')
+      }
       agent.followup(wakeMessage)
-      await Promise.race([
-        turnDonePromise,
-        agent.whenIdle().then(() => {
-          // Wait one microtask so final `turn/end` event handler finishes cleanly
-          return new Promise<void>(r => setImmediate(r))
-        }),
-      ])
+      const idleSettled = Promise.resolve(agent.whenIdle()).then(
+        () => new Promise<void>(r => setImmediate(r)),
+        () => new Promise<void>(r => setImmediate(r)),
+      )
+      await Promise.race([turnDonePromise, idleSettled])
+
+      // If cancelled while claimed (e.g. between `inbox.claim()` and `step/start`), wait for DSH
+      // cancel unwind / `returnClaims()` to finish, then purge `wakeMessage.id` a second time so
+      // it can NEVER resurrect in `nextTurn` (`T03`).
+      if (wakeRevoked && (!removedWhileQueued || claimedTurn !== undefined)) {
+        if (!claimedTurnEnded) {
+          let cancelTimer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            cancelUnwoundPromise,
+            idleSettled,
+            new Promise<void>(r => {
+              cancelTimer = setTimeout(r, 500)
+              cancelTimer.unref?.()
+            }),
+          ])
+          if (cancelTimer !== undefined) clearTimeout(cancelTimer)
+        }
+        await Promise.resolve()
+        if (purgeWakeFromInbox()) {
+          postCancelPurged = true
+        }
+        // Detached safety net in case `whenIdle()` settles slightly after our bounded wait
+        if (!postCancelPurged) {
+          void Promise.resolve(agent.whenIdle()).then(
+            () => {
+              purgeWakeFromInbox()
+            },
+            () => {
+              purgeWakeFromInbox()
+            },
+          )
+        }
+      }
     }
 
     try {
@@ -981,7 +1604,14 @@ export function createApsisTriggersService(
       }
     }
 
-    // Recover `claimedTurn` from the durable event log if `session/event` did not fire on `ctx`
+    if (disposed || signal.aborted || wakeRevoked) {
+      if (!removedWhileQueued && !postCancelPurged) {
+        purgeWakeFromInbox()
+      }
+      throw new TriggerRunCancelledError(turnFailureMessage ?? 'Trigger run cancelled.')
+    }
+
+    // Recover `claimedTurn` from the durable event log ONLY by exact matching `runId` / `wakeMessage.id`
     if (claimedTurn === undefined) {
       try {
         const events = agent.session.snapshotEvents()
@@ -992,8 +1622,10 @@ export function createApsisTriggersService(
             const t = (ev.data as { readonly turn?: unknown } | undefined)?.turn
             if (typeof t === 'number') seenOpenTurn = t
           } else if (ev.type === 'user/message') {
-            const src = (ev.data as { readonly source?: { kind?: string; runId?: string } } | undefined)?.source
-            if (src?.kind === 'apsis:trigger-wake' && src.runId === runId && seenOpenTurn !== undefined) {
+            const msgData = ev.data as
+              | { readonly id?: unknown; readonly source?: { readonly kind?: unknown; readonly runId?: unknown } }
+              | undefined
+            if (matchesWakeMessageEnvelope(msgData, runId, wakeState.wakeMessageId) && seenOpenTurn !== undefined) {
               claimedTurn = seenOpenTurn
               break
             }
@@ -1004,25 +1636,30 @@ export function createApsisTriggersService(
       }
     }
 
-    // Fallback scan strictly scoped to `claimedTurn` (when event hooks were unavailable)
-    if (!lastTurnAssistantText) {
-      lastTurnAssistantText = extractClaimedTurnFinalAssistantText(agent.session, {
-        ...(claimedTurn !== undefined ? { claimedTurn } : {}),
-        afterSeq: beforeSeq,
-      })
+    // CRITICAL (`T02`): If `whenIdle()` arrived before our wake was ever claimed (e.g. an active
+    // human turn was cancelled and the agent returned to idle), IMMEDIATELY withdraw our queued
+    // wake message from inbox and return cancelled/skipped — NEVER settle from another turn's text!
+    if (claimedTurn === undefined) {
+      revokeWake()
+      purgeWakeFromInbox()
+      throw new TriggerRunCancelledError(
+        'Cancelled: agent became idle before trigger wake was claimed.',
+      )
     }
 
-    // Check durable `turn/end` on the claimed turn in case the event fired synchronously
-    if (!turnFailureMessage && claimedTurn !== undefined) {
+    // Verify durable `turn/end` on the EXACT `claimedTurn` (required for successful settlement!)
+    if (!claimedTurnEnded) {
       try {
         const events = agent.session.snapshotEvents()
         for (let i = events.length - 1; i >= 0; i -= 1) {
           const ev = events[i]
-          if (ev && ev.type === 'turn/end') {
+          if (!ev || Number(ev.seq) <= beforeSeq) break
+          if (ev.type === 'turn/end') {
             const d = ev.data as { turn?: number; reason?: unknown } | undefined
             if (d?.turn === claimedTurn) {
+              claimedTurnEnded = true
               const failReason = extractTurnEndFailureReason(d.reason)
-              if (failReason) turnFailureMessage = failReason
+              if (failReason && !turnFailureMessage) turnFailureMessage = failReason
               break
             }
           }
@@ -1030,6 +1667,26 @@ export function createApsisTriggersService(
       } catch {
         // Ignore lightweight doubles
       }
+    }
+
+    if (!claimedTurnEnded) {
+      revokeWake()
+      purgeWakeFromInbox()
+      return {
+        sessionId,
+        assistantText: '',
+        turnError:
+          turnFailureMessage ??
+          `Trigger turn #${String(claimedTurn)} ended without a matching turn/end event.`,
+      }
+    }
+
+    // Fallback scan strictly scoped to `claimedTurn` (never unscoped!)
+    if (!lastTurnAssistantText) {
+      lastTurnAssistantText = extractClaimedTurnFinalAssistantText(agent.session, {
+        claimedTurn,
+        afterSeq: beforeSeq,
+      })
     }
 
     return {
@@ -1065,6 +1722,7 @@ export function createApsisTriggersService(
     ruleId: string,
     execOpts: {
       readonly manual?: boolean
+      readonly triggeredByTool?: boolean
       readonly summary?: string
       readonly payload?: unknown
       readonly bypassProbe?: boolean
@@ -1076,9 +1734,11 @@ export function createApsisTriggersService(
       throw new TriggersError('RULE_NOT_FOUND', `Trigger rule "${ruleId}" not found.`, 404)
     }
 
+    const isHumanManual = Boolean(execOpts.manual) && !execOpts.triggeredByTool
     const startedAt = nowFn()
     const runId = `run-${randomUUID().slice(0, 12)}`
     const effectiveKind = execOpts.sourceOverride ?? rule.kind
+    const startedEnabled = rule.enabled
 
     const makeSkipped = (reason: string): TriggerRunLogEntry => {
       const entry: TriggerRunLogEntry = {
@@ -1100,7 +1760,7 @@ export function createApsisTriggersService(
 
     // Guardrail #1: Global pause — enforced consistently for both automatic AND manual `runNow`!
     if (store.getGlobalPaused()) {
-      if (execOpts.manual) {
+      if (isHumanManual) {
         throw new TriggersError(
           'TRIGGERS_GLOBAL_PAUSED',
           'Triggers are globally paused; resume triggers before running a rule.',
@@ -1110,9 +1770,15 @@ export function createApsisTriggersService(
       return makeSkipped('Skipped: global triggers are paused.')
     }
 
+    // Non-manual runs (scheduled, webhook, file_watch, presence, and AI tool `trigger_run_now`)
+    // MUST respect rule `enabled === true`!
+    if (!isHumanManual && !rule.enabled) {
+      return makeSkipped('Skipped: trigger rule is disabled.')
+    }
+
     // Guardrail #3: Per-task non-reentrancy (ALWAYS enforced)
     if (runningRuleIds.has(rule.id)) {
-      if (execOpts.manual) {
+      if (isHumanManual) {
         throw new TriggersError(
           'TRIGGER_ALREADY_RUNNING',
           `Trigger rule "${rule.id}" is already running.`,
@@ -1124,7 +1790,7 @@ export function createApsisTriggersService(
 
     // Guardrail #2: Global concurrency cap — enforced consistently for both automatic AND manual `runNow`!
     if (runningRuleIds.size >= store.getMaxConcurrency()) {
-      if (execOpts.manual) {
+      if (isHumanManual) {
         throw new TriggersError(
           'TRIGGERS_CONCURRENCY_REACHED',
           `Trigger concurrency limit (${String(store.getMaxConcurrency())}) reached; wait for an active run to finish.`,
@@ -1134,8 +1800,9 @@ export function createApsisTriggersService(
       return makeSkipped(`Skipped: concurrency cap (${String(store.getMaxConcurrency())}) reached.`)
     }
 
-    // Optional opt-in guardrails (default OFF, bypassed by explicit manual test `runNow`)
-    if (!execOpts.manual) {
+    // Optional opt-in guardrails (enforced for automatic runs AND AI tool `trigger_run_now`;
+    // bypassed only by explicit human UI/HTTP `manual: true` test runs).
+    if (!isHumanManual) {
       if (isWithinQuietHours(startedAt, rule.quietHours, rule.schedule?.timezone)) {
         rescheduleRuleAfterAttempt(rule, startedAt)
         store.saveRules()
@@ -1214,8 +1881,9 @@ export function createApsisTriggersService(
           signal: runAbort.signal,
         })
 
-        // Re-check liveness after async probe exit — never wake AI or deliver if disposed or rule deleted!
-        if (disposed || runAbort.signal.aborted || !store.getRule(rule.id)) {
+        // Re-check liveness and re-fetch latest rule object after async probe exit (`T01` + `T03`)
+        const latestAfterProbe = !disposed && !runAbort.signal.aborted ? store.getRule(rule.id) : undefined
+        if (!latestAfterProbe) {
           return {
             runId,
             ruleId: rule.id,
@@ -1233,23 +1901,23 @@ export function createApsisTriggersService(
 
         if (!probeRes.ok) {
           const finishedAt = nowFn()
-          rule.lastRunAt = finishedAt
-          rule.lastOutcome = 'failed'
-          rule.lastError = probeRes.error ?? 'Probe execution failed.'
-          rescheduleRuleAfterAttempt(rule, finishedAt)
+          latestAfterProbe.lastRunAt = finishedAt
+          latestAfterProbe.lastOutcome = 'failed'
+          latestAfterProbe.lastError = probeRes.error ?? 'Probe execution failed.'
+          rescheduleRuleAfterAttempt(latestAfterProbe, finishedAt)
           store.saveRules()
           const failedEntry: TriggerRunLogEntry = {
             runId,
-            ruleId: rule.id,
-            ruleName: rule.name,
-            agentId: rule.agentId,
-            ...(rule.sessionId ? { sessionId: rule.sessionId } : {}),
+            ruleId: latestAfterProbe.id,
+            ruleName: latestAfterProbe.name,
+            agentId: latestAfterProbe.agentId,
+            ...(latestAfterProbe.sessionId ? { sessionId: latestAfterProbe.sessionId } : {}),
             kind: effectiveKind,
             startedAt,
             finishedAt,
             outcome: 'failed',
             probeTriggered: false,
-            error: rule.lastError,
+            error: latestAfterProbe.lastError,
           }
           store.appendRunLog(failedEntry)
           return failedEntry
@@ -1257,17 +1925,17 @@ export function createApsisTriggersService(
         if (!probeRes.triggered) {
           // 0-token clean exit!
           const finishedAt = nowFn()
-          rule.lastRunAt = finishedAt
-          rule.lastOutcome = 'probe_noop'
-          delete rule.lastError
-          rescheduleRuleAfterAttempt(rule, finishedAt)
+          latestAfterProbe.lastRunAt = finishedAt
+          latestAfterProbe.lastOutcome = 'probe_noop'
+          delete latestAfterProbe.lastError
+          rescheduleRuleAfterAttempt(latestAfterProbe, finishedAt)
           store.saveRules()
           const noopEntry: TriggerRunLogEntry = {
             runId,
-            ruleId: rule.id,
-            ruleName: rule.name,
-            agentId: rule.agentId,
-            ...(rule.sessionId ? { sessionId: rule.sessionId } : {}),
+            ruleId: latestAfterProbe.id,
+            ruleName: latestAfterProbe.name,
+            agentId: latestAfterProbe.agentId,
+            ...(latestAfterProbe.sessionId ? { sessionId: latestAfterProbe.sessionId } : {}),
             kind: effectiveKind,
             startedAt,
             finishedAt,
@@ -1282,28 +1950,51 @@ export function createApsisTriggersService(
         wakePayload = probeRes.payload !== undefined ? probeRes.payload : wakePayload
       }
 
+      // Re-fetch latest rule right before Stage 2 wake (`T01` + `T03`)
+      const latestForWake = !disposed && !runAbort.signal.aborted ? store.getRule(rule.id) : undefined
+      if (!latestForWake || (startedEnabled && !latestForWake.enabled)) {
+        const cancelledEntry: TriggerRunLogEntry = {
+          runId,
+          ruleId: rule.id,
+          ruleName: latestForWake?.name ?? rule.name,
+          agentId: latestForWake?.agentId ?? rule.agentId,
+          ...(latestForWake?.sessionId ? { sessionId: latestForWake.sessionId } : {}),
+          kind: effectiveKind,
+          startedAt,
+          finishedAt: nowFn(),
+          outcome: 'skipped',
+          summary: 'Cancelled: rule deleted, disabled, or triggers service disposed before wake.',
+        }
+        if (!disposed && store.getRule(rule.id)) {
+          store.appendRunLog(cancelledEntry)
+        }
+        return cancelledEntry
+      }
+
       // Stage 2: Wake AI in dedicated session with system trigger envelope
       const firedAt = nowFn()
       const wakeSource: ApsisTriggerWakeMessageSource = {
         kind: 'apsis:trigger-wake',
-        ruleId: rule.id,
-        ruleName: rule.name,
+        ruleId: latestForWake.id,
+        ruleName: latestForWake.name,
         runId,
         wakeKind: effectiveKind,
-        label: buildWakeLabel(effectiveKind, rule.name),
+        label: buildWakeLabel(effectiveKind, latestForWake.name),
         firedAt,
         ...(wakeSummary ? { summary: wakeSummary } : {}),
       }
-      const wakeText = buildWakeMessageText(rule, firedAt, wakeSummary, wakePayload)
+      const wakeText = buildWakeMessageText(latestForWake, firedAt, wakeSummary, wakePayload)
 
-      // When using `customExecuteTurn` with a known sessionId, arm wake-scoped policy tracking too
-      const preKnownSid = rule.sessionId ? normalizeSessionKey(rule.sessionId) : undefined
+      // When using `customExecuteTurn` with a known sessionId, arm synthetic wake-scoped policy tracking
+      const preKnownSid = latestForWake.sessionId ? normalizeSessionKey(latestForWake.sessionId) : undefined
       if (options.customExecuteTurn && preKnownSid) {
         activeWakeBySession.set(preKnownSid, {
-          ruleId: rule.id,
+          ruleId: latestForWake.id,
           runId,
-          stateless: rule.contextMode === 'stateless',
+          stateless: latestForWake.contextMode === 'stateless',
           statelessApplied: false,
+          phase: 'claimed',
+          syntheticTurn: true,
         })
       }
 
@@ -1311,7 +2002,7 @@ export function createApsisTriggersService(
       try {
         const turnRunner = options.customExecuteTurn ?? executeLiveDshTurn
         turnRes = await turnRunner({
-          rule,
+          rule: latestForWake,
           runId,
           wakeSource,
           wakeText,
@@ -1324,8 +2015,9 @@ export function createApsisTriggersService(
         }
       }
 
-      // Re-check liveness before persisting or delivering!
-      if (disposed || runAbort.signal.aborted || !store.getRule(rule.id)) {
+      // Re-check liveness and re-fetch the LATEST rule object from Map before persisting or delivering (`T01` + `T03`)!
+      const latestRule = !disposed && !runAbort.signal.aborted ? store.getRule(rule.id) : undefined
+      if (!latestRule) {
         return {
           runId,
           ruleId: rule.id,
@@ -1345,7 +2037,7 @@ export function createApsisTriggersService(
         throw new Error(turnRes.turnError)
       }
 
-      rule.sessionId = turnRes.sessionId
+      latestRule.sessionId = turnRes.sessionId
       const finishedAt = nowFn()
       const trimmedAssistant = turnRes.assistantText.trim()
       const trimmedHomeSummary = control.homeSummary?.trim() ?? ''
@@ -1371,7 +2063,7 @@ export function createApsisTriggersService(
       if (liveSession) {
         try {
           appendPluginRecord(liveSession, 'plugin:apsis-triggers/run-result', {
-            ruleId: rule.id,
+            ruleId: latestRule.id,
             runId,
             outcome: isSilent ? 'silent' : 'completed',
             silent: isSilent,
@@ -1383,43 +2075,45 @@ export function createApsisTriggersService(
         }
       }
 
-      store.syncRunsToday(rule, finishedAt)
-      rule.runsToday += 1
-      rule.lastRunAt = finishedAt
-      rule.lastOutcome = isSilent ? 'silent' : 'completed'
-      delete rule.lastError
+      // Merge runtime settlement strictly onto the LATEST rule object in Map (never a detached pre-edit clone!)
+      store.syncRunsToday(latestRule, finishedAt)
+      latestRule.runsToday += 1
+      latestRule.lastRunAt = finishedAt
+      latestRule.lastOutcome = isSilent ? 'silent' : 'completed'
+      delete latestRule.lastError
       if (finalSummary && !isSilent) {
-        rule.lastSummary = finalSummary
-        rule.recentBriefSummaries.push(finalSummary)
-        if (rule.recentBriefSummaries.length > 5) {
-          rule.recentBriefSummaries = rule.recentBriefSummaries.slice(-5)
+        latestRule.lastSummary = finalSummary
+        latestRule.recentBriefSummaries.push(finalSummary)
+        if (latestRule.recentBriefSummaries.length > 5) {
+          latestRule.recentBriefSummaries = latestRule.recentBriefSummaries.slice(-5)
         }
       }
-      rescheduleRuleAfterAttempt(rule, finishedAt, control.tunedIntervalMs)
+      rescheduleRuleAfterAttempt(latestRule, finishedAt, control.tunedIntervalMs)
       store.saveRules()
 
       // Deliver through pluggable channel registry ONLY when NOT silent!
-      if (!isSilent && rule.channels.length > 0) {
-        await channelRegistry.deliver(rule.channels, {
+      if (!isSilent && latestRule.channels.length > 0) {
+        await channelRegistry.deliver(latestRule.channels, {
           notificationId: `trig-notif-${runId}`,
-          ruleId: rule.id,
-          ruleName: rule.name,
+          ruleId: latestRule.id,
+          ruleName: latestRule.name,
           ruleKind: effectiveKind,
-          agentId: rule.agentId,
+          agentId: latestRule.agentId,
           sessionId: turnRes.sessionId,
           runId,
-          title: rule.name,
-          summary: finalSummary ?? rule.name,
+          title: latestRule.name,
+          summary: finalSummary ?? latestRule.name,
           assistantText: turnRes.assistantText || trimmedHomeSummary,
           timestamp: finishedAt,
         })
       }
 
+      const settledRule = store.getRule(rule.id) ?? latestRule
       const finalEntry: TriggerRunLogEntry = {
         runId,
-        ruleId: rule.id,
-        ruleName: rule.name,
-        agentId: rule.agentId,
+        ruleId: settledRule.id,
+        ruleName: settledRule.name,
+        agentId: settledRule.agentId,
         sessionId: turnRes.sessionId,
         kind: effectiveKind,
         startedAt,
@@ -1429,28 +2123,53 @@ export function createApsisTriggersService(
         ...(isSilent ? { silent: true } : {}),
         ...(finalSummary ? { summary: finalSummary } : {}),
       }
-      store.appendRunLog(finalEntry)
+      if (!disposed && store.getRule(rule.id)) {
+        store.appendRunLog(finalEntry)
+      }
       return finalEntry
     } catch (err) {
       const finishedAt = nowFn()
-      const errMsg = err instanceof Error ? err.message : String(err)
-      if (!disposed && store.getRule(rule.id)) {
-        rule.lastRunAt = finishedAt
-        rule.lastOutcome = 'failed'
-        rule.lastError = errMsg
-        rescheduleRuleAfterAttempt(rule, finishedAt)
-        try {
-          store.saveRules()
-        } catch {
-          // Preserve failure reporting even if disk write fails
+      const currentAfterErr = store.getRule(rule.id)
+      if (err instanceof TriggerRunCancelledError || disposed || runAbort.signal.aborted || !currentAfterErr) {
+        const cancelledEntry: TriggerRunLogEntry = {
+          runId,
+          ruleId: rule.id,
+          ruleName: currentAfterErr?.name ?? rule.name,
+          agentId: currentAfterErr?.agentId ?? rule.agentId,
+          ...(currentAfterErr?.sessionId ? { sessionId: currentAfterErr.sessionId } : {}),
+          kind: effectiveKind,
+          startedAt,
+          finishedAt,
+          outcome: 'skipped',
+          summary: err instanceof Error ? err.message : 'Cancelled: trigger run aborted.',
         }
+        // Only record skipped run log when the rule still exists and service is alive
+        if (!disposed && currentAfterErr) {
+          try {
+            store.appendRunLog(cancelledEntry)
+          } catch {
+            // Ignore secondary disk error
+          }
+        }
+        return cancelledEntry
+      }
+
+      const errMsg = err instanceof Error ? err.message : String(err)
+      currentAfterErr.lastRunAt = finishedAt
+      currentAfterErr.lastOutcome = 'failed'
+      currentAfterErr.lastError = errMsg
+      rescheduleRuleAfterAttempt(currentAfterErr, finishedAt)
+      try {
+        store.saveRules()
+      } catch {
+        // Preserve failure reporting even if disk write fails
       }
       const failedEntry: TriggerRunLogEntry = {
         runId,
-        ruleId: rule.id,
-        ruleName: rule.name,
-        agentId: rule.agentId,
-        ...(rule.sessionId ? { sessionId: rule.sessionId } : {}),
+        ruleId: currentAfterErr.id,
+        ruleName: currentAfterErr.name,
+        agentId: currentAfterErr.agentId,
+        ...(currentAfterErr.sessionId ? { sessionId: currentAfterErr.sessionId } : {}),
         kind: effectiveKind,
         startedAt,
         finishedAt,
@@ -1472,22 +2191,29 @@ export function createApsisTriggersService(
       scheduleNextTick()
       emitChange()
 
-      // Drain any deferred self-queued `trigger_run_now` cleanly after this run exits
+      // Drain any deferred self-queued `trigger_run_now` cleanly after this run exits,
+      // enforcing `latestRule.enabled === true` and full tool guardrails (`T01`/`T03`).
       const deferred = deferredRunQueue.get(rule.id)
-      if (deferred && !disposed && store.getRule(rule.id)) {
+      if (deferred) {
         deferredRunQueue.delete(rule.id)
-        setImmediate(() => {
-          if (disposed || !store.getRule(rule.id)) return
-          void executeRule(rule.id, {
-            manual: true,
-            ...(deferred.summary ? { summary: deferred.summary } : {}),
-            ...(deferred.payload !== undefined ? { payload: deferred.payload } : {}),
-            ...(deferred.bypassProbe !== undefined ? { bypassProbe: deferred.bypassProbe } : {}),
-            ...(deferred.sourceOverride ? { sourceOverride: deferred.sourceOverride } : {}),
-          }).catch(err => {
-            logWarn(`[apsis-triggers] Deferred trigger_run_now failed for "${rule.id}": ${String(err)}`)
+        const latestBeforeDefer = !disposed ? store.getRule(rule.id) : undefined
+        if (latestBeforeDefer && latestBeforeDefer.enabled) {
+          const expectedGen = deferredQueueGen.get(rule.id) ?? 0
+          setImmediate(() => {
+            if (disposed || (deferredQueueGen.get(rule.id) ?? 0) !== expectedGen) return
+            const latestRuleAtFire = store.getRule(rule.id)
+            if (!latestRuleAtFire || !latestRuleAtFire.enabled) return
+            void executeRule(rule.id, {
+              triggeredByTool: deferred.triggeredByTool ?? true,
+              ...(deferred.summary ? { summary: deferred.summary } : {}),
+              ...(deferred.payload !== undefined ? { payload: deferred.payload } : {}),
+              ...(deferred.bypassProbe !== undefined ? { bypassProbe: deferred.bypassProbe } : {}),
+              ...(deferred.sourceOverride ? { sourceOverride: deferred.sourceOverride } : {}),
+            }).catch(err => {
+              logWarn(`[apsis-triggers] Deferred trigger_run_now failed for "${rule.id}": ${String(err)}`)
+            })
           })
-        })
+        }
       }
     }
   }
@@ -1639,17 +2365,27 @@ export function createApsisTriggersService(
     const normSid = normalizeSessionKey(input.sessionId)
     const requireActiveWake = input.requireActiveWake ?? true
     const activeWake = activeWakeBySession.get(normSid)
-    if (requireActiveWake && !activeWake) {
+    const ownsWake = isActiveWakeOwningCall(activeWake, normSid, {
+      ...(input.session ? { session: input.session } : {}),
+      ...(input.callId ? { callId: input.callId } : {}),
+      ...(input.turn !== undefined ? { turn: input.turn } : {}),
+    })
+    if (requireActiveWake && !ownsWake) {
       return undefined
     }
-    const rule = activeWake ? store.getRule(activeWake.ruleId) : store.findBySessionId(normSid)
+    const rule =
+      ownsWake && activeWake ? store.getRule(activeWake.ruleId) : store.findBySessionId(normSid)
     if (!rule) return undefined
+
+    const resolvedToolArgs =
+      input.toolArgs ??
+      (input.session ? findToolCallArgsByCallId(input.session.snapshotEvents(), input.callId) : undefined)
 
     const check = evaluateTriggerPreExecutePolicy({
       policy: rule.policy,
       ...(rule.cwd ? { ruleCwd: rule.cwd } : {}),
       toolName: input.toolName,
-      ...(input.toolArgs ? { toolArgs: input.toolArgs } : {}),
+      ...(resolvedToolArgs ? { toolArgs: resolvedToolArgs } : {}),
     })
     if (check.denied) {
       const reason = check.reason ?? `Trigger rule "${rule.name}" denied tool "${input.toolName}".`
@@ -1670,12 +2406,29 @@ export function createApsisTriggersService(
     const normSid = normalizeSessionKey(input.sessionId)
     const requireActiveWake = input.requireActiveWake ?? true
     const activeWake = activeWakeBySession.get(normSid)
-    // Scope automatic rule-policy approval strictly to active background wake turns!
-    // Manual human turns in the rule's dedicated session delegate untouched to interactive UI.
-    if (requireActiveWake && !activeWake) {
+    const ownsWake = isActiveWakeOwningCall(activeWake, normSid, {
+      ...(input.session ? { session: input.session } : {}),
+      ...(input.callId ? { callId: input.callId } : {}),
+      ...(input.turn !== undefined ? { turn: input.turn } : {}),
+    })
+    // Scope automatic rule-policy approval strictly to claimed active background wake turns (`T02`)!
+    // Manual human turns (including while a wake is queued) delegate untouched to interactive UI.
+    if (requireActiveWake && !ownsWake) {
       return 'delegate'
     }
-    const rule = activeWake ? store.getRule(activeWake.ruleId) : store.findBySessionId(normSid)
+    // Background wake hook NEVER auto-approves privileged trigger mutation tools (`B-P0-02`).
+    if (isPrivilegedTriggerMutationTool(input.toolName)) {
+      return 'rejected'
+    }
+    const toolArgs =
+      input.toolArgs ??
+      (input.session ? findToolCallArgsByCallId(input.session.snapshotEvents(), input.callId) : undefined)
+    // Background wake hook NEVER auto-approves `sandbox_permissions` escalation requests (`B-P0-02`).
+    if (hasSandboxEscalationRequest(toolArgs, input.reason)) {
+      return 'rejected'
+    }
+    const rule =
+      ownsWake && activeWake ? store.getRule(activeWake.ruleId) : store.findBySessionId(normSid)
     if (!rule) return 'delegate'
 
     // Preserve DSH `approval/policy: 'never'` deterministic rejection
@@ -1683,9 +2436,6 @@ export function createApsisTriggersService(
       return 'rejected'
     }
 
-    const toolArgs = input.session
-      ? findToolCallArgsByCallId(input.session.snapshotEvents(), input.callId)
-      : undefined
     return evaluateTriggerApprovalPolicy({
       policy: rule.policy,
       ...(rule.cwd ? { ruleCwd: rule.cwd } : {}),
@@ -1695,7 +2445,7 @@ export function createApsisTriggersService(
     })
   }
 
-  // Hook DSH `tools/pre-execute`, `approval/request`, `agent/pre-step`, `session/event`, `api-session/removed`, `schedule/changed`
+  // Hook DSH `tools/pre-execute`, `approval/request`, `agent/pre-step`, `agent/inbox/inserted`, `session/event`, `apsis-session/deleted`, `schedule/changed`
   const untypedOn = (
     ctx as unknown as {
       on?: (event: string, listener: (...args: unknown[]) => unknown, options?: { prepend?: boolean }) => () => void
@@ -1715,11 +2465,15 @@ export function createApsisTriggersService(
           const rawArgs =
             exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments)
               ? (exec.arguments as Readonly<Record<string, unknown>>)
-              : undefined
+              : typeof exec.arguments === 'string' && /sandbox_permissions/i.test(exec.arguments)
+                ? ({ sandbox_permissions: 'raw' } as const)
+                : undefined
           const decision = evaluatePreExecuteForSession({
             sessionId: String(exec.agent.id),
+            session: exec.agent.session,
             toolName: exec.name,
             ...(rawArgs ? { toolArgs: rawArgs } : {}),
+            ...(exec.callId ? { callId: String(exec.callId) } : {}),
             requireActiveWake: true,
           })
           if (decision) return decision
@@ -1761,7 +2515,32 @@ export function createApsisTriggersService(
       ),
     )
 
-    // Hook `agent/pre-step` for stateless surface replacement strictly on the claimed wake turn!
+    // Immediately remove any revoked wake re-inserted into inbox by DSH `returnClaims()` (`T03`)
+    disposers.push(
+      untypedOn.call(ctx, 'agent/inbox/inserted', (...args: unknown[]) => {
+        const payload = args[0] as
+          | {
+              readonly agent?: Agent
+              readonly message?: {
+                readonly id?: unknown
+                readonly source?: { readonly kind?: unknown; readonly runId?: unknown }
+              }
+            }
+          | undefined
+        const agent = payload?.agent
+        const msg = payload?.message
+        if (!agent || !msg || !isRevokedWakeEnvelope(msg)) return
+        if (typeof msg.id === 'string') {
+          try {
+            agent.inbox?.remove?.(msg.id as never)
+          } catch {
+            // Ignore mocks without inbox.remove
+          }
+        }
+      }),
+    )
+
+    // Hook `agent/pre-step` for revoked-wake stripping, turn claim & stateless surface replacement strictly on the claimed wake turn!
     disposers.push(
       untypedOn.call(
         ctx,
@@ -1770,6 +2549,7 @@ export function createApsisTriggersService(
           const payload = args[0] as
             | {
                 readonly agent?: Agent
+                readonly turn?: number
                 readonly step?: number
                 readonly messages?: ReadonlyArray<{
                   readonly id?: string
@@ -1779,28 +2559,40 @@ export function createApsisTriggersService(
             | undefined
           const next = args[1] as () => Promise<unknown>
           const agent = payload?.agent
+          if (agent && Array.isArray(payload?.messages) && payload.messages.some(m => isRevokedWakeEnvelope(m))) {
+            const remaining = payload.messages.filter(m => !isRevokedWakeEnvelope(m))
+            return { kind: 'enter', messages: remaining }
+          }
           if (agent) {
             const normSid = normalizeSessionKey(String(agent.id))
             const wakeState = activeWakeBySession.get(normSid)
-            if (wakeState && wakeState.stateless && !wakeState.statelessApplied) {
+            if (wakeState && !wakeState.completed && !wakeState.revoked) {
               const hasMatchingWake =
                 Array.isArray(payload?.messages) &&
-                payload.messages.some(
-                  m =>
-                    (m?.source?.kind === 'apsis:trigger-wake' && m?.source?.runId === wakeState.runId) ||
-                    (wakeState.wakeMessageId !== undefined && m?.id === wakeState.wakeMessageId),
+                payload.messages.some(m =>
+                  matchesWakeMessageEnvelope(m, wakeState.runId, wakeState.wakeMessageId),
                 )
-              // NEVER replace on an unrelated human turn's step === 1; only allow step === 1 when `messages` is absent
-              const matchesWakePreStep =
-                hasMatchingWake || (payload?.messages === undefined && payload?.step === 1)
-              if (matchesWakePreStep) {
-                wakeState.statelessApplied = true
-                try {
-                  applyStatelessPreStepReplacement(agent.session, wakeState.ruleId, wakeState.runId)
-                } catch (err) {
-                  logWarn(
-                    `[apsis-triggers] Stateless surface replacement failed for rule "${wakeState.ruleId}" run "${wakeState.runId}": ${String(err)}`,
-                  )
+              if (hasMatchingWake && typeof payload?.turn === 'number' && wakeState.claimedTurn === undefined) {
+                wakeState.phase = 'claimed'
+                wakeState.claimedTurn = payload.turn
+              }
+              if (wakeState.stateless && !wakeState.statelessApplied) {
+                // NEVER replace on an unrelated human turn; require matching wake message or claimed turn match
+                const matchesWakePreStep =
+                  hasMatchingWake ||
+                  (payload?.messages === undefined &&
+                    wakeState.phase === 'claimed' &&
+                    payload?.step === 1 &&
+                    (payload?.turn === undefined || payload.turn === wakeState.claimedTurn))
+                if (matchesWakePreStep) {
+                  wakeState.statelessApplied = true
+                  try {
+                    applyStatelessPreStepReplacement(agent.session, wakeState.ruleId, wakeState.runId)
+                  } catch (err) {
+                    logWarn(
+                      `[apsis-triggers] Stateless surface replacement failed for rule "${wakeState.ruleId}" run "${wakeState.runId}": ${String(err)}`,
+                    )
+                  }
                 }
               }
             }
@@ -1811,14 +2603,26 @@ export function createApsisTriggersService(
       ),
     )
 
-    // Track genuine human chat timestamps per partner (INCLUDING inside rule dedicated sessions!) and persist
+    // Track open turn boundaries AND genuine human chat timestamps per partner
     disposers.push(
       untypedOn.call(ctx, 'session/event', (...args: unknown[]) => {
         const session = args[0] as Session | undefined
         const event = args[1] as
-          | { type?: string; data?: { source?: { kind?: string } }; time?: number }
+          | { type?: string; data?: { turn?: unknown; source?: { kind?: string } }; time?: number }
           | undefined
-        if (!session || event?.type !== 'user/message' || event.data?.source?.kind !== 'user') return
+        if (!session || !event) return
+        const normSid = normalizeSessionKey(String(session.id))
+        if (event.type === 'turn/start' && typeof event.data?.turn === 'number') {
+          activeOpenTurnBySession.set(normSid, event.data.turn)
+          return
+        }
+        if (event.type === 'turn/end' && typeof event.data?.turn === 'number') {
+          if (activeOpenTurnBySession.get(normSid) === event.data.turn) {
+            activeOpenTurnBySession.delete(normSid)
+          }
+          return
+        }
+        if (event.type !== 'user/message' || event.data?.source?.kind !== 'user') return
         const agentId =
           getAgentProfile()?.resolveAgentIdForSession(session) ??
           store.findBySessionId(String(session.id))?.agentId
@@ -1828,11 +2632,32 @@ export function createApsisTriggersService(
       }),
     )
 
-    // Unlink deleted sessions AND purge stale awayDeliveries/recentDesktopNotifications
+    // Y03: Unlink deleted dedicated sessions & purge stale awayDeliveries/desktop notifications
+    // ONLY on authoritative permanent deletion (`apsis-session/deleted`), NEVER on transient
+    // `api-session/removed` (which DSH also emits when a live handle merely detaches/turns cold
+    // before a potentially failing disk purge).
     disposers.push(
-      untypedOn.call(ctx, 'api-session/removed', (removedSessionId: unknown) => {
-        if (typeof removedSessionId !== 'string') return
-        if (store.unlinkDeletedSession(removedSessionId)) {
+      untypedOn.call(ctx, 'apsis-session/deleted', (deletedSessionId: unknown, detail?: unknown) => {
+        const idsToUnlink = new Set<string>()
+        if (typeof deletedSessionId === 'string' && deletedSessionId.trim()) {
+          idsToUnlink.add(deletedSessionId)
+        }
+        const cascaded = (detail as { readonly cascadedSessionIds?: readonly unknown[] } | undefined)
+          ?.cascadedSessionIds
+        if (Array.isArray(cascaded)) {
+          for (const cid of cascaded) {
+            if (typeof cid === 'string' && cid.trim()) {
+              idsToUnlink.add(cid)
+            }
+          }
+        }
+        let changed = false
+        for (const sid of idsToUnlink) {
+          if (store.unlinkDeletedSession(sid)) {
+            changed = true
+          }
+        }
+        if (changed) {
           emitChange()
         }
       }),
@@ -1972,7 +2797,21 @@ export function createApsisTriggersService(
           )
         }
       }
+      const wasEnabled = existing.enabled
       const updated = store.updateRule(ruleId, patch, nowFn())
+      // When disabling a rule (`enabled: true -> false`), synchronously clear deferred runs AND
+      // abort/withdraw all in-flight and queued wakes for this rule (preserving human messages!).
+      if (!updated.enabled) {
+        deferredRunQueue.delete(ruleId)
+        bumpDeferredQueueGen(ruleId)
+        if (wasEnabled) {
+          const inFlight = inFlightRunControllers.get(ruleId)
+          if (inFlight) {
+            inFlight.abort()
+            inFlightRunControllers.delete(ruleId)
+          }
+        }
+      }
       syncFileWatchForRule(updated)
       scheduleNextTick()
       emitChange()
@@ -1989,6 +2828,7 @@ export function createApsisTriggersService(
     deleteRule(ruleId) {
       fileWatchManager.unwatchRule(ruleId)
       deferredRunQueue.delete(ruleId)
+      bumpDeferredQueueGen(ruleId)
       const inFlight = inFlightRunControllers.get(ruleId)
       if (inFlight) {
         inFlight.abort()
@@ -2156,7 +2996,12 @@ export function createApsisTriggersService(
       }
       inFlightRunControllers.clear()
       deferredRunQueue.clear()
+      deferredQueueGen.clear()
+      revokedWakeMessageIds.clear()
+      revokedWakeRunIds.clear()
       activeWakeBySession.clear()
+      activeOpenTurnBySession.clear()
+      store.reconcileInFlightRunningEntries(nowFn(), 'Cancelled: triggers service disposed.')
       fileWatchManager.dispose()
       webBridge?.dispose()
       webBridge = undefined
@@ -2182,13 +3027,16 @@ export function createApsisTriggersService(
         const conn = (
           webCtx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }
         ).get('connection')
-        return resolveConnectionRequestRejection(conn, req, 401)
+        return resolveConnectionRequestRejection(conn, req, 503)
       }
 
       webBridge = mountTriggersWebRoutes({
         webServer: webCtx.webServer,
         getSnapshot: buildSnapshot,
         rejectUnauthorized,
+        onInternalError(where, err) {
+          logWarn(`[apsis-triggers] HTTP ${where} internal error: ${err instanceof Error ? err.message : String(err)}`)
+        },
         handleWebhook: input => service.handleIncomingWebhook(input),
         async handleAction(req: TriggerClientActionRequest) {
           switch (req.action) {
@@ -2256,46 +3104,84 @@ export function createApsisTriggersService(
         },
         updateRule: (ruleId, patch) => service.updateRule(ruleId, patch).rule,
         deleteRule: ruleId => service.deleteRule(ruleId).deleted,
-        async authorizeProbeWrite(authInput) {
-          // 1. If called from a trigger-owned session, enforce its rule policy strictly (never silently escalate!)
-          if (authInput.agent) {
-            const callerSid = normalizeSessionKey(String(authInput.agent.id))
-            const callerRule = store.findBySessionId(callerSid)
-            if (callerRule) {
-              const decision = evaluateTriggerApprovalPolicy({
-                policy: callerRule.policy,
-                ...(callerRule.cwd ? { ruleCwd: callerRule.cwd } : {}),
-                toolName: 'trigger_write_probe',
-              })
-              if (decision !== 'allowed-once') {
-                throw new TriggersError(
-                  'PROBE_WRITE_DENIED',
-                  `Trigger session "${callerSid}" is not permitted to write host probe scripts (requires explicit allowTools: ["trigger_write_probe"]).`,
-                  403,
-                )
-              }
-            }
+        async authorizeTriggerMutation(authInput) {
+          const { toolName, ruleId, ruleName, filename, agent, callId, signal } = authInput
+          const errorCode =
+            toolName === 'trigger_write_probe' ? 'PROBE_WRITE_DENIED' : 'TRIGGER_MUTATION_DENIED'
+
+          // 1. Fail closed when caller agent/session context is absent
+          if (!agent) {
+            throw new TriggersError(
+              errorCode,
+              `Refusing "${toolName}" without an authenticated caller session and human approval.`,
+              403,
+            )
           }
 
-          // 2. Request explicit approval via DSH `ctx.approval` whenever available for an agent caller
-          const approvalSvc = (
-            ctx as unknown as { get(k: 'approval'): OptionalApprovalService | undefined }
-          ).get('approval')
-          if (approvalSvc?.request && authInput.agent) {
-            const outcome = await approvalSvc.request({
-              agent: authInput.agent,
-              toolName: 'trigger_write_probe',
-              ...(authInput.callId ? { callId: authInput.callId } : {}),
-              reason: `Write background probe script for trigger rule "${authInput.ruleId}"${authInput.filename ? ` (${authInput.filename})` : ''}.`,
-              ...(authInput.signal ? { signal: authInput.signal } : {}),
-            })
-            if (outcome !== 'allowed-once') {
+          // 2. Hard-block privileged trigger mutation tools from any trigger-owned session or active background wake (`B-P0-02`)
+          const callerSid = normalizeSessionKey(String(agent.id))
+          const callerRule = store.findBySessionId(callerSid)
+          const callerWake = activeWakeBySession.get(callerSid)
+          const inActiveWake = isActiveWakeOwningCall(callerWake, callerSid, {
+            ...(agent.session ? { session: agent.session } : {}),
+            ...(callId ? { callId } : {}),
+          })
+          if (inActiveWake || callerRule) {
+            if (toolName === 'trigger_write_probe') {
               throw new TriggersError(
                 'PROBE_WRITE_DENIED',
-                `Writing probe script for rule "${authInput.ruleId}" was not approved (${outcome}).`,
+                `Trigger session "${callerSid}" is not permitted to write host probe scripts.`,
                 403,
               )
             }
+            throw new TriggersError(
+              'TRIGGER_MUTATION_DENIED',
+              `Trigger session "${callerSid}" is not permitted to invoke "${toolName}" to create, modify, or delete trigger rules or policies.`,
+              403,
+            )
+          }
+
+          // 3. Fail-closed human approval gate via DSH `ctx.approval` (refuse if approval service missing or silent 'never' policy)
+          if (isSessionApprovalNever(ctx, agent.session)) {
+            throw new TriggersError(
+              errorCode,
+              `Refusing "${toolName}": session approval policy is "never" (silent mode).`,
+              403,
+            )
+          }
+          const approvalSvc = (
+            ctx as unknown as { get(k: 'approval'): OptionalApprovalService | undefined }
+          ).get('approval')
+          if (!approvalSvc?.request) {
+            throw new TriggersError(
+              errorCode,
+              `Approval service is unavailable; refusing unapproved "${toolName}".`,
+              403,
+            )
+          }
+
+          const reason =
+            toolName === 'trigger_write_probe'
+              ? `Write background probe script for trigger rule "${ruleId ?? ''}"${filename ? ` (${filename})` : ''}.`
+              : toolName === 'trigger_create'
+                ? `Create background trigger rule "${ruleName ?? ''}".`
+                : toolName === 'trigger_update'
+                  ? `Update background trigger rule "${ruleId ?? ''}".`
+                  : `Delete background trigger rule "${ruleId ?? ''}".`
+
+          const outcome = await approvalSvc.request({
+            agent,
+            toolName,
+            ...(callId ? { callId } : {}),
+            reason,
+            ...(signal ? { signal } : {}),
+          })
+          if (outcome !== 'allowed-once') {
+            throw new TriggersError(
+              errorCode,
+              `${toolName}${ruleId ? ` for rule "${ruleId}"` : ''} was not approved (${outcome}).`,
+              403,
+            )
           }
         },
         writeProbeScript: probeOpts => service.writeProbeScript(probeOpts),
@@ -2312,11 +3198,23 @@ export function createApsisTriggersService(
             )
           }
 
+          // AI tool `trigger_run_now` MUST NOT bypass enabled state, dailyBudget, cooldown, or quietHours!
+          if (!targetRule.enabled) {
+            const run = await executeRule(ruleId, {
+              triggeredByTool: true,
+              ...(runOpts?.summary ? { summary: runOpts.summary } : {}),
+              ...(runOpts?.payload !== undefined ? { payload: runOpts.payload } : {}),
+            })
+            return { queued: false, run }
+          }
+
           const callerNorm = runOpts?.callerSessionId ? normalizeSessionKey(runOpts.callerSessionId) : ''
           const targetNorm = targetRule.sessionId ? normalizeSessionKey(targetRule.sessionId) : ''
           if (callerNorm && targetNorm && callerNorm === targetNorm) {
-            // Self-targeting trigger_run_now: enqueue asynchronously to prevent deadlocking the active session turn!
+            // Self-targeting trigger_run_now: enqueue asynchronously to prevent deadlocking the active session turn,
+            // while still enforcing enabled state + dailyBudget + cooldown + quietHours on execution!
             const deferredReq: DeferredRunRequest = {
+              triggeredByTool: true,
               ...(runOpts?.summary ? { summary: runOpts.summary } : {}),
               ...(runOpts?.payload !== undefined ? { payload: runOpts.payload } : {}),
             }
@@ -2330,10 +3228,12 @@ export function createApsisTriggersService(
                   409,
                 )
               }
+              const expectedGen = deferredQueueGen.get(targetRule.id) ?? 0
               setImmediate(() => {
-                if (disposed || !store.getRule(targetRule.id)) return
+                if (disposed || (deferredQueueGen.get(targetRule.id) ?? 0) !== expectedGen) return
+                const latestRule = store.getRule(targetRule.id)
+                if (!latestRule || !latestRule.enabled) return
                 void executeRule(targetRule.id, {
-                  manual: true,
                   ...deferredReq,
                 }).catch(err => {
                   logWarn(`[apsis-triggers] Queued self-trigger run failed for "${targetRule.id}": ${String(err)}`)
@@ -2343,7 +3243,8 @@ export function createApsisTriggersService(
             return { queued: true }
           }
 
-          const run = await service.runNow(ruleId, {
+          const run = await executeRule(ruleId, {
+            triggeredByTool: true,
             ...(runOpts?.summary ? { summary: runOpts.summary } : {}),
             ...(runOpts?.payload !== undefined ? { payload: runOpts.payload } : {}),
           })
@@ -2358,7 +3259,13 @@ export function createApsisTriggersService(
               message: 'This session is not managed by an Apsis trigger rule.',
             }
           }
-          const activeCtrl = activeRunControls.get(rule.id)
+          const normSid = normalizeSessionKey(ctrlInput.sessionId)
+          const wakeState = activeWakeBySession.get(normSid)
+          // Ignore trigger_control mutating activeRunControls during a queued wake while a human turn runs
+          const activeCtrl =
+            wakeState && !wakeState.syntheticTurn && wakeState.phase !== 'claimed'
+              ? undefined
+              : activeRunControls.get(rule.id)
           if (ctrlInput.action === 'silent') {
             if (activeCtrl) activeCtrl.silentRequested = true
             return { ok: true, message: 'Marked current trigger run as silent no-op.' }

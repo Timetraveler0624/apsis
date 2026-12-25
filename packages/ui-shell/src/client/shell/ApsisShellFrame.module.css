@@ -993,24 +993,6 @@
     pointer-events: auto;
   }
 
-  .sideQuestionOverlayHost {
-    position: absolute;
-    right: var(--apsis-space-4);
-    top: calc(var(--apsis-titlebar-h) + var(--apsis-head-h) + var(--apsis-space-2));
-    bottom: var(--apsis-space-6);
-    max-width: calc(100% - var(--apsis-space-8));
-    z-index: var(--apsis-z-panel-float);
-    pointer-events: none;
-    display: flex;
-    align-items: flex-start;
-    justify-content: flex-end;
-  }
-
-  .sideQuestionOverlayHost > * {
-    pointer-events: auto;
-    -webkit-app-region: no-drag;
-  }
-
   /* ── v0.3 Posture: page (centered wide crystal glass shell revealing window scenery around) ── */
   .mainPagePosture {
     align-items: center;
@@ -1053,7 +1035,6 @@
     pointer-events: none;
   }
 
-  .app[data-apsis-posture='atlas'] .rightbarCardWrap,
   .app[data-apsis-posture='atlas'] .rightbarHost,
   .app[data-apsis-posture='atlas'] .panelBackdrop,
   .app[data-apsis-posture='atlas'] .dragHandle {
@@ -1323,49 +1304,9 @@
     overflow: hidden;
   }
 
-  /* ── v0.3 Wide-screen fit-content floating right card vs full-height docked wing ── */
+  /* ── v0.3 Full-height docked rightbar pass-through wrapper ── */
   .rightbarPassThrough {
     display: contents;
-  }
-
-  .rightbarCardWrap {
-    grid-column: 3;
-    grid-row: 1;
-    align-self: start;
-    position: relative;
-    min-width: 0;
-    min-height: 0;
-    margin: calc(var(--apsis-titlebar-h) + var(--apsis-head-h)) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
-    max-height: var(--apsis-wing-float-max-h);
-    display: grid;
-  }
-
-  .panelBackdropDockedCard {
-    position: absolute;
-    inset: 0;
-    margin: 0;
-    z-index: var(--apsis-z-far);
-    opacity: 1;
-    visibility: visible;
-  }
-
-  .rightbarDockedCard {
-    position: relative;
-    margin: 0;
-    border-radius: var(--apsis-radius-lg);
-    max-height: var(--apsis-wing-float-max-h);
-    overflow: clip;
-    display: flex;
-    flex-direction: column;
-    --dsh-dockkit-dock-layer: var(--apsis-z-sticky);
-  }
-
-  .rightbarInnerCard {
-    height: auto;
-    max-height: var(--apsis-wing-float-max-h);
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
   }
 
   @keyframes apsisDockedEnter {
@@ -1423,7 +1364,6 @@
     .app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'][data-apsis-rightbar-transition-phase='to'] .main,
     .app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='to'] .main,
     .fsTransitionActive,
-    .rightbarCardWrap,
     .homeOverlayHost,
     .mainAtlasZoomActive,
     .atlasLayerBackdrop,

@@ -315,8 +315,8 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
     expect(autoAscii.personaId).toBe('night-owl')
     const autoAsciiDup = store.createUserPersona({ displayName: 'Night Owl!!' })
     expect(autoAsciiDup.personaId).toMatch(/^night-owl-[a-f0-9]{6}$/)
-    const autoCjk = store.createUserPersona({ displayName: '团子' })
-    expect(autoCjk.personaId).toBe('tuanzi')
+    const autoCjk = store.createUserPersona({ displayName: '阿澈' })
+    expect(autoCjk.personaId).toBe('ache')
     const autoSymbol = store.createUserPersona({ displayName: '✨' })
     expect(autoSymbol.personaId).toMatch(/^persona-[a-f0-9]{6}$/)
 
@@ -755,15 +755,15 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
     // Pure formatting helper checks
     expect(renderUserProfilePrompt(undefined)).toBe('')
     expect(renderUserProfilePrompt({ displayName: '  ', bio: '  ' })).toBe('')
-    expect(renderUserProfilePrompt({ displayName: 'Liora Fan', bio: '' })).toBe(
-      '<user-profile>\nName: Liora Fan\n</user-profile>',
+    expect(renderUserProfilePrompt({ displayName: 'Lyra Fan', bio: '' })).toBe(
+      '<user-profile>\nName: Lyra Fan\n</user-profile>',
     )
     expect(
       renderUserProfilePrompt({
-        displayName: 'Liora Fan',
+        displayName: 'Lyra Fan',
         bio: 'Keeps {{literal}} intact',
       }),
-    ).toBe('<user-profile>\nName: Liora Fan\nBio: Keeps {{literal}} intact\n</user-profile>')
+    ).toBe('<user-profile>\nName: Lyra Fan\nBio: Keeps {{literal}} intact\n</user-profile>')
 
     // Create two user personas
     ctx.apsisAgentProfile.createUserPersona({

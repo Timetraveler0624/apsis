@@ -71,7 +71,9 @@
     gap: var(--apsis-space-1);
     padding: var(--apsis-chip-pad);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-surface-2);
+    background: var(--apsis-glass-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
     box-shadow: var(--apsis-card-ring), var(--apsis-shadow-glass);
     color: var(--apsis-text-strong);
     font-family: var(--apsis-font-sans);
@@ -81,11 +83,9 @@
     animation: apsisDoubleEscIn var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  @supports (backdrop-filter: blur(1px)) {
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
     .doubleEscPill {
-      background: var(--apsis-glass-fill);
-      -webkit-backdrop-filter: var(--apsis-glass-filter);
-      backdrop-filter: var(--apsis-glass-filter);
+      background: var(--apsis-surface-2);
     }
   }
 

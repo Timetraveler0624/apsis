@@ -20,6 +20,8 @@ export type WebProvidersLocaleKey =
   | 'thirdPartyCardTitle'
   | 'saveKeyButton'
   | 'clearKeyButton'
+  | 'savedKeyFeedback'
+  | 'clearedKeyFeedback'
   | 'testButton'
   | 'searxngUrlLabel'
   | 'searxngPlaceholder'
@@ -118,6 +120,8 @@ export const zh: Record<WebProvidersLocaleKey, string> = {
   thirdPartyCardTitle: '第三方搜索引擎',
   saveKeyButton: '安全保存密钥',
   clearKeyButton: '清除',
+  savedKeyFeedback: '已保存密钥：',
+  clearedKeyFeedback: '已清除密钥：',
   testButton: '连通性测试',
   searxngUrlLabel: '自建 SearXNG 实例地址',
   searxngPlaceholder: '例如 http://127.0.0.1:8080',
@@ -220,6 +224,8 @@ export const en: Record<WebProvidersLocaleKey, string> = {
   thirdPartyCardTitle: 'Third-Party Search Engines',
   saveKeyButton: 'Save Key',
   clearKeyButton: 'Clear',
+  savedKeyFeedback: 'Saved key: ',
+  clearedKeyFeedback: 'Cleared key: ',
   testButton: 'Test',
   searxngUrlLabel: 'Self-hosted SearXNG Base URL',
   searxngPlaceholder: 'e.g. http://127.0.0.1:8080',

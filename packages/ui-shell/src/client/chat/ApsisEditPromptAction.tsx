@@ -12,12 +12,11 @@ import {
 import { createPortal } from 'react-dom'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
-  clearSupersededTurnDomAttributes,
   getActiveTurnVersionPreview,
   hasToolStepsInLastTurn,
   normalizeTurnVersionsPayload,
+  observeSupersededTurnDomSync,
   subscribeActiveTurnVersionPreview,
-  syncSupersededTurnDomAttributes,
   TURN_VERSIONS_PROJECTION_KEY,
   type RegenerateChatNodeLike,
   type RegenerateChatSnapshotLike,
@@ -629,8 +628,8 @@ export function createApsisEditPromptSlot(
         currentStackEl = null
       }
 
-      const syncDom = (): void => {
-        if (!userRow.isConnected) return
+      const syncDom = (): boolean => {
+        if (!userRow.isConnected) return false
         const nextBubble = userRow.querySelector<HTMLElement>('[data-message-bubble]')
         const nextActions = userRow.querySelector<HTMLElement>('[data-clock="start"]')
         const nextStack =
@@ -682,19 +681,41 @@ export function createApsisEditPromptSlot(
             nextStack.appendChild(blockHost)
           }
         }
+
+        return Boolean(nextBubble && nextActions && nextStack && btnHost && blockHost)
       }
 
-      syncDom()
+      const settled = syncDom()
 
+      // D4A-19: Avoid holding O(N) persistent MutationObservers on settled historical user rows.
+      // Only observe until the expected host anchors settle, then disconnect automatically.
       let observer: MutationObserver | null = null
-      if (typeof MutationObserver !== 'undefined') {
+      let rafId = 0
+      if (!settled && typeof MutationObserver !== 'undefined') {
+        const checkAndDisconnect = (): void => {
+          rafId = 0
+          if (syncDom()) {
+            observer?.disconnect()
+            observer = null
+          }
+        }
         observer = new MutationObserver(() => {
-          syncDom()
+          if (typeof requestAnimationFrame === 'function') {
+            if (!rafId) {
+              rafId = requestAnimationFrame(checkAndDisconnect)
+            }
+          } else {
+            checkAndDisconnect()
+          }
         })
         observer.observe(userRow, { childList: true, subtree: true })
       }
 
       return () => {
+        if (rafId && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = 0
+        }
         observer?.disconnect()
         detachHosts()
         setBubbleEl(null)
@@ -877,26 +898,7 @@ export function createApsisEditPromptSlot(
         null
       if (!flowRoot) return
 
-      const stamped = new Set<Element>()
-      syncSupersededTurnDomAttributes(flowRoot, effectiveSupersededTurns, stamped)
-
-      let observer: MutationObserver | null = null
-      if (typeof MutationObserver !== 'undefined') {
-        observer = new MutationObserver(() => {
-          syncSupersededTurnDomAttributes(flowRoot, effectiveSupersededTurns, stamped)
-        })
-        observer.observe(flowRoot, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['data-chat-turn', 'data-chat-flow-kind'],
-        })
-      }
-
-      return () => {
-        observer?.disconnect()
-        clearSupersededTurnDomAttributes(stamped)
-      }
+      return observeSupersededTurnDomSync(flowRoot, effectiveSupersededTurns)
     }, [isTrailingUser, supersededKey, effectiveSupersededTurns])
 
     // Auto-focus editor textarea when entering edit mode.

@@ -54,6 +54,7 @@ export interface ApsisAutoRouterDeps {
   readonly modelProviders: Readonly<Record<ModelGroundingProviderId, WebSearchProvider>>
   readonly thirdPartyProviders: Readonly<Record<ThirdPartyProviderId, WebSearchProvider>>
   readonly deepseekDelegate: DeepSeekSearchDelegate
+  readonly lifecycleSignal?: AbortSignal
   readonly onRouteExecuted?: (info: {
     readonly query: string
     readonly llmProvider?: string
@@ -213,7 +214,7 @@ function readLatestUserQuestionFromSession(ctx: Context): string | undefined {
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve()
+  if (ms <= 0 || signal?.aborted) return Promise.resolve()
   return new Promise(resolve => {
     const onAbort = (): void => {
       clearTimeout(timer)
@@ -223,22 +224,54 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', onAbort)
       resolve()
     }, ms)
+    timer.unref?.()
     signal?.addEventListener('abort', onAbort, { once: true })
   })
+}
+
+function combineSignals(...signals: readonly (AbortSignal | undefined)[]): AbortSignal | undefined {
+  const present = signals.filter((s): s is AbortSignal => s !== undefined)
+  if (present.length === 0) return undefined
+  if (present.length === 1) return present[0]
+  return AbortSignal.any(present)
 }
 
 export function createDeepSeekNativeDelegate(
   ctx: Context,
   getTimeoutMs: () => number,
   fetchImpl?: FetchLike,
+  lifecycleSignal?: AbortSignal,
 ): DeepSeekSearchDelegate {
   // Sliding 1-second start-time window matching upstream @deepseek-ai/dsh-web-deepseek-api (5 req/s default) (W-P2-03)
   const starts: number[] = []
 
-  const waitForRequestSlot = async (limit: number, signal?: AbortSignal): Promise<void> => {
+  const throwIfCancelledOrRevoked = (
+    callerSignal: AbortSignal | undefined,
+    revokedSignal: AbortSignal | undefined,
+  ): void => {
+    if (callerSignal?.aborted || lifecycleSignal?.aborted) {
+      throw new WebError(`${DEEPSEEK_SEARCH_API_PROVIDER_ID}: web search aborted`, 'WEB_ABORTED', {
+        cause: callerSignal?.aborted ? callerSignal.reason : lifecycleSignal?.reason,
+      })
+    }
+    if (revokedSignal?.aborted) {
+      throw new WebError(
+        'The DeepSeek account signed out before this web search request finished. Sign in to DeepSeek again to retry.',
+        'WEB_PROVIDER_ERROR',
+        { cause: revokedSignal.reason },
+      )
+    }
+  }
+
+  const waitForRequestSlot = async (
+    limit: number,
+    callerSignal: AbortSignal | undefined,
+    revokedSignal: AbortSignal | undefined,
+  ): Promise<void> => {
     const safeLimit = Number.isInteger(limit) && limit > 0 ? limit : 5
+    const combinedWaitSignal = combineSignals(callerSignal, lifecycleSignal, revokedSignal)
     for (;;) {
-      throwIfAborted(signal, DEEPSEEK_SEARCH_API_PROVIDER_ID)
+      throwIfCancelledOrRevoked(callerSignal, revokedSignal)
       const now = performance.now()
       let oldest = starts[0]
       while (oldest !== undefined && oldest < now - 1_000) {
@@ -249,7 +282,7 @@ export function createDeepSeekNativeDelegate(
         starts.push(now)
         return
       }
-      await abortableDelay(oldest + 1_001 - now, signal)
+      await abortableDelay(oldest + 1_001 - now, combinedWaitSignal)
     }
   }
 
@@ -260,15 +293,18 @@ export function createDeepSeekNativeDelegate(
       readonly endpoint: string
       readonly headers: Readonly<Record<string, string>>
       readonly secret: string
+      readonly secrets?: readonly string[]
       readonly rejectToken?: () => Promise<void>
+      readonly revoked?: AbortSignal
     },
     options: { readonly includeOriginalQuestion: boolean },
     signal?: AbortSignal,
   ): Promise<WebSearchResult> => {
     const target = resolveDeepSeekSearchTarget(ctx)
-    await waitForRequestSlot(target.requestsPerSecond, signal)
-    throwIfAborted(signal, DEEPSEEK_SEARCH_API_PROVIDER_ID)
+    await waitForRequestSlot(target.requestsPerSecond, signal, auth.revoked)
+    throwIfCancelledOrRevoked(signal, auth.revoked)
 
+    const effectiveSignal = combineSignals(signal, lifecycleSignal, auth.revoked)
     const countBound = Math.min(target.count, clampMaxResults(request.maxResults, target.count, 50))
     const oriQuestion =
       options.includeOriginalQuestion && target.sendOriginalQuestion
@@ -287,13 +323,21 @@ export function createDeepSeekNativeDelegate(
           ...(oriQuestion !== undefined ? { ori_question: oriQuestion } : {}),
         },
         timeoutMs: getTimeoutMs(),
-        signal,
-        secretsToRedact: [auth.secret],
+        signal: effectiveSignal,
+        secretsToRedact: auth.secrets && auth.secrets.length > 0 ? auth.secrets : [auth.secret],
         providerLabel: DEEPSEEK_SEARCH_API_PROVIDER_ID,
         fetchImpl,
       })
+      throwIfCancelledOrRevoked(signal, auth.revoked)
       return mapDeepSeekSearchApiResponse(resp.data)
     } catch (error) {
+      if (auth.revoked?.aborted && !signal?.aborted && !lifecycleSignal?.aborted) {
+        throw new WebError(
+          'The DeepSeek account signed out before this web search request finished. Sign in to DeepSeek again to retry.',
+          'WEB_PROVIDER_ERROR',
+          { cause: auth.revoked.reason ?? error },
+        )
+      }
       // Align with upstream transport.ts: HTTP 401 with an account token invalidates the rejected token
       if (error instanceof ApsisWebHttpError && error.httpStatus === 401 && auth.kind === 'account') {
         try {
@@ -318,6 +362,7 @@ export function createDeepSeekNativeDelegate(
       llmProvider: string | undefined,
       signal?: AbortSignal,
     ): Promise<WebSearchResult> {
+      throwIfCancelledOrRevoked(signal, undefined)
       const auth = await resolveDeepSeekSearchAuth(ctx, llmProvider)
       if (!auth) {
         throw new WebError(
@@ -328,6 +373,7 @@ export function createDeepSeekNativeDelegate(
       return executeSearchWithAuth(request, auth, { includeOriginalQuestion: true }, signal)
     },
     async searchCrossModel(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+      throwIfCancelledOrRevoked(signal, undefined)
       const auth = await resolveDeepSeekApiKeyAuth(ctx)
       if (!auth) {
         throw new WebError(
@@ -566,8 +612,12 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
     signal?: AbortSignal,
   ): Promise<{ readonly result: WebSearchResult; readonly resolution: WebRouteResolution }> => {
     const startedAt = Date.now()
-    const effectiveLlmProvider = llmProvider ?? resolveCurrentLlmProvider(deps.ctx)
+    const effectiveSignal = combineSignals(signal, deps.lifecycleSignal)
+    throwIfAborted(effectiveSignal, APSIS_AUTO_PROVIDER_ID)
+    const effectiveLlmProvider =
+      nonEmptyString(llmProvider) ?? nonEmptyString(request.llmProvider) ?? resolveCurrentLlmProvider(deps.ctx)
     const resolution = await resolveAutoRoute(deps, effectiveLlmProvider)
+    throwIfAborted(effectiveSignal, APSIS_AUTO_PROVIDER_ID)
 
     if (resolution.kind === 'disabled') {
       throw new WebError(resolution.reason, 'WEB_SEARCH_DISABLED')
@@ -581,14 +631,14 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
       let result: WebSearchResult
       if (targetId === DEEPSEEK_SEARCH_API_PROVIDER_ID) {
         if (resolution.kind === 'third-party' && deps.deepseekDelegate.searchCrossModel) {
-          result = await deps.deepseekDelegate.searchCrossModel(request, signal)
+          result = await deps.deepseekDelegate.searchCrossModel(request, effectiveSignal)
         } else {
-          result = await deps.deepseekDelegate.search(request, effectiveLlmProvider, signal)
+          result = await deps.deepseekDelegate.search(request, effectiveLlmProvider, effectiveSignal)
         }
       } else if (targetId in deps.modelProviders) {
-        result = await deps.modelProviders[targetId as ModelGroundingProviderId].search(request, signal)
+        result = await deps.modelProviders[targetId as ModelGroundingProviderId].search(request, effectiveSignal)
       } else if (targetId in deps.thirdPartyProviders) {
-        result = await deps.thirdPartyProviders[targetId as ThirdPartyProviderId].search(request, signal)
+        result = await deps.thirdPartyProviders[targetId as ThirdPartyProviderId].search(request, effectiveSignal)
       } else {
         throw new WebError(`apsis-auto resolved unknown search provider "${targetId}"`, 'WEB_PROVIDER_CONFIGURED_MISSING')
       }
@@ -606,9 +656,9 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
       // W-P2-06: On runtime 401/403/404 or unsupported-tool failure from a native search backend,
       // smoothly fall back to a ready general/third-party search engine before surfacing an error.
       const isNativeAttempt = resolution.kind === 'model-grounding' || resolution.kind === 'deepseek-native'
-      if (isNativeAttempt && !signal?.aborted && isFallbackableNativeSearchError(error)) {
+      if (isNativeAttempt && !effectiveSignal?.aborted && isFallbackableNativeSearchError(error)) {
         const fallback = await resolveThirdPartyFallback(deps, effectiveLlmProvider, targetId)
-        if (fallback) {
+        if (fallback && !effectiveSignal?.aborted) {
           const fallbackResolution: WebRouteResolution = {
             ...fallback.resolution,
             reason: `Native search (${targetId}) failed at runtime (${error instanceof Error ? error.message.slice(0, 120) : String(error)}); fell back to ${fallback.providerId}.`,
@@ -617,9 +667,9 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
             const fallbackResult =
               fallback.providerId === DEEPSEEK_SEARCH_API_PROVIDER_ID
                 ? deps.deepseekDelegate.searchCrossModel
-                  ? await deps.deepseekDelegate.searchCrossModel(request, signal)
-                  : await deps.deepseekDelegate.search(request, 'deepseek-official', signal)
-                : await deps.thirdPartyProviders[fallback.providerId].search(request, signal)
+                  ? await deps.deepseekDelegate.searchCrossModel(request, effectiveSignal)
+                  : await deps.deepseekDelegate.search(request, 'deepseek-official', effectiveSignal)
+                : await deps.thirdPartyProviders[fallback.providerId].search(request, effectiveSignal)
             deps.onRouteExecuted?.({
               query: request.query,
               ...(effectiveLlmProvider ? { llmProvider: effectiveLlmProvider } : {}),
@@ -671,7 +721,7 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
       return resolution.resolvedProviderId !== null
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
-      const { result } = await searchForLlmProvider(request, undefined, signal)
+      const { result } = await searchForLlmProvider(request, nonEmptyString(request.llmProvider), signal)
       return result
     },
     resolveRoute,

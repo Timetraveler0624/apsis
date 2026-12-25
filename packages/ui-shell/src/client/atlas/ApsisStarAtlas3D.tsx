@@ -42,7 +42,6 @@ import type {
 import { ApsisAtlasDeleteModal } from './ApsisAtlasDeleteModal.js'
 import {
   ApsisAtlasFloatingWindow,
-  revokeAtlasAttachmentUrls,
   type AtlasDetachedWindowSpawn,
 } from './ApsisAtlasFloatingWindow.js'
 import {
@@ -110,7 +109,6 @@ import {
   type AtlasLens,
   type AtlasMoonItem,
   type AtlasNavigationCommand,
-  type AtlasPendingAttachment,
   type AtlasPlanetSnapBackState,
   type AtlasSessionNode,
   type AtlasStarStyle,
@@ -159,7 +157,6 @@ import {
 import css from './ApsisStarAtlas3D.module.css'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
-const EMPTY_ATTACHMENTS: readonly AtlasPendingAttachment[] = Object.freeze([])
 
 const STAR_VOLUMETRIC_ICON = (
   <svg className={css.starStyleIcon} viewBox="0 0 16 16" aria-hidden="true">
@@ -584,27 +581,21 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     readonly inspectorZ: number
   } | null>(null)
   const [tabDragPreview, setTabDragPreview] = useState<AtlasTabDragPreview | null>(null)
-  const [attachmentsBySession, setAttachmentsBySession] = useState<
-    Readonly<Record<string, readonly AtlasPendingAttachment[]>>
-  >({})
-  const attachmentsBySessionRef = useRef(attachmentsBySession)
-  attachmentsBySessionRef.current = attachmentsBySession
+  const stageRectRef = useRef<{ readonly left: number; readonly top: number } | null>(null)
   const sessionIsGroupRef = useRef<ReadonlyMap<string, boolean>>(new Map())
 
-  const clearSessionAttachments = useCallback((sessionId: string) => {
-    setAttachmentsBySession(prev => {
-      const existing = prev[sessionId]
-      if (!existing) return prev
-      revokeAtlasAttachmentUrls(existing)
-      const next = { ...prev }
-      delete next[sessionId]
-      return next
-    })
+  const handleTabDragChange = useCallback((preview: AtlasTabDragPreview | null) => {
+    if (preview && !stageRectRef.current && stageRef.current && typeof stageRef.current.getBoundingClientRect === 'function') {
+      const rect = stageRef.current.getBoundingClientRect()
+      stageRectRef.current = { left: rect.left, top: rect.top }
+    } else if (!preview) {
+      stageRectRef.current = null
+    }
+    setTabDragPreview(preview)
   }, [])
 
   const clearSessionDraft = useCallback(
     (sessionId: string) => {
-      clearSessionAttachments(sessionId)
       if (sessionIsGroupRef.current.get(sessionId)) {
         draftStore.clearLoungeDraft(sessionId)
       } else {
@@ -612,60 +603,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       clearBtwStateForParent(sessionId)
     },
-    [clearSessionAttachments, draftStore],
-  )
-
-  const handleWindowDraftChange = useCallback(
-    (sessionId: string, value: string) => {
-      const isGroup = Boolean(sessionIsGroupRef.current.get(sessionId))
-      if (isGroup) {
-        draftStore.setLoungeDraft(sessionId, value)
-        return
-      }
-      draftStore.setSessionDraft(sessionId, value)
-      // Mirror into any live retained DSH SessionInput shell so Focus composer stays in sync immediately.
-      try {
-        const sessionsSvc = ctx?.get?.('sessions') as
-          | {
-              binding?(id: string): { readonly ctx?: unknown } | undefined
-              scope?(id: string): { get?(name: string): unknown } | undefined
-            }
-          | undefined
-        const binding = sessionsSvc?.binding?.(sessionId)
-        if (binding?.ctx) {
-          const conv =
-            (sessionsSvc?.scope?.(sessionId)?.get?.('conversation') ??
-              ctx?.get?.('conversation')) as
-              | { readonly input?: { for?(actx: unknown): { setDraft?(text: string): void } } }
-              | undefined
-          conv?.input?.for?.(binding.ctx)?.setDraft?.(value)
-        }
-      } catch {
-        // Cold or unmounted session: localStorage mirror already updated by draftStore.setSessionDraft.
-      }
-    },
-    [ctx, draftStore],
-  )
-
-  const handleWindowAttachmentsChange = useCallback(
-    (
-      sessionId: string,
-      updater: (prev: readonly AtlasPendingAttachment[]) => readonly AtlasPendingAttachment[],
-    ) => {
-      setAttachmentsBySession(prev => {
-        const cur = prev[sessionId] ?? EMPTY_ATTACHMENTS
-        const updated = updater(cur)
-        if (updated === cur) return prev
-        if (updated.length === 0) {
-          if (!(sessionId in prev)) return prev
-          const next = { ...prev }
-          delete next[sessionId]
-          return next
-        }
-        return { ...prev, [sessionId]: updated }
-      })
-    },
-    [],
+    [draftStore],
   )
 
   const mountedRef = useRef(true)
@@ -673,9 +611,6 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      for (const list of Object.values(attachmentsBySessionRef.current)) {
-        revokeAtlasAttachmentUrls(list)
-      }
     }
   }, [])
 
@@ -995,19 +930,6 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   useEffect(() => {
     if (!allCatalogsReady) return
     setWindowsState(prev => pruneClosedOrMissingWindows(prev, validActiveSessionIds))
-    setAttachmentsBySession(prev => {
-      let changed = false
-      const next: Record<string, readonly AtlasPendingAttachment[]> = {}
-      for (const [sid, list] of Object.entries(prev)) {
-        if (validActiveSessionIds.has(sid)) {
-          next[sid] = list
-        } else {
-          revokeAtlasAttachmentUrls(list)
-          changed = true
-        }
-      }
-      return changed ? next : prev
-    })
   }, [allCatalogsReady, validActiveSessionIds])
 
   // Persist user preferences & floating windows layout (debounced + immediate resize flush + guaranteed unmount flush)
@@ -1794,7 +1716,6 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       if (!mountedRef.current) return
       setWindowsState(prev => closeAtlasSessionTab(prev, sessionId))
-      clearSessionAttachments(sessionId)
       if (stateRef.current.activePlanetId === sessionId) {
         setActivePlanetId(null)
         setTier('system')
@@ -1802,7 +1723,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       if (s) showToast(t('atlas.toast.archived', { title: s.title }))
     },
-    [sessionByIdMap, onArchiveSession, clearSessionAttachments, showToast, t],
+    [sessionByIdMap, onArchiveSession, showToast, t],
   )
 
   const handleRestoreArchived = useCallback(
@@ -1919,14 +1840,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     [syncWindowMutationWithInspectorZ],
   )
 
-  const handleCloseWindowTab = useCallback(
-    (windowId: string, sessionId: string) => {
-      preDetachLayoutRef.current = null
-      setWindowsState(prev => closeAtlasWindowTab(prev, windowId, sessionId))
-      clearSessionAttachments(sessionId)
-    },
-    [clearSessionAttachments],
-  )
+  const handleCloseWindowTab = useCallback((windowId: string, sessionId: string) => {
+    preDetachLayoutRef.current = null
+    setWindowsState(prev => closeAtlasWindowTab(prev, windowId, sessionId))
+  }, [])
 
   const handleReorderWindowTab = useCallback(
     (windowId: string, sessionId: string, targetIndex: number) => {
@@ -2056,18 +1973,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     setWindowsState(prev => minimizeAtlasWindow(prev, windowId))
   }, [])
 
-  const handleCloseWindow = useCallback(
-    (windowId: string) => {
-      preDetachLayoutRef.current = null
-      const closingWin = windowsByIdRef.current.get(windowId)
-      const tabIds = closingWin ? getAtlasWindowTabs(closingWin) : [windowId]
-      setWindowsState(prev => closeAtlasWindow(prev, windowId))
-      for (const sid of tabIds) {
-        clearSessionAttachments(sid)
-      }
-    },
-    [clearSessionAttachments],
-  )
+  const handleCloseWindow = useCallback((windowId: string) => {
+    preDetachLayoutRef.current = null
+    setWindowsState(prev => closeAtlasWindow(prev, windowId))
+  }, [])
   const handleSelectMoon = useCallback(
     (moon: AtlasMoonItem, session: AtlasSessionNode) => {
       setActiveMoonId(moon.id)
@@ -2608,6 +2517,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
     const syncStageSize = (): void => {
       canvasRectRef.current = null
+      stageRectRef.current = null
       const el = stageRef.current
       if (!el) return
       const lw = el.clientWidth || el.offsetWidth
@@ -2619,11 +2529,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       const rect = el.getBoundingClientRect()
       if (rect.width > 0 && rect.height > 0) {
         stageSizeRef.current = { width: Math.round(rect.width), height: Math.round(rect.height) }
+        stageRectRef.current = { left: rect.left, top: rect.top }
       }
     }
     syncStageSize()
     const invalidateCanvasRect = (): void => {
       canvasRectRef.current = null
+      stageRectRef.current = null
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('resize', invalidateCanvasRect)
@@ -2644,6 +2556,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     if (typeof ResizeObserver !== 'undefined' && stageRef.current) {
       resizeObserver = new ResizeObserver(entries => {
         canvasRectRef.current = null
+        stageRectRef.current = null
         const entry = entries[0]
         if (entry && entry.contentRect.width > 0 && entry.contentRect.height > 0) {
           stageSizeRef.current = {
@@ -4231,10 +4144,6 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 onClick={() => {
                   setWinMgrOpen(false)
                   setWindowsState(prev => closeAllAtlasWindows(prev))
-                  for (const list of Object.values(attachmentsBySessionRef.current)) {
-                    revokeAtlasAttachmentUrls(list)
-                  }
-                  setAttachmentsBySession({})
                 }}
               >
                 <span>{t('atlas.windows.closeAll')}</span>
@@ -4375,17 +4284,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 focused={isFocusedWin}
                 enabled={readyForSession && !s.archived}
                 isTabReady={isFloatingTabReady}
-                draft={
-                  s.isGroup
-                    ? draftStore.getLoungeDraft(s.id)
-                    : draftStore.getSessionDraftText(s.id)
-                }
-                attachments={attachmentsBySession[s.id] ?? EMPTY_ATTACHMENTS}
                 mentionTargets={windowMentionTargets}
                 mergeDropActive={isMergeTarget}
                 mergeInsertIndex={isMergeTarget ? tabDragPreview.insertIndex : null}
-                onDraftChange={handleWindowDraftChange}
-                onAttachmentsChange={handleWindowAttachmentsChange}
                 onFocus={handleFocusWindow}
                 onSelectTab={handleSelectWindowTab}
                 onCloseTab={handleCloseWindowTab}
@@ -4394,7 +4295,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 onCancelDetachedTab={handleCancelDetachedTab}
                 onMergeTab={handleMergeWindowTab}
                 onMergeWindow={handleMergeWindowAllTabs}
-                onTabDragChange={setTabDragPreview}
+                onTabDragChange={handleTabDragChange}
                 onUpdateGeometry={handleUpdateWindowGeometry}
                 onLocatePlanet={handleLocateWindowPlanet}
                 onMaximizeFocus={handleMaximizeWindowFocus}
@@ -4413,7 +4314,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           {/* Crisp Floating Tab Ghost while tearing out or merging a tab across windows */}
           {tabDragPreview &&
             (tabDragPreview.mode === 'detach' || tabDragPreview.mode === 'merge') && (() => {
-              const stageRect = stageRef.current?.getBoundingClientRect()
+              const stageRect = stageRectRef.current ?? canvasRectRef.current
               const gx = Math.round(tabDragPreview.clientX - (stageRect?.left ?? 0) + 14)
               const gy = Math.round(tabDragPreview.clientY - (stageRect?.top ?? 0) + 20)
               return (

@@ -21,6 +21,9 @@ import {
   hasCustomRelayOrigin,
   normalizeUrlOrigin,
 } from '../../shared/provider-display.js'
+import {
+  validateCustomProviderId,
+} from '../settings-adapters.js'
 import type {
   SettingsDeepSeekAccountState,
   SettingsDiscoveredModel,
@@ -2697,9 +2700,17 @@ export function ModelsSection({
             throw new Error(t('settings.models.picker.keyOriginMismatchError'))
           }
         }
-        await adapter.models.setApiKey(ref, value, providerId)
-        syncNamespaceBaselineAfterSelfWrite(ns)
-        clearProviderError(providerId)
+        try {
+          await adapter.models.setApiKey(ref, value, providerId)
+          syncNamespaceBaselineAfterSelfWrite(ns)
+          clearProviderError(providerId)
+        } catch (err) {
+          if (isRevisionConflictError(err)) {
+            nsBaselineRevisionRef.current.delete(ns)
+            syncNamespaceBaselineAfterSelfWrite(ns)
+          }
+          throw err
+        }
       })
     },
     [
@@ -2969,8 +2980,13 @@ export function ModelsSection({
   // Add custom provider (coordinated through `llm-pi-ai` namespace FIFO queue!) & Refresh model catalog
   const handleAddCustomProvider = async (event: FormEvent): Promise<void> => {
     event.preventDefault()
-    const id = newProviderId.trim()
-    if (!id) return
+    const validation = validateCustomProviderId(newProviderId)
+    if (!validation.ok) {
+      onClearSaved?.()
+      setAddError(validation.message)
+      return
+    }
+    const id = validation.id
     setAddingProvider(true)
     setAddError(null)
     try {
@@ -3559,6 +3575,11 @@ export function ModelsSection({
         data-testid="settings-auxiliary-models-card"
       >
         {slotError && <SettingsBanner tone="danger">{slotError}</SettingsBanner>}
+        {state.auxiliarySlots.available === false && (
+          <SettingsBanner tone="info" data-testid="aux-slot-unavailable-notice">
+            {t('settings.common.unavailable')}
+          </SettingsBanner>
+        )}
 
         <SettingsRow
           label={t('settings.models.slots.auxiliary')}
@@ -3570,7 +3591,7 @@ export function ModelsSection({
               slot={unifiedAuxiliarySlot}
               groups={readyCatalogGroups}
               providers={state.providers}
-              writable={state.auxiliarySlots.writable}
+              writable={state.auxiliarySlots.writable && state.auxiliarySlots.available !== false}
               disabled={slotSaving !== null}
               onChange={route => {
                 void handleAuxiliarySlotChange(route)

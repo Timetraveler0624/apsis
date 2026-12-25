@@ -144,18 +144,18 @@ async function createGroupHarness(options?: {
   ctx.llm.registerAdapter(['mock'], adapter)
 
   ctx.apsisAgentProfile.createProfile({
-    agentId: 'liora',
-    displayName: 'Liora',
+    agentId: 'lyra',
+    displayName: 'Lyra',
     bio: 'Visual designer & systems companion',
     primaryModel: { provider: 'mock', model: 'm1' },
-    initialPersonaContent: 'You are Liora.',
+    initialPersonaContent: 'You are Lyra.',
   })
   ctx.apsisAgentProfile.createProfile({
-    agentId: 'clair',
-    displayName: 'Clair',
+    agentId: 'celia',
+    displayName: 'Celia',
     bio: 'Formal logic & architecture reviewer',
     primaryModel: { provider: 'mock', model: 'm1' },
-    initialPersonaContent: 'You are Clair.',
+    initialPersonaContent: 'You are Celia.',
   })
 
   const capturedSpeakerRequests: Array<{
@@ -233,7 +233,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       // Create room with NO userPersonaId override and NO global active persona
       const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Design Lounge',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_and_judge',
       })
       expect(room.effectiveHumanDisplayName).toBe('FallbackUser')
@@ -245,7 +245,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       // Create & activate global user persona with avatar + bio
       h.ctx.apsisAgentProfile.createUserPersona({
         personaId: 'founder',
-        displayName: 'Tuanzi',
+        displayName: 'Kieran',
         bio: 'Product architect & nocturnal builder',
       })
       const av = h.ctx.apsisAgentProfile.uploadUserAvatar({
@@ -268,31 +268,31 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
       expect(groupSnapNotified).toBe(true)
       const updatedView = h.ctx.apsisGroupChat.getGroup(room.sessionId)!
-      expect(updatedView.effectiveHumanDisplayName).toBe('Tuanzi')
+      expect(updatedView.effectiveHumanDisplayName).toBe('Kieran')
       expect(updatedView.effectiveHumanBio).toBe('Product architect & nocturnal builder')
       expect(updatedView.effectiveHumanAvatar).toBe(av.avatar)
       expect(updatedView.resolvedUserPersonaId).toBe('founder')
       expect(updatedView.userPersonaMissing).toBe(false)
 
-      // Send a message -> judge router AND speaker projection see Tuanzi + bio in regular (non-hidden) group room!
+      // Send a message -> judge router AND speaker projection see Kieran + bio in regular (non-hidden) group room!
       const judgePrompts: string[] = []
       await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, 'Hi team!', {
         customJudgeInvoker: async input => {
           judgePrompts.push(input.prompt)
-          return '{"speakers":["liora"]}'
+          return '{"speakers":["lyra"]}'
         },
       })
 
       expect(h.capturedSpeakerRequests.length).toBe(1)
       const req = h.capturedSpeakerRequests[0]!.request
-      expect(req.system).toContain('human user (Tuanzi)')
-      expect(req.system).toContain('- Tuanzi — Product architect & nocturnal builder')
-      expect(req.system).toContain('- Liora (@liora) (YOU) — Visual designer & systems companion')
+      expect(req.system).toContain('human user (Kieran)')
+      expect(req.system).toContain('- Kieran — Product architect & nocturnal builder')
+      expect(req.system).toContain('- Lyra (@lyra) (YOU) — Visual designer & systems companion')
       const joinedUserText = req.messages
         .flatMap(m => m.content.filter(b => b.type === 'text').map(b => b.text))
         .join('\n')
-      expect(joinedUserText).toContain('[Tuanzi]: Hi team!')
-      expect(judgePrompts.some(p => p.includes('[Tuanzi]: Hi team!'))).toBe(true)
+      expect(joinedUserText).toContain('[Kieran]: Hi team!')
+      expect(judgePrompts.some(p => p.includes('[Kieran]: Hi team!'))).toBe(true)
     } finally {
       await h.close()
     }
@@ -317,7 +317,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       const createRes = await h.postGroupAction<GroupSessionView>({
         action: 'create_group',
         title: 'Work Sync',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_only',
         userPersonaId: 'work-me',
         humanBio: 'Custom room bio override',
@@ -379,7 +379,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       })
 
       // Sending a message uses inherited Global Me
-      await h.ctx.apsisGroupChat.sendGroupMessage(created.sessionId, '@liora Check identity')
+      await h.ctx.apsisGroupChat.sendGroupMessage(created.sessionId, '@lyra Check identity')
       expect(h.capturedSpeakerRequests[0]!.request.system).toContain('- Global Me — Global persona bio')
     } finally {
       await h.close()
@@ -397,7 +397,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
       const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Fallback Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_only',
         userPersonaId: 'ephemeral',
       })
@@ -416,8 +416,8 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       expect(afterDelete.userPersonaMissing).toBe(true)
 
       // Sending a turn still succeeds cleanly using fallback displayName!
-      const res = await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@liora Still works?')
-      expect(res.spokenAgentIds).toEqual(['liora'])
+      const res = await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@lyra Still works?')
+      expect(res.spokenAgentIds).toEqual(['lyra'])
       expect(h.capturedSpeakerRequests[0]!.request.system).toContain('human user (SafeFallback)')
     } finally {
       await h.close()
@@ -426,8 +426,8 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
   it('4. hideHumanIdentity equal-peer card symmetry (bio present vs bio absent) and non-hidden bio display', async () => {
     const roster: GroupMemberInfo[] = [
-      { agentId: 'liora', displayName: 'Liora', bio: 'AI Designer Bio', accentColor: '#6E8EF5' },
-      { agentId: 'clair', displayName: 'Clair', bio: 'AI Reviewer Bio', accentColor: '#D98A6C' },
+      { agentId: 'lyra', displayName: 'Lyra', bio: 'AI Designer Bio', accentColor: '#6E8EF5' },
+      { agentId: 'celia', displayName: 'Celia', bio: 'AI Reviewer Bio', accentColor: '#D98A6C' },
     ]
 
     // Pure stage instructions: hideHumanIdentity === false WITH bio vs WITHOUT bio
@@ -436,7 +436,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       humanBio: 'Night owl engineer',
     })
     expect(regularWithBio).toContain('- Alex — Night owl engineer')
-    expect(regularWithBio).toContain('- Liora (@liora) (YOU) — AI Designer Bio')
+    expect(regularWithBio).toContain('- Lyra (@lyra) (YOU) — AI Designer Bio')
 
     const regularNoBio = buildGroupStageInstructions(roster[0]!, roster, 'Alex', {
       hideHumanIdentity: false,
@@ -461,31 +461,31 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
       const hiddenWithBioRoom = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Symmetric Bio Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_only',
         hideHumanIdentity: true,
         userPersonaId: 'with-bio',
       })
-      await h.ctx.apsisGroupChat.sendGroupMessage(hiddenWithBioRoom.sessionId, '@liora Hello peers!')
+      await h.ctx.apsisGroupChat.sendGroupMessage(hiddenWithBioRoom.sessionId, '@lyra Hello peers!')
 
       const sysWithBio = h.capturedSpeakerRequests[0]!.request.system
       expect(sysWithBio).toContain('- Morgan — Acoustic guitarist')
-      expect(sysWithBio).toContain('- Liora (YOU) — Visual designer & systems companion')
-      expect(sysWithBio).toContain('- Clair — Formal logic & architecture reviewer')
-      expect(sysWithBio).not.toContain('(@liora)')
+      expect(sysWithBio).toContain('- Lyra (YOU) — Visual designer & systems companion')
+      expect(sysWithBio).toContain('- Celia — Formal logic & architecture reviewer')
+      expect(sysWithBio).not.toContain('(@lyra)')
       expect(sysWithBio).not.toContain('human user')
 
       // Switch room to bio-less user persona -> BOTH human and AI bios omitted for equal symmetry!
       h.ctx.apsisGroupChat.updateGroupRoster(hiddenWithBioRoom.sessionId, {
         userPersonaId: 'no-bio',
       })
-      await h.ctx.apsisGroupChat.sendGroupMessage(hiddenWithBioRoom.sessionId, '@clair Thoughts?')
+      await h.ctx.apsisGroupChat.sendGroupMessage(hiddenWithBioRoom.sessionId, '@celia Thoughts?')
 
       const sysNoBio = h.capturedSpeakerRequests[1]!.request.system
       expect(sysNoBio).toContain('- Sam')
       expect(sysNoBio).not.toContain('Visual designer & systems companion')
       expect(sysNoBio).not.toContain('Formal logic & architecture reviewer')
-      expect(sysNoBio).not.toContain('(@clair)')
+      expect(sysNoBio).not.toContain('(@celia)')
     } finally {
       await h.close()
     }
@@ -503,13 +503,13 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
       const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Bridge Compaction',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_only',
       })
 
-      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@liora Plot course to Vega.')
-      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@clair Confirm fuel reserves.')
-      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@liora Engage warp.')
+      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@lyra Plot course to Vega.')
+      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@celia Confirm fuel reserves.')
+      await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@lyra Engage warp.')
 
       // 1) Manual compactGroupSession
       let capturedCompactSystem = ''
@@ -519,13 +519,13 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
         customSummarize: async input => {
           capturedCompactSystem = input.system
           capturedCompactPrompt = input.prompt
-          return '<summary>\n- Captain Nova coordinated the Vega course with Liora (@liora) and Clair (@clair).\n</summary>'
+          return '<summary>\n- Captain Nova coordinated the Vega course with Lyra (@lyra) and Celia (@celia).\n</summary>'
         },
       })
       expect(compactRes.compacted).toBe(true)
       expect(capturedCompactSystem).toContain('Captain Nova')
       expect(capturedCompactSystem).not.toContain('ConfigFallback')
-      expect(capturedCompactPrompt).toContain('[Captain Nova]: @liora Plot course to Vega.')
+      expect(capturedCompactPrompt).toContain('[Captain Nova]: @lyra Plot course to Vega.')
       expect(capturedCompactPrompt).not.toContain('[ConfigFallback]:')
 
       // 2) Host `llm/stream` side-channel compaction guard
@@ -555,12 +555,12 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
   it('6. projectMessagesForSpeaker shows humanBio in non-hidden rooms cleanly', () => {
     const roster: GroupMemberInfo[] = [
-      { agentId: 'liora', displayName: 'Liora', bio: 'Designer', accentColor: '#6E8EF5' },
+      { agentId: 'lyra', displayName: 'Lyra', bio: 'Designer', accentColor: '#6E8EF5' },
     ]
     const projected = projectMessagesForSpeaker({
-      speaker: { agentId: 'liora', displayName: 'Liora', provider: 'mock', model: 'm1' },
+      speaker: { agentId: 'lyra', displayName: 'Lyra', provider: 'mock', model: 'm1' },
       roster,
-      speakerPersonaPrompt: 'You are Liora.',
+      speakerPersonaPrompt: 'You are Lyra.',
       historyMessages: [
         createUserMessage({ content: [{ type: 'text', text: 'Hi!' }], source: { kind: 'user' } }),
       ],
@@ -590,7 +590,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
 
       const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Persona Switch Lounge',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_and_judge',
       })
 
@@ -599,7 +599,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, 'Turn one from Alice.', {
         customJudgeInvoker: async input => {
           judgePrompts.push(input.prompt)
-          return '{"speakers":["liora"]}'
+          return '{"speakers":["lyra"]}'
         },
       })
 
@@ -611,7 +611,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       await h.ctx.apsisGroupChat.sendGroupMessage(room.sessionId, 'Turn two from Bob.', {
         customJudgeInvoker: async input => {
           judgePrompts.push(input.prompt)
-          return '{"speakers":["clair"]}'
+          return '{"speakers":["celia"]}'
         },
       })
 
@@ -688,7 +688,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
         customSummarize: async input => {
           capturedCompactSystem = input.system
           capturedCompactPrompt = input.prompt
-          return '<summary>\n- Alice (Day) and Bob (Night) spoke with Liora (@liora) and Clair (@clair).\n</summary>'
+          return '<summary>\n- Alice (Day) and Bob (Night) spoke with Lyra (@lyra) and Celia (@celia).\n</summary>'
         },
       })
       expect(compactRes.compacted).toBe(true)

@@ -13,7 +13,6 @@ export {
   formatMemoryTimestamp,
   memoryCategoryLabelKey,
   memoryChannelLabelKey,
-  MemoryConfirmBar,
   MemoryConfirmModal,
   MemoryFileInspectorDrawer,
   memoryFileKindLabelKey,
@@ -25,7 +24,6 @@ export {
   useMemoryPageState,
   useMemoryPageTranslator,
   type AgentAvatarBadgeProps,
-  type MemoryConfirmBarProps,
   type MemoryConfirmModalProps,
   type MemoryFileInspectorDrawerProps,
   type MemoryInspectorDrawerProps,
@@ -34,7 +32,6 @@ export {
 export { MemoryBrowserTab, type MemoryBrowserTabProps } from './components/MemoryBrowserTab.js'
 export {
   SharedMaintenanceView,
-  SharedFactsView,
   type SharedMaintenanceViewProps,
 } from './components/SharedMaintenanceView.js'
 export {

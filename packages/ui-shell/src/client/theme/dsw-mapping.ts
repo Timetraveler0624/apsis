@@ -1,7 +1,7 @@
 /**
  * Complete `--dsw-*` -> `--apsis-*` semantic token mapping table for Apsis Phase 4 Batch 0.
  *
- * Rules (per `collab/23_phase4_batch0_brief_clair.md` §3 & §7 C):
+ * Rules (per Apsis design token mapping specification):
  * - Applied through `ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())`
  *   with identical Apsis dark values in both `light` and `dark` slots, leaving native
  *   `preference`, `themes`, `AppearanceRow`, and persisted Host settings untouched.
@@ -37,7 +37,7 @@ const UI_FONT_SPECS: readonly UiFontSpec[] = [
   { suffix: 'xs-strong-13', weight: 'var(--apsis-weight-medium)', size: 'var(--apsis-type-sm)' },
   { suffix: 'xxs-12', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-xs)' },
   { suffix: 'xxs-strong-12', weight: 'var(--apsis-weight-medium)', size: 'var(--apsis-type-xs)' },
-  // Clair §7 C #2: `--dsw-font-xxxs-11` merges into 12px (`--apsis-type-xs`); never render < 12px.
+  // Typography floor: `--dsw-font-xxxs-11` merges into 12px (`--apsis-type-xs`); never render < 12px.
   { suffix: 'xxxs-11', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-xs)' },
   { suffix: 'xxxs-strong-11', weight: 'var(--apsis-weight-medium)', size: 'var(--apsis-type-xs)' },
 ] as const
@@ -123,7 +123,7 @@ export const DSW_TOKEN_MAPPINGS: Readonly<Record<string, string>> = Object.freez
   '--dsw-alias-settings-card-fill': 'var(--apsis-surface-2)',
   '--dsw-alias-settings-card-stroke': 'var(--apsis-line-3)',
 
-  // Unblurred floating surfaces -> solid `--apsis-surface-2` (Clair §7 C #2).
+  // Unblurred floating surfaces -> solid `--apsis-surface-2`.
   '--dsw-alias-hovercard-bg': 'var(--apsis-surface-2)',
   '--dsw-alias-toast-bg': 'var(--apsis-surface-2)',
   '--dsw-alias-tooltip-bg': 'var(--apsis-surface-2)',
@@ -149,7 +149,7 @@ export const DSW_TOKEN_MAPPINGS: Readonly<Record<string, string>> = Object.freez
   '--dsw-specific-guide-hero': 'var(--apsis-text-muted)',
   '--dsw-specific-sidebar-right-flash': 'var(--apsis-link)',
 
-  // Darwin-only macOS vibrancy sidebar tokens -> transparent (Clair §7 C #2; prevents double-tint over `.glass`).
+  // Darwin-only macOS vibrancy sidebar tokens -> transparent (prevents double-tint over `.glass`).
   '--dsw-specific-sidebar-glass-collapsed-fill': 'transparent',
   '--dsw-specific-sidebar-glass-collapsed-hover': 'transparent',
   '--dsw-specific-sidebar-glass-fill': 'transparent',
@@ -216,7 +216,7 @@ export const DSW_TOKEN_MAPPINGS: Readonly<Record<string, string>> = Object.freez
   '--dsw-alias-brand-primary-new-colorprimary-new-color': 'var(--apsis-link)',
   '--dsw-alias-brand-text': 'var(--apsis-on-warm)',
   '--dsw-alias-button-primary-fill': 'var(--apsis-warm)',
-  // 待样张 (Clair §7 C #2): champagne primary button hover mix to verify in screenshots.
+  // Champagne primary button hover mix.
   '--dsw-alias-button-primary-hover': 'color-mix(in srgb, var(--apsis-warm) 88%, var(--apsis-text))',
   '--dsw-alias-button-primary-dimmed': 'var(--apsis-surface-3)',
   '--dsw-alias-button-contrast-fill': 'var(--apsis-text)',

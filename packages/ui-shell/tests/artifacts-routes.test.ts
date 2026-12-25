@@ -217,6 +217,102 @@ describe('Step 5C offline artifact runtimes & /apsis-artifact-runtimes route', (
     expect(out.code).not.toContain(': { title: string }')
   })
 
+  it('[B-P0-01] keeps mermaid.min.js ELK-free, bundles verbatim LICENSE/NOTICE texts for every inlined package, and fails closed when a package lacks license text', async () => {
+    const scriptMod = (await import('../scripts/prepare-artifact-runtimes.mjs')) as {
+      assertNoForbiddenElkRuntime: (filePath: string) => void
+      collectPackageLicenseDocuments: (pkg: {
+        name: string
+        version: string
+        license: string
+        rootDir: string
+        author?: string
+        fontCopyright?: string
+        bundles?: string[]
+      }) => { documents: Array<{ kind: string; content: string }>; copyrightSummary: string }
+    }
+
+    const mermaidFile = join(libRuntimesDir, 'mermaid.min.js')
+    expect(() => scriptMod.assertNoForbiddenElkRuntime(mermaidFile)).not.toThrow()
+    const mermaidCode = readFileSync(mermaidFile, 'utf8')
+    expect(mermaidCode).not.toMatch(/org\.eclipse\.elk|elk-worker|elk\.bundled/i)
+
+    const compiledLicensesPath = join(pkgDir, 'LICENSES', 'BUNDLED_THIRD_PARTY_LICENSES.txt')
+    const pkgNoticesPath = join(pkgDir, 'THIRD_PARTY_NOTICES.md')
+    const repoNoticesPath = resolve(pkgDir, '..', '..', 'THIRD_PARTY_NOTICES.md')
+    expect(existsSync(compiledLicensesPath)).toBe(true)
+    expect(existsSync(pkgNoticesPath)).toBe(true)
+    expect(existsSync(repoNoticesPath)).toBe(true)
+
+    const compiledText = readFileSync(compiledLicensesPath, 'utf8')
+    const pkgNoticesText = readFileSync(pkgNoticesPath, 'utf8')
+    const repoNoticesText = readFileSync(repoNoticesPath, 'utf8')
+
+    // Every inlined third-party dependency (Mermaid sub-deps, ReactDOM scheduler, Sucrase deps,
+    // client libs, and fonts) MUST carry full verbatim license/attribution text in LICENSES/.
+    const requiredMarkers: ReadonlyArray<readonly [string, string]> = [
+      ['dayjs@', 'iamkun'],
+      ['katex@', 'Khan Academy'],
+      ['cytoscape@', 'The Cytoscape Consortium'],
+      ['d3-delaunay@', 'Observable, Inc.'],
+      ['dagre-d3-es@', 'Chris Pettitt'],
+      ['es-toolkit@', 'Viva Republica'],
+      ['scheduler@', 'Meta Platforms'],
+      ['ts-interface-checker@', 'Apache License'],
+      ['lines-and-columns@', 'Brian Donovan'],
+      ['@jridgewell/trace-mapping@', 'Justin Ridgewell'],
+      ['lucide-react@', 'Cole Bemis'],
+      ['metal-fx@', 'Paper Design, Inc.'],
+      ['cn-fontsource-lxgw-wen-kai-screen@', 'LXGW'],
+    ]
+    for (const [pkgPrefix, holder] of requiredMarkers) {
+      expect(compiledText, `Missing package ${pkgPrefix} in BUNDLED_THIRD_PARTY_LICENSES.txt`).toContain(pkgPrefix)
+      expect(compiledText, `Missing copyright holder "${holder}" in BUNDLED_THIRD_PARTY_LICENSES.txt`).toContain(holder)
+    }
+
+    expect(pkgNoticesText).toContain('BUNDLED_THIRD_PARTY_LICENSES.txt')
+    expect(pkgNoticesText).toContain('iamkun')
+    expect(pkgNoticesText).toContain('Khan Academy')
+    expect(pkgNoticesText).toContain('The Cytoscape Consortium')
+    expect(pkgNoticesText).toContain('scheduler')
+    expect(pkgNoticesText).toContain('ts-interface-checker')
+    expect(repoNoticesText).toContain('BUNDLED_THIRD_PARTY_LICENSES.txt')
+    expect(repoNoticesText).toContain('ts-interface-checker')
+    expect(repoNoticesText).toContain('iamkun')
+    expect(repoNoticesText).toContain('Khan Academy')
+    expect(repoNoticesText).toContain('The Cytoscape Consortium')
+
+    // Fail-closed build gate: a bundled package without any LICENSE/LICENCE/COPYING file MUST throw
+    const missingLicDir = mkdtempSync(join(tmpdir(), 'apsis-missing-license-pkg-'))
+    try {
+      writeFileSync(
+        join(missingLicDir, 'package.json'),
+        JSON.stringify({ name: 'unlicensed-dep', version: '1.0.0', license: 'MIT' }),
+        'utf8',
+      )
+      expect(() =>
+        scriptMod.collectPackageLicenseDocuments({
+          name: 'unlicensed-dep',
+          version: '1.0.0',
+          license: 'MIT',
+          rootDir: missingLicDir,
+        }),
+      ).toThrow(/Missing LICENSE\/LICENCE\/COPYING text/i)
+
+      // Empty LICENSE file MUST also fail closed
+      writeFileSync(join(missingLicDir, 'LICENSE'), '   \n', 'utf8')
+      expect(() =>
+        scriptMod.collectPackageLicenseDocuments({
+          name: 'unlicensed-dep',
+          version: '1.0.0',
+          license: 'MIT',
+          rootDir: missingLicDir,
+        }),
+      ).toThrow(/Empty license file/i)
+    } finally {
+      rmSync(missingLicDir, { recursive: true, force: true })
+    }
+  })
+
   it('serves all allowlisted runtimes with must-revalidate Cache-Control, SHA-256 ETag, 304, and HEAD', async () => {
     const manifestSha = 'a'.repeat(64)
     writeFileSync(

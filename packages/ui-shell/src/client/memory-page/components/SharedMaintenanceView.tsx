@@ -117,9 +117,19 @@ export function SharedMaintenanceView({
   } | null>(null)
   const [forgetBusyId, setForgetBusyId] = useState<string | null>(null)
 
+  const mountedRef = useRef(true)
   const factsReqRef = useRef(0)
   const searchReqRef = useRef(0)
   const loadedLimitRef = useRef(SHARED_PAGE_LIMIT)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      factsReqRef.current += 1
+      searchReqRef.current += 1
+    }
+  }, [])
 
   const loadFacts = useCallback(
     async (opts?: { readonly append?: boolean; readonly keepCount?: boolean }) => {
@@ -148,7 +158,7 @@ export function SharedMaintenanceView({
           offset,
           limit,
         })
-        if (reqId !== factsReqRef.current) return
+        if (reqId !== factsReqRef.current || !mountedRef.current) return
         setFacts(prev => {
           if (!append) {
             loadedLimitRef.current = Math.max(SHARED_PAGE_LIMIT, res.items.length)
@@ -162,10 +172,10 @@ export function SharedMaintenanceView({
         setFactsTotal(res.total)
         setFactsHasMore(res.hasMore)
       } catch (err) {
-        if (reqId !== factsReqRef.current) return
+        if (reqId !== factsReqRef.current || !mountedRef.current) return
         setFactsError(formatErrorMessage(err))
       } finally {
-        if (reqId === factsReqRef.current) {
+        if (reqId === factsReqRef.current && mountedRef.current) {
           setFactsLoading(false)
           setFactsLoadingMore(false)
         }
@@ -189,13 +199,13 @@ export function SharedMaintenanceView({
           limit: 50,
           bypassGreetingShortCircuit: true,
         })
-        if (reqId !== searchReqRef.current) return
+        if (reqId !== searchReqRef.current || !mountedRef.current) return
         setSearchHits(res.hits.filter(hit => hit.scope === 'shared' || hit.category === 'shared_facts'))
       } catch (err) {
-        if (reqId !== searchReqRef.current) return
+        if (reqId !== searchReqRef.current || !mountedRef.current) return
         setSearchError(formatErrorMessage(err))
       } finally {
-        if (reqId === searchReqRef.current) {
+        if (reqId === searchReqRef.current && mountedRef.current) {
           setSearchLoading(false)
         }
       }
@@ -279,6 +289,7 @@ export function SharedMaintenanceView({
         text: trimmed,
         category: 'shared_facts',
       })
+      if (!mountedRef.current) return
       if (!res.saved) {
         if (res.rejectedReason === 'blocked_by_tombstone') {
           setAlertNotice({ tone: 'warn', message: t('memoryPage.memories.addBlockedByTombstone') })
@@ -301,9 +312,12 @@ export function SharedMaintenanceView({
       setAddOpen(false)
       triggerRefreshActiveView()
     } catch (err) {
+      if (!mountedRef.current) return
       setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
     } finally {
-      setAddBusy(false)
+      if (mountedRef.current) {
+        setAddBusy(false)
+      }
     }
   }
 
@@ -341,6 +355,7 @@ export function SharedMaintenanceView({
         ...(editingItem.fileSha256 ? { expectedFileSha256: editingItem.fileSha256 } : {}),
         pinned: editingItem.pinned,
       })
+      if (!mountedRef.current) return
       if (res.derivedRefreshDegraded) {
         setAlertNotice({
           tone: 'warn',
@@ -360,13 +375,16 @@ export function SharedMaintenanceView({
       cancelEdit()
       triggerRefreshActiveView()
     } catch (err) {
+      if (!mountedRef.current) return
       if (isMemoryCasConflictError(err)) {
         setEditCasConflict(true)
       } else {
         setEditError(formatErrorMessage(err))
       }
     } finally {
-      setEditBusy(false)
+      if (mountedRef.current) {
+        setEditBusy(false)
+      }
     }
   }
 
@@ -382,7 +400,7 @@ export function SharedMaintenanceView({
         offset: 0,
         limit: Math.max(SHARED_PAGE_LIMIT, loadedLimitRef.current),
       })
-      if (reqId !== factsReqRef.current) return
+      if (reqId !== factsReqRef.current || !mountedRef.current) return
       setFacts(res.items)
       setFactsTotal(res.total)
       setFactsHasMore(res.hasMore)
@@ -396,10 +414,10 @@ export function SharedMaintenanceView({
         }
       }
     } catch (err) {
-      if (reqId !== factsReqRef.current) return
+      if (reqId !== factsReqRef.current || !mountedRef.current) return
       setFactsError(formatErrorMessage(err))
     } finally {
-      if (reqId === factsReqRef.current) {
+      if (reqId === factsReqRef.current && mountedRef.current) {
         setFactsLoading(false)
       }
     }
@@ -419,6 +437,7 @@ export function SharedMaintenanceView({
         scope: 'shared',
         expectedText: target.expectedText,
       })
+      if (!mountedRef.current) return
       if (!res.found) {
         setAlertNotice({ tone: 'warn', message: t('memoryPage.shared.forgetNotFound') })
         triggerRefreshActiveView()
@@ -437,9 +456,12 @@ export function SharedMaintenanceView({
       transientNotice.notify(t('memoryPage.memories.forgottenMovedNotice'), 'info')
       triggerRefreshActiveView()
     } catch (err) {
+      if (!mountedRef.current) return
       setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
     } finally {
-      setForgetBusyId(prev => (prev === target.itemId ? null : prev))
+      if (mountedRef.current) {
+        setForgetBusyId(prev => (prev === target.itemId ? null : prev))
+      }
     }
   }
 
@@ -805,5 +827,3 @@ export function SharedMaintenanceView({
     </div>
   )
 }
-
-export const SharedFactsView = SharedMaintenanceView

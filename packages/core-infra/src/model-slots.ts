@@ -78,7 +78,38 @@ function normalizeRoute(raw: ModelRouteConfig | null | undefined): ModelRouteCon
 }
 
 export class AuxiliaryModelGateway {
+  private disposed = false
+  private readonly inFlight = new Set<Promise<unknown>>()
+
   constructor(private readonly deps: AuxiliaryModelResolverDeps) {}
+
+  get isDisposed(): boolean {
+    return this.disposed
+  }
+
+  get inFlightCount(): number {
+    return this.inFlight.size
+  }
+
+  async dispose(options: { readonly drainTimeoutMs?: number } = {}): Promise<void> {
+    this.disposed = true
+    if (this.inFlight.size === 0) return
+    const pending = Promise.allSettled([...this.inFlight])
+    const timeoutMs = Math.max(0, options.drainTimeoutMs ?? 50)
+    if (timeoutMs === 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        pending,
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
 
   resolveSlot(target: AuxiliaryModelTarget): ResolvedModelRoute | null {
     if (typeof target !== 'string') {
@@ -110,6 +141,21 @@ export class AuxiliaryModelGateway {
   }
 
   async invoke(input: AuxiliaryModelPromptInput): Promise<AuxiliaryModelCallResult> {
+    if (this.disposed) {
+      throw new Error(
+        '[apsis-core-infra] Auxiliary model gateway has been disposed; refusing new model invocation.',
+      )
+    }
+    const callPromise = this.invokeInternal(input)
+    this.inFlight.add(callPromise)
+    try {
+      return await callPromise
+    } finally {
+      this.inFlight.delete(callPromise)
+    }
+  }
+
+  private async invokeInternal(input: AuxiliaryModelPromptInput): Promise<AuxiliaryModelCallResult> {
     const slotTag: AuxiliaryModelSlotId | 'custom' = typeof input.slot === 'string' ? input.slot : 'custom'
     const route = this.resolveSlot(input.slot)
     if (!route) {
@@ -129,17 +175,21 @@ export class AuxiliaryModelGateway {
       if (budgetClass === 'background') {
         const budget = this.deps.getDailyTokenBudget?.() ?? 0
         if (Number.isFinite(budget) && budget > 0) {
-          const usedToday = this.deps.ledger.getTodayBackgroundTokens()
-          if (usedToday >= budget) {
-            throw new DailyBackgroundBudgetExceededError(usedToday, budget, 'background')
+          if (this.deps.ledger.isDailyBackgroundBudgetExceeded(budget)) {
+            const usedToday = this.deps.ledger.getTodayBackgroundTokens()
+            throw new DailyBackgroundBudgetExceededError(usedToday, budget, 'background', {
+              budgetUnknown: this.deps.ledger.isBudgetUnknown(),
+            })
           }
         }
       } else {
         const fgBudget = this.deps.getDailyForegroundTokenBudget?.() ?? 0
         if (Number.isFinite(fgBudget) && fgBudget > 0) {
-          const usedFgToday = this.deps.ledger.getTodayForegroundTokens()
-          if (usedFgToday >= fgBudget) {
-            throw new DailyBackgroundBudgetExceededError(usedFgToday, fgBudget, 'foreground')
+          if (this.deps.ledger.isDailyForegroundBudgetExceeded(fgBudget)) {
+            const usedFgToday = this.deps.ledger.getTodayForegroundTokens()
+            throw new DailyBackgroundBudgetExceededError(usedFgToday, fgBudget, 'foreground', {
+              budgetUnknown: this.deps.ledger.isBudgetUnknown(),
+            })
           }
         }
       }

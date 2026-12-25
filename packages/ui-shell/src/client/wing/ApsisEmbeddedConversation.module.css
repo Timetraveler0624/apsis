@@ -73,7 +73,7 @@
       padding-bottom: var(--apsis-space-2);
     }
 
-    .root :global([data-slot='conversation.input.footer']) {
+    .root :global([data-composer-card] > div:has(> div > button[aria-haspopup='listbox'])) {
       flex-wrap: wrap;
       row-gap: var(--apsis-space-1);
       column-gap: var(--apsis-space-2);

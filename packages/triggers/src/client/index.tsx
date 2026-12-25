@@ -32,6 +32,15 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 interface OptionalCoreInfraStreamClient {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
   refresh(topic?: string): Promise<void>
+  /** Optional host/bridge instance identifier exposed by core-infra (`C05`). */
+  getInstanceId?(): string | null | undefined
+  readonly instanceId?: string | null
+  /** Optional topic availability status exposed by core-infra (`C07`). */
+  getTopicStatus?(topic: string): string
+  /** Optional instance rollover subscription exposed by core-infra (`C05`). */
+  subscribeInstanceChange?(listener: (nextInstanceId: string) => void): () => void
+  /** Optional per-topic reset subscription exposed by core-infra (`C05`/`C07`). */
+  subscribeTopicReset?(topic: string, listener: () => void): () => void
 }
 
 export interface ApsisTriggersClientService {
@@ -74,7 +83,45 @@ export function apply(ctx: Context): void {
   const store = createSnapshotStore<TriggersSnapshotPayload | null>(null)
   let activeInfraClient: OptionalCoreInfraStreamClient | undefined
   let detachImmediate: (() => void) | undefined
+  let sourceGeneration = 0
+  let directFetchGeneration = 0
+  let directFetchController: AbortController | undefined
   let lastAcceptedRevision = -1
+  let lastAcceptedProducerInstanceId: string | undefined
+  let lastBridgeInstanceId: string | undefined
+  const retiredInstanceIds = new Set<string>()
+
+  const MAX_RETIRED_INSTANCE_IDS = 32
+
+  const retireInstanceId = (id: string | undefined): void => {
+    if (!id) return
+    retiredInstanceIds.add(id)
+    if (retiredInstanceIds.size > MAX_RETIRED_INSTANCE_IDS) {
+      const oldest = retiredInstanceIds.values().next().value
+      if (oldest !== undefined) retiredInstanceIds.delete(oldest)
+    }
+  }
+
+  const readBridgeInstanceId = (client: OptionalCoreInfraStreamClient | undefined): string | undefined => {
+    if (!client) return undefined
+    try {
+      const raw = typeof client.getInstanceId === 'function' ? client.getInstanceId() : client.instanceId
+      return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const cancelInFlightDirectFetch = (): void => {
+    if (directFetchController) {
+      try {
+        directFetchController.abort()
+      } catch {
+        // Ignore abort errors
+      }
+      directFetchController = undefined
+    }
+  }
 
   const adoptSnapshot = (
     next: TriggersSnapshotPayload | null,
@@ -85,11 +132,50 @@ export function apply(ctx: Context): void {
       // Upstream reset/reconnect clears the monotonic baseline without clobbering UI with null
       if (options?.allowReset) {
         lastAcceptedRevision = -1
+        lastAcceptedProducerInstanceId = undefined
       }
       return
     }
+
+    const incomingProducerId =
+      typeof next.instanceId === 'string' && next.instanceId.trim() ? next.instanceId.trim() : undefined
+    const currentBridgeId = readBridgeInstanceId(activeInfraClient)
+
+    // Reject late frames from an already-retired host/service instance (`C05`)
+    if (incomingProducerId && retiredInstanceIds.has(incomingProducerId)) {
+      return
+    }
+
+    let instanceRolledOver = false
+    if (incomingProducerId) {
+      if (
+        lastAcceptedProducerInstanceId !== undefined &&
+        incomingProducerId !== lastAcceptedProducerInstanceId
+      ) {
+        retireInstanceId(lastAcceptedProducerInstanceId)
+        lastAcceptedRevision = -1
+        instanceRolledOver = true
+      }
+      lastAcceptedProducerInstanceId = incomingProducerId
+    }
+
+    if (currentBridgeId) {
+      if (lastBridgeInstanceId !== undefined && currentBridgeId !== lastBridgeInstanceId) {
+        retireInstanceId(lastBridgeInstanceId)
+        lastAcceptedRevision = -1
+        instanceRolledOver = true
+      }
+      lastBridgeInstanceId = currentBridgeId
+    }
+
     const nextRev = typeof next.revision === 'number' && Number.isFinite(next.revision) ? next.revision : -1
-    if (nextRev >= 0 && lastAcceptedRevision >= 0 && nextRev < lastAcceptedRevision) {
+    if (
+      !options?.allowReset &&
+      !instanceRolledOver &&
+      nextRev >= 0 &&
+      lastAcceptedRevision >= 0 &&
+      nextRev < lastAcceptedRevision
+    ) {
       return
     }
     if (nextRev >= 0) {
@@ -99,21 +185,74 @@ export function apply(ctx: Context): void {
   }
 
   const bindInfraStream = (infraClient: OptionalCoreInfraStreamClient): (() => void) => {
+    const previousInfraClient = activeInfraClient
+    const previousBridgeId = lastBridgeInstanceId
     activeInfraClient = infraClient
-    // Rebinding to a new stream connection resets the revision baseline
-    lastAcceptedRevision = -1
+
+    // Switching from standalone direct fetch to shared SSE (or rebinding infra) invalidates
+    // any in-flight direct fetch so a late old response can never overwrite shared state (`C03`).
+    sourceGeneration += 1
+    cancelInFlightDirectFetch()
+
+    const nextBridgeId = readBridgeInstanceId(infraClient)
+    const rebindingDifferentBridge =
+      (previousInfraClient !== undefined && previousInfraClient !== infraClient) ||
+      (previousBridgeId !== undefined && nextBridgeId !== undefined && previousBridgeId !== nextBridgeId)
+    if (rebindingDifferentBridge) {
+      retireInstanceId(previousBridgeId)
+      lastAcceptedRevision = -1
+      lastAcceptedProducerInstanceId = undefined
+    }
+    if (nextBridgeId !== undefined) {
+      lastBridgeInstanceId = nextBridgeId
+    }
+
     const upstream = infraClient.topicStore<TriggersSnapshotPayload>('triggers', SNAPSHOT_ENDPOINT)
     const cur = upstream.getSnapshot()
-    if (cur !== null) adoptSnapshot(cur, { allowReset: true })
-    return upstream.subscribe(() => {
-      if (disposed) return
+    if (cur !== null) {
+      adoptSnapshot(cur, rebindingDifferentBridge ? { allowReset: true } : undefined)
+    }
+
+    const unsubInstance = infraClient.subscribeInstanceChange?.(nextId => {
+      if (disposed || activeInfraClient !== infraClient) return
+      const clean = typeof nextId === 'string' && nextId.trim() ? nextId.trim() : undefined
+      if (clean && lastBridgeInstanceId && clean !== lastBridgeInstanceId) {
+        retireInstanceId(lastBridgeInstanceId)
+      }
+      if (clean) lastBridgeInstanceId = clean
+      lastAcceptedRevision = -1
+      lastAcceptedProducerInstanceId = undefined
+    })
+
+    const unsubTopicReset = infraClient.subscribeTopicReset?.('triggers', () => {
+      if (disposed || activeInfraClient !== infraClient) return
+      lastAcceptedRevision = -1
+      lastAcceptedProducerInstanceId = undefined
+      if (infraClient.getTopicStatus?.('triggers') === 'unavailable') {
+        store.set(null)
+      }
+    })
+
+    const unsubUpstream = upstream.subscribe(() => {
+      if (disposed || activeInfraClient !== infraClient) return
       const latest = upstream.getSnapshot()
       if (latest === null) {
+        // Explicit upstream reset (e.g. host restart / handshake rollover / topic removal) clears watermark (`C05`/`C07`)
         lastAcceptedRevision = -1
+        lastAcceptedProducerInstanceId = undefined
+        if (infraClient.getTopicStatus?.('triggers') === 'unavailable') {
+          store.set(null)
+        }
         return
       }
       adoptSnapshot(latest)
     })
+
+    return () => {
+      unsubUpstream()
+      unsubTopicReset?.()
+      unsubInstance?.()
+    }
   }
 
   const existingInfra = (
@@ -140,6 +279,7 @@ export function apply(ctx: Context): void {
         unsub()
         if (activeInfraClient === injected) {
           activeInfraClient = undefined
+          sourceGeneration += 1
         }
       }
     })
@@ -147,20 +287,45 @@ export function apply(ctx: Context): void {
 
   const refresh = async (): Promise<void> => {
     if (activeInfraClient) {
-      lastAcceptedRevision = -1
       await activeInfraClient.refresh('triggers')
       return
     }
+    const mySourceGen = sourceGeneration
+    const myFetchGen = ++directFetchGeneration
+    cancelInFlightDirectFetch()
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    directFetchController = controller
     try {
-      const res = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
-      if (!res.ok || disposed) return
-      const data = (await res.json().catch(() => null)) as TriggersSnapshotPayload | null
-      if (!disposed && data) {
-        lastAcceptedRevision = -1
-        adoptSnapshot(data, { allowReset: true })
+      const res = await fetch(SNAPSHOT_ENDPOINT, {
+        credentials: 'same-origin',
+        ...(controller ? { signal: controller.signal } : {}),
+      })
+      if (
+        !res.ok ||
+        disposed ||
+        activeInfraClient !== undefined ||
+        mySourceGen !== sourceGeneration ||
+        myFetchGen !== directFetchGeneration
+      ) {
+        return
       }
+      const data = (await res.json().catch(() => null)) as TriggersSnapshotPayload | null
+      if (
+        disposed ||
+        !data ||
+        activeInfraClient !== undefined ||
+        mySourceGen !== sourceGeneration ||
+        myFetchGen !== directFetchGeneration
+      ) {
+        return
+      }
+      adoptSnapshot(data)
     } catch {
-      // Ignore offline fetch failure
+      // Ignore offline / aborted fetch failure
+    } finally {
+      if (directFetchController === controller) {
+        directFetchController = undefined
+      }
     }
   }
 
@@ -231,6 +396,7 @@ export function apply(ctx: Context): void {
 
   ctx.effect(() => () => {
     disposed = true
+    cancelInFlightDirectFetch()
     detachImmediate?.()
     detachImmediate = undefined
   }, 'apsis-triggers: client teardown')

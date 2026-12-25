@@ -27,39 +27,30 @@ import {
   aggregateContextMedia,
   aggregateContextMediaWithMeta,
   aggregateRecalledMemories,
-  aggregateSubagentsAndTasks,
   buildChangesSummaryUrl,
   buildSessionFileAddress,
-  buildVisibleWingSections,
-  buildWingConversationData,
   computeMemoryRefreshKey,
   createRightWingController,
-  DEFAULT_WING_EXPANDED_SECTIONS,
   DSH_SIDEBAR_RIGHT_STORAGE_PREFIX,
-  EMPTY_WING_CONVERSATION_DATA,
   extractChangedFilesFromDeliverables,
   extractWorkspaceChangesAnnouncements,
   formatByteSize,
   formatWingArtifactBadge,
-  getSessionWingExpandedSections,
   isTransientTempFilePath,
   normalizeChangedFiles,
   normalizeSavedMemoryItems,
   parseHostChangesSummary,
   parseOpeningHandoffEntry,
   registerRightWing,
-  resetSessionWingExpansionForTest,
   resolveHandoffAnchor,
   sanitizeOpeningCoreMarkdown,
-  saveSessionWingExpandedSections,
   selectHostSession,
   splitFilePath,
-  toggleWingSectionExpanded,
   type RegisterRightWingOptions,
   type RightWingSlotRegisterOptions,
   type RightWingContextLike,
   type SidebarRightOpenTabEntryLike,
-  type WingConversationData,
+  type WingMemorySectionData,
   type WingSessionEventLike,
 } from '../src/client/wing/index.js'
 
@@ -494,14 +485,13 @@ async function withReactDom<T>(
 
 afterEach(() => {
   clearForgottenMemoryStoreForTest()
-  resetSessionWingExpansionForTest()
 })
 
 // ---------------------------------------------------------------------------
-// 1. Wing Data Aggregation & Zero-Empty-Section Filtering (`wing-model.ts`)
+// 1. Wing Data Aggregation (`wing-model.ts`)
 // ---------------------------------------------------------------------------
 
-describe('wing-model: data aggregators, zero-empty filter & per-session state', () => {
+describe('wing-model: data aggregators', () => {
   it('deduplicates recalled memories across events using parseMemoryRecallSource + extractRecallPreviewsFromContent', () => {
     const events: WingSessionEventLike[] = [
       {
@@ -702,28 +692,6 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
       },
     }
 
-    const subagents = aggregateSubagentsAndTasks({
-      sessionId: 's_parent',
-      sessions: [
-        { id: 's_child1', parentId: 'parent', origin: 'subagent', title: 'Audit tokens', running: true },
-        { id: 's_child2', parentId: 's_parent', origin: 'subagent', title: 'Run tests', status: 'error' },
-        { id: 's_other', parentId: 'unrelated', origin: 'subagent', title: 'Ignore me', running: true },
-      ],
-      coreInfraSnapshot: coreInfra,
-      memorySnapshot: memorySnap,
-      agentId: 'alpha',
-    })
-
-    expect(subagents.map(s => `${s.kind}:${s.status}`)).toEqual([
-      'subagent:running',
-      'subagent:error',
-      'dreaming:running',
-      'background_task:running',
-      'background_task:queued',
-    ])
-    const dreamingItem = subagents.find(s => s.kind === 'dreaming')
-    expect(dreamingItem && dreamingItem.kind === 'dreaming' ? dreamingItem.done : null).toBe(2)
-
     const mediaEvents: WingSessionEventLike[] = [
       {
         kind: 'user',
@@ -750,7 +718,8 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
     expect(media[1]?.mediaKind).toBe('code')
     expect(formatByteSize(24_576)).toBe('24 KB')
 
-    const skills = aggregateActiveSkills({
+    const skillsChat = aggregateActiveSkills({
+      modeKind: 'chat',
       profile: {
         agentId: 'alpha',
         displayName: 'Alpha',
@@ -762,7 +731,25 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
       sessionSkills: ['tdd-runner', 'blocked-skill'],
       events: [{ kind: 'user', skillNames: ['token-audit'] }],
     })
-    expect(skills.map(s => s.name)).toEqual(['tdd-runner', 'token-audit', 'design-review'])
+    expect(skillsChat.map(s => [s.name, s.source])).toEqual([
+      ['token-audit', 'invoked'],
+      ['tdd-runner', 'available'],
+      ['design-review', 'profile'],
+    ])
+
+    // U05: Task mode must NOT inherit `chatAllowedSkills` from profile config
+    const skillsTask = aggregateActiveSkills({
+      modeKind: 'task',
+      profile: {
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        skillFilter: {
+          chatAllowedSkills: ['design-review'],
+        },
+      },
+      sessionSkills: ['tdd-runner'],
+    })
+    expect(skillsTask.map(s => s.name)).toEqual(['tdd-runner'])
 
     // Live-store handoff anchor takes priority
     const agentsLive: ApsisAgentProfileSnapshotLike = {
@@ -814,88 +801,6 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
       createdAt: '2026-12-01T00:00:00Z',
       source: 'event-fallback',
     })
-  })
-
-  it('enforces zero-empty-section filtering and default expansion policy (all collapsed by default, artifacts separated from files)', () => {
-    expect(buildVisibleWingSections(EMPTY_WING_CONVERSATION_DATA)).toEqual([])
-    expect(DEFAULT_WING_EXPANDED_SECTIONS).toEqual({
-      memory: false,
-      artifacts: false,
-      files: false,
-      subagents: false,
-      media: false,
-      skills: false,
-    })
-
-    const partial: WingConversationData = {
-      ...EMPTY_WING_CONVERSATION_DATA,
-      memory: {
-        recalled: [
-          {
-            itemId: 'm1',
-            text: 'Recalled note',
-            sourceKind: 'session',
-            category: 'facts_and_prefs',
-            recallCount: 1,
-          },
-        ],
-        saved: [],
-      },
-      artifacts: [{ id: 'art_1', kind: 'mermaid', title: 'Architecture Flow' }],
-      files: [
-        {
-          path: 'src/index.ts',
-          basename: 'index.ts',
-          added: 10,
-          deleted: 2,
-          status: 'modified',
-        },
-      ],
-      skills: {
-        skills: [],
-        handoff: { fromSessionId: 's_prev', source: 'live-store' },
-      },
-    }
-
-    const visible = buildVisibleWingSections(partial)
-    expect(visible.map(s => [s.id, s.count, s.showCountBadge, s.defaultExpanded])).toEqual([
-      ['memory', 1, true, false],
-      ['artifacts', 1, true, false],
-      ['files', 1, true, false],
-      ['skills', 1, true, false],
-    ])
-
-    // Incognito / disabled / group notice keeps memory section visible WITHOUT misleading numeric "1" badge
-    const incognitoSections = buildVisibleWingSections({
-      ...EMPTY_WING_CONVERSATION_DATA,
-      memory: {
-        recalled: [],
-        saved: [],
-        opening: {
-          sessionId: 's_incog',
-          agentId: 'default',
-          status: 'incognito',
-          mode: 'incognito',
-          sharePublicFacts: false,
-          coreMarkdown: '',
-          coreLineCount: 0,
-          sharedFacts: [],
-          handoffEntries: [],
-          soloAwaySummary: null,
-        },
-      },
-    })
-    expect(incognitoSections).toHaveLength(1)
-    expect(incognitoSections[0]).toMatchObject({ id: 'memory', count: 0, showCountBadge: false })
-
-    // Per-session remembered expansion state
-    const initial = getSessionWingExpandedSections('s_1')
-    expect(initial.memory).toBe(false)
-    expect(initial.files).toBe(false)
-    const toggled = toggleWingSectionExpanded(initial, 'files')
-    saveSessionWingExpandedSections('s_1', toggled)
-    expect(getSessionWingExpandedSections('s_1').files).toBe(true)
-    expect(getSessionWingExpandedSections('s_2').files).toBe(false)
   })
 })
 
@@ -1733,8 +1638,7 @@ describe('Native session panel', () => {
         ['m_rec_1', 'Shared fact text'],
         ['m_rec_2', 'Private preference text'],
       ])
-      const wingData = {
-        ...EMPTY_WING_CONVERSATION_DATA,
+      const wingData: { readonly memory: WingMemorySectionData } = {
         memory: {
           recalled: [
             {
@@ -1935,8 +1839,7 @@ describe('Native session panel', () => {
 
   it('M5: renders Manage memory in the section body and compact single-line meta with short confirm labels', () => {
     const tZh = createShellTranslator('zh')
-    const data: WingConversationData = {
-      ...EMPTY_WING_CONVERSATION_DATA,
+    const data: { readonly memory: WingMemorySectionData } = {
       memory: {
         recalled: [
           {
@@ -2024,53 +1927,7 @@ describe('Native session panel', () => {
     expect(mediaResult.items.map(i => i.name)).toEqual(['design-ref.png'])
     expect(mediaResult.collapsedToolScreenshotCount).toBe(3)
 
-    // 4. subagentCatalog resolves descriptive titles & agentTeam tasks appear alongside
-    const subItems = aggregateSubagentsAndTasks({
-      sessionId: 's_ux4c',
-      subagentCatalog: [
-        {
-          id: 's_child_1',
-          name: 'UX Reviewer',
-          mode: 'background',
-        },
-      ],
-      sessions: [
-        {
-          id: 's_child_1',
-          parentId: 's_ux4c',
-          origin: 'subagent',
-          running: false,
-        },
-      ],
-      teamTasks: [
-        {
-          id: 'task_1',
-          subject: 'Verify rightbar contrast',
-          status: 'in_progress',
-          ownerName: 'Liora',
-        },
-      ],
-    })
-    expect(subItems).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          kind: 'subagent',
-          sessionId: 's_child_1',
-          title: 'UX Reviewer',
-          mode: 'background',
-          status: 'done',
-        }),
-        expect.objectContaining({
-          kind: 'team_task',
-          id: 'team_task:task_1',
-          subject: 'Verify rightbar contrast',
-          ownerName: 'Liora',
-          status: 'in_progress',
-        }),
-      ]),
-    )
-
-    // 5. Opening static memory disclosure, artifacts list, and clean file rows without `+0`
+    // 4. Opening static memory disclosure, artifacts list, and clean file rows without `+0`
     const openArtifactSpy = vi.fn()
     await withReactDom(async ({ container, root }) => {
       act(() => {

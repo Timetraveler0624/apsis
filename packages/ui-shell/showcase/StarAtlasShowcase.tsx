@@ -434,8 +434,6 @@ export function StarAtlasShowcase(): ReactNode {
 
   const sessionEventsMapRef = useRef<Map<string, ReturnType<typeof makeShowcaseEvents>>>(new Map())
   const listenersBySessionRef = useRef<Map<string, Set<() => void>>>(new Map())
-  const selectedModelBySessionRef = useRef<Map<string, { provider: string; model: string }>>(new Map())
-  const modelListenersBySessionRef = useRef<Map<string, Set<() => void>>>(new Map())
 
   const mockCtx = useMemo(() => {
     const getOrCreateEvents = (sid: string) => {
@@ -445,9 +443,6 @@ export function StarAtlasShowcase(): ReactNode {
         sessionEventsMapRef.current.set(sid, evs)
       }
       return evs
-    }
-    const notify = (sid: string) => {
-      for (const fn of [...(listenersBySessionRef.current.get(sid) ?? [])]) fn()
     }
     const makeBinding = (sid: string) => ({
       session: {
@@ -475,31 +470,6 @@ export function StarAtlasShowcase(): ReactNode {
             return undefined
           },
         },
-        prompt: async (blocks: readonly { readonly text?: string }[]) => {
-          const text = blocks.map(b => b.text ?? '').join('\n').trim()
-          if (!text) return { ok: true }
-          const evs = getOrCreateEvents(sid)
-          const nextSeq = evs.length + 1
-          evs.push({
-            type: 'durable',
-            event: { seq: nextSeq, type: 'user/message', data: { content: text } },
-          })
-          evs.push({
-            type: 'durable',
-            event: {
-              seq: nextSeq + 1,
-              type: 'assistant/message',
-              data: {
-                message: {
-                  content: [{ type: 'text', text: `已收到：「${text}」——实时浮窗多会话通道工作正常。` }],
-                },
-              },
-            },
-          })
-          notify(sid)
-          return { ok: true }
-        },
-        cancel: async () => {},
       },
       eventSource: {
         getSnapshot: () => ({
@@ -529,54 +499,6 @@ export function StarAtlasShowcase(): ReactNode {
               sessionId: sid,
               binding: makeBinding(sid),
               release: () => {},
-            }),
-          }
-        }
-        if (name === 'modelDirectories') {
-          return {
-            directoryFor: (sid: string) => ({
-              store: {
-                getSnapshot: () => ({
-                  status: 'ready',
-                  current: selectedModelBySessionRef.current.get(sid) ?? {
-                    provider: 'gemini',
-                    model: 'gemini-3-pro',
-                  },
-                  groups: [
-                    {
-                      id: 'gemini',
-                      name: 'Gemini',
-                      models: [
-                        { id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
-                        { id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
-                      ],
-                    },
-                    {
-                      id: 'deepseek',
-                      name: 'DeepSeek',
-                      models: [
-                        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
-                        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
-                      ],
-                    },
-                  ],
-                }),
-                subscribe: (fn: () => void) => {
-                  let set = modelListenersBySessionRef.current.get(sid)
-                  if (!set) {
-                    set = new Set()
-                    modelListenersBySessionRef.current.set(sid, set)
-                  }
-                  set.add(fn)
-                  return () => set?.delete(fn)
-                },
-              },
-              load: async () => {},
-              select: async (sel: { provider: string; model: string }) => {
-                selectedModelBySessionRef.current.set(sid, sel)
-                for (const fn of [...(modelListenersBySessionRef.current.get(sid) ?? [])]) fn()
-                return { ok: true }
-              },
             }),
           }
         }

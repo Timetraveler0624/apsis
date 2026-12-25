@@ -1,5 +1,6 @@
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import { extractAtomicItems, parseAtomicDocument } from './parser/atomic-items.js'
+import { sanitizeSecrets } from './sanitizer.js'
 import type { HandoffSessionEntry } from './types.js'
 
 const HANDOFF_HEADING_RE = /^##\s+Session\s+`([^`]+)`(?:\s+·\s+(.*))?$/u
@@ -82,9 +83,15 @@ export function serializeHandoffDocument(doc: HandoffDocument): string {
   const lines: string[] = ['# Multi-Session Handoff']
 
   for (const entry of doc.entries) {
-    const cleanTitle = entry.title.replace(/\r?\n/g, ' ').trim() || 'Conversation'
-    const cleanSummary = entry.summary.replace(/\r?\n/g, ' ').trim()
-    const cleanCompacted = entry.compactedSummary?.replace(/\r?\n/g, ' ').trim()
+    const cleanTitle =
+      sanitizeSecrets(entry.title).sanitizedText.replace(/\r?\n/g, ' ').trim() || 'Conversation'
+    const cleanSummary = sanitizeSecrets(entry.summary).sanitizedText.replace(/\r?\n/g, ' ').trim()
+    const cleanCompacted = entry.compactedSummary
+      ? sanitizeSecrets(entry.compactedSummary).sanitizedText.replace(/\r?\n/g, ' ').trim()
+      : undefined
+    const cleanOpenThreads = entry.openThreads
+      ? sanitizeSecrets(entry.openThreads).sanitizedText.replace(/\r?\n/g, ' ').trim()
+      : undefined
     lines.push('')
     lines.push(`## Session \`${entry.sessionId}\` · ${cleanTitle}`)
     lines.push(
@@ -98,8 +105,8 @@ export function serializeHandoffDocument(doc: HandoffDocument): string {
     } else if (!cleanCompacted && cleanSummary) {
       lines.push(`- Summary: ${cleanSummary}`)
     }
-    if (entry.openThreads) {
-      lines.push(`- Open Threads: ${entry.openThreads.replace(/\r?\n/g, ' ').trim()}`)
+    if (cleanOpenThreads) {
+      lines.push(`- Open Threads: ${cleanOpenThreads}`)
     }
   }
 
@@ -243,6 +250,94 @@ function extractCompactTriggerWakeLabel(messages: readonly Message[]): string {
   return ''
 }
 
+function sanitizeInlineText(raw: string): string {
+  return sanitizeSecrets(raw)
+    .sanitizedText.replace(/<compacted-summary>|<\/compacted-summary>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function buildSanitizedDeterministicHandoff(options: {
+  readonly sessionId: string
+  readonly title?: string
+  readonly latestUser: string
+  readonly latestAssistant: string
+  readonly latestTriggerWakeLabel: string
+  readonly lastEventSeq: number
+  readonly nowIso?: string
+}): HandoffSessionEntry | null {
+  // Always run credential sanitization BEFORE truncation so a secret spanning the truncation
+  // boundary can never be split in half and escape regex detection (`M02`).
+  const sanitizedUser = sanitizeInlineText(options.latestUser)
+  const sanitizedAssistant = sanitizeInlineText(options.latestAssistant)
+  const sanitizedTriggerWakeLabel = sanitizedUser ? '' : sanitizeInlineText(options.latestTriggerWakeLabel)
+  if (!sanitizedUser && !sanitizedAssistant && !sanitizedTriggerWakeLabel) return null
+
+  const sanitizedExplicitTitle = options.title ? sanitizeInlineText(options.title) : ''
+  const inferredTitle =
+    sanitizedExplicitTitle ||
+    truncateClean(sanitizedUser || sanitizedTriggerWakeLabel || 'Active Session', 42)
+
+  const summaryParts: string[] = []
+  if (sanitizedUser) {
+    summaryParts.push(`User: ${truncateClean(sanitizedUser, 140)}`)
+  } else if (sanitizedTriggerWakeLabel) {
+    summaryParts.push(`System trigger: ${truncateClean(sanitizedTriggerWakeLabel, 100)}`)
+  }
+  if (sanitizedAssistant) {
+    summaryParts.push(`Latest outcome: ${truncateClean(sanitizedAssistant, 160)}`)
+  }
+
+  return {
+    sessionId: options.sessionId,
+    title: inferredTitle,
+    updatedAt: options.nowIso ?? new Date().toISOString(),
+    lastEventSeq: options.lastEventSeq,
+    summary: summaryParts.join(' | '),
+  }
+}
+
+/**
+ * Zero-LLM deterministic handoff extractor from event-sequence-verified allowed closed turns
+ * (excluding `disabled-window`, unclosed open turns, and superseded/system envelopes — `M01`).
+ */
+export function buildDeterministicSessionHandoffFromTurns(options: {
+  readonly sessionId: string
+  readonly title?: string
+  readonly turns: readonly {
+    readonly userText: string
+    readonly assistantText: string
+    readonly systemWakeLabel?: string
+    readonly endEventSeq: number
+  }[]
+  readonly lastEventSeq: number
+  readonly nowIso?: string
+}): HandoffSessionEntry | null {
+  if (options.turns.length === 0) return null
+
+  let latestUser = ''
+  let latestAssistant = ''
+  let latestTriggerWakeLabel = ''
+  for (const turn of options.turns) {
+    const u = turn.userText.trim()
+    if (u) latestUser = u
+    const a = turn.assistantText.trim()
+    if (a) latestAssistant = a
+    const wake = turn.systemWakeLabel?.trim() ?? ''
+    if (wake) latestTriggerWakeLabel = wake
+  }
+
+  return buildSanitizedDeterministicHandoff({
+    sessionId: options.sessionId,
+    ...(options.title !== undefined ? { title: options.title } : {}),
+    latestUser,
+    latestAssistant,
+    latestTriggerWakeLabel,
+    lastEventSeq: options.lastEventSeq,
+    ...(options.nowIso !== undefined ? { nowIso: options.nowIso } : {}),
+  })
+}
+
 /**
  * Zero-LLM deterministic handoff extractor used for lazy startup catch-up and turn-end fallback.
  */
@@ -274,27 +369,16 @@ export function buildDeterministicSessionHandoff(options: {
   const latestUser = userTexts[userTexts.length - 1] ?? ''
   const latestAssistant = assistantTexts[assistantTexts.length - 1] ?? ''
   const latestTriggerWakeLabel = latestUser ? '' : extractCompactTriggerWakeLabel(options.messages)
-  const inferredTitle =
-    options.title?.trim() ||
-    truncateClean(latestUser || latestTriggerWakeLabel || 'Active Session', 42)
 
-  const summaryParts: string[] = []
-  if (latestUser) {
-    summaryParts.push(`User: ${truncateClean(latestUser, 140)}`)
-  } else if (latestTriggerWakeLabel) {
-    summaryParts.push(`System trigger: ${truncateClean(latestTriggerWakeLabel, 100)}`)
-  }
-  if (latestAssistant) {
-    summaryParts.push(`Latest outcome: ${truncateClean(latestAssistant, 160)}`)
-  }
-
-  return {
+  return buildSanitizedDeterministicHandoff({
     sessionId: options.sessionId,
-    title: inferredTitle,
-    updatedAt: options.nowIso ?? new Date().toISOString(),
+    ...(options.title !== undefined ? { title: options.title } : {}),
+    latestUser,
+    latestAssistant,
+    latestTriggerWakeLabel,
     lastEventSeq: options.lastEventSeq,
-    summary: summaryParts.join(' | '),
-  }
+    ...(options.nowIso !== undefined ? { nowIso: options.nowIso } : {}),
+  })
 }
 
 /**
@@ -308,16 +392,19 @@ export function buildHandoffFromCompactionSummary(options: {
   readonly fallbackSeq: number
   readonly nowIso?: string
 }): HandoffSessionEntry | null {
-  const text = extractTextFromBlocks(options.summaryBlocks)
+  const rawText = extractTextFromBlocks(options.summaryBlocks)
+  if (!rawText) return null
+  const text = sanitizeInlineText(rawText)
   if (!text) return null
 
   const maxShadowed =
     options.shadowedSeqs.length > 0 ? Math.max(...options.shadowedSeqs) : options.fallbackSeq
   const cleanCompacted = truncateClean(text, 280)
+  const cleanTitle = options.title ? sanitizeInlineText(options.title) : ''
 
   return {
     sessionId: options.sessionId,
-    title: options.title?.trim() || 'Compacted Session',
+    title: cleanTitle || 'Compacted Session',
     updatedAt: options.nowIso ?? new Date().toISOString(),
     lastEventSeq: Math.max(maxShadowed, options.fallbackSeq),
     summary: cleanCompacted,
@@ -512,15 +599,21 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
   if (recentOtherSessions.length > 0) {
     const handoffBullets = recentOtherSessions.map(e => {
       const timeStr = formatLocalTimestampWithOffset(e.updatedAt)
+      // Re-sanitize on-disk handoff fields prior to model injection (`M02`) so even legacy
+      // pre-fix HANDOFF.md entries can never leak credentials into subsequent requests.
+      const safeTitle = sanitizeInlineText(e.title) || 'Conversation'
+      const safeCompacted = e.compactedSummary ? sanitizeInlineText(e.compactedSummary) : ''
+      const safeSummary = e.summary ? sanitizeInlineText(e.summary) : ''
+      const safeOpenThreads = e.openThreads ? sanitizeInlineText(e.openThreads) : ''
       const bodyParts: string[] = []
-      if (e.compactedSummary) {
-        bodyParts.push(e.compactedSummary)
+      if (safeCompacted) {
+        bodyParts.push(safeCompacted)
       }
-      if (e.summary && e.summary !== e.compactedSummary) {
-        bodyParts.push(e.summary)
+      if (safeSummary && safeSummary !== safeCompacted) {
+        bodyParts.push(safeSummary)
       }
-      return `- [${timeStr} · ${e.title}] ${bodyParts.join(' — ')}${
-        e.openThreads ? ` (Open: ${e.openThreads})` : ''
+      return `- [${timeStr} · ${safeTitle}] ${bodyParts.join(' — ')}${
+        safeOpenThreads ? ` (Open: ${safeOpenThreads})` : ''
       }`
     })
     sections.push(`### Recent Cross-Session Handoff\n${handoffBullets.join('\n')}`)

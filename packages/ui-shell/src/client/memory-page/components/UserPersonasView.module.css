@@ -69,13 +69,6 @@
     min-width: 0;
   }
 
-  .avatarActions {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
-  }
-
   .fieldStack {
     display: flex;
     flex-direction: column;

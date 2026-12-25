@@ -16,6 +16,9 @@ export interface FileWatchGuardOptions {
 }
 
 const DEFAULT_IGNORE_SEGMENTS = new Set(['.git', 'node_modules', '.DS_Store', 'Thumbs.db'])
+export const MAX_PENDING_WATCH_PATHS = 200
+export const MAX_BATCH_WATCH_PATHS = 50
+export const DEFAULT_MAX_WAIT_CEILING_MS = 30_000
 
 /**
  * Walk up to the deepest existing ancestor for `realpathSync` and re-join remaining
@@ -127,6 +130,7 @@ export interface ManagedRuleFileWatchers {
     readonly watchPaths: readonly string[]
     readonly ignorePatterns?: readonly string[]
     readonly debounceMs: number
+    readonly maxWaitMs?: number
     readonly outputDirExclude?: readonly string[]
     readonly ruleCwd?: string
   }): { readonly warnings: readonly string[] }
@@ -136,24 +140,49 @@ export interface ManagedRuleFileWatchers {
 
 /**
  * Cross-platform debounced `fs.watch` manager with hard `$DSH_HOME` & `outputDirExclude` anti-self-loop filtering.
+ * Each watched root maintains its own bounded pending-path bucket, debounce timer, and maxWait timer so
+ * continuous writes cannot starve emission and multi-directory rules attribute every batch to its true `watchRoot`.
  */
 export function createRuleFileWatchManager(options: {
   readonly dshHomeDir: string
   readonly onBatch: (event: FileWatchBatchEvent) => void
   readonly warn?: (message: string) => void
+  readonly maxPendingPaths?: number
+  readonly maxWaitMs?: number
 }): ManagedRuleFileWatchers {
-  interface RuleWatchEntry {
-    readonly watchers: FSWatcher[]
+  interface RootWatchBucket {
+    readonly watchRoot: string
     readonly pendingPaths: Set<string>
-    timer?: ReturnType<typeof setTimeout>
+    debounceTimer?: ReturnType<typeof setTimeout>
+    maxWaitTimer?: ReturnType<typeof setTimeout>
   }
 
+  interface RuleWatchEntry {
+    readonly watchers: FSWatcher[]
+    readonly buckets: RootWatchBucket[]
+  }
+
+  const maxPendingPaths = Math.max(1, Math.floor(options.maxPendingPaths ?? MAX_PENDING_WATCH_PATHS))
   const byRule = new Map<string, RuleWatchEntry>()
+
+  const clearBucketTimers = (bucket: RootWatchBucket): void => {
+    if (bucket.debounceTimer !== undefined) {
+      clearTimeout(bucket.debounceTimer)
+      bucket.debounceTimer = undefined
+    }
+    if (bucket.maxWaitTimer !== undefined) {
+      clearTimeout(bucket.maxWaitTimer)
+      bucket.maxWaitTimer = undefined
+    }
+  }
 
   const unwatchRule = (ruleId: string): void => {
     const existing = byRule.get(ruleId)
     if (!existing) return
-    if (existing.timer !== undefined) clearTimeout(existing.timer)
+    for (const bucket of existing.buckets) {
+      clearBucketTimers(bucket)
+      bucket.pendingPaths.clear()
+    }
     for (const w of existing.watchers) {
       try {
         w.close()
@@ -173,7 +202,7 @@ export function createRuleFileWatchManager(options: {
 
     const entry: RuleWatchEntry = {
       watchers: [],
-      pendingPaths: new Set<string>(),
+      buckets: [],
     }
     const guard: FileWatchGuardOptions = {
       dshHomeDir: options.dshHomeDir,
@@ -181,6 +210,12 @@ export function createRuleFileWatchManager(options: {
       ...(cfg.ruleCwd ? { baseDir: cfg.ruleCwd } : {}),
     }
     const debounceMs = Math.max(100, cfg.debounceMs)
+    const configuredMaxWait = cfg.maxWaitMs ?? options.maxWaitMs
+    const maxWaitMs =
+      configuredMaxWait !== undefined
+        ? Math.max(debounceMs, Math.floor(configuredMaxWait))
+        : Math.max(debounceMs, Math.min(Math.max(debounceMs * 4, 1_000), DEFAULT_MAX_WAIT_CEILING_MS))
+    const seenRoots = new Set<string>()
 
     for (const rawPath of cfg.watchPaths) {
       const check = validateWatchPathAgainstSelfLoop(rawPath, guard)
@@ -197,6 +232,28 @@ export function createRuleFileWatchManager(options: {
       }
 
       const watchRoot = check.resolvedPath
+      const canonicalRootKey = canonicalRealPath(watchRoot)
+      if (seenRoots.has(canonicalRootKey)) continue
+      seenRoots.add(canonicalRootKey)
+
+      const bucket: RootWatchBucket = {
+        watchRoot,
+        pendingPaths: new Set<string>(),
+      }
+      const flushBucket = (): void => {
+        clearBucketTimers(bucket)
+        if (bucket.pendingPaths.size === 0) return
+        const batch = [...bucket.pendingPaths].slice(0, MAX_BATCH_WATCH_PATHS)
+        bucket.pendingPaths.clear()
+        if (batch.length === 0) return
+        options.onBatch({
+          ruleId: cfg.ruleId,
+          watchRoot: bucket.watchRoot,
+          changedPaths: batch,
+          detectedAt: Date.now(),
+        })
+      }
+
       const excludeBase = cfg.ruleCwd ?? watchRoot
       const handleFsEvent = (_eventType: string, filename: string | Buffer | null): void => {
         const rel = filename ? String(filename) : ''
@@ -214,21 +271,18 @@ export function createRuleFileWatchManager(options: {
         }
         if (rel && matchesIgnorePattern(rel, cfg.ignorePatterns)) return
 
-        entry.pendingPaths.add(fullPath)
-        if (entry.timer !== undefined) clearTimeout(entry.timer)
-        entry.timer = setTimeout(() => {
-          entry.timer = undefined
-          const batch = [...entry.pendingPaths].slice(0, 50)
-          entry.pendingPaths.clear()
-          if (batch.length === 0) return
-          options.onBatch({
-            ruleId: cfg.ruleId,
-            watchRoot,
-            changedPaths: batch,
-            detectedAt: Date.now(),
-          })
-        }, debounceMs)
-        entry.timer.unref?.()
+        if (bucket.pendingPaths.size < maxPendingPaths) {
+          bucket.pendingPaths.add(fullPath)
+        }
+        if (bucket.maxWaitTimer === undefined) {
+          bucket.maxWaitTimer = setTimeout(flushBucket, maxWaitMs)
+          bucket.maxWaitTimer.unref?.()
+        }
+        if (bucket.debounceTimer !== undefined) {
+          clearTimeout(bucket.debounceTimer)
+        }
+        bucket.debounceTimer = setTimeout(flushBucket, debounceMs)
+        bucket.debounceTimer.unref?.()
       }
 
       try {
@@ -237,6 +291,7 @@ export function createRuleFileWatchManager(options: {
           options.warn?.(`[apsis-triggers] File watcher error on "${watchRoot}": ${String(err)}`)
         })
         entry.watchers.push(watcher)
+        entry.buckets.push(bucket)
       } catch {
         // Fallback for Linux filesystems / older runtimes where recursive watch throws ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
         try {
@@ -245,6 +300,7 @@ export function createRuleFileWatchManager(options: {
             options.warn?.(`[apsis-triggers] File watcher error on "${watchRoot}": ${String(err)}`)
           })
           entry.watchers.push(watcher)
+          entry.buckets.push(bucket)
         } catch (fallbackErr) {
           const msg = `Failed to watch "${watchRoot}": ${String(fallbackErr)}`
           warnings.push(msg)

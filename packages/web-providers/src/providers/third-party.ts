@@ -16,6 +16,7 @@ import {
   normalizeSources,
   redactSecrets,
   requestJson,
+  throwIfAborted,
   type FetchLike,
 } from '../http.js'
 
@@ -43,6 +44,7 @@ export interface ThirdPartyRuntimeConfig {
 export interface ThirdPartyProviderDeps {
   readonly ctx: Context
   readonly getConfig: () => ThirdPartyRuntimeConfig
+  readonly lifecycleSignal?: AbortSignal
   readonly fetchImpl?: FetchLike
   readonly onSearchComplete?: (info: {
     readonly providerId: 'bocha' | 'tavily' | 'brave' | 'searxng'
@@ -52,6 +54,12 @@ export interface ThirdPartyProviderDeps {
     readonly status: 'ok' | 'aborted' | 'error'
     readonly errorMessage?: string
   }) => void
+}
+
+function combineOptionalSignals(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
+  if (!a) return b
+  if (!b) return a
+  return AbortSignal.any([a, b])
 }
 
 function assertSearchEnabled(cfg: ThirdPartyRuntimeConfig): void {
@@ -243,6 +251,8 @@ export function createBochaSearchProvider(deps: ThirdPartyProviderDeps): WebSear
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'bocha')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       const ref = cfg.bochaApiKeyEnv || 'BOCHA_API_KEY'
@@ -255,6 +265,12 @@ export function createBochaSearchProvider(deps: ThirdPartyProviderDeps): WebSear
       }
       const endpoint = cfg.bochaBaseURL.trim() || DEFAULT_BOCHA_BASE_URL
       try {
+        if (!isValidHttpUrl(endpoint)) {
+          throw new WebError(
+            'Bocha search requires a valid HTTP(S) bochaBaseURL in Apsis Web Search settings.',
+            'WEB_PROVIDER_MISCONFIGURED',
+          )
+        }
         const resp = await requestJson({
           url: endpoint,
           method: 'POST',
@@ -266,7 +282,7 @@ export function createBochaSearchProvider(deps: ThirdPartyProviderDeps): WebSear
             count: clampMaxResults(request.maxResults, 10, 50),
           },
           timeoutMs: cfg.requestTimeoutMs,
-          signal,
+          signal: effectiveSignal,
           secretsToRedact: [apiKey],
           providerLabel: 'bocha',
           fetchImpl: deps.fetchImpl,
@@ -311,6 +327,8 @@ export function createTavilySearchProvider(deps: ThirdPartyProviderDeps): WebSea
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'tavily')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       const ref = cfg.tavilyApiKeyEnv || 'TAVILY_API_KEY'
@@ -323,6 +341,12 @@ export function createTavilySearchProvider(deps: ThirdPartyProviderDeps): WebSea
       }
       const endpoint = cfg.tavilyBaseURL.trim() || DEFAULT_TAVILY_BASE_URL
       try {
+        if (!isValidHttpUrl(endpoint)) {
+          throw new WebError(
+            'Tavily search requires a valid HTTP(S) tavilyBaseURL in Apsis Web Search settings.',
+            'WEB_PROVIDER_MISCONFIGURED',
+          )
+        }
         const resp = await requestJson({
           url: endpoint,
           method: 'POST',
@@ -334,7 +358,7 @@ export function createTavilySearchProvider(deps: ThirdPartyProviderDeps): WebSea
             max_results: clampMaxResults(request.maxResults, 10, 20),
           },
           timeoutMs: cfg.requestTimeoutMs,
-          signal,
+          signal: effectiveSignal,
           secretsToRedact: [apiKey],
           providerLabel: 'tavily',
           fetchImpl: deps.fetchImpl,
@@ -379,6 +403,8 @@ export function createBraveSearchProvider(deps: ThirdPartyProviderDeps): WebSear
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'brave')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       const ref = cfg.braveApiKeyEnv || 'BRAVE_API_KEY'
@@ -390,10 +416,16 @@ export function createBraveSearchProvider(deps: ThirdPartyProviderDeps): WebSear
         )
       }
       const base = cfg.braveBaseURL.trim() || DEFAULT_BRAVE_BASE_URL
-      const url = new URL(base)
-      url.searchParams.set('q', request.query)
-      url.searchParams.set('count', String(clampMaxResults(request.maxResults, 10, 20)))
       try {
+        if (!isValidHttpUrl(base)) {
+          throw new WebError(
+            'Brave search requires a valid HTTP(S) braveBaseURL in Apsis Web Search settings.',
+            'WEB_PROVIDER_MISCONFIGURED',
+          )
+        }
+        const url = new URL(base)
+        url.searchParams.set('q', request.query)
+        url.searchParams.set('count', String(clampMaxResults(request.maxResults, 10, 20)))
         const resp = await requestJson({
           url: url.toString(),
           method: 'GET',
@@ -401,7 +433,7 @@ export function createBraveSearchProvider(deps: ThirdPartyProviderDeps): WebSear
             'x-subscription-token': apiKey,
           },
           timeoutMs: cfg.requestTimeoutMs,
-          signal,
+          signal: effectiveSignal,
           secretsToRedact: [apiKey],
           providerLabel: 'brave',
           fetchImpl: deps.fetchImpl,
@@ -446,6 +478,8 @@ export function createSearxngSearchProvider(deps: ThirdPartyProviderDeps): WebSe
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'searxng')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       const base = nonEmptyString(cfg.searxngBaseURL)
@@ -470,7 +504,7 @@ export function createSearxngSearchProvider(deps: ThirdPartyProviderDeps): WebSe
           url: endpointUrl.toString(),
           method: 'GET',
           timeoutMs: cfg.requestTimeoutMs,
-          signal,
+          signal: effectiveSignal,
           providerLabel: 'searxng',
           fetchImpl: deps.fetchImpl,
         })

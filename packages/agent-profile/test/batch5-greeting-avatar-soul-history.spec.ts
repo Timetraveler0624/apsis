@@ -232,8 +232,8 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
     // Create with multiline & surrounding whitespace -> normalized single line
     const created = store.createProfile({
-      agentId: 'liora',
-      displayName: 'Liora',
+      agentId: 'lyra',
+      displayName: 'Lyra',
       homeGreeting: '  Good evening,\r\n  ready to paint some clouds?\n  ',
     })
     expect(created.homeGreeting).toBe('Good evening, ready to paint some clouds?')
@@ -256,7 +256,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
     // Exact boundary: 160 chars allowed, 161 chars rejected with APSIS_AGENT_BAD_REQUEST
     const exact160 = 'a'.repeat(MAX_HOME_GREETING_LENGTH)
-    const updated160 = store.updateProfile('liora', { homeGreeting: `  ${exact160}  ` })
+    const updated160 = store.updateProfile('lyra', { homeGreeting: `  ${exact160}  ` })
     expect(updated160.homeGreeting).toBe(exact160)
 
     expect(() =>
@@ -268,7 +268,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
     ).toThrow(AgentProfileError)
 
     try {
-      store.updateProfile('liora', { homeGreeting: 'b'.repeat(MAX_HOME_GREETING_LENGTH + 1) })
+      store.updateProfile('lyra', { homeGreeting: 'b'.repeat(MAX_HOME_GREETING_LENGTH + 1) })
       expect.unreachable('Expected >160 homeGreeting update to throw')
     } catch (err) {
       expect(err).toBeInstanceOf(AgentProfileError)
@@ -278,25 +278,25 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
     // Non-string rejected
     expect(() =>
-      store.updateProfile('liora', { homeGreeting: 12345 as unknown as string }),
+      store.updateProfile('lyra', { homeGreeting: 12345 as unknown as string }),
     ).toThrow(/must be a string/i)
 
     // Unrelated update preserves existing homeGreeting
-    const preserved = store.updateProfile('liora', { bio: 'New bio' })
+    const preserved = store.updateProfile('lyra', { bio: 'New bio' })
     expect(preserved.homeGreeting).toBe(exact160)
 
     // Clearing via null removes field and persists cleanly across reload (not resurrected by extras)
-    const clearedNull = store.updateProfile('liora', { homeGreeting: null })
+    const clearedNull = store.updateProfile('lyra', { homeGreeting: null })
     expect(clearedNull.homeGreeting).toBeUndefined()
     expect('homeGreeting' in clearedNull).toBe(false)
 
     const reloadedAfterClear = new AgentProfileStore({ dshHomeDir: dshHome, userHomeDir: userHome })
-    expect(reloadedAfterClear.getProfile('liora')?.homeGreeting).toBeUndefined()
+    expect(reloadedAfterClear.getProfile('lyra')?.homeGreeting).toBeUndefined()
 
     // Set again and clear via empty string
-    reloadedAfterClear.updateProfile('liora', { homeGreeting: 'Hello again' })
-    expect(reloadedAfterClear.getProfile('liora')?.homeGreeting).toBe('Hello again')
-    const clearedEmpty = reloadedAfterClear.updateProfile('liora', { homeGreeting: '   ' })
+    reloadedAfterClear.updateProfile('lyra', { homeGreeting: 'Hello again' })
+    expect(reloadedAfterClear.getProfile('lyra')?.homeGreeting).toBe('Hello again')
+    const clearedEmpty = reloadedAfterClear.updateProfile('lyra', { homeGreeting: '   ' })
     expect(clearedEmpty.homeGreeting).toBeUndefined()
 
     // Backward compatibility: legacy profiles.json without homeGreeting loads cleanly
@@ -311,7 +311,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
     writeFileSync(store.profilesFilePath, JSON.stringify(legacyJson, null, 2), 'utf8')
     const legacyStore = new AgentProfileStore({ dshHomeDir: dshHome, userHomeDir: userHome })
     expect(legacyStore.isReadOnlyDegraded()).toBe(false)
-    expect(legacyStore.getProfile('liora')?.homeGreeting).toBeUndefined()
+    expect(legacyStore.getProfile('lyra')?.homeGreeting).toBeUndefined()
 
     // HTTP action route validation (`allowNullPaths` + Schemastery + >160 rejection)
     const harness = await createHttpHarness({ dshHome, userHome })
@@ -378,7 +378,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
     let lastAvatarPath = ''
     try {
-      harness.ctx.apsisAgentProfile.createProfile({ agentId: 'liora', displayName: 'Liora' })
+      harness.ctx.apsisAgentProfile.createProfile({ agentId: 'lyra', displayName: 'Lyra' })
       harness.ctx.apsisAgentProfile.createProfile({ agentId: 'temp-agent', displayName: 'Temp' })
 
       // 1. Fail-closed auth on POST and GET
@@ -386,7 +386,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/png',
           dataBase64: makePngBytes().toString('base64'),
         }),
@@ -394,7 +394,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(unauthPost.status).toBe(401)
 
       const unauthGet = await fetch(
-        `${harness.baseUrl}${AGENT_PROFILE_AVATARS_PATH}/liora/avatar-123456-abcd.png`,
+        `${harness.baseUrl}${AGENT_PROFILE_AVATARS_PATH}/lyra/avatar-123456-abcd.png`,
       )
       expect(unauthGet.status).toBe(401)
 
@@ -419,7 +419,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/png',
           dataBase64: pngBytes.toString('base64'),
         }),
@@ -427,7 +427,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(pngResp.status).toBe(200)
       const pngJson = (await pngResp.json()) as { ok: true; result: UploadAgentAvatarResult }
       expect(pngJson.ok).toBe(true)
-      expect(pngJson.result.avatar).toMatch(/^\/api\/apsis\/agents\/avatars\/liora\/avatar-\d+-[a-z0-9]{4,8}\.png$/)
+      expect(pngJson.result.avatar).toMatch(/^\/api\/apsis\/agents\/avatars\/lyra\/avatar-\d+-[a-z0-9]{4,8}\.png$/)
       expect(pngJson.result.profile.avatar).toBe(pngJson.result.avatar)
       expect(harness.publishedTopics).toContain('agents')
       const pngFilename = pngJson.result.avatar.split('/').pop()!
@@ -471,7 +471,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/jpeg',
           dataBase64: jpgBytes.toString('base64'),
         }),
@@ -479,8 +479,8 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(jpgResp.status).toBe(200)
       const jpgJson = (await jpgResp.json()) as { ok: true; result: UploadAgentAvatarResult }
       expect(jpgJson.result.avatar).toMatch(/\.jpg$/)
-      const lioraDir = join(dshHome, 'agents', 'liora')
-      expect(existsSync(join(lioraDir, pngFilename))).toBe(false)
+      const lyraDir = join(dshHome, 'agents', 'lyra')
+      expect(existsSync(join(lyraDir, pngFilename))).toBe(false)
 
       const getJpg = await fetch(`${harness.baseUrl}${jpgJson.result.avatar}`, {
         headers: { 'x-apsis-token': harness.token },
@@ -495,7 +495,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/webp',
           dataBase64: webpBytes.toString('base64'),
         }),
@@ -504,7 +504,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       const webpJson = (await webpResp.json()) as { ok: true; result: UploadAgentAvatarResult }
       expect(webpJson.result.avatar).toMatch(/\.webp$/)
       lastAvatarPath = webpJson.result.avatar
-      const avatarFilesNow = readdirSync(lioraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))
+      const avatarFilesNow = readdirSync(lyraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))
       expect(avatarFilesNow).toHaveLength(1)
 
       const getWebp = await fetch(`${harness.baseUrl}${webpJson.result.avatar}`, {
@@ -562,7 +562,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
           method: 'POST',
           headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
           body: JSON.stringify({
-            agentId: 'liora',
+            agentId: 'lyra',
             mimeType: bad.mimeType,
             dataBase64: bad.dataBase64,
           }),
@@ -578,7 +578,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/png',
           dataBase64: oversizeDecoded.toString('base64'),
         }),
@@ -590,7 +590,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/png',
           dataBase64: 'A'.repeat(550 * 1024),
         }),
@@ -599,17 +599,17 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
       // 7. GET 404 for missing avatar & path traversal / invalid filename rejection
       const missingGet = await fetch(
-        `${harness.baseUrl}${AGENT_PROFILE_AVATARS_PATH}/liora/avatar-999999999-ffff.png`,
+        `${harness.baseUrl}${AGENT_PROFILE_AVATARS_PATH}/lyra/avatar-999999999-ffff.png`,
         { headers: { 'x-apsis-token': harness.token } },
       )
       expect(missingGet.status).toBe(404)
 
       for (const badPath of [
-        `${AGENT_PROFILE_AVATARS_PATH}/liora/../../profiles.json`,
-        `${AGENT_PROFILE_AVATARS_PATH}/liora/..%2fprofiles.json`,
+        `${AGENT_PROFILE_AVATARS_PATH}/lyra/../../profiles.json`,
+        `${AGENT_PROFILE_AVATARS_PATH}/lyra/..%2fprofiles.json`,
         `${AGENT_PROFILE_AVATARS_PATH}/..%2fdefault/avatar-1-abcd.png`,
-        `${AGENT_PROFILE_AVATARS_PATH}/liora/SOUL.md`,
-        `${AGENT_PROFILE_AVATARS_PATH}/liora/avatar-123-abcd.svg`,
+        `${AGENT_PROFILE_AVATARS_PATH}/lyra/SOUL.md`,
+        `${AGENT_PROFILE_AVATARS_PATH}/lyra/avatar-123-abcd.svg`,
         `${AGENT_PROFILE_AVATARS_PATH}/con/avatar-123-abcd.png`,
       ]) {
         const res = await sendRawHttpGet(harness.port, badPath, {
@@ -630,7 +630,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       try {
         expect(() =>
           harness.ctx.apsisAgentProfile.uploadAvatar({
-            agentId: 'liora',
+            agentId: 'lyra',
             mimeType: 'image/png',
             dataBase64: makePngBytes(10).toString('base64'),
           }),
@@ -639,7 +639,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         storeAny.updateProfile = origUpdate
       }
       // Only the previous WebP avatar file remains; rolled-back PNG file was deleted
-      const filesAfterRollback = readdirSync(lioraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))
+      const filesAfterRollback = readdirSync(lyraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))
       expect(filesAfterRollback).toHaveLength(1)
       expect(filesAfterRollback[0]).toMatch(/\.webp$/)
 
@@ -647,26 +647,26 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       // Replace with external URL removes old local WebP file
       const replaceResp = await harness.postAction({
         action: 'update_profile',
-        agentId: 'liora',
+        agentId: 'lyra',
         patch: { avatar: 'https://example.com/avatar.png' },
       })
       expect(replaceResp.status).toBe(200)
-      expect(readdirSync(lioraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))).toHaveLength(0)
+      expect(readdirSync(lyraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))).toHaveLength(0)
 
       // Upload again and clear via avatar: null
       const reupload = harness.ctx.apsisAgentProfile.uploadAvatar({
-        agentId: 'liora',
+        agentId: 'lyra',
         mimeType: 'image/png',
         dataBase64: makePngBytes(12).toString('base64'),
       })
-      expect(readdirSync(lioraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))).toHaveLength(1)
+      expect(readdirSync(lyraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))).toHaveLength(1)
       const clearAvatarResp = await harness.postAction({
         action: 'update_profile',
-        agentId: 'liora',
+        agentId: 'lyra',
         patch: { avatar: null },
       })
       expect(clearAvatarResp.status).toBe(200)
-      expect(readdirSync(lioraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))).toHaveLength(0)
+      expect(readdirSync(lyraDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))).toHaveLength(0)
 
       // Upload for temp-agent, then delete_profile cleans up local avatar files
       const tempUpload = harness.ctx.apsisAgentProfile.uploadAvatar({
@@ -684,9 +684,9 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(delResp.status).toBe(200)
       expect(readdirSync(tempDir).filter(f => SAFE_AVATAR_FILENAME_RE.test(f))).toHaveLength(0)
 
-      // Re-upload one avatar on liora so we can verify hot-dispose returns 404 even for existing file
+      // Re-upload one avatar on lyra so we can verify hot-dispose returns 404 even for existing file
       lastAvatarPath = harness.ctx.apsisAgentProfile.uploadAvatar({
-        agentId: 'liora',
+        agentId: 'lyra',
         mimeType: 'image/png',
         dataBase64: makePngBytes(12).toString('base64'),
       }).avatar
@@ -704,7 +704,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/png',
           dataBase64: makePngBytes(12).toString('base64'),
         }),
@@ -721,7 +721,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         method: 'POST',
         headers: { 'x-apsis-token': harness.token, 'content-type': 'application/json' },
         body: JSON.stringify({
-          agentId: 'liora',
+          agentId: 'lyra',
           mimeType: 'image/png',
           dataBase64: makePngBytes(12).toString('base64'),
         }),
@@ -747,22 +747,22 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
     const harness = await createHttpHarness({ dshHome, userHome })
     try {
       const ap = harness.ctx.apsisAgentProfile
-      ap.createProfile({ agentId: 'liora', displayName: 'Liora' })
+      ap.createProfile({ agentId: 'lyra', displayName: 'Lyra' })
 
       // Initial write over empty SOUL.md produces NO snapshot
-      ap.writeManagedPersona('liora', '# Version 1\nFirst managed persona.')
-      expect(ap.listPersonaVersions('liora')).toHaveLength(0)
+      ap.writeManagedPersona('lyra', '# Version 1\nFirst managed persona.')
+      expect(ap.listPersonaVersions('lyra')).toHaveLength(0)
 
       // Writing identical content produces NO duplicate snapshot
-      ap.writeManagedPersona('liora', '# Version 1\nFirst managed persona.')
-      expect(ap.listPersonaVersions('liora')).toHaveLength(0)
+      ap.writeManagedPersona('lyra', '# Version 1\nFirst managed persona.')
+      expect(ap.listPersonaVersions('lyra')).toHaveLength(0)
 
       // Second edit snapshots Version 1 as `manual_edit`
-      ap.writeManagedPersona('liora', '# Version 2\nSecond managed persona.')
-      const afterEdit2 = ap.listPersonaVersions('liora')
+      ap.writeManagedPersona('lyra', '# Version 2\nSecond managed persona.')
+      const afterEdit2 = ap.listPersonaVersions('lyra')
       expect(afterEdit2).toHaveLength(1)
       expect(afterEdit2[0]).toMatchObject({
-        agentId: 'liora',
+        agentId: 'lyra',
         reason: 'manual_edit',
       })
       expect(typeof afterEdit2[0]!.createdAt).toBe('number')
@@ -770,23 +770,23 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(afterEdit2[0]!.preview).toContain('Version 1')
 
       // Link external, then unlink with copyCachedToManaged=true -> snapshots Version 2 as `unlink_copy`!
-      ap.linkExternalPersona('liora', extMd)
-      expect(existsSync(join(dshHome, 'agents', 'liora', '.external-persona.cache.md'))).toBe(true)
-      ap.unlinkExternalPersona('liora', true)
-      const afterUnlink = ap.listPersonaVersions('liora')
+      ap.linkExternalPersona('lyra', extMd)
+      expect(existsSync(join(dshHome, 'agents', 'lyra', '.external-persona.cache.md'))).toBe(true)
+      ap.unlinkExternalPersona('lyra', true)
+      const afterUnlink = ap.listPersonaVersions('lyra')
       expect(afterUnlink).toHaveLength(2)
       expect(afterUnlink[0]!.reason).toBe('unlink_copy')
       expect(afterUnlink[0]!.preview).toContain('Version 2')
-      expect(ap.readPersonaPrompt('liora').content).toContain('From external file')
+      expect(ap.readPersonaPrompt('lyra').content).toContain('From external file')
 
       // Perform 25 distinct edits -> max 20 retained, newest first, oldest pruned on disk!
       for (let i = 1; i <= 25; i += 1) {
         stepPastSoulMergeWindow()
-        ap.writeManagedPersona('liora', `# Iteration ${String(i)}\nBody line ${String(i)}`)
+        ap.writeManagedPersona('lyra', `# Iteration ${String(i)}\nBody line ${String(i)}`)
       }
       const listResp = await harness.postAction({
         action: 'list_persona_versions',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(listResp.status).toBe(200)
       const listJson = (await listResp.json()) as {
@@ -798,7 +798,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(listJson.result[0]!.preview).toContain('Iteration 24')
       expect(listJson.result[MAX_MANAGED_PERSONA_VERSIONS - 1]!.preview).toContain('Iteration 5')
 
-      const historyDir = join(dshHome, 'agents', 'liora', '.soul-history')
+      const historyDir = join(dshHome, 'agents', 'lyra', '.soul-history')
       const mdFiles = readdirSync(historyDir).filter(f => f.endsWith('.md'))
       expect(mdFiles).toHaveLength(MAX_MANAGED_PERSONA_VERSIONS)
 
@@ -806,7 +806,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       const oldestRetained = listJson.result[MAX_MANAGED_PERSONA_VERSIONS - 1]!
       const getResp = await harness.postAction({
         action: 'get_persona_version',
-        agentId: 'liora',
+        agentId: 'lyra',
         versionId: oldestRetained.versionId,
       })
       expect(getResp.status).toBe(200)
@@ -818,7 +818,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       for (const badVersionId of ['../SOUL', '..\\SOUL', 'v-123-abcd.md', 'v-123-ab/../../x', '']) {
         const badResp = await harness.postAction({
           action: 'get_persona_version',
-          agentId: 'liora',
+          agentId: 'lyra',
           versionId: badVersionId,
         })
         expect(badResp.status, badVersionId).toBe(400)
@@ -828,7 +828,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
       const missingVerResp = await harness.postAction({
         action: 'get_persona_version',
-        agentId: 'liora',
+        agentId: 'lyra',
         versionId: 'v-999999999999-abcdef',
       })
       expect(missingVerResp.status).toBe(404)
@@ -838,14 +838,14 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       // (2) current SOUL.md (Iteration 25) is saved as `rollback_before`,
       // (3) personaSource switches back to `managed` and clears external cache,
       // (4) SSE `'agents'` is emitted!
-      ap.linkExternalPersona('liora', extMd)
-      expect(ap.getProfile('liora')?.personaSource.kind).toBe('external')
-      expect(existsSync(join(dshHome, 'agents', 'liora', '.external-persona.cache.md'))).toBe(true)
+      ap.linkExternalPersona('lyra', extMd)
+      expect(ap.getProfile('lyra')?.personaSource.kind).toBe('external')
+      expect(existsSync(join(dshHome, 'agents', 'lyra', '.external-persona.cache.md'))).toBe(true)
 
       harness.publishedTopics.length = 0
       const rollbackResp = await harness.postAction({
         action: 'rollback_persona_version',
-        agentId: 'liora',
+        agentId: 'lyra',
         versionId: oldestRetained.versionId,
       })
       expect(rollbackResp.status).toBe(200)
@@ -856,16 +856,16 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(rbJson.result.version.versionId).toBe(oldestRetained.versionId)
       expect(rbJson.result.persona.source).toEqual({ kind: 'managed', relPath: 'SOUL.md' })
       expect(rbJson.result.persona.content).toBe('# Iteration 5\nBody line 5')
-      expect(ap.getProfile('liora')?.personaSource).toEqual({ kind: 'managed', relPath: 'SOUL.md' })
-      expect(existsSync(join(dshHome, 'agents', 'liora', '.external-persona.cache.md'))).toBe(false)
+      expect(ap.getProfile('lyra')?.personaSource).toEqual({ kind: 'managed', relPath: 'SOUL.md' })
+      expect(existsSync(join(dshHome, 'agents', 'lyra', '.external-persona.cache.md'))).toBe(false)
       expect(harness.publishedTopics).toContain('agents')
 
       // Undo snapshot (`rollback_before`) is now at index 0 containing Iteration 25!
-      const afterRbList = ap.listPersonaVersions('liora')
+      const afterRbList = ap.listPersonaVersions('lyra')
       expect(afterRbList).toHaveLength(MAX_MANAGED_PERSONA_VERSIONS)
       expect(afterRbList[0]!.reason).toBe('rollback_before')
       expect(afterRbList[0]!.preview).toContain('Iteration 25')
-      const undoDetail = ap.getPersonaVersion('liora', afterRbList[0]!.versionId)
+      const undoDetail = ap.getPersonaVersion('lyra', afterRbList[0]!.versionId)
       expect(undoDetail.content).toBe('# Iteration 25\nBody line 25')
     } finally {
       await harness.close()
@@ -959,22 +959,13 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       const refreshed = await client.refreshExternalPersona('facade-agent')
       expect(refreshed.content).toContain('External v2')
 
-      // 7-9. backupCustomBundle / listCustomBundleBackups / rollbackCustomBundle
-      const bundleDir = join(dshHome, 'profiles', 'apsis', 'custom-bundles', 'my-bundle')
-      mkdirSync(bundleDir, { recursive: true })
-      writeFileSync(join(bundleDir, 'manifest.json'), '{"v":1}', 'utf8')
-
-      const backup = await client.backupCustomBundle('my-bundle', 'before edit')
-      expect(backup.bundleId).toBe('my-bundle')
-      expect(backup.note).toBe('before edit')
-
-      const backups = await client.listCustomBundleBackups()
-      expect(backups.some(b => b.backupId === backup.backupId)).toBe(true)
-
-      writeFileSync(join(bundleDir, 'manifest.json'), '{"v":2}', 'utf8')
-      const restored = await client.rollbackCustomBundle(backup.backupId)
-      expect(restored.backupId).toBe(backup.backupId)
-      expect(readFileSync(join(bundleDir, 'manifest.json'), 'utf8')).toBe('{"v":1}')
+      // 7. Obsolete custom bundle backup HTTP actions are rejected fail-closed (`B-P1-24`)
+      await expect(
+        client.invokeAction({ action: 'backup_custom_bundle', bundleId: 'my-bundle' } as never),
+      ).rejects.toThrow()
+      await expect(
+        client.invokeAction({ action: 'rollback_custom_bundle', backupId: 'b1' } as never),
+      ).rejects.toThrow()
     } finally {
       disposeClient()
       globalThis.fetch = origFetch
@@ -1183,30 +1174,30 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
     try {
       const ap = harness.ctx.apsisAgentProfile
       const store = ap.store
-      ap.createProfile({ agentId: 'liora', displayName: 'Liora', initialPersonaContent: '# Seed 0' })
+      ap.createProfile({ agentId: 'lyra', displayName: 'Lyra', initialPersonaContent: '# Seed 0' })
 
       // Populate exactly 20 retained versions (current SOUL.md is Seed 20, snapshots are Seed 19..Seed 0)
       for (let i = 1; i <= MAX_MANAGED_PERSONA_VERSIONS; i += 1) {
         stepPastSoulMergeWindow()
-        ap.writeManagedPersona('liora', `# Seed ${String(i)}`)
+        ap.writeManagedPersona('lyra', `# Seed ${String(i)}`)
       }
-      const baselineVersions = ap.listPersonaVersions('liora')
+      const baselineVersions = ap.listPersonaVersions('lyra')
       expect(baselineVersions).toHaveLength(MAX_MANAGED_PERSONA_VERSIONS)
       const baselineContents = baselineVersions.map(v => ({
         versionId: v.versionId,
-        content: ap.getPersonaVersion('liora', v.versionId).content,
+        content: ap.getPersonaVersion('lyra', v.versionId).content,
       }))
       const oldestVersion = baselineVersions[MAX_MANAGED_PERSONA_VERSIONS - 1]!
       expect(baselineContents[MAX_MANAGED_PERSONA_VERSIONS - 1]!.content).toBe('# Seed 0')
 
-      const historyDir = store.soulHistoryDirFor('liora')
+      const historyDir = store.soulHistoryDirFor('lyra')
       const assertAll20Intact = () => {
-        const curList = ap.listPersonaVersions('liora')
+        const curList = ap.listPersonaVersions('lyra')
         expect(curList.map(v => v.versionId)).toEqual(baselineVersions.map(v => v.versionId))
         const diskMdFiles = readdirSync(historyDir).filter(f => f.endsWith('.md'))
         expect(diskMdFiles).toHaveLength(MAX_MANAGED_PERSONA_VERSIONS)
         for (const expected of baselineContents) {
-          expect(ap.getPersonaVersion('liora', expected.versionId).content).toBe(expected.content)
+          expect(ap.getPersonaVersion('lyra', expected.versionId).content).toBe(expected.content)
         }
       }
 
@@ -1222,19 +1213,19 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         throw new Error('Simulated ENOSPC writing SOUL.md')
       }
       try {
-        expect(() => ap.writeManagedPersona('liora', '# Seed 21 failed')).toThrow(
+        expect(() => ap.writeManagedPersona('lyra', '# Seed 21 failed')).toThrow(
           /Simulated ENOSPC/,
         )
       } finally {
         storeInternals.writeManagedSoulFileSync = origWriteSoul
       }
-      expect(readFileSync(store.managedSoulPathFor('liora'), 'utf8')).toBe('# Seed 20')
+      expect(readFileSync(store.managedSoulPathFor('lyra'), 'utf8')).toBe('# Seed 20')
       assertAll20Intact()
 
       // B. Link external persona, then simulate profiles.json commit failure during writeManagedPersona,
       // rollbackPersonaVersion (targeting the 20th oldest version!), and unlinkExternalPersona!
-      ap.linkExternalPersona('liora', extMd)
-      expect(ap.getProfile('liora')?.personaSource.kind).toBe('external')
+      ap.linkExternalPersona('lyra', extMd)
+      expect(ap.getProfile('lyra')?.personaSource.kind).toBe('external')
 
       const origUpdateProfile = storeInternals.updateProfile.bind(store)
       storeInternals.updateProfile = () => {
@@ -1245,25 +1236,25 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         )
       }
       try {
-        expect(() => ap.writeManagedPersona('liora', '# Switch back failed')).toThrow(
+        expect(() => ap.writeManagedPersona('lyra', '# Switch back failed')).toThrow(
           /Simulated profiles\.json commit failure/,
         )
-        expect(readFileSync(store.managedSoulPathFor('liora'), 'utf8')).toBe('# Seed 20')
-        expect(ap.getProfile('liora')?.personaSource.kind).toBe('external')
+        expect(readFileSync(store.managedSoulPathFor('lyra'), 'utf8')).toBe('# Seed 20')
+        expect(ap.getProfile('lyra')?.personaSource.kind).toBe('external')
         assertAll20Intact()
 
-        expect(() => ap.rollbackPersonaVersion('liora', oldestVersion.versionId)).toThrow(
+        expect(() => ap.rollbackPersonaVersion('lyra', oldestVersion.versionId)).toThrow(
           /Simulated profiles\.json commit failure/,
         )
-        expect(readFileSync(store.managedSoulPathFor('liora'), 'utf8')).toBe('# Seed 20')
-        expect(ap.getProfile('liora')?.personaSource.kind).toBe('external')
+        expect(readFileSync(store.managedSoulPathFor('lyra'), 'utf8')).toBe('# Seed 20')
+        expect(ap.getProfile('lyra')?.personaSource.kind).toBe('external')
         assertAll20Intact()
 
-        expect(() => ap.unlinkExternalPersona('liora', true)).toThrow(
+        expect(() => ap.unlinkExternalPersona('lyra', true)).toThrow(
           /Simulated profiles\.json commit failure/,
         )
-        expect(readFileSync(store.managedSoulPathFor('liora'), 'utf8')).toBe('# Seed 20')
-        expect(ap.getProfile('liora')?.personaSource.kind).toBe('external')
+        expect(readFileSync(store.managedSoulPathFor('lyra'), 'utf8')).toBe('# Seed 20')
+        expect(ap.getProfile('lyra')?.personaSource.kind).toBe('external')
         assertAll20Intact()
       } finally {
         storeInternals.updateProfile = origUpdateProfile
@@ -1282,10 +1273,10 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         writeFileSync(indexPath, corruptRaw, 'utf8')
 
         for (const op of [
-          () => ap.listPersonaVersions('liora'),
-          () => ap.getPersonaVersion('liora', oldestVersion.versionId),
-          () => ap.writeManagedPersona('liora', '# Edit while index corrupt'),
-          () => ap.rollbackPersonaVersion('liora', oldestVersion.versionId),
+          () => ap.listPersonaVersions('lyra'),
+          () => ap.getPersonaVersion('lyra', oldestVersion.versionId),
+          () => ap.writeManagedPersona('lyra', '# Edit while index corrupt'),
+          () => ap.rollbackPersonaVersion('lyra', oldestVersion.versionId),
         ]) {
           try {
             op()
@@ -1300,7 +1291,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
         // HTTP route maps corrupt index.json cleanly to 409 APSIS_AGENT_READONLY_STORAGE
         const httpResp = await harness.postAction({
           action: 'list_persona_versions',
-          agentId: 'liora',
+          agentId: 'lyra',
         })
         expect(httpResp.status).toBe(409)
         expect(((await httpResp.json()) as { code?: string }).code).toBe(
@@ -1309,7 +1300,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
         // Corrupt index.json was NOT overwritten with a 1-entry array, SOUL.md untouched, and all 20 .md files intact!
         expect(readFileSync(indexPath, 'utf8')).toBe(corruptRaw)
-        expect(readFileSync(store.managedSoulPathFor('liora'), 'utf8')).toBe('# Seed 20')
+        expect(readFileSync(store.managedSoulPathFor('lyra'), 'utf8')).toBe('# Seed 20')
         expect(readdirSync(historyDir).filter(f => f.endsWith('.md'))).toHaveLength(
           MAX_MANAGED_PERSONA_VERSIONS,
         )
@@ -1321,7 +1312,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
       // Contrast: missing index.json (`ENOENT`) cleanly returns empty array `[]`
       rmSync(indexPath, { force: true })
-      expect(ap.listPersonaVersions('liora')).toEqual([])
+      expect(ap.listPersonaVersions('lyra')).toEqual([])
     } finally {
       await harness.close()
     }
@@ -1336,16 +1327,16 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
     try {
       const ap = harness.ctx.apsisAgentProfile
       const store = ap.store
-      ap.createProfile({ agentId: 'liora', displayName: 'Liora' })
+      ap.createProfile({ agentId: 'lyra', displayName: 'Lyra' })
       ap.createProfile({ agentId: 'temp-avatar', displayName: 'Temp Avatar' })
 
       // Upload initial avatar A
       const uploadA = ap.uploadAvatar({
-        agentId: 'liora',
+        agentId: 'lyra',
         mimeType: 'image/png',
         dataBase64: makePngBytes(32).toString('base64'),
       })
-      const fileA = join(store.agentDirFor('liora'), uploadA.avatar.split('/').pop()!)
+      const fileA = join(store.agentDirFor('lyra'), uploadA.avatar.split('/').pop()!)
       expect(existsSync(fileA)).toBe(true)
 
       const getAOk = await fetch(`${harness.baseUrl}${uploadA.avatar}`, {
@@ -1370,11 +1361,11 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
       // 1. Replace avatar A with avatar B -> A lingers on disk, yet GET & HEAD for A immediately return 404!
       const uploadB = ap.uploadAvatar({
-        agentId: 'liora',
+        agentId: 'lyra',
         mimeType: 'image/jpeg',
         dataBase64: makeJpegBytes(32).toString('base64'),
       })
-      const fileB = join(store.agentDirFor('liora'), uploadB.avatar.split('/').pop()!)
+      const fileB = join(store.agentDirFor('lyra'), uploadB.avatar.split('/').pop()!)
       expect(existsSync(fileA)).toBe(true)
       expect(existsSync(fileB)).toBe(true)
       expect(store.getPendingStaleAvatarCount()).toBeGreaterThanOrEqual(1)
@@ -1396,7 +1387,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(getBOk.status).toBe(200)
 
       // 2. Replace avatar B with external URL -> B lingers on disk, GET & HEAD return 404!
-      ap.updateProfile('liora', { avatar: 'https://example.com/remote.png' })
+      ap.updateProfile('lyra', { avatar: 'https://example.com/remote.png' })
       expect(existsSync(fileB)).toBe(true)
       const getBStale = await fetch(`${harness.baseUrl}${uploadB.avatar}`, {
         headers: { 'x-apsis-token': harness.token },
@@ -1405,12 +1396,12 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
 
       // 3. Upload avatar C then clear via avatar: null -> C lingers on disk, GET & HEAD return 404!
       const uploadC = ap.uploadAvatar({
-        agentId: 'liora',
+        agentId: 'lyra',
         mimeType: 'image/webp',
         dataBase64: makeWebpBytes(32).toString('base64'),
       })
-      const fileC = join(store.agentDirFor('liora'), uploadC.avatar.split('/').pop()!)
-      ap.updateProfile('liora', { avatar: null })
+      const fileC = join(store.agentDirFor('lyra'), uploadC.avatar.split('/').pop()!)
+      ap.updateProfile('lyra', { avatar: null })
       expect(existsSync(fileC)).toBe(true)
       const getCStale = await fetch(`${harness.baseUrl}${uploadC.avatar}`, {
         headers: { 'x-apsis-token': harness.token },
@@ -1445,7 +1436,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
       expect(getACleanup.status).toBe(404)
       expect(existsSync(fileA)).toBe(false)
 
-      ap.updateProfile('liora', { bio: 'Trigger pending stale cleanup retry' })
+      ap.updateProfile('lyra', { bio: 'Trigger pending stale cleanup retry' })
       expect(existsSync(fileB)).toBe(false)
       expect(existsSync(fileC)).toBe(false)
       expect(existsSync(fileD)).toBe(false)
@@ -1480,7 +1471,7 @@ describe('Phase 4 Batch 5 · homeGreeting, Local Avatars & Managed SOUL.md Histo
           registeredAvatarRoute!.handler(
             {
               method: 'GET',
-              url: `${AGENT_PROFILE_AVATARS_PATH}/liora/avatar-9999-beef.png`,
+              url: `${AGENT_PROFILE_AVATARS_PATH}/lyra/avatar-9999-beef.png`,
               headers: {},
             } as IncomingMessage,
             {

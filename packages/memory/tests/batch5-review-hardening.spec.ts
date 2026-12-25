@@ -222,7 +222,7 @@ async function bootReviewHost(options: {
       externalIndexRootDir: join(root, 'cache', 'memory-index'),
       externalModelsCacheDir: join(root, 'cache', 'models'),
       externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       enabled: { get: () => enabledRef.value } as never,
       autoDreamOnIdle: { get: () => false } as never,
       sharePublicFacts: { get: () => shareRef.value } as never,
@@ -305,16 +305,16 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     const host = await bootReviewHost({ label: 'p1-01-junction' })
     try {
       const mem = host.ctx.apsisMemory
-      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
-      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const lyraPaths = mem.topology.ensureAgentScaffold('lyra')
+      const celiaPaths = mem.topology.ensureAgentScaffold('celia')
 
-      const clairItem = await host.postAction<RememberItemResult>({
+      const celiaItem = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'clair',
-        text: '澄澄的私密偏好：极简冷色调界面',
+        agentId: 'celia',
+        text: '栖桐的私密偏好：极简冷色调界面',
       })
-      expect(clairItem.status).toBe(200)
-      const clairItemId = clairItem.body.result!.itemId!
+      expect(celiaItem.status).toBe(200)
+      const celiaItemId = celiaItem.body.result!.itemId!
 
       const outsideDir = join(host.root, 'outside-secret-dir')
       mkdirSync(outsideDir, { recursive: true })
@@ -330,36 +330,36 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
         'utf8',
       )
 
-      // A. Replace `agents/liora/journal` with junction -> outsideDir (leaf file `secret.md` is a normal file!)
-      rmSync(lioraPaths.journalDir, { recursive: true, force: true })
-      createDirLink(outsideDir, lioraPaths.journalDir)
+      // A. Replace `agents/lyra/journal` with junction -> outsideDir (leaf file `secret.md` is a normal file!)
+      rmSync(lyraPaths.journalDir, { recursive: true, force: true })
+      createDirLink(outsideDir, lyraPaths.journalDir)
 
       const readEscaped = await host.postAction({
         action: 'read_memory_file',
-        agentId: 'liora',
-        relPath: 'agents/liora/journal/secret.md',
+        agentId: 'lyra',
+        relPath: 'agents/lyra/journal/secret.md',
       })
       expect(readEscaped.status).toBe(403)
       expect(readEscaped.body.code).toBe('APSIS_MEMORY_PERMISSION_DENIED')
 
       const listFilesEscaped = await host.postAction({
         action: 'list_memory_files',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(listFilesEscaped.status).toBe(403)
       expect(listFilesEscaped.body.code).toBe('APSIS_MEMORY_PERMISSION_DENIED')
 
       // Restore journalDir
-      rmSync(lioraPaths.journalDir, { recursive: true, force: true })
-      mkdirSync(lioraPaths.journalDir, { recursive: true })
+      rmSync(lyraPaths.journalDir, { recursive: true, force: true })
+      mkdirSync(lyraPaths.journalDir, { recursive: true })
 
-      // B. Replace `agents/liora/items` with junction -> `agents/clair/items` (cross-agent escape inside memoryRootDir!)
-      rmSync(lioraPaths.itemsDir, { recursive: true, force: true })
-      createDirLink(clairPaths.itemsDir, lioraPaths.itemsDir)
+      // B. Replace `agents/lyra/items` with junction -> `agents/celia/items` (cross-agent escape inside memoryRootDir!)
+      rmSync(lyraPaths.itemsDir, { recursive: true, force: true })
+      createDirLink(celiaPaths.itemsDir, lyraPaths.itemsDir)
 
       const listItemsCrossAgent = await host.postAction({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'agent',
       })
       expect(listItemsCrossAgent.status).toBe(403)
@@ -367,17 +367,17 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const updateCrossAgent = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'agent',
-        itemId: clairItemId,
+        itemId: celiaItemId,
         text: '尝试通过 junction 跨角色篡改',
       })
       expect(updateCrossAgent.status).toBe(403)
       expect(updateCrossAgent.body.code).toBe('APSIS_MEMORY_PERMISSION_DENIED')
 
       // Restore itemsDir
-      rmSync(lioraPaths.itemsDir, { recursive: true, force: true })
-      mkdirSync(lioraPaths.itemsDir, { recursive: true })
+      rmSync(lyraPaths.itemsDir, { recursive: true, force: true })
+      mkdirSync(lyraPaths.itemsDir, { recursive: true })
 
       // C. Replace `shared` with junction -> outsideDir
       rmSync(mem.topology.sharedDir, { recursive: true, force: true })
@@ -385,7 +385,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const listTombsEscaped = await host.postAction({
         action: 'list_tombstones',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'shared',
       })
       expect(listTombsEscaped.status).toBe(403)
@@ -393,7 +393,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const listSharedItemsEscaped = await host.postAction({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'shared',
       })
       expect(listSharedItemsEscaped.status).toBe(403)
@@ -401,7 +401,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const readSharedEscaped = await host.postAction({
         action: 'read_memory_file',
-        agentId: 'liora',
+        agentId: 'lyra',
         relPath: 'shared/facts.md',
       })
       expect(readSharedEscaped.status).toBe(403)
@@ -437,18 +437,18 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Seed an item, a pending growth proposal, and an accepted growth proposal (creating a persona backup version)
       const rem = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '测试主开关关闭时的记忆条目',
       })
       expect(rem.status).toBe(200)
       const itemId = rem.body.result!.itemId!
 
-      const lioraPaths = host.ctx.apsisMemory.topology.ensureAgentScaffold('liora')
+      const lyraPaths = host.ctx.apsisMemory.topology.ensureAgentScaffold('lyra')
       const nowIso = new Date().toISOString()
       const acceptedPropId = 'gp_acc01'
       const pendingPropId = 'gp_pen02'
       host.ctx.apsisMemory.cas.write(
-        lioraPaths.growthProposalsFile,
+        lyraPaths.growthProposalsFile,
         serializeGrowthProposalRecords([
           {
             id: acceptedPropId,
@@ -483,7 +483,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const acceptRes = await host.postAction({
         action: 'review_growth_proposal',
-        agentId: 'liora',
+        agentId: 'lyra',
         proposalId: acceptedPropId,
         decision: 'accept',
       })
@@ -491,7 +491,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const versions = await host.postAction<PersonaVersionBackupSummary[]>({
         action: 'list_persona_versions',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       const versionId = versions.body.result![0]!.versionId
 
@@ -501,7 +501,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const reviewDisabled = await host.postAction({
         action: 'review_growth_proposal',
-        agentId: 'liora',
+        agentId: 'lyra',
         proposalId: pendingPropId,
         decision: 'accept',
       })
@@ -511,7 +511,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const rollbackDisabled = await host.postAction({
         action: 'rollback_persona_version',
-        agentId: 'liora',
+        agentId: 'lyra',
         versionId,
       })
       expect(rollbackDisabled.status).toBe(409)
@@ -524,7 +524,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
           label: 'remember_item (agent)',
           payload: {
             action: 'remember_item',
-            agentId: 'liora',
+            agentId: 'lyra',
             text: '排队中被关闭阻断的私有记忆',
           },
         },
@@ -532,7 +532,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
           label: 'remember_item (shared_facts)',
           payload: {
             action: 'remember_item',
-            agentId: 'liora',
+            agentId: 'lyra',
             category: 'shared_facts',
             text: '排队中被关闭阻断的共享记忆',
           },
@@ -541,7 +541,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
           label: 'update_memory_item',
           payload: {
             action: 'update_memory_item',
-            agentId: 'liora',
+            agentId: 'lyra',
             itemId,
             text: '排队中被关闭阻断的编辑',
           },
@@ -550,7 +550,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
           label: 'add_quick_note',
           payload: {
             action: 'add_quick_note',
-            agentId: 'liora',
+            agentId: 'lyra',
             text: '排队中被关闭阻断的速记',
           },
         },
@@ -564,8 +564,8 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
         })
         const blocker = host.ctx.apsisCoreInfra.enqueueTask({
           kind: 'test:queue-gate',
-          label: `Hold agent:liora queue for ${qc.label}`,
-          scopeKey: 'agent:liora',
+          label: `Hold agent:lyra queue for ${qc.label}`,
+          scopeKey: 'agent:lyra',
           priority: 'high',
           preemptible: false,
           async run() {
@@ -590,14 +590,14 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // D. While disabled, read-only browsing, search, and forget_item MUST remain allowed!
       const browseRes = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(browseRes.status).toBe(200)
       expect(browseRes.body.result?.items.some(i => i.itemId === itemId)).toBe(true)
 
       const searchRes = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '主开关',
         bypassGreetingShortCircuit: true,
       })
@@ -606,7 +606,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const forgetRes = await host.postAction<ForgetItemResult>({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId,
         reason: '关闭态仍允许显式遗忘',
       })
@@ -655,7 +655,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Seed and index items while enabled -> confirm real worker HTTP spy receives embedding calls
       const rem1 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '喜欢在雨夜喝手冲曼特宁咖啡并听黑胶爵士',
       })
       expect(rem1.status).toBe(200)
@@ -665,20 +665,20 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       enabledRef.value = false
       ;(host.ctx as unknown as { emit(e: string): void }).emit('loader/volatile-update')
 
-      const factsPath = host.ctx.apsisMemory.topology.forAgent('liora').itemFiles.facts_and_prefs
+      const factsPath = host.ctx.apsisMemory.topology.forAgent('lyra').itemFiles.facts_and_prefs
       writeFileSync(
         factsPath,
         `${readFileSync(factsPath, 'utf8')}- 新增未向量化条目：偏爱蓝山咖啡 <!-- id:m_unvec001 src:manual since:2026-12-02 -->\n`,
         'utf8',
       )
-      await host.ctx.apsisMemory.reconcileAgentIndex('liora', false, false)
+      await host.ctx.apsisMemory.reconcileAgentIndex('lyra', false, false)
 
       const callsAtDisable = embedHttpCallCount
 
       // Run search_memory (both interactive & default) and direct searchMemory while disabled
       const search1 = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '曼特宁咖啡',
         bypassGreetingShortCircuit: true,
       })
@@ -687,7 +687,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const search2 = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '蓝山咖啡',
         bypassGreetingShortCircuit: false,
       })
@@ -695,7 +695,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       expect(search2.body.result?.hits.some(h => h.itemId === 'm_unvec001')).toBe(true)
 
       const direct = await host.ctx.apsisMemory.searchMemory({
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '曼特宁咖啡',
       })
       expect(direct.hits.length).toBeGreaterThan(0)
@@ -714,14 +714,14 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     try {
       const rem = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '初始咖啡偏好：浅烘耶加雪菲',
       })
       const itemId = rem.body.result!.itemId!
 
       const listed = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       const item0 = listed.body.result!.items.find(i => i.itemId === itemId)!
       expect(item0.fileSha256).toMatch(/^[a-f0-9]{64}$/)
@@ -731,7 +731,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // First edit succeeds and updates content
       const edit1 = await host.postAction<UpdateMemoryItemResult>({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId,
         text: '第一次合法修改：中深烘曼特宁',
         expectedFileMtimeMs: origMtime,
@@ -743,7 +743,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       expect(sha1).not.toBe(origSha)
 
       // Preserve the EXACT original mtimeMs on disk (simulating same-millisecond write or preserved mtime!)
-      const factsPath = host.ctx.apsisMemory.topology.forAgent('liora').itemFiles.facts_and_prefs
+      const factsPath = host.ctx.apsisMemory.topology.forAgent('lyra').itemFiles.facts_and_prefs
       const preservedDate = new Date(origMtime)
       utimesSync(factsPath, preservedDate, preservedDate)
       expect(Math.trunc(statSync(factsPath).mtimeMs)).toBe(origMtime)
@@ -751,7 +751,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Stale client with matching mtimeMs but old fileSha256 MUST be rejected with 409 APSIS_MEMORY_CAS_CONFLICT!
       const staleEdit = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId,
         text: '过期客户端尝试覆盖',
         expectedFileMtimeMs: origMtime,
@@ -768,7 +768,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Fresh client using sha1 + matching mtimeMs succeeds and yields fresh sha2
       const edit2 = await host.postAction<UpdateMemoryItemResult>({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId,
         text: '基于最新哈希的第二次修改',
         expectedFileMtimeMs: origMtime,
@@ -792,19 +792,19 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     try {
       const remShared1 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'shared_facts',
         text: '共享事实一：本地构建使用 Node 24',
       })
       const remShared2 = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'shared_facts',
         text: '共享事实二：文档目录使用 UTF-8 编码',
       })
       const remAgent = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'facts_and_prefs',
         text: '角色私有事实：喜欢雨声白噪音',
       })
@@ -816,7 +816,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // With sharePublicFacts === true, scope: 'agent' MUST NOT touch shared/facts.md!
       const agentScopeMiss = await host.postAction<ForgetItemResult>({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'agent',
         itemId: shared1Id,
       })
@@ -826,7 +826,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // scope: 'shared' MUST NOT touch agent files!
       const sharedScopeMiss = await host.postAction<ForgetItemResult>({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'shared',
         itemId: agentItemId,
       })
@@ -838,7 +838,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       shareRef.value = false
       const omittedWhenShareOff = await host.postAction<ForgetItemResult>({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: shared1Id,
       })
       expect(omittedWhenShareOff.status).toBe(200)
@@ -846,7 +846,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const explicitSharedWhenOff = await host.postAction<ForgetItemResult>({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         scope: 'shared',
         itemId: shared1Id,
         reason: '明确作用域遗忘共享事实',
@@ -859,7 +859,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       shareRef.value = true
       const omittedFallback = await host.postAction<ForgetItemResult>({
         action: 'forget_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: shared2Id,
       })
       expect(omittedFallback.status).toBe(200)
@@ -874,7 +874,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     const host = await bootReviewHost({ label: 'p1-07-tombstone-update' })
     try {
       const mem = host.ctx.apsisMemory
-      const paths = mem.topology.ensureAgentScaffold('liora')
+      const paths = mem.topology.ensureAgentScaffold('lyra')
 
       // Seed tombstones covering: (1) itemId `m_tomb_id01`, (2) src anchor `s_sess88#t3-5`, (3) fingerprint for `蓝莓芝士蛋糕`
       writeFileSync(
@@ -912,7 +912,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // A. Tombstoned by itemId: pin-only toggle AND text edit -> 409 APSIS_MEMORY_CONFLICT
       const pinTombId = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: 'm_tomb_id01',
         text: '重现的旧条目文本',
         pinned: true,
@@ -922,7 +922,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const editTombId = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: 'm_tomb_id01',
         text: '改写成全新无害文本',
       })
@@ -932,7 +932,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // B. Tombstoned by src anchor (`s_sess88#t4` overlaps `s_sess88#t3-5`): pin-only toggle AND text edit -> 409!
       const pinTombSrc = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: 'm_src_hit01',
         text: '来自被遗忘会话轮次的记录',
         pinned: true,
@@ -942,7 +942,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const editTombSrc = await host.postAction({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: 'm_src_hit01',
         text: '改写来源锚点命中的条目',
       })
@@ -957,11 +957,11 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     const host = await bootReviewHost({ label: 'p1-08-search-live' })
     try {
       const mem = host.ctx.apsisMemory
-      const factsPath = mem.topology.forAgent('liora').itemFiles.facts_and_prefs
+      const factsPath = mem.topology.forAgent('lyra').itemFiles.facts_and_prefs
 
       const rem = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '偏爱碳焙铁观音与紫砂壶冲泡',
       })
       const itemId = rem.body.result!.itemId!
@@ -969,7 +969,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Confirm indexed in SQLite
       const initialSearch = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '铁观音',
       })
       expect(initialSearch.body.result?.hits).toHaveLength(1)
@@ -980,7 +980,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const afterEditSearch = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '铁观音',
       })
       expect(afterEditSearch.status).toBe(200)
@@ -996,7 +996,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const afterWipeSearch = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '铁观音',
       })
       expect(afterWipeSearch.status).toBe(200)
@@ -1006,7 +1006,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Background reconcile clears stale SQLite rows cleanly
       await sleep(150)
       const snap = (await host.getSnapshotHttp()).body
-      expect(snap.agents.liora?.indexStats.activeItemCount).toBe(0)
+      expect(snap.agents.lyra?.indexStats.activeItemCount).toBe(0)
     } finally {
       await host.dispose()
     }
@@ -1018,7 +1018,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       const mem = host.ctx.apsisMemory
       const rem = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '待测试部分降级韧性的初始文本',
       })
       const itemId = rem.body.result!.itemId!
@@ -1034,7 +1034,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       host.publishedTopics.length = 0
       const editRes = await host.postAction<UpdateMemoryItemResult>({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId,
         text: '主账本已成功提交的新文本',
         pinned: true,
@@ -1046,7 +1046,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       expect(editRes.body.result?.item.text).toBe('主账本已成功提交的新文本')
       expect(editRes.body.result?.item.pinned).toBe(true)
 
-      const factsPath = mem.topology.forAgent('liora').itemFiles.facts_and_prefs
+      const factsPath = mem.topology.forAgent('lyra').itemFiles.facts_and_prefs
       const diskSnap = readFileWithShaReadOnly(factsPath)
       expect(diskSnap.content).toContain('主账本已成功提交的新文本')
       expect(editRes.body.result?.item.fileSha256).toBe(diskSnap.sha256)
@@ -1146,11 +1146,11 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     const host = await bootReviewHost({ label: 'p2-01-cas-watcher' })
     try {
       const mem = host.ctx.apsisMemory
-      const paths = mem.topology.forAgent('liora')
+      const paths = mem.topology.forAgent('lyra')
 
       await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         text: '初始已记录条目：使用 pnpm 管理依赖',
       })
 
@@ -1166,13 +1166,13 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Exercise ALL read-only endpoints
       const listRes = await host.postAction<ListMemoryItemsResult>({
         action: 'list_memory_items',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(listRes.status).toBe(200)
 
       const searchRes = await host.postAction<MemorySearchResult>({
         action: 'search_memory',
-        agentId: 'liora',
+        agentId: 'lyra',
         query: '雨声',
         bypassGreetingShortCircuit: true,
       })
@@ -1180,14 +1180,14 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const readRes = await host.postAction({
         action: 'read_memory_file',
-        agentId: 'liora',
-        relPath: 'agents/liora/items/facts_and_prefs.md',
+        agentId: 'lyra',
+        relPath: 'agents/lyra/items/facts_and_prefs.md',
       })
       expect(readRes.status).toBe(200)
 
       const tombRes = await host.postAction({
         action: 'list_tombstones',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(tombRes.status).toBe(200)
 
@@ -1207,17 +1207,17 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     const host = await bootReviewHost({ label: 'p2-02-preserve-self' })
     try {
       const mem = host.ctx.apsisMemory
-      const paths = mem.topology.ensureAgentScaffold('liora')
+      const paths = mem.topology.ensureAgentScaffold('lyra')
 
       const remSelf = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'facts_and_prefs',
         text: '我偏爱干净克制且留有呼吸感的界面排版',
       })
       const remPref = await host.postAction<RememberItemResult>({
         action: 'remember_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         category: 'facts_and_prefs',
         text: '写代码前习惯先厘清核心数据边界',
       })
@@ -1246,7 +1246,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Pin-toggle and edit the facts_and_prefs item
       const editRes = await host.postAction<UpdateMemoryItemResult>({
         action: 'update_memory_item',
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: prefItemId,
         text: '写代码前习惯先厘清核心数据边界与状态不变量',
         pinned: true,
@@ -1296,7 +1296,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Page 1 (limit=2) -> ['hist-5', 'hist-tie-a']
       const p1 = await host.postAction<HistoricalSessionsPreview>({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         limit: 2,
       })
       expect(p1.status).toBe(200)
@@ -1314,7 +1314,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const p2 = await host.postAction<HistoricalSessionsPreview>({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         cursor: cursor1,
         limit: 2,
       })
@@ -1330,7 +1330,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
 
       const p3 = await host.postAction<HistoricalSessionsPreview>({
         action: 'preview_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
         cursor: cursor2,
         limit: 2,
       })
@@ -1385,7 +1385,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       // Omit `maxSessions` (must default & clamp to <= 50!)
       const res = await host.postAction<RunDreamingResult>({
         action: 'consolidate_historical_sessions',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(res.status).toBe(200)
       expect(res.body.result?.processedSessions).toBe(50)

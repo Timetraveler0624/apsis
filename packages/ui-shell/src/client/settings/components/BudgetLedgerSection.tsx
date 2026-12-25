@@ -150,8 +150,8 @@ function deriveBreakdownFromRecords(
     .sort(
       (a, b) =>
         b.bucket.totalInputTokens +
-        b.bucket.outputTokens -
-        (a.bucket.totalInputTokens + a.bucket.outputTokens) ||
+        Math.max(b.bucket.outputTokens, b.bucket.reasoningTokens) -
+        (a.bucket.totalInputTokens + Math.max(a.bucket.outputTokens, a.bucket.reasoningTokens)) ||
         b.bucket.callCount - a.bucket.callCount,
     )
 }

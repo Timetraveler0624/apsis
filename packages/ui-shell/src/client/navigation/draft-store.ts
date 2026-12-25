@@ -1,14 +1,21 @@
 import { normalizeApsisSessionId } from '../chat/apsis-stores.js'
 import type { HostObservable } from '../shell/layout-store.js'
 
-/** Persisted Apsis-owned draft bucket key (Home partner/workspace drafts + Lounge room drafts). */
+/** Legacy monolithic Apsis draft bucket key (read-only lossless migration source). */
 export const APSIS_DRAFTS_STORAGE_KEY = 'apsis.drafts.v1'
+
+/** Per-draft storage key prefix for Home blank-session drafts (`apsis.draft.home.<encodedKey>`). */
+export const APSIS_HOME_DRAFT_STORAGE_PREFIX = 'apsis.draft.home.'
+
+/** Per-draft storage key prefix for Lounge room drafts (`apsis.draft.lounge.<encodedRoomId>`). */
+export const APSIS_LOUNGE_DRAFT_STORAGE_PREFIX = 'apsis.draft.lounge.'
 
 /** Upstream DSH `dsh-client-ui-conversation` per-session persisted store prefix. */
 export const DSH_CONVERSATION_STORAGE_PREFIX = 'dsh.conversation.'
 
 const MAX_ENTRIES_PER_BUCKET = 120
-const MAX_DRAFT_CHARS = 32_768
+export const MAX_STORED_DRAFTS = MAX_ENTRIES_PER_BUCKET
+export const MAX_DRAFT_CHARS = 32_768
 const DEFAULT_AGENT_KEY = 'default'
 const DEFAULT_WORKSPACE_KEY = '__default__'
 
@@ -35,10 +42,9 @@ interface PersistedDraftEntry {
   readonly updatedAt: number
 }
 
-interface PersistedDraftPayload {
-  readonly version: 1
-  readonly home: Record<string, PersistedDraftEntry>
-  readonly lounge: Record<string, PersistedDraftEntry>
+interface PersistedDraftBuckets {
+  home: Record<string, PersistedDraftEntry>
+  lounge: Record<string, PersistedDraftEntry>
 }
 
 export interface DshStoredDraftReading {
@@ -124,9 +130,19 @@ function getDefaultWindow(): DraftWindowLike | undefined {
   return typeof window !== 'undefined' ? window : undefined
 }
 
-function clampDraftText(raw: string): string {
-  if (raw.length <= MAX_DRAFT_CHARS) return raw
-  return raw.slice(0, MAX_DRAFT_CHARS)
+/**
+ * Truncates text to at most `maxChars` UTF-16 code units without splitting a UTF-16 surrogate pair
+ * (preventing broken trailing high-surrogates when clamping emoji-heavy drafts).
+ */
+export function clampDraftText(raw: string, maxChars: number = MAX_DRAFT_CHARS): string {
+  if (raw.length <= maxChars) return raw
+  if (maxChars <= 0) return ''
+  let end = maxChars
+  const lastCode = raw.charCodeAt(end - 1)
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    end -= 1
+  }
+  return raw.slice(0, end)
 }
 
 function hasVisibleDraftText(text: string): boolean {
@@ -165,6 +181,39 @@ export function buildHomeDraftKey(
     typeof agentId === 'string' && agentId.trim().length > 0 ? agentId.trim() : DEFAULT_AGENT_KEY
   const wsKey = normalizeDraftWorkspaceKey(workspace)
   return `${encodeURIComponent(cleanAgent)}::${encodeURIComponent(wsKey)}`
+}
+
+export function buildHomeDraftStorageKey(homeKey: string): string {
+  return `${APSIS_HOME_DRAFT_STORAGE_PREFIX}${encodeURIComponent(homeKey)}`
+}
+
+export function buildLoungeDraftStorageKey(roomSessionId: string): string {
+  const norm = normalizeApsisSessionId(roomSessionId)
+  return `${APSIS_LOUNGE_DRAFT_STORAGE_PREFIX}${encodeURIComponent(norm)}`
+}
+
+function decodeHomeDraftStorageKey(storageKey: string): string | null {
+  if (!storageKey.startsWith(APSIS_HOME_DRAFT_STORAGE_PREFIX)) return null
+  const encoded = storageKey.slice(APSIS_HOME_DRAFT_STORAGE_PREFIX.length)
+  if (!encoded) return null
+  try {
+    const decoded = decodeURIComponent(encoded)
+    return decoded.length > 0 ? decoded : null
+  } catch {
+    return null
+  }
+}
+
+function decodeLoungeDraftStorageKey(storageKey: string): string | null {
+  if (!storageKey.startsWith(APSIS_LOUNGE_DRAFT_STORAGE_PREFIX)) return null
+  const encoded = storageKey.slice(APSIS_LOUNGE_DRAFT_STORAGE_PREFIX.length)
+  if (!encoded) return null
+  try {
+    const norm = normalizeApsisSessionId(decodeURIComponent(encoded))
+    return norm.length > 0 ? norm : null
+  } catch {
+    return null
+  }
 }
 
 function candidateDshStorageKeys(sessionId: string): readonly string[] {
@@ -338,7 +387,29 @@ function scanDshDraftSessionIds(storage: DraftStorageLike | undefined): Set<stri
   return found
 }
 
-function sanitizeBucket(
+function parseSingleDraftEntry(raw: string | null | undefined): PersistedDraftEntry | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed === 'string') {
+      return hasVisibleDraftText(parsed) ? { text: clampDraftText(parsed), updatedAt: 0 } : null
+    }
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const rec = parsed as { readonly text?: unknown; readonly updatedAt?: unknown }
+      if (typeof rec.text === 'string' && hasVisibleDraftText(rec.text)) {
+        const ts =
+          typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0
+        return { text: clampDraftText(rec.text), updatedAt: ts }
+      }
+    }
+    return null
+  } catch {
+    // Plain unquoted string fallback
+    return hasVisibleDraftText(raw) ? { text: clampDraftText(raw), updatedAt: 0 } : null
+  }
+}
+
+function sanitizeLegacyBucket(
   rawBucket: unknown,
 ): Record<string, PersistedDraftEntry> {
   const result: Record<string, PersistedDraftEntry> = {}
@@ -370,51 +441,215 @@ function sanitizeBucket(
   return result
 }
 
-function readApsisDraftPayload(
+function writeSingleDraftKey(
+  storageKey: string,
+  entry: PersistedDraftEntry | null,
   storage: DraftStorageLike | undefined,
-): PersistedDraftPayload {
-  const empty: PersistedDraftPayload = { version: 1, home: {}, lounge: {} }
-  if (!storage) return empty
+): boolean {
+  if (!storage) return false
   try {
-    const raw = storage.getItem(APSIS_DRAFTS_STORAGE_KEY)
-    if (!raw) return empty
-    const parsed: unknown = JSON.parse(raw)
-    if (typeof parsed !== 'object' || parsed === null) return empty
-    const rec = parsed as { readonly home?: unknown; readonly lounge?: unknown }
-    return {
-      version: 1,
-      home: sanitizeBucket(rec.home),
-      lounge: sanitizeBucket(rec.lounge),
+    if (!entry || !hasVisibleDraftText(entry.text)) {
+      storage.removeItem(storageKey)
+      return true
     }
-  } catch {
-    return empty
-  }
-}
-
-function pruneBucketInPlace(bucket: Record<string, PersistedDraftEntry>): void {
-  const keys = Object.keys(bucket)
-  if (keys.length <= MAX_ENTRIES_PER_BUCKET) return
-  const sorted = keys.sort((a, b) => (bucket[b]?.updatedAt ?? 0) - (bucket[a]?.updatedAt ?? 0))
-  for (const dropKey of sorted.slice(MAX_ENTRIES_PER_BUCKET)) {
-    delete bucket[dropKey]
-  }
-}
-
-function writeApsisDraftPayload(
-  payload: PersistedDraftPayload,
-  storage: DraftStorageLike | undefined,
-): void {
-  if (!storage) return
-  try {
-    const homeKeys = Object.keys(payload.home)
-    const loungeKeys = Object.keys(payload.lounge)
-    if (homeKeys.length === 0 && loungeKeys.length === 0) {
-      storage.removeItem(APSIS_DRAFTS_STORAGE_KEY)
-      return
-    }
-    storage.setItem(APSIS_DRAFTS_STORAGE_KEY, JSON.stringify(payload))
+    storage.setItem(storageKey, JSON.stringify({ text: entry.text, updatedAt: entry.updatedAt }))
+    return true
   } catch {
     // Ignore storage quota or private-mode restrictions.
+    return false
+  }
+}
+
+/**
+ * Reads all per-key Home & Lounge drafts from storage and losslessly migrates any legacy
+ * monolithic `apsis.drafts.v1` blob into independent per-draft storage keys so concurrent
+ * windows editing different drafts never clobber each other (`U01`).
+ */
+function readAndMigrateApsisDrafts(
+  storage: DraftStorageLike | undefined,
+): PersistedDraftBuckets {
+  const home: Record<string, PersistedDraftEntry> = {}
+  const lounge: Record<string, PersistedDraftEntry> = {}
+  if (!storage) return { home, lounge }
+
+  // 1. Scan independent per-draft storage keys first (authoritative)
+  if (typeof storage.key === 'function' && typeof storage.length === 'number') {
+    try {
+      const keys: string[] = []
+      const total = storage.length
+      for (let i = 0; i < total; i += 1) {
+        const k = storage.key(i)
+        if (k) keys.push(k)
+      }
+      for (const k of keys) {
+        if (k.startsWith(APSIS_HOME_DRAFT_STORAGE_PREFIX)) {
+          const homeKey = decodeHomeDraftStorageKey(k)
+          if (!homeKey) continue
+          const parsed = parseSingleDraftEntry(storage.getItem(k))
+          if (parsed) home[homeKey] = parsed
+        } else if (k.startsWith(APSIS_LOUNGE_DRAFT_STORAGE_PREFIX)) {
+          const roomId = decodeLoungeDraftStorageKey(k)
+          if (!roomId) continue
+          const parsed = parseSingleDraftEntry(storage.getItem(k))
+          if (parsed) lounge[roomId] = parsed
+        }
+      }
+    } catch {
+      // Ignore storage enumeration failures.
+    }
+  }
+
+  // 2. Losslessly migrate legacy monolithic `apsis.drafts.v1` into per-draft keys
+  try {
+    const legacyRaw = storage.getItem(APSIS_DRAFTS_STORAGE_KEY)
+    if (legacyRaw) {
+      let migratedAll = true
+      try {
+        const parsed: unknown = JSON.parse(legacyRaw)
+        if (typeof parsed === 'object' && parsed !== null) {
+          const rec = parsed as { readonly home?: unknown; readonly lounge?: unknown }
+          const legacyHome = sanitizeLegacyBucket(rec.home)
+          const legacyLounge = sanitizeLegacyBucket(rec.lounge)
+
+          for (const [homeKey, entry] of Object.entries(legacyHome)) {
+            const existing = home[homeKey]
+            if (!existing || entry.updatedAt > existing.updatedAt) {
+              home[homeKey] = entry
+              if (!writeSingleDraftKey(buildHomeDraftStorageKey(homeKey), entry, storage)) {
+                migratedAll = false
+              }
+            }
+          }
+          for (const [rawRoomId, entry] of Object.entries(legacyLounge)) {
+            const roomId = normalizeApsisSessionId(rawRoomId)
+            if (!roomId) continue
+            const existing = lounge[roomId]
+            if (!existing || entry.updatedAt > existing.updatedAt) {
+              lounge[roomId] = entry
+              if (!writeSingleDraftKey(buildLoungeDraftStorageKey(roomId), entry, storage)) {
+                migratedAll = false
+              }
+            }
+          }
+        }
+      } catch {
+        // Malformed legacy blob; remove cleanly below.
+      }
+      if (migratedAll) {
+        storage.removeItem(APSIS_DRAFTS_STORAGE_KEY)
+      }
+    }
+  } catch {
+    // Ignore storage access failures.
+  }
+
+  pruneBucketToLimit({
+    bucket: home,
+    prefix: APSIS_HOME_DRAFT_STORAGE_PREFIX,
+    decodeKey: decodeHomeDraftStorageKey,
+    toStorageKey: buildHomeDraftStorageKey,
+    storage,
+  })
+  pruneBucketToLimit({
+    bucket: lounge,
+    prefix: APSIS_LOUNGE_DRAFT_STORAGE_PREFIX,
+    decodeKey: decodeLoungeDraftStorageKey,
+    toStorageKey: buildLoungeDraftStorageKey,
+    storage,
+  })
+  return { home, lounge }
+}
+
+function readLiveBucketEntry(
+  storage: DraftStorageLike,
+  storageKey: string,
+): PersistedDraftEntry | null {
+  try {
+    return parseSingleDraftEntry(storage.getItem(storageKey))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Reconciles `bucket` against live `storage` timestamps before enforcing `MAX_ENTRIES_PER_BUCKET`
+ * so an older window holding stale in-memory `updatedAt` values never evicts a draft that another
+ * window freshly updated or newly wrote (`U01`).
+ */
+function pruneBucketToLimit(options: {
+  readonly bucket: Record<string, PersistedDraftEntry>
+  readonly prefix: string
+  readonly decodeKey: (storageKey: string) => string | null
+  readonly toStorageKey: (key: string) => string
+  readonly storage: DraftStorageLike | undefined
+  readonly protectedKey?: string
+}): void {
+  const { bucket, prefix, decodeKey, toStorageKey, storage, protectedKey } = options
+  if (Object.keys(bucket).length < MAX_ENTRIES_PER_BUCKET) return
+
+  if (storage) {
+    // 1. Refresh every key already known in memory from live storage.
+    for (const key of Object.keys(bucket)) {
+      if (key === protectedKey) continue
+      const liveEntry = readLiveBucketEntry(storage, toStorageKey(key))
+      if (!liveEntry) {
+        delete bucket[key]
+        continue
+      }
+      const prev = bucket[key]
+      if (!prev || liveEntry.updatedAt >= prev.updatedAt) {
+        bucket[key] = liveEntry
+      }
+    }
+
+    // 2. Discover any keys newly created or updated in another window under the same prefix.
+    if (typeof storage.key === 'function' && typeof storage.length === 'number') {
+      try {
+        const storageKeys: string[] = []
+        const total = storage.length
+        for (let i = 0; i < total; i += 1) {
+          const k = storage.key(i)
+          if (k && k.startsWith(prefix)) storageKeys.push(k)
+        }
+        for (const storageKey of storageKeys) {
+          const logicalKey = decodeKey(storageKey)
+          if (!logicalKey || logicalKey === protectedKey) continue
+          const liveEntry = readLiveBucketEntry(storage, storageKey)
+          if (!liveEntry) continue
+          const existing = bucket[logicalKey]
+          if (!existing || liveEntry.updatedAt >= existing.updatedAt) {
+            bucket[logicalKey] = liveEntry
+          }
+        }
+      } catch {
+        // Ignore storage enumeration failures; direct getItem refreshes above still protect known keys.
+      }
+    }
+  }
+
+  const liveKeys = Object.keys(bucket)
+  if (liveKeys.length <= MAX_ENTRIES_PER_BUCKET) return
+
+  const sorted = liveKeys.sort((a, b) => {
+    const diff = (bucket[b]?.updatedAt ?? 0) - (bucket[a]?.updatedAt ?? 0)
+    if (diff !== 0) return diff
+    if (a === protectedKey) return -1
+    if (b === protectedKey) return 1
+    return 0
+  })
+
+  for (const dropKey of sorted.slice(MAX_ENTRIES_PER_BUCKET)) {
+    if (dropKey === protectedKey) continue
+    if (storage) {
+      const latest = readLiveBucketEntry(storage, toStorageKey(dropKey))
+      const expectedTs = bucket[dropKey]?.updatedAt ?? 0
+      if (latest && latest.updatedAt > expectedTs) {
+        bucket[dropKey] = latest
+        continue
+      }
+    }
+    delete bucket[dropKey]
+    writeSingleDraftKey(toStorageKey(dropKey), null, storage)
   }
 }
 
@@ -429,8 +664,12 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
 /**
  * Creates a reactive, zero-polling, quota-safe persistent draft store coordinating:
  * 1. Existing single-chat session drafts (observing DSH `dsh.conversation.<sessionId>` + live updates);
- * 2. Unsent Home new-session drafts isolated per `(agentId, workspace)` context;
- * 3. Lounge group-chat room drafts isolated per room `sessionId`.
+ * 2. Unsent Home new-session drafts isolated per `(agentId, workspace)` storage key;
+ * 3. Lounge group-chat room drafts isolated per room `sessionId` storage key.
+ *
+ * Each Home and Lounge draft lives under its own storage key (`apsis.draft.home.<encodedKey>` /
+ * `apsis.draft.lounge.<encodedRoomId>`) so concurrent windows editing different drafts never
+ * overwrite each other and cross-window `storage` events apply incremental updates cleanly.
  */
 export function createApsisDraftStore(options?: {
   readonly storage?: DraftStorageLike
@@ -442,7 +681,7 @@ export function createApsisDraftStore(options?: {
   const win = options?.win ?? getDefaultWindow()
   const nowFn = options?.now ?? (() => Date.now())
 
-  let payload: PersistedDraftPayload = readApsisDraftPayload(resolveStorage())
+  let buckets: PersistedDraftBuckets = readAndMigrateApsisDrafts(resolveStorage())
   let sessionDraftIds = scanDshDraftSessionIds(resolveStorage())
   const liveSessionTextCache = new Map<string, string>()
   let version = 1
@@ -451,8 +690,8 @@ export function createApsisDraftStore(options?: {
   const buildSnapshot = (): ApsisDraftStoreSnapshot => ({
     version,
     sessionDraftIds: new Set(sessionDraftIds),
-    loungeDraftIds: new Set(Object.keys(payload.lounge)),
-    homeDraftCount: Object.keys(payload.home).length,
+    loungeDraftIds: new Set(Object.keys(buckets.lounge)),
+    homeDraftCount: Object.keys(buckets.home).length,
   })
 
   let currentSnapshot: ApsisDraftStoreSnapshot = buildSnapshot()
@@ -470,32 +709,26 @@ export function createApsisDraftStore(options?: {
     }
   }
 
-  const persistPayload = (): void => {
-    pruneBucketInPlace(payload.home)
-    pruneBucketInPlace(payload.lounge)
-    writeApsisDraftPayload(payload, resolveStorage())
-  }
-
   const syncFromStorage = (): void => {
     if (disposed) return
     const storage = resolveStorage()
-    const nextPayload = readApsisDraftPayload(storage)
+    const nextBuckets = readAndMigrateApsisDrafts(storage)
     const nextSessionIds = scanDshDraftSessionIds(storage)
 
-    const prevLoungeIds = new Set(Object.keys(payload.lounge))
-    const nextLoungeIds = new Set(Object.keys(nextPayload.lounge))
-    const prevHomeKeys = Object.keys(payload.home)
-    const nextHomeKeys = Object.keys(nextPayload.home)
+    const prevLoungeIds = new Set(Object.keys(buckets.lounge))
+    const nextLoungeIds = new Set(Object.keys(nextBuckets.lounge))
+    const prevHomeKeys = Object.keys(buckets.home)
+    const nextHomeKeys = Object.keys(nextBuckets.home)
 
     const homeChanged =
       prevHomeKeys.length !== nextHomeKeys.length ||
-      nextHomeKeys.some(k => payload.home[k]?.text !== nextPayload.home[k]?.text)
+      nextHomeKeys.some(k => buckets.home[k]?.text !== nextBuckets.home[k]?.text)
     const loungeChanged =
       !setsEqual(prevLoungeIds, nextLoungeIds) ||
-      [...nextLoungeIds].some(k => payload.lounge[k]?.text !== nextPayload.lounge[k]?.text)
+      [...nextLoungeIds].some(k => buckets.lounge[k]?.text !== nextBuckets.lounge[k]?.text)
     const sessionsChanged = !setsEqual(sessionDraftIds, nextSessionIds)
 
-    payload = nextPayload
+    buckets = nextBuckets
     sessionDraftIds = nextSessionIds
     liveSessionTextCache.clear()
 
@@ -504,15 +737,102 @@ export function createApsisDraftStore(options?: {
     }
   }
 
+  const syncSingleHomeKey = (storageKey: string, eventNewValue?: string | null): void => {
+    const homeKey = decodeHomeDraftStorageKey(storageKey)
+    if (!homeKey) return
+    const storage = resolveStorage()
+    const raw =
+      storage !== undefined
+        ? storage.getItem(storageKey)
+        : (eventNewValue ?? null)
+    const nextEntry = parseSingleDraftEntry(raw)
+    const prevEntry = buckets.home[homeKey]
+    if (!nextEntry) {
+      if (!prevEntry) return
+      const nextHome = { ...buckets.home }
+      delete nextHome[homeKey]
+      buckets = { ...buckets, home: nextHome }
+      emit()
+      return
+    }
+    if (prevEntry && prevEntry.text === nextEntry.text && prevEntry.updatedAt === nextEntry.updatedAt) {
+      return
+    }
+    buckets = {
+      ...buckets,
+      home: { ...buckets.home, [homeKey]: nextEntry },
+    }
+    emit()
+  }
+
+  const syncSingleLoungeKey = (storageKey: string, eventNewValue?: string | null): void => {
+    const roomId = decodeLoungeDraftStorageKey(storageKey)
+    if (!roomId) return
+    const storage = resolveStorage()
+    const raw =
+      storage !== undefined
+        ? storage.getItem(storageKey)
+        : (eventNewValue ?? null)
+    const nextEntry = parseSingleDraftEntry(raw)
+    const prevEntry = buckets.lounge[roomId]
+    if (!nextEntry) {
+      if (!prevEntry) return
+      const nextLounge = { ...buckets.lounge }
+      delete nextLounge[roomId]
+      buckets = { ...buckets, lounge: nextLounge }
+      emit()
+      return
+    }
+    if (prevEntry && prevEntry.text === nextEntry.text && prevEntry.updatedAt === nextEntry.updatedAt) {
+      return
+    }
+    buckets = {
+      ...buckets,
+      lounge: { ...buckets.lounge, [roomId]: nextEntry },
+    }
+    emit()
+  }
+
+  const syncSingleDshKey = (storageKey: string, eventNewValue?: string | null): void => {
+    const rawSessionId = storageKey.slice(DSH_CONVERSATION_STORAGE_PREFIX.length)
+    const norm = normalizeApsisSessionId(rawSessionId)
+    if (!norm) return
+    const storage = resolveStorage()
+    const reading =
+      storage !== undefined
+        ? readDshConversationDraft(rawSessionId, storage)
+        : (extractDshStoredDraft(eventNewValue) ?? { text: '', hasContent: false })
+    const prevHas = sessionDraftIds.has(norm)
+    const prevCached = liveSessionTextCache.get(norm)
+    if (reading.hasContent) {
+      sessionDraftIds.add(norm)
+      liveSessionTextCache.set(norm, reading.text)
+    } else {
+      sessionDraftIds.delete(norm)
+      liveSessionTextCache.delete(norm)
+    }
+    if (prevHas !== reading.hasContent || prevCached !== (reading.hasContent ? reading.text : undefined)) {
+      emit()
+    }
+  }
+
   const onStorageEvent = (event: StorageEvent): void => {
     if (disposed) return
     const key = event.key
-    if (
-      key === null ||
-      key === APSIS_DRAFTS_STORAGE_KEY ||
-      key.startsWith(DSH_CONVERSATION_STORAGE_PREFIX)
-    ) {
+    if (key === null || key === APSIS_DRAFTS_STORAGE_KEY) {
       syncFromStorage()
+      return
+    }
+    if (key.startsWith(APSIS_HOME_DRAFT_STORAGE_PREFIX)) {
+      syncSingleHomeKey(key, event.newValue)
+      return
+    }
+    if (key.startsWith(APSIS_LOUNGE_DRAFT_STORAGE_PREFIX)) {
+      syncSingleLoungeKey(key, event.newValue)
+      return
+    }
+    if (key.startsWith(DSH_CONVERSATION_STORAGE_PREFIX)) {
+      syncSingleDshKey(key, event.newValue)
     }
   }
 
@@ -611,16 +931,16 @@ export function createApsisDraftStore(options?: {
     },
 
     getHomeDraft(agentId?: string | null, workspace?: HomeDraftWorkspaceContext | null): string | undefined {
-      return payload.home[buildHomeDraftKey(agentId, workspace)]?.text
+      return buckets.home[buildHomeDraftKey(agentId, workspace)]?.text
     },
 
     getHomeDraftByKey(homeKey: string): string | undefined {
       if (!homeKey) return undefined
-      return payload.home[homeKey]?.text
+      return buckets.home[homeKey]?.text
     },
 
     hasAnyHomeDraft(): boolean {
-      return Object.keys(payload.home).length > 0
+      return Object.keys(buckets.home).length > 0
     },
 
     setHomeDraft(
@@ -638,25 +958,36 @@ export function createApsisDraftStore(options?: {
         this.clearHomeDraftByKey(homeKey)
         return
       }
-      const prev = payload.home[homeKey]
+      const prev = buckets.home[homeKey]
       if (prev && prev.text === clamped) return
-      payload = {
-        ...payload,
-        home: {
-          ...payload.home,
-          [homeKey]: { text: clamped, updatedAt: nowFn() },
-        },
+      const entry: PersistedDraftEntry = { text: clamped, updatedAt: nowFn() }
+      const nextHome: Record<string, PersistedDraftEntry> = {
+        ...buckets.home,
+        [homeKey]: entry,
       }
-      persistPayload()
+      const storage = resolveStorage()
+      writeSingleDraftKey(buildHomeDraftStorageKey(homeKey), entry, storage)
+      pruneBucketToLimit({
+        bucket: nextHome,
+        prefix: APSIS_HOME_DRAFT_STORAGE_PREFIX,
+        decodeKey: decodeHomeDraftStorageKey,
+        toStorageKey: buildHomeDraftStorageKey,
+        storage,
+        protectedKey: homeKey,
+      })
+      buckets = { ...buckets, home: nextHome }
       emit()
     },
 
     clearHomeDraftByKey(homeKey: string): void {
-      if (disposed || !homeKey || !(homeKey in payload.home)) return
-      const nextHome = { ...payload.home }
+      if (disposed || !homeKey) return
+      const storage = resolveStorage()
+      const hadInMemory = homeKey in buckets.home
+      writeSingleDraftKey(buildHomeDraftStorageKey(homeKey), null, storage)
+      if (!hadInMemory) return
+      const nextHome = { ...buckets.home }
       delete nextHome[homeKey]
-      payload = { ...payload, home: nextHome }
-      persistPayload()
+      buckets = { ...buckets, home: nextHome }
       emit()
     },
 
@@ -670,7 +1001,7 @@ export function createApsisDraftStore(options?: {
       if (!roomSessionId) return ''
       const norm = normalizeApsisSessionId(roomSessionId)
       if (!norm) return ''
-      return payload.lounge[norm]?.text ?? ''
+      return buckets.lounge[norm]?.text ?? ''
     },
 
     setLoungeDraft(roomSessionId: string, text: string): void {
@@ -682,27 +1013,38 @@ export function createApsisDraftStore(options?: {
         this.clearLoungeDraft(roomSessionId)
         return
       }
-      const prev = payload.lounge[norm]
+      const prev = buckets.lounge[norm]
       if (prev && prev.text === clamped) return
-      payload = {
-        ...payload,
-        lounge: {
-          ...payload.lounge,
-          [norm]: { text: clamped, updatedAt: nowFn() },
-        },
+      const entry: PersistedDraftEntry = { text: clamped, updatedAt: nowFn() }
+      const nextLounge: Record<string, PersistedDraftEntry> = {
+        ...buckets.lounge,
+        [norm]: entry,
       }
-      persistPayload()
+      const storage = resolveStorage()
+      writeSingleDraftKey(buildLoungeDraftStorageKey(norm), entry, storage)
+      pruneBucketToLimit({
+        bucket: nextLounge,
+        prefix: APSIS_LOUNGE_DRAFT_STORAGE_PREFIX,
+        decodeKey: decodeLoungeDraftStorageKey,
+        toStorageKey: buildLoungeDraftStorageKey,
+        storage,
+        protectedKey: norm,
+      })
+      buckets = { ...buckets, lounge: nextLounge }
       emit()
     },
 
     clearLoungeDraft(roomSessionId: string): void {
       if (disposed) return
       const norm = normalizeApsisSessionId(roomSessionId)
-      if (!norm || !(norm in payload.lounge)) return
-      const nextLounge = { ...payload.lounge }
+      if (!norm) return
+      const storage = resolveStorage()
+      const hadInMemory = norm in buckets.lounge
+      writeSingleDraftKey(buildLoungeDraftStorageKey(norm), null, storage)
+      if (!hadInMemory) return
+      const nextLounge = { ...buckets.lounge }
       delete nextLounge[norm]
-      payload = { ...payload, lounge: nextLounge }
-      persistPayload()
+      buckets = { ...buckets, lounge: nextLounge }
       emit()
     },
 

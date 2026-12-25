@@ -23,7 +23,7 @@ import {
   SettingsInput,
   useTransientSavedNotice,
 } from '../../settings/components/SettingsControls.js'
-import { normalizeHexColor } from '../avatar-utils.js'
+import { isSafeLocalAvatarSrc, normalizeHexColor } from '../avatar-utils.js'
 import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
 import type {
   ApsisAtomicItemCategory,
@@ -390,13 +390,10 @@ export function MemoryTransientNotice({
 // AgentAvatarBadge
 // ---------------------------------------------------------------------------
 
-const SAFE_AVATAR_SRC_RE = /^(?:\/|https?:\/\/|data:image\/)/i
 const SAFE_APSIS_CSS_VAR_RE = /^var\(--apsis-[a-z0-9-]+\)$/i
 
 function isRenderableAvatarSrc(raw: string | undefined): raw is string {
-  if (typeof raw !== 'string') return false
-  const trimmed = raw.trim()
-  return trimmed.length > 0 && SAFE_AVATAR_SRC_RE.test(trimmed)
+  return isSafeLocalAvatarSrc(raw)
 }
 
 function sanitizeAccentColor(raw: string | undefined): string | undefined {
@@ -780,96 +777,6 @@ export function MemoryConfirmModal({
         ? createPortal(modalNode, document.body)
         : modalNode}
     </>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// MemoryConfirmBar (lightweight inline confirmation bar)
-// ---------------------------------------------------------------------------
-
-export interface MemoryConfirmBarProps {
-  readonly title: string
-  readonly description?: string
-  readonly confirmLabel: string
-  readonly busyLabel?: string
-  readonly cancelLabel: string
-  readonly tone?: 'neutral' | 'danger'
-  readonly confirmVariant?: 'danger' | 'primary' | 'default'
-  readonly busy?: boolean
-  readonly error?: string | null
-  readonly inputLabel?: string
-  readonly inputPlaceholder?: string
-  readonly inputValue?: string
-  readonly onInputChange?: (next: string) => void
-  readonly onConfirm: () => void
-  readonly onCancel: () => void
-  readonly className?: string
-  readonly 'data-testid'?: string
-}
-
-export function MemoryConfirmBar({
-  title,
-  description,
-  confirmLabel,
-  busyLabel,
-  cancelLabel,
-  tone = 'danger',
-  confirmVariant = 'danger',
-  busy = false,
-  error = null,
-  inputLabel,
-  inputPlaceholder,
-  inputValue,
-  onInputChange,
-  onConfirm,
-  onCancel,
-  className,
-  'data-testid': testId,
-}: MemoryConfirmBarProps): ReactNode {
-  const inputId = useId()
-
-  return (
-    <div
-      role="region"
-      aria-label={title}
-      className={cx(css.confirmBar, tone === 'danger' && css.confirmBarDanger, className)}
-      data-testid={testId}
-    >
-      <div className={css.confirmBarText}>
-        <p className={css.confirmBarTitle}>{title}</p>
-        {description && <p className={css.confirmBarDesc}>{description}</p>}
-      </div>
-
-      {error && <SettingsBanner tone="danger">{error}</SettingsBanner>}
-
-      <div className={css.confirmBarRow}>
-        {onInputChange && (
-          <div className={css.confirmBarInput}>
-            <SettingsInput
-              id={inputId}
-              aria-label={inputLabel ?? inputPlaceholder}
-              disabled={busy}
-              value={inputValue ?? ''}
-              placeholder={inputPlaceholder}
-              onChange={event => onInputChange(event.target.value)}
-            />
-          </div>
-        )}
-        <div className={css.confirmBarButtons}>
-          <SettingsButton size="sm" variant="ghost" disabled={busy} onClick={onCancel}>
-            {cancelLabel}
-          </SettingsButton>
-          <SettingsButton
-            size="sm"
-            variant={confirmVariant}
-            disabled={busy}
-            onClick={onConfirm}
-          >
-            {busy && busyLabel ? busyLabel : confirmLabel}
-          </SettingsButton>
-        </div>
-      </div>
-    </div>
   )
 }
 

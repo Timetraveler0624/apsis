@@ -54,7 +54,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       enabled: true,
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       sharePublicFacts: true,
     })
 
@@ -63,7 +63,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       const mem = ctx.apsisMemory
       expect(mem).toBeDefined()
 
-      const paths = mem.topology.forAgent('liora')
+      const paths = mem.topology.forAgent('lyra')
       mem.cas.write(
         paths.coreFile,
         '# Core Memory Snapshot\n\n- 模板花括号原样保留测试：{{literal_placeholder}} 绝不能抛错。\n',
@@ -88,7 +88,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
         },
       ])
       mem.cas.write(paths.itemFiles.experiences, serializeAtomicDocument(expDoc))
-      await mem.reconcileAgentIndex('liora', true)
+      await mem.reconcileAgentIndex('lyra', true)
 
       const persistedSessionLog: UserMessage[] = []
       const fakeSession = {
@@ -162,8 +162,8 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
 
       // Target 4.1: Per-agent bucketed snapshot
       const uiSnap = mem.getSnapshot()
-      expect(uiSnap.agents.liora?.soloAwaySummary).toContain('15 张无损审美参考图索引')
-      expect(uiSnap.agents.liora?.indexStats.activeItemCount).toBe(2)
+      expect(uiSnap.agents.lyra?.soloAwaySummary).toContain('15 张无损审美参考图索引')
+      expect(uiSnap.agents.lyra?.indexStats.activeItemCount).toBe(2)
 
       // Compaction side-channel guard
       const authenticOnly = filterAuthenticConversationMessages(fakeSession.deriveMessages())
@@ -208,7 +208,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
         coreMarkdown: mem.cas.read(paths.coreFile).content,
         handoffDoc,
         currentSessionId: 'sess_beta',
-        soloAwaySummary: uiSnap.agents.liora?.soloAwaySummary,
+        soloAwaySummary: uiSnap.agents.lyra?.soloAwaySummary,
       })
       expect(frozenPrompt).toContain('{{literal_placeholder}}')
       expect(frozenPrompt).toContain('完成了 Phase 2A 核心底座验证')
@@ -228,7 +228,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       enabled: true,
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       sharePublicFacts: true,
     })
 
@@ -236,8 +236,8 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       await sleep(80)
       const mem = ctx.apsisMemory
 
-      // 1. Real DSH `Session` with `agentPreset: 'work'` bound to `agentId: 'clair'` in `incognito` mode while blank!
-      const sid = SessionId('session-incog-clair')
+      // 1. Real DSH `Session` with `agentPreset: 'work'` bound to `agentId: 'celia'` in `incognito` mode while blank!
+      const sid = SessionId('session-incog-celia')
       const blankSession = createTestSession(sid, undefined, {
         version: SESSION_FORMAT_VERSION,
         id: sid,
@@ -246,9 +246,9 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
         agentPreset: 'work',
       })
 
-      mem.bindSessionToAgent(blankSession, 'clair')
+      mem.bindSessionToAgent(blankSession, 'celia')
       mem.setSessionMode(blankSession, 'incognito')
-      expect(mem.resolveAgentIdForSession(blankSession)).toBe('clair')
+      expect(mem.resolveAgentIdForSession(blankSession)).toBe('celia')
       expect(mem.getSessionMode(blankSession)).toBe('incognito')
 
       // Simulate Host restart OR session disposal + re-hydration -> `hydratedSessions` WeakSet MUST NOT drop incognito!
@@ -275,12 +275,12 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
         enabled: true,
         memoryRootDir: join(sandbox, 'memory'),
         externalIndexRootDir: join(sandbox, 'cache-index'),
-        defaultAgentId: 'liora',
+        defaultAgentId: 'lyra',
       })
       try {
         await sleep(60)
         expect(ctx2.apsisMemory.getSessionMode(restoredSession)).toBe('incognito')
-        expect(ctx2.apsisMemory.resolveAgentIdForSession(restoredSession)).toBe('clair')
+        expect(ctx2.apsisMemory.resolveAgentIdForSession(restoredSession)).toBe('celia')
       } finally {
         fork2.dispose()
         await ctx2.fiber.dispose()
@@ -291,7 +291,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
         mem.searchMemory({ query: '星回', sessionId: String(sid) }),
       ).rejects.toBeInstanceOf(SessionMemoryPermissionError)
       await expect(
-        mem.addQuickNote('无痕窗口绝不允许写笔记', 'clair', String(sid)),
+        mem.addQuickNote('无痕窗口绝不允许写笔记', 'celia', String(sid)),
       ).rejects.toBeInstanceOf(SessionMemoryPermissionError)
 
       // 2. Readonly session allows reads, strictly blocks writes, and locks permanently once `turn/start` enters!
@@ -299,39 +299,39 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       const roSession = createTestSession(roId)
       mem.setSessionMode(roSession, 'readonly')
       await expect(
-        mem.addQuickNote('只读窗口也绝不允许写笔记', 'liora', String(roId)),
+        mem.addQuickNote('只读窗口也绝不允许写笔记', 'lyra', String(roId)),
       ).rejects.toBeInstanceOf(SessionMemoryPermissionError)
 
       // First turn starts -> mode is now permanently locked!
       roSession.append('turn/start', { turn: 1 })
       expect(() => mem.setSessionMode(roSession, 'write')).toThrow(SessionModeLockedError)
-      expect(() => mem.bindSessionToAgent(roSession, 'clair')).toThrow(SessionModeLockedError)
+      expect(() => mem.bindSessionToAgent(roSession, 'celia')).toThrow(SessionModeLockedError)
 
-      // 3. P0-3 + R-P1-2: External edit on non-default agent `clair/CORE.md` does NOT clobber open editor at 1.5s,
+      // 3. P0-3 + R-P1-2: External edit on non-default agent `celia/CORE.md` does NOT clobber open editor at 1.5s,
       // and pins + extracts items cleanly once the quiet maintenance window flushes!
-      const clairPaths = mem.topology.ensureAgentScaffold('clair')
-      const baselineClairCore = '# Core Memory Snapshot\n\n澄澄初始派生设定。 <!-- derived_from: m_c1 -->\n'
-      mem.cas.write(clairPaths.coreFile, baselineClairCore)
-      mem.cas.write(join(clairPaths.baselineDir, 'CORE.md'), baselineClairCore)
-      await mem.reconcileAgentIndex('clair', true)
+      const celiaPaths = mem.topology.ensureAgentScaffold('celia')
+      const baselineCeliaCore = '# Core Memory Snapshot\n\n栖桐初始派生设定。 <!-- derived_from: m_c1 -->\n'
+      mem.cas.write(celiaPaths.coreFile, baselineCeliaCore)
+      mem.cas.write(join(celiaPaths.baselineDir, 'CORE.md'), baselineCeliaCore)
+      await mem.reconcileAgentIndex('celia', true)
 
-      const editedClairCore =
-        '# Core Memory Snapshot\n\n澄澄人工微调后的核心审美设定。 <!-- derived_from: m_c1 -->\n'
-      writeFileSync(clairPaths.coreFile, editedClairCore, 'utf8')
+      const editedCeliaCore =
+        '# Core Memory Snapshot\n\n栖桐人工微调后的核心审美设定。 <!-- derived_from: m_c1 -->\n'
+      writeFileSync(celiaPaths.coreFile, editedCeliaCore, 'utf8')
       // Wait past 1.5s watcher debounce -> open editor buffer on disk MUST remain untouched before quiet window!
       await sleep(1900)
-      expect(mem.cas.read(clairPaths.coreFile).content).toBe(editedClairCore)
+      expect(mem.cas.read(celiaPaths.coreFile).content).toBe(editedCeliaCore)
 
       // Once quiet window flushes, facts are persisted FIRST and `CORE.md` receives `<!-- pinned id:m_... -->`
-      await mem.flushQuietMaintenance('clair')
-      const updatedClairCore = mem.cas.read(clairPaths.coreFile).content
-      expect(updatedClairCore).toContain('<!-- pinned id:m_')
-      expect(updatedClairCore).toContain('澄澄人工微调后的核心审美设定。')
-      expect(mem.cas.read(clairPaths.itemFiles.facts_and_prefs).content).toContain(
-        '澄澄人工微调后的核心审美设定。',
+      await mem.flushQuietMaintenance('celia')
+      const updatedCeliaCore = mem.cas.read(celiaPaths.coreFile).content
+      expect(updatedCeliaCore).toContain('<!-- pinned id:m_')
+      expect(updatedCeliaCore).toContain('栖桐人工微调后的核心审美设定。')
+      expect(mem.cas.read(celiaPaths.itemFiles.facts_and_prefs).content).toContain(
+        '栖桐人工微调后的核心审美设定。',
       )
 
-      // Simulate external edit to `shared/facts.md` -> BOTH `liora` and `clair` indexes reconcile!
+      // Simulate external edit to `shared/facts.md` -> BOTH `lyra` and `celia` indexes reconcile!
       writeFileSync(
         mem.topology.sharedFactsFile,
         '# Shared Facts\n\n- 公共事实多角色联动刷新测试\n',
@@ -340,8 +340,8 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       await sleep(1900)
 
       const finalSnap = mem.getSnapshot()
-      expect(finalSnap.agents.liora?.indexStats.sharedFactCount).toBe(1)
-      expect(finalSnap.agents.clair?.indexStats.sharedFactCount).toBe(1)
+      expect(finalSnap.agents.lyra?.indexStats.sharedFactCount).toBe(1)
+      expect(finalSnap.agents.celia?.indexStats.sharedFactCount).toBe(1)
     } finally {
       fork.dispose()
       await ctx.fiber.dispose()

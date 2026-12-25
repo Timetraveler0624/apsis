@@ -38,7 +38,6 @@ export const MCP_SETTINGS_ZH = {
   'settings.mcp.status.waitingCredentials': '等待凭据',
   'settings.mcp.status.disabled': '已停用',
   'settings.mcp.status.closed': '已关闭',
-  'settings.mcp.status.failed': '连接失败',
   'settings.mcp.status.failedGaveUp': '重试已耗尽',
   'settings.mcp.status.failedReconnectDisabled': '连接已断开',
   'settings.mcp.status.failedLoad': '加载失败',
@@ -74,7 +73,6 @@ export const MCP_SETTINGS_ZH = {
   'settings.mcp.probe.dismiss': '关闭结果',
 
   'settings.mcp.form.addTitle': '添加 MCP 服务器',
-  'settings.mcp.form.editTitle': '编辑服务器',
   'settings.mcp.form.name': '名称',
   'settings.mcp.form.namePlaceholder': '例如 filesystem、github',
   'settings.mcp.form.nameHelpAria': '名称格式说明',
@@ -232,7 +230,6 @@ export const MCP_SETTINGS_EN = {
   'settings.mcp.status.waitingCredentials': 'Waiting for credentials',
   'settings.mcp.status.disabled': 'Disabled',
   'settings.mcp.status.closed': 'Closed',
-  'settings.mcp.status.failed': 'Failed',
   'settings.mcp.status.failedGaveUp': 'Retries exhausted',
   'settings.mcp.status.failedReconnectDisabled': 'Disconnected',
   'settings.mcp.status.failedLoad': 'Load failed',
@@ -270,7 +267,6 @@ export const MCP_SETTINGS_EN = {
   'settings.mcp.probe.dismiss': 'Dismiss',
 
   'settings.mcp.form.addTitle': 'Add MCP server',
-  'settings.mcp.form.editTitle': 'Edit server',
   'settings.mcp.form.name': 'Name',
   'settings.mcp.form.namePlaceholder': 'e.g. filesystem, github',
   'settings.mcp.form.nameHelpAria': 'Server name rules',

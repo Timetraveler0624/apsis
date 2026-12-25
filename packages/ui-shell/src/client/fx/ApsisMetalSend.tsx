@@ -1,6 +1,7 @@
 import {
   Component,
   createContext,
+  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type RefObject,
@@ -14,6 +15,7 @@ import {
 } from 'react'
 import { isMetalFxSupported, MetalFx, redrawInstance, type MetalFxReflectionTarget } from 'metal-fx'
 import { createShellTranslator } from '../i18n.js'
+import { useEffectiveMotionLevel } from '../motion/index.js'
 import styles from './ApsisMetalSend.module.css'
 import { usePrefersReducedMotion } from './reduced-motion.js'
 import {
@@ -354,13 +356,60 @@ export function isMetalFxCanvasBlank(slotEl: HTMLElement | null): boolean {
   }
 }
 
+const METAL_FX_PRIMARY_STYLE: CSSProperties = Object.freeze({
+  background: 'var(--apsis-metal-fill)',
+  borderRadius: 'var(--apsis-radius-full)',
+  color: 'var(--apsis-metal-ink)',
+})
+
+interface ResolvedMetalCssTokens {
+  readonly strength: number
+  readonly preset: ApsisMetalPreset
+  readonly proximityRadiusPx: number
+}
+
+function readMetalSendCssTokens(host: Element | null): ResolvedMetalCssTokens {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return APSIS_METAL_SEND_DEFAULTS
+  }
+  const target = host ?? (typeof document !== 'undefined' ? document.documentElement : null)
+  if (!target) return APSIS_METAL_SEND_DEFAULTS
+  try {
+    const cs = window.getComputedStyle(target)
+    const rawStrength = cs?.getPropertyValue?.('--apsis-metal-strength')?.trim()
+    const rawPreset = cs?.getPropertyValue?.('--apsis-metal-preset')?.trim()
+    const rawProximity = cs?.getPropertyValue?.('--apsis-metal-proximity')?.trim()
+
+    const parsedStrength = rawStrength ? Number.parseFloat(rawStrength) : Number.NaN
+    const strength =
+      Number.isFinite(parsedStrength) && parsedStrength > 0
+        ? parsedStrength
+        : APSIS_METAL_SEND_DEFAULTS.strength
+
+    const preset: ApsisMetalPreset =
+      rawPreset === 'chromatic' || rawPreset === 'silver' || rawPreset === 'gold'
+        ? rawPreset
+        : APSIS_METAL_SEND_DEFAULTS.preset
+
+    const parsedProximity = rawProximity ? Number.parseFloat(rawProximity) : Number.NaN
+    const proximityRadiusPx =
+      Number.isFinite(parsedProximity) && parsedProximity >= 0
+        ? parsedProximity
+        : APSIS_METAL_SEND_DEFAULTS.proximityRadiusPx
+
+    return { strength, preset, proximityRadiusPx }
+  } catch {
+    return APSIS_METAL_SEND_DEFAULTS
+  }
+}
+
 export function ApsisMetalSend({
   canSend,
   running,
   mode,
-  strength = APSIS_METAL_SEND_DEFAULTS.strength,
-  preset = APSIS_METAL_SEND_DEFAULTS.preset,
-  proximityRadiusPx = APSIS_METAL_SEND_DEFAULTS.proximityRadiusPx,
+  strength: strengthProp,
+  preset: presetProp,
+  proximityRadiusPx: proximityRadiusPxProp,
   reflectTargetRef,
   reducedMotion: reducedMotionOverride,
   onSend,
@@ -379,10 +428,18 @@ export function ApsisMetalSend({
   const resolvedStopLabel = stopLabel ?? fallbackT('chat.composer.stop')
   const resolvedRetryLabel = retryLabel ?? fallbackT('chat.composer.retryFailed')
 
-  const reducedMotion = usePrefersReducedMotion(reducedMotionOverride)
+  const prefersReduced = usePrefersReducedMotion(reducedMotionOverride)
+  const motionLevel = useEffectiveMotionLevel()
+  const reducedMotion = reducedMotionOverride ?? (prefersReduced || motionLevel === 'off')
   const reflectCtx = useContext(MetalReflectStateContext)
   const slotRef = useRef<HTMLDivElement | null>(null)
-  const [pointerDist, setPointerDist] = useState<number>(Number.POSITIVE_INFINITY)
+  const [cssTokens, setCssTokens] = useState<ResolvedMetalCssTokens>(APSIS_METAL_SEND_DEFAULTS)
+  const strength = strengthProp ?? cssTokens.strength
+  const preset = presetProp ?? cssTokens.preset
+  const proximityRadiusPx = proximityRadiusPxProp ?? cssTokens.proximityRadiusPx
+  const proximityRadiusRef = useRef<number>(proximityRadiusPx)
+  proximityRadiusRef.current = proximityRadiusPx
+  const [isPointerNear, setIsPointerNear] = useState<boolean>(false)
   const [hasExternalKeeper, setHasExternalKeeper] = useState<boolean>(true)
   const [metalFailed, setMetalFailed] = useState<boolean>(false)
   const [metalDeferred, setMetalDeferred] = useState<boolean>(() => {
@@ -771,41 +828,132 @@ export function ApsisMetalSend({
     }
   }, [underlayVisible, metalMountKey, metalDeferred])
 
-  // Track pointer Euclidean distance to button center for proximity-gated glow.
+  // Sync CSS-token-backed metal FX defaults (`U26`) when props are omitted & across theme changes.
+  useEffect(() => {
+    if (
+      strengthProp !== undefined &&
+      presetProp !== undefined &&
+      proximityRadiusPxProp !== undefined
+    ) {
+      return
+    }
+    const sync = () => {
+      const next = readMetalSendCssTokens(slotRef.current)
+      setCssTokens(prev =>
+        prev.strength === next.strength &&
+        prev.preset === next.preset &&
+        prev.proximityRadiusPx === next.proximityRadiusPx
+          ? prev
+          : next,
+      )
+    }
+    sync()
+    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return
+    const observer = new MutationObserver(sync)
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-apsis-theme', 'class', 'style'],
+    })
+    return () => observer.disconnect()
+  }, [strengthProp, presetProp, proximityRadiusPxProp])
+
+  // Track pointer proximity via rAF-throttled cached rect + discrete boolean state (`D4A-03`)
+  // so arbitrary cursor movement across the viewport never triggers per-pixel reflows or re-renders.
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return
-    const handlePointerMove = (event: PointerEvent) => {
+    if (reducedMotion) return
+    let cachedRect: { readonly cx: number; readonly cy: number; readonly valid: boolean } | null = null
+    let rafId = 0
+    let pendingX = 0
+    let pendingY = 0
+    let hasPending = false
+
+    const readCachedCenter = (): { readonly cx: number; readonly cy: number; readonly valid: boolean } | null => {
+      if (cachedRect !== null) return cachedRect
       const el = slotRef.current
-      if (!el) return
+      if (!el || typeof el.getBoundingClientRect !== 'function') return null
       const rect = el.getBoundingClientRect()
-      if (rect.width <= 0 || rect.height <= 0) return
-      const cx = rect.left + rect.width / 2
-      const cy = rect.top + rect.height / 2
-      setPointerDist(Math.hypot(event.clientX - cx, event.clientY - cy))
+      if (rect.width <= 0 || rect.height <= 0) {
+        return { cx: 0, cy: 0, valid: false }
+      }
+      cachedRect = {
+        cx: rect.left + rect.width / 2,
+        cy: rect.top + rect.height / 2,
+        valid: true,
+      }
+      return cachedRect
     }
-    const resetDistance = () => {
-      setPointerDist(Number.POSITIVE_INFINITY)
+
+    const invalidateRect = () => {
+      cachedRect = null
+    }
+
+    const evaluateProximity = () => {
+      rafId = 0
+      if (!hasPending) return
+      hasPending = false
+      const center = readCachedCenter()
+      if (!center || !center.valid) {
+        setIsPointerNear(false)
+        return
+      }
+      const radius = proximityRadiusRef.current
+      const dx = pendingX - center.cx
+      const dy = pendingY - center.cy
+      const near = Number.isFinite(radius) && radius >= 0 && dx * dx + dy * dy <= radius * radius
+      setIsPointerNear(prev => (prev === near ? prev : near))
+    }
+
+    const handlePointerMove = (event: PointerEvent) => {
+      pendingX = event.clientX
+      pendingY = event.clientY
+      hasPending = true
+      if (typeof window.requestAnimationFrame === 'function') {
+        if (!rafId) {
+          rafId = window.requestAnimationFrame(evaluateProximity)
+        }
+      } else {
+        evaluateProximity()
+      }
+    }
+
+    const resetProximity = () => {
+      hasPending = false
+      if (rafId && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      cachedRect = null
+      setIsPointerNear(false)
     }
 
     window.addEventListener('pointermove', handlePointerMove, { passive: true })
-    document.addEventListener('pointerleave', resetDistance)
-    window.addEventListener('blur', resetDistance)
+    window.addEventListener('resize', invalidateRect, { passive: true })
+    window.addEventListener('scroll', invalidateRect, { passive: true, capture: true })
+    document.addEventListener('pointerleave', resetProximity)
+    window.addEventListener('blur', resetProximity)
     return () => {
+      if (rafId && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId)
+      }
       window.removeEventListener('pointermove', handlePointerMove)
-      document.removeEventListener('pointerleave', resetDistance)
-      window.removeEventListener('blur', resetDistance)
+      window.removeEventListener('resize', invalidateRect)
+      window.removeEventListener('scroll', invalidateRect, true)
+      document.removeEventListener('pointerleave', resetProximity)
+      window.removeEventListener('blur', resetProximity)
     }
-  }, [])
+  }, [reducedMotion])
 
   const effectiveMode: ApsisMetalSendMode = mode ?? (running ? 'stop' : 'send')
   const isStopMode = effectiveMode === 'stop'
   const effectiveCanSend = canSend && !disabled
+  const effectiveDistancePx = isPointerNear ? 0 : Number.POSITIVE_INFINITY
   const flowing = shouldMetalFlow({
     canSend: effectiveCanSend,
     running,
     isStopMode,
     disabled,
-    distancePx: pointerDist,
+    distancePx: effectiveDistancePx,
     proximityRadiusPx,
     reducedMotion,
   })
@@ -815,7 +963,7 @@ export function ApsisMetalSend({
     running,
     isStopMode,
     disabled,
-    distancePx: pointerDist,
+    distancePx: effectiveDistancePx,
     proximityRadiusPx,
     reducedMotion,
   })
@@ -901,11 +1049,7 @@ export function ApsisMetalSend({
               innerShadow
               disableGlow={false}
               reflectionTargets={reflectionTargets}
-              style={{
-                background: 'var(--apsis-metal-fill)',
-                borderRadius: 'var(--apsis-radius-full)',
-                color: 'var(--apsis-metal-ink)',
-              }}
+              style={METAL_FX_PRIMARY_STYLE}
             >
               <button
                 type="button"

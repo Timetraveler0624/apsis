@@ -64,7 +64,15 @@ export interface DeepSeekSearchTarget {
   readonly sendOriginalQuestion: boolean
 }
 
+interface AccountRequestCredentialLike {
+  readonly headers: Readonly<Record<string, string>>
+  readonly credentialHeaders?: Readonly<Record<string, string>>
+  reject?(): Promise<void>
+  readonly revoked?: AbortSignal
+}
+
 interface OptionalDeepSeekAccountService {
+  resolveRequestCredential?(endpoint: string): Promise<AccountRequestCredentialLike | undefined>
   resolveToken?(endpoint: string): Promise<string | undefined>
   rejectToken?(token: string): Promise<void>
 }
@@ -580,7 +588,21 @@ export async function isDeepSeekSearchReady(ctx: Context, llmProvider: string | 
   const endpoint = `${target.baseURL}/search`
 
   const checkAccount = async (): Promise<boolean> => {
-    if (!account || typeof account.resolveToken !== 'function') return false
+    if (!account) return false
+    if (typeof account.resolveRequestCredential === 'function') {
+      try {
+        const cred = await account.resolveRequestCredential(endpoint)
+        return Boolean(
+          cred &&
+            !cred.revoked?.aborted &&
+            cred.headers &&
+            Object.keys(cred.headers).length > 0,
+        )
+      } catch {
+        return false
+      }
+    }
+    if (typeof account.resolveToken !== 'function') return false
     try {
       const token = await account.resolveToken(endpoint)
       return typeof token === 'string' && token.length > 0
@@ -614,7 +636,9 @@ export async function resolveDeepSeekSearchAuth(
   readonly endpoint: string
   readonly headers: Readonly<Record<string, string>>
   readonly secret: string
+  readonly secrets?: readonly string[]
   readonly rejectToken?: () => Promise<void>
+  readonly revoked?: AbortSignal
 } | null> {
   const target = resolveDeepSeekSearchTarget(ctx)
   const endpoint = `${target.baseURL}/search`
@@ -625,9 +649,34 @@ export async function resolveDeepSeekSearchAuth(
     readonly endpoint: string
     readonly headers: Readonly<Record<string, string>>
     readonly secret: string
+    readonly secrets?: readonly string[]
     readonly rejectToken?: () => Promise<void>
+    readonly revoked?: AbortSignal
   } | null> => {
-    if (!account || typeof account.resolveToken !== 'function') return null
+    if (!account) return null
+    if (typeof account.resolveRequestCredential === 'function') {
+      try {
+        const cred = await account.resolveRequestCredential(endpoint)
+        if (!cred || cred.revoked?.aborted || !cred.headers || Object.keys(cred.headers).length === 0) {
+          return null
+        }
+        const secretSource = cred.credentialHeaders ?? cred.headers
+        const secrets = Object.values(secretSource)
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        return {
+          kind: 'account',
+          endpoint,
+          headers: { ...cred.headers },
+          secret: secrets[0] ?? '',
+          secrets,
+          ...(typeof cred.reject === 'function' ? { rejectToken: () => cred.reject!() } : {}),
+          ...(cred.revoked ? { revoked: cred.revoked } : {}),
+        }
+      } catch {
+        return null
+      }
+    }
+    if (typeof account.resolveToken !== 'function') return null
     try {
       const token = await account.resolveToken(endpoint)
       if (token && token.length > 0) {
@@ -636,6 +685,7 @@ export async function resolveDeepSeekSearchAuth(
           endpoint,
           headers: { 'x-dsh-auth-token': token },
           secret: token,
+          secrets: [token],
           ...(typeof account.rejectToken === 'function'
             ? { rejectToken: async () => { await account.rejectToken!(token) } }
             : {}),

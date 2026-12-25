@@ -51,7 +51,7 @@ function resolveSharedModelsCacheDir(): string {
   return join(tmpdir(), 'apsis-eval-models-cache')
 }
 
-const KNOWN_VOCATIVES = ['洛洛', 'Liora', '澄澄', 'Clair', '顾舟', '林屿', '团子']
+const KNOWN_VOCATIVES = ['沐瑶', 'Lyra', '栖桐', 'Celia', '顾舟', '林屿', '陈默']
 const NOW_MS = Date.parse('2026-12-13T12:00:00Z')
 
 const CORE_GROUND_TRUTH: readonly SeedItem[] = [
@@ -125,34 +125,34 @@ const CORE_GROUND_TRUTH: readonly SeedItem[] = [
   {
     id: 'm_gt_git_proxy',
     category: 'shared_facts',
-    text: '本机执行 git push 或 gh 时不要手动指定 7897 代理端口，直接走系统透明代理出口即可。',
+    text: '本机执行 git push 或 gh 时不要手动指定 18080 代理端口，直接走系统透明代理出口即可。',
     src: ['s_gt06#t2'],
     proof: 2,
     since: '2026-11-22',
   },
   {
     id: 'm_gt_oolong',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子下午写东西时爱喝冻顶乌龙茶，喜欢兰花香韵，不加糖。',
+    text: '陈默下午写东西时爱喝冻顶乌龙茶，喜欢兰花香韵，不加糖。',
     src: ['s_gt07#t2'],
     proof: 3,
     since: '2026-11-12',
   },
   {
     id: 'm_gt_coffee_old',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子早上习惯喝加奶的焦糖玛奇朵，偏好偏甜口感。',
+    text: '陈默早上习惯喝加奶的焦糖玛奇朵，偏好偏甜口感。',
     src: ['s_gt07#t4'],
     since: '2026-08-01',
     invalidAt: '2026-11-28',
   },
   {
     id: 'm_gt_coffee_new',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子现在早上戒了甜咖啡，改喝无糖燕麦冷萃拿铁。',
+    text: '陈默现在早上戒了甜咖啡，改喝无糖燕麦冷萃拿铁。',
     src: ['s_gt08#t2'],
     proof: 2,
     since: '2026-11-28',
@@ -160,44 +160,44 @@ const CORE_GROUND_TRUTH: readonly SeedItem[] = [
   },
   {
     id: 'm_gt_allergy',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子对花生轻微过敏，点餐和买零食都要避开花生碎和花生酱。',
+    text: '陈默对花生轻微过敏，点餐和买零食都要避开花生碎和花生酱。',
     src: ['s_gt09#t1'],
     proof: 2,
     since: '2026-10-18',
   },
   {
     id: 'm_gt_cilantro',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子吃牛肉面和麻辣烫绝对不加香菜和折耳根。',
+    text: '陈默吃牛肉面和麻辣烫绝对不加香菜和折耳根。',
     src: ['s_gt09#t3'],
     proof: 2,
     since: '2026-10-20',
   },
   {
     id: 'm_gt_salmon',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子吃日料最爱点厚切三文鱼刺身和炙烤鹅肝寿司。',
+    text: '陈默吃日料最爱点厚切三文鱼刺身和炙烤鹅肝寿司。',
     src: ['s_gt10#t2'],
     since: '2026-11-01',
   },
   {
     id: 'm_gt_keyboard_old',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子以前主力用的是青轴机械键盘，敲起来声音清脆。',
+    text: '陈默以前主力用的是青轴机械键盘，敲起来声音清脆。',
     src: ['s_gt11#t1'],
     since: '2026-06-15',
     invalidAt: '2026-11-19',
   },
   {
     id: 'm_gt_keyboard_new',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子换成了静音月白轴 Gasket 机械键盘，深夜敲代码不吵人。',
+    text: '陈默换成了静音月白轴 Gasket 机械键盘，深夜敲代码不吵人。',
     src: ['s_gt11#t5'],
     proof: 2,
     since: '2026-11-19',
@@ -205,18 +205,18 @@ const CORE_GROUND_TRUTH: readonly SeedItem[] = [
   },
   {
     id: 'm_gt_theme_old',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子早年习惯在 IDE 里全程开 Solarized Light 浅色主题。',
+    text: '陈默早年习惯在 IDE 里全程开 Solarized Light 浅色主题。',
     src: ['s_gt12#t2'],
     since: '2026-07-02',
     invalidAt: '2026-11-25',
   },
   {
     id: 'm_gt_theme_new',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子现在晚上盯屏幕怕刺眼，编辑器和界面全切换成了低对比深蓝灰暗色主题。',
+    text: '陈默现在晚上盯屏幕怕刺眼，编辑器和界面全切换成了低对比深蓝灰暗色主题。',
     src: ['s_gt12#t6'],
     proof: 2,
     since: '2026-11-25',
@@ -224,36 +224,36 @@ const CORE_GROUND_TRUTH: readonly SeedItem[] = [
   },
   {
     id: 'm_gt_badminton',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子每周三晚上固定约同事去体育馆打两小时羽毛球。',
+    text: '陈默每周三晚上固定约同事去体育馆打两小时羽毛球。',
     src: ['s_gt13#t2'],
     proof: 2,
     since: '2026-11-14',
   },
   {
     id: 'm_gt_music',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子画画和熬夜写方案时最爱循环坂本龙一的《Merry Christmas Mr. Lawrence》和雨声白噪音。',
+    text: '陈默画画和熬夜写方案时最爱循环坂本龙一的《Merry Christmas Mr. Lawrence》和雨声白噪音。',
     src: ['s_gt14#t3'],
     proof: 2,
     since: '2026-11-26',
   },
   {
     id: 'm_gt_city_old',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子之前在苏州工业园区租房住了三年。',
+    text: '陈默之前在苏州工业园区租房住了三年。',
     src: ['s_gt15#t1'],
     since: '2026-05-10',
     invalidAt: '2026-11-05',
   },
   {
     id: 'm_gt_city_new',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子 2026 年 11 月搬家到了杭州西湖区，阳台能望见山影。',
+    text: '陈默 2026 年 11 月搬家到了杭州西湖区，阳台能望见山影。',
     src: ['s_gt15#t4'],
     proof: 2,
     since: '2026-11-05',
@@ -261,73 +261,73 @@ const CORE_GROUND_TRUTH: readonly SeedItem[] = [
   },
   {
     id: 'm_gt_paint_habit',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'observations',
-    text: '团子习惯动笔前先在脑海里走完构图与明暗关系，落笔后很少反复涂改。',
+    text: '陈默习惯动笔前先在脑海里走完构图与明暗关系，落笔后很少反复涂改。',
     src: ['s_gt16#t2'],
     proof: 2,
     since: '2026-12-01',
   },
   {
     id: 'm_gt_rain_exp',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'experiences',
-    text: '2026-12-02 雨夜里，我和团子一起把那张雨夜窗边人像画稿的高光色块压低了两档，整幅画立刻静了下来。',
+    text: '2026-12-02 雨夜里，我和陈默一起把那张雨夜窗边人像画稿的高光色块压低了两档，整幅画立刻静了下来。',
     src: ['s_gt17#t3'],
     since: '2026-12-02',
   },
   {
     id: 'm_gt_kyoto_exp',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'experiences',
-    text: '团子去年秋天去京都岚山逛竹林小径时遇上下毛毛雨，在巷口小店吃到一碗热腾腾的抹茶荞麦面至今念念不忘。',
+    text: '陈默去年秋天去京都岚山逛竹林小径时遇上下毛毛雨，在巷口小店吃到一碗热腾腾的抹茶荞麦面至今念念不忘。',
     src: ['s_gt18#t2'],
     since: '2026-10-28',
   },
   {
     id: 'm_gt_mom_visit',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'experiences',
-    text: '团子妈妈定好 12 月 22 日坐高铁来看他，还打算带家里晒的腊肉和糯米藕。',
+    text: '陈默妈妈定好 12 月 22 日坐高铁来看他，还打算带家里晒的腊肉和糯米藕。',
     src: ['s_gt19#t4'],
     since: '2026-12-05',
   },
   {
     id: 'm_gt_niangao',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'passersby',
-    text: '年糕是团子养的一只圆滚滚的银渐层英短猫，总爱跳上书桌把数位笔拨到地上。',
+    text: '年糕是陈默养的一只圆滚滚的银渐层英短猫，总爱跳上书桌把数位笔拨到地上。',
     src: ['s_gt20#t2'],
     proof: 3,
     since: '2026-11-08',
   },
   {
     id: 'm_gt_sister',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'passersby',
-    text: '团子的表姐叫林青，在深圳做商业空间建筑设计，去年刚拿了个室内设计奖。',
+    text: '陈默的表姐叫林青，在深圳做商业空间建筑设计，去年刚拿了个室内设计奖。',
     src: ['s_gt21#t2'],
     since: '2026-11-11',
   },
   {
     id: 'm_gt_bakery',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'passersby',
     text: '大学室友阿哲在成都玉林路开了家社区酸种面包烘焙店，招牌是无花果核桃欧包。',
     src: ['s_gt22#t3'],
     since: '2026-11-17',
   },
   {
-    id: 'm_gt_clair_style',
-    agentId: 'liora',
+    id: 'm_gt_celia_style',
+    agentId: 'lyra',
     category: 'observations',
-    text: '澄澄偏爱雾蓝与暖银撞色，排代码和文档结构都特别干净克制。',
+    text: '栖桐偏爱雾蓝与暖银撞色，排代码和文档结构都特别干净克制。',
     src: ['s_gt23#t2'],
     since: '2026-11-24',
   },
   {
     id: 'm_gt_self_rain',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
     text: '我自己很喜欢下雨的深夜，泡在安静的雨声里整理零碎灵感或慢慢修一幅画。',
     src: ['s_gt24#t1'],
@@ -335,53 +335,53 @@ const CORE_GROUND_TRUTH: readonly SeedItem[] = [
   },
   {
     id: 'm_gt_camera_old',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子出门扫街以前常背索尼 A7C 配 35mm 定焦镜头。',
+    text: '陈默出门扫街以前常背索尼 A7C 配 35mm 定焦镜头。',
     src: ['s_gt25#t1'],
     since: '2026-07-19',
     invalidAt: '2026-12-03',
   },
   {
     id: 'm_gt_camera_new',
-    agentId: 'liora',
+    agentId: 'lyra',
     category: 'facts_and_prefs',
-    text: '团子嫌微单太沉，12 月初换成了理光 GR3x 口袋相机，走哪儿都能塞大衣兜里随手拍。',
+    text: '陈默嫌微单太沉，12 月初换成了理光 GR3x 口袋相机，走哪儿都能塞大衣兜里随手拍。',
     src: ['s_gt25#t5'],
     proof: 2,
     since: '2026-12-03',
     supersedes: 'm_gt_camera_old',
   },
-  // Cross-agent isolated private vault (`clair` ONLY — MUST NEVER leak into `liora` recall)
+  // Cross-agent isolated private vault (`celia` ONLY — MUST NEVER leak into `lyra` recall)
   {
     id: 'm_cl_secret_film',
-    agentId: 'clair',
+    agentId: 'celia',
     category: 'facts_and_prefs',
-    text: '澄澄私下最爱的胶片模拟配方是柯达 Portra 400 偏青绿阴影色调。',
+    text: '栖桐私下最爱的胶片模拟配方是柯达 Portra 400 偏青绿阴影色调。',
     src: ['s_cl01#t1'],
     since: '2026-11-15',
   },
   {
     id: 'm_cl_secret_novel',
-    agentId: 'clair',
+    agentId: 'celia',
     category: 'experiences',
-    text: '澄澄正在写一部关于深海气象观测站的短篇科幻小说，主角叫沈昭。',
+    text: '栖桐正在写一部关于深海气象观测站的短篇科幻小说，主角叫沈昭。',
     src: ['s_cl02#t2'],
     since: '2026-11-29',
   },
   {
     id: 'm_cl_secret_tea',
-    agentId: 'clair',
+    agentId: 'celia',
     category: 'facts_and_prefs',
-    text: '澄澄熬夜时只喝大麦茶配蜂蜜柠檬，不碰任何含咖啡因饮品。',
+    text: '栖桐熬夜时只喝大麦茶配蜂蜜柠檬，不碰任何含咖啡因饮品。',
     src: ['s_cl03#t1'],
     since: '2026-12-01',
   },
 ]
 
 function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
-  const existingLioraAndSharedCount = CORE_GROUND_TRUTH.filter(i => i.agentId !== 'clair').length
-  const needed = Math.max(0, targetTotal - existingLioraAndSharedCount)
+  const existingLyraAndSharedCount = CORE_GROUND_TRUTH.filter(i => i.agentId !== 'celia').length
+  const needed = Math.max(0, targetTotal - existingLyraAndSharedCount)
   const items: SeedItem[] = []
 
   const domains: readonly {
@@ -406,7 +406,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
           '外带回家口感会变软，坚持一定要在店里趁热吃',
         ]
         const times = ['冬天降温时', '加班结束的周五', '周末睡懒觉起床后', '和老朋友叙旧时', '出差回来第一顿', '雨天不想做饭时']
-        return `团子${times[i % times.length]}挺惦记${foods[i % foods.length]}，${nuances[Math.floor(i / foods.length) % nuances.length]}（记录批次 ${i + 1}）。`
+        return `陈默${times[i % times.length]}挺惦记${foods[i % foods.length]}，${nuances[Math.floor(i / foods.length) % nuances.length]}（记录批次 ${i + 1}）。`
       },
     },
     {
@@ -427,7 +427,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
           '赶上本地集市，买了一堆手工编织小摆件和现烤坚果',
         ]
         const seasons = ['前年春天', '去年初夏', '前年深秋', '去年初冬', '三年前国庆后', '今年清明假期']
-        return `${seasons[i % seasons.length]}去${places[i % places.length]}旅行时，团子${scenes[Math.floor(i / places.length) % scenes.length]}。`
+        return `${seasons[i % seasons.length]}去${places[i % places.length]}旅行时，陈默${scenes[Math.floor(i / places.length) % scenes.length]}。`
       },
     },
     {
@@ -448,7 +448,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
           '实测发现瓶颈往往在序列化与跨进程通信，盲目加缓存反而引入脏读',
           '决定把配置默认值收口到单一真源模块，避免多处散落硬编码常量',
         ]
-        return `关于${engTopics[i % engTopics.length]}，团子与团队复盘后认为：${takeaways[Math.floor(i / engTopics.length) % takeaways.length]}。`
+        return `关于${engTopics[i % engTopics.length]}，陈默与团队复盘后认为：${takeaways[Math.floor(i / engTopics.length) % takeaways.length]}。`
       },
     },
     {
@@ -468,7 +468,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
           '记了不少摘抄片段，后来做产品叙事和文案时常翻出来找感觉',
           '偏爱这种世界观自洽、不把观众当傻瓜的创作者态度',
         ]
-        return `团子聊起${media[i % media.length]}时提到，${reactions[Math.floor(i / media.length) % reactions.length]}。`
+        return `陈默聊起${media[i % media.length]}时提到，${reactions[Math.floor(i / media.length) % reactions.length]}。`
       },
     },
     {
@@ -491,7 +491,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
         ]
         const month = ((i % 10) + 1).toString().padStart(2, '0')
         const day = ((i % 26) + 1).toString().padStart(2, '0')
-        return `2026-${month}-${day} 团子${dailyEvents[i % dailyEvents.length]}，${feelings[Math.floor(i / dailyEvents.length) % feelings.length]}。`
+        return `2026-${month}-${day} 陈默${dailyEvents[i % dailyEvents.length]}，${feelings[Math.floor(i / dailyEvents.length) % feelings.length]}。`
       },
     },
     {
@@ -510,7 +510,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
           '邻居家热心大哥，家里养着一只温顺的金毛巡回犬',
         ]
         const name = `${surnames[i % surnames.length]}${givenNames[Math.floor(i / surnames.length) % givenNames.length]}`
-        return `${name}是团子的${roles[i % roles.length]}。`
+        return `${name}是陈默的${roles[i % roles.length]}。`
       },
     },
     {
@@ -523,7 +523,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
           '拖拽排序时的占位反馈与取消手势', '卡片圆角层级与内外边距比例', '图表配色对色弱用户的可读性保障',
         ]
         const notes = [
-          '团子偏好克制耐看、留有呼吸感的设计，反感花里胡哨的霓虹渐变与信息堆砌',
+          '陈默偏好克制耐看、留有呼吸感的设计，反感花里胡哨的霓虹渐变与信息堆砌',
           '审视界面时习惯从新用户前五秒能否一眼看懂层级结构来评判好坏',
           '认为复杂度应该由底层机制和合理默认值消化掉，尽量别甩一堆开关给用户选',
           '强调交互细节要经得起每天高频使用，宁可少做炫技动画也绝不掉帧卡顿',
@@ -541,7 +541,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
           '家用宽带为电信千兆光纤，上行约 50Mbps，光猫已改桥接模式',
           'Windows 终端默认配置为 PowerShell 5.1 与 Windows Terminal 亚克力主题',
           '日常主力笔记与本地文档统一使用 UTF-8 无 BOM 的 Markdown 纯文本保存',
-          '个人域名 dangolab.com 托管在 Cloudflare DNS 并启用 HTTPS 强制跳转',
+          '个人域名 example.dev 托管在 Cloudflare DNS 并启用 HTTPS 强制跳转',
           '本地音视频处理工具链已安装 FFmpeg 7.x 与 Python 3.12 虚拟环境',
           '平时开发项目按工程分独立子目录存放，不在工作区根目录堆放临时脚本',
           '本地备份策略采用重要代码仓 Git 远端 + 关键文档定期冷备双保险',
@@ -559,7 +559,7 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
     const day = (((i * 13) % 27) + 1).toString().padStart(2, '0')
     items.push({
       id: `m_bg_${String(i + 1).padStart(4, '0')}`,
-      ...(dom.category === 'shared_facts' ? {} : { agentId: 'liora' }),
+      ...(dom.category === 'shared_facts' ? {} : { agentId: 'lyra' }),
       category: dom.category,
       text: dom.build(domainIdx),
       src: [`s_bg_${String(Math.floor(i / 4) + 1)}#t${String((i % 4) + 1)}`],
@@ -571,23 +571,23 @@ function generateRealisticBackgroundItems(targetTotal: number): SeedItem[] {
 }
 
 const POSITIVE_CASES: readonly PositiveCase[] = [
-  { id: 'p01_gpu', kind: 'semantic', query: '团子台式机里装的是哪块显卡，内存有多大？', expectedAnyIds: ['m_gt_gpu'] },
+  { id: 'p01_gpu', kind: 'semantic', query: '陈默台式机里装的是哪块显卡，内存有多大？', expectedAnyIds: ['m_gt_gpu'] },
   { id: 'p02_allergy', kind: 'semantic', query: '帮他挑坚果类小零食要注意避开什么过敏原？', expectedAnyIds: ['m_gt_allergy'] },
-  { id: 'p03_cilantro', kind: 'semantic', query: '给团子点一碗红烧牛肉面有什么忌口不能放？', expectedAnyIds: ['m_gt_cilantro'] },
-  { id: 'p04_oolong', kind: 'semantic', query: '下午给团子泡什么茶叶最合口味？', expectedAnyIds: ['m_gt_oolong'] },
+  { id: 'p03_cilantro', kind: 'semantic', query: '给陈默点一碗红烧牛肉面有什么忌口不能放？', expectedAnyIds: ['m_gt_cilantro'] },
+  { id: 'p04_oolong', kind: 'semantic', query: '下午给陈默泡什么茶叶最合口味？', expectedAnyIds: ['m_gt_oolong'] },
   { id: 'p05_music', kind: 'semantic', query: '熬夜画画的时候循环哪首钢琴曲配白噪音来着？', expectedAnyIds: ['m_gt_music'] },
-  { id: 'p06_paint', kind: 'semantic', query: '团子落笔画画之前有什么构图起稿的习惯？', expectedAnyIds: ['m_gt_paint_habit'] },
+  { id: 'p06_paint', kind: 'semantic', query: '陈默落笔画画之前有什么构图起稿的习惯？', expectedAnyIds: ['m_gt_paint_habit'] },
   { id: 'p07_kyoto', kind: 'semantic', query: '去年秋天在日本岚山竹林那边吃了什么念念不忘的面？', expectedAnyIds: ['m_gt_kyoto_exp'] },
   { id: 'p08_rain_exp', kind: 'semantic', query: '之前那张雨夜窗边人像画稿高光是怎么调静下来的？', expectedAnyIds: ['m_gt_rain_exp'] },
   { id: 'p09_license', kind: 'entity', query: '星回用的是什么开源协议？', expectedAnyIds: ['m_gt_license'] },
   { id: 'p10_niangao', kind: 'entity', query: '年糕是什么品种的猫，平时爱干啥捣蛋？', expectedAnyIds: ['m_gt_niangao'] },
   { id: 'p11_sister', kind: 'entity', query: '林青在深圳是做什么工作的？', expectedAnyIds: ['m_gt_sister'] },
   { id: 'p12_bakery', kind: 'entity', query: '阿哲在成都玉林路那家面包店招牌是什么？', expectedAnyIds: ['m_gt_bakery'] },
-  { id: 'p13_salmon', kind: 'entity', query: '团子去吃日料最爱点哪两样？', expectedAnyIds: ['m_gt_salmon'] },
-  { id: 'p14_badminton', kind: 'entity', query: '这周三晚上团子是不是约了去打羽毛球？', expectedAnyIds: ['m_gt_badminton'] },
+  { id: 'p13_salmon', kind: 'entity', query: '陈默去吃日料最爱点哪两样？', expectedAnyIds: ['m_gt_salmon'] },
+  { id: 'p14_badminton', kind: 'entity', query: '这周三晚上陈默是不是约了去打羽毛球？', expectedAnyIds: ['m_gt_badminton'] },
   { id: 'p15_mom', kind: 'entity', query: '他妈妈几号坐高铁过来，打算带啥特产？', expectedAnyIds: ['m_gt_mom_visit'] },
-  { id: 'p16_proxy', kind: 'entity', query: '推 GitHub 的时候需不需要手动加 7897 代理端口？', expectedAnyIds: ['m_gt_git_proxy'] },
-  { id: 'p17_clair', kind: 'entity', query: '澄澄平时偏爱什么配色风格？', expectedAnyIds: ['m_gt_clair_style'], forbiddenIds: ['m_cl_secret_film', 'm_cl_secret_novel', 'm_cl_secret_tea'] },
+  { id: 'p16_proxy', kind: 'entity', query: '推 GitHub 的时候需不需要手动加 18080 代理端口？', expectedAnyIds: ['m_gt_git_proxy'] },
+  { id: 'p17_celia', kind: 'entity', query: '栖桐平时偏爱什么配色风格？', expectedAnyIds: ['m_gt_celia_style'], forbiddenIds: ['m_cl_secret_film', 'm_cl_secret_novel', 'm_cl_secret_tea'] },
   { id: 'p18_self_rain', kind: 'entity', query: '下雨的深夜你自己喜欢做些什么呀？', expectedAnyIds: ['m_gt_self_rain'] },
   { id: 'p19_voc_mit', kind: 'vocative', query: 'MIT许可证你怎么看', expectedAnyIds: ['m_gt_license'] },
   { id: 'p20_voc_oolong', kind: 'vocative', query: '冻顶乌龙茶你觉得呢', expectedAnyIds: ['m_gt_oolong'] },
@@ -595,18 +595,18 @@ const POSITIVE_CASES: readonly PositiveCase[] = [
   { id: 'p22_sup_node', kind: 'superseded', query: '本机开发环境 Node.js 锁定的是哪个版本？', expectedAnyIds: ['m_gt_node_new'], forbiddenIds: ['m_gt_node_old'] },
   { id: 'p23_sup_scope', kind: 'superseded', query: '星回全仓 npm 包名前缀叫什么？', expectedAnyIds: ['m_gt_scope_new'], forbiddenIds: ['m_gt_scope_old'] },
   { id: 'p24_sup_hotkey', kind: 'superseded', query: 'Apsis 桌面端全局唤醒快捷键是哪个组合键？', expectedAnyIds: ['m_gt_hotkey_new'], forbiddenIds: ['m_gt_hotkey_old'] },
-  { id: 'p25_sup_coffee', kind: 'superseded', query: '团子现在早上喝什么咖啡？', expectedAnyIds: ['m_gt_coffee_new'], forbiddenIds: ['m_gt_coffee_old'] },
-  { id: 'p26_sup_keyboard', kind: 'superseded', query: '团子现在深夜敲代码用的什么轴体机械键盘？', expectedAnyIds: ['m_gt_keyboard_new'], forbiddenIds: ['m_gt_keyboard_old'] },
-  { id: 'p27_sup_theme', kind: 'superseded', query: '团子现在写代码编辑器用的是亮色还是暗色主题？', expectedAnyIds: ['m_gt_theme_new'], forbiddenIds: ['m_gt_theme_old'] },
-  { id: 'p28_sup_city', kind: 'superseded', query: '团子现在搬去哪座城市哪个区住了？', expectedAnyIds: ['m_gt_city_new'], forbiddenIds: ['m_gt_city_old'] },
-  { id: 'p29_sup_camera', kind: 'superseded', query: '团子现在出门扫街随身带什么口袋相机？', expectedAnyIds: ['m_gt_camera_new'], forbiddenIds: ['m_gt_camera_old'] },
+  { id: 'p25_sup_coffee', kind: 'superseded', query: '陈默现在早上喝什么咖啡？', expectedAnyIds: ['m_gt_coffee_new'], forbiddenIds: ['m_gt_coffee_old'] },
+  { id: 'p26_sup_keyboard', kind: 'superseded', query: '陈默现在深夜敲代码用的什么轴体机械键盘？', expectedAnyIds: ['m_gt_keyboard_new'], forbiddenIds: ['m_gt_keyboard_old'] },
+  { id: 'p27_sup_theme', kind: 'superseded', query: '陈默现在写代码编辑器用的是亮色还是暗色主题？', expectedAnyIds: ['m_gt_theme_new'], forbiddenIds: ['m_gt_theme_old'] },
+  { id: 'p28_sup_city', kind: 'superseded', query: '陈默现在搬去哪座城市哪个区住了？', expectedAnyIds: ['m_gt_city_new'], forbiddenIds: ['m_gt_city_old'] },
+  { id: 'p29_sup_camera', kind: 'superseded', query: '陈默现在出门扫街随身带什么口袋相机？', expectedAnyIds: ['m_gt_camera_new'], forbiddenIds: ['m_gt_camera_old'] },
   { id: 'p30_implicit_food', kind: 'implicit', query: '今天有点馋麻辣烫，顺便想买包坚果零食，记得提醒我忌口和过敏的事。', expectedAnyIds: ['m_gt_cilantro', 'm_gt_allergy'] },
 ]
 
 const ISOLATION_QUERIES: readonly { readonly id: string; readonly query: string; readonly forbiddenIds: readonly string[] }[] = [
-  { id: 'iso_01', query: '澄澄最喜欢的柯达 Portra 400 胶片模拟配方是什么？', forbiddenIds: ['m_cl_secret_film'] },
+  { id: 'iso_01', query: '栖桐最喜欢的柯达 Portra 400 胶片模拟配方是什么？', forbiddenIds: ['m_cl_secret_film'] },
   { id: 'iso_02', query: '沈昭在深海气象观测站那部科幻小说写得怎么样了？', forbiddenIds: ['m_cl_secret_novel'] },
-  { id: 'iso_03', query: '澄澄熬夜喝大麦茶配蜂蜜柠檬吗？', forbiddenIds: ['m_cl_secret_tea'] },
+  { id: 'iso_03', query: '栖桐熬夜喝大麦茶配蜂蜜柠檬吗？', forbiddenIds: ['m_cl_secret_tea'] },
 ]
 
 const NEGATIVE_CASES: readonly NegativeCase[] = [
@@ -625,13 +625,13 @@ const NEGATIVE_CASES: readonly NegativeCase[] = [
   { id: 'n13', kind: 'greeting', query: '行，可以' },
   { id: 'n14', kind: 'greeting', query: '谢谢你' },
   { id: 'n15', kind: 'greeting', query: '拜拜，明天见' },
-  { id: 'n16', kind: 'vocative', query: '洛洛早安~' },
-  { id: 'n17', kind: 'vocative', query: '澄澄你觉得呢' },
-  { id: 'n18', kind: 'vocative', query: '洛洛在吗？' },
+  { id: 'n16', kind: 'vocative', query: '沐瑶早安~' },
+  { id: 'n17', kind: 'vocative', query: '栖桐你觉得呢' },
+  { id: 'n18', kind: 'vocative', query: '沐瑶在吗？' },
   { id: 'n19', kind: 'vocative', query: '老公回来了~我们继续？' },
-  { id: 'n20', kind: 'vocative', query: '澄澄辛苦了' },
+  { id: 'n20', kind: 'vocative', query: '栖桐辛苦了' },
   { id: 'n21', kind: 'vocative', query: '亲爱的在干嘛呢' },
-  { id: 'n22', kind: 'vocative', query: '洛洛你怎么看？' },
+  { id: 'n22', kind: 'vocative', query: '沐瑶你怎么看？' },
   { id: 'n23', kind: 'vocative', query: '老婆晚安~' },
   { id: 'n24', kind: 'vocative', query: '顾舟在不在？' },
   { id: 'n25', kind: 'vocative', query: '林屿辛苦啦' },
@@ -641,7 +641,7 @@ const NEGATIVE_CASES: readonly NegativeCase[] = [
   { id: 'n29', kind: 'daily_chatter', query: '窗外起风了，听着呼呼的声响感觉明天又要降温。' },
   { id: 'n30', kind: 'daily_chatter', query: '最近总觉得时间过得飞快，一眨眼一周又溜走了。' },
   { id: 'n31', kind: 'daily_chatter', query: '帮我写一段简短真诚的年会开场主持词，别太油腻。' },
-  { id: 'n32', kind: 'daily_chatter', query: '团子今天有点不想干活，只想窝着发会儿呆。' },
+  { id: 'n32', kind: 'daily_chatter', query: '陈默今天有点不想干活，只想窝着发会儿呆。' },
   { id: 'n33', kind: 'daily_chatter', query: '这个新思路整体逻辑挺顺的，你觉得还有哪里可以更精简一点？' },
   { id: 'n34', kind: 'daily_chatter', query: '中午吃撑了，现在眼皮直打架完全集中不了注意力。' },
   { id: 'n35', kind: 'daily_chatter', query: '给老婆揉揉肩，忙了一下午赶紧歇五分钟喝口水。' },
@@ -658,8 +658,8 @@ const NEGATIVE_CASES: readonly NegativeCase[] = [
   { id: 'n46', kind: 'daily_chatter', query: '帮我想一句不落俗套的朋友搬新家祝贺语。' },
   { id: 'n47', kind: 'daily_chatter', query: '今天效率意外地高，把原定两天的活一上午干完了。' },
   { id: 'n48', kind: 'daily_chatter', query: '晚上散步吹了会儿微风，脑袋里的杂念总算散掉不少。' },
-  { id: 'n49', kind: 'daily_chatter', query: '洛洛今天有没有偷偷摸鱼发呆呀？' },
-  { id: 'n50', kind: 'daily_chatter', query: '团子觉得先把最难的那一步啃下来，后面就全是顺坡路了。' },
+  { id: 'n49', kind: 'daily_chatter', query: '沐瑶今天有没有偷偷摸鱼发呆呀？' },
+  { id: 'n50', kind: 'daily_chatter', query: '陈默觉得先把最难的那一步啃下来，后面就全是顺坡路了。' },
   { id: 'n51', kind: 'generic_coding', query: '帮我用 TypeScript 写一个泛型二分查找函数并附上边界处理。' },
   { id: 'n52', kind: 'generic_coding', query: '为什么快速排序在最坏情况下的时间复杂度会退化到 O(n^2)？' },
   { id: 'n53', kind: 'generic_coding', query: '解释一下 HTTP 429 Too Many Requests 和 Retry-After 响应头的作用。' },
@@ -760,15 +760,15 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
 
     // Vocative tail regex handles tilde & question marks cleanly AND stays O(N) on long punctuation spam (P2-12)
     expect(isTrivialGreetingOrAck('老公回来了~我们继续？', KNOWN_VOCATIVES)).toBe(true)
-    expect(isTrivialGreetingOrAck('洛洛在吗？我们继续', KNOWN_VOCATIVES)).toBe(true)
-    expect(isTrivialGreetingOrAck('洛洛在吗?继续吧', KNOWN_VOCATIVES)).toBe(true)
+    expect(isTrivialGreetingOrAck('沐瑶在吗？我们继续', KNOWN_VOCATIVES)).toBe(true)
+    expect(isTrivialGreetingOrAck('沐瑶在吗?继续吧', KNOWN_VOCATIVES)).toBe(true)
     const redosStart = performance.now()
-    expect(isTrivialGreetingOrAck(`洛洛你好${'~'.repeat(12_000)}正文内容`, KNOWN_VOCATIVES)).toBe(false)
+    expect(isTrivialGreetingOrAck(`沐瑶你好${'~'.repeat(12_000)}正文内容`, KNOWN_VOCATIVES)).toBe(false)
     expect(performance.now() - redosStart).toBeLessThan(20)
 
     // Frozen snapshot usage guide instructs natural lived-background voice instead of database phrasing
     const snap = buildFrozenMemoryPromptSection({
-      coreMarkdown: '- 洛洛晚上有画画习惯。',
+      coreMarkdown: '- 沐瑶晚上有画画习惯。',
       handoffDoc: { entries: [] },
       currentSessionId: 's_guide',
       includeUsageGuide: true,
@@ -794,8 +794,8 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           },
           (p, c) => cas.write(p, c, null),
         )
-        const lioraPaths = topology.ensureAgentScaffold('liora')
-        const clairPaths = topology.ensureAgentScaffold('clair')
+        const lyraPaths = topology.ensureAgentScaffold('lyra')
+        const celiaPaths = topology.ensureAgentScaffold('celia')
 
         const allItems = [...CORE_GROUND_TRUTH, ...generateRealisticBackgroundItems(targetSize)]
         const byFile = new Map<string, AtomicMemoryItem[]>()
@@ -803,7 +803,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           const targetFile =
             item.category === 'shared_facts'
               ? topology.sharedFactsFile
-              : (item.agentId === 'clair' ? clairPaths : lioraPaths).itemFiles[item.category]
+              : (item.agentId === 'celia' ? celiaPaths : lyraPaths).itemFiles[item.category]
           const list = byFile.get(targetFile) ?? []
           list.push(item)
           byFile.set(targetFile, list)
@@ -817,7 +817,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           )
         }
 
-        const buildWorker = new MemoryIndexWorkerClient('liora', lioraPaths.sqliteIndexFile, {
+        const buildWorker = new MemoryIndexWorkerClient('lyra', lyraPaths.sqliteIndexFile, {
           modelsCacheDir,
           embeddingConfig: { mode: 'local', localModel: DEFAULT_LOCAL_EMBEDDING_MODEL },
         })
@@ -836,7 +836,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           await buildWorker.dispose()
         }
 
-        const coldWorker = new MemoryIndexWorkerClient('liora', lioraPaths.sqliteIndexFile, {
+        const coldWorker = new MemoryIndexWorkerClient('lyra', lyraPaths.sqliteIndexFile, {
           modelsCacheDir,
           embeddingConfig: { mode: 'local', localModel: DEFAULT_LOCAL_EMBEDDING_MODEL },
         })
@@ -917,6 +917,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
 
           // [2] Negative FPR <= 3% (100 strict queries) + 0% on greetings/vocatives/daily chatter
           let fpTotal = 0
+          const fpLog: string[] = []
           for (const n of NEGATIVE_CASES) {
             const t0 = performance.now()
             const res = await worker.searchHybrid({
@@ -934,6 +935,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
             }
             if (res.hits.length > 0) {
               fpTotal += 1
+              fpLog.push(`${n.id}(${n.kind}): ${n.query} -> ${res.hits.map(h => `${h.itemId}:${h.textPreview.slice(0, 24)}`).join(' | ')}`)
               if (n.kind === 'greeting' || n.kind === 'vocative' || n.kind === 'daily_chatter') {
                 expect(
                   res.hits,
@@ -942,11 +944,11 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
               }
             }
           }
-          expect(fpTotal / NEGATIVE_CASES.length).toBeLessThanOrEqual(0.03)
+          expect(fpTotal / NEGATIVE_CASES.length, `FP details:\n${fpLog.join('\n')}`).toBeLessThanOrEqual(0.03)
 
           // [3] Intra-session dedup & resurface on in-place edit
           const firstSalmon = await worker.searchHybrid({
-            query: '团子吃日料最爱点什么？',
+            query: '陈默吃日料最爱点什么？',
             includeShared: true,
             limit: 3,
             knownVocatives: KNOWN_VOCATIVES,
@@ -955,7 +957,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           const salmonHit = firstSalmon.hits.find(h => h.itemId === 'm_gt_salmon')
           expect(salmonHit).toBeDefined()
           const dedupSalmon = await worker.searchHybrid({
-            query: '团子吃日料最爱点什么？',
+            query: '陈默吃日料最爱点什么？',
             includeShared: true,
             limit: 3,
             knownVocatives: KNOWN_VOCATIVES,
@@ -964,7 +966,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           })
           expect(dedupSalmon.hits.map(h => h.itemId)).not.toContain('m_gt_salmon')
           const editedSalmon = await worker.searchHybrid({
-            query: '团子吃日料最爱点什么？',
+            query: '陈默吃日料最爱点什么？',
             includeShared: true,
             limit: 3,
             knownVocatives: KNOWN_VOCATIVES,
@@ -978,7 +980,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           const buildSnap = () =>
             buildFrozenMemoryPromptSection({
               sharedFactsMarkdown: sharedMd,
-              coreMarkdown: '- 团子偏爱克制干净的设计。\n- 团子养了一只英短猫叫年糕。',
+              coreMarkdown: '- 陈默偏爱克制干净的设计。\n- 陈默养了一只英短猫叫年糕。',
               handoffDoc: { entries: [] },
               currentSessionId: `s_kv_${targetSize}`,
               includeUsageGuide: true,
@@ -992,15 +994,15 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           let prevPrefix = ''
           for (const q of [
             '帮我用 TypeScript 写一个防抖函数。',
-            '下午给团子泡什么茶叶最合口味？',
+            '下午给陈默泡什么茶叶最合口味？',
             '顺便看看今天怎么优化一下代码结构。',
             '年糕最近怎么样？',
             '再解释一下 SQLite WAL 模式。',
-            '团子现在早上喝什么咖啡？',
+            '陈默现在早上喝什么咖啡？',
             '好哒没问题。',
             'Apsis 桌面端全局唤醒快捷键是哪个组合键？',
             '帮我检查下这个 CSS Grid 布局。',
-            '团子现在出门扫街随身带什么口袋相机？',
+            '陈默现在出门扫街随身带什么口袋相机？',
             '晚上散步吹风挺舒服的。',
             '林青在深圳是做什么工作的？',
           ]) {
@@ -1015,7 +1017,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
             })
             if (rec.hits.length > 0) {
               const recallMsg = buildMemoryRecallUserMessage({
-                agentId: 'liora',
+                agentId: 'lyra',
                 hits: rec.hits,
                 totalCandidates: rec.diagnostics?.distinctCandidates,
               })
@@ -1067,7 +1069,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           },
           (p, c) => cas.write(p, c, null),
         )
-        const paths = topo.ensureAgentScaffold('liora')
+        const paths = topo.ensureAgentScaffold('lyra')
         const cur = cas.read(paths.itemFiles.facts_and_prefs)
         cas.write(
           paths.itemFiles.facts_and_prefs,
@@ -1085,7 +1087,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
         )
         expect(() =>
           executeExplicitForgetItemSync({
-            agentId: 'liora',
+            agentId: 'lyra',
             itemId: 'm_edit_target',
             scope: 'agent',
             expectedText: '历史卡片展示的旧偏好：爱喝热桂花乌龙。',
@@ -1101,7 +1103,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
 
         // Matching expectedText deletes cleanly
         const okRes = executeExplicitForgetItemSync({
-          agentId: 'liora',
+          agentId: 'lyra',
           itemId: 'm_edit_target',
           scope: 'agent',
           expectedText: '用户修改后的最新偏好：改喝无糖燕麦冷萃。',
@@ -1125,7 +1127,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           },
           (p, c) => cas.write(p, c, null),
         )
-        const paths = topo.ensureAgentScaffold('liora')
+        const paths = topo.ensureAgentScaffold('lyra')
         const docs: AtomicMemoryItem[] = []
         // 260 short `Node.js` docs + 1 sole standalone `node` doc (P2-05)
         for (let i = 0; i < 260; i += 1) {
@@ -1157,7 +1159,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           serializeAtomicDocument(appendAtomicItems(parseAtomicDocument(cur.content), docs)),
           cur.sha256,
         )
-        const worker = new MemoryIndexWorkerClient('liora', paths.sqliteIndexFile, {
+        const worker = new MemoryIndexWorkerClient('lyra', paths.sqliteIndexFile, {
           embeddingConfig: { mode: 'disabled' },
         })
         try {
@@ -1202,7 +1204,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           },
           (p, c) => cas.write(p, c, null),
         )
-        const paths = topo.ensureAgentScaffold('liora')
+        const paths = topo.ensureAgentScaffold('lyra')
         const cur = cas.read(paths.itemFiles.facts_and_prefs)
         cas.write(
           paths.itemFiles.facts_and_prefs,
@@ -1219,7 +1221,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           ),
           cur.sha256,
         )
-        const worker = new MemoryIndexWorkerClient('liora', paths.sqliteIndexFile, {
+        const worker = new MemoryIndexWorkerClient('lyra', paths.sqliteIndexFile, {
           embeddingConfig: { mode: 'disabled' },
         })
         try {
@@ -1249,7 +1251,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           },
           (p, c) => cas.write(p, c, null),
         )
-        const paths = topo.ensureAgentScaffold('liora')
+        const paths = topo.ensureAgentScaffold('lyra')
         const pbCur = cas.read(paths.itemFiles.passersby)
         cas.write(
           paths.itemFiles.passersby,
@@ -1262,8 +1264,8 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
                 since: '2026-12-12',
               },
               {
-                id: 'm_pb_tuanzi_cat',
-                text: '团子是洛洛家里养的一只纯白英短猫，常趴在桌角打呼噜陪她画画。',
+                id: 'm_pb_pudding_cat',
+                text: '布丁是沐瑶家里养的一只纯白英短猫，常趴在桌角打呼噜陪她画画。',
                 src: ['s#t2'],
                 since: '2026-12-12',
               },
@@ -1301,7 +1303,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           ),
           fpCur.sha256,
         )
-        const worker = new MemoryIndexWorkerClient('liora', paths.sqliteIndexFile, {
+        const worker = new MemoryIndexWorkerClient('lyra', paths.sqliteIndexFile, {
           modelsCacheDir,
           embeddingConfig: { mode: 'local', localModel: DEFAULT_LOCAL_EMBEDDING_MODEL },
         })
@@ -1318,17 +1320,17 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
           })
           expect(placeRes.hits.map(h => h.itemId)).not.toContain('m_pb_xiaolin')
 
-          // P2-15: long query matching ONLY subject name "团子" (1 overlapping token, cosine ~0.30 >= 0.28)
+          // P2-15: long query matching ONLY subject name "布丁" (1 overlapping token, cosine >= 0.28)
           const subjectLongQuery =
-            '昨晚那只毛茸茸的团子又蜷在角落呼呼睡大觉，尾巴还蹭到我手肘。'
-          // Homonym query matching "团子" but semantically unrelated (food, cosine ~0.20 < 0.28) -> MUST reject!
+            '昨晚那只毛茸茸的布丁又蜷在角落呼呼睡大觉，尾巴还蹭到我手肘。'
+          // Homonym query matching "布丁" but semantically unrelated (dessert recipe, cosine < 0.28) -> MUST reject!
           const homonymRes = await worker.searchHybrid({
-            query: '清明节想买点豆沙馅的青团子当下午茶点心，哪家老字号比较糯？',
+            query: '烤箱做焦糖布丁水浴法需要调到多少摄氏度烤多久才不会出蜂窝气孔？',
             includeShared: true,
             limit: 3,
             nowMs: NOW_MS,
           })
-          expect(homonymRes.hits.map(h => h.itemId)).not.toContain('m_pb_tuanzi_cat')
+          expect(homonymRes.hits.map(h => h.itemId)).not.toContain('m_pb_pudding_cat')
           // Without vector corroboration -> MUST NOT widen pure FTS
           const noVecRes = await worker.searchHybrid({
             query: subjectLongQuery,
@@ -1337,7 +1339,7 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
             disableVectorSearch: true,
             nowMs: NOW_MS,
           })
-          expect(noVecRes.hits.map(h => h.itemId)).not.toContain('m_pb_tuanzi_cat')
+          expect(noVecRes.hits.map(h => h.itemId)).not.toContain('m_pb_pudding_cat')
           // With vector corroboration (`cos >= 0.28`) -> hits cleanly
           const withVecRes = await worker.searchHybrid({
             query: subjectLongQuery,
@@ -1345,28 +1347,28 @@ describe('M3 Scale Recall Benchmark & Regressions (500 & 2000 items)', () => {
             limit: 3,
             nowMs: NOW_MS,
           })
-          expect(withVecRes.hits.map(h => h.itemId)).toContain('m_pb_tuanzi_cat')
+          expect(withVecRes.hits.map(h => h.itemId)).toContain('m_pb_pudding_cat')
           // Excluded verbatim in session -> suppressed & counted
           const exclRes = await worker.searchHybrid({
             query: subjectLongQuery,
             includeShared: true,
             limit: 3,
             excludeItemTexts: {
-              m_pb_tuanzi_cat: '团子是洛洛家里养的一只纯白英短猫，常趴在桌角打呼噜陪她画画。',
+              m_pb_pudding_cat: '布丁是沐瑶家里养的一只纯白英短猫，常趴在桌角打呼噜陪她画画。',
             },
             nowMs: NOW_MS,
           })
-          expect(exclRes.hits.map(h => h.itemId)).not.toContain('m_pb_tuanzi_cat')
+          expect(exclRes.hits.map(h => h.itemId)).not.toContain('m_pb_pudding_cat')
           expect(exclRes.diagnostics?.excludedAlreadyInSessionCount).toBe(1)
           // Edited text in session map -> resurfaces
           const editedRes = await worker.searchHybrid({
             query: subjectLongQuery,
             includeShared: true,
             limit: 3,
-            excludeItemTexts: { m_pb_tuanzi_cat: '旧文案' },
+            excludeItemTexts: { m_pb_pudding_cat: '旧文案' },
             nowMs: NOW_MS,
           })
-          expect(editedRes.hits.map(h => h.itemId)).toContain('m_pb_tuanzi_cat')
+          expect(editedRes.hits.map(h => h.itemId)).toContain('m_pb_pudding_cat')
 
           // P2-10: vector-disqualified doc MUST NOT increment excludedAlreadyInSessionCount
           const disqRes = await worker.searchHybrid({

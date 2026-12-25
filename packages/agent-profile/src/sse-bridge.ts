@@ -290,24 +290,6 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       cwd: z.string(),
     }),
   },
-  backup_custom_bundle: {
-    schema: z.object({
-      action: z.const('backup_custom_bundle').required(),
-      bundleId: z.string().required(),
-      note: z.string(),
-    }),
-  },
-  list_custom_bundle_backups: {
-    schema: z.object({
-      action: z.const('list_custom_bundle_backups').required(),
-    }),
-  },
-  rollback_custom_bundle: {
-    schema: z.object({
-      action: z.const('rollback_custom_bundle').required(),
-      backupId: z.string().required(),
-    }),
-  },
   regenerate_last_turn: {
     schema: z.object({
       action: z.const('regenerate_last_turn').required(),

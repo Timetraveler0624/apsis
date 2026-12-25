@@ -218,6 +218,8 @@ export interface ApsisLspAutoSnapshotResponse {
 /**
  * Lightweight summary pushed over SSE (omits bulky `recentRecords` array; fetch records via paginated endpoint).
  */
+export type UsageLedgerStorageHealth = 'ok' | 'unreadable' | 'corrupt'
+
 export interface UsageLedgerSnapshot {
   readonly revision: number
   readonly totals: UsageBucket
@@ -238,6 +240,12 @@ export interface UsageLedgerSnapshot {
   readonly todayForegroundTokens?: number
   readonly dailyTokenBudget?: number
   readonly dailyForegroundTokenBudget?: number
+  /** Persisted ledger health: `'unreadable'` or `'corrupt'` indicates original file was preserved untouched and budget totals may be incomplete. */
+  readonly storageHealth?: UsageLedgerStorageHealth
+  /** True when historical usage could not be loaded cleanly and daily budget status is unknown/degraded. */
+  readonly budgetUnknown?: boolean
+  readonly storageError?: string
+  readonly corruptBackupPath?: string
   readonly updatedAt: number
 }
 
@@ -289,21 +297,34 @@ export interface ApsisCoreInfraSnapshot {
 
 export interface MultiplexTopicEnvelope<T = unknown> {
   readonly revision: number
+  readonly producerId?: string
   readonly data?: T
   readonly error?: string
 }
 
+export type MultiplexTopicAvailability = 'loading' | 'ready' | 'unavailable' | 'disconnected'
+
 export type ApsisMultiplexSseFrame =
   | {
       readonly type: 'welcome'
+      readonly instanceId?: string
       readonly topics: Readonly<Record<string, MultiplexTopicEnvelope>>
     }
   | {
       readonly type: 'topic'
+      readonly instanceId?: string
+      readonly producerId?: string
       readonly topic: string
       readonly revision: number
       readonly data?: unknown
       readonly error?: string
+    }
+  | {
+      readonly type: 'topic-removed'
+      readonly instanceId?: string
+      readonly producerId?: string
+      readonly topic: string
+      readonly revision: number
     }
 
 export interface CoreInfraEditableSettings {

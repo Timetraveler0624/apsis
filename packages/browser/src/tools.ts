@@ -11,6 +11,7 @@ import { readFile } from 'node:fs/promises'
 import { basename, isAbsolute, relative, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
+import { sanitizeCdpErrorMessage } from './security.js'
 import type {
   BrowserServiceApi,
   BrowserToolAction,
@@ -308,11 +309,37 @@ export function createBrowserToolDefinition(service: BrowserServiceApi, ctx?: Co
       delete merged.params
 
       const execContext = buildExecutionContext(ctx, exec)
-      const result = await service.executeToolAction(
-        merged as unknown as BrowserToolInput,
-        exec.signal,
-        execContext,
-      )
+      let result: BrowserToolResult
+      try {
+        result = await service.executeToolAction(
+          merged as unknown as BrowserToolInput,
+          exec.signal,
+          execContext,
+        )
+      } catch (err) {
+        const safeErr = sanitizeCdpErrorMessage(err)
+        result = {
+          ok: false,
+          action: action as BrowserToolAction,
+          url: '',
+          title: '',
+          tabCount: 0,
+          mode: 'headless',
+          summary: safeErr,
+          error: safeErr,
+        }
+      }
+      if (!result.ok) {
+        const safeErr = result.error ? sanitizeCdpErrorMessage(result.error) : result.error
+        const safeSummary = result.summary ? sanitizeCdpErrorMessage(result.summary) : result.summary
+        if (safeErr !== result.error || safeSummary !== result.summary) {
+          result = {
+            ...result,
+            ...(safeErr !== undefined ? { error: safeErr } : {}),
+            summary: safeSummary,
+          }
+        }
+      }
       const jsonText = JSON.stringify(result)
 
       if (action === 'screenshot' && result.ok && result.screenshotPath) {

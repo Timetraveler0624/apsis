@@ -40,6 +40,7 @@ export interface TriggersWebBridgeOptions {
     readonly payload: unknown
     readonly headers: IncomingMessage['headers']
   }) => Promise<TriggersWebhookDispatchResult>
+  readonly onInternalError?: (where: string, err: unknown) => void
 }
 
 export interface TriggersWebBridgeHandle {
@@ -269,7 +270,7 @@ function parseActionRequest(raw: unknown): TriggerClientActionRequest {
  * Mount the Triggers HTTP control-plane routes + loopback per-rule token Webhook route.
  */
 export function mountTriggersWebRoutes(options: TriggersWebBridgeOptions): TriggersWebBridgeHandle {
-  const { webServer, getSnapshot, rejectUnauthorized, handleAction, handleWebhook } = options
+  const { webServer, getSnapshot, rejectUnauthorized, handleAction, handleWebhook, onInternalError } = options
 
   const unregisterSnapshot = webServer.register({
     kind: 'exact',
@@ -298,13 +299,18 @@ export function mountTriggersWebRoutes(options: TriggersWebBridgeOptions): Trigg
           return
         }
         if (err instanceof TriggersError) {
-          sendApsisJson(res, err.statusCode, { ok: false, code: err.code, error: err.message })
+          sendApsisJson(res, err.statusCode, {
+            ok: false,
+            code: err.code,
+            error: err.statusCode === 500 ? 'Internal server error' : err.message,
+          })
           return
         }
+        onInternalError?.('actions', err)
         sendApsisJson(res, 500, {
           ok: false,
           code: 'TRIGGERS_INTERNAL_ERROR',
-          error: err instanceof Error ? err.message : String(err),
+          error: 'Internal server error',
         })
       }
     },
@@ -334,12 +340,27 @@ export function mountTriggersWebRoutes(options: TriggersWebBridgeOptions): Trigg
         }
       })()
       const prefixWithSlash = `${TRIGGERS_HOOKS_PREFIX}/`
-      const rawHookId = pathname.startsWith(prefixWithSlash)
-        ? pathname.slice(prefixWithSlash.length).split('/')[0] ?? ''
-        : ''
+      if (!pathname.startsWith(prefixWithSlash)) {
+        sendApsisJson(res, 404, {
+          ok: false,
+          code: 'WEBHOOK_NOT_FOUND',
+          error: 'Invalid or unknown webhook endpoint.',
+        })
+        return
+      }
+      const remainder = pathname.slice(prefixWithSlash.length)
+      // Reject extra path segments (`/hooks/<id>/extra`) or trailing slashes (`/hooks/<id>/`)
+      if (!remainder || remainder.includes('/')) {
+        sendApsisJson(res, 404, {
+          ok: false,
+          code: 'WEBHOOK_NOT_FOUND',
+          error: 'Invalid or unknown webhook endpoint.',
+        })
+        return
+      }
       let hookId = ''
       try {
-        hookId = decodeURIComponent(rawHookId).trim()
+        hookId = decodeURIComponent(remainder).trim()
       } catch {
         sendApsisJson(res, 400, {
           ok: false,
@@ -381,10 +402,19 @@ export function mountTriggersWebRoutes(options: TriggersWebBridgeOptions): Trigg
           sendApsisJson(res, err.statusCode, { ok: false, code: err.code, error: err.message })
           return
         }
+        if (err instanceof TriggersError) {
+          sendApsisJson(res, err.statusCode, {
+            ok: false,
+            code: err.code,
+            error: err.statusCode === 500 ? 'Internal server error' : err.message,
+          })
+          return
+        }
+        onInternalError?.('webhook', err)
         sendApsisJson(res, 500, {
           ok: false,
           code: 'WEBHOOK_ERROR',
-          error: err instanceof Error ? err.message : String(err),
+          error: 'Internal server error',
         })
       }
     },

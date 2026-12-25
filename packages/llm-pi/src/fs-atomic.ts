@@ -14,6 +14,34 @@ const ASYNC_RENAME_RETRY_INITIAL_MS = 20
 const ASYNC_RENAME_RETRY_MAX_MS = 200
 const ASYNC_RENAME_RETRY_LIMIT = 8
 
+/** Per-canonical-path commit mutex so concurrent atomic renames never race in the OS kernel. */
+const pathRenameQueues = new Map<string, Promise<void>>()
+
+function normalizePathLockKey(filePath: string): string {
+  const canonical = resolveCanonicalPath(filePath)
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical
+}
+
+async function withPathRenameLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const key = normalizePathLockKey(filePath)
+  const prev = pathRenameQueues.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  const tail = prev.then(() => gate, () => gate)
+  pathRenameQueues.set(key, tail)
+  await prev.catch(() => {})
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (pathRenameQueues.get(key) === tail) {
+      pathRenameQueues.delete(key)
+    }
+  }
+}
+
 export function isTransientFsLockError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const code = (error as { code?: unknown }).code
@@ -47,17 +75,25 @@ export async function writeUtf8Atomic(
     await writeFile(tmpPath, content, { encoding: 'utf8', mode, flag: 'wx' })
     let delay = ASYNC_RENAME_RETRY_INITIAL_MS
     for (let attempt = 0; ; attempt += 1) {
-      if (options.shouldCommit && !options.shouldCommit()) {
-        await rm(tmpPath, { force: true }).catch(() => {})
-        return false
-      }
+      let attemptOutcome: 'committed' | 'aborted' | 'retry'
       try {
-        await doRename(tmpPath, filePath)
-        return true
+        attemptOutcome = await withPathRenameLock(filePath, async () => {
+          if (options.shouldCommit && !options.shouldCommit()) {
+            return 'aborted'
+          }
+          await doRename(tmpPath, filePath)
+          return 'committed'
+        })
       } catch (error) {
         if (!shouldRetry || !isTransientFsLockError(error) || attempt >= ASYNC_RENAME_RETRY_LIMIT) {
           throw error
         }
+        attemptOutcome = 'retry'
+      }
+      if (attemptOutcome === 'committed') return true
+      if (attemptOutcome === 'aborted') {
+        await rm(tmpPath, { force: true }).catch(() => {})
+        return false
       }
       await sleep(delay)
       delay = Math.min(delay * 2, ASYNC_RENAME_RETRY_MAX_MS)

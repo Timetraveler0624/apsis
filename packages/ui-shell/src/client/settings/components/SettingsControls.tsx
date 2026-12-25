@@ -118,12 +118,18 @@ export function useSettingsObservable<T>(observable: HostObservable<T>): T {
   )
 }
 
+export function normalizeSettingsUiLang(activeLocale: string | undefined | null): 'zh' | 'en' {
+  return typeof activeLocale === 'string' && activeLocale.trim().toLowerCase().startsWith('zh')
+    ? 'zh'
+    : 'en'
+}
+
 export function useSettingsTranslator(
   adapter: ApsisSettingsAdapter,
   explicitT?: ShellTranslate,
 ): ShellTranslate {
   const localeState = useSettingsObservable(adapter.appearance.locale)
-  const lang: 'zh' | 'en' = localeState.active.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+  const lang = normalizeSettingsUiLang(localeState.active)
   const fallbackT = useMemo(() => createShellTranslator(lang), [lang])
   return explicitT ?? fallbackT
 }
@@ -1136,27 +1142,6 @@ export function SettingsKbd({
           <kbd className={css.kbd}>{key}</kbd>
         </Fragment>
       ))}
-    </span>
-  )
-}
-
-export interface SettingsStatLabelProps {
-  readonly label: ReactNode
-  readonly value?: ReactNode
-  readonly className?: string
-  readonly title?: string
-}
-
-export function SettingsStatLabel({
-  label,
-  value,
-  className,
-  title,
-}: SettingsStatLabelProps): ReactNode {
-  return (
-    <span className={cx(css.statLabel, className)} title={title}>
-      <span>{label}</span>
-      {value !== undefined && <span className={css.statValue}>{value}</span>}
     </span>
   )
 }

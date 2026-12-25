@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { join } from 'node:path'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
@@ -294,10 +295,15 @@ export function apply(ctx: Context, config: Config = {}): void {
   const baseStorageDir = config.storageDir ?? dshHomePath('storages')
   const usageFilePath = join(baseStorageDir, 'apsis-background-usage.json')
   const generationsFilePath = join(baseStorageDir, 'apsis-generations.json')
+  const coreInstanceId = `ci_${randomUUID()}`
+
+  interface ExternalTopicRegistration {
+    readonly getSnapshot: () => unknown
+    disposeBridge?: () => void
+  }
 
   const listeners = new Set<(snapshot: ApsisCoreInfraSnapshot) => void>()
-  const externalTopics = new Map<string, () => unknown>()
-  const bridgeDisposers = new Map<string, () => void>()
+  const externalTopics = new Map<string, ExternalTopicRegistration>()
   const topicRevisionHighWater = new Map<string, number>()
 
   let sseBridge: CoreInfraWebBridgeHandle | undefined
@@ -449,12 +455,24 @@ export function apply(ctx: Context, config: Config = {}): void {
       readVolatile(config.autoCompactionThresholdRatio, DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO),
     )
 
+  let ledgerInitialized = false
   const ledger = new BackgroundUsageLedger({
     storageFilePath: usageFilePath,
     getDailyTokenBudget,
     getDailyForegroundTokenBudget,
     onChange: emitChange,
+    onStorageError: (health, err) => {
+      if (!ledgerInitialized) return
+      reportError(`core-infra:usage-ledger:${health}`, err)
+    },
   })
+  ledgerInitialized = true
+  if (ledger.getStorageHealth() !== 'ok') {
+    reportError(
+      `core-infra:usage-ledger:${ledger.getStorageHealth()}`,
+      ledger.getStorageError() ?? `Usage ledger is ${ledger.getStorageHealth()}`,
+    )
+  }
 
   const normalizeConfiguredRoute = (raw: ModelRouteConfig | null | undefined): ModelRouteConfig | null => {
     if (!raw) return null
@@ -676,15 +694,27 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   const registerStreamTopic = <T>(topic: string, getSnapshot: () => T): (() => void) => {
-    externalTopics.set(topic, getSnapshot)
+    const prev = externalTopics.get(topic)
+    const entry: ExternalTopicRegistration = { getSnapshot }
+    externalTopics.set(topic, entry)
     if (sseBridge) {
-      bridgeDisposers.get(topic)?.()
-      bridgeDisposers.set(topic, sseBridge.registerTopic(topic, getSnapshot))
+      // Register new producer first so `sse-bridge` swaps ownership cleanly without emitting a spurious removal,
+      // then dispose previous registration safely (mirrors sse-bridge.ts:345 identity check).
+      entry.disposeBridge = sseBridge.registerTopic(topic, getSnapshot)
+      if (prev) {
+        const prevDispose = prev.disposeBridge
+        prev.disposeBridge = undefined
+        prevDispose?.()
+      }
     }
+    let disposedEntry = false
     return () => {
+      if (disposedEntry) return
+      disposedEntry = true
+      if (externalTopics.get(topic) !== entry) return
       externalTopics.delete(topic)
-      const unreg = bridgeDisposers.get(topic)
-      bridgeDisposers.delete(topic)
+      const unreg = entry.disposeBridge
+      entry.disposeBridge = undefined
       unreg?.()
     }
   }
@@ -727,6 +757,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         admitRequest,
         rejectUnauthorized,
         topicRevisions: topicRevisionHighWater,
+        instanceId: coreInstanceId,
       })
 
       const disposeUiModeRoute = mountUiModeWebRoute({
@@ -752,15 +783,17 @@ export function apply(ctx: Context, config: Config = {}): void {
         onInternalError: err => reportError('core-infra:open-directory', err),
       })
 
-      for (const [topic, producer] of externalTopics.entries()) {
-        bridgeDisposers.set(topic, sseBridge.registerTopic(topic, producer))
+      for (const [topic, entry] of externalTopics.entries()) {
+        entry.disposeBridge = sseBridge.registerTopic(topic, entry.getSnapshot)
       }
 
       return () => {
         disposeOpenDirectoryRoute()
         disposeNativePickerRoute()
         disposeUiModeRoute()
-        bridgeDisposers.clear()
+        for (const entry of externalTopics.values()) {
+          entry.disposeBridge = undefined
+        }
         sseBridge?.dispose()
         sseBridge = undefined
       }
@@ -866,7 +899,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       clearTimeout(inboxBurstResetTimer)
       inboxBurstResetTimer = undefined
     }
-    bridgeDisposers.clear()
+    for (const entry of externalTopics.values()) {
+      entry.disposeBridge = undefined
+    }
     externalTopics.clear()
     activeCompactions.clear()
     compactionLastErrors.clear()
@@ -874,6 +909,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     sseBridge = undefined
     listeners.clear()
     await scheduler.dispose()
+    await models.dispose()
+    ledger.dispose()
   })
 }
 

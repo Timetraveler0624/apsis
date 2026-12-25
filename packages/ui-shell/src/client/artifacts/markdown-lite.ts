@@ -71,9 +71,15 @@ export function escapeHtml(raw: string): string {
 export function sanitizeMarkdownUrl(rawUrl: string, kind: 'link' | 'image'): string | null {
   const trimmed = rawUrl.trim()
   if (!trimmed) return null
-  if (trimmed.startsWith('#') || trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) {
+  if (
+    trimmed.startsWith('#') ||
+    (trimmed.startsWith('/') && !trimmed.startsWith('//')) ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../')
+  ) {
     return trimmed
   }
+  if (trimmed.startsWith('//')) return null
   const lower = trimmed.toLowerCase()
   if (lower.startsWith('https://') || lower.startsWith('http://')) {
     return trimmed

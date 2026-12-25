@@ -64,8 +64,6 @@ import {
 } from '../src/client/wing/sidebar-layout-pruner.js'
 import {
   aggregateContextMediaWithMeta,
-  aggregateSubagentsAndTasks,
-  EMPTY_WING_CONVERSATION_DATA,
   extractChangedFilesFromDeliverables,
   isTransientTempFilePath,
 } from '../src/client/wing/wing-model.js'
@@ -630,10 +628,10 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     const memoryStore = createMutableStore<ApsisMemorySnapshotLike | null>({
       enabled: true,
       revision: 1,
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       sharePublicFacts: true,
       sessionModes: { s_live: 'write' },
-      sessionAgents: { s_live: 'liora' },
+      sessionAgents: { s_live: 'lyra' },
     })
     const eventSource = createMutableStore<{ readonly events: readonly Record<string, unknown>[] }>({
       events: [],
@@ -646,11 +644,11 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
       if (fetchCount === 1) {
         return {
           sessionId: 's_live',
-          agentId: 'liora',
+          agentId: 'lyra',
           status: 'preview' as const,
           mode: 'write' as const,
           sharePublicFacts: true,
-          coreMarkdown: '- 洛洛的私密核心预览',
+          coreMarkdown: '- 沐瑶的私密核心预览',
           coreLineCount: 1,
           sharedFacts: [],
           handoffEntries: [],
@@ -660,7 +658,7 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
       if (fetchCount === 2) {
         return {
           sessionId: 's_live',
-          agentId: 'liora',
+          agentId: 'lyra',
           status: 'committed' as const,
           mode: 'write' as const,
           sharePublicFacts: true,
@@ -724,7 +722,7 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
         act(() => {
           toggle?.click()
         })
-        expect(container.textContent).toContain('洛洛的私密核心预览')
+        expect(container.textContent).toContain('沐瑶的私密核心预览')
         expect(fetchCount).toBe(1)
 
         // UX4-P2-03: commit a `system/message` without bumping memory revision -> refreshes immediately
@@ -748,25 +746,25 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
           memoryStore.set({
             enabled: true,
             revision: 2,
-            defaultAgentId: 'liora',
+            defaultAgentId: 'lyra',
             sharePublicFacts: true,
             sessionModes: { s_live: 'incognito' },
-            sessionAgents: { s_live: 'liora' },
+            sessionAgents: { s_live: 'lyra' },
           })
           await flushMicrotasks()
         })
         expect(container.textContent).not.toContain('首轮已冻结的核心记忆')
-        expect(container.textContent).not.toContain('洛洛的私密核心预览')
+        expect(container.textContent).not.toContain('沐瑶的私密核心预览')
 
         // Switch globally disabled -> still masked
         await act(async () => {
           memoryStore.set({
             enabled: false,
             revision: 3,
-            defaultAgentId: 'liora',
+            defaultAgentId: 'lyra',
             sharePublicFacts: true,
             sessionModes: { s_live: 'write' },
-            sessionAgents: { s_live: 'liora' },
+            sessionAgents: { s_live: 'lyra' },
           })
           await flushMicrotasks()
         })
@@ -781,11 +779,10 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
   it('UX4-P2-04: forgetting a recalled memory preserves the opening static memory snapshot', async () => {
     await withDom(async ({ container, root }) => {
       const data = {
-        ...EMPTY_WING_CONVERSATION_DATA,
         memory: {
           opening: {
             sessionId: 's_forget',
-            agentId: 'liora',
+            agentId: 'lyra',
             status: 'committed' as const,
             mode: 'write' as const,
             sharePublicFacts: true,
@@ -802,7 +799,7 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
               sourceKind: 'session' as const,
               category: 'facts_and_prefs' as const,
               recallCount: 1,
-              agentId: 'liora',
+              agentId: 'lyra',
               categoryExplicit: true,
               hasPreviewText: true,
             },
@@ -822,7 +819,7 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
 
       act(() => {
         recordForgottenMemory({
-          agentId: 'liora',
+          agentId: 'lyra',
           category: 'facts_and_prefs',
           itemId: 'm_rec_1',
           text: '临时被遗忘的召回条目',
@@ -1058,29 +1055,8 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     }
   })
 
-  it('UX4-P2-12 & UX4-P2-13: excludes normal forks & /btw from subagents, defaults missing mode to unknown, and leaves subagent rendering to DSH', () => {
-    const items = aggregateSubagentsAndTasks({
-      sessionId: 's_main',
-      subagentCatalog: [
-        { id: 's_ext_1', name: 'External Codex', mode: 'external' },
-      ],
-      sessions: [
-        { id: 's_fork_1', parentId: 's_main', origin: 'foreground', title: 'Normal Fork' },
-        { id: 's_btw_1', parentId: 's_main', title: 'Side Question' },
-        { id: 's_real_sub', parentId: 's_main', origin: 'subagent', title: 'Continuable Helper' },
-      ],
-    })
-
-    expect(items.map(i => (i.kind === 'subagent' ? i.sessionId : i.id))).toEqual([
-      's_ext_1',
-      's_real_sub',
-    ])
-    const realSub = items.find(i => i.kind === 'subagent' && i.sessionId === 's_real_sub')
-    expect(realSub?.kind === 'subagent' && realSub.mode).toBe('unknown')
-    const extSub = items.find(i => i.kind === 'subagent' && i.sessionId === 's_ext_1')
-    expect(extSub?.kind === 'subagent' && extSub.canOpen).toBe(false)
-
-    // DSH owns the rows now. No duplicate activity or custom section is registered.
+  it('UX4-P2-13: leaves subagent & team-task rendering to DSH native session panel without duplicate custom sections', () => {
+    // DSH owns subagent & team-task rows natively. No duplicate activity or custom section is registered.
     const registrations: string[] = []
     const ctrl = createRightWingController({
       slots: { register(opts) {
@@ -1092,7 +1068,7 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     ctrl.dispose()
   })
 
-  it('UX4-P2-14: keeps Right-Wing and Artifact Canvas version numbering identical after turn-version restore (0:0 recovery event)', async () => {
+  it('UX4-P2-14 & U16: keeps Right-Wing and Artifact Canvas version numbering identical across rc.5 ChatSnapshot, top-level nodes[], and eventSource fallback', async () => {
     const htmlV1 = '```html title="Card"\n<div>v1</div>\n```'
     const htmlV2 = '```html title="Card"\n<div>v2</div>\n```'
     const svgV1 = '```svg title="Logo"\n<svg><circle r="8"/></svg>\n```'
@@ -1106,18 +1082,52 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
         { seq: 4, type: 'assistant/message', data: { turn: 0, step: 0, message: { content: [{ type: 'text', text: htmlV1 }] } } },
       ],
     }
-    const chatSnap = {
+    const chatArraySnap = {
       nodes: [
         { kind: 'assistant-step', data: { text: htmlV1 } },
         { kind: 'assistant-step', data: { text: htmlV2 } },
         { kind: 'assistant-step', data: { text: svgV1 } },
       ],
     }
+    const rc5NodeMap = new Map([
+      ['n1', { kind: 'assistant-step', data: { text: htmlV1 } }],
+      ['n2', { kind: 'assistant-step', data: { text: htmlV2 } }],
+      ['n3', { kind: 'assistant-step', data: { text: svgV1 } }],
+    ])
+    const chatRc5Snap = {
+      order: ['n1', 'n2', 'n3'],
+      nodes: {
+        get: (id: string) => rc5NodeMap.get(id),
+        values: () => Array.from(rc5NodeMap.values()),
+      },
+    }
+
+    // U16: Verify each source independently extracts real texts (never silently falling back due to Array.prototype.values)
+    expect(resolveSessionArtifactAssistantTexts(chatArraySnap, undefined)).toEqual([htmlV1, htmlV2, svgV1])
+    expect(resolveSessionArtifactAssistantTexts(chatRc5Snap, undefined)).toEqual([htmlV1, htmlV2, svgV1])
+    const primaryMarker = '```html title="PrimaryOnly"\n<div>from-chat</div>\n```'
+    const fallbackMarker = '```html title="FallbackOnly"\n<div>from-events</div>\n```'
+    expect(
+      resolveSessionArtifactAssistantTexts(
+        { nodes: [{ kind: 'assistant-step', data: { text: primaryMarker } }] },
+        { events: [{ seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: fallbackMarker }] } } }] },
+      ),
+    ).toEqual([primaryMarker])
+    expect(
+      resolveSessionArtifactAssistantTexts(
+        undefined,
+        { events: [{ seq: 1, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: fallbackMarker }] } } }] },
+      ),
+    ).toEqual([fallbackMarker])
 
     const fromEventsOnly = scanArtifactsFromSources(resolveSessionArtifactAssistantTexts(undefined, eventSourceSnap))
-    const fromChatPreferred = scanArtifactsFromSources(resolveSessionArtifactAssistantTexts(chatSnap, eventSourceSnap))
+    const fromChatPreferred = scanArtifactsFromSources(resolveSessionArtifactAssistantTexts(chatRc5Snap, eventSourceSnap))
+    const fromChatArray = scanArtifactsFromSources(resolveSessionArtifactAssistantTexts(chatArraySnap, undefined))
 
     expect(fromEventsOnly.groups.map(g => ({ key: g.groupKey, count: g.versions.length, latestId: g.latest.id }))).toEqual(
+      fromChatPreferred.groups.map(g => ({ key: g.groupKey, count: g.versions.length, latestId: g.latest.id })),
+    )
+    expect(fromChatArray.groups.map(g => ({ key: g.groupKey, count: g.versions.length, latestId: g.latest.id }))).toEqual(
       fromChatPreferred.groups.map(g => ({ key: g.groupKey, count: g.versions.length, latestId: g.latest.id })),
     )
     expect(fromEventsOnly.groups[0]!.versions).toHaveLength(2)
@@ -1308,7 +1318,7 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
     sessionId: id,
     parentSessionId: 's_parent_a',
     title,
-    agentId: 'liora',
+    agentId: 'lyra',
     memoryMode: 'readonly',
     promoted: false,
     forkedAtSeq: 2,
@@ -1480,7 +1490,7 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
       },
     })
     const groupChatStore = createMutableStore({
-      groups: [{ sessionId: 's_grp', title: 'Lounge', members: ['liora', 'clair'] }],
+      groups: [{ sessionId: 's_grp', title: 'Lounge', members: ['lyra', 'celia'] }],
     })
     const btwClient: ApsisBtwClientLike = {
       store: createMutableStore<ApsisBtwSnapshotLike | null>({ revision: 1, branches: [], hiddenSessionIds: [] }),
@@ -1645,10 +1655,10 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
     const memoryStore = createMutableStore<ApsisMemorySnapshotLike | null>({
       enabled: true,
       revision: 1,
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       sharePublicFacts: true,
       sessionModes: { s_dual: 'readonly' },
-      sessionAgents: { s_dual: 'liora' },
+      sessionAgents: { s_dual: 'lyra' },
     })
     const eventSource = createMutableStore<{ readonly events: readonly Record<string, unknown>[] }>({
       events: [],
@@ -1669,7 +1679,7 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
         fetchCount += 1
         return {
           sessionId: 's_dual',
-          agentId: 'liora',
+          agentId: 'lyra',
           status: fetchCount === 1 ? ('preview' as const) : ('committed' as const),
           mode: 'readonly' as const,
           sharePublicFacts: true,
@@ -2543,7 +2553,7 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
       await act(async () => {
         root.render(
           createElement(SessionMemory, {
-            data: EMPTY_WING_CONVERSATION_DATA.memory,
+            data: { recalled: [], saved: [] },
             openingError: 'Network error',
             onRetryOpeningMemory: retryOpening,
             t: tZh,
@@ -2877,7 +2887,7 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
       await act(async () => {
         root.render(
           createElement(SessionMemory, {
-            data: EMPTY_WING_CONVERSATION_DATA.memory,
+            data: { recalled: [], saved: [] },
             openingLoading: true,
             t: tZh,
           }),
@@ -2888,7 +2898,7 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
       await act(async () => {
         root.render(
           createElement(SessionMemory, {
-            data: EMPTY_WING_CONVERSATION_DATA.memory,
+            data: { recalled: [], saved: [] },
             memoryError: 'Saved failed',
             openingError: 'Opening failed',
             t: tZh,

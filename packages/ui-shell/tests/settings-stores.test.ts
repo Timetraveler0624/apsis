@@ -22,7 +22,6 @@ import {
   APSIS_MONO_FONT_PRESETS,
   APSIS_SANS_FONT_PRESETS,
   APSIS_STARTUP_HANDLED_SESSION_KEY,
-  APSIS_STARTUP_LANDING_STORAGE_KEY,
   APSIS_THEME_CATALOG,
   APSIS_THEME_STORAGE_KEY,
   APSIS_TYPOGRAPHY_STORAGE_KEY,
@@ -32,7 +31,6 @@ import {
   CODE_FONT_SIZE_OVERRIDE_VAR,
   createAppearanceStore,
   createLiveSettingsAdapter,
-  createMockSettingsAdapter,
   createWeatherClient,
   DEFAULT_APSIS_TYPOGRAPHY,
   FONT_MONO_OVERRIDE_VAR,
@@ -46,6 +44,7 @@ import {
   type MockSettingsScenario,
   type RealWeatherServerState,
 } from '../src/client/settings/index.js'
+import { createMockSettingsAdapter } from '../src/client/settings/mock-adapters.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const tokensCssPath = resolve(__dirname, '..', 'src', 'styles', 'tokens.css')
@@ -385,15 +384,11 @@ describe('appearance-store typography & queryLocalFonts', () => {
 // ---------------------------------------------------------------------------
 
 describe('startup landing persistence & once-per-tab sessionStorage guard', () => {
-  it('always defaults startup landing to home (ignoring legacy last-session storage) and redirects at most once per tab without hijacking HMR', () => {
+  it('always defaults startup landing to home and redirects at most once per tab without hijacking HMR', () => {
     const local = createMemoryStorage({
-      [APSIS_STARTUP_LANDING_STORAGE_KEY]: 'last-session',
+      'apsis.ui-shell.startupLanding.v1': 'last-session',
     })
     const store = createAppearanceStore({ storage: local, doc: null })
-    expect(store.getState().startupLanding).toBe('home')
-
-    // Removed UI setting cannot strand users on 'last-session'
-    store.setStartupLanding('last-session')
     expect(store.getState().startupLanding).toBe('home')
     store.dispose()
 
@@ -612,7 +607,6 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
 
     // 1. Appearance + curated city search
     expect(adapter.appearance.searchCities('杭州').length).toBeGreaterThan(0)
-    expect(adapter.appearance.findCity('北京市')?.id).toBe('beijing')
     adapter.appearance.setLocale('en')
     expect(adapter.appearance.locale.getSnapshot().active).toBe('en')
     adapter.appearance.setMotionLevel('subtle')
@@ -634,16 +628,11 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     const testRes = await adapter.web.testSearch({ providerId: 'bocha' })
     expect(testRes.sourceCount).toBeGreaterThan(0)
 
-    // 4. Memory + Agent + Lounge defaults
+    // 4. Memory defaults
     await adapter.memory.updateMemoryField('defaultSessionMemoryMode', 'readonly')
     expect(adapter.memory.state.getSnapshot().formValues.defaultSessionMemoryMode).toBe('readonly')
     await adapter.memory.updateEmbeddingConfig({ mode: 'disabled' })
     expect(adapter.memory.state.getSnapshot().embeddingStatus?.state).toBe('disabled')
-    await adapter.memory.updateAgentDefaultField('allowUncExternalPersona', true)
-    expect(adapter.memory.state.getSnapshot().agentDefaults.allowUncExternalPersona).toBe(true)
-    await adapter.memory.updateGroupDefaultField('defaultRoutingMode', 'round_robin')
-    expect(adapter.memory.state.getSnapshot().groupDefaults.defaultRoutingMode).toBe('round_robin')
-    expect('defaultMaxRelayHops' in adapter.memory.state.getSnapshot().groupDefaults).toBe(false)
     expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.3)
     await adapter.memory.updateCompactionThresholdRatio(0.65)
     expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.65)
@@ -653,9 +642,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     await adapter.memory.updateCompactionThresholdRatio(0.95)
     expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.85)
 
-    // 5. Budget & pagination
-    await adapter.budget.updateBudgetField('dailyBackgroundTokenBudget', 750_000)
-    expect(adapter.budget.state.getSnapshot().formValues.dailyBackgroundTokenBudget).toBe(750_000)
+    // 5. Budget pagination
     const page2 = await adapter.budget.loadUsageRecords(10, 10)
     expect(page2.offset).toBe(10)
     expect(page2.records).toHaveLength(10)
@@ -676,8 +663,6 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     expect(
       adapter.plugins.state.getSnapshot().plugins.find(p => p.id === 'ui-sidebar-terminal')?.enabled,
     ).toBe(true)
-    await adapter.plugins.setBusyEnter('steer')
-    expect(adapter.plugins.state.getSnapshot().generalPrefs.busyEnter).toBe('steer')
 
     adapter.dispose()
   })
@@ -1018,15 +1003,9 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     await adapter.memory.updateCompactionThresholdRatio(0.99)
     expect(coreFormSet).toHaveBeenCalledWith('autoCompactionThresholdRatio', 0.85)
 
-    // Web probe
-    const route = await adapter.web.probeRoute('deepseek')
-    expect(route.resolvedProviderId).toBe('bocha')
-
-    // Budget records pagination + update
+    // Budget records pagination
     const page = await adapter.budget.loadUsageRecords(0, 20)
     expect(page.total).toBe(1)
-    await adapter.budget.updateBudgetField('maxConcurrentTasks', 2)
-    expect(coreFormSet).toHaveBeenCalledWith('maxConcurrentTasks', 2)
 
     // Hotkeys desktop + in-app
     await adapter.hotkeys.setGlobalHotkey('Alt+Shift+A')
@@ -1044,8 +1023,6 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     expect(setPluginEnabled).toHaveBeenCalledWith('apsis-memory', false)
     adapter.plugins.openPluginManager()
     expect(openPluginList).toHaveBeenCalledTimes(1)
-    await adapter.plugins.setBusyEnter('steer')
-    expect(convFormSet).toHaveBeenCalledWith('busyEnter', 'steer')
     await adapter.plugins.openSettingsDocument()
     expect(openDoc).toHaveBeenCalledTimes(1)
 
@@ -1514,12 +1491,12 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
       cost: { input: 1.5, output: 3 },
     })
 
-    // P1-8: Two-step setApiKey binds `apiKeyEnv` AND rolls back credential when binding fails
+    // U13: Two-step setApiKey on revision conflict MUST NOT blindly delete shared credential
     failNextBind = true
     await expect(
       adapter.models.setApiKey('NEW_PROXY_KEY', 'sk-secret-123', 'orphan-proxy'),
-    ).rejects.toThrow(/rolled back/i)
-    expect(credUnset).toHaveBeenCalledWith('NEW_PROXY_KEY')
+    ).rejects.toThrow(/conflict|modified by another window/i)
+    expect(credUnset).not.toHaveBeenCalled()
 
     // P2-6: Embedding update falls back to path-level remote.settings.mutate (NEVER memoryForm.set whole object)
     await adapter.memory.updateEmbeddingConfig({ hfEndpoint: 'https://mirror.example' })
@@ -2094,6 +2071,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
         return createTestObservable<T | null>(null)
       },
     }
+    const setSpy = vi.fn(async () => true)
 
     const adapter = createLiveSettingsAdapter({
       ctx: {
@@ -2107,7 +2085,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
               return {
                 getSnapshot: browserFormObs.getSnapshot,
                 subscribe: browserFormObs.subscribe,
-                set: vi.fn(async () => true),
+                set: setSpy,
                 mutate: mutateSpy,
               }
             }
@@ -2150,23 +2128,18 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     await slowGet
     expect(adapter.browser.state.getSnapshot().snapshot?.status).toBe('paused_for_human')
 
-    // 2. Atomic updateFields rejects invalid customCdpUrl with zero writes, and batches valid fields via mutate()
+    // 2. Per-field updateField rejects invalid customCdpUrl with zero writes, and persists valid fields via set()
     await expect(
-      adapter.browser.updateFields!({ viewportWidth: 1440, customCdpUrl: 'ftp://invalid.test' }),
+      adapter.browser.updateField('customCdpUrl', 'ftp://invalid.test'),
     ).rejects.toThrow(/http|ws/i)
+    expect(setSpy).not.toHaveBeenCalled()
     expect(mutateSpy).not.toHaveBeenCalled()
 
-    await adapter.browser.updateFields!({
-      viewportWidth: 1440,
-      viewportHeight: 900,
-      customCdpUrl: 'http://127.0.0.1:9222',
-    })
-    expect(mutateSpy).toHaveBeenCalledTimes(1)
-    expect(mutateSpy).toHaveBeenCalledWith([
-      { op: 'set', path: ['viewportWidth'], value: 1440 },
-      { op: 'set', path: ['viewportHeight'], value: 900 },
-      { op: 'set', path: ['customCdpUrl'], value: 'http://127.0.0.1:9222' },
-    ])
+    await adapter.browser.updateField('viewportWidth', 1440)
+    await adapter.browser.updateField('customCdpUrl', 'http://127.0.0.1:9222')
+    expect(setSpy).toHaveBeenCalledTimes(2)
+    expect(setSpy).toHaveBeenNthCalledWith(1, 'viewportWidth', 1440)
+    expect(setSpy).toHaveBeenNthCalledWith(2, 'customCdpUrl', 'http://127.0.0.1:9222')
 
     // 3. HTTP 200 `{}` on testRemoteCdp MUST return ok: false
     const emptyRes = await adapter.browser.testRemoteCdp('http://127.0.0.1:9222')

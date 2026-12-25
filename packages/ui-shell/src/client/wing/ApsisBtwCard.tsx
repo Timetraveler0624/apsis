@@ -16,7 +16,6 @@ import {
   captureBtwSelectionToken,
   clearBtwDraft,
   clearBtwDraftIfVersion,
-  closeBtwCard,
   commitBtwSelectionIfCurrent,
   getBtwBranchesForParent,
   getBtwCardUiState,
@@ -44,21 +43,6 @@ import styles from './ApsisBtwCard.module.css'
 
 const NEW_BRANCH_DRAFT_KEY = '__new__'
 const AUTO_SCROLL_THRESHOLD_PX = 40
-
-const CLOSE_ICON = (
-  <svg
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.5"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    className={styles.iconSvg}
-    aria-hidden="true"
-  >
-    <path d="m4 4 8 8M12 4l-8 8" />
-  </svg>
-)
 
 const PLUS_ICON = (
   <svg
@@ -206,7 +190,8 @@ const BtwReasoningDisclosure = memo(function BtwReasoningDisclosure({
 })
 
 export interface ApsisBtwCardProps {
-  readonly variant?: 'floating' | 'docked'
+  /** Docked presentation inside the right sidebar tab. */
+  readonly variant?: 'docked'
   readonly branches: readonly ApsisBtwBranchViewLike[]
   readonly activeBranchSessionId?: string | null
   readonly messages: readonly ApsisBtwMessageItemLike[]
@@ -229,7 +214,6 @@ export interface ApsisBtwCardProps {
   readonly onDelete?: (sessionId: string) => void | Promise<void>
   /** Optional full DSH main-conversation element rendered for the active branch (UX-4 R2-C). */
   readonly embeddedConversation?: ReactNode
-  readonly onCollapse?: () => void
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -253,11 +237,10 @@ function localizeBtwError(err: unknown, t: ShellTranslate): string {
 }
 
 /**
- * Translucent glass `/btw` side-question panel (docked natively inside the right sidebar
- * tab in UX-4, with `'floating'` layout preserved for standalone previews & unit tests).
+ * Docked `/btw` side-question panel rendered natively inside the right sidebar tab.
  */
 export const ApsisBtwCard = memo(function ApsisBtwCard({
-  variant = 'floating',
+  variant = 'docked',
   branches,
   activeBranchSessionId,
   messages,
@@ -277,7 +260,6 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
   onPromote,
   onDelete,
   embeddedConversation,
-  onCollapse,
   t: providedT,
   className,
 }: ApsisBtwCardProps): ReactNode {
@@ -325,8 +307,8 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     return branches[0] ?? null
   }, [branches, activeBranchSessionId])
 
-  // In docked mode with zero branches, allow direct creation right inside the rightbar tab.
-  const isNewMode = composingNew || (variant === 'docked' && activeBranch === null)
+  // Allow direct creation right inside the docked rightbar tab when there are no branches yet.
+  const isNewMode = composingNew || activeBranch === null
   const draftKey = isNewMode ? NEW_BRANCH_DRAFT_KEY : (activeBranch?.sessionId ?? NEW_BRANCH_DRAFT_KEY)
   const draft = draftsByKey[draftKey] ?? ''
 
@@ -473,8 +455,6 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     [handleSubmit],
   )
 
-  if (variant === 'floating' && !activeBranch) return null
-
   const memoryBadgeText = activeBranch
     ? activeBranch.memoryMode === 'incognito'
       ? t('btw.card.memoryIncognito')
@@ -513,11 +493,11 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
             : t('btw.card.emptyTab')
 
   const useEmbeddedPane = !isNewMode && activeBranch !== null && embeddedConversation != null
-  const showHeader = variant === 'floating' || branches.length > 0
+  const showHeader = branches.length > 0
 
   return (
     <section
-      className={cx(styles.card, variant === 'docked' && styles.cardDocked, className)}
+      className={cx(styles.card, styles.cardDocked, className)}
       aria-label={t('btw.card.title')}
       data-apsis-btw-card="true"
       data-btw-variant={variant}
@@ -528,7 +508,6 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
       {showHeader ? (
       <header className={styles.header}>
         <div className={styles.headerLead}>
-          {variant === 'floating' ? <h3 className={styles.title}>{t('btw.card.title')}</h3> : null}
           {memoryBadgeText && activeBranch && !isNewMode ? (
             <span
               className={cx(
@@ -539,9 +518,9 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
             >
               {memoryBadgeText}
             </span>
-          ) : variant === 'docked' ? (
+          ) : (
             <span className={styles.title}>{t('btw.card.newBranch')}</span>
-          ) : null}
+          )}
         </div>
 
         <div className={styles.headerActions}>
@@ -621,18 +600,6 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
                   onClick={() => setConfirmingDelete(true)}
                 >
                   {TRASH_ICON}
-                </button>
-              ) : null}
-              {variant === 'floating' && onCollapse ? (
-                <button
-                  type="button"
-                  className={styles.iconBtn}
-                  aria-label={t('btw.card.collapse')}
-                  title={t('btw.card.collapse')}
-                  data-apsis-btw-action="collapse"
-                  onClick={onCollapse}
-                >
-                  {CLOSE_ICON}
                 </button>
               ) : null}
             </>
@@ -830,7 +797,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
 })
 
 export interface ApsisBtwFloatingOverlayProps {
-  readonly variant?: 'floating' | 'docked'
+  readonly variant?: 'docked'
   readonly parentSessionId: string | null | undefined
   readonly parentSessionBlank?: boolean
   readonly parentIneligibleReason?: 'blank' | 'subagent' | 'group' | null
@@ -845,10 +812,10 @@ export interface ApsisBtwFloatingOverlayProps {
 
 /**
  * Connected `/btw` panel subscribed to `btwClient.store` and the cross-slot `btwCardUi` state.
- * Renders cleanly inside the right sidebar (`variant="docked"`) or as a floating card (`variant="floating"`).
+ * Renders natively inside the right sidebar tab.
  */
 export function ApsisBtwFloatingOverlay({
-  variant = 'floating',
+  variant = 'docked',
   parentSessionId,
   parentSessionBlank = false,
   parentIneligibleReason = null,
@@ -887,7 +854,7 @@ export function ApsisBtwFloatingOverlay({
     return branches[0] ?? null
   }, [branches, uiState.activeBranchSessionId])
 
-  const isVisible = variant === 'docked' ? Boolean(parentSessionId) : Boolean(uiState.open && parentSessionId && branches.length > 0)
+  const isVisible = Boolean(parentSessionId)
 
   const [messages, setMessages] = useState<readonly ApsisBtwMessageItemLike[]>([])
   const [loadingMessages, setLoadingMessages] = useState(false)
@@ -1162,9 +1129,7 @@ export function ApsisBtwFloatingOverlay({
         await btwClient.promote(branchSessionId)
         clearBtwDraft(requestParentId, branchSessionId)
         const remaining = branchesRef.current.filter(b => b.sessionId !== branchSessionId)
-        if (variant === 'floating') {
-          closeBtwCard(requestParentId)
-        } else if (isBtwSelectionTokenCurrent(requestParentId, promoteToken)) {
+        if (isBtwSelectionTokenCurrent(requestParentId, promoteToken)) {
           commitBtwSelectionIfCurrent(requestParentId, promoteToken, {
             activeBranchSessionId: remaining[0]?.sessionId ?? null,
             composingNew: false,
@@ -1181,7 +1146,7 @@ export function ApsisBtwFloatingOverlay({
         }
       }
     },
-    [btwClient, variant, parentSessionId, onOpenPromotedSession, t],
+    [btwClient, parentSessionId, onOpenPromotedSession, t],
   )
 
   const handleDelete = useCallback(
@@ -1198,21 +1163,10 @@ export function ApsisBtwFloatingOverlay({
         // Only update branch selection if the user has NOT changed branch, entered `+ 新追问`,
         // deleted the parent session, or disposed the controller while deletion was in-flight (`UX4-P2-06`).
         if (isBtwSelectionTokenCurrent(requestParentId, deleteToken)) {
-          if (remaining.length === 0) {
-            if (variant === 'floating') {
-              closeBtwCard(requestParentId)
-            } else {
-              commitBtwSelectionIfCurrent(requestParentId, deleteToken, {
-                activeBranchSessionId: null,
-                composingNew: false,
-              })
-            }
-          } else {
-            commitBtwSelectionIfCurrent(requestParentId, deleteToken, {
-              activeBranchSessionId: remaining[0]!.sessionId,
-              composingNew: false,
-            })
-          }
+          commitBtwSelectionIfCurrent(requestParentId, deleteToken, {
+            activeBranchSessionId: remaining[0]?.sessionId ?? null,
+            composingNew: false,
+          })
         }
       } catch (err) {
         if (mountedRef.current && parentSessionIdRef.current === requestParentId) {
@@ -1224,12 +1178,8 @@ export function ApsisBtwFloatingOverlay({
         }
       }
     },
-    [btwClient, variant, parentSessionId, t],
+    [btwClient, parentSessionId, t],
   )
-
-  const handleCollapse = useCallback(() => {
-    closeBtwCard(parentSessionId)
-  }, [parentSessionId])
 
   if (!isVisible) {
     return null
@@ -1266,7 +1216,6 @@ export function ApsisBtwFloatingOverlay({
       onPromote={handlePromote}
       onDelete={handleDelete}
       embeddedConversation={embeddedConversationNode}
-      onCollapse={variant === 'floating' ? handleCollapse : undefined}
       t={t}
     />
   )

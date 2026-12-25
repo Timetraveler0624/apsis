@@ -20,6 +20,12 @@
     isolation: isolate;
   }
 
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+    .card {
+      background: var(--apsis-surface-2);
+    }
+  }
+
   .cardDocked {
     width: 100%;
     height: 100%;
@@ -318,8 +324,8 @@
   }
 
   .emptyIconBadge {
-    width: var(--apsis-space-10);
-    height: var(--apsis-space-10);
+    width: calc(var(--apsis-space-8) + var(--apsis-space-2));
+    height: calc(var(--apsis-space-8) + var(--apsis-space-2));
     border-radius: var(--apsis-radius-md);
     background: var(--apsis-fill-2);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);

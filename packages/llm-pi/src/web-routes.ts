@@ -100,12 +100,16 @@ function enforceJsonContentType(req: IncomingMessage, res: ServerResponse): bool
   return false
 }
 
-async function readOptionalJsonObject(
+export async function readOptionalJsonObject(
   req: IncomingMessage,
   maxBytes = MAX_REFRESH_BODY_BYTES,
 ): Promise<Record<string, unknown>> {
+  if (req.aborted === true || req.destroyed === true) {
+    throw new RouteHttpError(499, 'APSIS_HTTP_CLIENT_ABORTED', 'Request aborted by client')
+  }
   const declared = Number(req.headers['content-length'])
   if (Number.isFinite(declared) && declared > maxBytes) {
+    if (typeof req.pause === 'function') req.pause()
     throw new RouteHttpError(413, 'APSIS_HTTP_PAYLOAD_TOO_LARGE', 'Request payload too large')
   }
   return new Promise((resolve, reject) => {
@@ -113,22 +117,47 @@ async function readOptionalJsonObject(
     let total = 0
     let done = false
 
-    req.on('data', (chunk: Buffer | string) => {
+    const cleanup = (): void => {
+      const off =
+        typeof req.off === 'function'
+          ? req.off.bind(req)
+          : typeof req.removeListener === 'function'
+            ? req.removeListener.bind(req)
+            : undefined
+      if (!off) return
+      off('data', onData)
+      off('end', onEnd)
+      off('error', onError)
+      off('aborted', onAborted)
+      off('close', onClose)
+    }
+
+    const fail = (err: unknown, pauseStream = false): void => {
+      if (done) return
+      done = true
+      cleanup()
+      chunks.length = 0
+      if (pauseStream && typeof req.pause === 'function') req.pause()
+      reject(err)
+    }
+
+    const onData = (chunk: Buffer | string): void => {
       if (done) return
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       total += buf.byteLength
       if (total > maxBytes) {
-        done = true
-        reject(new RouteHttpError(413, 'APSIS_HTTP_PAYLOAD_TOO_LARGE', 'Request payload too large'))
+        fail(new RouteHttpError(413, 'APSIS_HTTP_PAYLOAD_TOO_LARGE', 'Request payload too large'), true)
         return
       }
       chunks.push(buf)
-    })
+    }
 
-    req.on('end', () => {
+    const onEnd = (): void => {
       if (done) return
       done = true
+      cleanup()
       const text = Buffer.concat(chunks).toString('utf8').trim()
+      chunks.length = 0
       if (text.length === 0) {
         resolve({})
         return
@@ -145,13 +174,27 @@ async function readOptionalJsonObject(
         return
       }
       resolve(parsed as Record<string, unknown>)
-    })
+    }
 
-    req.on('error', err => {
-      if (done) return
-      done = true
-      reject(err)
-    })
+    const onError = (err: unknown): void => {
+      fail(err)
+    }
+
+    const onAborted = (): void => {
+      fail(new RouteHttpError(499, 'APSIS_HTTP_CLIENT_ABORTED', 'Request aborted by client'))
+    }
+
+    const onClose = (): void => {
+      if (!done && !req.complete) {
+        fail(new RouteHttpError(499, 'APSIS_HTTP_CLIENT_ABORTED', 'Request closed before completion'))
+      }
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 }
 

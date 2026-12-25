@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, resolve as resolvePath } from 'node:path'
+import { dirname, join, resolve as resolvePath } from 'node:path'
 import {
   ApsisHttpError,
   enforceApsisAuth,
@@ -11,6 +11,7 @@ import {
   readBoundedJsonBody,
   sendApsisJson,
 } from './http-action.js'
+import { validateApsisExternalPath } from './path-guard.js'
 
 export const APSIS_CORE_PICK_PATH_ENDPOINT = '/api/apsis/core-infra/pick-path'
 export const APSIS_CORE_OPEN_DIRECTORY_ENDPOINT = '/api/apsis/core-infra/open-directory'
@@ -497,7 +498,15 @@ export interface MountNativePathPickerRouteOptions {
   readonly onInternalError?: (err: unknown) => void
 }
 
-export function normalizeOpenDirectoryRequest(raw: unknown): string {
+export interface NormalizeOpenDirectoryOptions {
+  /** Override forbidden `~/.dsh` directory in tests without touching the real user home. */
+  readonly forbiddenDshHomeDir?: string
+}
+
+export function normalizeOpenDirectoryRequest(
+  raw: unknown,
+  options: NormalizeOpenDirectoryOptions = {},
+): string {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ApsisHttpError(400, 'Request body must be a JSON object', 'APSIS_OPEN_DIR_BAD_REQUEST')
   }
@@ -509,21 +518,31 @@ export function normalizeOpenDirectoryRequest(raw: unknown): string {
   if (!trimmed || trimmed.length > MAX_DEFAULT_PATH_LENGTH || trimmed.includes('\0')) {
     throw new ApsisHttpError(400, 'Invalid directory path', 'APSIS_OPEN_DIR_BAD_REQUEST')
   }
-  if (/^(\\\\|\/\/)/.test(trimmed)) {
-    throw new ApsisHttpError(
-      400,
-      'Network/UNC or Windows device paths are not allowed',
-      'APSIS_OPEN_DIR_FORBIDDEN',
-    )
-  }
   const expanded =
-    trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
-      ? resolvePath(homedir(), trimmed.slice(2))
-      : trimmed
-  if (!isAbsolute(expanded)) {
-    throw new ApsisHttpError(400, 'Directory path must be absolute', 'APSIS_OPEN_DIR_BAD_REQUEST')
+    trimmed === '~'
+      ? homedir()
+      : trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+        ? resolvePath(homedir(), trimmed.slice(2))
+        : trimmed
+  const dshHomeDir = options.forbiddenDshHomeDir ?? join(homedir(), '.dsh')
+  const guard = validateApsisExternalPath({
+    rawPath: expanded,
+    allowUncPaths: false,
+    forbiddenRoots: [
+      {
+        rootDir: dshHomeDir,
+        label: '~/.dsh',
+        statusCode: 403,
+        detail: 'Opening the upstream ~/.dsh directory is forbidden for Apsis isolation.',
+      },
+    ],
+  })
+  if (!guard.ok) {
+    const code =
+      guard.reason === 'invalid_path' ? 'APSIS_OPEN_DIR_BAD_REQUEST' : 'APSIS_OPEN_DIR_FORBIDDEN'
+    throw new ApsisHttpError(guard.statusCode, guard.message, code)
   }
-  return resolvePath(expanded)
+  return guard.canonicalPath
 }
 
 export async function openNativeLocalDirectory(

@@ -137,7 +137,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
       },
       {
         id: 'm_confirmed_dream',
-        text: '洛洛在 Windows 11 上使用 pnpm 开发 Apsis。',
+        text: '沐瑶在 Windows 11 上使用 pnpm 开发 Apsis。',
         src: ['s_1#t1', 's_2#t1'],
         proof: 2,
         since: '2026-12-12',
@@ -178,7 +178,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
     })
 
     expect(prompt).not.toContain('一次偶然提到的未二次确认共享事实')
-    expect(prompt).toContain('洛洛在 Windows 11 上使用 pnpm 开发 Apsis')
+    expect(prompt).toContain('沐瑶在 Windows 11 上使用 pnpm 开发 Apsis')
     expect(prompt).toContain('UI 手动录入的通用协作背景')
     expect(prompt).toContain('直接手写进 shared/facts.md 的长期背景')
     expect(prompt).toContain('置顶的长期环境约定')
@@ -292,7 +292,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
               {
                 op: 'add_item',
                 target: 'shared_facts',
-                text: '洛洛在 Windows 11 上开发 Apsis。',
+                text: '沐瑶在 Windows 11 上开发 Apsis。',
                 turnNumbers: [1],
               },
             ],
@@ -352,7 +352,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
               {
                 op: 'add_item',
                 target: 'shared_facts',
-                text: '洛洛开发 Apsis 使用 pnpm。',
+                text: '沐瑶开发 Apsis 使用 pnpm。',
                 turnNumbers: [2],
               },
             ],
@@ -381,7 +381,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
     const seededFacts = appendAtomicItems(parseAtomicDocument(curFacts.content), [
       {
         id: 'm_midturn_01',
-        text: '洛洛画画前习惯先在脑子里完整走一遍构图与光影。',
+        text: '沐瑶画画前习惯先在脑子里完整走一遍构图与光影。',
         src: ['s_sess-same#t2'],
         proof: 1,
         since: '2026-12-12',
@@ -457,7 +457,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
     const sharedDoc = appendAtomicItems(parseAtomicDocument(curShared.content), [
       {
         id: 'm_apsis_env',
-        text: '洛洛在 Windows 11 环境下使用 Node 24 与 pnpm 开发开源 AI 桌面壳项目 Apsis，仓库路径位于 D:\\workspace\\agy_workspace\\Apsis。',
+        text: '沐瑶在 Windows 11 环境下使用 Node 24 与 pnpm 开发开源 AI 桌面壳项目 Apsis，仓库路径位于 D:\\workspace\\agy_workspace\\Apsis。',
         src: ['s_1#t1'],
         proof: 1,
         since: '2026-12-12',
@@ -514,7 +514,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
           sinceDate: '2026-12-12',
           sourceKind: 'session',
           score: 0.92,
-          textPreview: '洛洛在 Windows 11 上开发 Apsis，前端壳采用 Electron。',
+          textPreview: '沐瑶在 Windows 11 上开发 Apsis，前端壳采用 Electron。',
         },
         {
           itemId: 'm_priv_01',
@@ -522,7 +522,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
           sinceDate: '2026-12-12',
           sourceKind: 'session',
           score: 0.88,
-          textPreview: '洛洛偏好干净克制的工程结论。',
+          textPreview: '沐瑶偏好干净克制的工程结论。',
         },
       ],
     })
@@ -895,7 +895,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
         appendAtomicItems(parseAtomicDocument(curFacts.content), [
           {
             id: 'm_stage_01',
-            text: '洛洛习惯睡前听雨声白噪音。',
+            text: '沐瑶习惯睡前听雨声白噪音。',
             src: ['s_sess-a#t1'],
             proof: 1,
             since: '2026-12-12',
@@ -1231,7 +1231,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
                 {
                   op: 'add_item',
                   target: 'shared_facts',
-                  text: '洛洛正在规划代号为星云罗盘的新工具项目。',
+                  text: '沐瑶正在规划代号为星云罗盘的新工具项目。',
                   turnNumbers: [1],
                 },
               ],
@@ -2363,7 +2363,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
       maxTokensPerRun: 1_000,
       agentDisplayName: '顾舟长名称测试'.repeat(12),
       agentBio: '这是一段很长的伙伴简介用来测试极小预算下元信息降级逻辑'.repeat(8),
-      userDisplayName: '洛洛长名称测试'.repeat(12),
+      userDisplayName: '沐瑶长名称测试'.repeat(12),
       userBio: '这是一段很长的用户简介用来测试极小预算下元信息降级逻辑'.repeat(8),
       sessions: [
         {

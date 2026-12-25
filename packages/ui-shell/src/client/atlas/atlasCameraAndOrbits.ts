@@ -8,7 +8,6 @@ import {
   matchesAtlasSearch,
 } from './atlasDataAdapter.js'
 import {
-  ATLAS_CHROME_RGB,
   BH_BASIS,
   BH_NORMAL,
   DEFAULT_ATLAS_FONT_MONO,

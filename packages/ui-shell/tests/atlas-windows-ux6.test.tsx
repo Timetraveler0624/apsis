@@ -624,8 +624,8 @@ function makeSession(overrides: Partial<AtlasSessionNode> & { readonly id: strin
   return {
     id: overrides.id,
     title: overrides.title ?? `Session ${overrides.id}`,
-    partnerId: overrides.partnerId ?? 'liora',
-    partnerName: overrides.partnerName ?? 'Liora',
+    partnerId: overrides.partnerId ?? 'nova',
+    partnerName: overrides.partnerName ?? 'Nova',
     partnerColor: overrides.partnerColor ?? '#88c0d0',
     workspaceId: overrides.workspaceId ?? 'ws-1',
     workspaceName: overrides.workspaceName ?? 'Apsis',
@@ -697,7 +697,7 @@ describe('UX-6 Phase B (Part 1) — Crystal-Glass, Narrow Chat & Card CSS', () =
     expect(winCss).toContain('@supports (backdrop-filter: blur(0))')
     expect(winCss).toContain('-webkit-backdrop-filter: var(--apsis-atlas-win-filter);')
     expect(winCss).toContain('backdrop-filter: var(--apsis-atlas-win-filter);')
-    expect(winCss).toContain('-webkit-backdrop-filter: var(--apsis-atlas-popover-filter);')
+    expect(winCss).toContain('.readonlyFoot')
     const winSupportsIdx = winCss.indexOf('@supports (backdrop-filter: blur(0))')
     const winInteractingIdx = winCss.indexOf('.floatWin.interacting,')
     expect(winSupportsIdx).toBeGreaterThan(-1)

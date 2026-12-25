@@ -72,7 +72,7 @@ const SqliteQuery = SqliteQueryMod.default ?? SqliteQueryMod
 
 const sandboxes: string[] = []
 function makeSandbox(label: string): string {
-  const dir = mkdtempSync(join(tmpdir(), `apsis-clair-reg-${label}-`))
+  const dir = mkdtempSync(join(tmpdir(), `apsis-celia-reg-${label}-`))
   sandboxes.push(dir)
   return dir
 }
@@ -132,7 +132,7 @@ async function createRealDshHost(
     externalIndexRootDir: join(root, 'cache', 'memory-index'),
     externalModelsCacheDir: join(root, 'cache', 'models'),
     externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-    defaultAgentId: options?.defaultAgentId ?? 'liora',
+    defaultAgentId: options?.defaultAgentId ?? 'lyra',
     embedding: { mode: 'disabled' },
     autoDreamOnIdle: false,
   })
@@ -145,22 +145,22 @@ async function say(agent: any, text: string): Promise<void> {
   await agent.whenIdle()
 }
 
-describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1..7, CR-P2-01..15)', () => {
+describe('Phase 2B Celia Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1..7, CR-P2-01..15)', () => {
   it('1. guards subagents & git-branch plugin records from locking parent sessions, inherits parent agentId, heals mis-locked history, and implements Option ② child-only fork lock (CR-P0-1, CR-P1-1, CR-P2-01)', async () => {
     const { ctx, mem } = await createRealDshHost('fork-and-subagent')
     try {
       const { agent: parent } = await ctx.agents.create({
-        sessionId: brandString<SessionId>('parent-clair-main'),
+        sessionId: brandString<SessionId>('parent-celia-main'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      mem.bindSessionToAgent(parent.session, 'clair')
+      mem.bindSessionToAgent(parent.session, 'celia')
       await say(parent, '我下个月要搬家到杭州了。')
       await say(parent, '新家离西湖骑车十分钟。')
 
       expect(mem.getSessionMode(parent.session)).toBe('write')
 
       // Probe A (`CR-P0-1`): Fork-seeded subagent shares root user `MessageId` -> parent MUST stay `write`,
-      // and subagent MUST inherit `'clair'` from `parentSession` rather than falling back to `'liora'`!
+      // and subagent MUST inherit `'celia'` from `parentSession` rather than falling back to `'lyra'`!
       const prefix = parent.session.snapshotEvents()
       const lastEnd = prefix.findLast((e: any) => e.type === 'turn/end')!
       const seed = prefix.slice(0, Number(lastEnd.seq) + 1)
@@ -171,13 +171,13 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       })
       expect(mem.getSessionMode(forkSubagent)).toBe('readonly')
       expect(mem.getSessionMode(parent.session)).toBe('write')
-      expect(mem.resolveAgentIdForSession(forkSubagent)).toBe('clair')
+      expect(mem.resolveAgentIdForSession(forkSubagent)).toBe('celia')
 
-      // Fresh subagent also inherits `'clair'` upward via `parentSession`
+      // Fresh subagent also inherits `'celia'` upward via `parentSession`
       const freshSubagent = await createStoreSession(ctx, brandString<SessionId>('subagent-fresh-child'), {
         meta: { origin: 'subagent', parentSession: parent.session.id },
       })
-      expect(mem.resolveAgentIdForSession(freshSubagent)).toBe('clair')
+      expect(mem.resolveAgentIdForSession(freshSubagent)).toBe('celia')
 
       // Probe F (`CR-P2-01`): Unrelated `plugin:git-helper/branch` record MUST NOT lock session readonly!
       appendPluginRecord(parent.session, 'plugin:git-helper/branch' as any, { name: 'main' })
@@ -200,7 +200,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
 
       const organizerPrompts: string[] = []
       await mem.runDreaming({
-        agentId: 'clair',
+        agentId: 'celia',
         async customInvokeLlm(call) {
           organizerPrompts.push(call.prompt)
           return { text: '{"operations":[]}', totalTokens: 60 }
@@ -220,7 +220,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
 
       const midPrompts: string[] = []
       await mem.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         async customInvokeLlm(call) {
           midPrompts.push(call.prompt)
           return { text: '{"operations":[]}', totalTokens: 50 }
@@ -254,7 +254,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       },
       (p, c) => casC.write(p, c, null),
     )
-    const pathsC = topoC.ensureAgentScaffold('liora')
+    const pathsC = topoC.ensureAgentScaffold('lyra')
     const manyItems = Array.from({ length: 100 }, (_, i) => ({
       id: `m_probe${String(i).padStart(3, '0')}`,
       text: `合成事实第${String(i)}条：项目代号 P${String(i)} 使用工具 T${String(i)}。`,
@@ -274,7 +274,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
 
     let seenPrompt80 = ''
     await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology: topoC,
       cas: casC,
       sharePublicFacts: false,
@@ -329,14 +329,14 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       },
       (p, c) => casD.write(p, c, null),
     )
-    const pathsD = topoD.ensureAgentScaffold('liora')
+    const pathsD = topoD.ensureAgentScaffold('lyra')
     casD.write(
       pathsD.itemFiles.facts_and_prefs,
       serializeAtomicDocument(
         appendAtomicItems(parseAtomicDocument('# Facts\n'), [
           {
             id: 'm_probetea',
-            text: '团子最近喜欢喝乌龙茶。',
+            text: '阿澈最近喜欢喝乌龙茶。',
             src: ['manual'],
             since: '2026-11-01',
           },
@@ -362,10 +362,10 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
         {
           op: 'supersede_item',
           oldItemId: 'm_probetea',
-          newText: '团子最近改喝美式了。',
+          newText: '阿澈最近改喝美式了。',
           turnNumbers: [1],
         },
-        { op: 'append_journal', paragraph: '今天聊到团子换了饮品口味。', turnNumbers: [1] },
+        { op: 'append_journal', paragraph: '今天聊到阿澈换了饮品口味。', turnNumbers: [1] },
       ],
     })
 
@@ -376,7 +376,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
         const doc = parseAtomicDocument(casD.read(pathsD.itemFiles.facts_and_prefs).content)
         const edited = doc.nodes.map(nd =>
           nd.kind === 'atomic' && nd.item.id === 'm_probetea'
-            ? { ...nd, item: { ...nd.item, text: '团子最近喜欢喝冻顶乌龙。' } }
+            ? { ...nd, item: { ...nd.item, text: '阿澈最近喜欢喝冻顶乌龙。' } }
             : nd,
         )
         writeFileSync(
@@ -388,7 +388,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
     }
 
     const r1 = await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology: topoD,
       cas: casD,
       invokeLlm: invokeDefer,
@@ -396,7 +396,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       sharePublicFacts: false,
     })
     const r2 = await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology: topoD,
       cas: casD,
       invokeLlm: invokeDefer,
@@ -406,7 +406,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
     expect(r1.processedSessions).toBe(0)
     expect(r2.processedSessions).toBe(1)
     const journalContent = casD.read(join(pathsD.journalDir, '2026-11-19.md')).content
-    expect(journalContent.split('今天聊到团子换了饮品口味').length - 1).toBe(1)
+    expect(journalContent.split('今天聊到阿澈换了饮品口味').length - 1).toBe(1)
 
     // CR-P2-02: Passing compacted `deriveMessages()` without `events` throws instead of drifting `#tN`
     const compactedMsgs: Message[] = [
@@ -446,7 +446,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
 
       let sawColdTurn = false
       await coldMem.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         async customInvokeLlm(call) {
           if (call.prompt.includes('4000K')) sawColdTurn = true
           return { text: '{"operations":[]}', totalTokens: 50 }
@@ -460,62 +460,62 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
 
   it('3. preserves retry-safe partition ownership on delete failure, blocks self-session slash deletion, and returns turn excerpts in memory_read_origin (CR-P1-3, CR-P1-4, CR-P2-03, CR-P2-09, CR-P2-10)', async () => {
     const { ctx, mem } = await createRealDshHost('delete-retry-origin', { persistence: true })
-    const clairFacts = mem.topology.forAgent('clair').itemFiles.facts_and_prefs
+    const celiaFacts = mem.topology.forAgent('celia').itemFiles.facts_and_prefs
     try {
-      // Probe E (`CR-P1-3`): First delete attempt hits `EPERM` on `clair` ledger; retry MUST still resolve `'clair'`!
-      const { agent: clairAgent } = await ctx.agents.create({
-        sessionId: brandString<SessionId>('probe-del-clair'),
+      // Probe E (`CR-P1-3`): First delete attempt hits `EPERM` on `celia` ledger; retry MUST still resolve `'celia'`!
+      const { agent: celiaAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('probe-del-celia'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      mem.bindSessionToAgent(clairAgent.session, 'clair')
-      await say(clairAgent, '我的书架上有一盆龟背竹。')
-      mem.topology.ensureAgentScaffold('clair')
+      mem.bindSessionToAgent(celiaAgent.session, 'celia')
+      await say(celiaAgent, '我的书架上有一盆龟背竹。')
+      mem.topology.ensureAgentScaffold('celia')
       mem.cas.write(
-        clairFacts,
+        celiaFacts,
         serializeAtomicDocument(
-          appendAtomicItems(parseAtomicDocument('# Clair Facts\n'), [
+          appendAtomicItems(parseAtomicDocument('# Celia Facts\n'), [
             {
               id: 'm_probeplant',
-              text: '团子书架上有一盆龟背竹。',
-              src: ['s_probe-del-clair#t1'],
+              text: '阿澈书架上有一盆龟背竹。',
+              src: ['s_probe-del-celia#t1'],
               since: '2026-11-19',
             },
           ]),
         ),
       )
 
-      const preview = await mem.previewDeleteSessionCascade('probe-del-clair')
-      expect(preview.agentId).toBe('clair')
+      const preview = await mem.previewDeleteSessionCascade('probe-del-celia')
+      expect(preview.agentId).toBe('celia')
       // W-01: Resident idle agents are deletable; `isLive` is true only when `agent.status === 'running'`.
       expect(preview.isLive).toBe(false)
 
-      chmodSync(clairFacts, 0o444)
+      chmodSync(celiaFacts, 0o444)
       let firstErr: unknown = null
       try {
-        await mem.deleteSessionCascade('probe-del-clair')
+        await mem.deleteSessionCascade('probe-del-celia')
       } catch (e) {
         firstErr = e
       }
       expect(firstErr).toBeTruthy()
 
-      chmodSync(clairFacts, 0o666)
-      const retryRes = await mem.deleteSessionCascade('probe-del-clair')
-      expect(retryRes.agentId).toBe('clair')
+      chmodSync(celiaFacts, 0o666)
+      const retryRes = await mem.deleteSessionCascade('probe-del-celia')
+      expect(retryRes.agentId).toBe('celia')
       expect(retryRes.deletedItemIds).toContain('m_probeplant')
-      expect(mem.cas.read(clairFacts).content.includes('m_probeplant')).toBe(false)
+      expect(mem.cas.read(celiaFacts).content.includes('m_probeplant')).toBe(false)
 
       // CR-P2-09 & CR-P2-10: Active session blocks `/memory delete-session <self>` and `memory_read_origin` reads turn excerpts!
-      const { agent: lioraAgent } = await ctx.agents.create({
+      const { agent: lyraAgent } = await ctx.agents.create({
         sessionId: brandString<SessionId>('origin-excerpt-sess'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      await say(lioraAgent, '我平时写代码最喜欢用 JetBrains Mono 字体。')
+      await say(lyraAgent, '我平时写代码最喜欢用 JetBrains Mono 字体。')
 
-      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const lyraPaths = mem.topology.ensureAgentScaffold('lyra')
       mem.cas.write(
-        lioraPaths.itemFiles.facts_and_prefs,
+        lyraPaths.itemFiles.facts_and_prefs,
         serializeAtomicDocument(
-          appendAtomicItems(parseAtomicDocument('# Liora Facts\n'), [
+          appendAtomicItems(parseAtomicDocument('# Lyra Facts\n'), [
             {
               id: 'm_font001',
               text: '写代码最喜欢用 JetBrains Mono 字体。',
@@ -527,7 +527,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       )
 
       const selfDelRes = await (ctx.commands as any).execute(
-        lioraAgent,
+        lyraAgent,
         '/memory delete-session origin-excerpt-sess',
         [],
         new AbortController().signal,
@@ -537,7 +537,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       const originTool = ctx.tools.get('memory_read_origin')!
       const originOut = (await originTool.execute(
         { itemId: 'm_font001' },
-        { agent: lioraAgent } as any,
+        { agent: lyraAgent } as any,
       )) as {
         found: boolean
         excerpts?: { turnNumber: number; userText: string; assistantText: string }[]
@@ -547,7 +547,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       expect(originOut.excerpts?.[0]?.userText).toContain('JetBrains Mono')
     } finally {
       try {
-        chmodSync(clairFacts, 0o666)
+        chmodSync(celiaFacts, 0o666)
       } catch {
         // Ignore
       }
@@ -566,7 +566,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       },
       (p, c) => cas.write(p, c, null),
     )
-    const paths = topology.ensureAgentScaffold('liora')
+    const paths = topology.ensureAgentScaffold('lyra')
 
     // CR-P2-07: Block Windows drive-relative (`D:foo.md`), `.forgotten.jsonl`, and `items/*.md` targets!
     expect(() => resolveSafeTargetPersonaFile(paths, 'D:escape.md')).toThrow()
@@ -885,7 +885,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
         agents: Record<string, { embeddingStatus?: { state: string } }>
       }
       expect(snap.sessionModeReasons).toBeDefined()
-      expect(snap.agents.liora?.embeddingStatus?.state).toBe('disabled')
+      expect(snap.agents.lyra?.embeddingStatus?.state).toBe('disabled')
     } finally {
       bridge.dispose()
       await new Promise<void>(r => apiServer.close(() => r()))

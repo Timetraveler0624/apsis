@@ -29,7 +29,6 @@ import { HotkeysDesktopSection } from './HotkeysDesktopSection.js'
 import { McpServersSection } from './McpServersSection.js'
 import { MemoryDefaultsSection } from './MemoryDefaultsSection.js'
 import { ModelsSection } from './ModelsSection.js'
-import { PluginsAdvancedSection } from './PluginsAdvancedSection.js'
 import { SystemSection } from './SystemSection.js'
 import {
   ApsisPageCloseButton,
@@ -391,7 +390,9 @@ const NAV_GROUPS: readonly NavSectionGroup[] = [
   },
 ]
 
-function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
+type ActiveSettingsSectionId = Exclude<SettingsSectionId, 'triggers' | 'plugins'>
+
+function SectionIcon({ id }: { readonly id: ActiveSettingsSectionId }): ReactNode {
   const shared = {
     className: css.navIcon,
     viewBox: '0 0 16 16',
@@ -471,12 +472,6 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
           <path d="M2 12.5h12" />
         </svg>
       )
-    case 'plugins':
-      return (
-        <svg {...shared}>
-          <path d="M6.5 2.5h3v2.2a1.3 1.3 0 0 0 2.6 0V2.5h1.4v11H2.5v-11h1.4v2.2a1.3 1.3 0 0 0 2.6 0V2.5Z" />
-        </svg>
-      )
     case 'system':
       return (
         <svg {...shared}>
@@ -511,10 +506,10 @@ export function ApsisSettingsPage({
   )
   const deepLinkSnap = useSyncExternalStore(subscribeDeepLink, getDeepLinkSnap, getDeepLinkSnap)
 
-  const normalizeSectionId = (section: SettingsSectionId): SettingsSectionId =>
+  const normalizeSectionId = (section: SettingsSectionId): ActiveSettingsSectionId =>
     section === 'triggers' ? 'general' : section === 'plugins' ? 'system' : section
 
-  const [internalSection, setInternalSection] = useState<SettingsSectionId>(() =>
+  const [internalSection, setInternalSection] = useState<ActiveSettingsSectionId>(() =>
     normalizeSectionId(deepLinkSnap?.target.section ?? defaultSection),
   )
   const [navQuery, setNavQuery] = useState('')
@@ -549,10 +544,11 @@ export function ApsisSettingsPage({
 
   const handleSelectSection = useCallback(
     (next: SettingsSectionId): void => {
+      const normalized = normalizeSectionId(next)
       if (controlledSection === undefined) {
-        setInternalSection(next)
+        setInternalSection(normalized)
       }
-      onSectionChange?.(next)
+      onSectionChange?.(normalized)
     },
     [controlledSection, onSectionChange],
   )
@@ -672,7 +668,6 @@ export function ApsisSettingsPage({
         return <MemoryDefaultsSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
       case 'budget':
         return <BudgetLedgerSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
-      case 'plugins':
       case 'system':
         return <SystemSection adapter={adapter} t={t} onSaved={onSaved} onClearSaved={onClearSaved} />
     }
@@ -744,9 +739,9 @@ export function ApsisSettingsPage({
                         aria-current={active ? 'page' : undefined}
                         data-apsis-settings-nav-item={item.id}
                         data-testid={`settings-nav-${item.id}`}
-                        onClick={() => handleSelectSection(item.id)}
+                        onClick={() => handleSelectSection(item.id as ActiveSettingsSectionId)}
                       >
-                        <SectionIcon id={item.id} />
+                        <SectionIcon id={item.id as ActiveSettingsSectionId} />
                         <span className={css.navLabel}>{t(item.labelKey)}</span>
                       </button>
                     )

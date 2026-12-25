@@ -189,6 +189,10 @@ export type IndexWorkerPushEvent =
       readonly status: MemoryEmbeddingRuntimeStatus
     }
   | {
+      readonly event: 'embedding_usage'
+      readonly usage: EmbeddingUsageMeta
+    }
+  | {
       readonly event: 'native_busy'
       readonly busy: boolean
     }
@@ -591,9 +595,31 @@ function bootIndexWorker(init: WorkerInitData): void {
     }
   }
 
+  let nextUsageBatchSeq = 0
+  const attachUsageBatchId = (
+    usage: EmbeddingUsageMeta | undefined,
+  ): EmbeddingUsageMeta | undefined => {
+    if (!usage) return undefined
+    if (usage.batchId) return usage
+    nextUsageBatchSeq += 1
+    return {
+      ...usage,
+      batchId: `emb_${init.agentId}_${String(Date.now())}_${String(nextUsageBatchSeq)}`,
+    }
+  }
+
+  const pushUsageEvent = (usage: EmbeddingUsageMeta | undefined): void => {
+    if (!usage) return
+    parentPort?.postMessage({
+      event: 'embedding_usage',
+      usage,
+    } satisfies IndexWorkerPushEvent)
+  }
+
   const syncEmbeddings = async (
     batchSize = 24,
     allowDownloadWait = true,
+    emitUsageEvent = false,
   ): Promise<SyncEmbeddingsResponseData> => {
     const modelKey = computeEmbeddingModelKey(embeddingConfig)
     const totalRow = countActiveFtsDocsStmt.get() as { cnt?: number } | undefined
@@ -677,11 +703,16 @@ function bootIndexWorker(init: WorkerInitData): void {
       throw err
     }
 
+    const taggedUsage = attachUsageBatchId(embedRes.apiUsage)
+    if (emitUsageEvent && taggedUsage) {
+      pushUsageEvent(taggedUsage)
+    }
+
     return {
       embeddedCount: missingRows.length,
       totalActiveCount,
       modelKey: embedRes.modelKey,
-      ...(embedRes.apiUsage ? { apiUsage: embedRes.apiUsage } : {}),
+      ...(taggedUsage ? { apiUsage: taggedUsage } : {}),
     }
   }
 
@@ -724,7 +755,7 @@ function bootIndexWorker(init: WorkerInitData): void {
   }
 
   /**
-   * Split leading 2-char high-DF background entities (`[团子] + [显卡]`, `[小明] + [显卡]`) dynamically
+   * Split leading 2-char high-DF background entities (`[阿澈] + [显卡]`, `[小明] + [显卡]`) dynamically
    * via `fts5vocab` without truncating out-of-corpus query units from coverage denominators.
    */
   const splitHighDfCjkUnits = (
@@ -875,7 +906,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         // `fts5vocab` DF of standalone `node`, or `café` inflating `cafe`) can falsely push a rare
         // non-Han token above the 30% high-DF cutoff. Pure `[\u4e00-\u9fff]+` tokens cannot be split
         // or diacritic-folded by `unicode61`, so skip the SQL recount for them (avoiding scanning
-        // 1000+ rows on high-DF Chinese terms like "团子").
+        // 1000+ rows on high-DF Chinese terms like "项目").
         try {
           const row = countExactTokenDocsStmt.get(
             `"${term.replace(/"/g, '""')}"`,
@@ -1056,7 +1087,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         // - `>= 3` distinct non-high-DF multi-char units pass even in very long multi-topic messages;
         // - `>= 2` non-high-DF multi-char units + `>= 1` high-DF entity (e.g. "Apsis" + "项目" + "node");
         // - `2` non-high-DF multi-char units require `coverage >= 0.25`;
-        // - `1` non-high-DF multi-char unit + `>= 1` high-DF entity (e.g. "团子" + "代码") requires `coverage >= 0.24`.
+        // - `1` non-high-DF multi-char unit + `>= 1` high-DF entity (e.g. "阿澈" + "代码") requires `coverage >= 0.24`.
         const multiUnitPass =
           matchedMultiCharUnits >= 3 ||
           (matchedMultiCharUnits >= 2 && matchedHighDfMultiCharUnits >= 1) ||
@@ -1069,7 +1100,7 @@ function bootIndexWorker(init: WorkerInitData): void {
             continue
           }
           // Named person/pet `passersby` cards (`P2-08`): only match a unique/rare subject name (`df <= 2`)
-          // positioned right at offset 0 of the card (e.g. "团子是...", "年糕是...", "林青..."), never
+          // positioned right at offset 0 of the card (e.g. "阿澈是...", "年糕是...", "林青..."), never
           // mid-sentence place/org nouns (e.g. "小林在深圳..." must NOT match "深圳天气").
           const trimmedLowerText = row.text.trim().toLowerCase()
           const isPassersbySubject =
@@ -1275,7 +1306,9 @@ function bootIndexWorker(init: WorkerInitData): void {
 
     if (allCached.length < totalActive) {
       if (allowDownloadWait) {
-        await syncEmbeddings(64, true).catch(() => undefined)
+        // Emit backfill `apiUsage` with a unique batch ID so search-triggered remote embedding
+        // backfill is accounted in the usage ledger without losing usage (`M07`).
+        await syncEmbeddings(64, true, true).catch(() => undefined)
         allCached = ensureInMemoryVectorCache(modelKey)
       } else {
         // Non-blocking retry/backfill serialized on rpcQueue so SQLite transactions never overlap
@@ -1652,7 +1685,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         ...diagnostics,
         distinctCandidates: distinctPool.length,
       },
-      ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
+      ...(vecOutcome.apiUsage ? { apiUsage: attachUsageBatchId(vecOutcome.apiUsage) } : {}),
     }
   }
 
@@ -1683,7 +1716,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       .then(async () => {
         backfillQueued = false
         if (dbClosed || retired) return
-        await syncEmbeddings(24, false).catch(() => undefined)
+        await syncEmbeddings(24, false, true).catch(() => undefined)
       })
       .catch(() => {
         backfillQueued = false

@@ -352,16 +352,6 @@ export interface TaskHandoffResult {
   readonly createdAt: string
 }
 
-/** Snapshot metadata for a backed-up custom bundle under `$DSH_HOME/profiles/apsis/.custom-bundle-backups/`. */
-export interface CustomBundleBackupSummary {
-  readonly backupId: string
-  readonly bundleId: string
-  readonly bundleDir: string
-  readonly existedBefore: boolean
-  readonly createdAt: string
-  readonly note?: string
-}
-
 /** Archived partner profile snapshot stored under `$DSH_HOME/agents/<agentId>/.archived-profile.json` when retaining memory. */
 export interface ArchivedAgentProfileSnapshot {
   readonly schemaVersion: 1
@@ -466,7 +456,6 @@ export interface ApsisAgentProfileSnapshot {
   readonly userPersonas: readonly UserPersonaRecord[]
   readonly availablePresets: readonly ModePresetView[]
   readonly sessions: Readonly<Record<string, SessionAgentModeView>>
-  readonly customBundleBackups: readonly CustomBundleBackupSummary[]
   readonly lastError: ApsisLastError | null
 }
 
@@ -567,18 +556,6 @@ export type AgentProfileClientActionRequest =
       readonly summary?: string
       readonly note?: string
       readonly cwd?: string
-    }
-  | {
-      readonly action: 'backup_custom_bundle'
-      readonly bundleId: string
-      readonly note?: string
-    }
-  | {
-      readonly action: 'list_custom_bundle_backups'
-    }
-  | {
-      readonly action: 'rollback_custom_bundle'
-      readonly backupId: string
     }
   | {
       readonly action: 'regenerate_last_turn'

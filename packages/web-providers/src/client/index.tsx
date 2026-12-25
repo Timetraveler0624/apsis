@@ -73,14 +73,28 @@ export function apply(ctx: Context): () => void {
   const store = createSnapshotStore<ApsisWebProvidersSnapshot | null>(null)
   let activeInfraClient: OptionalCoreInfraStreamClient | undefined
   let detachImmediate: (() => void) | undefined
+  let sourceEpoch = 0
+  let directFetchAbort: AbortController | null = null
+
+  const invalidateDirectFetches = (): void => {
+    sourceEpoch += 1
+    if (directFetchAbort) {
+      directFetchAbort.abort()
+      directFetchAbort = null
+    }
+  }
 
   const bindInfraStream = (infraClient: OptionalCoreInfraStreamClient): (() => void) => {
+    invalidateDirectFetches()
+    const myEpoch = sourceEpoch
     activeInfraClient = infraClient
     const upstream = infraClient.topicStore<ApsisWebProvidersSnapshot>('web', SNAPSHOT_ENDPOINT)
     const cur = upstream.getSnapshot()
-    if (cur !== null) store.set(cur)
+    if (cur !== null && !disposed && activeInfraClient === infraClient && sourceEpoch === myEpoch) {
+      store.set(cur)
+    }
     return upstream.subscribe(() => {
-      if (disposed) return
+      if (disposed || activeInfraClient !== infraClient || sourceEpoch !== myEpoch) return
       const latest = upstream.getSnapshot()
       if (latest !== null) store.set(latest)
     })
@@ -108,23 +122,50 @@ export function apply(ctx: Context): () => void {
         unsub()
         if (activeInfraClient === injected) {
           activeInfraClient = undefined
+          sourceEpoch += 1
         }
       }
     })
   })
 
   const refreshSnapshot = async (): Promise<void> => {
+    if (disposed) return
     if (activeInfraClient) {
       await activeInfraClient.refresh('web')
       return
     }
+    invalidateDirectFetches()
+    const myEpoch = sourceEpoch
+    const ctrl = new AbortController()
+    directFetchAbort = ctrl
     try {
-      const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
-      if (!resp.ok || disposed) return
+      const resp = await fetch(SNAPSHOT_ENDPOINT, {
+        credentials: 'same-origin',
+        signal: ctrl.signal,
+      })
+      if (!resp.ok || disposed || activeInfraClient !== undefined || myEpoch !== sourceEpoch || ctrl.signal.aborted) {
+        return
+      }
       const data = (await resp.json()) as ApsisWebProvidersSnapshot
-      if (!disposed) store.set(data)
+      if (disposed || activeInfraClient !== undefined || myEpoch !== sourceEpoch || ctrl.signal.aborted) {
+        return
+      }
+      const prev = store.getSnapshot()
+      if (
+        prev !== null &&
+        typeof prev.revision === 'number' &&
+        typeof data?.revision === 'number' &&
+        data.revision < prev.revision
+      ) {
+        return
+      }
+      store.set(data)
     } catch {
-      // Ignore transient refresh failures
+      // Ignore transient refresh failures or aborted superseded requests
+    } finally {
+      if (directFetchAbort === ctrl) {
+        directFetchAbort = null
+      }
     }
   }
 
@@ -197,6 +238,8 @@ export function apply(ctx: Context): () => void {
     const values: Partial<WebProvidersEditableSettings> = formSnap.value ?? {}
     const enableWebSearch = values.enableWebSearch ?? snap?.enableWebSearch ?? true
     const preferNative = values.preferNativeModelSearch ?? snap?.preferNativeModelSearch ?? true
+    const allowDeepSeekCrossModel =
+      values.allowDeepSeekCrossModelSearch ?? snap?.allowDeepSeekCrossModelSearch ?? true
     const fallbackChoice: FallbackThirdPartyChoice =
       values.fallbackThirdPartyProvider ?? snap?.fallbackThirdPartyProvider ?? 'auto'
     const searxngBaseURL = values.searxngBaseURL ?? ''
@@ -238,7 +281,7 @@ export function apply(ctx: Context): () => void {
       try {
         await invokeAction({ action: 'set_credential', ref, value: draft })
         setKeyDrafts(prev => ({ ...prev, [ref]: '' }))
-        setFeedback(`Saved ${ref}`)
+        setFeedback(`${t('savedKeyFeedback')}${ref}`)
       } catch (err) {
         setFeedback(err instanceof Error ? err.message : String(err))
       } finally {
@@ -251,7 +294,7 @@ export function apply(ctx: Context): () => void {
       setFeedback(null)
       try {
         await invokeAction({ action: 'unset_credential', ref })
-        setFeedback(`Cleared ${ref}`)
+        setFeedback(`${t('clearedKeyFeedback')}${ref}`)
       } catch (err) {
         setFeedback(err instanceof Error ? err.message : String(err))
       } finally {
@@ -266,7 +309,7 @@ export function apply(ctx: Context): () => void {
         const res = await invokeAction<WebSearchTestResult>({
           action: 'test_search',
           providerId,
-          query: 'DeepSeek Harness',
+          query: 'Apsis',
         })
         setFeedback(
           `[${res.resolvedProviderId ?? res.providerId}] OK · ${String(res.sourceCount)} sources (${String(res.durationMs)}ms)`,
@@ -327,6 +370,20 @@ export function apply(ctx: Context): () => void {
               />
               <span>{t('preferNativeLabel')}</span>
             </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+              <input
+                type="checkbox"
+                checked={allowDeepSeekCrossModel}
+                onChange={e => {
+                  void form.set('allowDeepSeekCrossModelSearch', e.target.checked)
+                }}
+              />
+              <span>{t('fields.allowDeepSeekCrossModelSearch')}</span>
+            </label>
+            <div style={{ fontSize: '12px', opacity: 0.72, marginTop: '-6px' }}>
+              {t('fields.allowDeepSeekCrossModelSearch.hint')}
+            </div>
 
             <div>
               <div style={{ fontSize: '12px', opacity: 0.8, marginBottom: '6px' }}>{t('fallbackLabel')}</div>
@@ -521,6 +578,7 @@ export function apply(ctx: Context): () => void {
 
   return () => {
     disposed = true
+    invalidateDirectFetches()
     detachImmediate?.()
     detachImmediate = undefined
   }

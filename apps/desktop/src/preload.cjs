@@ -359,7 +359,7 @@ function startObserver() {
   }
 
   window.addEventListener(
-    'unload',
+    'pagehide',
     () => {
       rootObserver.disconnect()
       if (bodyObserver) bodyObserver.disconnect()

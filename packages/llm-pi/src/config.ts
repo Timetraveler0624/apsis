@@ -347,17 +347,102 @@ export function assertValidExtensionConfig(
   }
 }
 
+/** Reserved object property and Cordis Loader expression keys forbidden in provider IDs and headers. */
+export const FORBIDDEN_CONFIG_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  '__jsExpr',
+])
+
+const FORBIDDEN_CONFIG_OBJECT_KEYS_LOWER: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  '__jsexpr',
+])
+
+/** Valid slug for user-defined custom provider routes (prevents control chars, whitespace, path traversal). */
+export const CUSTOM_PROVIDER_ID_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/
+
+const FORBIDDEN_HEADER_VALUE_RE =
+  /(?:__jsExpr|__proto__|["'](?:constructor|prototype)["']|(?:\.|\[)\s*(?:constructor|prototype)\b|\b(?:constructor|prototype)\s*(?:\.|\[))/i
+
+export function isForbiddenConfigObjectKey(key: string): boolean {
+  const trimmed = key.trim()
+  return (
+    FORBIDDEN_CONFIG_OBJECT_KEYS.has(key)
+    || FORBIDDEN_CONFIG_OBJECT_KEYS.has(trimmed)
+    || FORBIDDEN_CONFIG_OBJECT_KEYS_LOWER.has(trimmed.toLowerCase())
+  )
+}
+
+export function isForbiddenHeaderValue(value: unknown): boolean {
+  if (typeof value !== 'string') return true
+  const trimmed = value.trim()
+  if (FORBIDDEN_CONFIG_OBJECT_KEYS_LOWER.has(trimmed.toLowerCase())) return true
+  return FORBIDDEN_HEADER_VALUE_RE.test(trimmed)
+}
+
+function assertNoForbiddenOwnKeys(obj: object, contextLabel: string): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (isForbiddenConfigObjectKey(key)) {
+      throw new Error(`llm-pi-ai: ${contextLabel} contains forbidden reserved key "${key}"`)
+    }
+  }
+}
+
+/**
+ * Validate raw untrusted settings objects BEFORE Schemastery `z.dict` coercion (which can
+ * silently drop `__proto__`) and BEFORE profile resolution.
+ */
+export function assertSafeRawProviderConfig(raw: unknown): void {
+  if (raw === undefined || raw === null) return
+  if (typeof raw !== 'object' || Array.isArray(raw)) return
+  assertNoForbiddenOwnKeys(raw, 'config')
+  if (!Object.prototype.hasOwnProperty.call(raw, 'providers')) return
+  const providers = (raw as Record<string, unknown>)['providers']
+  if (providers === undefined || providers === null) return
+  if (Array.isArray(providers)) {
+    throw new Error('llm-pi-ai: providers is now a dict keyed by provider route, not an array of profiles')
+  }
+  if (typeof providers !== 'object') return
+  assertNoForbiddenOwnKeys(providers, 'providers')
+  for (const [provider, source] of Object.entries(providers as Record<string, unknown>)) {
+    if (isForbiddenConfigObjectKey(provider)) {
+      throw new Error(`llm-pi-ai: provider "${provider}" is a forbidden reserved key`)
+    }
+    if (source === null || typeof source !== 'object' || Array.isArray(source)) continue
+    assertNoForbiddenOwnKeys(source, `provider "${provider}"`)
+    if (Object.prototype.hasOwnProperty.call(source, 'headers')) {
+      const headers = (source as Record<string, unknown>)['headers']
+      if (headers !== undefined) {
+        if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) {
+          throw new Error(`llm-pi-ai: provider "${provider}" headers must be a key-value map`)
+        }
+        assertValidHeaders(provider, headers as Readonly<Record<string, string>>)
+      }
+    }
+  }
+}
+
 /** Reject new or changed provider profiles that cannot be served. */
 export function assertServiceable(
   config: Options,
   previous?: Options,
   registry: PiCatalogRegistry = defaultCatalogRegistry(),
 ): void {
+  assertSafeRawProviderConfig(config)
   assertValidExtensionConfig(config)
+  const prevProviders = previous?.providers
   const changed = Object.fromEntries(
-    Object.entries(config.providers ?? {}).filter(
-      ([provider, prof]) => !deepEqualJson(prof, previous?.providers?.[provider]),
-    ),
+    Object.entries(config.providers ?? {}).filter(([provider, prof]) => {
+      const prevProf =
+        prevProviders && Object.prototype.hasOwnProperty.call(prevProviders, provider)
+          ? prevProviders[provider]
+          : undefined
+      return !deepEqualJson(prof, prevProf)
+    }),
   )
   resolveProfiles(changed, 'strict', registry)
 }
@@ -380,7 +465,26 @@ function rejectRemovedFields(provider: string, source: PiAiProviderProfile): voi
 }
 
 function assertValidHeaders(provider: string, headers: Readonly<Record<string, string>> | undefined): void {
-  for (const [name, value] of Object.entries(headers ?? {})) {
+  if (headers === undefined) return
+  if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) {
+    throw new Error(`llm-pi-ai: provider "${provider}" headers must be a key-value map`)
+  }
+  assertNoForbiddenOwnKeys(headers, `provider "${provider}" headers`)
+  for (const [name, value] of Object.entries(headers)) {
+    if (isForbiddenConfigObjectKey(name)) {
+      throw new Error(`llm-pi-ai: provider "${provider}" header "${name}" is a forbidden reserved key`)
+    }
+    if (typeof value !== 'string') {
+      throw new Error(
+        `llm-pi-ai: provider "${provider}" header "${name}" value must be a string`
+          + ' (reserved expression objects such as "__jsExpr" are forbidden)',
+      )
+    }
+    if (isForbiddenHeaderValue(value)) {
+      throw new Error(
+        `llm-pi-ai: provider "${provider}" header "${name}" value contains a forbidden reserved key or expression`,
+      )
+    }
     try {
       new Headers([[name, value]])
     } catch {
@@ -401,9 +505,19 @@ export function resolveProfiles(
   if (Array.isArray(providers)) {
     throw new Error('llm-pi-ai: providers is now a dict keyed by provider route, not an array of profiles')
   }
+  if (providers !== undefined && providers !== null && typeof providers === 'object') {
+    assertNoForbiddenOwnKeys(providers, 'providers')
+  }
   const entries = Object.entries(providers ?? {})
   const resolved = new Map<string, ResolvedPiAiProviderProfile>()
   for (const [provider, source] of entries) {
+    if (isForbiddenConfigObjectKey(provider)) {
+      throw new Error(`llm-pi-ai: provider "${provider}" is a forbidden reserved key`)
+    }
+    if (source === null || typeof source !== 'object' || Array.isArray(source)) {
+      throw new Error(`llm-pi-ai: provider "${provider}" profile must be an object`)
+    }
+    assertNoForbiddenOwnKeys(source, `provider "${provider}"`)
     rejectRemovedFields(provider, source)
     if ('imageTargetBytes' in source) {
       throw new Error('llm-pi-ai: imageTargetBytes is not configurable; pi uses the effective per-image cap as the target')
@@ -412,6 +526,12 @@ export function resolveProfiles(
       throw new Error(`llm-pi-ai: provider "${provider}" must use requestImageMaxBytes to set the per-image cap; maxImageBytes is internal`)
     }
     if (provider.length === 0) throw new Error('llm-pi-ai: provider names must be non-empty')
+    const isBuiltInCatalog = catalogProvider(provider, registry) !== undefined
+    if (!isBuiltInCatalog && !CUSTOM_PROVIDER_ID_PATTERN.test(provider)) {
+      throw new Error(
+        `llm-pi-ai: custom provider "${provider}" must match ${CUSTOM_PROVIDER_ID_PATTERN.source}`,
+      )
+    }
     if (source.baseURL !== undefined && source.baseURL.length === 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" has an empty baseURL`)
     }
@@ -504,7 +624,6 @@ export function resolveProfiles(
       if (validation === 'strict' || !(error instanceof PiAiCatalogError)) throw error
       catalogError ??= error.message
     }
-    const isBuiltInCatalog = catalogProvider(provider, registry) !== undefined
     const usesCustomNonOfficialOrigin = isBuiltInCatalog
       && source.baseURL !== undefined
       && !isOfficialCatalogOrigin(provider, source.baseURL, registry)

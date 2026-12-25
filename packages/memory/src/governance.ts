@@ -336,7 +336,7 @@ export function renderRelationCardDerivedMarkdown(
 /**
  * Deterministically regenerate all derived synthesis pages (`CORE.md`, `cognition/self.md`,
  * `cognition/worldview.md`, and `cognition/relations/*.md`) from remaining active atomic items,
- * ALWAYS synchronously updating `.snapshots/baseline/<relPath>` in the exact same step (`Clair 2B Convention #1`)!
+ * ALWAYS synchronously updating `.snapshots/baseline/<relPath>` in the exact same step (`Step 2B Convention #1`)!
  */
 export type DerivedPageScope = 'core' | 'self' | 'worldview' | 'relations'
 
@@ -738,6 +738,41 @@ function anchorOverlapsReplacedTurns(
   return false
 }
 
+const QUICK_NOTE_ID_COMMENT_RE = /<!--\s*id:([^\s>]+)\s*-->/u
+
+/**
+ * Remove quick-note lines in `inbox/quick_notes.md` whose embedded `<!-- id:... -->` matches
+ * any forgotten or session-deleted `itemId` (`M03`). Legacy lines lacking an explicit ID tag
+ * are preserved untouched so identical text from unrelated notes is never deleted by mistake.
+ */
+export function pruneQuickNotesByItemIdsSync(
+  quickNotesFile: string,
+  itemIds: ReadonlySet<string>,
+  cas: CasFileStore,
+): number {
+  if (itemIds.size === 0 || !existsSync(quickNotesFile)) return 0
+  const cur = cas.read(quickNotesFile)
+  if (!cur.exists) return 0
+
+  const lines = cur.content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
+  const kept: string[] = []
+  let removedCount = 0
+
+  for (const line of lines) {
+    const match = QUICK_NOTE_ID_COMMENT_RE.exec(line)
+    if (match?.[1] && itemIds.has(match[1])) {
+      removedCount += 1
+      continue
+    }
+    kept.push(line)
+  }
+
+  if (removedCount === 0) return 0
+  const nextContent = `${kept.join('\n').replace(/\n+$/u, '')}\n`
+  cas.write(quickNotesFile, nextContent, cur.sha256)
+  return removedCount
+}
+
 export function executeLinearTurnReplacementSync(options: {
   readonly agentId: string
   readonly sessionId: string
@@ -756,10 +791,15 @@ export function executeLinearTurnReplacementSync(options: {
   const prunedMultiSourceItemIds: string[] = []
   let strippedJournalParagraphs = 0
   let itemsMutated = false
+  let sharedFactsMutated = false
+  const sharedFactsAbs = resolve(options.topology.sharedFactsFile)
 
   if (replacedSet.size > 0) {
+    // Decouple source-based turn-replacement cleanup from the `sharePublicFacts` read toggle (`M04`/`M06`):
+    // always invalidate/prune `shared/facts.md` items sourced from withdrawn turns so re-enabling
+    // shared facts later can never resurrect retracted statements.
     const targetFiles = [
-      ...(options.sharePublicFacts ? [options.topology.sharedFactsFile] : []),
+      options.topology.sharedFactsFile,
       paths.itemFiles.facts_and_prefs,
       paths.itemFiles.experiences,
       paths.itemFiles.observations,
@@ -811,6 +851,9 @@ export function executeLinearTurnReplacementSync(options: {
       })
 
       if (fileDirty) {
+        if (resolve(filePath) === sharedFactsAbs) {
+          sharedFactsMutated = true
+        }
         options.cas.write(
           filePath,
           serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
@@ -924,6 +967,7 @@ export function executeLinearTurnReplacementSync(options: {
     strippedJournalParagraphs,
     rewoundDreamWatermarkTo,
     refreshedDerivedPages,
+    sharedFactsMutated,
   }
 }
 
@@ -1221,27 +1265,72 @@ export function computeTimeWindowDisabledSeqRanges(
   intervals: readonly (readonly [number, number | null])[] | undefined,
 ): readonly (readonly [number, number])[] {
   if (!intervals || intervals.length === 0 || events.length === 0) return []
-  const isTimeDisabled = (tMs: number): boolean =>
-    Number.isFinite(tMs) &&
-    tMs > 0 &&
-    intervals.some(([startMs, endMs]) => tMs >= startMs && (endMs === null || tMs < endMs))
+  const overlapsDisabledInterval = (startMs: number, endMs: number): boolean => {
+    const lo = Math.min(startMs, endMs)
+    const hi = Math.max(startMs, endMs)
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo <= 0 || hi <= 0) return false
+    return intervals.some(([disStart, disEnd]) => {
+      if (!Number.isFinite(disStart)) return false
+      if (disEnd === null) return hi >= disStart
+      if (!Number.isFinite(disEnd)) return false
+      const dLo = Math.min(disStart, disEnd)
+      const dHi = Math.max(disStart, disEnd)
+      return hi >= dLo && lo < dHi
+    })
+  }
 
   let out: readonly (readonly [number, number])[] = []
   let lastTurnEndSeq = 0
   let curTurnStartMs = 0
+  let curTurnMaxMs = 0
+  const recordTurnEventTime = (rawTime: unknown): void => {
+    const tMs = Number(rawTime ?? 0)
+    if (!Number.isFinite(tMs) || tMs <= 0) return
+    if (curTurnStartMs <= 0 || tMs < curTurnStartMs) {
+      curTurnStartMs = tMs
+    }
+    if (tMs > curTurnMaxMs) {
+      curTurnMaxMs = tMs
+    }
+  }
+
   for (const ev of events) {
     const seq = Number(ev.seq)
     if (ev.type === 'turn/start') {
-      curTurnStartMs = Number((ev as { time?: unknown }).time ?? 0)
+      recordTurnEventTime((ev as { time?: unknown }).time)
+    } else if (ev.type === 'user/message') {
+      const srcKind = (ev.data as { source?: { kind?: string } } | undefined)?.source?.kind
+      if (srcKind === 'user' || srcKind === 'retry') {
+        recordTurnEventTime((ev as { time?: unknown }).time)
+      }
+    } else if (
+      ev.type === 'assistant/message' ||
+      ev.type === 'tool/call' ||
+      ev.type === 'tool/result'
+    ) {
+      recordTurnEventTime((ev as { time?: unknown }).time)
     } else if (ev.type === 'turn/end' && seq > 0) {
-      const endMs = Number((ev as { time?: unknown }).time ?? 0)
-      if (isTimeDisabled(curTurnStartMs) || isTimeDisabled(endMs)) {
+      recordTurnEventTime((ev as { time?: unknown }).time)
+      const endMs = curTurnMaxMs > 0 ? curTurnMaxMs : Number((ev as { time?: unknown }).time ?? 0)
+      const startMs = curTurnStartMs > 0 ? curTurnStartMs : endMs
+      if (overlapsDisabledInterval(startMs, endMs)) {
         out = mergeDisabledSeqRanges(out, [lastTurnEndSeq + 1, seq])
       }
       lastTurnEndSeq = seq
       curTurnStartMs = 0
+      curTurnMaxMs = 0
     }
   }
+
+  // Conservatively exclude any trailing unclosed turn whose span already overlaps a disabled interval (`M01`)
+  const lastEventSeq = Number(events.at(-1)?.seq ?? 0)
+  if (curTurnStartMs > 0 && lastEventSeq > lastTurnEndSeq) {
+    const openEndMs = curTurnMaxMs > 0 ? curTurnMaxMs : curTurnStartMs
+    if (overlapsDisabledInterval(curTurnStartMs, openEndMs)) {
+      out = mergeDisabledSeqRanges(out, [lastTurnEndSeq + 1, lastEventSeq])
+    }
+  }
+
   return out
 }
 
@@ -1999,6 +2088,85 @@ export async function teardownLiveHostSessionsAsync(options: {
   }
 }
 
+export class SessionPersistenceDeleteUnsupportedError extends Error {
+  readonly code = 'APSIS_MEMORY_DELETE_UNAVAILABLE' as const
+  readonly statusCode = 503 as const
+  constructor(message: string) {
+    super(message)
+    this.name = 'SessionPersistenceDeleteUnsupportedError'
+  }
+}
+
+export interface SessionPersistenceForDelete {
+  stat?(id: SessionId): Promise<{ location?: { kind: string; path: string } } | undefined>
+  delete?(id: SessionId): Promise<void>
+  flush?(): Promise<void>
+}
+
+function isNotFoundPersistenceError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code
+  const name = err instanceof Error ? err.name : ''
+  return (
+    code === 'ENOENT' ||
+    name === 'SessionPersistenceNotFoundError' ||
+    /not[-_ ]?found/i.test(String(err))
+  )
+}
+
+async function statPersistedSessionSafe(
+  persistenceSvc: SessionPersistenceForDelete,
+  rawSid: string,
+): Promise<{ location?: { kind: string; path: string } } | undefined> {
+  if (typeof persistenceSvc.stat !== 'function') return undefined
+  try {
+    return await persistenceSvc.stat(rawSid as SessionId)
+  } catch (err) {
+    if (isNotFoundPersistenceError(err)) return undefined
+    throw err
+  }
+}
+
+/**
+ * Authoritative persistence deletability pre-check (`Y02` / `Y03`):
+ * Fails closed BEFORE live detach or plain-text memory cascade whenever a mounted
+ * `sessionPersistence` backend stores a target session without exposing `delete()`
+ * or a valid materialized `location.path` (for example DSH SQLite persistence).
+ */
+export async function assertHostSessionsPersistenceDeletableAsync(options: {
+  readonly sessionIds: readonly string[]
+  readonly persistenceSvc?: SessionPersistenceForDelete
+}): Promise<void> {
+  const { persistenceSvc, sessionIds } = options
+  if (!persistenceSvc || sessionIds.length === 0) return
+
+  if (typeof persistenceSvc.delete === 'function') return
+
+  if (typeof persistenceSvc.stat !== 'function') {
+    throw new SessionPersistenceDeleteUnsupportedError(
+      '[apsis-memory] Session persistence backend does not expose delete() or stat(); refusing to delete session without authoritative persistence removal.',
+    )
+  }
+
+  if (typeof persistenceSvc.flush === 'function') {
+    try {
+      await persistenceSvc.flush()
+    } catch {
+      // Best-effort pre-flush so pending JSONL files materialize their `location.path` before stat
+    }
+  }
+
+  for (const rawSid of sessionIds) {
+    const snap = await statPersistedSessionSafe(persistenceSvc, rawSid)
+    if (!snap) continue
+    const locPath = typeof snap.location?.path === 'string' ? snap.location.path.trim() : ''
+    if (!locPath || !existsSync(locPath)) {
+      throw new SessionPersistenceDeleteUnsupportedError(
+        `[apsis-memory] Session persistence backend stores "${rawSid}" without a delete() API or valid materialized file path; refusing to delete session.`,
+      )
+    }
+  }
+}
+
 export async function purgeHostSessionArtifactsAsync(options: {
   readonly sessionIds: readonly string[]
   readonly sessionsSvc?: {
@@ -2017,21 +2185,24 @@ export async function purgeHostSessionArtifactsAsync(options: {
         }
       | undefined
   }
-  readonly persistenceSvc?: {
-    stat(id: SessionId): Promise<{ location?: { kind: string; path: string } } | undefined>
-    flush?(): Promise<void>
-  }
+  readonly persistenceSvc?: SessionPersistenceForDelete
   readonly sessionQuerySvc?: {
     searchSessions?(req: { query: string; limit: number }): Promise<unknown>
   }
   readonly disposeLiveSession?: (sessionId: string) => Promise<void> | void
 }): Promise<number> {
+  // Pre-check authoritative persistence deletability BEFORE detaching/disposing live host sessions (`Y02` / `Y03`)
+  await assertHostSessionsPersistenceDeletableAsync({
+    sessionIds: options.sessionIds,
+    ...(options.persistenceSvc ? { persistenceSvc: options.persistenceSvc } : {}),
+  })
+
   await teardownLiveHostSessionsAsync(options)
   if (typeof options.persistenceSvc?.flush === 'function') {
     try {
       await options.persistenceSvc.flush()
     } catch {
-      // Best-effort flush to release Windows file handles prior to rmSync
+      // Best-effort flush to release Windows file handles prior to deletion
     }
   }
 
@@ -2039,21 +2210,50 @@ export async function purgeHostSessionArtifactsAsync(options: {
 
   for (const rawSid of options.sessionIds) {
     const sid = rawSid as SessionId
-    if (!options.persistenceSvc) continue
+    const persistenceSvc = options.persistenceSvc
+    if (!persistenceSvc) continue
 
-    let snap: { location?: { kind: string; path: string } } | undefined
-    try {
-      snap = await options.persistenceSvc.stat(sid)
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code
-      if (code === 'ENOENT' || /not[-_ ]?found/i.test(String(err))) {
-        continue
+    if (typeof persistenceSvc.delete === 'function') {
+      const existedBefore =
+        typeof persistenceSvc.stat === 'function'
+          ? (await statPersistedSessionSafe(persistenceSvc, rawSid)) !== undefined
+          : true
+      try {
+        await persistenceSvc.delete(sid)
+        if (existedBefore) purgedPersistedLogs += 1
+      } catch (err) {
+        if (!isNotFoundPersistenceError(err)) {
+          throw new Error(
+            `[apsis-memory] Failed to delete persisted host session "${rawSid}" via persistence.delete(): ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
       }
-      throw err
+      if (typeof persistenceSvc.stat === 'function') {
+        const postSnap = await statPersistedSessionSafe(persistenceSvc, rawSid)
+        if (postSnap) {
+          throw new Error(
+            `[apsis-memory] Persisted host session "${rawSid}" remained present after persistence.delete().`,
+          )
+        }
+      }
+      continue
     }
 
-    const locPath = snap?.location?.path
-    if (!locPath || !existsSync(locPath)) continue
+    if (typeof persistenceSvc.stat !== 'function') {
+      throw new SessionPersistenceDeleteUnsupportedError(
+        `[apsis-memory] Session persistence backend does not expose delete() or stat() for "${rawSid}".`,
+      )
+    }
+
+    const snap = await statPersistedSessionSafe(persistenceSvc, rawSid)
+    if (!snap) continue
+
+    const locPath = typeof snap.location?.path === 'string' ? snap.location.path.trim() : ''
+    if (!locPath || !existsSync(locPath)) {
+      throw new SessionPersistenceDeleteUnsupportedError(
+        `[apsis-memory] Session persistence backend stores "${rawSid}" without a delete() API or valid materialized file path; refusing to report deletion.`,
+      )
+    }
 
     const absLoc = resolve(locPath)
     const parentDir = dirname(absLoc)
@@ -2075,6 +2275,14 @@ export async function purgeHostSessionArtifactsAsync(options: {
           `[apsis-memory] Failed to purge persisted host session log for "${rawSid}" at "${targetToRemove}": ${err instanceof Error ? err.message : String(err)}`,
         )
       }
+    }
+
+    // Post-delete verification (`Y02` / `Y03`): ensure persistence no longer reports this session!
+    const postSnap = await statPersistedSessionSafe(persistenceSvc, rawSid)
+    if (postSnap) {
+      throw new Error(
+        `[apsis-memory] Persisted host session "${rawSid}" remained present after deleting "${targetToRemove}".`,
+      )
     }
   }
 
@@ -2112,6 +2320,7 @@ export function executeSessionMemoryCascadeSync(options: {
   readonly deletedItemIds: readonly string[]
   readonly prunedMultiSourceItemIds: readonly string[]
   readonly refreshedDerivedPages: readonly string[]
+  readonly sharedFactsMutated: boolean
 } {
   const targetSet = new Set(options.cascadedSessionIds.map(s => s.replace(/^s_/, '')))
   const paths = options.topology.ensureAgentScaffold(options.agentId)
@@ -2303,8 +2512,12 @@ export function executeSessionMemoryCascadeSync(options: {
   }
 
   // 4. Deterministic atomic item cascade across `shared/facts.md`, `items/*.md`, AND `items/archive/*.md`!
+  // Decouple source-based deletion from the `sharePublicFacts` read switch (`M06`): always scan and
+  // clean/prune `shared/facts.md` items sourced from the deleted session(s) even when sharing is currently off.
   const deletedItemIds: string[] = []
   const prunedMultiSourceItemIds: string[] = []
+  let sharedFactsMutated = false
+  const sharedFactsAbs = resolve(options.topology.sharedFactsFile)
 
   const archiveFiles: string[] = []
   if (existsSync(paths.archiveDir)) {
@@ -2316,7 +2529,7 @@ export function executeSessionMemoryCascadeSync(options: {
   }
 
   const candidateLedgerFiles = [
-    ...(options.sharePublicFacts ? [options.topology.sharedFactsFile] : []),
+    options.topology.sharedFactsFile,
     paths.itemFiles.facts_and_prefs,
     paths.itemFiles.experiences,
     paths.itemFiles.observations,
@@ -2363,12 +2576,20 @@ export function executeSessionMemoryCascadeSync(options: {
     }
 
     if (ledgerMutated) {
+      if (resolve(ledgerPath) === sharedFactsAbs) {
+        sharedFactsMutated = true
+      }
       options.cas.write(
         ledgerPath,
         serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
         curRead.sha256,
       )
     }
+  }
+
+  // 4b. Synchronously purge matching tagged quick notes from `inbox/quick_notes.md` (`M03`)
+  if (deletedItemIds.length > 0) {
+    pruneQuickNotesByItemIdsSync(paths.quickNotesFile, new Set(deletedItemIds), options.cas)
   }
 
   // 5. Regenerate derived synthesis pages (`CORE.md`, `cognition/*.md`) cleanly from remaining valid items + sync baselines!
@@ -2385,6 +2606,7 @@ export function executeSessionMemoryCascadeSync(options: {
     deletedItemIds,
     prunedMultiSourceItemIds,
     refreshedDerivedPages,
+    sharedFactsMutated,
   }
 }
 
@@ -2487,6 +2709,41 @@ export function executeExplicitForgetItemSync(options: {
   }
 
   if (!foundItem || !hitFilePath || !hitRemainingNodes) {
+    // Idempotent retry cleanup (`M03`): if a previous forget attempt already deleted the fact item
+    // from `items/*.md` but failed on the second CAS write to `inbox/quick_notes.md`, do NOT
+    // short-circuit — still prune any remaining `<!-- id:targetId -->` line and refresh derived pages!
+    if (options.scope !== 'shared') {
+      const checkedQuickNotes = resolveAllowedMemoryPath(
+        options.topology.memoryRootDir,
+        paths.agentDir,
+        paths.quickNotesFile,
+      )
+      if (checkedQuickNotes.exists && checkedQuickNotes.lstat?.isFile()) {
+        const prunedQuickNotes = pruneQuickNotesByItemIdsSync(
+          paths.quickNotesFile,
+          new Set([targetId]),
+          options.cas,
+        )
+        if (prunedQuickNotes > 0) {
+          const existingTombstone = readAgentTombstones(options.cas, paths.forgottenFile).find(
+            t => t.itemId === targetId,
+          )
+          const refreshedDerivedPages = regenerateAgentDerivedPagesSync({
+            paths,
+            cas: options.cas,
+            todayDate: options.todayDate,
+          })
+          return {
+            found: true,
+            itemId: targetId,
+            agentId: options.agentId,
+            ...(existingTombstone ? { tombstoneId: existingTombstone.tombstoneId } : {}),
+            removedFromRelPath: toPosixRelPath(options.topology.memoryRootDir, paths.quickNotesFile),
+            refreshedDerivedPages,
+          }
+        }
+      }
+    }
     return {
       found: false,
       itemId: targetId,
@@ -2554,6 +2811,18 @@ export function executeExplicitForgetItemSync(options: {
     serializeAtomicDocument({ nodes: hitRemainingNodes, trailingNewline: true }),
     hitReadSha,
   )
+
+  // STEP 2b (`M03`): Keep `inbox/quick_notes.md` synchronized when forgetting a tagged quick note
+  if (!isSharedFact) {
+    const checkedQuickNotes = resolveAllowedMemoryPath(
+      options.topology.memoryRootDir,
+      paths.agentDir,
+      paths.quickNotesFile,
+    )
+    if (checkedQuickNotes.exists && checkedQuickNotes.lstat?.isFile()) {
+      pruneQuickNotesByItemIdsSync(paths.quickNotesFile, new Set([foundItem.id]), options.cas)
+    }
+  }
 
   const refreshedDerivedPages = isSharedFact
     ? []

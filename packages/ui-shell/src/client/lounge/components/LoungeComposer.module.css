@@ -74,6 +74,16 @@
     gap: var(--apsis-space-2);
   }
 
+  .draftLimitHint {
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-warn-fill);
+    box-shadow: var(--apsis-warn-ring);
+    color: var(--apsis-warn);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+  }
+
   .attachErrorBar {
     display: flex;
     align-items: center;
@@ -422,47 +432,6 @@
 
   .hiddenFileInput {
     display: none;
-  }
-
-  .attachBtn {
-    appearance: none;
-    border: 0;
-    margin: 0;
-    padding: 0;
-    width: var(--apsis-plus);
-    height: var(--apsis-plus);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    color: var(--apsis-text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: none;
-    cursor: pointer;
-    transition:
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out);
-  }
-
-  .attachBtn:hover:not(:disabled) {
-    background: var(--apsis-fill-3);
-    color: var(--apsis-text-strong);
-  }
-
-  .attachBtn:focus-visible {
-    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
-    outline-offset: var(--apsis-focus-ring-offset);
-  }
-
-  .attachBtn:disabled {
-    opacity: var(--apsis-disabled-opacity);
-    cursor: not-allowed;
-  }
-
-  .attachIcon {
-    width: var(--apsis-plus-icon);
-    height: var(--apsis-plus-icon);
   }
 
   /* Compact floating panes (<= 460px / 28.75rem down to 320px): keep attach menu safe (>= 8px) and footer wrapped cleanly */

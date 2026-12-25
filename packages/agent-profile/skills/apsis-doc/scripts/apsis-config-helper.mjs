@@ -232,6 +232,14 @@ const INLINE_AUTH_SCHEME_RE = /\b(Bearer|Basic|Token)\s+(?!\$\{credential:[A-Za-
 const INLINE_RAW_SECRET_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g
 
 const RECONNECT_ALLOWED_KEYS = new Set(['enabled', 'initialDelayMs', 'maxDelayMs', 'maxAttempts'])
+const MCP_TOOL_LOADING_VALUES = new Set(['eager', 'on-demand'])
+const MCP_OAUTH_ALLOWED_KEYS = new Set([
+  'credentialKey',
+  'clientId',
+  'scope',
+  'requestTimeoutMs',
+  'authorizationTimeoutMs',
+])
 const MAX_DANGLING_SYMLINK_HOPS = 40
 
 const DEFAULT_LOCK_WAIT_MS = 10_000
@@ -2466,6 +2474,103 @@ function validateStringRecord(record, where, kind, warnings, serverLabel) {
   return clean
 }
 
+function hasStaticAuthorizationHeader(headers) {
+  if (!isPlainRecord(headers)) return false
+  for (const key of Object.keys(headers)) {
+    if (key.trim().toLowerCase() === 'authorization') {
+      const val = headers[key]
+      if (isJsTagMarker(val)) return true
+      if (typeof val === 'string' && val.trim().length > 0) return true
+    }
+  }
+  return false
+}
+
+function validateMcpOAuthConfig(rawOAuth, where) {
+  if (!isPlainRecord(rawOAuth)) {
+    throw new Error(`${where}: must be an object`)
+  }
+  assertNoForbiddenOwnKeys(rawOAuth, where)
+  for (const key of Object.keys(rawOAuth)) {
+    if (!MCP_OAUTH_ALLOWED_KEYS.has(key)) {
+      throw new Error(
+        `${where}.${key}: unknown oauth option (allowed: ${[...MCP_OAUTH_ALLOWED_KEYS].join(', ')})`,
+      )
+    }
+  }
+  const clean = createNullProto()
+  if (!hasOwn(rawOAuth, 'credentialKey') || rawOAuth.credentialKey === undefined) {
+    throw new Error(`${where}.credentialKey: required non-empty string`)
+  }
+  if (isJsTagMarker(rawOAuth.credentialKey)) {
+    setSafeProp(clean, 'credentialKey', rawOAuth.credentialKey, where)
+  } else {
+    if (
+      typeof rawOAuth.credentialKey !== 'string' ||
+      rawOAuth.credentialKey.trim() === '' ||
+      /\s/.test(rawOAuth.credentialKey.trim())
+    ) {
+      throw new Error(`${where}.credentialKey: must be a non-empty string without whitespace`)
+    }
+    setSafeProp(clean, 'credentialKey', rawOAuth.credentialKey.trim(), where)
+  }
+
+  if (hasOwn(rawOAuth, 'clientId') && rawOAuth.clientId !== undefined) {
+    if (isJsTagMarker(rawOAuth.clientId)) {
+      setSafeProp(clean, 'clientId', rawOAuth.clientId, where)
+    } else {
+      if (typeof rawOAuth.clientId !== 'string' || rawOAuth.clientId.trim() === '') {
+        throw new Error(`${where}.clientId: must be a non-empty string`)
+      }
+      setSafeProp(clean, 'clientId', rawOAuth.clientId.trim(), where)
+    }
+  }
+
+  if (hasOwn(rawOAuth, 'scope') && rawOAuth.scope !== undefined) {
+    if (isJsTagMarker(rawOAuth.scope)) {
+      setSafeProp(clean, 'scope', rawOAuth.scope, where)
+    } else {
+      if (typeof rawOAuth.scope !== 'string') {
+        throw new Error(`${where}.scope: must be a string`)
+      }
+      setSafeProp(clean, 'scope', rawOAuth.scope, where)
+    }
+  }
+
+  if (hasOwn(rawOAuth, 'requestTimeoutMs') && rawOAuth.requestTimeoutMs !== undefined) {
+    if (!isJsTagMarker(rawOAuth.requestTimeoutMs)) {
+      assertPositiveIntTimer(rawOAuth.requestTimeoutMs, `${where}.requestTimeoutMs`)
+    }
+    setSafeProp(clean, 'requestTimeoutMs', rawOAuth.requestTimeoutMs, where)
+  }
+
+  if (hasOwn(rawOAuth, 'authorizationTimeoutMs') && rawOAuth.authorizationTimeoutMs !== undefined) {
+    if (!isJsTagMarker(rawOAuth.authorizationTimeoutMs)) {
+      assertPositiveIntTimer(rawOAuth.authorizationTimeoutMs, `${where}.authorizationTimeoutMs`)
+    }
+    setSafeProp(clean, 'authorizationTimeoutMs', rawOAuth.authorizationTimeoutMs, where)
+  }
+
+  return clean
+}
+
+function formatMcpOAuthForOutput(rawOAuth) {
+  if (isJsTagMarker(rawOAuth)) return REDACTED_JS_EXPR
+  if (!isPlainRecord(rawOAuth)) return sanitizeOutputValue(rawOAuth, 'oauth')
+  const out = {}
+  for (const key of Object.keys(rawOAuth)) {
+    const val = rawOAuth[key]
+    if (isJsTagMarker(val)) {
+      out[key] = REDACTED_JS_EXPR
+    } else if (!MCP_OAUTH_ALLOWED_KEYS.has(key) && SENSITIVE_ENV_KEY_RE.test(key)) {
+      out[key] = '[redacted]'
+    } else {
+      out[key] = sanitizeOutputValue(val, key)
+    }
+  }
+  return out
+}
+
 export function validateMcpServerEntry(name, raw) {
   const warnings = []
   if (!isValidMcpServerName(name)) {
@@ -2516,6 +2621,9 @@ export function validateMcpServerEntry(name, raw) {
         throw new Error(`${where}: "headers" is not allowed for transport "stdio"`)
       }
       assertNoForbiddenOwnKeys(raw.headers, `${where}.headers`)
+    }
+    if (hasOwn(raw, 'oauth') && raw.oauth !== undefined) {
+      throw new Error(`${where}: "oauth" is only allowed for transport "streamable-http"`)
     }
     if (!isJsTagMarker(command)) {
       assertMcpTemplateSyntax(command, `${where}.command`)
@@ -2593,6 +2701,29 @@ export function validateMcpServerEntry(name, raw) {
         }
       }
     }
+
+    if (hasOwn(raw, 'oauth') && raw.oauth !== undefined) {
+      if (hasStaticAuthorizationHeader(entry.headers) || hasStaticAuthorizationHeader(raw.headers)) {
+        throw new Error(
+          `${where}: "oauth" cannot be combined with a static "Authorization" header`,
+        )
+      }
+      if (isJsTagMarker(raw.oauth)) {
+        setSafeProp(entry, 'oauth', raw.oauth, where)
+      } else {
+        const cleanOAuth = validateMcpOAuthConfig(raw.oauth, `${where}.oauth`)
+        setSafeProp(entry, 'oauth', cleanOAuth, where)
+      }
+    }
+  }
+
+  if (hasOwn(raw, 'toolLoading') && raw.toolLoading !== undefined) {
+    if (!isJsTagMarker(raw.toolLoading)) {
+      if (typeof raw.toolLoading !== 'string' || !MCP_TOOL_LOADING_VALUES.has(raw.toolLoading)) {
+        throw new Error(`${where}.toolLoading: must be "eager" or "on-demand"`)
+      }
+    }
+    setSafeProp(entry, 'toolLoading', raw.toolLoading, where)
   }
 
   if (hasOwn(raw, 'enabled') && raw.enabled !== undefined) {
@@ -2909,6 +3040,12 @@ function formatMcpServerForOutput(name, raw) {
         item.headers = { ...sanitizeRecordForOutput(raw.headers, 'header') }
       }
     }
+  }
+  if (raw.transport === 'streamable-http' && hasOwn(raw, 'oauth') && raw.oauth !== undefined) {
+    item.oauth = formatMcpOAuthForOutput(raw.oauth)
+  }
+  if (hasOwn(raw, 'toolLoading') && raw.toolLoading !== undefined) {
+    item.toolLoading = sanitizeOutputValue(raw.toolLoading, 'toolLoading')
   }
   if (raw.startupTimeoutMs !== undefined) {
     item.startupTimeoutMs = sanitizeOutputValue(raw.startupTimeoutMs, 'startupTimeoutMs')
@@ -3471,7 +3608,36 @@ function applyMcpUpsertInMemory(paths, spec, options) {
   let credentialRefs
 
   if (!existedBefore || replaceMode) {
-    const validated = validateMcpServerEntry(spec.name, spec)
+    let replaceCandidate = spec
+    if (existedBefore && replaceMode && isMap(existingPairHit.pair.value)) {
+      const existingObj = nodeToJsSafe(existingPairHit.pair.value)
+      if (isPlainRecord(existingObj)) {
+        const merged = createNullProto()
+        for (const key of Object.keys(spec)) {
+          setSafeProp(merged, key, spec[key], 'mcp.upsert')
+        }
+        // D2-07: Never silently erase existing `toolLoading` or compatible `oauth` config during `--replace`
+        if (
+          merged.toolLoading === undefined &&
+          hasOwn(existingObj, 'toolLoading') &&
+          existingObj.toolLoading !== undefined
+        ) {
+          setSafeProp(merged, 'toolLoading', existingObj.toolLoading, 'mcp.upsert')
+        }
+        if (
+          merged.oauth === undefined &&
+          !merged.clearOAuth &&
+          merged.transport === 'streamable-http' &&
+          hasOwn(existingObj, 'oauth') &&
+          existingObj.oauth !== undefined &&
+          !hasStaticAuthorizationHeader(merged.headers)
+        ) {
+          setSafeProp(merged, 'oauth', existingObj.oauth, 'mcp.upsert')
+        }
+        replaceCandidate = merged
+      }
+    }
+    const validated = validateMcpServerEntry(spec.name, replaceCandidate)
     effectiveEntry = validated.entry
     warnings = validated.warnings
     credentialRefs = validated.credentialRefs
@@ -3511,6 +3677,9 @@ function applyMcpUpsertInMemory(paths, spec, options) {
       if (spec.url !== undefined) throw new Error(`servers.${spec.name}: "url" is not allowed for transport "stdio"`)
       if (spec.headers !== undefined || spec.clearHeader) {
         throw new Error(`servers.${spec.name}: "headers" / "--clear-header" is not allowed for transport "stdio"`)
+      }
+      if (spec.oauth !== undefined || spec.clearOAuth) {
+        throw new Error(`servers.${spec.name}: "oauth" / "--clear-oauth" is only allowed for transport "streamable-http"`)
       }
     } else {
       if (spec.command !== undefined) throw new Error(`servers.${spec.name}: "command" is not allowed for transport "streamable-http"`)
@@ -3574,8 +3743,34 @@ function applyMcpUpsertInMemory(paths, spec, options) {
         }
         touchedServerFields.add('headers')
       }
+      if (spec.clearOAuth && hasNormalizedKey(existingNode, 'oauth')) {
+        const prevOAuth = getNodeByNormalizedKey(existingNode, 'oauth')
+        assertSubtreeContainsNoJsTag(prevOAuth, `${entryPath}.oauth`)
+        if (!isMap(prevOAuth)) {
+          throw new Error(`Refusing to clear non-mapping "oauth" on "servers.${spec.name}" without --replace.`)
+        }
+        deleteByNormalizedKey(existingNode, 'oauth', entryPath)
+        touchedServerFields.add('oauth')
+      }
+      if (spec.oauth !== undefined) {
+        if (!isPlainRecord(spec.oauth)) {
+          throw new Error(`servers.${spec.name}.oauth: must be an object`)
+        }
+        assertNoForbiddenOwnKeys(spec.oauth, `servers.${spec.name}.oauth`)
+        const oauthMap = ensureMapChild(existingNode, 'oauth', `${entryPath}.oauth`)
+        for (const k of Object.keys(spec.oauth)) {
+          if (spec.oauth[k] !== undefined) {
+            setPlainScalar(oauthMap, k, spec.oauth[k], `${entryPath}.oauth`)
+          }
+        }
+        touchedServerFields.add('oauth')
+      }
     }
 
+    if (spec.toolLoading !== undefined) {
+      setPlainScalar(existingNode, 'toolLoading', spec.toolLoading, entryPath)
+      touchedServerFields.add('toolLoading')
+    }
     if (spec.enabled !== undefined) {
       setPlainScalar(existingNode, 'enabled', spec.enabled, entryPath)
       touchedServerFields.add('enabled')
@@ -3704,6 +3899,7 @@ export async function upsertMcpOAuthBridge(spec, options = {}) {
       command: npxCommand,
       args: ['-y', 'mcp-remote', rawUrl.trim()],
       ...(spec.enabled !== undefined ? { enabled: spec.enabled } : {}),
+      ...(spec.toolLoading !== undefined ? { toolLoading: spec.toolLoading } : {}),
       ...(spec.replace ? { replace: true } : {}),
       ...(spec.clearEnv ? { clearEnv: true } : {}),
       ...(spec.startupTimeoutMs !== undefined ? { startupTimeoutMs: spec.startupTimeoutMs } : {}),
@@ -5078,6 +5274,12 @@ const VALUE_FLAGS = new Set([
   '--url',
   '--header',
   '--enabled',
+  '--tool-loading',
+  '--oauth-credential-key',
+  '--oauth-client-id',
+  '--oauth-scope',
+  '--oauth-request-timeout-ms',
+  '--oauth-authorization-timeout-ms',
   '--startup-timeout-ms',
   '--tool-call-timeout-ms',
   '--close-timeout-ms',
@@ -5095,6 +5297,7 @@ const BOOLEAN_FLAGS = new Set([
   '--replace',
   '--clear-env',
   '--clear-header',
+  '--clear-oauth',
   '--help',
   '-h',
 ])
@@ -5118,12 +5321,19 @@ const SUBCOMMAND_ALLOWED_FLAGS = Object.freeze({
     '--url',
     '--header',
     '--enabled',
+    '--tool-loading',
+    '--oauth-credential-key',
+    '--oauth-client-id',
+    '--oauth-scope',
+    '--oauth-request-timeout-ms',
+    '--oauth-authorization-timeout-ms',
     '--startup-timeout-ms',
     '--tool-call-timeout-ms',
     '--close-timeout-ms',
     '--replace',
     '--clear-env',
     '--clear-header',
+    '--clear-oauth',
   ]),
   'mcp upsert-oauth-bridge': new Set([
     ...MUTATING_COMMON_FLAGS,
@@ -5131,6 +5341,7 @@ const SUBCOMMAND_ALLOWED_FLAGS = Object.freeze({
     '--url',
     '--npx-command',
     '--enabled',
+    '--tool-loading',
     '--startup-timeout-ms',
     '--tool-call-timeout-ms',
     '--close-timeout-ms',
@@ -5268,9 +5479,13 @@ function usageText() {
     '  mcp upsert --name <name> [--transport <stdio|streamable-http>]',
     '             [--command <cmd>] [--arg <arg>...] [--env KEY=VAL...] [--cwd <dir>]',
     '             [--url <url>] [--header KEY=VAL...] [--enabled true|false]',
+    '             [--tool-loading eager|on-demand]',
+    '             [--oauth-credential-key <key>] [--oauth-client-id <id>] [--oauth-scope <scope>]',
+    '             [--oauth-request-timeout-ms N] [--oauth-authorization-timeout-ms N]',
     '             [--startup-timeout-ms N] [--tool-call-timeout-ms N] [--close-timeout-ms N]',
-    '             [--replace] [--clear-env] [--clear-header]',
+    '             [--replace] [--clear-env] [--clear-header] [--clear-oauth]',
     '  mcp upsert-oauth-bridge --name <name> --url <https-url> [--npx-command npx] [--enabled true|false]',
+    '                          [--tool-loading eager|on-demand]',
     '                          [--startup-timeout-ms N] [--tool-call-timeout-ms N] [--close-timeout-ms N]',
     '                          [--replace] [--clear-env]',
     '  mcp remove --name <name>',
@@ -5349,12 +5564,52 @@ export async function runCli(argv, envOptions = {}) {
       if (flags['--url'] !== undefined) setSafeProp(spec, 'url', flags['--url'], 'mcp.upsert')
       if (repeated['--header'].length > 0) setSafeProp(spec, 'headers', buildRecordFromPairs(repeated['--header'], '--header'), 'mcp.upsert')
       if (flags['--enabled'] !== undefined) setSafeProp(spec, 'enabled', parseBooleanArg(flags['--enabled'], '--enabled'), 'mcp.upsert')
+      if (flags['--tool-loading'] !== undefined) setSafeProp(spec, 'toolLoading', flags['--tool-loading'], 'mcp.upsert')
+      if (
+        flags['--oauth-credential-key'] !== undefined ||
+        flags['--oauth-client-id'] !== undefined ||
+        flags['--oauth-scope'] !== undefined ||
+        flags['--oauth-request-timeout-ms'] !== undefined ||
+        flags['--oauth-authorization-timeout-ms'] !== undefined
+      ) {
+        const oauthObj = createNullProto()
+        if (flags['--oauth-credential-key'] !== undefined) {
+          setSafeProp(oauthObj, 'credentialKey', flags['--oauth-credential-key'], 'mcp.upsert.oauth')
+        }
+        if (flags['--oauth-client-id'] !== undefined) {
+          setSafeProp(oauthObj, 'clientId', flags['--oauth-client-id'], 'mcp.upsert.oauth')
+        }
+        if (flags['--oauth-scope'] !== undefined) {
+          setSafeProp(oauthObj, 'scope', flags['--oauth-scope'], 'mcp.upsert.oauth')
+        }
+        if (flags['--oauth-request-timeout-ms'] !== undefined) {
+          setSafeProp(
+            oauthObj,
+            'requestTimeoutMs',
+            parseIntArg(flags['--oauth-request-timeout-ms'], '--oauth-request-timeout-ms'),
+            'mcp.upsert.oauth',
+          )
+        }
+        if (flags['--oauth-authorization-timeout-ms'] !== undefined) {
+          setSafeProp(
+            oauthObj,
+            'authorizationTimeoutMs',
+            parseIntArg(
+              flags['--oauth-authorization-timeout-ms'],
+              '--oauth-authorization-timeout-ms',
+            ),
+            'mcp.upsert.oauth',
+          )
+        }
+        setSafeProp(spec, 'oauth', oauthObj, 'mcp.upsert')
+      }
       if (flags['--startup-timeout-ms'] !== undefined) setSafeProp(spec, 'startupTimeoutMs', parseIntArg(flags['--startup-timeout-ms'], '--startup-timeout-ms'), 'mcp.upsert')
       if (flags['--tool-call-timeout-ms'] !== undefined) setSafeProp(spec, 'toolCallTimeoutMs', parseIntArg(flags['--tool-call-timeout-ms'], '--tool-call-timeout-ms'), 'mcp.upsert')
       if (flags['--close-timeout-ms'] !== undefined) setSafeProp(spec, 'closeTimeoutMs', parseIntArg(flags['--close-timeout-ms'], '--close-timeout-ms'), 'mcp.upsert')
       if (flags['--replace']) setSafeProp(spec, 'replace', true, 'mcp.upsert')
       if (flags['--clear-env']) setSafeProp(spec, 'clearEnv', true, 'mcp.upsert')
       if (flags['--clear-header']) setSafeProp(spec, 'clearHeader', true, 'mcp.upsert')
+      if (flags['--clear-oauth']) setSafeProp(spec, 'clearOAuth', true, 'mcp.upsert')
       const res = await upsertMcpServer(spec, options)
       return { exitCode: 0, asJson, result: sanitizeOutputValue(res) }
     }
@@ -5366,6 +5621,7 @@ export async function runCli(argv, envOptions = {}) {
       setSafeProp(spec, 'url', flags['--url'], 'mcp.upsert-oauth-bridge')
       if (flags['--npx-command'] !== undefined) setSafeProp(spec, 'npxCommand', flags['--npx-command'], 'mcp.upsert-oauth-bridge')
       if (flags['--enabled'] !== undefined) setSafeProp(spec, 'enabled', parseBooleanArg(flags['--enabled'], '--enabled'), 'mcp.upsert-oauth-bridge')
+      if (flags['--tool-loading'] !== undefined) setSafeProp(spec, 'toolLoading', flags['--tool-loading'], 'mcp.upsert-oauth-bridge')
       if (flags['--replace']) setSafeProp(spec, 'replace', true, 'mcp.upsert-oauth-bridge')
       if (flags['--clear-env']) setSafeProp(spec, 'clearEnv', true, 'mcp.upsert-oauth-bridge')
       if (flags['--startup-timeout-ms'] !== undefined) setSafeProp(spec, 'startupTimeoutMs', parseIntArg(flags['--startup-timeout-ms'], '--startup-timeout-ms'), 'mcp.upsert-oauth-bridge')

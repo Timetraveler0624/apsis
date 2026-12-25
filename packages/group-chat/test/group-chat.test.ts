@@ -28,12 +28,12 @@ import AgentProfilePlugin from '@apsis-ai/agent-profile'
 import { GroupOrchestrator } from '../src/orchestrator.js'
 import GroupChatPlugin, {
   buildNeutralGroupTranscript,
+  buildRewrittenCompactionStreamFieldsForGroup,
   compactGroupSession,
   inferProtocolFamily,
   parseGroupMentions,
   parseJudgeDecision,
   projectMessagesForSpeaker,
-  rewriteCompactionStreamOptionsForGroup,
   selectNextGroupSpeakers,
   type GroupMemberInfo,
   type GroupProtocolFamily,
@@ -126,8 +126,8 @@ function assertWireSafeForProtocol(
 
 describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpeaker)', () => {
   const roster: GroupMemberInfo[] = [
-    { agentId: 'liora', displayName: '洛洛', bio: 'Creative architect', accentColor: '#8B9DC3' },
-    { agentId: 'clair', displayName: '澄澄', bio: 'Systems reviewer', accentColor: '#7FA99B' },
+    { agentId: 'lyra', displayName: '沐瑶', bio: 'Creative architect', accentColor: '#8B9DC3' },
+    { agentId: 'celia', displayName: '栖桐', bio: 'Systems reviewer', accentColor: '#7FA99B' },
   ]
 
   const fiveProtocolFamilies: ReadonlyArray<{
@@ -220,20 +220,20 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
         content: [
           {
             type: 'text',
-            text: '<summary>\n- User proposed designing Phase 3 group chat.\n- Liora (@liora) and Clair (@clair) agreed on pure-function projection.\n</summary>',
+            text: '<summary>\n- User proposed designing Phase 3 group chat.\n- Lyra (@lyra) and Celia (@celia) agreed on pure-function projection.\n</summary>',
           },
         ],
         source: { kind: 'compact-checkpoint', compactionId: 'cmp_1' } as unknown as Message['source'],
       })
 
       const foreignRecall = createUserMessage({
-        content: [{ type: 'text', text: '<private>LIORA_SECRET_SHOULD_VANISH_FOR_CLAIR</private>' }],
-        source: { kind: 'apsis:memory-recall', visibleTo: 'liora' } as unknown as Message['source'],
+        content: [{ type: 'text', text: '<private>LYRA_SECRET_SHOULD_VANISH_FOR_CELIA</private>' }],
+        source: { kind: 'apsis:memory-recall', visibleTo: 'lyra' } as unknown as Message['source'],
       })
 
       const ownRecall = createUserMessage({
-        content: [{ type: 'text', text: '<private>CLAIR_OWN_PRIVATE_NOTE_OK</private>' }],
-        source: { kind: 'apsis:memory-recall', visibleTo: 'clair' } as unknown as Message['source'],
+        content: [{ type: 'text', text: '<private>CELIA_OWN_PRIVATE_NOTE_OK</private>' }],
+        source: { kind: 'apsis:memory-recall', visibleTo: 'celia' } as unknown as Message['source'],
       })
 
       const humanTurn1 = createUserMessage({
@@ -241,9 +241,9 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
         source: { kind: 'user' },
       })
 
-      const lioraMsgWithTool = createAssistantMessage({
+      const lyraMsgWithTool = createAssistantMessage({
         content: [
-          { type: 'reasoning', text: 'LIORA_HIDDEN_THOUGHT_MUST_BE_STRIPPED' },
+          { type: 'reasoning', text: 'LYRA_HIDDEN_THOUGHT_MUST_BE_STRIPPED' },
           { type: 'text', text: '我觉得应该把每个发言人的视角做纯函数投影。' },
           {
             type: 'tool-call',
@@ -264,9 +264,9 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
         isError: false,
       })
 
-      const clairSameModelMsg = createAssistantMessage({
+      const celiaSameModelMsg = createAssistantMessage({
         content: [
-          { type: 'reasoning', text: 'CLAIR_OWN_REASONING_SAME_MODEL' },
+          { type: 'reasoning', text: 'CELIA_OWN_REASONING_SAME_MODEL' },
           { type: 'text', text: '同意，而且跨成员私域记忆必须物理剔除。' },
         ],
         source: {
@@ -277,7 +277,7 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
       })
 
       const humanTurn2 = createUserMessage({
-        content: [{ type: 'text', text: '@澄澄 你觉得压缩边界之后接话会出问题吗？' }],
+        content: [{ type: 'text', text: '@栖桐 你觉得压缩边界之后接话会出问题吗？' }],
         source: { kind: 'user' },
       })
 
@@ -285,32 +285,32 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
         compactionCheckpoint,
         foreignRecall,
         humanTurn1,
-        lioraMsgWithTool,
+        lyraMsgWithTool,
         danglingToolResult,
         ownRecall,
-        clairSameModelMsg,
+        celiaSameModelMsg,
         humanTurn2,
       ]
 
       const speakerByMessageId = new Map<string, HistoricalSpeakerAttribution>([
-        [String(lioraMsgWithTool.id), { agentId: 'liora', displayName: '洛洛' }],
-        [String(clairSameModelMsg.id), { agentId: 'clair', displayName: '澄澄' }],
+        [String(lyraMsgWithTool.id), { agentId: 'lyra', displayName: '沐瑶' }],
+        [String(celiaSameModelMsg.id), { agentId: 'celia', displayName: '栖桐' }],
       ])
 
-      // 1) Same-model projection for Clair
+      // 1) Same-model projection for Celia
       const sameModelProjected = projectMessagesForSpeaker({
         speaker: {
-          agentId: 'clair',
-          displayName: '澄澄',
+          agentId: 'celia',
+          displayName: '栖桐',
           provider: fixture.provider,
           model: fixture.model,
         },
         roster,
-        speakerPersonaPrompt: 'You are Clair.',
-        speakerFrozenMemoryPrompt: '### Clair Private Core\n- Prefers crisp diffs.',
+        speakerPersonaPrompt: 'You are Celia.',
+        speakerFrozenMemoryPrompt: '### Celia Private Core\n- Prefers crisp diffs.',
         historyMessages: history,
         speakerByMessageId,
-        humanDisplayName: '团子',
+        humanDisplayName: '阿澈',
       })
 
       assertWireSafeForProtocol(sameModelProjected, fixture.provider, fixture.model)
@@ -321,11 +321,11 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
       expect(sameModelProjected.diagnostics.mergedAdjacentUserMessages).toBeGreaterThanOrEqual(1)
 
       const serializedSame = JSON.stringify(sameModelProjected)
-      expect(serializedSame).not.toContain('LIORA_SECRET_SHOULD_VANISH_FOR_CLAIR')
-      expect(serializedSame).not.toContain('LIORA_HIDDEN_THOUGHT_MUST_BE_STRIPPED')
-      expect(serializedSame).toContain('CLAIR_OWN_PRIVATE_NOTE_OK')
-      expect(serializedSame).toContain('[洛洛 (@liora)]: 我觉得应该把每个发言人的视角做纯函数投影。')
-      expect(serializedSame).toContain('[团子]: 大家好，我们来聊聊群聊架构吧。')
+      expect(serializedSame).not.toContain('LYRA_SECRET_SHOULD_VANISH_FOR_CELIA')
+      expect(serializedSame).not.toContain('LYRA_HIDDEN_THOUGHT_MUST_BE_STRIPPED')
+      expect(serializedSame).toContain('CELIA_OWN_PRIVATE_NOTE_OK')
+      expect(serializedSame).toContain('[沐瑶 (@lyra)]: 我觉得应该把每个发言人的视角做纯函数投影。')
+      expect(serializedSame).toContain('[阿澈]: 大家好，我们来聊聊群聊架构吧。')
 
       // Check protocol-specific own reasoning behavior
       const assistantMsgs = sameModelProjected.messages.filter(m => m.role === 'assistant')
@@ -344,16 +344,16 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
       // 2) Mid-conversation model switch MUST strip own reasoning & replayState across ALL 5 families
       const switchedProjected = projectMessagesForSpeaker({
         speaker: {
-          agentId: 'clair',
-          displayName: '澄澄',
+          agentId: 'celia',
+          displayName: '栖桐',
           provider: fixture.provider,
           model: fixture.switchedModel,
         },
         roster,
-        speakerPersonaPrompt: 'You are Clair.',
+        speakerPersonaPrompt: 'You are Celia.',
         historyMessages: history,
         speakerByMessageId,
-        humanDisplayName: '团子',
+        humanDisplayName: '阿澈',
       })
 
       assertWireSafeForProtocol(switchedProjected, fixture.provider, fixture.switchedModel)
@@ -367,40 +367,40 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
 
 describe('Mention Parser & Fault-Tolerant <think> Judge Router', () => {
   const members: GroupMemberInfo[] = [
-    { agentId: 'liora', displayName: '洛洛', bio: 'Architect & artist', accentColor: '#8B9DC3' },
-    { agentId: 'clair', displayName: '澄澄', bio: 'Code reviewer', accentColor: '#7FA99B' },
+    { agentId: 'lyra', displayName: '沐瑶', bio: 'Architect & artist', accentColor: '#8B9DC3' },
+    { agentId: 'celia', displayName: '栖桐', bio: 'Code reviewer', accentColor: '#7FA99B' },
     { agentId: 'nova', displayName: '诺娃', bio: 'Research helper', accentColor: '#C9A86A' },
   ]
 
   it('parses @agentId, @ChineseDisplayName, and @all in appearance order without duplicates', () => {
-    expect(parseGroupMentions('先请 @澄澄 看看，然后 @liora 补充一下 @澄澄', members)).toEqual([
-      'clair',
-      'liora',
+    expect(parseGroupMentions('先请 @栖桐 看看，然后 @lyra 补充一下 @栖桐', members)).toEqual([
+      'celia',
+      'lyra',
     ])
-    expect(parseGroupMentions('@all 大家晚安', members)).toEqual(['liora', 'clair', 'nova'])
-    expect(parseGroupMentions('发邮件到 test@liora.dev 不算点名', members)).toEqual([])
+    expect(parseGroupMentions('@all 大家晚安', members)).toEqual(['lyra', 'celia', 'nova'])
+    expect(parseGroupMentions('发邮件到 test@lyra.dev 不算点名', members)).toEqual([])
   })
 
   it('strips <think> reasoning tags and code fences, allows empty [], and blocks self-chatter on AI hops', () => {
     const rawWithThink = `<think>
-用户问了架构问题，洛洛刚说完，澄澄还没发表审阅意见，让澄澄接话比较自然。
+用户问了架构问题，沐瑶刚说完，栖桐还没发表审阅意见，让栖桐接话比较自然。
 </think>
 \`\`\`json
-{ "speakers": ["liora", "clair"], "reason": "Clair should review" }
+{ "speakers": ["lyra", "celia"], "reason": "Celia should review" }
 \`\`\``
 
     const parsedOnAiHop = parseJudgeDecision(rawWithThink, {
-      memberAgentIds: ['liora', 'clair', 'nova'],
-      forbiddenAgentId: 'liora',
+      memberAgentIds: ['lyra', 'celia', 'nova'],
+      forbiddenAgentId: 'lyra',
       maxPick: 2,
     })
     expect(parsedOnAiHop.parsedValidJson).toBe(true)
-    // Hard anti-self-chatter: `liora` MUST be excluded even though the model emitted it!
-    expect(parsedOnAiHop.speakers).toEqual(['clair'])
+    // Hard anti-self-chatter: `lyra` MUST be excluded even though the model emitted it!
+    expect(parsedOnAiHop.speakers).toEqual(['celia'])
 
     const rawEmpty = '<think>Nothing more to add</think>{"speakers": [], "reason": "natural pause"}'
     const parsedEmpty = parseJudgeDecision(rawEmpty, {
-      memberAgentIds: ['liora', 'clair'],
+      memberAgentIds: ['lyra', 'celia'],
     })
     expect(parsedEmpty.parsedValidJson).toBe(true)
     expect(parsedEmpty.speakers).toEqual([])
@@ -424,16 +424,16 @@ describe('Mention Parser & Fault-Tolerant <think> Judge Router', () => {
       isAiRelayHop: false,
       recentTranscript: [],
     })
-    expect(rrAll.speakers).toEqual(['liora', 'clair', 'nova'])
+    expect(rrAll.speakers).toEqual(['lyra', 'celia', 'nova'])
     expect(rrAll.strategyUsed).toBe('round_robin')
 
     // AI relay hops MUST always fail closed even if AI text contains @mentions
     const aiHopBlocked = await selectNextGroupSpeakers({
       routingMode: 'mention_and_judge',
       members,
-      latestText: '@clair @nova 帮我看看',
+      latestText: '@celia @nova 帮我看看',
       isAiRelayHop: true,
-      lastSpeakerAgentId: 'liora',
+      lastSpeakerAgentId: 'lyra',
       recentTranscript: [],
     })
     expect(aiHopBlocked.speakers).toEqual([])
@@ -455,7 +455,7 @@ describe('Neutral Third-Party Group Compaction', () => {
     const m1 = createUserMessage({ content: [{ type: 'text', text: '我们定一下周末计划。' }], source: { kind: 'user' } })
     const secretRecall = createUserMessage({
       content: [{ type: 'text', text: 'PRIVATE_DIARY_SECRET_001' }],
-      source: { kind: 'apsis:memory-recall', visibleTo: 'liora' } as unknown as Message['source'],
+      source: { kind: 'apsis:memory-recall', visibleTo: 'lyra' } as unknown as Message['source'],
     })
     const a1 = createAssistantMessage({
       content: [
@@ -477,8 +477,8 @@ describe('Neutral Third-Party Group Compaction', () => {
     session.append('user/message', m2, { surfaceOp: 'append' })
 
     const speakerMap = new Map<string, HistoricalSpeakerAttribution>([
-      [String(a1.id), { agentId: 'liora', displayName: '洛洛' }],
-      [String(a2.id), { agentId: 'clair', displayName: '澄澄' }],
+      [String(a1.id), { agentId: 'lyra', displayName: '沐瑶' }],
+      [String(a2.id), { agentId: 'celia', displayName: '栖桐' }],
     ])
 
     let capturedPrompt = ''
@@ -486,13 +486,13 @@ describe('Neutral Third-Party Group Compaction', () => {
     const result = await compactGroupSession({
       session,
       speakerByMessageId: speakerMap,
-      participantLabels: ['团子', '洛洛 (@liora)', '澄澄 (@clair)'],
-      humanDisplayName: '团子',
+      participantLabels: ['阿澈', '沐瑶 (@lyra)', '栖桐 (@celia)'],
+      humanDisplayName: '阿澈',
       keepRecentMessages: 1,
       summarizeWithModel: async ({ system, prompt }) => {
         capturedSystem = system
         capturedPrompt = prompt
-        return '<think>summarizing neutrally</think><summary>\n- 团子 proposed making weekend plans.\n- 洛洛 (@liora) suggested drawing on Saturday and coding on Sunday.\n- 澄澄 (@clair) agreed and reserved two hours on Sunday afternoon for code review.\n</summary>'
+        return '<think>summarizing neutrally</think><summary>\n- 阿澈 proposed making weekend plans.\n- 沐瑶 (@lyra) suggested drawing on Saturday and coding on Sunday.\n- 栖桐 (@celia) agreed and reserved two hours on Sunday afternoon for code review.\n</summary>'
       },
     })
 
@@ -502,27 +502,32 @@ describe('Neutral Third-Party Group Compaction', () => {
     expect(capturedSystem).toContain('NEVER use first-person pronouns')
     expect(capturedPrompt).not.toContain('PRIVATE_DIARY_SECRET_001')
     expect(capturedPrompt).not.toContain('INTERNAL_THOUGHT_002')
-    expect(capturedPrompt).toContain('[洛洛 (@liora)]: 周六可以先画画，周日写代码。')
-    expect(capturedPrompt).toContain('[澄澄 (@clair)]: 我同意，周日下午留出两小时做代码复盘。')
+    expect(capturedPrompt).toContain('[沐瑶 (@lyra)]: 周六可以先画画，周日写代码。')
+    expect(capturedPrompt).toContain('[栖桐 (@celia)]: 我同意，周日下午留出两小时做代码复盘。')
     expect(result.summaryText).toContain('<summary>')
     expect(result.summaryText).not.toContain('<think>')
 
     // Verify side-channel stream rewriter strips recalls too
-    const transcript = buildNeutralGroupTranscript([m1, secretRecall, a1], speakerMap, '团子')
+    const transcript = buildNeutralGroupTranscript([m1, secretRecall, a1], speakerMap, '阿澈')
     expect(transcript.strippedPrivateRecallCount).toBe(1)
     expect(transcript.strippedReasoningBlockCount).toBe(1)
 
-    const streamOpts: GenerateOptions = {
+    const streamOpts: GenerateOptions = Object.freeze({
       provider: 'mock',
       model: 'm1',
       messages: [m1, secretRecall, a1],
       purpose: 'compaction',
-    }
-    expect(
-      rewriteCompactionStreamOptionsForGroup(streamOpts, speakerMap, ['团子', '洛洛 (@liora)'], '团子'),
-    ).toBe(true)
-    expect(JSON.stringify(streamOpts)).not.toContain('PRIVATE_DIARY_SECRET_001')
-    expect(JSON.stringify(streamOpts)).not.toContain('INTERNAL_THOUGHT_002')
+    })
+    const rewritten = buildRewrittenCompactionStreamFieldsForGroup(
+      streamOpts,
+      speakerMap,
+      ['阿澈', '沐瑶 (@lyra)'],
+      '阿澈',
+    )
+    expect(rewritten).not.toBeNull()
+    expect(JSON.stringify(rewritten)).not.toContain('PRIVATE_DIARY_SECRET_001')
+    expect(JSON.stringify(rewritten)).not.toContain('INTERNAL_THOUGHT_002')
+    expect(JSON.stringify(rewritten)).toContain('[沐瑶 (@lyra)]: 周六可以先画画，周日写代码。')
     } finally {
       await ctx.fiber.dispose()
     }
@@ -563,25 +568,25 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
     ctx.plugin(GroupChatPlugin, {
       defaultRoutingMode: 'mention_and_judge',
       defaultMaxRelayHops: 3,
-      humanDisplayName: '团子',
+      humanDisplayName: '阿澈',
     })
     await new Promise(resolve => setTimeout(resolve, 50))
     const sessions = ctx.sessions
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'Creative partner',
-        primaryModel: { provider: 'mock', model: 'liora-m1' },
-        managedPersonaContent: 'You are Liora.',
+        primaryModel: { provider: 'mock', model: 'lyra-m1' },
+        managedPersonaContent: 'You are Lyra.',
       })
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'Engineering reviewer',
-        primaryModel: { provider: 'mock', model: 'clair-m1' },
-        managedPersonaContent: 'You are Clair.',
+        primaryModel: { provider: 'mock', model: 'celia-m1' },
+        managedPersonaContent: 'You are Celia.',
       })
 
       let judgeCalls = 0
@@ -599,7 +604,7 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
           judgeCalls += 1
           yield {
             type: 'text-delta',
-            text: '<think>both should weigh in</think>{"speakers":["liora","clair"],"reason":"group question"}',
+            text: '<think>both should weigh in</think>{"speakers":["lyra","celia"],"reason":"group question"}',
           }
           yield {
             type: 'finish',
@@ -625,7 +630,7 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
           }
         }
 
-        yield { type: 'text-delta', text: `Reply #${String(speakerCalls)} from ${options.model} (quoting @clair @liora)` }
+        yield { type: 'text-delta', text: `Reply #${String(speakerCalls)} from ${options.model} (quoting @celia @lyra)` }
         yield {
           type: 'finish',
           reason: { kind: 'stop' },
@@ -638,7 +643,7 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
       // 1) Create group session and verify envelope + v1 pure-conversation preset lock + no invalid origin
       const group = await ctx.apsisGroupChat.createGroupSession({
         title: '客厅茶话会',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         maxRelayHops: 3,
         routingMode: 'mention_and_judge',
       })
@@ -653,11 +658,11 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
       expect(ctx.apsisGroupChat.getSnapshot().memoryConnected).toBe(false)
 
       // 2) Run a contextual turn -> Judge called strictly ONCE, both selected members reply once,
-      //    and AI replies quoting `@clair @liora` NEVER trigger any recursive relay hops!
+      //    and AI replies quoting `@celia @lyra` NEVER trigger any recursive relay hops!
       const turn1 = await ctx.apsisGroupChat.sendGroupMessage(group.sessionId, '聊聊今晚看什么电影？')
       expect(judgeCalls).toBe(1)
       expect(turn1.relayHopsUsed).toBe(2)
-      expect(turn1.spokenAgentIds).toEqual(['liora', 'clair'])
+      expect(turn1.spokenAgentIds).toEqual(['lyra', 'celia'])
       expect(turn1.interrupted).toBe(false)
 
       // Judge router calls were recorded to BackgroundUsageLedger under `group:router`
@@ -739,9 +744,9 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
         const orchestrator = new GroupOrchestrator({
           getLlm: () => ctx.llm,
           getRosterMembers: () => [
-            { agentId: 'liora', displayName: '洛洛', bio: 'Partner', enabled: true },
+            { agentId: 'lyra', displayName: '沐瑶', bio: 'Partner', enabled: true },
           ],
-          readPersonaPrompt: () => 'You are Liora.',
+          readPersonaPrompt: () => 'You are Lyra.',
           resolveModelForMember: () => ({ provider: 'mock', model: 'm1' }),
           getOptionalMemory: () => ({
             isDisposed: false,
@@ -771,7 +776,7 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
             }),
           }),
           getJudgeInvoker: () => undefined,
-          getHumanDisplayName: () => '团子',
+          getHumanDisplayName: () => '阿澈',
           getInterruptActiveStreamOnUserMessage: () => true,
           getEnablePerTurnMemoryRecall: () => true,
           getSharePublicFactsInGroup: () => shareOn,
@@ -795,14 +800,14 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
           {
             session: sess,
             groupId: `grp-r5-${mode}`,
-            memberAgentIds: ['liora'],
+            memberAgentIds: ['lyra'],
             routingMode: 'mention_only',
             maxRelayHops: 1,
             memoryMode: 'readonly',
             speakerByMessageId: new Map(),
             humanSpeakerByMessageId: new Map(),
           },
-          `@liora ${'很长的上下文消息触发主动压缩阈值测试。'.repeat(20)}`,
+          `@lyra ${'很长的上下文消息触发主动压缩阈值测试。'.repeat(20)}`,
         )
 
         expect(compactInvoked).toBe(true)

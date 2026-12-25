@@ -116,7 +116,7 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
     expect(primitiveRefs).toEqual([])
   })
 
-  it('enforces all Clair §7 C #2 rulings verbatim', () => {
+  it('enforces all Design Audit §7 C #2 rulings verbatim', () => {
     expect(DSW_TOKEN_MAPPINGS['--dsw-alias-label-primary-foreground']).toBe('var(--apsis-on-warm)')
     expect(DSW_TOKEN_MAPPINGS['--dsw-alias-brand-text']).toBe('var(--apsis-on-warm)')
     expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-primary-hover']).toBe(

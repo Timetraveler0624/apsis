@@ -478,9 +478,10 @@ export function WebSearchSection({
       if (!commitOk && targetsSearxng) {
         return
       }
-      const result = await adapter.web.testSearch(
-        targetProviderId ? { providerId: targetProviderId } : undefined,
-      )
+      const result = await adapter.web.testSearch({
+        ...(targetProviderId ? { providerId: targetProviderId } : {}),
+        query: 'Apsis',
+      })
       if (!mountedRef.current) return
       setTestResult(result)
     } catch (err) {
@@ -687,7 +688,7 @@ export function WebSearchSection({
 
       {actionError && (
         <SettingsBanner tone="danger">
-          {`${t('settings.common.errorPrefix')}:${actionError}`}
+          {`${t('settings.common.errorPrefix')}: ${actionError}`}
         </SettingsBanner>
       )}
 

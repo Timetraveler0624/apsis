@@ -377,18 +377,18 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'Architect',
-        primaryModel: { provider: 'mock', model: 'liora-m' },
-        initialPersonaContent: 'You are Liora.',
+        primaryModel: { provider: 'mock', model: 'lyra-m' },
+        initialPersonaContent: 'You are Lyra.',
       })
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'Reviewer',
-        primaryModel: { provider: 'mock', model: 'clair-m' },
-        initialPersonaContent: 'You are Clair.',
+        primaryModel: { provider: 'mock', model: 'celia-m' },
+        initialPersonaContent: 'You are Celia.',
       })
 
       const createRoomViaHttp = async (title: string): Promise<string> => {
@@ -399,7 +399,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
           body: JSON.stringify({
             action: 'create_group',
             title,
-            memberAgentIds: ['liora', 'clair'],
+            memberAgentIds: ['lyra', 'celia'],
             routingMode: 'mention_only',
           }),
         })
@@ -466,13 +466,13 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
           body: JSON.stringify({
             action: 'send_message',
             sessionId: sid,
-            text: `@liora hello in ${label}`,
+            text: `@lyra hello in ${label}`,
           }),
         })
         expect(sendRes.status).toBe(200)
         expect((sendRes.body as { ok: boolean }).ok).toBe(true)
 
-        await waitForNonEmptyAssistantText(sid, 'Reply from liora-m', `non-empty reply in ${label}`)
+        await waitForNonEmptyAssistantText(sid, 'Reply from lyra-m', `non-empty reply in ${label}`)
       }
 
       expect(ctx.apsisGroupChat.getSnapshot().lastError).toBeNull()
@@ -502,11 +502,11 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         body: JSON.stringify({
           action: 'send_message',
           sessionId: room4,
-          text: '@clair room 4 alive',
+          text: '@celia room 4 alive',
         }),
       })
       expect(send4.status).toBe(200)
-      await waitForNonEmptyAssistantText(room4, 'Reply from clair-m', 'non-empty reply in Room 4')
+      await waitForNonEmptyAssistantText(room4, 'Reply from celia-m', 'non-empty reply in Room 4')
 
       // Verify init-failure rollback cleanly disposes the FAILED AGENT'S OWN scope (not just global layer)
       let failNextCreated = true
@@ -565,23 +565,23 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'Vision',
         primaryModel: { provider: 'mock', model: 'vision-m' },
-        initialPersonaContent: 'You are Liora.',
+        initialPersonaContent: 'You are Lyra.',
       })
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'Reviewer',
         primaryModel: { provider: 'mock', model: 'vision-m' },
-        initialPersonaContent: 'You are Clair.',
+        initialPersonaContent: 'You are Celia.',
       })
 
       const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Large Image Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_only',
       })
 
@@ -592,7 +592,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const payloadJson = JSON.stringify({
         action: 'send_message',
         sessionId: room.sessionId,
-        text: '@liora check these two 2.5 MiB images',
+        text: '@lyra check these two 2.5 MiB images',
         attachments: [
           {
             kind: 'image',
@@ -677,23 +677,23 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'm' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'm' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Compaction Clean Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       const session = ctx.sessions.get(room.sessionId as SessionId)!
       for (let i = 1; i <= 5; i += 1) {
@@ -827,8 +827,8 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
           }
           const text =
             options.model === 'boom-m'
-              ? '洛洛重试成功，继续刚才的架构讨论！'
-              : '澄澄已正常回复。'
+              ? '沐瑶重试成功，继续刚才的架构讨论！'
+              : '栖桐已正常回复。'
           yield { type: 'block-start', index: 0, blockType: 'text' }
           yield { type: 'text-delta', index: 0, text }
           yield { type: 'block-end', index: 0, block: { type: 'text', text } }
@@ -862,17 +862,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       host1.ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'Architect',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'You are Liora.',
+        initialPersonaContent: 'You are Lyra.',
       })
       host1.ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'Reviewer',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'You are Clair.',
+        initialPersonaContent: 'You are Celia.',
       })
 
       // Seed private memory note for `boom` (Task 5 readable summary hydrated ONLY on authenticated UI reads)
@@ -935,7 +935,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(failedMsg.speaker?.error?.code).toBe('PROVIDER_DOWN')
 
       const okMsg = pageBeforeRetry.messages.find(m => m.speaker?.agentId === 'ok')!
-      expect(okMsg.text).toBe('澄澄已正常回复。')
+      expect(okMsg.text).toBe('栖桐已正常回复。')
 
       // Unauthenticated retry_speaker MUST be rejected with 401
       const unauthRetry = await host1.http.invoke({
@@ -1018,7 +1018,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         m => m.speaker?.agentId === 'boom' && m.speaker?.retryOfMessageId === failedMsg.id,
       )
       expect(retriedMsg).toBeDefined()
-      expect(retriedMsg!.text).toBe('洛洛重试成功，继续刚才的架构讨论！')
+      expect(retriedMsg!.text).toBe('沐瑶重试成功，继续刚才的架构讨论！')
       expect(retriedMsg!.interrupted).toBeUndefined()
       expect(retriedMsg!.speaker?.recallSummary?.length).toBeGreaterThanOrEqual(1)
       expect(retriedMsg!.speaker?.recallSummary?.[0]?.summary).toContain('星回客厅重试协议关键备忘')
@@ -1094,7 +1094,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       // Verify legacy persisted failed placeholder + interrupted:true normalizes cleanly on read
       const liveSession = host1.ctx.sessions.get(room.sessionId as SessionId)!
       const legacyFailedMsg = createAssistantMessage({
-        content: [{ type: 'text', text: '[洛洛 (@boom) failed to reply (OLD_ERR): old crash]' }],
+        content: [{ type: 'text', text: '[沐瑶 (@boom) failed to reply (OLD_ERR): old crash]' }],
         source: { provider: 'mock', model: 'boom-m' },
       })
       liveSession.append(
@@ -1106,7 +1106,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         turn: 99,
         messageId: String(legacyFailedMsg.id),
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         relayHop: 1,
         error: { code: 'OLD_ERR', message: 'old crash' },
       })
@@ -1166,7 +1166,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const retriedCold = coldPage.messages.find(
         m => m.speaker?.retryOfMessageId === coldFailedMsgId && !m.speaker.error,
       )
-      expect(retriedCold?.text).toBe('洛洛重试成功，继续刚才的架构讨论！')
+      expect(retriedCold?.text).toBe('沐瑶重试成功，继续刚才的架构讨论！')
 
       // Unknown room returns 404
       const missingRoomRetry = await host2.http.invoke({
@@ -1218,7 +1218,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
             accepted: true,
             sessionId: parsedBody?.sessionId ?? 's1',
             turn: 2,
-            agentId: 'liora',
+            agentId: 'lyra',
             retryOfMessageId: parsedBody?.messageId,
             mode: 'agent',
           },
@@ -1287,7 +1287,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
           sessionId: 's1',
           code: 'APSIS_GROUP_RETRY_CANCELLED',
           message: 'Retry cancelled',
-          agentId: 'liora',
+          agentId: 'lyra',
           retryOfMessageId: 'm_fail_1',
         }),
       } as MessageEvent)
@@ -1297,7 +1297,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
           sessionId: 's1',
           code: 'APSIS_GROUP_RETRY_CANCELLED',
           message: 'Retry cancelled',
-          agentId: 'liora',
+          agentId: 'lyra',
           retryOfMessageId: 'm_fail_1',
         },
       ])
@@ -1334,7 +1334,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(r1.accepted).toBe(true)
       expect(r1.retryOfMessageId).toBe('m_fail_1')
 
-      const r2 = await client.retrySpeaker('s1', { agentId: 'liora' })
+      const r2 = await client.retrySpeaker('s1', { agentId: 'lyra' })
       expect(r2.accepted).toBe(true)
 
       const retryCalls = fetchCalls.filter(
@@ -1349,7 +1349,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(retryCalls[1]!.body).toEqual({
         action: 'retry_speaker',
         sessionId: 's1',
-        agentId: 'liora',
+        agentId: 'lyra',
       })
     } finally {
       await ctx.fiber.dispose().catch(() => {})
@@ -1445,17 +1445,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx1.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx1.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
       const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Native Resume Retry Room',
@@ -1559,17 +1559,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       const room = await ctx.apsisGroupChat.createGroupSession({
@@ -1658,26 +1658,26 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
       const p1 = ctx.apsisAgentProfile.createUserPersona({
         personaId: 'persona-turn1',
-        displayName: '团子一号',
+        displayName: '阿澈一号',
         bio: 'Turn 1 bio',
       })
       const p2 = ctx.apsisAgentProfile.createUserPersona({
         personaId: 'persona-turn2',
-        displayName: '团子二号',
+        displayName: '阿澈二号',
         bio: 'Turn 2 bio',
       })
 
@@ -1688,7 +1688,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         userPersonaId: p1.personaId,
       })
 
-      // Turn 1: original prompt + PNG attachment under Persona 1 (`团子一号`) -> boom fails!
+      // Turn 1: original prompt + PNG attachment under Persona 1 (`阿澈一号`) -> boom fails!
       const t1 = await ctx.apsisGroupChat.sendGroupMessage(
         room.sessionId,
         '@boom @ok ORIGINAL_TURN1_PROMPT_ALPHA',
@@ -1708,7 +1708,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         s => s.agentId === 'boom' && s.error,
       )!.messageId
 
-      // Switch persona to Persona 2 (`团子二号`), run subsequent Turn 2 + Turn 3 + neutral compaction!
+      // Switch persona to Persona 2 (`阿澈二号`), run subsequent Turn 2 + Turn 3 + neutral compaction!
       ctx.apsisGroupChat.updateGroupRoster(room.sessionId, { userPersonaId: p2.personaId })
       await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@ok LATER_TURN2_SECRET_NOISE')
       await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@ok LATER_TURN3_EXTRA_NOISE')
@@ -1741,22 +1741,22 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const retryReqStr = JSON.stringify(retryReq.messages)
       // Must retain original Turn 1 prompt, image attachment, and Turn 1 historical human persona
       expect(retryReqStr).toContain('ORIGINAL_TURN1_PROMPT_ALPHA')
-      expect(retryReqStr).toContain('团子一号')
+      expect(retryReqStr).toContain('阿澈一号')
       const hasImageBlock = retryReq.messages.some(m => m.content.some(b => b.type === 'image'))
       expect(hasImageBlock).toBe(true)
       // Must completely isolate Turn 2, Turn 3, and the subsequent compaction!
       expect(retryReqStr).not.toContain('LATER_TURN2_SECRET_NOISE')
       expect(retryReqStr).not.toContain('LATER_TURN3_EXTRA_NOISE')
       expect(retryReqStr).not.toContain('LATER_COMPACTION_SUMMARY_MARKER')
-      expect(retryReqStr).not.toContain('团子二号')
+      expect(retryReqStr).not.toContain('阿澈二号')
       // R2-P1-01: System prompt MUST also use Turn 1 historical identity and NEVER leak Persona 2's name or bio!
-      expect(retryReq.system).toContain('团子一号')
+      expect(retryReq.system).toContain('阿澈一号')
       expect(retryReq.system).toContain('Turn 1 bio')
-      expect(retryReq.system).not.toContain('团子二号')
+      expect(retryReq.system).not.toContain('阿澈二号')
       expect(retryReq.system).not.toContain('Turn 2 bio')
 
       // R2-P1-01 (no historical bio case): Room initially had NO explicit bio or persona, then switched
-      // to Persona 2 (`团子二号` + `Turn 2 bio`); retrying Turn 1 MUST NOT inject Persona 2's name or bio into system prompt!
+      // to Persona 2 (`阿澈二号` + `Turn 2 bio`); retrying Turn 1 MUST NOT inject Persona 2's name or bio into system prompt!
       failBoom = true
       const noBioRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'No Historical Bio Room',
@@ -1780,7 +1780,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
       expect(noBioRetry.spokenAgentIds).toEqual(['boom'])
       const noBioRetryReq = capturedRequests[reqCountBeforeNoBioRetry]!
-      expect(noBioRetryReq.system).not.toContain('团子二号')
+      expect(noBioRetryReq.system).not.toContain('阿澈二号')
       expect(noBioRetryReq.system).not.toContain('Turn 2 bio')
       expect(JSON.stringify(noBioRetryReq.messages)).toContain('NO_BIO_TURN1_PROMPT')
       expect(JSON.stringify(noBioRetryReq.messages)).not.toContain('AFTER_SWITCH_TURN2')
@@ -1810,7 +1810,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         turn: 2,
         messageId: String(brokenParentMsg.id),
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         relayHop: 1,
         retryOfMessageId: 'missing-original-msg-id',
         error: { code: 'ERR', message: 'boom' },
@@ -1846,7 +1846,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         turn: 3,
         messageId: String(cycA.id),
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         relayHop: 1,
         retryOfMessageId: String(cycB.id),
         error: { code: 'ERR', message: 'cycle a' },
@@ -1855,7 +1855,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         turn: 4,
         messageId: String(cycB.id),
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         relayHop: 1,
         retryOfMessageId: String(cycA.id),
         error: { code: 'ERR', message: 'cycle b' },
@@ -1889,7 +1889,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         turn: 1,
         messageId: String(orphanFailedMsg.id),
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         relayHop: 1,
         error: { code: 'ERR', message: 'boom' },
       })
@@ -1967,17 +1967,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       const room = await ctx.apsisGroupChat.createGroupSession({
@@ -2115,17 +2115,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx1.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx1.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       // 1) A-P2-01: Delete room while async `agent/created` is in flight -> waits for init to unwind BEFORE disposing scope
@@ -2322,17 +2322,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx1.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx1.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
       const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Native R2 Recovery Room',
@@ -2445,25 +2445,25 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx1 = await boot()
     try {
       ctx1.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'm' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx1.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'm' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
       const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Cold Delete Cycle Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       coldSid = room.sessionId
-      await ctx1.apsisGroupChat.sendGroupMessage(coldSid, '@liora seed')
+      await ctx1.apsisGroupChat.sendGroupMessage(coldSid, '@lyra seed')
     } finally {
       await ctx1.fiber.dispose()
     }
@@ -2553,7 +2553,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       const slowRoom = await ctx2.apsisGroupChat.createGroupSession({
         title: 'Slow Timeout Scope Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       await slowListenerEnteredP
 
@@ -2704,17 +2704,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       // 1) R2-P2-06: Zero `listMemoryItems` scans on `message_committed` when room has NO SSE subscribers!
@@ -2919,24 +2919,24 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       // Scenario 1: Same user persona initially has NO bio -> Turn 1 fails -> mutate SAME persona in-place
       // to add bio & rename -> retry MUST preserve original frozen identity (no mutated bio leak!).
       const mutablePersona = ctx.apsisAgentProfile.createUserPersona({
         personaId: 'persona-mutable',
-        displayName: '初见团子',
+        displayName: '初见阿澈',
         bio: '',
       })
       const room1 = await ctx.apsisGroupChat.createGroupSession({
@@ -2951,7 +2951,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         ctx.apsisGroupChat.sendGroupMessage(room1.sessionId, '@boom R3_MUTABLE_BIO_TURN1'),
       ).rejects.toThrow()
       const origReq1 = capturedRequests[reqIdxBeforeT1]!
-      expect(origReq1.system).toContain('初见团子')
+      expect(origReq1.system).toContain('初见阿澈')
       expect(origReq1.system).not.toContain('LATER_ADDED_SECRET_BIO')
 
       const failedId1 = Object.values(ctx.apsisGroupChat.getGroupSpeakers(room1.sessionId)).find(
@@ -2960,7 +2960,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       // Mutate the SAME user persona in-place after Turn 1 failed
       ctx.apsisAgentProfile.updateUserPersona(mutablePersona.personaId, {
-        displayName: '改名后团子',
+        displayName: '改名后阿澈',
         bio: 'LATER_ADDED_SECRET_BIO',
       })
 
@@ -2971,8 +2971,8 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
       expect(retry1.spokenAgentIds).toEqual(['boom'])
       const retryReq1 = capturedRequests[reqIdxBeforeRetry1]!
-      expect(retryReq1.system).toContain('初见团子')
-      expect(retryReq1.system).not.toContain('改名后团子')
+      expect(retryReq1.system).toContain('初见阿澈')
+      expect(retryReq1.system).not.toContain('改名后阿澈')
       expect(retryReq1.system).not.toContain('LATER_ADDED_SECRET_BIO')
 
       // Scenario 2: Request sent with `hideHumanIdentity: true` -> WHILE request is in flight, disable
@@ -2981,7 +2981,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       // keep the original request's frozen `hideHumanIdentity: true` state!
       const secretPersona = ctx.apsisAgentProfile.createUserPersona({
         personaId: 'persona-hidden',
-        displayName: '隐身团子',
+        displayName: '隐身阿澈',
         bio: 'HIDDEN_PERSONA_SECRET_BIO',
       })
       const room2 = await ctx.apsisGroupChat.createGroupSession({
@@ -3055,7 +3055,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       // strictly from `<= triggerSeq` room settings and NEVER read live `getUserPersona().bio`!
       const legacyPersona = ctx.apsisAgentProfile.createUserPersona({
         personaId: 'persona-legacy',
-        displayName: '旧版团子',
+        displayName: '旧版阿澈',
         bio: 'LEGACY_MUTATED_LIVE_BIO_SHOULD_NOT_LEAK',
       })
       const room3 = await ctx.apsisGroupChat.createGroupSession({
@@ -3073,7 +3073,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       session3.append('user/message', legacyUserMsg, { surfaceOp: 'append' })
       appendPluginRecord(session3, 'plugin:apsis-group-chat/human-speaker', {
         messageId: String(legacyUserMsg.id),
-        displayName: '旧版团子',
+        displayName: '旧版阿澈',
         personaId: legacyPersona.personaId,
         recordedAt: new Date().toISOString(),
       })
@@ -3094,7 +3094,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         turn: 1,
         messageId: String(legacyFailedMsg.id),
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         relayHop: 1,
         error: { code: 'OLD_ERR', message: 'legacy fail' },
       })
@@ -3106,7 +3106,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
       expect(legacyRetry.spokenAgentIds).toEqual(['boom'])
       const legacyRetryReq = capturedRequests[reqIdxBeforeLegacyRetry]!
-      expect(legacyRetryReq.system).toContain('旧版团子')
+      expect(legacyRetryReq.system).toContain('旧版阿澈')
       expect(legacyRetryReq.system).not.toContain('LEGACY_MUTATED_LIVE_BIO_SHOULD_NOT_LEAK')
       expect(legacyRetryReq.system).not.toContain('POST_TRIGGER_BIO_MUST_NOT_LEAK')
     } finally {
@@ -3147,32 +3147,32 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     await sleep(80)
     try {
       ctxSeed.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'slow-vision-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctxSeed.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'B',
-        primaryModel: { provider: 'mock', model: 'clair-m' },
-        initialPersonaContent: 'Clair',
+        primaryModel: { provider: 'mock', model: 'celia-m' },
+        initialPersonaContent: 'Celia',
       })
       const r1 = await ctxSeed.apsisGroupChat.createGroupSession({
         title: 'Cold Vision Probe Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       coldVisionSid = r1.sessionId
-      await ctxSeed.apsisGroupChat.sendGroupMessage(coldVisionSid, '@liora seed 1')
+      await ctxSeed.apsisGroupChat.sendGroupMessage(coldVisionSid, '@lyra seed 1')
 
       const r2 = await ctxSeed.apsisGroupChat.createGroupSession({
         title: 'Cold Slow Announce Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       coldAnnounceSid = r2.sessionId
-      await ctxSeed.apsisGroupChat.sendGroupMessage(coldAnnounceSid, '@liora seed 2')
+      await ctxSeed.apsisGroupChat.sendGroupMessage(coldAnnounceSid, '@lyra seed 2')
     } finally {
       await ctxSeed.fiber.dispose()
     }
@@ -3349,22 +3349,22 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       try {
         ctxUnmount.apsisAgentProfile.createProfile({
-          agentId: 'liora',
-          displayName: '洛洛',
+          agentId: 'lyra',
+          displayName: '沐瑶',
           bio: 'A',
           primaryModel: { provider: 'mock', model: 'm1' },
-          initialPersonaContent: 'Liora',
+          initialPersonaContent: 'Lyra',
         })
         ctxUnmount.apsisAgentProfile.createProfile({
-          agentId: 'clair',
-          displayName: '澄澄',
+          agentId: 'celia',
+          displayName: '栖桐',
           bio: 'B',
           primaryModel: { provider: 'mock', model: 'm2' },
-          initialPersonaContent: 'Clair',
+          initialPersonaContent: 'Celia',
         })
         await ctxUnmount.apsisGroupChat.createGroupSession({
           title: `Unmount Scope Guard (${mode})`,
-          memberAgentIds: ['liora', 'clair'],
+          memberAgentIds: ['lyra', 'celia'],
         })
         await listenerEnteredP
 
@@ -3438,17 +3438,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-m' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-m' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       // 1) Legitimate targeted `retry_speaker({ agentId: 'boom' })` (no prior failed message for `boom`)
@@ -3538,7 +3538,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         turn: 2,
         messageId: String(corruptFailedMsg.id),
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         relayHop: 1,
         error: { code: 'CORRUPT_ERR', message: 'orphaned fail' },
       })
@@ -3619,17 +3619,17 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     try {
       ctx.apsisAgentProfile.createProfile({
         agentId: 'boom',
-        displayName: '洛洛',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'boom-1' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
         agentId: 'ok',
-        displayName: '澄澄',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'ok-1' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       const room = await ctx.apsisGroupChat.createGroupSession({
@@ -3849,25 +3849,25 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     await sleep(80)
     try {
       ctxSeed.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'A',
-        primaryModel: { provider: 'mock', model: 'liora-m' },
-        initialPersonaContent: 'Liora',
+        primaryModel: { provider: 'mock', model: 'lyra-m' },
+        initialPersonaContent: 'Lyra',
       })
       ctxSeed.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'B',
-        primaryModel: { provider: 'mock', model: 'clair-m' },
-        initialPersonaContent: 'Clair',
+        primaryModel: { provider: 'mock', model: 'celia-m' },
+        initialPersonaContent: 'Celia',
       })
       const r = await ctxSeed.apsisGroupChat.createGroupSession({
         title: 'R4 Retiring Guard Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       coldSid = r.sessionId
-      await ctxSeed.apsisGroupChat.sendGroupMessage(coldSid, '@liora initial seed')
+      await ctxSeed.apsisGroupChat.sendGroupMessage(coldSid, '@lyra initial seed')
     } finally {
       await ctxSeed.fiber.dispose()
     }
@@ -3925,30 +3925,30 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         statusCode: 409,
       })
       await expect(
-        ctx2.apsisGroupChat.sendGroupMessage(coldSid, '@liora blocked while retiring'),
+        ctx2.apsisGroupChat.sendGroupMessage(coldSid, '@lyra blocked while retiring'),
       ).rejects.toMatchObject({
         code: 'APSIS_GROUP_BUSY',
         statusCode: 409,
       })
       expect(() =>
-        ctx2.apsisGroupChat.enqueueGroupMessage(coldSid, '@liora blocked sync enqueue'),
+        ctx2.apsisGroupChat.enqueueGroupMessage(coldSid, '@lyra blocked sync enqueue'),
       ).toThrow(/finishing shutdown|retiring/i)
       await expect(
         ctx2.apsisGroupChat.enqueueGroupMessageAsync(coldSid, {
-          text: '@liora blocked async enqueue',
+          text: '@lyra blocked async enqueue',
         }),
       ).rejects.toMatchObject({
         code: 'APSIS_GROUP_BUSY',
         statusCode: 409,
       })
       await expect(
-        ctx2.apsisGroupChat.retryGroupSpeaker(coldSid, { agentId: 'liora' }),
+        ctx2.apsisGroupChat.retryGroupSpeaker(coldSid, { agentId: 'lyra' }),
       ).rejects.toMatchObject({
         code: 'APSIS_GROUP_BUSY',
         statusCode: 409,
       })
       await expect(
-        ctx2.apsisGroupChat.enqueueRetryGroupSpeaker(coldSid, { agentId: 'liora' }),
+        ctx2.apsisGroupChat.enqueueRetryGroupSpeaker(coldSid, { agentId: 'lyra' }),
       ).rejects.toMatchObject({
         code: 'APSIS_GROUP_BUSY',
         statusCode: 409,
@@ -3960,7 +3960,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(() =>
         retiringAgent.followup(
           createUserMessage({
-            content: [{ type: 'text', text: '@liora direct retiring followup' }],
+            content: [{ type: 'text', text: '@lyra direct retiring followup' }],
             source: { kind: 'user' },
           }),
         ),
@@ -3980,12 +3980,12 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       const postRecoverSend = await ctx2.apsisGroupChat.sendGroupMessage(
         coldSid,
-        '@liora post-teardown recovery message',
+        '@lyra post-teardown recovery message',
       )
-      expect(postRecoverSend.spokenAgentIds).toEqual(['liora'])
+      expect(postRecoverSend.spokenAgentIds).toEqual(['lyra'])
       const msgsAfter = await ctx2.apsisGroupChat.getGroupMessages(coldSid)
       expect(msgsAfter.messages.some(m => m.text.includes('post-teardown recovery message'))).toBe(true)
-      expect(msgsAfter.messages.some(m => m.text === 'R4 reply from liora-m')).toBe(true)
+      expect(msgsAfter.messages.some(m => m.text === 'R4 reply from lyra-m')).toBe(true)
     } finally {
       holdAnnounce = false
       releaseSlowAnnounce()
@@ -4028,23 +4028,23 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     try {
       ctxMem.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'A',
-        primaryModel: { provider: 'mock', model: 'liora-m' },
-        initialPersonaContent: 'Liora',
+        primaryModel: { provider: 'mock', model: 'lyra-m' },
+        initialPersonaContent: 'Lyra',
       })
       ctxMem.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'B',
-        primaryModel: { provider: 'mock', model: 'clair-m' },
-        initialPersonaContent: 'Clair',
+        primaryModel: { provider: 'mock', model: 'celia-m' },
+        initialPersonaContent: 'Celia',
       })
 
       const memRoom = await ctxMem.apsisGroupChat.createGroupSession({
         title: 'In-Memory Timed-Out Delete Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       await memAnnounceEnteredP
 
@@ -4208,24 +4208,24 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'A',
         primaryModel: { provider: 'mock', model: 'm1' },
-        initialPersonaContent: 'Liora',
+        initialPersonaContent: 'Lyra',
       })
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'B',
         primaryModel: { provider: 'mock', model: 'm2' },
-        initialPersonaContent: 'Clair',
+        initialPersonaContent: 'Celia',
       })
 
       // 1) Deleted in-memory room: holding onto old `Session` reference MUST NOT resurrect it or allow enqueue/send!
       const r1 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Stale Session Guard Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       const staleSession = ctx.sessions.get(r1.sessionId as SessionId)!
       expect(staleSession).toBeDefined()
@@ -4235,13 +4235,13 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(ctx.apsisGroupChat.isGroupSession(staleSession)).toBe(false)
       expect(ctx.apsisGroupChat.getGroup(staleSession)).toBeUndefined()
       expect(() =>
-        ctx.apsisGroupChat.enqueueGroupMessage(staleSession, '@liora stale sync enqueue'),
+        ctx.apsisGroupChat.enqueueGroupMessage(staleSession, '@lyra stale sync enqueue'),
       ).toThrow(/not found/i)
       await expect(
-        ctx.apsisGroupChat.sendGroupMessage(staleSession, '@liora stale send'),
+        ctx.apsisGroupChat.sendGroupMessage(staleSession, '@lyra stale send'),
       ).rejects.toMatchObject({ code: 'APSIS_GROUP_NOT_FOUND', statusCode: 404 })
       await expect(
-        ctx.apsisGroupChat.enqueueGroupMessageAsync(staleSession, { text: '@liora stale async' }),
+        ctx.apsisGroupChat.enqueueGroupMessageAsync(staleSession, { text: '@lyra stale async' }),
       ).rejects.toMatchObject({ code: 'APSIS_GROUP_NOT_FOUND', statusCode: 404 })
       // Must NOT have resurrected the deleted room in `groupsBySessionId`!
       expect(ctx.apsisGroupChat.getGroup(r1.sessionId)).toBeUndefined()
@@ -4252,7 +4252,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       holdSlowRoom = true
       const r2 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Retiring Sync Enqueue Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       const r2Session = ctx.sessions.get(r2.sessionId as SessionId)!
       await slowEnteredP
@@ -4262,10 +4262,10 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         statusCode: 409,
       })
       expect(() =>
-        ctx.apsisGroupChat.enqueueGroupMessage(r2Session, '@liora stale retiring enqueue'),
+        ctx.apsisGroupChat.enqueueGroupMessage(r2Session, '@lyra stale retiring enqueue'),
       ).toThrow(/finishing shutdown|retiring/i)
       await expect(
-        ctx.apsisGroupChat.sendGroupMessage(r2Session, '@liora stale retiring send'),
+        ctx.apsisGroupChat.sendGroupMessage(r2Session, '@lyra stale retiring send'),
       ).rejects.toMatchObject({ code: 'APSIS_GROUP_BUSY', statusCode: 409 })
 
       holdSlowRoom = false
@@ -4279,11 +4279,11 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       // 3) Synchronous `enqueueGroupMessage` on disposed service MUST throw 503 APSIS_GROUP_DISPOSED!
       const r3 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Disposed Sync Enqueue Room',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
       })
       const svcRef = ctx.apsisGroupChat
       await groupFiber.dispose()
-      expect(() => svcRef.enqueueGroupMessage(r3.sessionId, '@liora after dispose')).toThrow(
+      expect(() => svcRef.enqueueGroupMessage(r3.sessionId, '@lyra after dispose')).toThrow(
         /disposed/i,
       )
     } finally {
@@ -4398,7 +4398,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         list.push(options.system ?? '')
         capturedSystemByModel.set(options.model, list)
         // Deliberately include @mentions of every other member in AI output to verify AI @ NEVER triggers peers!
-        const text = `Reply from ${options.model} quoting @dafeiyu @jiqimiao @daxiaojie @fangyulong @all`
+        const text = `Reply from ${options.model} quoting @bluefin @jiqimiao @daxiaojie @fangyulong @all`
         yield { type: 'text-delta', text }
         yield { type: 'finish', reason: { kind: 'stop' } }
       }
@@ -4407,7 +4407,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     try {
       for (const [id, name] of [
-        ['dafeiyu', '大肥鱼'],
+        ['bluefin', '小蓝鲸'],
         ['jiqimiao', '极其喵'],
         ['daxiaojie', '大小姐'],
         ['fangyulong', '防御龙'],
@@ -4428,15 +4428,15 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'AI娘测试局',
         topic: longScenario,
-        memberAgentIds: ['dafeiyu', 'jiqimiao', 'daxiaojie', 'fangyulong'],
+        memberAgentIds: ['bluefin', 'jiqimiao', 'daxiaojie', 'fangyulong'],
         routingMode: 'round_robin',
         maxRelayHops: 1,
       })
 
       const t1 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '大家好，自我介绍一下吧')
-      expect(t1.spokenAgentIds).toEqual(['dafeiyu', 'jiqimiao', 'daxiaojie', 'fangyulong'])
+      expect(t1.spokenAgentIds).toEqual(['bluefin', 'jiqimiao', 'daxiaojie', 'fangyulong'])
       // Every speaker received the full unlimited scenario setting in their system prompt!
-      for (const id of ['dafeiyu', 'jiqimiao', 'daxiaojie', 'fangyulong']) {
+      for (const id of ['bluefin', 'jiqimiao', 'daxiaojie', 'fangyulong']) {
         const sys = capturedSystemByModel.get(`${id}-m`)?.[0] ?? ''
         expect(sys).toContain('<room-scenario>')
         expect(sys).toContain(longScenario)
@@ -4444,21 +4444,21 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       // Reorder members -> 全员回复 follows the updated order!
       ctx.apsisGroupChat.updateGroupRoster(room.sessionId, {
-        memberAgentIds: ['fangyulong', 'daxiaojie', 'jiqimiao', 'dafeiyu'],
+        memberAgentIds: ['fangyulong', 'daxiaojie', 'jiqimiao', 'bluefin'],
       })
       const t2 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '换个顺序再说一句')
-      expect(t2.spokenAgentIds).toEqual(['fangyulong', 'daxiaojie', 'jiqimiao', 'dafeiyu'])
+      expect(t2.spokenAgentIds).toEqual(['fangyulong', 'daxiaojie', 'jiqimiao', 'bluefin'])
 
       // Explicit @mention inside 全员回复 overrides to ONLY the mentioned member (and AI @quotes do NOT wake others!)
-      const t3 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@dafeiyu 只听你说一句')
-      expect(t3.spokenAgentIds).toEqual(['dafeiyu'])
+      const t3 = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@bluefin 只听你说一句')
+      expect(t3.spokenAgentIds).toEqual(['bluefin'])
 
       // Switch to 指定发言 (mention_only): @all wakes all 4 despite legacy maxRelayHops=1, single @ wakes 1, bare text wakes 0
       ctx.apsisGroupChat.updateGroupRoster(room.sessionId, { routingMode: 'mention_only' })
       const t4Silent = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '没人被点名')
       expect(t4Silent.spokenAgentIds).toEqual([])
       const t5All = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@全体 报数')
-      expect(t5All.spokenAgentIds).toEqual(['fangyulong', 'daxiaojie', 'jiqimiao', 'dafeiyu'])
+      expect(t5All.spokenAgentIds).toEqual(['fangyulong', 'daxiaojie', 'jiqimiao', 'bluefin'])
       const t6One = await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@极其喵 单独回答')
       expect(t6One.spokenAgentIds).toEqual(['jiqimiao'])
 
@@ -4481,7 +4481,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(judgeInputs[0]!.prompt).toContain('你们5位当中有一位是人类假扮的')
       // Under hideHumanIdentity=true, recent conversation passed to judge MUST NOT leak `(@agentId)` tags!
       const recentSection = judgeInputs[0]!.prompt.split('### Recent Conversation')[1] ?? ''
-      expect(recentSection).not.toContain('(@dafeiyu)')
+      expect(recentSection).not.toContain('(@bluefin)')
       expect(recentSection).not.toContain('(@jiqimiao)')
       expect(recentSection).not.toContain('[Assistant]')
       // And hidden-identity stage instructions allow scenario-driven deduction
@@ -4504,8 +4504,8 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
     await sleep(60)
 
-    let failClairOnce = true
-    const clairSystems: string[] = []
+    let failCeliaOnce = true
+    const celiaSystems: string[] = []
     class ContextAwareAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
         const cw = model === 'small-64k' ? 64_000 : 128_000
@@ -4518,9 +4518,9 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       }
       override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
         if (options.model === 'small-64k') {
-          clairSystems.push(options.system ?? '')
-          if (failClairOnce) {
-            failClairOnce = false
+          celiaSystems.push(options.system ?? '')
+          if (failCeliaOnce) {
+            failCeliaOnce = false
             throw LlmError.fromFailure({
               code: 'UPSTREAM_503',
               message: 'temporary blip',
@@ -4536,24 +4536,24 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'Designer',
         primaryModel: { provider: 'mock', model: 'big-128k' },
-        initialPersonaContent: 'You are Liora.',
+        initialPersonaContent: 'You are Lyra.',
       })
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'Reviewer',
         primaryModel: { provider: 'mock', model: 'small-64k' },
-        initialPersonaContent: 'You are Clair.',
+        initialPersonaContent: 'You are Celia.',
       })
 
       const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Context Vial Room',
         topic: '初始情景设定 V1：请务必记住暗号星回一号',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         routingMode: 'mention_only',
       })
 
@@ -4569,10 +4569,10 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(usage0.systemTokens).toBeGreaterThan(200)
       expect(usage0.canCompact).toBe(false)
 
-      // Trigger a failed reply from Clair under Topic V1, then edit topic to V2 and retry Clair
-      await expect(ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@clair 测试失败重放')).rejects.toThrow()
+      // Trigger a failed reply from Celia under Topic V1, then edit topic to V2 and retry Celia
+      await expect(ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@celia 测试失败重放')).rejects.toThrow()
       const failedEntry = Object.values(ctx.apsisGroupChat.getGroup(room.sessionId)!.speakerByMessageId).find(
-        s => s.agentId === 'clair' && s.error,
+        s => s.agentId === 'celia' && s.error,
       )
       expect(failedEntry).toBeDefined()
       expect(failedEntry!.error!.code).toBe('UPSTREAM_503')
@@ -4582,15 +4582,15 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         topic: '后续新情景 V2：不应混入旧失败重放',
       })
       await ctx.apsisGroupChat.retryGroupSpeaker(room.sessionId, { messageId: failedEntry!.messageId })
-      expect(clairSystems).toHaveLength(2)
-      expect(clairSystems[1]).toContain('初始情景设定 V1：请务必记住暗号星回一号')
-      expect(clairSystems[1]).not.toContain('后续新情景 V2')
+      expect(celiaSystems).toHaveLength(2)
+      expect(celiaSystems[1]).toContain('初始情景设定 V1：请务必记住暗号星回一号')
+      expect(celiaSystems[1]).not.toContain('后续新情景 V2')
 
       // Send several turns so surfaceMessageCount > 5 and canCompact flips true, then compact
       for (let i = 0; i < 4; i += 1) {
         await ctx.apsisGroupChat.sendGroupMessage(
           room.sessionId,
-          `@liora 第 ${String(i + 1)} 轮长消息内容：${'重复文本填充上下文水位。'.repeat(12)}`,
+          `@lyra 第 ${String(i + 1)} 轮长消息内容：${'重复文本填充上下文水位。'.repeat(12)}`,
         )
       }
       const usageBeforeCompact = ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!

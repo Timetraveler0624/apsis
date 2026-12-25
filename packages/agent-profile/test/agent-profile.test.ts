@@ -208,79 +208,57 @@ describe('Step 3A · AgentProfileStore, Path Guards & External .md Offline Cache
         displayName: 'ForbiddenMem',
         personaSource: {
           kind: 'external',
-          filePath: join(dshHome, 'memory', 'agents', 'liora', 'CORE.md'),
+          filePath: join(dshHome, 'memory', 'agents', 'lyra', 'CORE.md'),
         },
       }),
     ).toThrow(/\$DSH_HOME\/memory/i)
 
     // 3. Create profile linked to external AGENTS.md and verify offline cache fallback
-    const lioraMdPath = join(extDir, 'AGENTS.md')
-    writeFileSync(lioraMdPath, '# Liora Persona\nWarm light after rain. Literal {{template}} test.', 'utf8')
+    const lyraMdPath = join(extDir, 'AGENTS.md')
+    writeFileSync(lyraMdPath, '# Lyra Persona\nWarm light after rain. Literal {{template}} test.', 'utf8')
 
     const created = store.createProfile({
-      agentId: 'liora',
-      displayName: '洛洛',
+      agentId: 'lyra',
+      displayName: '沐瑶',
       defaultMode: 'chat',
-      personaSource: { kind: 'external', filePath: lioraMdPath },
+      personaSource: { kind: 'external', filePath: lyraMdPath },
       primaryModel: { provider: 'gemini', model: 'gemini-2.5-pro' },
     })
-    expect(created.agentId).toBe('liora')
+    expect(created.agentId).toBe('lyra')
     expect(created.defaultMode).toBe('chat')
 
     // Immutable agentId check on update
     expect(() =>
-      store.updateProfile('liora', {
-        displayName: 'Liora Renamed',
+      store.updateProfile('lyra', {
+        displayName: 'Lyra Renamed',
         ...({ agentId: 'other-slug' } as Record<string, unknown>),
       }),
     ).toThrow(/immutable/i)
 
-    const updated = store.updateProfile('liora', { displayName: '洛洛 (Liora)' })
-    expect(updated.agentId).toBe('liora')
-    expect(updated.displayName).toBe('洛洛 (Liora)')
+    const updated = store.updateProfile('lyra', { displayName: '沐瑶 (Lyra)' })
+    expect(updated.agentId).toBe('lyra')
+    expect(updated.displayName).toBe('沐瑶 (Lyra)')
 
-    const firstRead = store.readPersonaPrompt('liora')
+    const firstRead = store.readPersonaPrompt('lyra')
     expect(firstRead.status.state).toBe('ready')
     expect(firstRead.content).toContain('Warm light after rain')
 
     // Simulate external drive disconnected / file temporarily missing -> non-blocking cached fallback!
-    rmSync(lioraMdPath, { force: true })
-    const offlineRead = store.readPersonaPrompt('liora')
+    rmSync(lyraMdPath, { force: true })
+    const offlineRead = store.readPersonaPrompt('lyra')
     expect(offlineRead.status.state).toBe('cached_fallback')
     expect(offlineRead.content).toContain('Warm light after rain')
     expect(offlineRead.status.warning).toContain('temporarily unreachable')
 
     // Restore external file with updated text -> recovers to `ready` and updates cache!
-    writeFileSync(lioraMdPath, '# Liora Persona v2\nUpdated external persona.', 'utf8')
-    const recoveredRead = store.readPersonaPrompt('liora')
+    writeFileSync(lyraMdPath, '# Lyra Persona v2\nUpdated external persona.', 'utf8')
+    const recoveredRead = store.readPersonaPrompt('lyra')
     expect(recoveredRead.status.state).toBe('ready')
-    expect(recoveredRead.content).toContain('Liora Persona v2')
+    expect(recoveredRead.content).toContain('Lyra Persona v2')
     expect(recoveredRead.status.warning).toBeUndefined()
   })
 
-  it('snapshots and rolls back custom bundles cleanly & ships valid bundled apsis-doc skill', () => {
-    const root = makeTempDir('apsis-custom-bundle-')
-    const store = new AgentProfileStore({ dshHomeDir: join(root, 'dsh') })
-
-    // Backup before creating a brand-new custom bundle -> rollback removes it
-    const preCreateSnap = store.createCustomBundleBackup('custom-lit-review', 'Before initial creation')
-    expect(preCreateSnap.existedBefore).toBe(false)
-
-    const bundleDir = join(store.customBundlesRootDir, 'custom-lit-review')
-    mkdirSync(bundleDir, { recursive: true })
-    writeFileSync(join(bundleDir, 'cordis.patch.yml'), '# v1 custom preset\n', 'utf8')
-
-    // Backup existing v1 -> mutate to v2 -> rollback restores v1
-    const v1Snap = store.createCustomBundleBackup('custom-lit-review', 'Snapshot v1')
-    expect(v1Snap.existedBefore).toBe(true)
-    writeFileSync(join(bundleDir, 'cordis.patch.yml'), '# broken v2 edit\n', 'utf8')
-
-    store.rollbackCustomBundleBackup(v1Snap.backupId)
-    expect(readFileSync(join(bundleDir, 'cordis.patch.yml'), 'utf8')).toBe('# v1 custom preset\n')
-
-    store.rollbackCustomBundleBackup(preCreateSnap.backupId)
-    expect(existsSync(bundleDir)).toBe(false)
-
+  it('ships valid bundled apsis-doc skill and up-to-date references', () => {
     // Verify bundled `apsis-doc` SKILL.md and references exist and parse cleanly
     const skillDir = fileURLToPath(new URL('../skills/apsis-doc', import.meta.url))
     const skillRaw = readFileSync(join(skillDir, 'SKILL.md'), 'utf8')
@@ -289,6 +267,10 @@ describe('Step 3A · AgentProfileStore, Path Guards & External .md Offline Cache
     expect(parsed?.name).toBe('apsis-doc')
     expect(existsSync(join(skillDir, 'references', 'architecture-and-services.md'))).toBe(true)
     expect(existsSync(join(skillDir, 'references', 'custom-presets-and-bundles.md'))).toBe(true)
+    // D2-03 / D02 / D03 / D05 / D2-08: Verify obsolete backup instructions and old cordis_inspect_* names are cleaned
+    expect(skillRaw).not.toContain('backup_custom_bundle')
+    expect(skillRaw).not.toContain('cordis_inspect_list')
+    expect(skillRaw).toContain('cordis_inspect')
   })
 })
 
@@ -297,7 +279,7 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     const root = makeTempDir('apsis-prompt-test-')
     const dshHome = join(root, 'dsh')
     const extMd = join(root, 'AGENTS.md')
-    writeFileSync(extMd, '我是澄澄 (Clair)。保留字面模板 {{unknown_var}} 不报错。', 'utf8')
+    writeFileSync(extMd, '我是栖桐 (Celia)。保留字面模板 {{unknown_var}} 不报错。', 'utf8')
 
     const ctx = new Context()
     await mountSystemPromptDeps(ctx)
@@ -313,8 +295,8 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     ctx.systemPrompt.variable('model', () => 'claude-opus-4-6')
 
     ctx.apsisAgentProfile.createProfile({
-      agentId: 'clair',
-      displayName: '澄澄',
+      agentId: 'celia',
+      displayName: '栖桐',
       defaultMode: 'chat',
       personaSource: { kind: 'external', filePath: extMd },
     })
@@ -357,44 +339,44 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
       list: () => [...sessionsMap.values()],
     } as never)
 
-    await ctx.apsisAgentProfile.bindSessionToAgent(fgChat.session, 'clair', { preservePreset: true })
-    await ctx.apsisAgentProfile.bindSessionToAgent(fgCreator.session, 'clair', {
+    await ctx.apsisAgentProfile.bindSessionToAgent(fgChat.session, 'celia', { preservePreset: true })
+    await ctx.apsisAgentProfile.bindSessionToAgent(fgCreator.session, 'celia', {
       preservePreset: true,
     })
 
     // 1. Foreground chat session: custom persona rendered literally (`{{unknown_var}}` intact!), generic boilerplate stripped!
     const chatAssembly = await ctx.systemPrompt.assemble({ agent: fgChat.agent } as never)
     const chatRendered = renderPrompt(chatAssembly)
-    expect(chatRendered).toContain('我是澄澄 (Clair)。保留字面模板 {{unknown_var}} 不报错。')
+    expect(chatRendered).toContain('我是栖桐 (Celia)。保留字面模板 {{unknown_var}} 不报错。')
     expect(chatRendered).not.toContain('You are a helpful AI assistant')
 
     // 2. Creator mode session: custom persona kept AND Creator capability guidance preserved!
     const creatorAssembly = await ctx.systemPrompt.assemble({ agent: fgCreator.agent } as never)
     const creatorRendered = renderPrompt(creatorAssembly)
-    expect(creatorRendered).toContain('我是澄澄 (Clair)')
+    expect(creatorRendered).toContain('我是栖桐 (Celia)')
     expect(creatorRendered).toContain('Apsis Creator Mode')
 
     // 3. Subagent (`origin: 'subagent'`): `skipSubagents: true` -> custom persona strictly excluded!
     const subAssembly = await ctx.systemPrompt.assemble({ agent: subagent.agent } as never)
     const subRendered = renderPrompt(subAssembly)
-    expect(subRendered).not.toContain('我是澄澄 (Clair)')
+    expect(subRendered).not.toContain('我是栖桐 (Celia)')
     expect(subRendered).toContain('You are a helpful AI assistant')
 
     // 4. Shared Group session: host prompt omits individual persona so Step 3C projects per speaker!
     const groupAssembly = await ctx.systemPrompt.assemble({ agent: groupSession.agent } as never)
-    expect(renderPrompt(groupAssembly)).not.toContain('我是澄澄 (Clair)')
+    expect(renderPrompt(groupAssembly)).not.toContain('我是栖桐 (Celia)')
 
     // 5. KV-Cache Freeze: once Turn 1 starts on `fgChat`, editing `AGENTS.md` on disk leaves `fgChat` frozen
     // while a newly created blank session sees v2 immediately!
     fgChat.startTurn()
     await ctx.systemPrompt.assemble({ agent: fgChat.agent } as never)
-    writeFileSync(extMd, '我是澄澄 v2（新窗口才生效，已开聊窗口保缓存）。', 'utf8')
-    ctx.apsisAgentProfile.notifyPersonaMutated('clair')
+    writeFileSync(extMd, '我是栖桐 v2（新窗口才生效，已开聊窗口保缓存）。', 'utf8')
+    ctx.apsisAgentProfile.notifyPersonaMutated('celia')
 
     const chatAfterEdit = renderPrompt(
       await ctx.systemPrompt.assemble({ agent: fgChat.agent } as never),
     )
-    expect(chatAfterEdit).toContain('我是澄澄 (Clair)。保留字面模板 {{unknown_var}} 不报错。')
+    expect(chatAfterEdit).toContain('我是栖桐 (Celia)。保留字面模板 {{unknown_var}} 不报错。')
 
     const freshSession = createMockSessionAndAgent({
       id: 'sess-fresh',
@@ -402,13 +384,13 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
       presetId: 'apsis-chat',
     })
     sessionsMap.set('sess-fresh', freshSession.session)
-    await ctx.apsisAgentProfile.bindSessionToAgent(freshSession.session, 'clair', {
+    await ctx.apsisAgentProfile.bindSessionToAgent(freshSession.session, 'celia', {
       preservePreset: true,
     })
     const freshRendered = renderPrompt(
       await ctx.systemPrompt.assemble({ agent: freshSession.agent } as never),
     )
-    expect(freshRendered).toContain('我是澄澄 v2')
+    expect(freshRendered).toContain('我是栖桐 v2')
 
     await ctx.fiber.dispose()
   })
@@ -555,7 +537,7 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
   it('supports /agent & /mode commands, locks blank-session switches after Turn 1, and spawns linked apsis-task session via handoffToTaskSession', async () => {
     const root = makeTempDir('apsis-handoff-')
     const dshHome = join(root, 'dsh')
-    const defaultWs = join(root, 'liora-workspace')
+    const defaultWs = join(root, 'lyra-workspace')
 
     const ctx = new Context()
     const registeredCommands = new Map<string, CommandDefinition>()
@@ -599,8 +581,8 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     await new Promise(r => setTimeout(r, 30))
 
     ctx.apsisAgentProfile.createProfile({
-      agentId: 'liora',
-      displayName: '洛洛',
+      agentId: 'lyra',
+      displayName: '沐瑶',
       defaultMode: 'chat',
       defaultWorkspace: defaultWs,
       primaryModel: { provider: 'gemini', model: 'gemini-2.5-pro' },
@@ -618,10 +600,10 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     expect(agentCmd).toBeDefined()
     expect(modeCmd).toBeDefined()
 
-    // 1. Before Turn 1: `/agent use liora` binds session, selects primaryModel, and switches preset to `apsis-chat`!
+    // 1. Before Turn 1: `/agent use lyra` binds session, selects primaryModel, and switches preset to `apsis-chat`!
     const useRes = await agentCmd.handler({
       agent: chatBundle.agent,
-      rawInput: 'use liora',
+      rawInput: 'use lyra',
       attachments: [],
     } as never)
     expect(useRes).toMatchObject({ kind: 'success' })
@@ -667,7 +649,7 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     const taskBundle = liveBundles.get(taskSid)!
     expect(taskBundle.presetId).toBe('apsis-task')
     expect((taskBundle.session.header as { cwd?: string }).cwd).toBe(defaultWs)
-    expect(ctx.apsisAgentProfile.resolveAgentIdForSession(taskBundle.session)).toBe('liora')
+    expect(ctx.apsisAgentProfile.resolveAgentIdForSession(taskBundle.session)).toBe('lyra')
 
     // Verify durable `plugin:apsis-agent-profile/task-handoff` (`ignorable: true`) record in session log
     const handoffEvents = taskBundle.events.filter(
@@ -727,8 +709,8 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
   it('wires primaryModel + external .md growth cards into @apsis-ai/memory and serves authenticated /api/apsis/agents/* + SSE topic', async () => {
     const root = makeTempDir('apsis-mem-http-')
     const dshHome = join(root, 'dsh')
-    const extPersonaFile = join(root, 'Liora_AGENTS.md')
-    writeFileSync(extPersonaFile, '# 洛洛\n初始外部人设正文。\n', 'utf8')
+    const extPersonaFile = join(root, 'Lyra_AGENTS.md')
+    writeFileSync(extPersonaFile, '# 沐瑶\n初始外部人设正文。\n', 'utf8')
 
     // Lightweight real HTTP loopback test server implementing DSH `WebServer.register`
     const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
@@ -798,7 +780,7 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       })
       expect(wrongType.status).toBe(415)
 
-      // 2. Create `liora` profile via HTTP `POST /api/apsis/agents/actions`
+      // 2. Create `lyra` profile via HTTP `POST /api/apsis/agents/actions`
       const createResp = await fetch(`${baseUrl}/api/apsis/agents/actions`, {
         method: 'POST',
         headers: {
@@ -808,8 +790,8 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
         body: JSON.stringify({
           action: 'create_profile',
           input: {
-            agentId: 'liora',
-            displayName: '洛洛',
+            agentId: 'lyra',
+            displayName: '沐瑶',
             defaultMode: 'chat',
             personaSource: { kind: 'external', filePath: extPersonaFile },
             primaryModel: { provider: 'gemini', model: 'gemini-3-pro' },
@@ -818,7 +800,7 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       })
       expect(createResp.status).toBe(200)
 
-      // 3. Verify multiplexed `/api/apsis/snapshot?topic=agents` exposes `liora`
+      // 3. Verify multiplexed `/api/apsis/snapshot?topic=agents` exposes `lyra`
       const muxSnapResp = await fetch(`${baseUrl}/api/apsis/snapshot?topic=agents`, {
         headers: { 'x-apsis-token': 'ok-token' },
       })
@@ -826,19 +808,19 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       const muxJson = (await muxSnapResp.json()) as {
         data: { profiles: { agentId: string; displayName: string }[] }
       }
-      expect(muxJson.data.profiles.some(p => p.agentId === 'liora' && p.displayName === '洛洛')).toBe(
+      expect(muxJson.data.profiles.some(p => p.agentId === 'lyra' && p.displayName === '沐瑶')).toBe(
         true,
       )
 
-      // 4. Verify `@apsis-ai/memory` `runDreaming` picks up BOTH `liora`'s external persona AND `primaryModel`
+      // 4. Verify `@apsis-ai/memory` `runDreaming` picks up BOTH `lyra`'s external persona AND `primaryModel`
       //    and emits an `agent_to_user` growth proposal targeting `SOUL.md`!
       let capturedRoute: { provider: string; model: string } | undefined
       let capturedSystem = ''
       await ctx.apsisMemory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
-            sessionId: 's_liora_ext_growth',
+            sessionId: 's_lyra_ext_growth',
             currentSeq: 2,
             turns: [
               {
@@ -883,13 +865,13 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       expect(capturedRoute).toEqual({ provider: 'gemini', model: 'gemini-3-pro' })
       expect(capturedSystem).toContain('初始外部人设正文')
 
-      const proposals = ctx.apsisMemory.listGrowthProposals('liora')
+      const proposals = ctx.apsisMemory.listGrowthProposals('lyra')
       const draft = proposals.find(p => p.title === '补充画云小习惯')
       expect(draft).toBeDefined()
 
       // 5. User accepting an `agent_to_user` proposal targeting `SOUL.md` applies directly to linked `extPersonaFile` with rollback backup!
       const appliedRes = await ctx.apsisMemory.reviewGrowthProposal(draft!.id, {
-        agentId: 'liora',
+        agentId: 'lyra',
         actor: 'user',
         decision: 'accept',
         targetRelPath: 'SOUL.md',
@@ -898,9 +880,9 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       expect(appliedRes.backupVersion).toBeDefined()
       expect(readFileSync(extPersonaFile, 'utf8')).toContain('画雨后微光时会反复打磨边缘')
 
-      // Rollback restores exact original external `Liora_AGENTS.md`!
-      await ctx.apsisMemory.rollbackPersonaVersion(appliedRes.backupVersion!.versionId, 'liora')
-      expect(readFileSync(extPersonaFile, 'utf8')).toBe('# 洛洛\n初始外部人设正文。\n')
+      // Rollback restores exact original external `Lyra_AGENTS.md`!
+      await ctx.apsisMemory.rollbackPersonaVersion(appliedRes.backupVersion!.versionId, 'lyra')
+      expect(readFileSync(extPersonaFile, 'utf8')).toBe('# 沐瑶\n初始外部人设正文。\n')
 
       // 6. M5: Auto-generated agentId when omitted/blank (Chinese & ASCII collision handling)
       const autoCnResp = await fetch(`${baseUrl}/api/apsis/agents/actions`, {

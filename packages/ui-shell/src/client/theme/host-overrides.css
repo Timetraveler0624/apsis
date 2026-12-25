@@ -1238,39 +1238,11 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
 }
 
-/* 26. Wide-screen rightbar fit-content floating card (`[data-apsis-rightbar-card-wrap='floating-card']`):
- *     restores `[data-sidebar-right-panel]` into normal document flow and lets docked inner layout wrappers shrink-wrap
- *     naturally up to `--apsis-wing-float-max-h` with `min-height: 0` while keeping `[data-dockkit-float]` viewport-fixed
- *     (`ui-sidebar-right/src/client/shell/SidebarRight.module.css:31-48, 166-198`,
- *     `ui-dockkit/src/components/dockkit.module.css:127-168, 211-218, 610-620`, `TabLayout.tsx:82-109`). */
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] {
-  position: relative;
-  top: auto;
-  right: auto;
-  bottom: auto;
-  width: 100% !important;
-  height: auto;
-  max-height: var(--apsis-wing-float-max-h);
-  min-height: 0;
-}
-
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] > div,
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] [data-dockkit-surface],
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] div:has(> [data-dockkit-host='dock']),
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-host='dock'],
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) {
-  height: auto;
-  max-height: var(--apsis-wing-float-max-h);
-  min-height: 0;
-}
-
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body],
-[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body] > [data-sidebar-right-tab] {
-  display: flex;
-  flex-direction: column;
-  flex: 0 1 auto;
-  height: auto;
-  min-height: 0;
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-composer-overlay] [data-menu-material] {
+    --dsw-menu-surface-fill: var(--apsis-surface-2);
+    --dsw-specific-menu: var(--apsis-surface-2);
+  }
 }
 
 /* 27. Native DSH right-sidebar document preview glass polish: upgrades 0.5px hairlines to `--apsis-line-width`
@@ -1291,7 +1263,8 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 
 [data-apsis-root-shell] [data-textpreview-body],
 [data-apsis-root-shell] [data-textpreview-body]:has([data-pdf-preview]),
-[data-apsis-root-shell] [data-pdf-preview] {
+[data-apsis-root-shell] [data-pdf-preview],
+[data-apsis-root-shell] [data-html-preview] {
   background: transparent;
   color: var(--apsis-text);
 }
@@ -1878,13 +1851,6 @@ body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] > div::-
   background: var(--apsis-scrollbar-hover);
 }
 
-body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [data-subagent-section-header] h3,
-body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [data-subagent-section-header] h3,
-[data-apsis-root-shell] [data-subagent-panel] [data-subagent-section-header] h3 {
-  color: var(--apsis-text-strong);
-  font-weight: var(--apsis-weight-medium);
-}
-
 body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='treeitem'],
 body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='treeitem'],
 [data-apsis-root-shell] [data-subagent-panel] [role='treeitem'] {
@@ -2173,20 +2139,6 @@ body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane]
   color: var(--apsis-text-dim);
 }
 
-[data-apsis-root-shell] [data-apsis-approval-extra='true'] {
-  margin-top: var(--apsis-space-2);
-  padding: var(--apsis-space-2) var(--apsis-space-3);
-  border-radius: var(--apsis-radius-sm);
-  background: var(--apsis-fill-1);
-  border: var(--apsis-line-width) solid var(--apsis-line-1);
-  font-family: var(--apsis-font-mono);
-  font-size: var(--apsis-type-xs);
-  line-height: var(--apsis-leading-snug);
-  color: var(--apsis-text-dim);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 [data-apsis-root-shell] [data-composer-card] [data-slot='conversation.input.attachments'] > div > div {
   border-width: var(--apsis-line-width);
   border-color: var(--apsis-line-2);
@@ -2410,11 +2362,30 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip']:not([data-apsi
     padding-bottom: var(--apsis-space-2);
   }
 
-  [data-apsis-root-shell] [data-sidebar-chat] [data-slot='conversation.input.footer'] {
+  [data-apsis-root-shell] [data-sidebar-chat] [data-composer-card] > div:has(> div > button[aria-haspopup='listbox']) {
     flex-wrap: wrap;
     row-gap: var(--apsis-space-1);
     column-gap: var(--apsis-space-2);
   }
+}
+
+[data-apsis-root-shell] [data-schedule-reminder-entry] {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-muted);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-schedule-reminder-entry]:hover:not(:disabled),
+[data-apsis-root-shell] [data-schedule-reminder-entry][aria-expanded='true'] {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-schedule-reminder-entry]:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
 }
 
 /* Style only the read-only notice card inside subagent sidebar chat; leave full interactive `[data-composer-card]` cleanly single-framed. */

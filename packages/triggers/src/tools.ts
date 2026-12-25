@@ -1,18 +1,25 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type {
-  CreateTriggerRuleInput,
-  TriggerChannelId,
-  TriggerContextMode,
-  TriggerKind,
-  TriggerMemoryMode,
-  TriggerPolicy,
-  TriggerRuleView,
-  TriggerRunLogEntry,
-  TriggerSessionMode,
-  UpdateTriggerRuleInput,
+import {
+  TriggersError,
+  type CreateTriggerRuleInput,
+  type TriggerChannelId,
+  type TriggerContextMode,
+  type TriggerKind,
+  type TriggerMemoryMode,
+  type TriggerPolicy,
+  type TriggerRuleView,
+  type TriggerRunLogEntry,
+  type TriggerSessionMode,
+  type UpdateTriggerRuleInput,
 } from './types.js'
+
+export type PrivilegedTriggerMutationToolName =
+  | 'trigger_create'
+  | 'trigger_update'
+  | 'trigger_delete'
+  | 'trigger_write_probe'
 
 export interface TriggerRunNowToolOutcome {
   readonly queued: boolean
@@ -24,8 +31,10 @@ export interface TriggerToolsBackend {
   createRule(input: CreateTriggerRuleInput): { readonly rule: TriggerRuleView; readonly webhookToken?: string }
   updateRule(ruleId: string, patch: UpdateTriggerRuleInput): TriggerRuleView
   deleteRule(ruleId: string): boolean
-  authorizeProbeWrite(input: {
-    readonly ruleId: string
+  authorizeTriggerMutation(input: {
+    readonly toolName: PrivilegedTriggerMutationToolName
+    readonly ruleId?: string
+    readonly ruleName?: string
     readonly filename?: string
     readonly agent?: Agent
     readonly callId?: string
@@ -43,6 +52,7 @@ export interface TriggerToolsBackend {
       readonly callerSessionId?: string
       readonly summary?: string
       readonly payload?: unknown
+      readonly triggeredByTool?: boolean
     },
   ): Promise<TriggerRunNowToolOutcome>
   listRuns(ruleId?: string, limit?: number): readonly TriggerRunLogEntry[]
@@ -53,6 +63,20 @@ export interface TriggerToolsBackend {
     readonly summary?: string
     readonly reason?: string
   }): { readonly ok: boolean; readonly message: string; readonly appliedIntervalMs?: number }
+}
+
+function parseToolJsonObject<T>(raw: string, fieldName: string): T {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Malformed JSON'
+    throw new TriggersError('INVALID_TOOL_JSON', `Invalid JSON in "${fieldName}": ${detail}`, 400)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new TriggersError('INVALID_TOOL_JSON', `"${fieldName}" must be a JSON object.`, 400)
+  }
+  return parsed as T
 }
 
 const RULE_VIEW_OUTPUT_SCHEMA = {
@@ -291,6 +315,21 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
         probeRuntime: { type: 'string', enum: ['node', 'python'], description: 'Runtime for script_probe.' },
         watchPaths: { type: 'array', items: { type: 'string' }, description: 'Directories to watch (for file_watch).' },
         outputDirExclude: { type: 'array', items: { type: 'string' }, description: 'Directories excluded from file_watch.' },
+        presenceReturn: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'Presence return settings (for kind="presence_return").',
+          properties: {
+            minAwayMs: {
+              type: 'integer',
+              description: 'Minimum absence duration in ms before waking upon return.',
+            },
+            cooldownMs: {
+              type: 'integer',
+              description: 'Minimum cooldown interval in ms between presence_return wakes.',
+            },
+          },
+        },
         policyJson: {
           type: 'string',
           description: 'Optional JSON string of structured TriggerPolicy ({ mode, allowTools, denyTools, allowReadPaths, allowWritePaths, denyPaths, allowCommands, denyCommands, notes }).',
@@ -311,11 +350,18 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
         },
       },
       isConcurrencySafe: () => false,
-      async execute(args) {
+      async execute(args, exec) {
         let parsedPolicy: Partial<TriggerPolicy> | undefined
         if (typeof args.policyJson === 'string' && args.policyJson.trim()) {
-          parsedPolicy = JSON.parse(args.policyJson) as Partial<TriggerPolicy>
+          parsedPolicy = parseToolJsonObject<Partial<TriggerPolicy>>(args.policyJson, 'policyJson')
         }
+        await backend.authorizeTriggerMutation({
+          toolName: 'trigger_create',
+          ruleName: args.name,
+          ...(exec?.agent ? { agent: exec.agent } : {}),
+          ...(exec?.callId ? { callId: String(exec.callId) } : {}),
+          ...(exec?.signal ? { signal: exec.signal } : {}),
+        })
         const kind = args.kind as TriggerKind
         const input: CreateTriggerRuleInput = {
           name: args.name,
@@ -359,6 +405,18 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
                 },
               }
             : {}),
+          ...(kind === 'presence_return' && args.presenceReturn
+            ? {
+                presenceReturn: {
+                  ...(args.presenceReturn.minAwayMs !== undefined
+                    ? { minAwayMs: args.presenceReturn.minAwayMs }
+                    : {}),
+                  ...(args.presenceReturn.cooldownMs !== undefined
+                    ? { cooldownMs: args.presenceReturn.cooldownMs }
+                    : {}),
+                },
+              }
+            : {}),
           ...(parsedPolicy ? { policy: parsedPolicy } : {}),
         }
         const created = backend.createRule(input)
@@ -399,8 +457,15 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
         },
       },
       isConcurrencySafe: () => false,
-      async execute(args) {
-        const patch = JSON.parse(args.patchJson) as UpdateTriggerRuleInput
+      async execute(args, exec) {
+        const patch = parseToolJsonObject<UpdateTriggerRuleInput>(args.patchJson, 'patchJson')
+        await backend.authorizeTriggerMutation({
+          toolName: 'trigger_update',
+          ruleId: args.ruleId,
+          ...(exec?.agent ? { agent: exec.agent } : {}),
+          ...(exec?.callId ? { callId: String(exec.callId) } : {}),
+          ...(exec?.signal ? { signal: exec.signal } : {}),
+        })
         const updated = backend.updateRule(args.ruleId, patch)
         return { ok: true, rule: toToolRuleSummary(updated) }
       },
@@ -429,7 +494,14 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
         },
       },
       isConcurrencySafe: () => false,
-      async execute(args) {
+      async execute(args, exec) {
+        await backend.authorizeTriggerMutation({
+          toolName: 'trigger_delete',
+          ruleId: args.ruleId,
+          ...(exec?.agent ? { agent: exec.agent } : {}),
+          ...(exec?.callId ? { callId: String(exec.callId) } : {}),
+          ...(exec?.signal ? { signal: exec.signal } : {}),
+        })
         const deleted = backend.deleteRule(args.ruleId)
         return { ok: deleted, deleted }
       },
@@ -465,12 +537,13 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        await backend.authorizeProbeWrite({
+        await backend.authorizeTriggerMutation({
+          toolName: 'trigger_write_probe',
           ruleId: args.ruleId,
           ...(args.filename ? { filename: args.filename } : {}),
-          ...(exec.agent ? { agent: exec.agent } : {}),
-          ...(exec.callId ? { callId: String(exec.callId) } : {}),
-          ...(exec.signal ? { signal: exec.signal } : {}),
+          ...(exec?.agent ? { agent: exec.agent } : {}),
+          ...(exec?.callId ? { callId: String(exec.callId) } : {}),
+          ...(exec?.signal ? { signal: exec.signal } : {}),
         })
         const res = backend.writeProbeScript({
           ruleId: args.ruleId,
@@ -483,11 +556,13 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
     }),
   )
 
-  // 7. `trigger_run_now` — deadlock-free when target rule owns the calling session
+  // 7. `trigger_run_now` — deadlock-free when target rule owns the calling session;
+  // enforces full scheduling guardrails (enabled, dailyBudget, cooldown, quietHours)
   register(
     defineTool({
       name: 'trigger_run_now',
-      description: 'Manually trigger a rule immediately for testing or on-demand execution.',
+      description:
+        'Request an on-demand trigger rule run from an AI tool call. Respects rule enabled state, daily budget, cooldown, and quiet hours (unlike human UI manual trigger).',
       parameters: {
         ruleId: { type: 'string', required: true, description: 'Trigger rule ID to execute now.' },
         summary: { type: 'string', description: 'Optional wake summary text.' },
@@ -512,12 +587,13 @@ export function registerTriggerTools(ctx: Context, backend: TriggerToolsBackend)
         const outcome = await backend.runNowFromTool(args.ruleId, {
           ...(callerSessionId ? { callerSessionId } : {}),
           ...(args.summary ? { summary: args.summary } : {}),
+          triggeredByTool: true,
         })
         if (outcome.queued) {
           return { ok: true, queued: true }
         }
         return {
-          ok: outcome.run ? outcome.run.outcome !== 'failed' : false,
+          ok: outcome.run ? outcome.run.outcome !== 'failed' && outcome.run.outcome !== 'skipped' : false,
           queued: false,
           ...(outcome.run ? { run: toToolRunSummary(outcome.run) } : {}),
         }

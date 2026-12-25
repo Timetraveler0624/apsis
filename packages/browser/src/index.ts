@@ -12,6 +12,7 @@ import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import z from '@deepseek-ai/schemastery'
 import { ApsisBrowserManager, type ApsisBrowserManagerDeps } from './manager.js'
+import { sanitizeCdpErrorMessage } from './security.js'
 import {
   BROWSER_API_PATHS,
   BROWSER_LOCALE_NS,
@@ -663,7 +664,7 @@ export function mountBrowserWebRoutes(options: {
         sendJson(res, 500, {
           ok: false,
           code: 'BROWSER_INTERNAL_ERROR',
-          error: err instanceof Error ? err.message : String(err),
+          error: sanitizeCdpErrorMessage(err),
         })
       }
     },

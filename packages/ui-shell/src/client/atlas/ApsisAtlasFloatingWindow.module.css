@@ -1035,470 +1035,54 @@
     text-overflow: ellipsis;
   }
 
-  .foot {
+  .readonlyFoot {
     position: relative;
     z-index: 2;
     flex: 0 0 auto;
-    padding: var(--apsis-atlas-win-foot-pad);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-2) var(--apsis-space-4);
     border-top: 1px solid var(--apsis-line-1);
-  }
-
-  .compose {
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-1);
-    padding: var(--apsis-atlas-compose-pad);
-    border-radius: var(--apsis-radius-md);
     background: var(--apsis-fill-1);
-    box-shadow: inset 0 0 0 1px var(--apsis-line-1);
-    transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .compose:focus-within,
-  .composeDropActive {
-    box-shadow: inset 0 0 0 1px var(--apsis-atlas-warm-ring);
-  }
-
-  .attachStrip {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--apsis-space-1);
-    padding-bottom: var(--apsis-space-1);
-  }
-
-  .attachItem {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-1);
-    padding: 2px var(--apsis-space-1);
-    border-radius: var(--apsis-radius-xs);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 1px var(--apsis-line-1);
-    max-width: var(--apsis-atlas-moon-chip-max-w);
-  }
-
-  .attachItemError {
-    box-shadow: inset 0 0 0 1px var(--apsis-atlas-danger-ring);
-    color: var(--apsis-danger);
-  }
-
-  .attachThumb {
-    width: var(--apsis-atlas-attach-thumb);
-    height: var(--apsis-atlas-attach-thumb);
-    object-fit: cover;
-    border-radius: var(--apsis-radius-xs);
-    display: block;
-  }
-
-  .attachName {
+  .readonlyText {
     font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-dim);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  .attachStatus {
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-faint);
-  }
-
-  .attachRemove {
-    border: none;
-    background: transparent;
-    color: var(--apsis-text-faint);
-    cursor: pointer;
-    font-size: var(--apsis-type-xs);
-    line-height: 1;
-    padding: 0 2px;
-    border-radius: var(--apsis-radius-xs);
-  }
-
-  .attachRemove:hover {
-    color: var(--apsis-text-strong);
-    background: var(--apsis-hover);
-  }
-
-  .textarea {
-    width: 100%;
-    min-height: var(--apsis-atlas-tool-btn);
-    max-height: var(--apsis-atlas-compose-max-h);
-    resize: none;
-    border: none;
-    outline: none;
-    background: transparent;
-    color: var(--apsis-text);
-    font-family: inherit;
-    font-size: var(--apsis-type-sm);
-    line-height: var(--apsis-leading-body);
-    padding: 0;
-    overflow-y: auto;
-    scrollbar-width: thin;
-  }
-
-  .textarea::placeholder {
-    color: var(--apsis-text-faint);
-  }
-
-  .composeBar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--apsis-space-1);
-    min-height: var(--apsis-atlas-send-btn);
-  }
-
-  .composeLeft,
-  .composeRight {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-1);
     min-width: 0;
   }
 
-  .hiddenFileInput {
-    display: none;
-  }
-
-  .toolIconBtn,
-  .toolTextBtn {
-    width: var(--apsis-atlas-tool-btn);
-    height: var(--apsis-atlas-tool-btn);
-    border-radius: var(--apsis-radius-sm);
-    border: none;
-    background: transparent;
-    color: var(--apsis-text-muted);
-    display: inline-grid;
-    place-items: center;
-    cursor: pointer;
-    font-family: var(--apsis-font-mono);
-    font-size: var(--apsis-type-xs);
-    font-weight: 500;
+  .readonlyFocusBtn {
     flex: 0 0 auto;
-    transition:
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out);
-  }
-
-  .toolIconBtn:hover:not(:disabled),
-  .toolTextBtn:hover:not(:disabled),
-  .toolBtnActive {
-    background: var(--apsis-hover);
-    color: var(--apsis-text-strong);
-  }
-
-  .toolIconBtn:disabled,
-  .toolTextBtn:disabled {
-    opacity: var(--apsis-disabled-opacity);
-    cursor: default;
-  }
-
-  .metaBadge {
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-faint);
-    padding: 0 var(--apsis-space-1);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: var(--apsis-atlas-model-max-w);
-  }
-
-  .modelPill {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    height: var(--apsis-atlas-tool-btn);
-    max-width: var(--apsis-atlas-model-max-w);
-    padding: 0 var(--apsis-space-2);
     border: none;
     border-radius: var(--apsis-radius-sm);
-    background: transparent;
-    color: var(--apsis-text-muted);
-    font-family: inherit;
-    font-size: var(--apsis-type-xs);
-    cursor: pointer;
-    transition:
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out);
-  }
-
-  .modelPill:hover:not(:disabled) {
-    background: var(--apsis-hover);
-    color: var(--apsis-text-strong);
-  }
-
-  .modelPillReadonly {
-    cursor: default;
-  }
-
-  .modelLabel {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .tinySvg {
-    width: var(--apsis-atlas-icon-sm);
-    height: var(--apsis-atlas-icon-sm);
-    stroke: currentColor;
-    fill: none;
-    stroke-width: 1.6;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    flex: 0 0 auto;
-  }
-
-  .ctxBtn {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-1);
-    height: var(--apsis-atlas-tool-btn);
-    padding: 0 var(--apsis-space-1);
-    border: none;
-    border-radius: var(--apsis-radius-sm);
-    background: transparent;
-    color: var(--apsis-text-muted);
-    font-family: var(--apsis-font-mono);
-    font-size: var(--apsis-type-xs);
-    cursor: pointer;
-    flex: 0 0 auto;
-    transition:
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out);
-  }
-
-  .ctxBtn:hover {
-    background: var(--apsis-hover);
-    color: var(--apsis-text-strong);
-  }
-
-  .ctxBtnWarn {
-    color: var(--apsis-warm);
-  }
-
-  .ctxRingSvg {
-    width: var(--apsis-atlas-icon-sm);
-    height: var(--apsis-atlas-icon-sm);
-    flex: 0 0 auto;
-  }
-
-  .ctxRingTrack {
-    fill: none;
-    stroke: var(--apsis-line-2);
-    stroke-width: 1.8;
-  }
-
-  .ctxRingFill {
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.8;
-    stroke-linecap: round;
-  }
-
-  .ctxPct {
-    font-variant-numeric: tabular-nums;
-  }
-
-  /* ── Upward Composer Popovers (Model / Context / Quick) ── */
-  .composerPopover {
-    position: absolute;
-    bottom: calc(100% + var(--apsis-space-1));
-    z-index: 8;
-    width: var(--apsis-atlas-popover-w-sm);
-    max-height: var(--apsis-atlas-popover-max-h);
-    overflow-y: auto;
-    padding: var(--apsis-space-1);
-    border-radius: var(--apsis-radius-md);
-    background: var(--apsis-atlas-popover-fill-solid);
-    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
-    border: 1px solid var(--apsis-line-2);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  @supports (backdrop-filter: blur(0)) {
-    .composerPopover {
-      background: var(--apsis-atlas-popover-fill);
-      -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
-      backdrop-filter: var(--apsis-atlas-popover-filter);
-    }
-  }
-
-  .popoverLeft {
-    left: var(--apsis-space-2);
-  }
-
-  .popoverRight {
-    right: var(--apsis-space-2);
-  }
-
-  .popHead {
-    padding: var(--apsis-space-1) var(--apsis-space-2);
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-faint);
-  }
-
-  .popGroup {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .popGroupLabel {
-    padding: var(--apsis-space-1) var(--apsis-space-2) 2px;
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-faint);
-    font-weight: 500;
-  }
-
-  .popItem {
-    width: 100%;
-    border: none;
-    background: transparent;
-    color: var(--apsis-text-dim);
-    font-family: inherit;
-    font-size: var(--apsis-type-xs);
-    text-align: left;
-    padding: var(--apsis-space-1) var(--apsis-space-2);
-    border-radius: var(--apsis-radius-xs);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--apsis-space-2);
-  }
-
-  .popItem:hover {
-    background: var(--apsis-hover);
-    color: var(--apsis-text-strong);
-  }
-
-  .popItemSelected {
-    background: var(--apsis-selected);
-    color: var(--apsis-warm);
-    font-weight: 500;
-  }
-
-  .popItemRow {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-1);
-    min-width: 0;
-  }
-
-  .dotSm {
-    width: var(--apsis-atlas-dot-sm);
-    height: var(--apsis-atlas-dot-sm);
-    border-radius: var(--apsis-radius-full);
-    flex: 0 0 auto;
-  }
-
-  .popItemTitle {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .popCode {
-    font-family: var(--apsis-font-mono);
-    color: var(--apsis-text-strong);
-  }
-
-  .popSub {
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-faint);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .ctxPopHead {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--apsis-space-2);
-    padding: var(--apsis-space-1) var(--apsis-space-2);
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-strong);
-  }
-
-  .ctxFigures {
-    font-family: var(--apsis-font-mono);
-    color: var(--apsis-text-muted);
-  }
-
-  .ctxBarTrack {
-    height: var(--apsis-vial-bar-h);
-    margin: 2px var(--apsis-space-2) var(--apsis-space-1);
-    border-radius: var(--apsis-radius-full);
     background: var(--apsis-fill-2);
-    overflow: hidden;
-  }
-
-  .ctxBarFill {
-    height: 100%;
-    border-radius: inherit;
-    background: var(--apsis-link);
-  }
-
-  .ctxBarWarn {
-    background: var(--apsis-warm);
-  }
-
-  .ctxBreakdown {
-    margin: 0;
-    padding: var(--apsis-space-1) var(--apsis-space-2);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .ctxRow {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-muted);
-  }
-
-  .ctxRow dd {
-    margin: 0;
-    font-family: var(--apsis-font-mono);
+    box-shadow: inset 0 0 0 1px var(--apsis-line-1);
     color: var(--apsis-text-dim);
-  }
-
-  .sendBtn {
-    width: var(--apsis-atlas-send-btn);
-    height: var(--apsis-atlas-send-btn);
-    border-radius: var(--apsis-radius-sm);
-    border: none;
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
     cursor: pointer;
-    flex: 0 0 auto;
-    background: var(--apsis-fill-3);
-    color: var(--apsis-text-strong);
-    display: grid;
-    place-items: center;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
       color var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .sendBtn:hover:not(:disabled) {
-    background: var(--apsis-warm);
-    color: var(--apsis-on-warm);
+  .readonlyFocusBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
   }
 
-  .sendBtn:disabled {
-    opacity: var(--apsis-disabled-opacity);
-    cursor: default;
-  }
-
-  .stopBtn {
-    background: var(--apsis-atlas-warm-pill-bg);
-    color: var(--apsis-warm);
+  .readonlyFocusBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
   }
 
   /* 8-direction resize handles */

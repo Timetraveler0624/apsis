@@ -653,44 +653,6 @@
     flex: 1 1 auto;
   }
 
-  .dangerConfirmBox {
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-2);
-    padding: var(--apsis-banner-pad);
-    border-radius: var(--apsis-banner-radius);
-    background: var(--apsis-danger-fill);
-    box-shadow: var(--apsis-danger-ring);
-    color: var(--apsis-banner-danger-text);
-  }
-
-  .dangerConfirmTitle {
-    margin: 0;
-    font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
-    color: var(--apsis-text-strong);
-    line-height: var(--apsis-leading-ui);
-  }
-
-  .dangerConfirmDesc {
-    margin: 0;
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-banner-danger-text);
-  }
-
-  .dangerConfirmControls {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
-  }
-
-  .dangerConfirmInput {
-    flex: 1 1 var(--apsis-settings-label-w);
-    min-width: 0;
-  }
-
   /* ── Lightweight AI Persona Suggestions Banner (hidden when 0) ── */
   .suggestionBanner {
     display: flex;

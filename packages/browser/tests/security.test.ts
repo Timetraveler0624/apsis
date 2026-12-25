@@ -11,10 +11,15 @@ import {
   buildPageHasNonEmptyPasswordExpression,
   buildSafeEvalExpression,
   discoverBrowserExecutable,
+  extractWindowsUserDataDir,
+  formatSafeCdpEndpoint,
   hasBlockedPasswordEvalPattern,
   isSensitiveCredentialDescriptor,
   launchManagedBrowser,
+  matchesWindowsOrphanBrowserProcess,
   resolveConfinedWorkspaceFile,
+  sanitizeCdpErrorMessage,
+  terminateBrowserProcess,
   tryReadFreshDevToolsActivePort,
   validateCustomCdpUrl,
   validateInterceptedRequestUrl,
@@ -149,7 +154,100 @@ describe('@apsis-ai/browser security guards & Chrome discovery', () => {
     })
     expect(validateCustomCdpUrl('file:///tmp/socket').ok).toBe(false)
     expect(validateCustomCdpUrl('ftp://127.0.0.1:9223').ok).toBe(false)
-    expect(validateCustomCdpUrl('bad url').ok).toBe(false)
+    const malformed = validateCustomCdpUrl('bad url?token=secret123')
+    expect(malformed.ok).toBe(false)
+    if (!malformed.ok) expect(malformed.reason).not.toContain('secret123')
+
+    // [D3-07] Block cloud metadata hosts and Apsis loopback ports in customCdpUrl
+    expect(validateCustomCdpUrl('http://169.254.169.254/latest/meta-data/').ok).toBe(false)
+    expect(validateCustomCdpUrl('ws://[fd00:ec2::254]:80/cdp').ok).toBe(false)
+    expect(validateCustomCdpUrl('http://127.0.0.1:3180', { blockedLocalPorts: [3180] }).ok).toBe(false)
+    expect(validateCustomCdpUrl('ws://localhost:3180/devtools/browser/x', { blockedLocalPorts: [3180] }).ok).toBe(false)
+    expect(validateCustomCdpUrl('http://127.0.0.1:9223', { blockedLocalPorts: [3180] }).ok).toBe(true)
+
+    // [B03] Safe CDP endpoint formatting & error scrubbing
+    expect(formatSafeCdpEndpoint('wss://alice:pw@cdp.example.com:9443/path?token=xyz#hash')).toBe(
+      'wss://cdp.example.com:9443',
+    )
+    expect(
+      sanitizeCdpErrorMessage(
+        new Error('Handshake failed for https://u:p@host.example:9222/json/version?key=SECRET'),
+      ),
+    ).toBe('Handshake failed for https://host.example:9222')
+  })
+
+  it('[B05 / D3-23] matches Windows orphan browser processes strictly by exact normalized --user-data-dir arg (rejecting shared prefixes, handling spaces and early launcher exit)', async () => {
+    const profileDir = 'C:\\Users\\My User\\.apsis\\browser-profile'
+    expect(
+      extractWindowsUserDataDir(
+        `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=C:\\Users\\My User\\.apsis\\browser-profile" --headless=new`,
+      ),
+    ).toBe(profileDir)
+    expect(
+      extractWindowsUserDataDir(
+        `msedge.exe --user-data-dir="C:\\Users\\My User\\.apsis\\browser-profile\\" about:blank`,
+      ),
+    ).toBe(`${profileDir}\\`)
+
+    // Exact match (case-insensitive, trailing slash / forward slash normalized)
+    expect(
+      matchesWindowsOrphanBrowserProcess(
+        {
+          name: 'chrome.exe',
+          commandLine: `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=c:/users/my user/.apsis/browser-profile/"`,
+        },
+        profileDir,
+      ),
+    ).toBe(true)
+
+    // Shared prefix sibling directory MUST NOT match!
+    expect(
+      matchesWindowsOrphanBrowserProcess(
+        {
+          name: 'chrome.exe',
+          commandLine: `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=C:\\Users\\My User\\.apsis\\browser-profile-other"`,
+        },
+        profileDir,
+      ),
+    ).toBe(false)
+
+    // Non-Chromium process MUST NOT match
+    expect(
+      matchesWindowsOrphanBrowserProcess(
+        {
+          name: 'node.exe',
+          commandLine: `node.exe --user-data-dir="${profileDir}"`,
+        },
+        profileDir,
+      ),
+    ).toBe(false)
+
+    // End-to-end terminateBrowserProcess on win32 when launcher stub already exited (exitCode=0)
+    const killedPids: number[] = []
+    await terminateBrowserProcess(
+      { pid: 4001, exitCode: 0, killed: false } as unknown as ChildProcess,
+      undefined,
+      {
+        platform: 'win32',
+        profileDir,
+        listWindowsProcesses: async () => [
+          {
+            processId: 8001,
+            name: 'msedge.exe',
+            commandLine: `"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe" "--user-data-dir=${profileDir}" --remote-debugging-port=0`,
+          },
+          {
+            processId: 8002,
+            name: 'msedge.exe',
+            commandLine: `"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe" "--user-data-dir=${profileDir}-sibling"`,
+          },
+        ],
+        killWindowsPid: async pid => {
+          killedPids.push(pid)
+        },
+      },
+    )
+    expect(killedPids).toEqual([8001])
   })
 
   it('confines upload file paths to workspaceRoot via realpathSync (blocking ../ traversal, directories, and escaping symlinks)', () => {

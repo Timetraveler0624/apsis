@@ -109,7 +109,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
     })
     const cas = new CasFileStore()
-    topology.ensureAgentScaffold('liora')
+    topology.ensureAgentScaffold('lyra')
 
     const session = makeSession({ id: 'hb-session-1' })
 
@@ -196,7 +196,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
     // Run Dreaming WITHOUT passing explicit `isSoloSession`: must infer `isSoloSession` and emit `src:solo`!
     let capturedPrompt = ''
     const dreamRes = await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology,
       cas,
       sessions: [
@@ -230,7 +230,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
     expect(capturedPrompt).not.toContain('User prefers tea over coffee')
     expect(capturedPrompt).not.toContain('[STATELESS ANCHOR]')
 
-    const paths = topology.ensureAgentScaffold('liora')
+    const paths = topology.ensureAgentScaffold('lyra')
     const expItems = extractAtomicItems(parseAtomicDocument(cas.read(paths.itemFiles.experiences).content))
     expect(expItems).toHaveLength(1)
     expect(expItems[0]!.src).toEqual(['solo'])
@@ -355,6 +355,9 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
       list: async () => [...coldSessions.values()].map(v => ({ header: v.header })),
       stat: async (id: SessionId) =>
         coldSessions.has(String(id)) ? { location: { kind: 'memory', path: String(id) } } : undefined,
+      delete: async (id: SessionId) => {
+        coldSessions.delete(String(id))
+      },
     } as unknown as Context['sessionPersistence'])
 
     root.provide('sessionQuery', {
@@ -380,7 +383,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
     const memFork = root.plugin(ApsisMemory, {
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
@@ -430,14 +433,14 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
       })
       // Seed lineage ledger as if it had a stale `write` / missing mode so `collectDreamSessionsForAgentAsync` inspects it cold
       upsertSessionLineageEntry(memory.topology.sessionLineageFile, 'cold-incog-fork', {
-        agentId: 'liora',
+        agentId: 'lyra',
         mode: 'write',
         lastKnownSeq: Number(coldIncognitoFork.seq),
       })
 
       let dreamLlmCalls = 0
       await memory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         customInvokeLlm: async () => {
           dreamLlmCalls += 1
           return { text: '{"operations":[]}' }
@@ -459,7 +462,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
 
       memory.lockForkSessionMode(zeroTurnBtw, 'readonly', {
         parentSessionId: 'main-parent',
-        agentId: 'liora',
+        agentId: 'lyra',
         isBtwSession: true,
         isSeededFork: false,
       })
@@ -485,12 +488,12 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
       liveSessions.set('btw-incog-1', incogBtw)
       memory.lockForkSessionMode(incogBtw, 'incognito', {
         parentSessionId: 'incog-parent',
-        agentId: 'liora',
+        agentId: 'lyra',
         isBtwSession: true,
       })
       memory.lockForkSessionMode(incogBtw, 'readonly', {
         parentSessionId: 'incog-parent',
-        agentId: 'liora',
+        agentId: 'lyra',
         isBtwSession: true,
       })
       expect(memory.getSessionMode(incogBtw)).toBe('incognito')
@@ -555,13 +558,13 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
         events: [...promotedColdChild.snapshotEvents()],
       })
 
-      const preview = await memory.previewDeleteSessionCascade('parent-main', { agentId: 'liora' })
+      const preview = await memory.previewDeleteSessionCascade('parent-main', { agentId: 'lyra' })
       expect(preview.cascadedSessionIds).toContain('parent-main')
       expect(preview.cascadedSessionIds).toContain('child-unpromoted')
       expect(preview.cascadedSessionIds).not.toContain('child-promoted-cold')
 
       const deleted = await memory.deleteSessionCascade('parent-main', {
-        agentId: 'liora',
+        agentId: 'lyra',
         forbidLive: false,
       })
       expect(deleted.cascadedSessionIds).toContain('parent-main')
@@ -627,14 +630,14 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
     })
     const cas = new CasFileStore()
-    topology.ensureAgentScaffold('liora')
+    topology.ensureAgentScaffold('lyra')
 
     // Case A: Turn 1 human text (already dreamed), Turn 2 heartbeat wake (incremental)
     const mixed = makeSession({ id: 'mixed-hb-1' })
     mixed.append('turn/start', { turn: 1 })
     mixed.append(
       'user/message',
-      createUserMessage({ content: [{ type: 'text', text: 'Hey Liora, let us track this repo.' }], source: { kind: 'user' } }),
+      createUserMessage({ content: [{ type: 'text', text: 'Hey Lyra, let us track this repo.' }], source: { kind: 'user' } }),
       { surfaceOp: 'append' },
     )
     mixed.append(
@@ -681,7 +684,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
 
     let capturedModeLine = ''
     await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology,
       cas,
       sessions: [
@@ -706,7 +709,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
     })
     expect(capturedModeLine).toContain('Session Mode: conversation')
     const expItems = extractAtomicItems(
-      parseAtomicDocument(cas.read(topology.ensureAgentScaffold('liora').itemFiles.experiences).content),
+      parseAtomicDocument(cas.read(topology.ensureAgentScaffold('lyra').itemFiles.experiences).content),
     )
     expect(expItems[0]!.src).toEqual(['s_mixed-hb-1#t2'])
 
@@ -875,7 +878,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
       externalModelsCacheDir: join(sandbox, 'cache', 'models'),
       externalTraceLogFile: join(sandbox, 'logs', 'memory-trace.jsonl'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     } as any)
@@ -883,7 +886,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
 
     try {
       const mem = ctx.apsisMemory
-      const paths = mem.topology.ensureAgentScaffold('liora')
+      const paths = mem.topology.ensureAgentScaffold('lyra')
       writeFileSync(paths.coreFile, '# Core Memory Snapshot\n- Original core fact v1\n', 'utf8')
 
       const parentHandle = await ctx.agents.create({
@@ -928,7 +931,7 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
       })
       mem.lockForkSessionMode(childHandle.agent.session, 'readonly', {
         parentSessionId: String(parentHandle.agent.session.id),
-        agentId: 'liora',
+        agentId: 'lyra',
         isBtwSession: true,
         isSeededFork: true,
       })

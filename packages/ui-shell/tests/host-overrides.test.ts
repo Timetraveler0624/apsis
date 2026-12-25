@@ -387,6 +387,10 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     expect(strippedCss).not.toContain('data-schedule-turn-card')
     expect(strippedCss).not.toContain('data-team-panel')
     expect(strippedCss).not.toContain('data-with-members')
+    expect(strippedCss).not.toContain('data-subagent-section-header')
+    expect(strippedCss).not.toContain('data-apsis-approval-extra')
+    expect(strippedCss).not.toContain('conversation.input.footer')
+    expect(strippedCss).not.toContain("data-apsis-rightbar-card-wrap='floating-card'")
 
     // Right-positioned, left-aligned-text zero-decoration frameless user & steering messages (W-30)
     for (const kind of ['user', 'steering'] as const) {
@@ -465,9 +469,14 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     const inventoryRows = parseInventoryTable(docMarkdown)
     const docIds = inventoryRows.map(row => row.id)
 
-    expect(inventoryRows.length).toBe(41)
+    expect(inventoryRows.length).toBe(40)
     expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
     expect(docIds.length).toBe(new Set(docIds).size)
+    expect(docMarkdown).toContain('宿主源码位置（`0.3.0-rc.5`）')
+    expect(docMarkdown).not.toContain('0.2.2-rc.3')
+    expect(docMarkdown).not.toContain('[data-subagent-section-header]')
+    expect(docMarkdown).not.toContain('[data-team-panel]')
+    expect(docMarkdown).not.toContain('[data-with-members')
 
     for (const row of inventoryRows) {
       expect(row.summary.length, `Inventory row ${row.id} missing summary`).toBeGreaterThan(4)
@@ -596,8 +605,21 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       '--dsw-specific-menu': 'var(--apsis-lounge-overlay-fill)',
       '--dsw-menu-backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
     })
+    // U24: Inline composer menu degrades to solid surface when backdrop-filter is unsupported
+    const inlineMenuFallbackRule = rules.find(
+      rule =>
+        Boolean(rule.atRule?.startsWith('@supports not')) &&
+        rule.selectors.includes('[data-apsis-root-shell] [data-composer-overlay] [data-menu-material]'),
+    )
+    expect(inlineMenuFallbackRule).toBeDefined()
+    expect(
+      Object.fromEntries(parseDeclarations(inlineMenuFallbackRule!.body).map(d => [d.property, d.value])),
+    ).toMatchObject({
+      '--dsw-menu-surface-fill': 'var(--apsis-surface-2)',
+      '--dsw-specific-menu': 'var(--apsis-surface-2)',
+    })
 
-    // Clair aesthetic audit: antialiased root, weight-400 single-chat body prose, and Hero Chat-mode placeholder override
+    // Typography & contrast baseline: antialiased root, weight-400 single-chat body prose, and Hero Chat-mode placeholder override
     const rootAntialiasRule = rules.find(
       rule =>
         rule.selectors.length === 1 &&
@@ -672,7 +694,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
   })
 
-  it('implements W-12 floating-card flow restoration (Rule 26) and W-14 active composer-seat reading veil (Rule 2a)', () => {
+  it('implements W-14 active composer-seat reading veil (Rule 2a) and real rc.5 narrow-pane toolbar wrap (Rule 37)', () => {
     const findRule = (selector: string): ParsedCssRule | undefined =>
       rules.find(rule => rule.selectors.includes(selector))
 
@@ -737,57 +759,21 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     )
     expect(heroVeilRules).toEqual([])
 
-    // W-12 (Rule 26): floating-card restores normal flow for [data-sidebar-right-panel] & docked inner wrappers
+    // Rule 37 (U21): real rc.5 narrow-pane InputBar toolbar wrap & schedule reminder entry + HTML preview
     expect(
-      getDeclMap("[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel]"),
-    ).toMatchObject({
-      position: 'relative',
-      top: 'auto',
-      right: 'auto',
-      bottom: 'auto',
-      width: '100% !important',
-      height: 'auto',
-      'max-height': 'var(--apsis-wing-float-max-h)',
-      'min-height': '0',
-    })
-
-    for (const innerSelector of [
-      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] > div",
-      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] [data-dockkit-surface]",
-      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] div:has(> [data-dockkit-host='dock'])",
-      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-host='dock']",
-      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float])",
-    ]) {
-      expect(getDeclMap(innerSelector)).toMatchObject({
-        height: 'auto',
-        'max-height': 'var(--apsis-wing-float-max-h)',
-        'min-height': '0',
-      })
-    }
-
-    for (const bodySelector of [
-      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body]",
-      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body] > [data-sidebar-right-tab]",
-    ]) {
-      expect(getDeclMap(bodySelector)).toMatchObject({
-        display: 'flex',
-        'flex-direction': 'column',
-        flex: '0 1 auto',
-        height: 'auto',
-        'min-height': '0',
-      })
-    }
-
-    // Detached [data-dockkit-float] windows must NEVER be overridden by floating-card flow rules
-    const floatingWindowOverrides = rules.filter(rule =>
-      rule.selectors.some(
-        sel =>
-          sel.includes("[data-apsis-rightbar-card-wrap='floating-card']") &&
-          sel.includes('[data-dockkit-float]') &&
-          !sel.includes(':not([data-dockkit-float])'),
+      getDeclMap(
+        "[data-apsis-root-shell] [data-sidebar-chat] [data-composer-card] > div:has(> div > button[aria-haspopup='listbox'])",
       ),
-    )
-    expect(floatingWindowOverrides).toEqual([])
+    ).toMatchObject({
+      'flex-wrap': 'wrap',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-html-preview]')).toMatchObject({
+      background: 'transparent',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-schedule-reminder-entry]')).toMatchObject({
+      'border-radius': 'var(--apsis-radius-sm)',
+      color: 'var(--apsis-text-muted)',
+    })
   })
 
   it('implements Step 5C native DSH document preview glass polish & 1px borders (Rule 27)', () => {

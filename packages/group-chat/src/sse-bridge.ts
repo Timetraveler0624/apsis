@@ -273,38 +273,73 @@ async function readBoundedActionBodyWithSize(
     let total = 0
     let done = false
 
-    req.on('data', (chunk: Buffer | string) => {
+    const cleanup = (): void => {
+      req.removeListener?.('data', onData)
+      req.removeListener?.('end', onEnd)
+      req.removeListener?.('error', onError)
+      req.removeListener?.('aborted', onAborted)
+      req.removeListener?.('close', onClose)
+    }
+
+    const fail = (err: Error): void => {
+      if (done) return
+      done = true
+      cleanup()
+      chunks.length = 0
+      reject(err)
+    }
+
+    const onData = (chunk: Buffer | string): void => {
       if (done) return
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
       total += buf.byteLength
       if (total > hardMaxBytes) {
-        done = true
-        reject(new ApsisHttpError(413, 'Request payload too large', 'APSIS_HTTP_PAYLOAD_TOO_LARGE'))
+        req.pause?.()
+        fail(
+          new ApsisHttpError(413, 'Request payload too large', 'APSIS_HTTP_PAYLOAD_TOO_LARGE'),
+        )
         return
       }
       chunks.push(buf)
-    })
+    }
 
-    req.on('end', () => {
+    const onEnd = (): void => {
       if (done) return
       done = true
+      cleanup()
       try {
         const rawText = Buffer.concat(chunks).toString('utf8').trim()
+        chunks.length = 0
         if (!rawText) {
           reject(new ApsisHttpError(400, 'Empty JSON request body', 'APSIS_HTTP_BAD_JSON'))
           return
         }
         resolve({ parsed: JSON.parse(rawText) as unknown, totalBytes: total })
       } catch {
+        chunks.length = 0
         reject(new ApsisHttpError(400, 'Malformed JSON request body', 'APSIS_HTTP_BAD_JSON'))
       }
-    })
+    }
 
-    req.on('error', err => {
-      if (done) return
-      done = true
-      reject(err)
-    })
+    const onError = (err: Error): void => {
+      fail(err)
+    }
+
+    const onAborted = (): void => {
+      fail(new ApsisHttpError(400, 'Request body aborted', 'APSIS_HTTP_ABORTED'))
+    }
+
+    const onClose = (): void => {
+      if (!done && !req.complete) {
+        fail(new ApsisHttpError(400, 'Request stream closed before body completed', 'APSIS_HTTP_ABORTED'))
+      }
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
   })
 }
 
@@ -542,14 +577,11 @@ export function mountGroupChatWebRoutes(
       }
 
       onInternalError?.(err)
-      const safe500Message =
-        !isUnsafeInternalJsError(err) && err instanceof Error && code
-          ? err.message
-          : 'Internal server error'
+      // D3-10: Never leak raw Node.js system errors (ENOENT/EACCES/host paths) in HTTP 500 responses.
       sendApsisJson(res, explicitStatus ?? 500, {
         ok: false,
-        code: code ?? 'APSIS_INTERNAL_ERROR',
-        error: safe500Message,
+        code: 'APSIS_INTERNAL_ERROR',
+        error: 'Internal server error',
       })
     }
   }

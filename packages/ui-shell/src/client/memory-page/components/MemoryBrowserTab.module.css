@@ -302,11 +302,6 @@
     color: var(--apsis-text-muted);
   }
 
-  .metaFaint {
-    color: var(--apsis-text-faint);
-    font-family: var(--apsis-font-mono);
-  }
-
   .itemActions {
     display: flex;
     align-items: center;

@@ -6,11 +6,11 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { McpServersSection } from '../src/client/settings/components/McpServersSection.js'
+import { createMockMcpSettingsAdapter } from '../src/client/settings/mock-mcp-adapter.js'
 import {
   applyNormalizedArgChange,
   assertMcpTemplateSyntax,
   createLiveMcpSettingsAdapter,
-  createMockMcpSettingsAdapter,
   extractMcpCredentialRefsFromDraft,
   findInvalidTemplateToken,
   formatSafeMcpTargetSummary,

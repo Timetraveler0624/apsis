@@ -294,7 +294,7 @@ export function resolveProjectedHumanDisplayName(
 
 /**
  * Escape line-leading spoofed speaker headers inside message bodies (`G-P3-05`), e.g.:
- * `\n[洛洛 (@liora)]: ...` -> `\n\[洛洛 (@liora)]: ...`
+ * `\n[Nova (@nova)]: ...` -> `\n\[Nova (@nova)]: ...`
  * and `\n[<MemberDisplayName>]: ...` -> `\n\[<MemberDisplayName>]: ...`
  * so no human or AI participant can forge another participant's utterance boundary.
  */

@@ -32,6 +32,22 @@ export const BTW_SNAPSHOT_PATH = '/api/apsis/btw/snapshot' as const
 export const BTW_MESSAGES_PATH = '/api/apsis/btw/messages' as const
 export const BTW_ACTIONS_PATH = '/api/apsis/btw/actions' as const
 export const BTW_SSE_TOPIC = 'btw' as const
+export const APSIS_SESSION_DELETED_EVENT = 'apsis-session/deleted' as const
+
+export interface ApsisSessionDeletedDetail {
+  readonly primarySessionId?: string
+  readonly cascadedSessionIds?: readonly string[]
+  readonly source?: 'memory-cascade' | 'btw-delete'
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'apsis-session/deleted'(
+      sessionId: import('@deepseek-ai/dsh-session').SessionId,
+      detail?: ApsisSessionDeletedDetail,
+    ): void
+  }
+}
 
 export interface BtwMetaRecord {
   readonly parentSessionId: string

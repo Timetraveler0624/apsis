@@ -15,12 +15,15 @@ import {
 import { createShellTranslator } from '../src/client/i18n.ts'
 import {
   ApsisLoungePage,
-  createMockLoungeAdapter,
-  LOUNGE_MOCK_FIXED_NOW_MS,
+  createLoungeRightbarBridge,
   type LoungeLocale,
   type LoungeMember,
   type LoungeMockScenario,
 } from '../src/client/lounge/index.ts'
+import {
+  createMockLoungeAdapter,
+  LOUNGE_MOCK_FIXED_NOW_MS,
+} from '../src/client/lounge/mock-adapters.ts'
 import {
   ApsisLeftRail,
   type NavigationCharacterItem,
@@ -117,6 +120,7 @@ export function Batch6Showcase(): ReactNode {
     readonly appearanceStore: ReturnType<typeof createAppearanceStore>
     readonly windowEnvironmentStore: ReturnType<typeof createWindowEnvironmentStore>
     readonly adapter: ReturnType<typeof createMockLoungeAdapter>
+    readonly rightbarBridge: ReturnType<typeof createLoungeRightbarBridge>
   }
 
   const [bundle, setBundle] = useState<ShowcaseBundle | null>(null)
@@ -154,9 +158,16 @@ export function Batch6Showcase(): ReactNode {
       initialLocale,
       nowMs: LOUNGE_MOCK_FIXED_NOW_MS,
     })
-    const nextBundle: ShowcaseBundle = { appearanceStore, windowEnvironmentStore, adapter }
+    const rightbarBridge = createLoungeRightbarBridge()
+    const nextBundle: ShowcaseBundle = {
+      appearanceStore,
+      windowEnvironmentStore,
+      adapter,
+      rightbarBridge,
+    }
     setBundle(nextBundle)
     return () => {
+      rightbarBridge.reset()
       adapter.dispose()
       windowEnvironmentStore.dispose()
       appearanceStore.dispose()
@@ -188,6 +199,13 @@ export function Batch6Showcase(): ReactNode {
     bundle ? bundle.adapter.state.getSnapshot : () => fallbackAdapterState,
   )
 
+  const fallbackRightbarState = useMemo(() => ({ open: false, portalHost: null }), [])
+  const rightbarState = useSyncExternalStore(
+    bundle ? bundle.rightbarBridge.state.subscribe : noopSubscribe,
+    bundle ? bundle.rightbarBridge.state.getSnapshot : () => fallbackRightbarState,
+    bundle ? bundle.rightbarBridge.state.getSnapshot : () => fallbackRightbarState,
+  )
+
   const t = useMemo(() => createShellTranslator(activeLocale), [activeLocale])
 
   const layoutState: ApsisLayoutState = useMemo(
@@ -195,22 +213,22 @@ export function Batch6Showcase(): ReactNode {
       appWidth,
       sidebarCollapsed: true,
       drawerOpen: false,
-      rightbarOpen: false,
+      rightbarShown: rightbarState.open,
       rightbarFullscreen: false,
       rightbarWidth: 324,
-      rightbarExitPhase: 'idle',
       pendingCollapseRightbar: false,
       panelInfo: {
         activePanelId: 'apsis-lounge',
-        registeredPanelIds: ['conversation', 'apsis-lounge', 'apsis-memory', 'apsis-settings'],
       },
       posture: 'page',
       spatialRailEnabled: true,
       drawerPinned: false,
+      drawerPinnedRestoreOnToggle: false,
       floatingDrawerOpen: false,
-      rightbarCardMode: 'floating-card',
+      drawerSearchFocusSeq: 0,
+      rightbarCardMode: 'docked-wing',
     }),
-    [appWidth],
+    [appWidth, rightbarState.open],
   )
 
   const geometry = useMemo(
@@ -291,15 +309,20 @@ export function Batch6Showcase(): ReactNode {
               <ApsisLoungePage
                 key={`${scenario}:${initialLocale}:${String(mountSeq)}`}
                 adapter={bundle.adapter}
+                rightbarBridge={bundle.rightbarBridge}
                 initialDrawerOpen={scenario === 'room-drawer' || scenario === 'hide-identity-modal'}
                 initialCreateMode={scenario === 'create-room'}
                 initialMentionOpen={scenario === 'mention-picker'}
                 initialHideIdentityModalOpen={scenario === 'hide-identity-modal'}
-                onClose={noop}
                 t={t}
               />
             }
-            rightbarContent={null}
+            rightbarContent={
+              <div
+                ref={el => bundle.rightbarBridge.setPortalHost(el)}
+                style={{ width: '100%', height: '100%' }}
+              />
+            }
             bottomContent={null}
             leadingContent={null}
             overlayContent={null}

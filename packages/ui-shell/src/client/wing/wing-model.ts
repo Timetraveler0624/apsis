@@ -1,65 +1,20 @@
-import type { ApsisShellLocaleKey } from '../i18n.js'
 import {
   lookupBySessionId,
   normalizeApsisSessionId,
   type ApsisAgentMemoryViewLike,
   type ApsisAgentProfileSnapshotLike,
   type ApsisAgentProfileSummaryLike,
-  type ApsisBackgroundTaskSummaryLike,
-  type ApsisCoreInfraSnapshotLike,
   type ApsisMemorySnapshotLike,
   type ApsisSessionMemoryItemLike,
   type ApsisSessionModeKind,
   type ApsisSessionOpeningMemoryLike,
 } from '../chat/apsis-stores.js'
-import { isInternalBackgroundTask } from '../chat/background-task-policy.js'
 import {
   extractRecallPreviewsFromContent,
   parseMemoryRecallSource,
   type ParsedMemoryCategory,
   type ParsedMemorySourceKind,
 } from '../chat/process-model.js'
-
-// ---------------------------------------------------------------------------
-// Section identities, ordering & default expansion policy
-// ---------------------------------------------------------------------------
-
-export type WingSectionId = 'memory' | 'artifacts' | 'files' | 'subagents' | 'media' | 'skills'
-
-export const WING_SECTION_ORDER: readonly WingSectionId[] = Object.freeze([
-  'memory',
-  'artifacts',
-  'files',
-  'subagents',
-  'media',
-  'skills',
-])
-
-export const WING_SECTION_TITLE_KEYS: Readonly<Record<WingSectionId, ApsisShellLocaleKey>> =
-  Object.freeze({
-    memory: 'wing.section.memory',
-    artifacts: 'wing.section.artifacts',
-    files: 'wing.section.files',
-    subagents: 'wing.section.subagents',
-    media: 'wing.section.media',
-    skills: 'wing.section.skills',
-  })
-
-/**
- * Default accordion expansion policy (UX-4 Round 2):
- * ALL sections start collapsed to single-row headers so the right wing opens cleanly and expands on demand.
- */
-export const DEFAULT_WING_EXPANDED_SECTIONS: Readonly<Record<WingSectionId, boolean>> =
-  Object.freeze({
-    memory: false,
-    artifacts: false,
-    files: false,
-    subagents: false,
-    media: false,
-    skills: false,
-  })
-
-export type WingExpandedSectionsMap = Readonly<Record<WingSectionId, boolean>>
 
 // ---------------------------------------------------------------------------
 // 1. Memory section view models
@@ -120,6 +75,9 @@ export type WingChangedFileSourceKind = 'changes' | 'presented' | 'produced'
 
 export interface WingChangedFileItem {
   readonly path: string
+  readonly display?: string
+  readonly cwd?: string
+  readonly identityKey?: string
   readonly basename: string
   readonly directory?: string
   readonly added: number
@@ -136,6 +94,7 @@ export interface WingChangedFileItem {
 export interface WingChangedFileInput {
   readonly path: string
   readonly display?: string
+  readonly cwd?: string
   readonly basename?: string
   readonly added?: number
   readonly deleted?: number
@@ -166,6 +125,7 @@ export interface WingHostChangesSummaryFileLike {
 
 export interface WingHostChangesSummaryLike {
   readonly turn: number
+  readonly cwd?: string
   readonly files: readonly WingHostChangesSummaryFileLike[]
   readonly total: number
   readonly added: number
@@ -198,73 +158,8 @@ export interface WingTimelineSnapshotLike {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Subagents & background tasks view model
+// 3. Session metadata record (used by session panel data hooks)
 // ---------------------------------------------------------------------------
-
-export type WingSubagentStatus = 'running' | 'done' | 'error'
-
-export interface WingSubagentSessionItem {
-  readonly kind: 'subagent'
-  readonly id: string
-  readonly sessionId: string
-  readonly parentId: string
-  readonly title: string
-  readonly status: WingSubagentStatus
-  readonly mode?: string
-  /** False for external subagents (no local DSH session to open inside `subagentchat`). */
-  readonly canOpen?: boolean
-  readonly updatedAt?: number
-}
-
-export interface WingTeamTaskItem {
-  readonly kind: 'team_task'
-  readonly id: string
-  readonly subject: string
-  readonly status: 'in_progress' | 'pending' | 'completed'
-  readonly ownerName?: string
-}
-
-export interface WingSubagentCatalogEntryLike {
-  readonly id?: string
-  readonly mode?: string
-  readonly name?: string
-  readonly label?: string
-  readonly createdAt?: number
-}
-
-export interface WingTeamTaskLike {
-  readonly id?: string
-  readonly subject?: string
-  readonly status?: string
-  readonly ownerName?: string
-  readonly ownerId?: string
-}
-
-export interface WingBackgroundTaskItem {
-  readonly kind: 'background_task'
-  readonly id: string
-  readonly label: string
-  readonly taskKind: string
-  readonly status: 'running' | 'queued'
-  readonly scopeKey?: string
-  readonly priority?: 'high' | 'normal' | 'low'
-}
-
-export interface WingDreamingTaskItem {
-  readonly kind: 'dreaming'
-  readonly id: string
-  readonly agentId: string
-  readonly status: 'running' | 'queued'
-  readonly phase?: string
-  readonly done?: number
-  readonly total?: number
-}
-
-export type WingSubagentSectionItem =
-  | WingSubagentSessionItem
-  | WingTeamTaskItem
-  | WingBackgroundTaskItem
-  | WingDreamingTaskItem
 
 export interface WingSessionRecordLike {
   readonly id?: string
@@ -275,6 +170,7 @@ export interface WingSessionRecordLike {
   readonly cwd?: string | null
   readonly workspaceRoot?: string | null
   readonly title?: string | null
+  readonly projectionValues?: { readonly agentPreset?: string | null }
   readonly running?: boolean
   readonly status?: string
   readonly hasError?: boolean
@@ -305,11 +201,13 @@ export interface WingMediaAttachmentItem {
 // 5. Active skills & handoff origin view model
 // ---------------------------------------------------------------------------
 
+export type WingSkillSource = 'invoked' | 'available' | 'profile'
+
 export interface WingSkillItem {
   readonly id: string
   readonly name: string
   readonly description?: string
-  readonly source: 'profile' | 'session'
+  readonly source: WingSkillSource
 }
 
 export interface WingHandoffAnchor {
@@ -318,33 +216,6 @@ export interface WingHandoffAnchor {
   readonly note?: string
   readonly createdAt?: string
   readonly source: 'live-store' | 'event-fallback'
-}
-
-export interface WingSkillsSectionData {
-  readonly skills: readonly WingSkillItem[]
-  readonly handoff: WingHandoffAnchor | null
-}
-
-// ---------------------------------------------------------------------------
-// Unified right-wing ViewModel & visible-section descriptor
-// ---------------------------------------------------------------------------
-
-export interface WingConversationData {
-  readonly memory: WingMemorySectionData
-  readonly artifacts?: readonly WingArtifactItem[]
-  readonly files: readonly WingChangedFileItem[]
-  readonly subagents: readonly WingSubagentSectionItem[]
-  readonly media: readonly WingMediaAttachmentItem[]
-  readonly collapsedMediaScreenshotCount?: number
-  readonly skills: WingSkillsSectionData
-}
-
-export interface WingVisibleSection {
-  readonly id: WingSectionId
-  readonly count: number
-  readonly showCountBadge: boolean
-  readonly titleKey: ApsisShellLocaleKey
-  readonly defaultExpanded: boolean
 }
 
 export interface ParsedOpeningHandoffEntry {
@@ -462,20 +333,6 @@ export function countOpeningMemoryEntries(
   return (hasCore ? 1 : 0) + sharedCount + handoffCount + (hasAway ? 1 : 0)
 }
 
-export const EMPTY_WING_CONVERSATION_DATA: WingConversationData = Object.freeze({
-  memory: Object.freeze({
-    recalled: Object.freeze([]),
-    saved: Object.freeze([]),
-  }),
-  files: Object.freeze([]),
-  subagents: Object.freeze([]),
-  media: Object.freeze([]),
-  skills: Object.freeze({
-    skills: Object.freeze([]),
-    handoff: null,
-  }),
-})
-
 // ---------------------------------------------------------------------------
 // Flexible session event/node input types (zero hard coupling to DSH packages)
 // ---------------------------------------------------------------------------
@@ -496,7 +353,10 @@ export interface WingEventContentBlockLike {
   readonly size?: number
   readonly sizeBytes?: number
   readonly language?: string
+  readonly kind?: string
   readonly toolName?: string
+  readonly arguments?: unknown
+  readonly argsRaw?: unknown
   readonly args?: unknown
   readonly input?: unknown
   readonly [key: string]: unknown
@@ -509,6 +369,7 @@ export interface WingSessionEventLike {
   readonly id?: string
   readonly source?: unknown
   readonly content?: readonly WingEventContentBlockLike[]
+  readonly blocks?: readonly WingEventContentBlockLike[]
   readonly text?: string
   readonly attachments?: readonly unknown[]
   readonly skillNames?: readonly string[]
@@ -516,6 +377,7 @@ export interface WingSessionEventLike {
     readonly kind?: string
     readonly source?: unknown
     readonly content?: readonly WingEventContentBlockLike[]
+    readonly blocks?: readonly WingEventContentBlockLike[]
     readonly text?: string
     readonly attachments?: readonly unknown[]
     readonly skillNames?: readonly string[]
@@ -860,7 +722,93 @@ export function splitFilePath(filePath: string): {
 }
 
 /**
- * Normalizes and deduplicates workspace changed file entries.
+ * Normalizes a turn working directory (`cwd`) for stable path composition while preserving case.
+ */
+export function normalizeChangedFileCwd(cwd: string | null | undefined): string | undefined {
+  const raw = nonEmptyString(cwd)
+  if (!raw) return undefined
+  const slashed = raw.replace(/\\/g, '/')
+  if (slashed === '/') return '/'
+  if (/^[A-Za-z]:\/+$/.test(slashed)) return `${slashed[0]!.toUpperCase()}:/`
+  const trimmed = slashed.replace(/\/+$/, '')
+  return /^[A-Za-z]:$/.test(trimmed) ? `${trimmed[0]!.toUpperCase()}:/` : trimmed
+}
+
+function isAbsoluteFilePath(rawPath: string): boolean {
+  return /^(?:[A-Za-z]:[\\/]|\/|~\/)/.test(rawPath)
+}
+
+function collapseDotSegments(slashedPath: string): string {
+  const winDriveMatch = /^([A-Za-z]:)(\/.*)$/.exec(slashedPath)
+  const prefix = winDriveMatch
+    ? `${winDriveMatch[1]!.toUpperCase()}/`
+    : slashedPath.startsWith('/')
+      ? '/'
+      : slashedPath.startsWith('~/')
+        ? '~/'
+        : ''
+  const rest = winDriveMatch
+    ? winDriveMatch[2]!.slice(1)
+    : prefix
+      ? slashedPath.slice(prefix.length)
+      : slashedPath
+
+  const out: string[] = []
+  for (const part of rest.split('/')) {
+    if (!part || part === '.') continue
+    if (part === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') {
+        out.pop()
+      } else if (!prefix) {
+        out.push('..')
+      }
+      continue
+    }
+    out.push(part)
+  }
+  if (prefix) return `${prefix}${out.join('/')}`
+  return out.join('/')
+}
+
+/**
+ * Joins a normalized turn `cwd` and a relative file path into one canonical identity path.
+ * Preserves case so case-sensitive workspaces never fold distinct filenames.
+ */
+export function resolveChangedFilePathWithCwd(
+  rawPath: string,
+  cwd?: string | null,
+): string {
+  const slashedPath = rawPath.replace(/\\/g, '/')
+  if (isAbsoluteFilePath(slashedPath)) {
+    return collapseDotSegments(slashedPath)
+  }
+  const normalizedCwd = normalizeChangedFileCwd(cwd)
+  if (!normalizedCwd) {
+    return slashedPath.replace(/^(?:\.\/)+/, '')
+  }
+  const sep = normalizedCwd.endsWith('/') ? '' : '/'
+  return collapseDotSegments(`${normalizedCwd}${sep}${slashedPath}`)
+}
+
+/**
+ * Computes the canonical deduplication identity for a changed file using `(cwd, normalizedPath)`
+ * so same-named files across different turn working directories remain distinct (`U04`).
+ */
+export function buildChangedFileIdentityKey(
+  rawPath: string,
+  cwd?: string | null,
+): string {
+  const resolved = resolveChangedFilePathWithCwd(rawPath, cwd)
+  const normalizedCwd = normalizeChangedFileCwd(cwd)
+  if (!normalizedCwd || isAbsoluteFilePath(resolved)) {
+    return resolved
+  }
+  return `${normalizedCwd}::${resolved}`
+}
+
+/**
+ * Normalizes and deduplicates workspace changed file entries by `(cwd, normalizedPath)`.
+ * Display paths remain presentation labels only and never collapse files from different directories.
  */
 export function normalizeChangedFiles(
   files: readonly WingChangedFileInput[] | null | undefined,
@@ -873,14 +821,16 @@ export function normalizeChangedFiles(
   for (let i = 0; i < files.length; i += 1) {
     const raw = files[i]
     if (!raw || typeof raw !== 'object') continue
-    const rawPath = nonEmptyPath(raw.display) ?? nonEmptyPath(raw.path)
-    if (!rawPath) continue
+    const canonicalPath = nonEmptyPath(raw.path) ?? nonEmptyPath(raw.display)
+    if (!canonicalPath) continue
+    const displayLabel = nonEmptyPath(raw.display) ?? canonicalPath
+    const normalizedCwd = normalizeChangedFileCwd(raw.cwd)
+    const identityKey = buildChangedFileIdentityKey(canonicalPath, normalizedCwd)
 
-    const normalizedKey = rawPath.replace(/\\/g, '/')
     // A projection can enrich a presented/produced path, but must never lose
     // a host diff's original turn, seq and fileIndex.
-    if (byKey.get(normalizedKey)?.sourceKind === 'changes' && raw.sourceKind !== 'changes') continue
-    const parts = splitFilePath(rawPath)
+    if (byKey.get(identityKey)?.sourceKind === 'changes' && raw.sourceKind !== 'changes') continue
+    const parts = splitFilePath(displayLabel)
     const basename = nonEmptyString(raw.basename) ?? parts.basename
     const added = asNonNegativeInt(raw.added)
     const deleted = asNonNegativeInt(raw.deleted)
@@ -895,7 +845,10 @@ export function normalizeChangedFiles(
     }
 
     const entry: WingChangedFileItem = {
-      path: rawPath,
+      path: canonicalPath,
+      ...(displayLabel !== canonicalPath ? { display: displayLabel } : {}),
+      ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
+      identityKey,
       basename,
       ...(parts.directory ? { directory: parts.directory } : {}),
       added,
@@ -910,10 +863,10 @@ export function normalizeChangedFiles(
         typeof raw.fileIndex === 'number' && Number.isFinite(raw.fileIndex) ? raw.fileIndex : i,
     }
 
-    if (!byKey.has(normalizedKey)) {
-      order.push(normalizedKey)
+    if (!byKey.has(identityKey)) {
+      order.push(identityKey)
     }
-    byKey.set(normalizedKey, entry)
+    byKey.set(identityKey, entry)
   }
 
   return order.map(key => byKey.get(key)!).filter(Boolean)
@@ -938,11 +891,12 @@ export function buildChangesSummaryUrl(sessionId: string, seq: number): string {
 export function parseHostChangesSummary(value: unknown): WingHostChangesSummaryLike | null {
   const rec = asPlainRecord(value)
   if (!rec) return null
-  const { turn, files, total, added, deleted } = rec
+  const { turn, cwd, files, total, added, deleted } = rec
   if (
     typeof turn !== 'number' ||
     !Number.isSafeInteger(turn) ||
     turn < 1 ||
+    (cwd !== undefined && typeof cwd !== 'string') ||
     typeof total !== 'number' ||
     !Number.isSafeInteger(total) ||
     typeof added !== 'number' ||
@@ -982,8 +936,10 @@ export function parseHostChangesSummary(value: unknown): WingHostChangesSummaryL
     })
   }
 
+  const normalizedCwd = normalizeChangedFileCwd(cwd)
   return {
     turn,
+    ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
     files: parsedFiles,
     total,
     added,
@@ -1163,26 +1119,6 @@ export function isTransientTempFilePath(
   return ABSOLUTE_OS_TEMP_PATH_RE.test(candidate)
 }
 
-export function hasOpeningMemorySignal(
-  opening: ApsisSessionOpeningMemoryLike | null | undefined,
-): boolean {
-  if (!opening) return false
-  if (
-    opening.status === 'incognito' ||
-    opening.status === 'group_ephemeral' ||
-    opening.status === 'disabled'
-  ) {
-    return true
-  }
-  return (
-    (opening.coreLineCount ?? 0) > 0 ||
-    (typeof opening.coreMarkdown === 'string' && opening.coreMarkdown.trim().length > 0) ||
-    (Array.isArray(opening.sharedFacts) && opening.sharedFacts.length > 0) ||
-    (Array.isArray(opening.handoffEntries) && opening.handoffEntries.length > 0) ||
-    Boolean(opening.soloAwaySummary && opening.soloAwaySummary.trim().length > 0)
-  )
-}
-
 export function extractChangedFilesFromDeliverables(input: {
   readonly timeline?: WingTimelineSnapshotLike | null
   readonly events?: readonly WingSessionEventLike[] | null
@@ -1193,8 +1129,8 @@ export function extractChangedFilesFromDeliverables(input: {
   const order: string[] = []
 
   const upsert = (entry: WingChangedFileInput, richness: number): void => {
-    const rawPath = nonEmptyPath(entry.display) ?? nonEmptyPath(entry.path)
-    if (!rawPath) return
+    const canonicalPath = nonEmptyPath(entry.path) ?? nonEmptyPath(entry.display)
+    if (!canonicalPath) return
     // Always preserve authoritative host `ChangesSummary` / `workspace/changes` diff records (richness >= 3);
     // only filter absolute OS scratch paths on heuristic tool/deliverable extractions (`UX4-P2-16`).
     const isAuthoritativeChange = entry.sourceKind === 'changes' || richness >= 3
@@ -1205,15 +1141,17 @@ export function extractChangedFilesFromDeliverables(input: {
     ) {
       return
     }
-    const key = rawPath.replace(/\\/g, '/')
+    const normalizedCwd = normalizeChangedFileCwd(entry.cwd)
+    const key = buildChangedFileIdentityKey(canonicalPath, normalizedCwd)
+    const normalizedEntry: WingChangedFileInput = normalizedCwd ? { ...entry, cwd: normalizedCwd } : entry
     const existing = byPath.get(key)
     if (!existing) {
       order.push(key)
-      byPath.set(key, { input: entry, richness })
+      byPath.set(key, { input: normalizedEntry, richness })
       return
     }
     if (richness >= existing.richness) {
-      byPath.set(key, { input: entry, richness })
+      byPath.set(key, { input: normalizedEntry, richness })
     }
   }
 
@@ -1321,6 +1259,7 @@ export function extractChangedFilesFromDeliverables(input: {
       } else if (rawEvent.type === 'workspace/changes' && dataRec && Array.isArray(dataRec.files)) {
         const turn = typeof dataRec.turn === 'number' ? dataRec.turn : undefined
         const seq = typeof rawEvent.seq === 'number' ? rawEvent.seq : undefined
+        const eventCwd = normalizeChangedFileCwd(typeof dataRec.cwd === 'string' ? dataRec.cwd : undefined)
         for (let i = 0; i < dataRec.files.length; i += 1) {
           const fRec = asPlainRecord(dataRec.files[i])
           const path = nonEmptyPath(fRec?.path)
@@ -1330,6 +1269,7 @@ export function extractChangedFilesFromDeliverables(input: {
             {
               path,
               display,
+              ...(eventCwd ? { cwd: eventCwd } : {}),
               added: asNonNegativeInt(fRec?.added),
               deleted: asNonNegativeInt(fRec?.deleted),
               ...(typeof fRec?.status === 'string' ? { status: fRec.status } : {}),
@@ -1355,12 +1295,14 @@ export function extractChangedFilesFromDeliverables(input: {
   for (const { seq } of announcements) {
     const summary = readSummary(seq)
     if (!summary) continue
+    const summaryCwd = normalizeChangedFileCwd(summary.cwd)
     for (let i = 0; i < summary.files.length; i += 1) {
       const file = summary.files[i]!
       upsert(
         {
           path: file.path,
           display: file.display,
+          ...(summaryCwd ? { cwd: summaryCwd } : {}),
           added: file.added,
           deleted: file.deleted,
           sourceKind: 'changes',
@@ -1376,254 +1318,6 @@ export function extractChangedFilesFromDeliverables(input: {
   }
 
   return order.map(key => byPath.get(key)!.input)
-}
-
-/**
- * Aggregates child subagent sessions (`parentId === sessionId`), active/queued scheduler
- * background tasks, and memory dreaming progress into one unified section list.
- */
-export function aggregateSubagentsAndTasks(input: {
-  readonly sessionId: string | null | undefined
-  readonly sessions?: readonly WingSessionRecordLike[] | null
-  readonly subagentCatalog?: readonly WingSubagentCatalogEntryLike[] | null
-  readonly teamTasks?: readonly WingTeamTaskLike[] | null
-  readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
-  readonly memorySnapshot?: ApsisMemorySnapshotLike | null
-  readonly agentId?: string | null
-  readonly untitledFallback?: string
-}): readonly WingSubagentSectionItem[] {
-  const results: WingSubagentSectionItem[] = []
-  const targetSessionId = normalizeApsisSessionId(input.sessionId)
-  const untitledFallback = nonEmptyString(input.untitledFallback) ?? 'Untitled session'
-
-  const catalogById = new Map<string, WingSubagentCatalogEntryLike>()
-  if (Array.isArray(input.subagentCatalog)) {
-    for (const entry of input.subagentCatalog) {
-      const cid = nonEmptyString(entry?.id)
-      if (!cid) continue
-      const norm = normalizeApsisSessionId(cid)
-      if (norm) catalogById.set(norm, entry)
-    }
-  }
-
-  const seenSubagents = new Set<string>()
-  const sessionsById = new Map<string, WingSessionRecordLike>()
-  if (Array.isArray(input.sessions)) {
-    for (const sess of input.sessions) {
-      const cid = nonEmptyString(sess?.id) ?? nonEmptyString(sess?.sessionId)
-      const norm = normalizeApsisSessionId(cid)
-      if (norm) sessionsById.set(norm, sess)
-    }
-  }
-
-  // 1a. Authoritative `subagentCatalog` entries (carry clean human `name`/`label` & `mode` for rightbar chat)
-  if (targetSessionId && Array.isArray(input.subagentCatalog)) {
-    for (const entry of input.subagentCatalog) {
-      const childId = nonEmptyString(entry?.id)
-      if (!childId) continue
-      const normalizedChild = normalizeApsisSessionId(childId)
-      if (!normalizedChild || normalizedChild === targetSessionId || seenSubagents.has(normalizedChild)) {
-        continue
-      }
-      seenSubagents.add(normalizedChild)
-      const sess = sessionsById.get(normalizedChild)
-      const rawStatus = nonEmptyString(sess?.status)?.toLowerCase()
-      let status: WingSubagentStatus = 'done'
-      if (sess?.running === true || rawStatus === 'running' || rawStatus === 'active') {
-        status = 'running'
-      } else if (
-        sess?.hasError === true ||
-        Boolean(sess?.error) ||
-        rawStatus === 'error' ||
-        rawStatus === 'failed'
-      ) {
-        status = 'error'
-      }
-      const cleanTitle =
-        nonEmptyString(entry.name) ??
-        nonEmptyString(entry.label) ??
-        nonEmptyString(sess?.title) ??
-        untitledFallback
-      const mode = nonEmptyString(entry.mode)
-      results.push({
-        kind: 'subagent',
-        id: `subagent:${normalizedChild}`,
-        sessionId: childId,
-        parentId: input.sessionId ?? targetSessionId,
-        title: cleanTitle,
-        status,
-        ...(mode ? { mode } : {}),
-        canOpen: mode !== 'external',
-        ...(typeof sess?.updatedAt === 'number' && Number.isFinite(sess.updatedAt)
-          ? { updatedAt: sess.updatedAt }
-          : typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt)
-            ? { updatedAt: entry.createdAt }
-            : {}),
-      })
-    }
-  }
-
-  // 1b. Fallback direct child subagent sessions (`origin === 'subagent'` & `parentId === sessionId`)
-  // Strictly requires `origin === 'subagent'` (or catalog membership) so normal forks & `/btw` branches
-  // are never mistaken for subagents (`UX4-P2-12`).
-  if (targetSessionId && Array.isArray(input.sessions)) {
-    for (const sess of input.sessions) {
-      if (!sess || typeof sess !== 'object') continue
-      const rawParentId = nonEmptyString(sess.parentId) ?? nonEmptyString(sess.parentSessionId)
-      if (!rawParentId) continue
-      if (normalizeApsisSessionId(rawParentId) !== targetSessionId) continue
-
-      const childId = nonEmptyString(sess.id) ?? nonEmptyString(sess.sessionId)
-      if (!childId) continue
-      const normalizedChild = normalizeApsisSessionId(childId)
-      if (!normalizedChild || normalizedChild === targetSessionId || seenSubagents.has(normalizedChild)) {
-        continue
-      }
-      const cat = catalogById.get(normalizedChild)
-      const isVerifiedSubagent =
-        nonEmptyString(sess.origin)?.toLowerCase() === 'subagent' || cat !== undefined
-      if (!isVerifiedSubagent) continue
-      seenSubagents.add(normalizedChild)
-
-      const rawStatus = nonEmptyString(sess.status)?.toLowerCase()
-      let status: WingSubagentStatus = 'done'
-      if (sess.running === true || rawStatus === 'running' || rawStatus === 'active') {
-        status = 'running'
-      } else if (
-        sess.hasError === true ||
-        Boolean(sess.error) ||
-        rawStatus === 'error' ||
-        rawStatus === 'failed'
-      ) {
-        status = 'error'
-      }
-
-      const mode = nonEmptyString(cat?.mode) ?? 'unknown'
-      results.push({
-        kind: 'subagent',
-        id: `subagent:${normalizedChild}`,
-        sessionId: childId,
-        parentId: rawParentId,
-        title:
-          nonEmptyString(cat?.name) ??
-          nonEmptyString(cat?.label) ??
-          nonEmptyString(sess.title) ??
-          untitledFallback,
-        status,
-        mode,
-        canOpen: mode !== 'external',
-        ...(typeof sess.updatedAt === 'number' && Number.isFinite(sess.updatedAt)
-          ? { updatedAt: sess.updatedAt }
-          : {}),
-      })
-    }
-  }
-
-  // 1c. Shared Agent Team tasks (`useProjection('agentTeam')`)
-  if (Array.isArray(input.teamTasks) && input.teamTasks.length > 0) {
-    const rankStatus = (s: 'in_progress' | 'pending' | 'completed'): number =>
-      s === 'in_progress' ? 0 : s === 'pending' ? 1 : 2
-    const activeTasks: WingTeamTaskItem[] = []
-    for (const task of input.teamTasks) {
-      if (!task || typeof task !== 'object') continue
-      const rawStatus = nonEmptyString(task.status)?.toLowerCase()
-      if (rawStatus === 'deleted') continue
-      const subject = nonEmptyString(task.subject)
-      if (!subject) continue
-      const status: 'in_progress' | 'pending' | 'completed' =
-        rawStatus === 'in_progress'
-          ? 'in_progress'
-          : rawStatus === 'completed'
-            ? 'completed'
-            : 'pending'
-      const taskId = nonEmptyString(task.id) ?? subject
-      const ownerName = nonEmptyString(task.ownerName)
-      activeTasks.push({
-        kind: 'team_task',
-        id: `team_task:${taskId}`,
-        subject,
-        status,
-        ...(ownerName ? { ownerName } : {}),
-      })
-    }
-    activeTasks.sort((a, b) => rankStatus(a.status) - rankStatus(b.status))
-    results.push(...activeTasks)
-  }
-
-  // 2. Memory dreaming progress (running or queued)
-  const resolvedAgentId =
-    nonEmptyString(input.agentId) ??
-    nonEmptyString(lookupBySessionId(input.memorySnapshot?.sessionAgents, input.sessionId)) ??
-    nonEmptyString(input.memorySnapshot?.defaultAgentId)
-
-  const agentMemoryView =
-    resolvedAgentId &&
-    input.memorySnapshot?.agents &&
-    Object.prototype.hasOwnProperty.call(input.memorySnapshot.agents, resolvedAgentId)
-      ? input.memorySnapshot.agents[resolvedAgentId]
-      : undefined
-
-  const dreaming = agentMemoryView?.dreaming
-  const hasActiveDreaming = dreaming?.state === 'running' || dreaming?.state === 'queued'
-  if (hasActiveDreaming && resolvedAgentId) {
-    results.push({
-      kind: 'dreaming',
-      id: `dreaming:${resolvedAgentId}`,
-      agentId: resolvedAgentId,
-      status: dreaming.state === 'running' ? 'running' : 'queued',
-      ...(nonEmptyString(dreaming.progress?.phase) ? { phase: dreaming.progress!.phase.trim() } : {}),
-      ...(typeof dreaming.progress?.done === 'number' && Number.isFinite(dreaming.progress.done)
-        ? { done: Math.max(0, Math.floor(dreaming.progress.done)) }
-        : {}),
-      ...(typeof dreaming.progress?.total === 'number' && Number.isFinite(dreaming.progress.total)
-        ? { total: Math.max(0, Math.floor(dreaming.progress.total)) }
-        : {}),
-    })
-  }
-
-  // 3. Core-infra scheduler running & queued background tasks
-  const scheduler = input.coreInfraSnapshot?.scheduler
-  const seenTaskIds = new Set<string>()
-  const pushTasks = (
-    list: readonly ApsisBackgroundTaskSummaryLike[] | undefined,
-    status: 'running' | 'queued',
-  ): void => {
-    if (!Array.isArray(list)) return
-    for (const task of list) {
-      if (!task || typeof task !== 'object') continue
-      if (isInternalBackgroundTask(task)) continue
-      const taskId = nonEmptyString(task.id)
-      const taskKind = nonEmptyString(task.kind) ?? 'task'
-      const dedupeKey = taskId ?? `${status}:${taskKind}:${nonEmptyString(task.label) ?? ''}`
-      if (seenTaskIds.has(dedupeKey)) continue
-
-      // Avoid duplicating an identical dreaming row when the rich Dreaming progress entry is already shown.
-      const lowerKind = taskKind.toLowerCase()
-      if (hasActiveDreaming && (lowerKind === 'dreaming' || lowerKind === 'memory:dreaming')) {
-        continue
-      }
-
-      seenTaskIds.add(dedupeKey)
-      results.push({
-        kind: 'background_task',
-        id: `task:${dedupeKey}`,
-        label: nonEmptyString(task.label) ?? taskKind,
-        taskKind,
-        status,
-        ...(nonEmptyString(task.scopeKey) ? { scopeKey: task.scopeKey!.trim() } : {}),
-        ...(task.priority === 'high' || task.priority === 'normal' || task.priority === 'low'
-          ? { priority: task.priority }
-          : {}),
-      })
-    }
-  }
-
-  if (scheduler) {
-    pushTasks(scheduler.runningTasks, 'running')
-    pushTasks(scheduler.queuedTasks, 'queued')
-  }
-
-  return results
 }
 
 const CODE_FILE_EXT_RE =
@@ -2199,9 +1893,67 @@ export function resolveHandoffAnchor(input: {
   return null
 }
 
+function parseSkillNameFromToolArgs(rawArgs: unknown): string | undefined {
+  let rec: Record<string, unknown> | null = null
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim()
+    if (!trimmed) return undefined
+    try {
+      rec = asPlainRecord(JSON.parse(trimmed))
+    } catch {
+      return undefined
+    }
+  } else {
+    rec = asPlainRecord(rawArgs)
+  }
+  if (!rec) return undefined
+  return nonEmptyString(rec.name) ?? nonEmptyString(rec.skill)
+}
+
+function readFrozenChatSkillPolicy(
+  events: readonly WingSessionEventLike[] | null | undefined,
+): { readonly chatAllowedSkills: readonly string[]; readonly blockedSkills: readonly string[] } | null {
+  if (!Array.isArray(events)) return null
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const rawEvent = events[i]
+    if (!rawEvent || typeof rawEvent !== 'object') continue
+    const dataRec = asPlainRecord(rawEvent.data)
+    const candidate =
+      dataRec?.type === 'plugin:apsis-agent-profile/chat-skills-freeze'
+        ? (asPlainRecord(dataRec.payload) ?? asPlainRecord(dataRec.record) ?? asPlainRecord(dataRec.data) ?? dataRec)
+        : rawEvent.type === 'plugin:apsis-agent-profile/chat-skills-freeze'
+          ? (dataRec ?? asPlainRecord(rawEvent))
+          : null
+    if (!candidate) continue
+    if (!Array.isArray(candidate.chatAllowedSkills) && !Array.isArray(candidate.blockedSkills)) {
+      continue
+    }
+    return {
+      chatAllowedSkills: Array.isArray(candidate.chatAllowedSkills)
+        ? candidate.chatAllowedSkills.filter((v): v is string => typeof v === 'string')
+        : [],
+      blockedSkills: Array.isArray(candidate.blockedSkills)
+        ? candidate.blockedSkills.filter((v): v is string => typeof v === 'string')
+        : [],
+    }
+  }
+  return null
+}
+
+const SKILL_SOURCE_PRIORITY: Readonly<Record<WingSkillSource, number>> = Object.freeze({
+  invoked: 3,
+  available: 2,
+  profile: 1,
+})
+
 /**
- * Derives active skills from the agent's `profile.skillFilter` and session-activated skills
- * (excluding any skills listed in `profile.skillFilter.blockedSkills`).
+ * Derives skills for the current session while keeping provenance distinct:
+ * 1. `'invoked'`: skills genuinely invoked in session history (`skill-invocation` source, rc.5
+ *    `tool/call` `arguments` JSON, projected `tool-call` `argsRaw` JSON, or `skillNames`).
+ * 2. `'available'`: turn-available skills (`sessionSkills` projection & `skill-catalog` entries).
+ * 3. `'profile'`: Chat-mode profile allowlist (`chatAllowedSkills`, preferring frozen session
+ *    policy when recorded), strictly gated to `modeKind === 'chat'` so Task/Creator modes never
+ *    inherit chat-only defaults (`U05`).
  */
 export function aggregateActiveSkills(input: {
   readonly profile?: ApsisAgentProfileSummaryLike | null
@@ -2209,8 +1961,11 @@ export function aggregateActiveSkills(input: {
   readonly sessionSkills?: readonly (string | { readonly name: string; readonly description?: string })[] | null
   readonly events?: readonly WingSessionEventLike[] | null
 }): readonly WingSkillItem[] {
+  const frozenPolicy = readFrozenChatSkillPolicy(input.events)
+  const effectiveBlockedList =
+    frozenPolicy?.blockedSkills ?? input.profile?.skillFilter?.blockedSkills ?? []
   const blocked = new Set<string>(
-    (input.profile?.skillFilter?.blockedSkills ?? [])
+    effectiveBlockedList
       .map(name => name.trim())
       .filter(name => name.length > 0),
   )
@@ -2220,303 +1975,177 @@ export function aggregateActiveSkills(input: {
 
   const registerSkill = (
     rawName: string | undefined,
-    source: 'profile' | 'session',
+    source: WingSkillSource,
     description?: string,
   ): void => {
     const name = nonEmptyString(rawName)
-    if (!name || blocked.has(name)) return
+    if (!name) return
+    if (source !== 'invoked' && blocked.has(name)) return
+    const cleanDesc = nonEmptyString(description)
     const existing = byName.get(name)
     if (!existing) {
       order.push(name)
       byName.set(name, {
         id: `skill:${name}`,
         name,
-        ...(nonEmptyString(description) ? { description: description!.trim() } : {}),
+        ...(cleanDesc ? { description: cleanDesc } : {}),
         source,
       })
       return
     }
-    // Prefer 'session' provenance and richer description when seen from both sources.
+    const nextSource =
+      SKILL_SOURCE_PRIORITY[source] > SKILL_SOURCE_PRIORITY[existing.source]
+        ? source
+        : existing.source
     byName.set(name, {
       ...existing,
-      source: existing.source === 'session' || source === 'session' ? 'session' : 'profile',
+      source: nextSource,
       ...(existing.description
         ? { description: existing.description }
-        : nonEmptyString(description)
-          ? { description: description!.trim() }
+        : cleanDesc
+          ? { description: cleanDesc }
           : {}),
     })
   }
 
-  // 1. Explicitly provided session-active skills
+  // 1. Identify failed tool calls so errored `skill` tool invocations are not reported as invoked.
+  const failedToolCallIds = new Set<string>()
+  if (Array.isArray(input.events)) {
+    for (const rawEvent of input.events) {
+      if (!rawEvent || typeof rawEvent !== 'object') continue
+      const dataRec = asPlainRecord(rawEvent.data)
+      if (rawEvent.type === 'tool/result' && dataRec) {
+        const msgRec = asPlainRecord(dataRec.message)
+        if (msgRec?.isError === true) {
+          const srcRec = asPlainRecord(msgRec.source)
+          const callId =
+            nonEmptyString(srcRec?.callId) ??
+            (typeof srcRec?.callId === 'number' ? String(srcRec.callId) : undefined)
+          if (callId) failedToolCallIds.add(callId)
+        }
+      }
+    }
+  }
+
+  // 2. Skills genuinely invoked in session events & projected chat nodes (`source: 'invoked'`)
+  const catalogAvailable: Array<{ readonly name: string; readonly description?: string }> = []
+  if (Array.isArray(input.events)) {
+    for (const rawEvent of input.events) {
+      if (!rawEvent || typeof rawEvent !== 'object') continue
+      const rawRec = asPlainRecord(rawEvent)
+      const dataRec = asPlainRecord(rawEvent.data)
+      const { source, content, skillNames } = unwrapEventPayload(rawEvent)
+
+      if (Array.isArray(skillNames)) {
+        for (const name of skillNames) {
+          registerSkill(name, 'invoked')
+        }
+      }
+
+      const srcRec = asPlainRecord(source)
+      if (srcRec?.kind === 'skill-invocation') {
+        registerSkill(nonEmptyString(srcRec.skillName) ?? nonEmptyString(srcRec.name), 'invoked')
+      } else if (srcRec?.kind === 'skill-catalog' && Array.isArray(srcRec.entries)) {
+        catalogAvailable.length = 0
+        for (const entry of srcRec.entries) {
+          const entryRec = asPlainRecord(entry)
+          const entryName = nonEmptyString(entryRec?.name)
+          if (!entryName) continue
+          const entryDesc = nonEmptyString(entryRec?.description)
+          catalogAvailable.push({
+            name: entryName,
+            ...(entryDesc ? { description: entryDesc } : {}),
+          })
+        }
+      }
+
+      // rc.5 raw `tool/call` event (`data: { callId, name: 'skill', arguments: '{"name":"..."}' }`)
+      if (rawEvent.type === 'tool/call' && dataRec) {
+        const toolName = nonEmptyString(dataRec.name) ?? nonEmptyString(dataRec.toolName)
+        const callId =
+          nonEmptyString(dataRec.callId) ??
+          (typeof dataRec.callId === 'number' ? String(dataRec.callId) : undefined)
+        if (toolName === 'skill' && (!callId || !failedToolCallIds.has(callId))) {
+          registerSkill(
+            parseSkillNameFromToolArgs(
+              dataRec.arguments ?? dataRec.argsRaw ?? dataRec.args ?? dataRec.input,
+            ),
+            'invoked',
+          )
+        }
+      }
+
+      // Projected tool node (`kind: 'tool'`, carrying `name`/`toolName` and `argsRaw`/`arguments`)
+      const nodeKind = nonEmptyString(rawEvent.kind) ?? nonEmptyString(dataRec?.kind)
+      if (nodeKind === 'tool' || nodeKind === 'tool-call') {
+        const toolRec = dataRec && (dataRec.name || dataRec.toolName) ? dataRec : rawRec
+        const toolName = nonEmptyString(toolRec?.name) ?? nonEmptyString(toolRec?.toolName)
+        const isError = toolRec?.isError === true || toolRec?.status === 'error'
+        const callId =
+          nonEmptyString(toolRec?.callId) ??
+          (typeof toolRec?.callId === 'number' ? String(toolRec.callId) : undefined)
+        if (toolName === 'skill' && !isError && (!callId || !failedToolCallIds.has(callId))) {
+          registerSkill(
+            parseSkillNameFromToolArgs(
+              toolRec?.argsRaw ?? toolRec?.arguments ?? toolRec?.args ?? toolRec?.input,
+            ),
+            'invoked',
+          )
+        }
+      }
+
+      // Content blocks & rc.5 projected assistant `blocks[]` (`argsRaw` / `arguments` JSON or legacy `args`/`input`)
+      const blockLists: (readonly WingEventContentBlockLike[] | undefined)[] = [
+        content,
+        Array.isArray(rawEvent.blocks) ? rawEvent.blocks : undefined,
+        Array.isArray(dataRec?.blocks) ? (dataRec.blocks as readonly WingEventContentBlockLike[]) : undefined,
+      ]
+      for (const list of blockLists) {
+        if (!Array.isArray(list)) continue
+        for (const block of list) {
+          if (!block || typeof block !== 'object') continue
+          const toolName = nonEmptyString(block.toolName) ?? nonEmptyString(block.name)
+          if (toolName !== 'skill') continue
+          const callId =
+            nonEmptyString(block.callId) ??
+            (typeof block.callId === 'number' ? String(block.callId) : undefined) ??
+            nonEmptyString(block.id)
+          if (callId && failedToolCallIds.has(callId)) continue
+          registerSkill(
+            parseSkillNameFromToolArgs(
+              block.argsRaw ?? block.arguments ?? block.args ?? block.input,
+            ),
+            'invoked',
+          )
+        }
+      }
+    }
+  }
+
+  // 3. Turn-available skills from projection & published `skill-catalog` (`source: 'available'`)
   if (Array.isArray(input.sessionSkills)) {
     for (const entry of input.sessionSkills) {
       if (typeof entry === 'string') {
-        registerSkill(entry, 'session')
+        registerSkill(entry, 'available')
       } else if (entry && typeof entry === 'object') {
-        registerSkill(entry.name, 'session', entry.description)
+        registerSkill(entry.name, 'available', entry.description)
       }
     }
   }
-
-  // 2. Skills invoked or attached inside session events
-  if (Array.isArray(input.events)) {
-    for (const rawEvent of input.events) {
-      const { source, content, skillNames } = unwrapEventPayload(rawEvent)
-      if (Array.isArray(skillNames)) {
-        for (const name of skillNames) {
-          registerSkill(name, 'session')
-        }
-      }
-      const srcRec = asPlainRecord(source)
-      if (srcRec?.kind === 'skill-invocation') {
-        registerSkill(nonEmptyString(srcRec.skillName) ?? nonEmptyString(srcRec.name), 'session')
-      }
-      if (Array.isArray(content)) {
-        for (const block of content) {
-          if (!block || typeof block !== 'object') continue
-          const toolName = nonEmptyString(block.toolName) ?? nonEmptyString(block.name)
-          if (toolName === 'skill') {
-            const argsRec = asPlainRecord(block.args) ?? asPlainRecord(block.input)
-            registerSkill(
-              nonEmptyString(argsRec?.name) ?? nonEmptyString(argsRec?.skill),
-              'session',
-            )
-          }
-        }
-      }
-    }
+  for (const entry of catalogAvailable) {
+    registerSkill(entry.name, 'available', entry.description)
   }
 
-  // 3. Profile-level allowed skills (`profile.skillFilter.chatAllowedSkills`)
-  const profileAllowed = input.profile?.skillFilter?.chatAllowedSkills
-  if (Array.isArray(profileAllowed)) {
-    for (const name of profileAllowed) {
-      registerSkill(name, 'profile')
+  // 4. Profile-level Chat allowlist (`chatAllowedSkills`) ONLY applies to Chat Mode (`U05`).
+  if (input.modeKind === 'chat') {
+    const profileAllowed =
+      frozenPolicy?.chatAllowedSkills ?? input.profile?.skillFilter?.chatAllowedSkills
+    if (Array.isArray(profileAllowed)) {
+      for (const name of profileAllowed) {
+        registerSkill(name, 'profile')
+      }
     }
   }
 
   return order.map(name => byName.get(name)!).filter(Boolean)
-}
-
-/**
- * Convenience aggregator that assembles the complete 5-section `WingConversationData`
- * from live Apsis snapshots, session events, subagent sessions, changed files, and skills.
- */
-export function buildWingConversationData(input: {
-  readonly sessionId: string | null | undefined
-  readonly events?: readonly WingSessionEventLike[] | null
-  readonly timeline?: WingTimelineSnapshotLike | null
-  readonly changesSummariesBySeq?:
-    | Readonly<Record<number, WingHostChangesSummaryLike>>
-    | ReadonlyMap<number, WingHostChangesSummaryLike>
-    | null
-  readonly openingMemory?: ApsisSessionOpeningMemoryLike | null
-  readonly savedMemories?: readonly ApsisSessionMemoryItemLike[] | null
-  readonly artifacts?: readonly WingArtifactItem[] | null
-  readonly changedFiles?: readonly WingChangedFileInput[] | null
-  readonly sessions?: readonly WingSessionRecordLike[] | null
-  readonly subagentCatalog?: readonly WingSubagentCatalogEntryLike[] | null
-  readonly teamTasks?: readonly WingTeamTaskLike[] | null
-  readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
-  readonly memorySnapshot?: ApsisMemorySnapshotLike | null
-  readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
-  readonly agentId?: string | null
-  readonly modeKind?: ApsisSessionModeKind
-  readonly extraMedia?: readonly WingMediaAttachmentItem[] | null
-  readonly sessionSkills?: readonly (string | { readonly name: string; readonly description?: string })[] | null
-  readonly workspaceCwd?: string | null
-  readonly untitledFallback?: string
-}): WingConversationData {
-  const liveSession = lookupBySessionId(input.agentsSnapshot?.sessions, input.sessionId)
-  const resolvedAgentId =
-    nonEmptyString(input.agentId) ??
-    nonEmptyString(liveSession?.agentId) ??
-    nonEmptyString(lookupBySessionId(input.memorySnapshot?.sessionAgents, input.sessionId)) ??
-    nonEmptyString(input.agentsSnapshot?.activeAgentId) ??
-    nonEmptyString(input.agentsSnapshot?.defaultAgentId) ??
-    nonEmptyString(input.memorySnapshot?.defaultAgentId) ??
-    null
-
-  const recalled = aggregateRecalledMemories(input.events)
-  const saved = normalizeSavedMemoryItems(input.savedMemories, resolvedAgentId)
-  const deliverableFiles = extractChangedFilesFromDeliverables({
-    timeline: input.timeline,
-    events: input.events,
-    summariesBySeq: input.changesSummariesBySeq,
-    workspaceCwd: input.workspaceCwd,
-  })
-  const mergedChangedFiles =
-    input.changedFiles && input.changedFiles.length > 0
-      ? [...deliverableFiles, ...input.changedFiles]
-      : deliverableFiles
-  const files = normalizeChangedFiles(mergedChangedFiles)
-
-  const profile = resolvedAgentId
-    ? input.agentsSnapshot?.profiles?.find(item => item.agentId === resolvedAgentId) ?? null
-    : null
-
-  const subagents = aggregateSubagentsAndTasks({
-    sessionId: input.sessionId,
-    sessions: input.sessions,
-    subagentCatalog: input.subagentCatalog,
-    teamTasks: input.teamTasks,
-    coreInfraSnapshot: input.coreInfraSnapshot,
-    memorySnapshot: input.memorySnapshot,
-    agentId: resolvedAgentId,
-    untitledFallback: input.untitledFallback,
-  })
-
-  const mediaRes = aggregateContextMediaWithMeta(input.events, input.extraMedia)
-  const skills = aggregateActiveSkills({
-    profile,
-    modeKind: input.modeKind ?? liveSession?.modeKind,
-    sessionSkills: input.sessionSkills,
-    events: input.events,
-  })
-  const handoff = resolveHandoffAnchor({
-    sessionId: input.sessionId,
-    agentsSnapshot: input.agentsSnapshot,
-    events: input.events,
-  })
-
-  return {
-    memory: {
-      ...(input.openingMemory !== undefined ? { opening: input.openingMemory } : {}),
-      recalled,
-      saved,
-    },
-    ...(input.artifacts && input.artifacts.length > 0 ? { artifacts: input.artifacts } : {}),
-    files,
-    subagents,
-    media: mediaRes.items,
-    ...(mediaRes.collapsedToolScreenshotCount > 0
-      ? { collapsedMediaScreenshotCount: mediaRes.collapsedToolScreenshotCount }
-      : {}),
-    skills: { skills, handoff },
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Zero-empty-section filter (HARD RULE)
-// ---------------------------------------------------------------------------
-
-/**
- * Counts the live entries inside a given wing section.
- */
-export function countWingSectionItems(data: WingConversationData, id: WingSectionId): number {
-  switch (id) {
-    case 'memory': {
-      const dynamicCount = data.memory.recalled.length + data.memory.saved.length
-      if (dynamicCount > 0) return dynamicCount
-      return countOpeningMemoryEntries(data.memory.opening)
-    }
-    case 'artifacts':
-      return data.artifacts?.length ?? 0
-    case 'files':
-      return data.files.length
-    case 'subagents':
-      return data.subagents.length
-    case 'media':
-      return data.media.length
-    case 'skills':
-      return data.skills.skills.length + (data.skills.handoff ? 1 : 0)
-  }
-}
-
-/**
- * Pure zero-empty-section filter (hard rule):
- * Automatically strips every section with no signal so no empty accordion drawer is ever rendered.
- * For `memory`, policy notices (incognito / disabled / group) still surface the section with `showCountBadge: false`
- * instead of displaying a misleading `1` count badge.
- */
-export function buildVisibleWingSections(data: WingConversationData): readonly WingVisibleSection[] {
-  const visible: WingVisibleSection[] = []
-  for (const id of WING_SECTION_ORDER) {
-    const count = countWingSectionItems(data, id)
-    const hasMemoryNotice = id === 'memory' && hasOpeningMemorySignal(data.memory.opening)
-    if (count <= 0 && !hasMemoryNotice) continue
-    visible.push({
-      id,
-      count,
-      showCountBadge: count > 0,
-      titleKey: WING_SECTION_TITLE_KEYS[id],
-      defaultExpanded: DEFAULT_WING_EXPANDED_SECTIONS[id],
-    })
-  }
-  return visible
-}
-
-// ---------------------------------------------------------------------------
-// Per-session remembered accordion expansion state
-// ---------------------------------------------------------------------------
-
-const MAX_REMEMBERED_SESSIONS = 64
-const sessionExpansionStore = new Map<string, WingExpandedSectionsMap>()
-
-export function createDefaultWingExpandedSections(
-  overrides?: Partial<Readonly<Record<WingSectionId, boolean>>>,
-): WingExpandedSectionsMap {
-  return {
-    memory: overrides?.memory ?? DEFAULT_WING_EXPANDED_SECTIONS.memory,
-    artifacts: overrides?.artifacts ?? DEFAULT_WING_EXPANDED_SECTIONS.artifacts,
-    files: overrides?.files ?? DEFAULT_WING_EXPANDED_SECTIONS.files,
-    subagents: overrides?.subagents ?? DEFAULT_WING_EXPANDED_SECTIONS.subagents,
-    media: overrides?.media ?? DEFAULT_WING_EXPANDED_SECTIONS.media,
-    skills: overrides?.skills ?? DEFAULT_WING_EXPANDED_SECTIONS.skills,
-  }
-}
-
-/**
- * Reads the remembered accordion expansion state for a session (falling back to default policy:
- * `memory` expanded, all other 4 sections collapsed).
- */
-export function getSessionWingExpandedSections(
-  sessionId: string | null | undefined,
-  overrides?: Partial<Readonly<Record<WingSectionId, boolean>>>,
-): WingExpandedSectionsMap {
-  const key = normalizeApsisSessionId(sessionId)
-  if (!key) return createDefaultWingExpandedSections(overrides)
-  const stored = sessionExpansionStore.get(key)
-  if (!stored) return createDefaultWingExpandedSections(overrides)
-  return overrides ? { ...stored, ...overrides } : stored
-}
-
-/**
- * Persists the user's accordion expansion map for `sessionId` in memory for the current window.
- */
-export function saveSessionWingExpandedSections(
-  sessionId: string | null | undefined,
-  state: WingExpandedSectionsMap,
-): void {
-  const key = normalizeApsisSessionId(sessionId)
-  if (!key) return
-  sessionExpansionStore.delete(key)
-  sessionExpansionStore.set(key, state)
-  if (sessionExpansionStore.size > MAX_REMEMBERED_SESSIONS) {
-    const oldest = sessionExpansionStore.keys().next().value
-    if (oldest !== undefined) {
-      sessionExpansionStore.delete(oldest)
-    }
-  }
-}
-
-/**
- * Pure toggle helper for one section inside the accordion expansion map.
- */
-export function toggleWingSectionExpanded(
-  current: WingExpandedSectionsMap,
-  sectionId: WingSectionId,
-): WingExpandedSectionsMap {
-  return {
-    ...current,
-    [sectionId]: !current[sectionId],
-  }
-}
-
-/**
- * Resets per-session in-memory expansion cache between unit tests.
- */
-export function resetSessionWingExpansionForTest(): void {
-  sessionExpansionStore.clear()
 }

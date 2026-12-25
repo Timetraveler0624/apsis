@@ -186,7 +186,6 @@ export interface ApsisAppearanceStoreOptions {
   readonly onThemeApplied?: (themeId: ApsisThemeId) => void
   readonly initialThemeId?: ApsisThemeId
   readonly initialTypography?: Partial<ApsisTypographySettings>
-  readonly initialStartupLanding?: StartupLandingMode
 }
 
 export interface ApsisAppearanceStore {
@@ -195,7 +194,6 @@ export interface ApsisAppearanceStore {
   setThemeId(id: ApsisThemeId): void
   setTypography(patch: Partial<ApsisTypographySettings>): void
   resetTypography(): void
-  setStartupLanding(landing: StartupLandingMode): void
   loadLocalSystemFonts(): Promise<LocalFontsLoadResult>
   dispose(): void
 }
@@ -237,6 +235,7 @@ export interface ApsisWeatherClient {
   load(): Promise<RealWeatherServerState | null>
   refresh(): Promise<RealWeatherServerState | null>
   configure(input: WeatherConfigureInput): Promise<RealWeatherServerState | null>
+  rebindCoreInfra?(): void
   dispose(): void
 }
 
@@ -275,7 +274,6 @@ export interface SettingsAppearanceSectionAdapter {
   readonly windowEnvironmentStore: WindowEnvironmentStore
   readonly weatherClient: ApsisWeatherClient
   searchCities(query: string, limit?: number): readonly CuratedWeatherCity[]
-  findCity(query: string): CuratedWeatherCity | null
   readonly locale: HostObservable<SettingsLocaleState>
   setLocale(id: string): void
   readonly motionLevel: HostObservable<SettingsMotionState>
@@ -375,6 +373,7 @@ export interface SettingsCatalogRefreshResult {
 }
 
 export interface SettingsAuxiliarySlotsState {
+  readonly available?: boolean
   readonly writable: boolean
   readonly auxiliary: ApsisModelSlotViewLike
   readonly organizer: ApsisModelSlotViewLike
@@ -401,7 +400,6 @@ export interface SettingsModelsState {
   readonly connectionGeneration?: number
   readonly defaultModel?: SettingsDefaultModelSelection | null
   readonly defaultModelWritable?: boolean
-  readonly defaultModelAvailable?: boolean
   readonly deepSeekAccount?: SettingsDeepSeekAccountState
   readonly catalogRefreshAvailable?: boolean
   readonly auxiliarySlots: SettingsAuxiliarySlotsState
@@ -481,37 +479,10 @@ export interface SettingsWebFormValues {
   readonly preferNativeModelSearch: boolean
   readonly allowDeepSeekCrossModelSearch: boolean
   readonly fallbackThirdPartyProvider: FallbackThirdPartyChoice
-  readonly requestTimeoutMs: number
-  readonly geminiGroundingEnabled: boolean
-  readonly geminiModel: string
-  readonly geminiBaseURL: string
-  readonly geminiApiKeyEnv: string
-  readonly openaiWebSearchEnabled: boolean
-  readonly openaiModel: string
-  readonly openaiBaseURL: string
-  readonly openaiApiKeyEnv: string
-  readonly openaiSearchContextSize: 'low' | 'medium' | 'high'
-  readonly claudeWebSearchEnabled: boolean
-  readonly claudeModel: string
-  readonly claudeBaseURL: string
-  readonly claudeApiKeyEnv: string
-  readonly claudeMaxUses: number
-  readonly openrouterOnlineEnabled: boolean
-  readonly openrouterModel: string
-  readonly openrouterBaseURL: string
-  readonly openrouterApiKeyEnv: string
   readonly bochaApiKeyEnv: string
-  readonly bochaBaseURL: string
-  readonly bochaFreshness: 'noLimit' | 'oneDay' | 'oneWeek' | 'oneMonth' | 'oneYear'
   readonly tavilyApiKeyEnv: string
-  readonly tavilyBaseURL: string
-  readonly tavilySearchDepth: 'basic' | 'advanced'
-  readonly tavilyIncludeAnswer: boolean
   readonly braveApiKeyEnv: string
-  readonly braveBaseURL: string
   readonly searxngBaseURL: string
-  readonly searxngLanguage: string
-  readonly searxngCategories: string
 }
 
 export interface SettingsWebState {
@@ -532,7 +503,6 @@ export interface SettingsWebSectionAdapter {
   ): Promise<void>
   setCredential(ref: string, value: string): Promise<void>
   unsetCredential(ref: string): Promise<void>
-  probeRoute(llmProvider?: string): Promise<ApsisWebRouteResolutionLike>
   testSearch(options?: {
     readonly providerId?: string
     readonly query?: string
@@ -607,7 +577,6 @@ export interface SettingsBrowserSectionAdapter {
     field: K,
     value: SettingsBrowserFormValues[K],
   ): Promise<void>
-  updateFields?(patch: Partial<SettingsBrowserFormValues>): Promise<void>
   testRemoteCdp(cdpUrl?: string): Promise<SettingsBrowserCdpTestResult>
   closeBrowser(): Promise<void>
 }
@@ -648,21 +617,6 @@ export interface SettingsMemoryFormValues {
   readonly archiveInvalidatedAfterDays: number
 }
 
-export interface SettingsAgentDefaultsFormValues {
-  readonly autoApplyActiveAgentOnNewSession: boolean
-  readonly allowUncExternalPersona: boolean
-}
-
-export type SettingsGroupRoutingMode = 'mention_and_judge' | 'mention_only' | 'round_robin'
-
-export interface SettingsGroupChatDefaultsFormValues {
-  readonly defaultRoutingMode: SettingsGroupRoutingMode
-  readonly humanDisplayName: string
-  readonly interruptActiveStreamOnUserMessage: boolean
-  readonly enablePerTurnMemoryRecall?: boolean
-  readonly sharePublicFactsInGroup?: boolean
-}
-
 export interface SettingsMemoryState {
   readonly available: boolean
   readonly status: 'idle' | 'loading' | 'ready' | 'error'
@@ -677,12 +631,6 @@ export interface SettingsMemoryState {
   readonly compactionAvailable: boolean
   readonly compactionWritable: boolean
   readonly autoCompactionThresholdRatio: number
-  readonly agentDefaultsAvailable: boolean
-  readonly agentDefaultsWritable: boolean
-  readonly agentDefaults: SettingsAgentDefaultsFormValues
-  readonly groupDefaultsAvailable: boolean
-  readonly groupDefaultsWritable: boolean
-  readonly groupDefaults: SettingsGroupChatDefaultsFormValues
 }
 
 export interface SettingsMemorySectionAdapter {
@@ -694,14 +642,6 @@ export interface SettingsMemorySectionAdapter {
   ): Promise<void>
   updateEmbeddingConfig(patch: Partial<SettingsMemoryEmbeddingConfig>): Promise<void>
   updateCompactionThresholdRatio(ratio: number): Promise<void>
-  updateAgentDefaultField<K extends keyof SettingsAgentDefaultsFormValues>(
-    field: K,
-    value: SettingsAgentDefaultsFormValues[K],
-  ): Promise<void>
-  updateGroupDefaultField<K extends keyof SettingsGroupChatDefaultsFormValues>(
-    field: K,
-    value: SettingsGroupChatDefaultsFormValues[K],
-  ): Promise<void>
   runDreaming?(agentId?: string): Promise<unknown>
   previewHistoricalSessions?(
     options?: string | ApsisPreviewHistoricalSessionsOptionsLike,
@@ -726,15 +666,8 @@ export interface SettingsMemorySectionAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// Section 5: Budget & Background Queue
+// Section 5: Usage & Cost Ledger
 // ---------------------------------------------------------------------------
-
-export interface SettingsBudgetFormValues {
-  readonly dailyBackgroundTokenBudget: number
-  readonly dailyForegroundTokenBudget: number
-  readonly yieldCooldownMs: number
-  readonly maxConcurrentTasks: number
-}
 
 export interface SettingsUsageRecordsPage {
   readonly offset: number
@@ -749,7 +682,6 @@ export interface SettingsBudgetState {
   readonly writable: boolean
   readonly error: string | null
   readonly snapshot: ApsisCoreInfraSnapshotLike | null
-  readonly formValues: SettingsBudgetFormValues
   readonly recordsPage: SettingsUsageRecordsPage
   readonly recordsLoading: boolean
   readonly recordsError: string | null
@@ -759,10 +691,6 @@ export interface SettingsBudgetSectionAdapter {
   readonly state: HostObservable<SettingsBudgetState>
   refresh(): Promise<void>
   loadUsageRecords(offset: number, limit?: number): Promise<SettingsUsageRecordsPage>
-  updateBudgetField<K extends keyof SettingsBudgetFormValues>(
-    field: K,
-    value: SettingsBudgetFormValues[K],
-  ): Promise<void>
 }
 
 // ---------------------------------------------------------------------------
@@ -888,7 +816,6 @@ export interface SettingsHotkeysState {
 
 export interface SettingsHotkeysSectionAdapter {
   readonly state: HostObservable<SettingsHotkeysState>
-  refreshDesktopHotkey(): Promise<void>
   setGlobalHotkey(next: string | null): Promise<ApsisDesktopHotkeyMutationResult>
   resetGlobalHotkey(): Promise<ApsisDesktopHotkeyMutationResult>
   describeBinding(binding: SettingsShortcutBinding | null): {
@@ -931,17 +858,13 @@ export interface SettingsPluginRow {
   readonly isProtected?: boolean
 }
 
-export type SettingsBusyEnterBehavior = 'queue' | 'steer'
 export type SettingsLinkOpeningMode = 'sidebar' | 'new-tab'
 export type SettingsTranscriptViewMode = 'compact' | 'standard' | 'detailed' | 'verbose'
-export type SettingsPerformanceUsageMode = 'compact' | 'detailed'
 
 export interface SettingsGeneralHostPrefs {
-  readonly busyEnter?: SettingsBusyEnterBehavior
-  readonly busyEnterWritable: boolean
   readonly linkOpening?: SettingsLinkOpeningMode
   readonly transcriptView?: SettingsTranscriptViewMode
-  readonly performanceUsage?: SettingsPerformanceUsageMode
+  readonly chatPrefsAvailable?: boolean
   readonly chatPrefsWritable: boolean
   readonly developerTools?: boolean
   readonly developerToolsWritable: boolean
@@ -997,10 +920,8 @@ export interface SettingsPluginsSectionAdapter {
   loadLspAuto(): Promise<void>
   setPluginEnabled(entryId: string, enabled: boolean): Promise<void>
   openPluginManager(): void
-  setBusyEnter(value: SettingsBusyEnterBehavior): Promise<void>
   setLinkOpening(value: SettingsLinkOpeningMode): Promise<void>
   setTranscriptView(value: SettingsTranscriptViewMode): Promise<void>
-  setPerformanceUsage(value: SettingsPerformanceUsageMode): Promise<void>
   setDeveloperTools(enabled: boolean): Promise<void>
   openSettingsDocument(): Promise<void>
   openClassicSettings(): void

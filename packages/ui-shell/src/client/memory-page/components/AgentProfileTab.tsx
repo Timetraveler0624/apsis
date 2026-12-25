@@ -31,6 +31,7 @@ import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
   AvatarProcessingError,
+  isSafeLocalAvatarSrc,
   isValidHexColor,
   normalizeHexColor,
   prepareAvatarUploadPayload,
@@ -62,7 +63,6 @@ export interface AgentProfileTabProps {
     options?: { readonly onDeleted?: (nextAgentId: string | null) => void },
   ) => void
   readonly onAgentDeleted?: (fallbackAgentId: string) => void
-  readonly onDirtyChange?: (dirty: boolean) => void
 }
 
 const MAX_HOME_GREETING_LENGTH = 160
@@ -103,13 +103,7 @@ function cx(...parts: readonly (string | false | null | undefined)[]): string {
 }
 
 function isImageAvatarUrl(avatar: string | undefined): boolean {
-  if (!avatar) return false
-  return (
-    avatar.startsWith('/') ||
-    avatar.startsWith('http://') ||
-    avatar.startsWith('https://') ||
-    avatar.startsWith('data:image/')
-  )
+  return isSafeLocalAvatarSrc(avatar)
 }
 
 function resolveAccentCssValue(rawColor: string | undefined): string | undefined {
@@ -282,7 +276,6 @@ export function AgentProfileTab({
   t,
   onRequestDeletePartner,
   onAgentDeleted,
-  onDirtyChange,
 }: AgentProfileTabProps): ReactNode {
   const state = useSyncExternalStore(
     adapter.state.subscribe,
@@ -1360,11 +1353,6 @@ export function AgentProfileTab({
     personaTrackTab === 'external' &&
     externalPathDraft.trim().length > 0 &&
     (persistedTrack !== 'external' || externalPathDraft.trim() !== savedExternalPath)
-
-  // Compatibility no-op: auto-save flushes on switch/unmount without blocking navigation
-  useEffect(() => {
-    onDirtyChange?.(false)
-  }, [agentId, onDirtyChange])
 
   const isAccentValid = accentDraft.trim().length === 0 || isValidHexColor(accentDraft)
 
@@ -3589,7 +3577,6 @@ export function AgentProfileTab({
       coordinator.deleteAgentSlot(targetAgent)
       if (!mountedRef.current) return
       setDeleteModalOpen(false)
-      onDirtyChange?.(false)
       onAgentDeleted?.(res.activeAgentId)
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
@@ -4562,7 +4549,6 @@ export function AgentProfileTab({
                   if (onRequestDeletePartner) {
                     onRequestDeletePartner(agentId, {
                       onDeleted: nextAgentId => {
-                        onDirtyChange?.(false)
                         onAgentDeleted?.(nextAgentId || state.defaultAgentId)
                       },
                     })

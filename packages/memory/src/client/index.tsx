@@ -155,8 +155,23 @@ export function apply(ctx: Context): () => void {
   ).get('apsisCoreInfraClient')
 
   const store = createSnapshotStore<ApsisMemorySnapshot | null>(null)
+  let directFetchGen = 0
+  let activeDirectFetchController: AbortController | null = null
+
+  const invalidateDirectFetches = (): void => {
+    directFetchGen += 1
+    if (activeDirectFetchController) {
+      try {
+        activeDirectFetchController.abort()
+      } catch {
+        // Ignore abort errors
+      }
+      activeDirectFetchController = null
+    }
+  }
 
   const bindInfraStream = (infra: OptionalCoreInfraStreamClient): (() => void) => {
+    invalidateDirectFetches()
     activeInfraClient = infra
     const upstream = infra.topicStore<ApsisMemorySnapshot>('memory', SNAPSHOT_ENDPOINT)
     const syncFromUpstream = (): void => {
@@ -198,13 +213,26 @@ export function apply(ctx: Context): () => void {
       await activeInfraClient.refresh('memory')
       return
     }
+    invalidateDirectFetches()
+    const myGen = directFetchGen
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    activeDirectFetchController = controller
     try {
-      const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
-      if (!resp.ok || disposed) return
+      const resp = await fetch(SNAPSHOT_ENDPOINT, {
+        credentials: 'same-origin',
+        ...(controller ? { signal: controller.signal } : {}),
+      })
+      if (!resp.ok || disposed || activeInfraClient || myGen !== directFetchGen) return
       const data = (await resp.json()) as ApsisMemorySnapshot
-      if (!disposed) store.set(data)
+      if (!disposed && !activeInfraClient && myGen === directFetchGen) {
+        store.set(data)
+      }
     } catch {
-      // Ignore transient errors
+      // Ignore transient/aborted errors
+    } finally {
+      if (activeDirectFetchController === controller) {
+        activeDirectFetchController = null
+      }
     }
   }
 
@@ -721,6 +749,7 @@ export function apply(ctx: Context): () => void {
 
   return () => {
     disposed = true
+    invalidateDirectFetches()
     detachImmediate?.()
     detachImmediate = undefined
   }

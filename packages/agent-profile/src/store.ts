@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
   closeSync,
-  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -40,7 +39,6 @@ import type {
   ArchivedAgentProfileSnapshot,
   CreateAgentProfileInput,
   CreateUserPersonaInput,
-  CustomBundleBackupSummary,
   ManagedPersonaVersionDetail,
   ManagedPersonaVersionReason,
   ManagedPersonaVersionSummary,
@@ -267,7 +265,7 @@ export function assertSafeUserPersonaSlug(raw: string): string {
 /**
  * Convert a human display name (Chinese, Latin, or mixed) into a clean ASCII slug stem:
  * - Contiguous Chinese characters become compact pinyin (`沈墨` -> `shenmo`, `绿茶` -> `lvcha`)
- * - Mixed segments join cleanly with hyphens (`洛洛 Liora` -> `luoluo-liora`)
+ * - Mixed segments join cleanly with hyphens (`星河 Nova` -> `xinghe-nova`)
  * - Pure symbols/emoji return `''` so callers fall back to `agent-<hex>` / `persona-<hex>`.
  */
 function romanizeDisplayNameToStem(displayName: string): string {
@@ -1227,7 +1225,6 @@ export class AgentProfileStore {
   readonly userPersonasFilePath: string
   readonly userPersonasRootDir: string
   readonly customBundlesRootDir: string
-  readonly customBundleBackupsDir: string
   private readonly userHomeDir: string
   private readonly staticDefaultAgentId: string
   private readonly defaultAgentIdGetter?: () => string
@@ -1291,12 +1288,6 @@ export class AgentProfileStore {
     this.userPersonasFilePath = join(this.agentsRootDir, 'user-personas.json')
     this.userPersonasRootDir = join(this.agentsRootDir, USER_PERSONAS_DIR_NAME)
     this.customBundlesRootDir = join(this.dshHomeDir, 'profiles', 'apsis', 'custom-bundles')
-    this.customBundleBackupsDir = join(
-      this.dshHomeDir,
-      'profiles',
-      'apsis',
-      '.custom-bundle-backups',
-    )
     this.ensureBootstrapped()
   }
 
@@ -5143,104 +5134,6 @@ export class AgentProfileStore {
 
     const bytes = readFileSync(fileInfo.canonicalPath)
     return { bytes, mimeType, filename: rawFilename }
-  }
-
-  // --- Custom Bundle Snapshot Backup & Rollback (`Step 3A` AI-guided customization safety net) ---
-
-  private customBundleBackupIndexFile(): string {
-    return join(this.customBundleBackupsDir, 'index.json')
-  }
-
-  listCustomBundleBackups(): readonly CustomBundleBackupSummary[] {
-    const idxFile = this.customBundleBackupIndexFile()
-    if (!existsSync(idxFile)) return []
-    try {
-      const raw = JSON.parse(readUtf8SyncWithRetry(idxFile)) as unknown
-      if (!Array.isArray(raw)) return []
-      return raw as CustomBundleBackupSummary[]
-    } catch {
-      return []
-    }
-  }
-
-  createCustomBundleBackup(rawBundleId: string, note?: string): CustomBundleBackupSummary {
-    const bundleId = assertSafeBundleId(rawBundleId)
-    mkdirSync(this.customBundlesRootDir, { recursive: true })
-    mkdirSync(this.customBundleBackupsDir, { recursive: true })
-
-    const bundleDir = join(this.customBundlesRootDir, bundleId)
-    const existedBefore = existsSync(bundleDir)
-    const ts = new Date().toISOString().replace(/[:.]/g, '-')
-    const backupId = `${ts}-${bundleId}`
-    const snapshotDir = join(this.customBundleBackupsDir, backupId, 'bundle')
-
-    if (existedBefore) {
-      mkdirSync(dirname(snapshotDir), { recursive: true })
-      cpSync(bundleDir, snapshotDir, { recursive: true })
-    } else {
-      mkdirSync(join(this.customBundleBackupsDir, backupId), { recursive: true })
-    }
-
-    const entry: CustomBundleBackupSummary = {
-      backupId,
-      bundleId,
-      bundleDir,
-      existedBefore,
-      createdAt: new Date().toISOString(),
-      ...(note?.trim() ? { note: note.trim().slice(0, 240) } : {}),
-    }
-
-    const next = [entry, ...this.listCustomBundleBackups()].slice(0, 50)
-    writeJsonAtomicSync(this.customBundleBackupIndexFile(), next)
-    return entry
-  }
-
-  rollbackCustomBundleBackup(backupId: string): CustomBundleBackupSummary {
-    const cleanId = backupId.trim()
-    if (
-      !cleanId ||
-      cleanId.includes('..') ||
-      cleanId.includes('/') ||
-      cleanId.includes('\\') ||
-      cleanId.includes(sep)
-    ) {
-      throw new AgentProfileError(
-        `Invalid backupId "${backupId}".`,
-        'APSIS_AGENT_BAD_REQUEST',
-        400,
-      )
-    }
-
-    const all = this.listCustomBundleBackups()
-    const target = all.find(b => b.backupId === cleanId)
-    if (!target) {
-      throw new AgentProfileError(
-        `Custom bundle backup "${cleanId}" not found.`,
-        'APSIS_AGENT_NOT_FOUND',
-        404,
-      )
-    }
-
-    const bundleDir = join(this.customBundlesRootDir, assertSafeBundleId(target.bundleId))
-    const snapshotDir = join(this.customBundleBackupsDir, cleanId, 'bundle')
-
-    if (!target.existedBefore) {
-      rmSync(bundleDir, { recursive: true, force: true })
-      return target
-    }
-
-    if (!existsSync(snapshotDir)) {
-      throw new AgentProfileError(
-        `Backup directory for "${cleanId}" is missing on disk.`,
-        'APSIS_AGENT_NOT_FOUND',
-        404,
-      )
-    }
-
-    rmSync(bundleDir, { recursive: true, force: true })
-    mkdirSync(dirname(bundleDir), { recursive: true })
-    cpSync(snapshotDir, bundleDir, { recursive: true })
-    return target
   }
 }
 

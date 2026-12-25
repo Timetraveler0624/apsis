@@ -7,7 +7,7 @@ import { ApsisWindowSillHome } from '../src/client/home/index.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { ApsisLeftRail, type NavigationCharacterItem } from '../src/client/navigation/index.js'
 import { ApsisAutomationPage } from '../src/client/automation/index.js'
-import { createMockSettingsAdapter } from '../src/client/settings/index.js'
+import { createMockSettingsAdapter } from '../src/client/settings/mock-adapters.js'
 
 const tZh = createShellTranslator('zh')
 
@@ -487,9 +487,9 @@ const SAMPLE_CHARACTERS: readonly NavigationCharacterItem[] = [
     latestSessionId: null,
   },
   {
-    agentId: 'liora',
-    displayName: '洛洛',
-    avatar: '/api/apsis/agents/avatars/liora/avatar-2-efgh.png',
+    agentId: 'lyra',
+    displayName: '沐瑶',
+    avatar: '/api/apsis/agents/avatars/lyra/avatar-2-efgh.png',
     accentColor: '#D2C5AC',
     presence: 'awake',
     activeSessionCount: 2,
@@ -599,7 +599,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
     nav.setRect({ top: 40, left: 0, width: 56, height: 320 })
     const btn0 = doc.querySelector('[data-apsis-character-id="default"]')!
     const btn1 = doc.querySelector('[data-apsis-character-id="guzhou"]')!
-    const btn2 = doc.querySelector('[data-apsis-character-id="liora"]')!
+    const btn2 = doc.querySelector('[data-apsis-character-id="lyra"]')!
     btn0.setRect({ top: 100, left: 6, width: 44, height: 44 })
     btn1.setRect({ top: 150, left: 6, width: 44, height: 44 })
     btn2.setRect({ top: 200, left: 6, width: 44, height: 44 })
@@ -665,7 +665,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
       )
     })
     expect(onDragStateChange).toHaveBeenLastCalledWith(false)
-    expect(onReorder).toHaveBeenCalledWith(['guzhou', 'liora', 'default'])
+    expect(onReorder).toHaveBeenCalledWith(['guzhou', 'lyra', 'default'])
 
     // Post-drag click on the active character must suppress BOTH onRequestOpenDrawer and onSelectCharacter
     act(() => {
@@ -709,7 +709,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
     nav.setRect({ top: 0, left: 0, width: 56, height: 320 })
     const btn0 = doc.querySelector('[data-apsis-character-id="default"]')!
     const btn1 = doc.querySelector('[data-apsis-character-id="guzhou"]')!
-    const btn2 = doc.querySelector('[data-apsis-character-id="liora"]')!
+    const btn2 = doc.querySelector('[data-apsis-character-id="lyra"]')!
     btn0.setRect({ top: 100, left: 6, width: 44, height: 44 })
     btn1.setRect({ top: 150, left: 6, width: 44, height: 44 })
     btn2.setRect({ top: 200, left: 6, width: 44, height: 44 })
@@ -788,7 +788,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
       partnerDescFallback: '伙伴',
     }
 
-    // Without agentsSnapshot/memorySnapshot, unbound session falls back to 'default' rather than index 0 ('liora')
+    // Without agentsSnapshot/memorySnapshot, unbound session falls back to 'default' rather than index 0 ('lyra')
     const universeNoSnap = buildAtlasUniverseModel({
       characters: reorderedChars,
       sessions: [
@@ -798,7 +798,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
       labels,
     })
 
-    expect(universeNoSnap.partnerSystems.map(s => s.id)).toEqual(['liora', 'default', 'guzhou'])
+    expect(universeNoSnap.partnerSystems.map(s => s.id)).toEqual(['lyra', 'default', 'guzhou'])
     expect(universeNoSnap.activeSessions.find(s => s.id === 's_unbound')?.partnerId).toBe('default')
     expect(universeNoSnap.activeSessions.find(s => s.id === 's_missing_owner')?.partnerId).toBe('default')
   })
@@ -815,7 +815,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
     const createRuleSpy = vi.fn(async () => {})
     const adapter = createMockSettingsAdapter({ initialLocale: 'zh' })
     const reorderedAgents = [
-      { agentId: 'liora', displayName: '洛洛', accentColor: '#D2C5AC', bio: '' },
+      { agentId: 'lyra', displayName: '沐瑶', accentColor: '#D2C5AC', bio: '' },
       { agentId: 'default', displayName: 'Assistant', accentColor: '#88C0D0', bio: '' },
     ]
     const cachedTriggersState = {
@@ -862,7 +862,7 @@ describe('UX-2.5C · Left-Rail Partner Drag Reordering, Hardening & Default-Part
     })
     const selects = doc.querySelectorAll('select')
     const agentSelect = selects.find(s =>
-      s.querySelectorAll('option').some(o => o.getAttribute('value') === 'liora'),
+      s.querySelectorAll('option').some(o => o.getAttribute('value') === 'lyra'),
     )
     expect(agentSelect).toBeDefined()
     const selectedOpt = agentSelect!

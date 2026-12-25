@@ -7,8 +7,8 @@ import { findRenamableHeaderTitleElement } from '../src/client/shell/ApsisSpatia
 import {
   DEFAULT_SHELL_METRICS,
   resolveShellGeometry,
+  type ApsisLayoutState,
   type HostObservable,
-  type LayoutState,
 } from '../src/client/shell/layout-store.js'
 import {
   ApsisSessionDrawer,
@@ -518,19 +518,23 @@ afterEach(() => {
   activeDom = null
 })
 
-function makeShellLayout(appWidth: number): LayoutState {
+function makeShellLayout(appWidth: number): ApsisLayoutState {
   return {
-    panelInfo: { activePanelId: null, panelIds: ['conversation'] },
+    panelInfo: { activePanelId: null },
     appWidth,
     sidebarCollapsed: false,
     drawerOpen: false,
-    rightbar: { open: false, track: false, fullscreen: false, width: 420 },
+    drawerPinnedRestoreOnToggle: false,
+    drawerSearchFocusSeq: 0,
+    rightbarShown: false,
+    rightbarFullscreen: false,
+    rightbarWidth: 420,
     pendingCollapseRightbar: false,
     posture: 'focus',
     spatialRailEnabled: true,
     drawerPinned: false,
     floatingDrawerOpen: true,
-    rightbarCardMode: 'floating-card',
+    rightbarCardMode: 'docked-wing',
   }
 }
 

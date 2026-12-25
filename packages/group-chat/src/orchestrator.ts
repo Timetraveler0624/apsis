@@ -182,6 +182,8 @@ export interface GroupOrchestratorDeps {
   readonly consumePendingHumanSpeaker?: (messageId: string) =>
     | { readonly displayName: string; readonly personaId: string | null }
     | undefined
+  /** Optional external human queue depth (e.g. owned/host agent inbox) folded into `pendingUserQueueSize` (`G01`). */
+  readonly getPendingUserQueueSize?: (sessionId: string) => number
   readonly onError: (where: string, err: unknown) => void
 }
 
@@ -388,6 +390,8 @@ class GroupAssistantStreamAttempt {
 function defaultRelayState(): GroupRelayLiveState {
   return {
     phase: 'idle',
+    busy: false,
+    pendingUserQueueSize: 0,
     thinkingAgentId: null,
     activeSpeakerName: null,
     activeAttemptId: null,
@@ -746,14 +750,26 @@ export class GroupOrchestrator {
   }
 
   getRelayState(sessionId: string): GroupRelayLiveState {
-    const ctrl = this.controllers.get(sessionId.replace(/^s_/, ''))
-    if (!ctrl) return defaultRelayState()
+    const cleanId = sessionId.replace(/^s_/, '')
+    const ctrl = this.controllers.get(cleanId)
+    const externalPending = Math.max(0, this.deps.getPendingUserQueueSize?.(cleanId) ?? 0)
+    if (!ctrl) {
+      return {
+        ...defaultRelayState(),
+        busy: externalPending > 0,
+        pendingUserQueueSize: externalPending,
+      }
+    }
+    const pendingUserQueueSize = ctrl.pendingQueue.size + externalPending
+    const busy = this.isSessionBusy(cleanId) || pendingUserQueueSize > 0
     return {
       phase: ctrl.phase,
+      busy,
       thinkingAgentId: ctrl.thinkingAgentId,
       activeSpeakerName: ctrl.activeSpeakerName,
       activeAttemptId: ctrl.activeAttemptId,
       queuedAgentIds: [...ctrl.queuedAgentIds],
+      pendingUserQueueSize,
       pendingRetryMessageIds: [...ctrl.pendingRetryMessageIds],
       remainingRelayHops: ctrl.queuedAgentIds.length,
       interruptedByUser: ctrl.interruptedByUser,
@@ -763,17 +779,21 @@ export class GroupOrchestrator {
     }
   }
 
-  /** Whether this session currently has an active/queued turn, relay hop, or compaction in flight. */
+  /** Whether this session currently has an active/queued turn, routing judge, relay hop, or compaction in flight. */
   isSessionBusy(sessionId: string): boolean {
-    const ctrl = this.controllers.get(sessionId.replace(/^s_/, ''))
-    if (!ctrl) return false
+    const cleanId = sessionId.replace(/^s_/, '')
+    const ctrl = this.controllers.get(cleanId)
+    if (!ctrl) {
+      return (this.deps.getPendingUserQueueSize?.(cleanId) ?? 0) > 0
+    }
     return (
       ctrl.compactingManually ||
-      ctrl.phase === 'compacting' ||
+      ctrl.phase !== 'idle' ||
       ctrl.activePromise !== null ||
       ctrl.thinkingAgentId !== null ||
       ctrl.queuedAgentIds.length > 0 ||
-      ctrl.pendingQueue.size > 0
+      ctrl.pendingQueue.size > 0 ||
+      (this.deps.getPendingUserQueueSize?.(cleanId) ?? 0) > 0
     )
   }
 
@@ -980,6 +1000,7 @@ export class GroupOrchestrator {
     }
 
     ctrl.pendingQueue.add(queueEntry)
+    this.emitRelayPhase(sid)
 
     const prevTail = ctrl.turnQueueTail
     let releaseSelf!: () => void
@@ -1327,6 +1348,11 @@ export class GroupOrchestrator {
           return
         }
 
+        // G01: Publish authoritative `'routing'` busy state BEFORE invoking judge speaker selection
+        // so partner deletion preflight, roster checks, and UI never see a false `idle` window.
+        ctrl.phase = 'routing'
+        this.emitRelayPhase(sid)
+
         const judgeInvoker = effectiveCustomJudgeInvoker ?? this.deps.getJudgeInvoker()
         const initialRoster = resolveCurrentRoster().roster
         const liveHideHuman = Boolean(
@@ -1365,6 +1391,9 @@ export class GroupOrchestrator {
         // immediately removes agents dropped by `update_roster`.
         ctrl.queuedAgentIds = [...initialSelection.speakers]
         ctrl.remainingRelayHops = ctrl.queuedAgentIds.length
+        if (ctrl.queuedAgentIds.length === 0) {
+          ctrl.phase = 'idle'
+        }
         this.emitRelayPhase(sid)
 
         let step = (externalTurn?.startStep ?? 1) - 1
@@ -1598,6 +1627,7 @@ export class GroupOrchestrator {
       const predictedTurn = computeNextTurnNumber(runCtx.session) + ctrl.pendingQueue.size
       const queueEntry: QueuedTurnEntry = { predictedTurn, canceled: false }
       ctrl.pendingQueue.add(queueEntry)
+    this.emitRelayPhase(sid)
 
       const prevTail = ctrl.turnQueueTail
       let releaseSelf!: () => void
@@ -2818,7 +2848,11 @@ export class GroupOrchestrator {
         }
       }
     } finally {
-      runCtx.session.append('step/end', { turn, step })
+      try {
+        runCtx.session.append('step/end', { turn, step })
+      } catch {
+        // Best-effort step close if session was detached/disposed mid-step (`D3-13`)
+      }
     }
   }
 }

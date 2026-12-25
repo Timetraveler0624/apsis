@@ -20,9 +20,7 @@ import {
   ApsisLoungePage,
   clearStagedLoungeAttachments,
   createLiveLoungeAdapter,
-  createMockLoungeAdapter,
   getStagedLoungeAttachments,
-  LOUNGE_MOCK_FIXED_NOW_MS,
   setStagedLoungeAttachments,
   type LiveLoungeContextLike,
   type LoungeAdapter,
@@ -32,6 +30,10 @@ import {
   type LoungeSnapshot,
   type MockLoungeAdapterOptions,
 } from '../src/client/lounge/index.js'
+import {
+  createMockLoungeAdapter,
+  LOUNGE_MOCK_FIXED_NOW_MS,
+} from '../src/client/lounge/mock-adapters.js'
 import { markLoungeRoomDraftDeleted } from '../src/client/lounge/components/LoungeShared.js'
 import { createApsisDraftStore } from '../src/client/navigation/draft-store.js'
 

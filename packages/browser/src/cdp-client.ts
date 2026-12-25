@@ -12,7 +12,12 @@
  */
 
 import { join } from 'node:path'
-import { validateCustomCdpUrl } from './security.js'
+import {
+  formatSafeCdpEndpoint,
+  sanitizeCdpErrorMessage,
+  validateCustomCdpUrl,
+  type UrlValidationOptions,
+} from './security.js'
 import type {
   BrowserConsoleEntry,
   BrowserDownloadEntry,
@@ -82,6 +87,7 @@ const MAX_NETWORK_ENTRIES = 200
 const MAX_DOWNLOAD_ENTRIES = 50
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_COMMAND_TIMEOUT_MS = 20_000
+const MAX_CDP_HTTP_BODY_BYTES = 1024 * 1024
 
 function defaultWebSocketFactory(url: string): CdpWebSocketLike {
   const WsCtor = (globalThis as unknown as { WebSocket?: new (u: string) => CdpWebSocketLike }).WebSocket
@@ -135,29 +141,133 @@ function rewriteWsHostIfNeeded(httpEndpoint: string, advertisedWsUrl: string): s
   return advertisedWsUrl
 }
 
+function extractEventErrorDetail(ev: unknown): string {
+  if (!ev || typeof ev !== 'object') return ''
+  const obj = ev as { message?: unknown; error?: unknown; reason?: unknown; code?: unknown }
+  if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim()
+  if (obj.error instanceof Error && obj.error.message.trim()) return obj.error.message.trim()
+  if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim()
+  if (typeof obj.reason === 'string' && obj.reason.trim()) return obj.reason.trim()
+  return ''
+}
+
+function buildSafeCdpConnectionError(
+  code: string,
+  prefix: string,
+  rawUrl: string,
+  detail?: unknown,
+): CdpError {
+  const safeEndpoint = formatSafeCdpEndpoint(rawUrl)
+  const rawDetail =
+    detail === undefined || detail === null || detail === ''
+      ? ''
+      : sanitizeCdpErrorMessage(detail, [rawUrl])
+  const suffix = rawDetail ? `: ${rawDetail}` : ''
+  return new CdpError(code, `${prefix} ${safeEndpoint}${suffix}`)
+}
+
+async function readBoundedJsonResponse(res: Response, url: string, maxBytes: number): Promise<unknown> {
+  const safeEndpoint = formatSafeCdpEndpoint(url)
+  const rawContentLen =
+    res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-length') : null
+  if (rawContentLen) {
+    const declared = Number(rawContentLen)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new CdpError(
+        'CDP_RESPONSE_TOO_LARGE',
+        `CDP endpoint ${safeEndpoint} response exceeded ${String(maxBytes)} byte limit.`,
+      )
+    }
+  }
+
+  let text: string
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) {
+          total += value.byteLength
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined)
+            throw new CdpError(
+              'CDP_RESPONSE_TOO_LARGE',
+              `CDP endpoint ${safeEndpoint} response exceeded ${String(maxBytes)} byte limit.`,
+            )
+          }
+          chunks.push(value)
+        }
+      }
+    } finally {
+      reader.releaseLock?.()
+    }
+    text = Buffer.concat(chunks.map(c => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8')
+  } else if (typeof res.text === 'function') {
+    text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new CdpError(
+        'CDP_RESPONSE_TOO_LARGE',
+        `CDP endpoint ${safeEndpoint} response exceeded ${String(maxBytes)} byte limit.`,
+      )
+    }
+  } else {
+    return await res.json()
+  }
+
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    throw new CdpError(
+      'CDP_INVALID_RESPONSE',
+      `CDP endpoint ${safeEndpoint} returned invalid JSON.`,
+    )
+  }
+}
+
 async function fetchJsonWithTimeout(
   url: string,
   fetchFn: CdpFetchLike,
   timeoutMs: number,
   signal?: AbortSignal,
+  maxBytes = MAX_CDP_HTTP_BODY_BYTES,
 ): Promise<unknown> {
+  const safeEndpoint = formatSafeCdpEndpoint(url)
   const controller = new AbortController()
+  let timedOut = false
   const onOuterAbort = (): void => controller.abort(signal?.reason)
   if (signal?.aborted) {
-    throw new CdpError('ABORTED', 'CDP endpoint discovery was aborted.')
+    throw new CdpError('ABORTED', `CDP endpoint discovery was aborted (${safeEndpoint}).`)
   }
   signal?.addEventListener('abort', onOuterAbort, { once: true })
-  const timer = setTimeout(() => controller.abort(new Error(`Timed out after ${String(timeoutMs)}ms`)), timeoutMs)
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new Error(`Timed out after ${String(timeoutMs)}ms`))
+  }, timeoutMs)
   timer.unref?.()
   try {
-    const res = await fetchFn(url, { signal: controller.signal })
+    const res = await fetchFn(url, { signal: controller.signal, redirect: 'error' })
     if (!res.ok) {
       throw new CdpError(
         'CDP_HTTP_ERROR',
-        `CDP endpoint ${url} responded with HTTP ${String(res.status)}.`,
+        `CDP endpoint ${safeEndpoint} responded with HTTP ${String(res.status)}.`,
       )
     }
-    return await res.json()
+    return await readBoundedJsonResponse(res, url, maxBytes)
+  } catch (err) {
+    if (err instanceof CdpError) throw err
+    if (timedOut) {
+      throw new CdpError(
+        'CDP_TIMEOUT',
+        `Timed out contacting CDP endpoint ${safeEndpoint} after ${String(timeoutMs)}ms.`,
+      )
+    }
+    if (signal?.aborted) {
+      throw new CdpError('ABORTED', `CDP endpoint discovery was aborted (${safeEndpoint}).`)
+    }
+    throw buildSafeCdpConnectionError('CDP_HTTP_ERROR', 'Failed to reach CDP endpoint', url, err)
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', onOuterAbort)
@@ -169,13 +279,18 @@ async function fetchJsonWithTimeout(
  */
 export async function resolveCdpEndpoint(
   rawCdpUrl: string,
-  options?: {
+  options?: UrlValidationOptions & {
     readonly fetchFn?: CdpFetchLike
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
+    readonly maxBodyBytes?: number
   },
 ): Promise<ResolvedCdpEndpoint> {
-  const validated = validateCustomCdpUrl(rawCdpUrl)
+  const urlOpts: UrlValidationOptions = {
+    ...(options?.blockedLocalPorts ? { blockedLocalPorts: options.blockedLocalPorts } : {}),
+    ...(options?.extraBlockedHosts ? { extraBlockedHosts: options.extraBlockedHosts } : {}),
+  }
+  const validated = validateCustomCdpUrl(rawCdpUrl, urlOpts)
   if (!validated.ok || !validated.normalizedUrl) {
     throw new CdpError(
       'INVALID_CDP_URL',
@@ -183,6 +298,7 @@ export async function resolveCdpEndpoint(
     )
   }
   const normalized = validated.normalizedUrl
+  const safeEndpoint = formatSafeCdpEndpoint(normalized)
   const parsed = new URL(normalized)
   if (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') {
     return { wsUrl: normalized }
@@ -190,12 +306,16 @@ export async function resolveCdpEndpoint(
 
   const fetchFn = options?.fetchFn ?? globalThis.fetch
   const timeoutMs = Math.max(1000, options?.timeoutMs ?? 8000)
+  const maxBodyBytes = Math.max(1024, options?.maxBodyBytes ?? MAX_CDP_HTTP_BODY_BYTES)
 
+  const versionUrl = new URL(normalized)
+  versionUrl.pathname = `${versionUrl.pathname.replace(/\/+$/, '')}/json/version`
   const versionJson = (await fetchJsonWithTimeout(
-    `${normalized}/json/version`,
+    versionUrl.href,
     fetchFn,
     timeoutMs,
     options?.signal,
+    maxBodyBytes,
   )) as Record<string, unknown>
 
   const rawWs =
@@ -203,17 +323,36 @@ export async function resolveCdpEndpoint(
   if (!rawWs) {
     throw new CdpError(
       'CDP_MISSING_WS_URL',
-      `CDP endpoint ${normalized}/json/version did not return webSocketDebuggerUrl.`,
+      `CDP endpoint ${safeEndpoint} did not return webSocketDebuggerUrl.`,
+    )
+  }
+
+  const rewrittenWs = rewriteWsHostIfNeeded(normalized, rawWs)
+  const wsCheck = validateCustomCdpUrl(rewrittenWs, urlOpts)
+  if (!wsCheck.ok || !wsCheck.normalizedUrl) {
+    throw new CdpError(
+      'INVALID_CDP_WS_URL',
+      wsCheck.ok ? 'CDP endpoint returned an empty WebSocket URL.' : wsCheck.reason,
+    )
+  }
+  const wsProto = new URL(wsCheck.normalizedUrl).protocol.toLowerCase()
+  if (wsProto !== 'ws:' && wsProto !== 'wss:') {
+    throw new CdpError(
+      'INVALID_CDP_WS_URL',
+      `CDP endpoint ${safeEndpoint} returned a non-WebSocket debugger URL scheme "${wsProto}".`,
     )
   }
 
   let targetsCount: number | undefined
   try {
+    const listUrl = new URL(normalized)
+    listUrl.pathname = `${listUrl.pathname.replace(/\/+$/, '')}/json/list`
     const listJson = await fetchJsonWithTimeout(
-      `${normalized}/json/list`,
+      listUrl.href,
       fetchFn,
       Math.min(4000, timeoutMs),
       options?.signal,
+      maxBodyBytes,
     )
     if (Array.isArray(listJson)) {
       targetsCount = listJson.filter(
@@ -225,7 +364,7 @@ export async function resolveCdpEndpoint(
   }
 
   return {
-    wsUrl: rewriteWsHostIfNeeded(normalized, rawWs),
+    wsUrl: wsCheck.normalizedUrl,
     ...(typeof versionJson.Browser === 'string' ? { browser: versionJson.Browser } : {}),
     ...(typeof versionJson['Protocol-Version'] === 'string'
       ? { protocolVersion: versionJson['Protocol-Version'] }
@@ -239,10 +378,11 @@ export async function resolveCdpEndpoint(
  */
 export async function probeRemoteCdp(
   rawCdpUrl: string,
-  options?: {
+  options?: UrlValidationOptions & {
     readonly fetchFn?: CdpFetchLike
     readonly webSocketFactory?: CdpWebSocketFactory
     readonly timeoutMs?: number
+    readonly maxBodyBytes?: number
   },
 ): Promise<{
   readonly ok: boolean
@@ -251,7 +391,11 @@ export async function probeRemoteCdp(
   readonly targetsCount?: number
   readonly error?: string
 }> {
-  const validated = validateCustomCdpUrl(rawCdpUrl)
+  const urlOpts: UrlValidationOptions = {
+    ...(options?.blockedLocalPorts ? { blockedLocalPorts: options.blockedLocalPorts } : {}),
+    ...(options?.extraBlockedHosts ? { extraBlockedHosts: options.extraBlockedHosts } : {}),
+  }
+  const validated = validateCustomCdpUrl(rawCdpUrl, urlOpts)
   if (!validated.ok || !validated.normalizedUrl) {
     return {
       ok: false,
@@ -260,11 +404,15 @@ export async function probeRemoteCdp(
   }
 
   const timeoutMs = Math.max(1000, options?.timeoutMs ?? 6000)
+  let resolvedWsUrl: string | undefined
   try {
     const resolved = await resolveCdpEndpoint(validated.normalizedUrl, {
+      ...urlOpts,
       ...(options?.fetchFn ? { fetchFn: options.fetchFn } : {}),
+      ...(options?.maxBodyBytes !== undefined ? { maxBodyBytes: options.maxBodyBytes } : {}),
       timeoutMs,
     })
+    resolvedWsUrl = resolved.wsUrl
     if (resolved.browser) {
       return {
         ok: true,
@@ -301,13 +449,14 @@ export async function probeRemoteCdp(
   } catch (err) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: sanitizeCdpErrorMessage(err, [rawCdpUrl, validated.normalizedUrl, resolvedWsUrl]),
     }
   }
 }
 
 interface PendingCommand {
   readonly method: string
+  readonly sessionId?: string
   readonly resolve: (value: Record<string, unknown>) => void
   readonly reject: (err: Error) => void
   readonly timer: ReturnType<typeof setTimeout>
@@ -316,6 +465,8 @@ interface PendingCommand {
 
 export class CdpClient {
   private readonly ws: CdpWebSocketLike
+  private readonly safeEndpoint: string
+  private readonly rawWsUrl: string
   private readonly defaultCommandTimeoutMs: number
   private readonly downloadsDir: string | undefined
   private readonly requestUrlPolicy:
@@ -332,19 +483,28 @@ export class CdpClient {
   private readonly frameListeners = new Set<(frame: BrowserFrameEvent) => void>()
   private readonly targetToSession = new Map<string, string>()
   private readonly sessionToTarget = new Map<string, string>()
+  private readonly frameToTarget = new Map<string, string>()
 
-  private readonly consoleLogs: BrowserConsoleEntry[] = []
-  private readonly networkLogs: BrowserNetworkEntry[] = []
-  private readonly pendingNetworkById = new Map<string, { url: string; method: string; resourceType?: string; ts: number }>()
-  private readonly downloads: BrowserDownloadEntry[] = []
-  private readonly downloadByGuid = new Map<string, number>()
+  private readonly consoleLogsByTarget = new Map<string, BrowserConsoleEntry[]>()
+  private readonly unattributedConsoleLogs: BrowserConsoleEntry[] = []
+  private readonly networkLogsByTarget = new Map<string, BrowserNetworkEntry[]>()
+  private readonly unattributedNetworkLogs: BrowserNetworkEntry[] = []
+  private readonly pendingNetworkById = new Map<
+    string,
+    { targetId: string | null; url: string; method: string; resourceType?: string; ts: number }
+  >()
+  private readonly downloadsByTarget = new Map<string, BrowserDownloadEntry[]>()
+  private readonly unattributedDownloads: BrowserDownloadEntry[] = []
+  private readonly downloadTargetByGuid = new Map<string, string | null>()
 
   private readonly handleMessage: (ev: unknown) => void
   private readonly handleClose: (ev: unknown) => void
   private readonly handleError: (ev: unknown) => void
 
-  private constructor(ws: CdpWebSocketLike, options: CdpConnectOptions) {
+  private constructor(ws: CdpWebSocketLike, wsUrl: string, options: CdpConnectOptions) {
     this.ws = ws
+    this.rawWsUrl = wsUrl
+    this.safeEndpoint = formatSafeCdpEndpoint(wsUrl)
     this.defaultCommandTimeoutMs = Math.max(1000, options.defaultCommandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS)
     this.downloadsDir = options.downloadsDir
     this.requestUrlPolicy = options.requestUrlPolicy
@@ -353,14 +513,21 @@ export class CdpClient {
     this.handleMessage = (ev: unknown) => this.onSocketMessage(ev)
     this.handleClose = (ev: unknown) => {
       const code = (ev as { code?: unknown } | undefined)?.code
-      const reason = (ev as { reason?: unknown } | undefined)?.reason
+      const rawReason = (ev as { reason?: unknown } | undefined)?.reason
+      const safeReason =
+        typeof rawReason === 'string' && rawReason.trim()
+          ? sanitizeCdpErrorMessage(rawReason, [this.rawWsUrl])
+          : ''
       this.handleTransportClosed(
-        `CDP WebSocket closed (code=${String(code ?? 'unknown')}${reason ? `, reason=${String(reason)}` : ''})`,
+        `CDP WebSocket closed (${this.safeEndpoint}, code=${String(code ?? 'unknown')}${safeReason ? `, reason=${safeReason}` : ''})`,
       )
     }
     this.handleError = (ev: unknown) => {
-      const msg = (ev as { message?: unknown } | undefined)?.message
-      this.handleTransportClosed(`CDP WebSocket error${msg ? `: ${String(msg)}` : ''}`)
+      const detail = extractEventErrorDetail(ev)
+      const safeDetail = detail ? sanitizeCdpErrorMessage(detail, [this.rawWsUrl]) : ''
+      this.handleTransportClosed(
+        `CDP WebSocket error (${this.safeEndpoint})${safeDetail ? `: ${safeDetail}` : ''}`,
+      )
     }
 
     this.ws.addEventListener('message', this.handleMessage)
@@ -371,12 +538,19 @@ export class CdpClient {
   static async connect(wsUrl: string, options: CdpConnectOptions = {}): Promise<CdpClient> {
     const factory = options.webSocketFactory ?? defaultWebSocketFactory
     const timeoutMs = Math.max(500, options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS)
+    const safeEndpoint = formatSafeCdpEndpoint(wsUrl)
 
     if (options.signal?.aborted) {
-      throw new CdpError('ABORTED', 'CDP connection was aborted.')
+      throw new CdpError('ABORTED', `CDP connection was aborted (${safeEndpoint}).`)
     }
 
-    const ws = factory(wsUrl)
+    let ws: CdpWebSocketLike
+    try {
+      ws = factory(wsUrl)
+    } catch (err) {
+      if (err instanceof CdpError) throw err
+      throw buildSafeCdpConnectionError('CONNECT_FAILED', 'Failed to connect to CDP WebSocket', wsUrl, err)
+    }
     await new Promise<void>((resolveOpen, rejectOpen) => {
       if (ws.readyState === 1) {
         resolveOpen()
@@ -400,14 +574,28 @@ export class CdpClient {
         if (settled) return
         settled = true
         cleanup()
-        const msg = (ev as { message?: unknown } | undefined)?.message
-        rejectOpen(new CdpError('CONNECT_FAILED', `Failed to connect to CDP WebSocket ${wsUrl}${msg ? `: ${String(msg)}` : ''}`))
+        const detail = extractEventErrorDetail(ev)
+        rejectOpen(
+          buildSafeCdpConnectionError(
+            'CONNECT_FAILED',
+            'Failed to connect to CDP WebSocket',
+            wsUrl,
+            detail || undefined,
+          ),
+        )
       }
-      const onClose = (): void => {
+      const onClose = (ev: unknown): void => {
         if (settled) return
         settled = true
         cleanup()
-        rejectOpen(new CdpError('CONNECT_CLOSED', `CDP WebSocket closed during handshake: ${wsUrl}`))
+        const code = (ev as { code?: unknown } | undefined)?.code
+        const codeText = typeof code === 'number' ? `, code=${String(code)}` : ''
+        rejectOpen(
+          new CdpError(
+            'CONNECT_CLOSED',
+            `CDP WebSocket closed during handshake (${safeEndpoint}${codeText}).`,
+          ),
+        )
       }
       const onAbort = (): void => {
         if (settled) return
@@ -418,7 +606,7 @@ export class CdpClient {
         } catch {
           // Ignore close errors
         }
-        rejectOpen(new CdpError('ABORTED', 'CDP WebSocket connection aborted.'))
+        rejectOpen(new CdpError('ABORTED', `CDP WebSocket connection aborted (${safeEndpoint}).`))
       }
       const timer = setTimeout(() => {
         if (settled) return
@@ -429,7 +617,12 @@ export class CdpClient {
         } catch {
           // Ignore close errors
         }
-        rejectOpen(new CdpError('CONNECT_TIMEOUT', `Timed out connecting to CDP WebSocket after ${String(timeoutMs)}ms.`))
+        rejectOpen(
+          new CdpError(
+            'CONNECT_TIMEOUT',
+            `Timed out connecting to CDP WebSocket ${safeEndpoint} after ${String(timeoutMs)}ms.`,
+          ),
+        )
       }, timeoutMs)
       timer.unref?.()
 
@@ -439,7 +632,7 @@ export class CdpClient {
       ws.addEventListener('close', onClose)
     })
 
-    const client = new CdpClient(ws, options)
+    const client = new CdpClient(ws, wsUrl, options)
     // Best-effort enable browser download tracking (ONLY on locally managed browsers!) & target discovery
     try {
       await client.send('Target.setDiscoverTargets', { discover: true })
@@ -458,7 +651,10 @@ export class CdpClient {
       }
     }
     if (client.isClosed) {
-      throw new CdpError('CONNECT_CLOSED', `CDP WebSocket closed before initialization completed: ${wsUrl}`)
+      throw new CdpError(
+        'CONNECT_CLOSED',
+        `CDP WebSocket closed before initialization completed (${safeEndpoint}).`,
+      )
     }
     client.readyForDisconnectCallback = true
     return client
@@ -530,6 +726,7 @@ export class CdpClient {
 
       this.pending.set(id, {
         method,
+        ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
         resolve: val => resolveCmd(val as T),
         reject: rejectCmd,
         timer,
@@ -648,27 +845,63 @@ export class CdpClient {
     await this.send('Page.stopScreencast', {}, { sessionId }).catch(() => undefined)
   }
 
-  getConsoleLogs(limit = 50): readonly BrowserConsoleEntry[] {
+  getConsoleLogs(
+    limit = 50,
+    options?: { readonly targetId?: string },
+  ): readonly BrowserConsoleEntry[] {
     const n = Math.max(1, Math.min(MAX_CONSOLE_ENTRIES, Math.floor(limit)))
-    return this.consoleLogs.slice(-n)
+    if (options?.targetId !== undefined) {
+      return (this.consoleLogsByTarget.get(options.targetId) ?? []).slice(-n)
+    }
+    const merged: BrowserConsoleEntry[] = [...this.unattributedConsoleLogs]
+    for (const bucket of this.consoleLogsByTarget.values()) {
+      merged.push(...bucket)
+    }
+    merged.sort((a, b) => a.ts - b.ts)
+    return merged.slice(-n)
   }
 
-  getNetworkLogs(limit = 50): readonly BrowserNetworkEntry[] {
+  getNetworkLogs(
+    limit = 50,
+    options?: { readonly targetId?: string },
+  ): readonly BrowserNetworkEntry[] {
     const n = Math.max(1, Math.min(MAX_NETWORK_ENTRIES, Math.floor(limit)))
-    return this.networkLogs.slice(-n)
+    if (options?.targetId !== undefined) {
+      return (this.networkLogsByTarget.get(options.targetId) ?? []).slice(-n)
+    }
+    const merged: BrowserNetworkEntry[] = [...this.unattributedNetworkLogs]
+    for (const bucket of this.networkLogsByTarget.values()) {
+      merged.push(...bucket)
+    }
+    merged.sort((a, b) => a.ts - b.ts)
+    return merged.slice(-n)
   }
 
-  getDownloads(limit = 50): readonly BrowserDownloadEntry[] {
+  getDownloads(
+    limit = 50,
+    options?: { readonly targetId?: string },
+  ): readonly BrowserDownloadEntry[] {
     const n = Math.max(1, Math.min(MAX_DOWNLOAD_ENTRIES, Math.floor(limit)))
-    return this.downloads.slice(-n)
+    if (options?.targetId !== undefined) {
+      return (this.downloadsByTarget.get(options.targetId) ?? []).slice(-n)
+    }
+    const merged: BrowserDownloadEntry[] = [...this.unattributedDownloads]
+    for (const bucket of this.downloadsByTarget.values()) {
+      merged.push(...bucket)
+    }
+    merged.sort((a, b) => a.ts - b.ts)
+    return merged.slice(-n)
   }
 
   clearDiagnosticLogs(): void {
-    this.consoleLogs.length = 0
-    this.networkLogs.length = 0
+    this.consoleLogsByTarget.clear()
+    this.unattributedConsoleLogs.length = 0
+    this.networkLogsByTarget.clear()
+    this.unattributedNetworkLogs.length = 0
     this.pendingNetworkById.clear()
-    this.downloads.length = 0
-    this.downloadByGuid.clear()
+    this.downloadsByTarget.clear()
+    this.unattributedDownloads.length = 0
+    this.downloadTargetByGuid.clear()
   }
 
   async close(options?: { readonly closeBrowser?: boolean }): Promise<void> {
@@ -703,6 +936,7 @@ export class CdpClient {
     }
     this.targetToSession.clear()
     this.sessionToTarget.clear()
+    this.frameToTarget.clear()
     if (notifyDisconnect && this.readyForDisconnectCallback) {
       this.onDisconnect?.(reason)
     }
@@ -744,7 +978,9 @@ export class CdpClient {
           ),
         )
       } else {
-        entry.resolve((msg.result as Record<string, unknown>) ?? {})
+        const resultObj = (msg.result as Record<string, unknown>) ?? {}
+        this.recordFramesFromCommandResult(entry.method, entry.sessionId, resultObj)
+        entry.resolve(resultObj)
       }
       return
     }
@@ -768,8 +1004,91 @@ export class CdpClient {
     }
   }
 
+  private pushTargetConsole(targetId: string | undefined, entry: BrowserConsoleEntry): void {
+    if (targetId) {
+      let bucket = this.consoleLogsByTarget.get(targetId)
+      if (!bucket) {
+        bucket = []
+        this.consoleLogsByTarget.set(targetId, bucket)
+      }
+      pushBounded(bucket, entry, MAX_CONSOLE_ENTRIES)
+    } else {
+      pushBounded(this.unattributedConsoleLogs, entry, MAX_CONSOLE_ENTRIES)
+    }
+  }
+
+  private pushTargetNetwork(targetId: string | undefined, entry: BrowserNetworkEntry): void {
+    if (targetId) {
+      let bucket = this.networkLogsByTarget.get(targetId)
+      if (!bucket) {
+        bucket = []
+        this.networkLogsByTarget.set(targetId, bucket)
+      }
+      pushBounded(bucket, entry, MAX_NETWORK_ENTRIES)
+    } else {
+      pushBounded(this.unattributedNetworkLogs, entry, MAX_NETWORK_ENTRIES)
+    }
+  }
+
+  private pushTargetDownload(targetId: string | undefined, entry: BrowserDownloadEntry): void {
+    if (targetId) {
+      let bucket = this.downloadsByTarget.get(targetId)
+      if (!bucket) {
+        bucket = []
+        this.downloadsByTarget.set(targetId, bucket)
+      }
+      pushBounded(bucket, entry, MAX_DOWNLOAD_ENTRIES)
+      this.downloadTargetByGuid.set(entry.guid, targetId)
+    } else {
+      pushBounded(this.unattributedDownloads, entry, MAX_DOWNLOAD_ENTRIES)
+      this.downloadTargetByGuid.set(entry.guid, null)
+    }
+    this.pruneDownloadGuidMap()
+  }
+
+  private pruneDownloadGuidMap(): void {
+    if (this.downloadTargetByGuid.size <= MAX_DOWNLOAD_ENTRIES * 4) return
+    const liveGuids = new Set<string>()
+    for (const d of this.unattributedDownloads) liveGuids.add(d.guid)
+    for (const bucket of this.downloadsByTarget.values()) {
+      for (const d of bucket) liveGuids.add(d.guid)
+    }
+    for (const guid of this.downloadTargetByGuid.keys()) {
+      if (!liveGuids.has(guid)) this.downloadTargetByGuid.delete(guid)
+    }
+  }
+
+  private recordFrameTree(tree: unknown, targetId: string): void {
+    if (!tree || typeof tree !== 'object') return
+    const node = tree as { frame?: { id?: unknown }; childFrames?: unknown[] }
+    if (typeof node.frame?.id === 'string' && node.frame.id) {
+      this.frameToTarget.set(node.frame.id, targetId)
+    }
+    if (Array.isArray(node.childFrames)) {
+      for (const child of node.childFrames) {
+        this.recordFrameTree(child, targetId)
+      }
+    }
+  }
+
+  private recordFramesFromCommandResult(
+    method: string,
+    sessionId: string | undefined,
+    result: Record<string, unknown>,
+  ): void {
+    if (!sessionId) return
+    const targetId = this.sessionToTarget.get(sessionId)
+    if (!targetId) return
+    if (method === 'Page.navigate' && typeof result.frameId === 'string' && result.frameId) {
+      this.frameToTarget.set(result.frameId, targetId)
+    } else if (method === 'Page.getFrameTree' && result.frameTree) {
+      this.recordFrameTree(result.frameTree, targetId)
+    }
+  }
+
   private routeBuiltinEvent(ev: CdpProtocolEvent): void {
     const params = ev.params ?? {}
+    const eventTargetId = ev.sessionId ? this.sessionToTarget.get(ev.sessionId) : undefined
     switch (ev.method) {
       case 'Target.detachedFromTarget': {
         const sid = typeof params.sessionId === 'string' ? params.sessionId : ''
@@ -785,6 +1104,31 @@ export class CdpClient {
           const sid = this.targetToSession.get(tid)
           this.targetToSession.delete(tid)
           if (sid) this.sessionToTarget.delete(sid)
+          this.consoleLogsByTarget.delete(tid)
+          this.networkLogsByTarget.delete(tid)
+          this.downloadsByTarget.delete(tid)
+          for (const [frameId, ownerTid] of this.frameToTarget.entries()) {
+            if (ownerTid === tid) this.frameToTarget.delete(frameId)
+          }
+          for (const [guid, ownerTid] of this.downloadTargetByGuid.entries()) {
+            if (ownerTid === tid) this.downloadTargetByGuid.delete(guid)
+          }
+        }
+        break
+      }
+
+      case 'Page.frameNavigated': {
+        const frame = params.frame as { id?: unknown } | undefined
+        if (eventTargetId && typeof frame?.id === 'string' && frame.id) {
+          this.frameToTarget.set(frame.id, eventTargetId)
+        }
+        break
+      }
+
+      case 'Page.frameAttached':
+      case 'Page.navigatedWithinDocument': {
+        if (eventTargetId && typeof params.frameId === 'string' && params.frameId) {
+          this.frameToTarget.set(params.frameId, eventTargetId)
         }
         break
       }
@@ -793,7 +1137,7 @@ export class CdpClient {
         const level = typeof params.type === 'string' ? params.type : 'log'
         const args = Array.isArray(params.args) ? params.args : []
         const text = args.map(formatRemoteObject).join(' ').slice(0, 2000)
-        pushBounded(this.consoleLogs, { level, text, ts: Date.now() }, MAX_CONSOLE_ENTRIES)
+        this.pushTargetConsole(eventTargetId, { level, text, ts: Date.now() })
         break
       }
 
@@ -803,7 +1147,7 @@ export class CdpClient {
           const level = typeof entry.level === 'string' ? entry.level : 'info'
           const prefix = entry.source ? `[${entry.source}] ` : ''
           const text = `${prefix}${String(entry.text ?? '')}`.slice(0, 2000)
-          pushBounded(this.consoleLogs, { level, text, ts: Date.now() }, MAX_CONSOLE_ENTRIES)
+          this.pushTargetConsole(eventTargetId, { level, text, ts: Date.now() })
         }
         break
       }
@@ -811,13 +1155,18 @@ export class CdpClient {
       case 'Network.requestWillBeSent': {
         const reqId = typeof params.requestId === 'string' ? params.requestId : ''
         const req = params.request as { url?: string; method?: string } | undefined
+        if (eventTargetId && typeof params.frameId === 'string' && params.frameId) {
+          this.frameToTarget.set(params.frameId, eventTargetId)
+        }
         if (reqId && req?.url) {
           const resourceType = typeof params.type === 'string' ? params.type : undefined
           if (this.pendingNetworkById.size > MAX_NETWORK_ENTRIES * 2) {
             const oldestKey = this.pendingNetworkById.keys().next().value
             if (oldestKey !== undefined) this.pendingNetworkById.delete(oldestKey)
           }
-          this.pendingNetworkById.set(reqId, {
+          const pendingKey = `${eventTargetId ?? '__unattributed__'}::${reqId}`
+          this.pendingNetworkById.set(pendingKey, {
+            targetId: eventTargetId ?? null,
             url: req.url.slice(0, 1000),
             method: typeof req.method === 'string' ? req.method : 'GET',
             ...(resourceType ? { resourceType } : {}),
@@ -830,45 +1179,41 @@ export class CdpClient {
       case 'Network.responseReceived': {
         const reqId = typeof params.requestId === 'string' ? params.requestId : ''
         const resp = params.response as { url?: string; status?: number } | undefined
-        const pendingReq = reqId ? this.pendingNetworkById.get(reqId) : undefined
-        if (reqId) this.pendingNetworkById.delete(reqId)
+        const pendingKey = reqId ? `${eventTargetId ?? '__unattributed__'}::${reqId}` : ''
+        const pendingReq = pendingKey ? this.pendingNetworkById.get(pendingKey) : undefined
+        if (pendingKey) this.pendingNetworkById.delete(pendingKey)
+        const targetId = eventTargetId ?? pendingReq?.targetId ?? undefined
         const url = pendingReq?.url ?? (typeof resp?.url === 'string' ? resp.url.slice(0, 1000) : '')
         if (url) {
           const resourceType =
             pendingReq?.resourceType ?? (typeof params.type === 'string' ? params.type : undefined)
-          pushBounded(
-            this.networkLogs,
-            {
-              url,
-              method: pendingReq?.method ?? 'GET',
-              ...(typeof resp?.status === 'number' ? { status: resp.status } : {}),
-              ...(resourceType ? { resourceType } : {}),
-              failed: typeof resp?.status === 'number' ? resp.status >= 400 : false,
-              ts: Date.now(),
-            },
-            MAX_NETWORK_ENTRIES,
-          )
+          this.pushTargetNetwork(targetId, {
+            url,
+            method: pendingReq?.method ?? 'GET',
+            ...(typeof resp?.status === 'number' ? { status: resp.status } : {}),
+            ...(resourceType ? { resourceType } : {}),
+            failed: typeof resp?.status === 'number' ? resp.status >= 400 : false,
+            ts: Date.now(),
+          })
         }
         break
       }
 
       case 'Network.loadingFailed': {
         const reqId = typeof params.requestId === 'string' ? params.requestId : ''
-        const pendingReq = reqId ? this.pendingNetworkById.get(reqId) : undefined
-        if (reqId) this.pendingNetworkById.delete(reqId)
+        const pendingKey = reqId ? `${eventTargetId ?? '__unattributed__'}::${reqId}` : ''
+        const pendingReq = pendingKey ? this.pendingNetworkById.get(pendingKey) : undefined
+        if (pendingKey) this.pendingNetworkById.delete(pendingKey)
+        const targetId = eventTargetId ?? pendingReq?.targetId ?? undefined
         if (pendingReq) {
-          pushBounded(
-            this.networkLogs,
-            {
-              url: pendingReq.url,
-              method: pendingReq.method,
-              ...(pendingReq.resourceType ? { resourceType: pendingReq.resourceType } : {}),
-              failed: true,
-              errorText: typeof params.errorText === 'string' ? params.errorText : 'Loading failed',
-              ts: Date.now(),
-            },
-            MAX_NETWORK_ENTRIES,
-          )
+          this.pushTargetNetwork(targetId, {
+            url: pendingReq.url,
+            method: pendingReq.method,
+            ...(pendingReq.resourceType ? { resourceType: pendingReq.resourceType } : {}),
+            failed: true,
+            errorText: typeof params.errorText === 'string' ? params.errorText : 'Loading failed',
+            ts: Date.now(),
+          })
         }
         break
       }
@@ -883,18 +1228,14 @@ export class CdpClient {
           ? this.requestUrlPolicy(reqUrl, resourceType)
           : { ok: true }
         if (!verdict.ok) {
-          pushBounded(
-            this.networkLogs,
-            {
-              url: reqUrl.slice(0, 1000),
-              method: typeof reqObj?.method === 'string' ? reqObj.method : 'GET',
-              ...(resourceType ? { resourceType } : {}),
-              failed: true,
-              errorText: verdict.reason ?? 'Blocked by Apsis URL security policy',
-              ts: Date.now(),
-            },
-            MAX_NETWORK_ENTRIES,
-          )
+          this.pushTargetNetwork(eventTargetId, {
+            url: reqUrl.slice(0, 1000),
+            method: typeof reqObj?.method === 'string' ? reqObj.method : 'GET',
+            ...(resourceType ? { resourceType } : {}),
+            failed: true,
+            errorText: verdict.reason ?? 'Blocked by Apsis URL security policy',
+            ts: Date.now(),
+          })
           void this.send(
             'Fetch.failRequest',
             { requestId, errorReason: 'BlockedByClient' },
@@ -917,6 +1258,15 @@ export class CdpClient {
             typeof params.suggestedFilename === 'string' && params.suggestedFilename
               ? params.suggestedFilename
               : guid
+          const explicitTargetId =
+            typeof params.targetId === 'string' && params.targetId ? params.targetId : undefined
+          const frameId =
+            typeof params.frameId === 'string' && params.frameId ? params.frameId : undefined
+          const resolvedTargetId =
+            eventTargetId ??
+            explicitTargetId ??
+            (frameId ? this.frameToTarget.get(frameId) : undefined) ??
+            (frameId && this.targetToSession.has(frameId) ? frameId : undefined)
           // Under CDP `allowAndName`, Chromium saves downloads using `guid` as filename inside downloadPath.
           const entry: BrowserDownloadEntry = {
             guid,
@@ -926,25 +1276,31 @@ export class CdpClient {
             url: typeof params.url === 'string' ? params.url : '',
             ts: Date.now(),
           }
-          pushBounded(this.downloads, entry, MAX_DOWNLOAD_ENTRIES)
-          this.rebuildDownloadIndex()
+          this.pushTargetDownload(resolvedTargetId, entry)
         }
         break
       }
 
       case 'Browser.downloadProgress': {
         const guid = typeof params.guid === 'string' ? params.guid : ''
-        const idx = guid ? this.downloadByGuid.get(guid) : undefined
-        if (idx !== undefined && this.downloads[idx]) {
+        if (!guid || !this.downloadTargetByGuid.has(guid)) break
+        const ownerTargetId = this.downloadTargetByGuid.get(guid) ?? null
+        const bucket =
+          ownerTargetId !== null
+            ? this.downloadsByTarget.get(ownerTargetId)
+            : this.unattributedDownloads
+        if (!bucket) break
+        const idx = bucket.findIndex(d => d.guid === guid)
+        if (idx >= 0 && bucket[idx]) {
           const rawState = params.state
           const state: BrowserDownloadEntry['state'] =
             rawState === 'completed' || rawState === 'canceled' ? rawState : 'inProgress'
           const filePath =
             typeof params.filePath === 'string' && params.filePath
               ? params.filePath
-              : this.downloads[idx]!.path
-          this.downloads[idx] = {
-            ...this.downloads[idx]!,
+              : bucket[idx]!.path
+          bucket[idx] = {
+            ...bucket[idx]!,
             state,
             path: filePath,
             ts: Date.now(),
@@ -982,13 +1338,6 @@ export class CdpClient {
         }
         break
       }
-    }
-  }
-
-  private rebuildDownloadIndex(): void {
-    this.downloadByGuid.clear()
-    for (let i = 0; i < this.downloads.length; i += 1) {
-      this.downloadByGuid.set(this.downloads[i]!.guid, i)
     }
   }
 }

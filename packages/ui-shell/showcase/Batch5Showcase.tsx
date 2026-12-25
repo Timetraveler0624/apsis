@@ -15,13 +15,13 @@ import {
 import { createShellTranslator } from '../src/client/i18n.ts'
 import {
   ApsisMemoryPage,
-  createMockMemoryPageAdapter,
   MEMORY_PAGE_TABS,
   type MemoryPageLocale,
   type MemoryPageNavSelection,
   type MemoryPageTab,
   type MockMemoryPageScenario,
 } from '../src/client/memory-page/index.ts'
+import { createMockMemoryPageAdapter } from '../src/client/memory-page/mock-adapters.ts'
 import {
   ApsisLeftRail,
   type NavigationCharacterItem,
@@ -230,7 +230,7 @@ export function Batch5Showcase(): ReactNode {
       spatialRailEnabled: true,
       drawerPinned: false,
       floatingDrawerOpen: false,
-      rightbarCardMode: 'floating-card',
+      rightbarCardMode: 'docked-wing',
     }),
     [appWidth],
   )

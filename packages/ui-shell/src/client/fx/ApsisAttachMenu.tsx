@@ -9,6 +9,7 @@ import {
   useState,
 } from 'react'
 import { Liquid } from 'liquid-gooey'
+import { useEffectiveMotionLevel } from '../motion/index.js'
 import styles from './ApsisAttachMenu.module.css'
 import { usePrefersReducedMotion } from './reduced-motion.js'
 import { APSIS_ATTACH_MENU_DEFAULTS, type ApsisAttachMenuMode } from './stage.js'
@@ -69,6 +70,7 @@ const FILTER_PADDING_PX = 36
 interface ResolvedGooeySurface {
   readonly fill: string
   readonly shadow: string | undefined
+  readonly blurPx: number
 }
 
 let cachedGlobalGooeyKey = ''
@@ -96,7 +98,11 @@ function readGooeySurfaceTokens(
     typeof window === 'undefined' ||
     typeof window.getComputedStyle !== 'function'
   ) {
-    return { fill: 'currentColor', shadow: undefined }
+    return {
+      fill: 'currentColor',
+      shadow: undefined,
+      blurPx: APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx,
+    }
   }
   const scoped = hasScopedThemeOverride(host)
   const cacheKey = scoped ? '' : getGlobalThemeCacheKey()
@@ -112,10 +118,17 @@ function readGooeySurfaceTokens(
   const cs = window.getComputedStyle(probe)
   const fill = cs.color || 'currentColor'
   const rawShadow = cs.boxShadow
+  const rawBlur = cs?.getPropertyValue?.('--apsis-gooey-blur')?.trim()
+  const parsedBlur = rawBlur ? Number.parseFloat(rawBlur) : Number.NaN
+  const blurPx =
+    Number.isFinite(parsedBlur) && parsedBlur >= 0
+      ? parsedBlur
+      : APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx
   probe.remove()
   const resolved: ResolvedGooeySurface = {
     fill,
     shadow: rawShadow && rawShadow !== 'none' ? rawShadow : undefined,
+    blurPx,
   }
   if (!scoped) {
     cachedGlobalGooeyKey = cacheKey
@@ -132,13 +145,15 @@ export function ApsisAttachMenu({
   onOpenChange,
   direction = 'up',
   mode = APSIS_ATTACH_MENU_DEFAULTS.mode,
-  gooeyBlurPx = APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx,
+  gooeyBlurPx: gooeyBlurPxProp,
   reducedMotion: reducedMotionOverride,
   triggerLabel = 'Attach',
   disabled = false,
   className,
 }: ApsisAttachMenuProps) {
-  const reducedMotion = usePrefersReducedMotion(reducedMotionOverride)
+  const prefersReduced = usePrefersReducedMotion(reducedMotionOverride)
+  const motionLevel = useEffectiveMotionLevel()
+  const reducedMotion = reducedMotionOverride ?? (prefersReduced || motionLevel === 'off')
   const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen)
   const isOpen = controlledOpen !== undefined ? controlledOpen : uncontrolledOpen
 
@@ -175,13 +190,23 @@ export function ApsisAttachMenu({
     if (cachedGlobalGooeySurface && getGlobalThemeCacheKey() === cachedGlobalGooeyKey) {
       return cachedGlobalGooeySurface
     }
-    return { fill: 'currentColor', shadow: undefined }
+    return {
+      fill: 'currentColor',
+      shadow: undefined,
+      blurPx: APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx,
+    }
   })
+
+  const gooeyBlurPx = gooeyBlurPxProp ?? surface.blurPx
 
   useEffect(() => {
     const sync = (forceRefresh = false) => {
       const next = readGooeySurfaceTokens(wrapRef.current, forceRefresh)
-      setSurface((prev) => (prev.fill === next.fill && prev.shadow === next.shadow ? prev : next))
+      setSurface((prev) =>
+        prev.fill === next.fill && prev.shadow === next.shadow && prev.blurPx === next.blurPx
+          ? prev
+          : next,
+      )
     }
     sync(false)
     if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return

@@ -2,7 +2,22 @@ import { WebError, type WebSearchSource } from '@deepseek-ai/dsh-web'
 
 export type FetchLike = typeof fetch
 
-export const APSIS_WEB_USER_AGENT = 'apsis-web-providers/0.1.0 (+https://github.com/deepseek-ai)'
+export const APSIS_WEB_USER_AGENT = 'apsis-web-providers/0.1.0'
+
+/** Lowercase authentication / credential-bearing HTTP header names stripped before injecting authoritative auth. */
+export const AUTH_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'proxy-authorization',
+  'cookie',
+  'x-subscription-token',
+  'x-dsh-auth-token',
+  'anthropic-auth-token',
+  'x-auth-token',
+])
+
+const SENSITIVE_HEADER_NAME_RE = /(?:auth|token|key|secret|cookie|signature|credential|password)/iu
 
 /** Strict upper bound on buffered JSON response size to prevent host memory exhaustion (W-P2-02). */
 export const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -32,6 +47,14 @@ export interface JsonRequestOptions {
   readonly secretsToRedact?: readonly string[]
   readonly providerLabel: string
   readonly fetchImpl?: FetchLike
+  /**
+   * Whether URL-embedded userinfo (`https://user:pass@host`) may be converted into an implicit
+   * `Authorization: Basic ...` header when no explicit `Authorization` header is supplied.
+   * Defaults to `true` for third-party search providers (e.g. basic-auth-protected SearXNG).
+   * Model-native grounding routes set `false` so URL userinfo is stripped and redacted without
+   * creating dual auth headers alongside vendor API keys (`D3-04`).
+   */
+  readonly allowUrlBasicAuth?: boolean
 }
 
 export interface JsonResponseEnvelope {
@@ -122,7 +145,10 @@ export function prepareUrlAndBasicAuth(rawUrl: string): {
     const encoded = Buffer.from(`${decodedUser}:${decodedPass}`, 'utf8').toString('base64')
     const authHeader = `Basic ${encoded}`
     const secrets: string[] = []
-    for (const candidate of [rawPass, decodedPass, encoded, authHeader]) {
+    const candidates = rawPass
+      ? [rawPass, decodedPass, encoded, authHeader]
+      : [rawUser, decodedUser, encoded, authHeader]
+    for (const candidate of candidates) {
       if (candidate.length > 0 && !secrets.includes(candidate)) {
         secrets.push(candidate)
       }
@@ -139,19 +165,109 @@ export function prepareUrlAndBasicAuth(rawUrl: string): {
   }
 }
 
+function extractHeaderSecretFragments(value: string): string[] {
+  const trimmed = value.trim()
+  if (trimmed.length < 4) return []
+  const out = [trimmed]
+  const schemeMatch = /^(?:bearer|basic|token)\s+(.+)$/iu.exec(trimmed)
+  const payload = schemeMatch?.[1]?.trim()
+  if (payload && payload.length >= 4 && !out.includes(payload)) {
+    out.push(payload)
+  }
+  return out
+}
+
+/**
+ * Merge base and authoritative HTTP headers with case-insensitive key normalization.
+ * Optionally strips all credential/auth headers (and any caller-rejected headers) from `baseHeaders`
+ * before writing authoritative headers, and collects sensitive/stripped header values for redaction.
+ */
+export function mergeHeadersCaseInsensitive(
+  baseHeaders: Readonly<Record<string, string>> | undefined,
+  authoritativeHeaders: Readonly<Record<string, string>>,
+  options?: {
+    readonly stripAuthHeaders?: boolean
+    readonly rejectBaseHeader?: (nameLower: string, value: string) => boolean
+  },
+): {
+  readonly headers: Record<string, string>
+  readonly strippedSecrets: readonly string[]
+  readonly sensitiveSecrets: readonly string[]
+} {
+  const headers: Record<string, string> = {}
+  const strippedSecrets: string[] = []
+  const sensitiveSecrets: string[] = []
+  const stripAuth = options?.stripAuthHeaders === true
+
+  const pushUnique = (list: string[], value: string): void => {
+    for (const frag of extractHeaderSecretFragments(value)) {
+      if (!list.includes(frag)) list.push(frag)
+    }
+  }
+
+  if (baseHeaders) {
+    for (const [rawKey, rawVal] of Object.entries(baseHeaders)) {
+      if (typeof rawVal !== 'string') continue
+      const keyLower = rawKey.trim().toLowerCase()
+      if (!keyLower) continue
+      if (stripAuth && AUTH_HEADER_NAMES.has(keyLower)) {
+        pushUnique(strippedSecrets, rawVal)
+        continue
+      }
+      if (options?.rejectBaseHeader?.(keyLower, rawVal)) {
+        pushUnique(strippedSecrets, rawVal)
+        continue
+      }
+      headers[keyLower] = rawVal
+      if (AUTH_HEADER_NAMES.has(keyLower) || SENSITIVE_HEADER_NAME_RE.test(keyLower)) {
+        pushUnique(sensitiveSecrets, rawVal)
+      }
+    }
+  }
+
+  for (const [rawKey, rawVal] of Object.entries(authoritativeHeaders)) {
+    if (typeof rawVal !== 'string') continue
+    const keyLower = rawKey.trim().toLowerCase()
+    if (!keyLower) continue
+    headers[keyLower] = rawVal
+    if (AUTH_HEADER_NAMES.has(keyLower) || SENSITIVE_HEADER_NAME_RE.test(keyLower)) {
+      pushUnique(sensitiveSecrets, rawVal)
+    }
+  }
+
+  return { headers, strippedSecrets, sensitiveSecrets }
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
 export function redactSecrets(input: string, secrets: readonly string[] = []): string {
   let output = input
   for (const raw of secrets) {
-    const secret = raw.trim()
-    if (secret.length >= 4) {
-      output = output.split(secret).join('[REDACTED]')
+    for (const secret of extractHeaderSecretFragments(raw)) {
+      if (secret.length >= 6) {
+        output = output.replace(new RegExp(escapeRegExp(secret), 'giu'), '[REDACTED]')
+      } else if (secret.length >= 4) {
+        output = output.split(secret).join('[REDACTED]')
+      }
     }
   }
   // Redact embedded URL userinfo (`https://user:pass@host` or `https://token@host`) (W-P1-02)
   output = output.replace(/\b(https?:\/\/)([^/\s"'`@:]+):([^/\s"'`@]+)@/giu, '$1$2:[REDACTED]@')
   output = output.replace(/\b(https?:\/\/)([^/\s"'`@:]+)@/giu, '$1[REDACTED]@')
-  // Also defensively strip any query string API keys (`?key=...` or `&api_key=...`)
-  output = output.replace(/([?&](?:key|api_key|token|apikey)=)[^&\s"'`]+/giu, '$1[REDACTED]')
+  // Redact query string credentials (`?key=...`, `&api_key=...`, `&token=...`, `&secret=...`, `&password=...`)
+  output = output.replace(/([?&](?:key|api_key|token|apikey|secret|access_token|password)=)[^&\s"'`]+/giu, '$1[REDACTED]')
+  // Redact inline HTTP auth headers case-insensitively (`Authorization: Bearer ...`, `X-API-Key: ...`, `X-Goog-Api-Key: ...`)
+  output = output.replace(
+    /\b(authorization|proxy-authorization|x-api-key|x-goog-api-key|x-subscription-token|x-dsh-auth-token|anthropic-auth-token|x-auth-token)(\s*:\s*)(?:(bearer|basic)\s+)?[^\s,;'"`]+/giu,
+    (_m, name: string, sep: string, scheme?: string) => `${name}${sep}${scheme ? `${scheme} ` : ''}[REDACTED]`,
+  )
+  // Redact Bearer tokens and common vendor credential token shapes (case-insensitive)
+  output = output.replace(/\b(bearer\s+)[a-z0-9._~+/=-]{12,}/giu, '$1[REDACTED]')
+  output = output.replace(/\b(?:sk-ant-[a-z0-9_-]{8,}|sk-proj-[a-z0-9_-]{8,}|sk-or-[a-z0-9_-]{8,}|sk-[a-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|tvly-[a-z0-9_-]{12,}|BSA[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{16,})\b/giu, '[REDACTED]')
+  // Redact explicit key=value secret assignments in queries/logs
+  output = output.replace(/\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password|passwd)(\s*[=:]\s*)[^\s,;'"`]{4,}/giu, '$1$2[REDACTED]')
   return output
 }
 
@@ -293,22 +409,31 @@ export async function requestJson(options: JsonRequestOptions): Promise<JsonResp
     secretsToRedact = [],
     providerLabel,
     fetchImpl = globalThis.fetch,
+    allowUrlBasicAuth = true,
   } = options
 
   throwIfAborted(callerSignal, providerLabel)
 
   const preparedUrl = prepareUrlAndBasicAuth(url)
-  const effectiveSecrets =
-    preparedUrl.secrets.length > 0 ? [...secretsToRedact, ...preparedUrl.secrets] : secretsToRedact
-  const mergedHeaders: Record<string, string> = {
+  const injectUrlBasicAuth =
+    allowUrlBasicAuth &&
+    Boolean(preparedUrl.authHeader) &&
+    !hasHeaderCaseInsensitive(headers, 'authorization')
+  const defaultHeaders: Record<string, string> = {
     accept: 'application/json',
     'user-agent': APSIS_WEB_USER_AGENT,
     ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-    ...(preparedUrl.authHeader && !hasHeaderCaseInsensitive(headers, 'authorization')
+    ...(injectUrlBasicAuth && preparedUrl.authHeader
       ? { authorization: preparedUrl.authHeader }
       : {}),
-    ...headers,
   }
+  const normalized = mergeHeadersCaseInsensitive(defaultHeaders, headers)
+  const mergedHeaders = normalized.headers
+  const effectiveSecrets = [
+    ...secretsToRedact,
+    ...preparedUrl.secrets,
+    ...normalized.sensitiveSecrets,
+  ]
   const safeMaxBytes = Math.max(1024, Math.floor(maxResponseBytes))
 
   const combined = buildCombinedSignal(callerSignal, timeoutMs)

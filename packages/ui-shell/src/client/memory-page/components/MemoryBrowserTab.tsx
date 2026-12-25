@@ -144,6 +144,8 @@ export function MemoryBrowserTab({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      listReqRef.current += 1
+      searchReqRef.current += 1
     }
   }, [])
 
@@ -397,6 +399,7 @@ export function MemoryBrowserTab({
         agentId,
         pinned: addPinned,
       })
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       if (!res.saved) {
         if (res.rejectedReason === 'blocked_by_tombstone') {
           setAddError(t('memoryPage.memories.addBlockedByTombstone'))
@@ -420,9 +423,12 @@ export function MemoryBrowserTab({
       setAddOpen(false)
       await refreshActiveView()
     } catch (err) {
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       setAddError(formatErrorMessage(err))
     } finally {
-      setAddBusy(false)
+      if (mountedRef.current) {
+        setAddBusy(false)
+      }
     }
   }
 
@@ -462,6 +468,7 @@ export function MemoryBrowserTab({
         ...(editingItem.fileSha256 ? { expectedFileSha256: editingItem.fileSha256 } : {}),
         pinned: editPinned,
       })
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       if (res.derivedRefreshDegraded) {
         setAlertNotice({
           tone: 'warn',
@@ -481,13 +488,16 @@ export function MemoryBrowserTab({
       cancelEdit()
       await refreshActiveView()
     } catch (err) {
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       if (isMemoryCasConflictError(err)) {
         setEditCasConflict(true)
       } else {
         setEditError(formatErrorMessage(err))
       }
     } finally {
-      setEditBusy(false)
+      if (mountedRef.current) {
+        setEditBusy(false)
+      }
     }
   }
 
@@ -515,7 +525,7 @@ export function MemoryBrowserTab({
         offset: 0,
         limit: Math.max(PAGE_LIMIT, loadedLimitRef.current),
       })
-      if (reqId !== listReqRef.current) return
+      if (reqId !== listReqRef.current || !mountedRef.current) return
       setItems(res.items)
       setTotalItems(res.total)
       setHasMore(res.hasMore)
@@ -530,10 +540,10 @@ export function MemoryBrowserTab({
         }
       }
     } catch (err) {
-      if (reqId !== listReqRef.current) return
+      if (reqId !== listReqRef.current || !mountedRef.current) return
       setListError(formatErrorMessage(err))
     } finally {
-      if (reqId === listReqRef.current) {
+      if (reqId === listReqRef.current && mountedRef.current) {
         setListLoading(false)
       }
     }
@@ -555,18 +565,22 @@ export function MemoryBrowserTab({
         ...(item.fileSha256 ? { expectedFileSha256: item.fileSha256 } : {}),
         pinned: !item.pinned,
       })
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       if (res.derivedRefreshDegraded) {
         setAlertNotice({ tone: 'warn', message: t('memoryPage.memories.derivedDegraded') })
       }
       await refreshActiveView()
     } catch (err) {
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       if (isMemoryCasConflictError(err)) {
         setPinCasConflict(true)
       } else {
         setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
       }
     } finally {
-      setPinBusyId(prev => (prev === item.itemId ? null : prev))
+      if (mountedRef.current) {
+        setPinBusyId(prev => (prev === item.itemId ? null : prev))
+      }
     }
   }
 
@@ -591,6 +605,7 @@ export function MemoryBrowserTab({
         scope: targetScope,
         expectedText: target.expectedText,
       })
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       if (!res.found) {
         setAlertNotice({
           tone: 'warn',
@@ -616,9 +631,12 @@ export function MemoryBrowserTab({
       transientNotice.notify(t('memoryPage.memories.forgottenMovedNotice'), 'info')
       await refreshActiveView()
     } catch (err) {
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return
       setAlertNotice({ tone: 'danger', message: formatErrorMessage(err) })
     } finally {
-      setForgetBusyKey(prev => (prev === rowKey ? null : prev))
+      if (mountedRef.current) {
+        setForgetBusyKey(prev => (prev === rowKey ? null : prev))
+      }
     }
   }
 

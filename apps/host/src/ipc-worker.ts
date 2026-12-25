@@ -1,12 +1,19 @@
 import { parseArgs } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { bootApsisHost, type BootedApsisHost } from './boot.js'
+import { createManagedHostShutdownController } from './cli.js'
 import {
   attachDeepSeekAccountDesktopBridge,
   type DeepSeekAccountServiceLike,
   type HostIpcAccountAuthFocusMessage,
   type HostIpcAccountAuthOpenMessage,
 } from './deepseek-account-bridge.js'
-import { APSIS_DESKTOP_SHELL_ENV, isApsisHostMode, type ApsisHostMode } from './env.js'
+import {
+  APSIS_DESKTOP_SHELL_ENV,
+  isApsisHostMode,
+  normalizeComparablePath,
+  type ApsisHostMode,
+} from './env.js'
 
 export type { HostIpcAccountAuthFocusMessage, HostIpcAccountAuthOpenMessage }
 
@@ -34,9 +41,13 @@ function sendIpc(payload: object): Promise<void> {
       resolve()
       return
     }
-    process.send(payload, () => {
+    try {
+      process.send(payload, () => {
+        resolve()
+      })
+    } catch {
       resolve()
-    })
+    }
   })
 }
 
@@ -84,42 +95,71 @@ async function main(): Promise<void> {
   // Mark Host as managed by `@apsis-ai/desktop` so DeepSeek account reports desktop platform identity
   process.env[APSIS_DESKTOP_SHELL_ENV] ??= '1'
 
-  let hostInstance: BootedApsisHost | undefined
-  let shuttingDown: Promise<void> | undefined
-
-  const gracefulStop = (): Promise<void> => {
-    shuttingDown ??= (async () => {
-      try {
-        await hostInstance?.stop()
-      } finally {
-        await sendIpc({ type: 'shutdown-complete' })
-        if (process.connected) {
+  // Register IPC `shutdown` / `disconnect` AND `SIGINT` / `SIGTERM` BEFORE `bootApsisHost()` starts (D1-03).
+  // Any shutdown signal received during boot sets `shutdownRequested`, awaits boot settlement,
+  // disposes cleanly (catching errors), and exits without leaking locks, temp sandboxes, or child processes.
+  const shutdownController = createManagedHostShutdownController({
+    onStopError(err) {
+      const detail = err instanceof Error ? err.stack ?? err.message : String(err)
+      process.stderr.write(`[apsis-ipc-worker] Error during graceful shutdown: ${detail}\n`)
+    },
+    async onAfterStop(exitCode) {
+      await sendIpc({ type: 'shutdown-complete' })
+      if (process.connected) {
+        try {
           process.disconnect()
+        } catch {
+          // Ignore already-closed IPC channel
         }
-        process.exit(0)
       }
-    })()
-    return shuttingDown
-  }
+      process.exit(exitCode)
+    },
+  })
 
   process.on('message', (msg: unknown) => {
     if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'shutdown') {
-      void gracefulStop()
+      void shutdownController.requestShutdown('ipc-shutdown')
     }
   })
 
   // Anti-orphan safeguard: direct IPC pipe to Electron (no tsx/cli middleman), triggers immediately if parent crashes
   process.once('disconnect', () => {
-    void gracefulStop()
+    void shutdownController.requestShutdown('ipc-disconnect')
   })
 
-  hostInstance = await bootApsisHost({
+  // Fallback OS termination signals when Desktop falls back from IPC shutdown to `SIGTERM`
+  process.once('SIGTERM', () => {
+    void shutdownController.requestShutdown('SIGTERM')
+  })
+  process.once('SIGINT', () => {
+    void shutdownController.requestShutdown('SIGINT')
+  })
+
+  const bootPromise: Promise<BootedApsisHost> = bootApsisHost({
     mode,
     customHome,
     host: '127.0.0.1',
     ...(port !== undefined ? { port } : {}),
     openBrowser: false,
   })
+  shutdownController.setBootPromise(bootPromise)
+
+  let hostInstance: BootedApsisHost
+  try {
+    hostInstance = await bootPromise
+  } catch (err) {
+    if (shutdownController.isShutdownRequested()) {
+      await shutdownController.requestShutdown('startup-aborted')
+      return
+    }
+    throw err
+  }
+
+  shutdownController.setHostInstance(hostInstance)
+  if (shutdownController.isShutdownRequested()) {
+    await shutdownController.requestShutdown('pending-startup-shutdown')
+    return
+  }
 
   attachDeepSeekAccountDesktopBridge(hostInstance.ctx, {
     send: sendIpc,
@@ -154,9 +194,16 @@ async function main(): Promise<void> {
   await sendIpc(readyMsg)
 }
 
-main().catch(async (error: unknown) => {
-  const message = error instanceof Error ? error.stack ?? error.message : String(error)
-  await sendIpc({ type: 'fatal', message } satisfies HostIpcFatalMessage)
-  process.stderr.write(`[apsis-ipc-worker] Fatal error: ${message}\n`)
-  process.exit(1)
-})
+const isDirectEntry =
+  typeof process.argv[1] === 'string' &&
+  process.argv[1].length > 0 &&
+  normalizeComparablePath(process.argv[1]) === normalizeComparablePath(fileURLToPath(import.meta.url))
+
+if (isDirectEntry) {
+  main().catch(async (error: unknown) => {
+    const message = error instanceof Error ? error.stack ?? error.message : String(error)
+    await sendIpc({ type: 'fatal', message } satisfies HostIpcFatalMessage)
+    process.stderr.write(`[apsis-ipc-worker] Fatal error: ${message}\n`)
+    process.exit(1)
+  })
+}

@@ -4,14 +4,14 @@ import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { resolveManagedHostWorkerLaunch } from '../src/desktop-bridge.js'
 
 const requireFromDesktop = createRequire(import.meta.url)
 const electronBinary = requireFromDesktop('electron') as string
 const mainEntryJs = fileURLToPath(new URL('../lib/main.js', import.meta.url))
-const workerScriptPath = requireFromDesktop.resolve('@apsis-ai/host/ipc-worker')
-const tsxLoaderUrl = pathToFileURL(requireFromDesktop.resolve('tsx')).href
+const workerLaunchPlan = resolveManagedHostWorkerLaunch()
 
 function isPidAlive(pid: number): boolean {
   try {
@@ -244,9 +244,11 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
       const childEnv: NodeJS.ProcessEnv = { ...process.env }
       delete childEnv.ELECTRON_RUN_AS_NODE
 
+      // Prefer compiled `@apsis-ai/host/ipc-worker` (`lib/ipc-worker.js`) directly on system Node (D1-07)
+      expect(workerLaunchPlan.usesTsx).toBe(false)
       const child = spawn(
         process.execPath,
-        ['--import', tsxLoaderUrl, workerScriptPath, '--mode', 'clean', '--port', '0'],
+        [...workerLaunchPlan.execArgs, '--mode', 'clean', '--port', '0'],
         {
           env: childEnv,
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],

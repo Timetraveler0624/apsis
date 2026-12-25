@@ -100,7 +100,7 @@ describe('native-path-picker', () => {
     const runner: NativePathPickerCommandRunner = async (command, args, opts) => {
       calls.push({ command, args, env: opts.env })
       return {
-        stdout: 'D:\\workspace\\Liora_home\\AGENTS.md\r\n',
+        stdout: 'D:\\workspace\\Partner_home\\AGENTS.md\r\n',
         stderr: '',
         exitCode: 0,
       }
@@ -118,7 +118,7 @@ describe('native-path-picker', () => {
     expect(picked).toEqual({
       ok: true,
       canceled: false,
-      path: 'D:\\workspace\\Liora_home\\AGENTS.md',
+      path: 'D:\\workspace\\Partner_home\\AGENTS.md',
     })
     expect(calls[0]?.command).toBe('powershell.exe')
     expect(calls[0]?.env?.APSIS_PICK_KIND).toBe('file')
@@ -272,6 +272,93 @@ describe('native-path-picker', () => {
       expect(missingRes.getJson().code).toBe('APSIS_DIR_NOT_FOUND')
     } finally {
       dispose()
+    }
+  })
+
+  it('[D2-06] enforces ~/.dsh logical + physical fence and rejects \\??\\ NT device paths on open-directory', async () => {
+    const { mkdtempSync, mkdirSync, rmSync, symlinkSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const sandbox = mkdtempSync(join(tmpdir(), 'apsis-open-dir-d206-'))
+    const fakeDsh = join(sandbox, '.dsh')
+    const fakeDshSub = join(fakeDsh, 'profiles', 'default')
+    const safeDir = join(sandbox, 'safe-workspace')
+    const aliasToDsh = join(sandbox, 'innocent-link')
+    mkdirSync(fakeDshSub, { recursive: true })
+    mkdirSync(safeDir, { recursive: true })
+
+    let symlinkCreated = false
+    try {
+      symlinkSync(fakeDsh, aliasToDsh, process.platform === 'win32' ? 'junction' : 'dir')
+      symlinkCreated = true
+    } catch {
+      symlinkCreated = false
+    }
+
+    try {
+      // Reject NT device path `\??\` and extended prefixes `\\?\` / `\\.\`
+      expect(() => normalizeOpenDirectoryRequest({ path: '\\??\\C:\\Windows' })).toThrow(
+        /device|NT/i,
+      )
+      expect(() => normalizeOpenDirectoryRequest({ path: '\\\\?\\C:\\Windows' })).toThrow(
+        /device|NT/i,
+      )
+      expect(() => normalizeOpenDirectoryRequest({ path: '\\\\.\\C:\\Windows' })).toThrow(
+        /device|NT/i,
+      )
+
+      // Reject logical `~/.dsh` and nested child paths
+      expect(() => normalizeOpenDirectoryRequest({ path: '~/.dsh' })).toThrow(/\.dsh|forbidden/i)
+      expect(() => normalizeOpenDirectoryRequest({ path: '~/.dsh/profiles' })).toThrow(
+        /\.dsh|forbidden/i,
+      )
+      expect(() =>
+        normalizeOpenDirectoryRequest({ path: fakeDsh }, { forbiddenDshHomeDir: fakeDsh }),
+      ).toThrow(/\.dsh|forbidden/i)
+      expect(() =>
+        normalizeOpenDirectoryRequest({ path: fakeDshSub }, { forbiddenDshHomeDir: fakeDsh }),
+      ).toThrow(/\.dsh|forbidden/i)
+
+      // Reject symlink / junction pointing into forbidden `.dsh`
+      if (symlinkCreated) {
+        expect(() =>
+          normalizeOpenDirectoryRequest({ path: aliasToDsh }, { forbiddenDshHomeDir: fakeDsh }),
+        ).toThrow(/\.dsh|forbidden/i)
+      }
+
+      // Allow legitimate workspace directory
+      expect(
+        normalizeOpenDirectoryRequest({ path: safeDir }, { forbiddenDshHomeDir: fakeDsh }),
+      ).toBeTruthy()
+
+      // Route returns HTTP 403 APSIS_OPEN_DIR_FORBIDDEN for `~/.dsh` and `\??\`
+      let openHandler:
+        | ((req: IncomingMessage, res: ServerResponse) => void | Promise<void>)
+        | undefined
+      const dispose = mountOpenLocalDirectoryRoute({
+        webServer: {
+          register(route) {
+            openHandler = route.handler
+            return () => {}
+          },
+        },
+        rejectUnauthorized: () => undefined,
+      })
+      try {
+        const dshRes = createMockRes()
+        await openHandler!(createMockReq({ body: { path: '~/.dsh' } }), dshRes.res)
+        expect(dshRes.getStatus()).toBe(403)
+        expect(dshRes.getJson().code).toBe('APSIS_OPEN_DIR_FORBIDDEN')
+
+        const ntRes = createMockRes()
+        await openHandler!(createMockReq({ body: { path: '\\??\\C:\\temp' } }), ntRes.res)
+        expect(ntRes.getStatus()).toBe(403)
+        expect(ntRes.getJson().code).toBe('APSIS_OPEN_DIR_FORBIDDEN')
+      } finally {
+        dispose()
+      }
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
     }
   })
 })

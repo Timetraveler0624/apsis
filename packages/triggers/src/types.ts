@@ -184,6 +184,8 @@ export interface RegisteredTriggerChannelInfo {
 }
 
 export interface TriggersSnapshotPayload {
+  /** Monotonic per-service-instance identifier used by clients to detect host/plugin restarts (`C05`). */
+  readonly instanceId?: string
   readonly revision: number
   readonly globalPaused: boolean
   readonly maxConcurrency: number

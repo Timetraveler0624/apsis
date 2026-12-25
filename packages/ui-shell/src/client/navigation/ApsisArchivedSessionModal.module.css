@@ -30,6 +30,12 @@
     overflow: hidden;
   }
 
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+    .card {
+      background: var(--apsis-surface-2);
+    }
+  }
+
   .card::after {
     content: '';
     position: absolute;

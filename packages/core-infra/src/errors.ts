@@ -60,15 +60,25 @@ export class DailyBackgroundBudgetExceededError extends Error {
   readonly usedTokens: number
   readonly budgetTokens: number
   readonly budgetClass: UsageBudgetClass
+  readonly budgetUnknown: boolean
 
-  constructor(usedTokens: number, budgetTokens: number, budgetClass: UsageBudgetClass = 'background') {
+  constructor(
+    usedTokens: number,
+    budgetTokens: number,
+    budgetClass: UsageBudgetClass = 'background',
+    options?: { readonly budgetUnknown?: boolean },
+  ) {
     const label = budgetClass === 'foreground' ? 'foreground auxiliary' : 'background'
+    const budgetUnknown = options?.budgetUnknown === true
     super(
-      `Daily ${label} token budget exceeded (${String(usedTokens)} / ${String(budgetTokens)} tokens used today).`,
+      budgetUnknown
+        ? `Daily ${label} token budget conservatively blocked because usage ledger health is degraded (budget unknown; cap=${String(budgetTokens)} tokens).`
+        : `Daily ${label} token budget exceeded (${String(usedTokens)} / ${String(budgetTokens)} tokens used today).`,
     )
     this.name = 'DailyBackgroundBudgetExceededError'
     this.usedTokens = usedTokens
     this.budgetTokens = budgetTokens
     this.budgetClass = budgetClass
+    this.budgetUnknown = budgetUnknown
   }
 }

@@ -46,9 +46,8 @@ import {
   createApsisHeaderAgentSlot,
   createApsisHeaderMemorySlot,
   createApsisHeaderUtilitiesSlot,
-  createApsisHeroBrandMarkSlot,
-  createApsisHeroMemoryQuickRowSlot,
   createApsisInputAttachSlot,
+  useSessionMemoryController,
   createApsisSidebarBrandMarkSlot,
   createApsisSidebarBrandNameSlot,
   createApsisStoreHooks,
@@ -1926,8 +1925,6 @@ describe('DSH slot adapters: Rules-of-Hooks stability when optional hooks toggle
     const HeaderAgentSlot = createApsisHeaderAgentSlot(headerDeps)
     const HeaderMemorySlot = createApsisHeaderMemorySlot(headerDeps)
     const HeaderUtilitiesSlot = createApsisHeaderUtilitiesSlot(headerDeps)
-    const HeroBrandSlot = createApsisHeroBrandMarkSlot(headerDeps)
-    const HeroMemorySlot = createApsisHeroMemoryQuickRowSlot(headerDeps)
 
     const useSessionReal = makeRealSelectorHook({ running: false, blank: false })
     const useInputReal = makeRealSelectorHook({ draft: 'hello', attachmentIds: [], phase: 'plain' })
@@ -1980,14 +1977,6 @@ describe('DSH slot adapters: Rules-of-Hooks stability when optional hooks toggle
                 sessionId: 's_active',
                 useSession: useSessionReal,
               }),
-              createElement(HeroBrandSlot, {
-                sessionId: 's_active',
-                useSession: useSessionReal,
-              }),
-              createElement(HeroMemorySlot, {
-                sessionId: 's_active',
-                useSession: useSessionReal,
-              }),
             ),
           )
         })
@@ -2025,14 +2014,6 @@ describe('DSH slot adapters: Rules-of-Hooks stability when optional hooks toggle
                 sessionId: undefined,
                 useSession: undefined,
               }),
-              createElement(HeroBrandSlot, {
-                sessionId: undefined,
-                useSession: undefined,
-              }),
-              createElement(HeroMemorySlot, {
-                sessionId: undefined,
-                useSession: undefined,
-              }),
             ),
           )
         })
@@ -2067,14 +2048,6 @@ describe('DSH slot adapters: Rules-of-Hooks stability when optional hooks toggle
                 useSession: useSessionReal,
               }),
               createElement(HeaderUtilitiesSlot, {
-                sessionId: 's_active_2',
-                useSession: useSessionReal,
-              }),
-              createElement(HeroBrandSlot, {
-                sessionId: 's_active_2',
-                useSession: useSessionReal,
-              }),
-              createElement(HeroMemorySlot, {
                 sessionId: 's_active_2',
                 useSession: useSessionReal,
               }),
@@ -2520,7 +2493,25 @@ describe('Codex P1/P2 Runtime Regression Tests (Findings #1, #2, #7, #8)', () =>
       const hooks = createApsisStoreHooks({ memory: memoryClient })
       const deps = { hooks, getClients: () => ({ memory: memoryClient }), resolveT: () => tZh }
       const HeaderMemorySlot = createApsisHeaderMemorySlot(deps)
-      const HeroMemorySlot = createApsisHeroMemoryQuickRowSlot(deps)
+      const HeroMemoryHarness = ({ sessionId, useSession }: { readonly sessionId: string; readonly useSession: typeof useBlankSession }) => {
+        const blank = Boolean(useSession(s => s?.blank))
+        const controller = useSessionMemoryController({
+          sessionId,
+          sessionBlank: blank,
+          agentLocked: false,
+          hooks: deps.hooks,
+          getClients: deps.getClients,
+          t: tZh,
+        })
+        return createElement(ApsisHeroMemoryQuickRow, {
+          memory: controller.memory,
+          pending: controller.pending,
+          errorMessage: controller.errorMessage,
+          onDismissError: controller.clearError,
+          onSelectMode: controller.selectMode,
+          t: tZh,
+        })
+      }
 
       const container = doc.createElement('div')
       doc.body.appendChild(container)
@@ -2535,7 +2526,7 @@ describe('Codex P1/P2 Runtime Regression Tests (Findings #1, #2, #7, #8)', () =>
             'div',
             null,
             createElement(HeaderMemorySlot, { sessionId: 's_race409', useSession: useBlankSession }),
-            createElement(HeroMemorySlot, { sessionId: 's_race409', useSession: useBlankSession }),
+            createElement(HeroMemoryHarness, { sessionId: 's_race409', useSession: useBlankSession }),
           ),
         )
       })

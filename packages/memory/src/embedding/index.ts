@@ -6,7 +6,6 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   utimesSync,
@@ -15,6 +14,7 @@ import {
 } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { renameSyncWithRetry } from '@apsis-ai/core-infra'
 import type { MemoryEmbeddingConfig } from '../types.js'
 
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2'
@@ -35,6 +35,8 @@ export interface EmbeddingUsageMeta {
   readonly model: string
   readonly promptTokens: number
   readonly durationMs: number
+  /** Unique per-batch ID for idempotent usage-ledger deduplication (`M07`). */
+  readonly batchId?: string
 }
 
 export interface EmbedBatchResult {
@@ -453,9 +455,9 @@ async function downloadFileStreamingWithResume(
       throw new Error(`Suspiciously small ONNX binary (${String(finalSize)}B) from ${url}`)
     }
 
-    // Re-verify lock ownership right before atomic rename (`R2-P2-01`)!
+    // Re-verify lock ownership right before atomic rename (`R2-P2-01`, `D2-14`)!
     options?.lock?.assertStillOwnsLock()
-    renameSync(partPath, destPath)
+    renameSyncWithRetry(partPath, destPath)
   } finally {
     clearTimeout(timer)
   }

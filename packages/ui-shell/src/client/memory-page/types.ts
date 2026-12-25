@@ -10,28 +10,18 @@ import type {
   ApsisAtomicItemCategory,
   ApsisCreateAgentProfileInputLike,
   ApsisCreateUserPersonaInputLike,
-  ApsisCustomBundleBackupSummaryLike,
   ApsisDeleteAgentProfileOptionsLike,
   ApsisDeleteAgentProfileResultLike,
   ApsisDreamingProgressLike,
   ApsisDreamingStatusLike,
-  ApsisExportMemoryBundleInputLike,
-  ApsisExportMemoryBundleResultLike,
   ApsisForgetItemInputLike,
   ApsisForgetItemResultLike,
   ApsisGetAgentProfileResultLike,
   ApsisGrowthProposalSummaryLike,
-  ApsisHistoricalSessionPreviewItemLike,
-  ApsisHistoricalSessionsPreviewLike,
-  ApsisImportMemoryBundleInputLike,
-  ApsisImportMemoryBundleResultLike,
   ApsisLastErrorLike,
-  ApsisListGrowthProposalsOptionsLike,
   ApsisListMemoryFilesResultLike,
   ApsisListMemoryItemsOptionsLike,
   ApsisListMemoryItemsResultLike,
-  ApsisListTombstonesOptionsLike,
-  ApsisListTombstonesResultLike,
   ApsisManagedPersonaVersionDetailLike,
   ApsisManagedPersonaVersionReason,
   ApsisManagedPersonaVersionSummaryLike,
@@ -45,8 +35,6 @@ import type {
   ApsisMemorySnapshotLike,
   ApsisMemorySourceKind,
   ApsisMemoryTombstoneEntryLike,
-  ApsisMemoryTraceEntryLike,
-  ApsisMemoryTraceEventKind,
   ApsisModePresetViewLike,
   ApsisModelRouteConfigLike,
   ApsisOrphanAgentMemorySummaryLike,
@@ -56,9 +44,7 @@ import type {
   ApsisPersonaStatusLike,
   ApsisPersonaStatusState,
   ApsisPersonaVersionBackupSummaryLike,
-  ApsisPreviewHistoricalSessionsOptionsLike,
   ApsisPurgeOrphanAgentResultLike,
-  ApsisReadDiagnosticTracesOptionsLike,
   ApsisRememberActionCategory,
   ApsisRememberActionOptionsLike,
   ApsisRememberItemResultLike,
@@ -66,7 +52,6 @@ import type {
   ApsisRollbackManagedPersonaVersionResultLike,
   ApsisSearchMemoryItemsOptionsLike,
   ApsisSkillFilterLike,
-  ApsisTriggersSnapshotLike,
   ApsisUpdateAgentProfileInputLike,
   ApsisUpdateMemoryItemInputLike,
   ApsisUpdateMemoryItemOptionsLike,
@@ -90,28 +75,18 @@ export type {
   ApsisAtomicItemCategory,
   ApsisCreateAgentProfileInputLike,
   ApsisCreateUserPersonaInputLike,
-  ApsisCustomBundleBackupSummaryLike,
   ApsisDeleteAgentProfileOptionsLike,
   ApsisDeleteAgentProfileResultLike,
   ApsisDreamingProgressLike,
   ApsisDreamingStatusLike,
-  ApsisExportMemoryBundleInputLike,
-  ApsisExportMemoryBundleResultLike,
   ApsisForgetItemInputLike,
   ApsisForgetItemResultLike,
   ApsisGetAgentProfileResultLike,
   ApsisGrowthProposalSummaryLike,
-  ApsisHistoricalSessionPreviewItemLike,
-  ApsisHistoricalSessionsPreviewLike,
-  ApsisImportMemoryBundleInputLike,
-  ApsisImportMemoryBundleResultLike,
   ApsisLastErrorLike,
-  ApsisListGrowthProposalsOptionsLike,
   ApsisListMemoryFilesResultLike,
   ApsisListMemoryItemsOptionsLike,
   ApsisListMemoryItemsResultLike,
-  ApsisListTombstonesOptionsLike,
-  ApsisListTombstonesResultLike,
   ApsisManagedPersonaVersionDetailLike,
   ApsisManagedPersonaVersionReason,
   ApsisManagedPersonaVersionSummaryLike,
@@ -125,8 +100,6 @@ export type {
   ApsisMemorySnapshotLike,
   ApsisMemorySourceKind,
   ApsisMemoryTombstoneEntryLike,
-  ApsisMemoryTraceEntryLike,
-  ApsisMemoryTraceEventKind,
   ApsisModePresetViewLike,
   ApsisModelRouteConfigLike,
   ApsisOrphanAgentMemorySummaryLike,
@@ -136,9 +109,7 @@ export type {
   ApsisPersonaStatusLike,
   ApsisPersonaStatusState,
   ApsisPersonaVersionBackupSummaryLike,
-  ApsisPreviewHistoricalSessionsOptionsLike,
   ApsisPurgeOrphanAgentResultLike,
-  ApsisReadDiagnosticTracesOptionsLike,
   ApsisRememberActionCategory,
   ApsisRememberActionOptionsLike,
   ApsisRememberItemResultLike,
@@ -146,7 +117,6 @@ export type {
   ApsisRollbackManagedPersonaVersionResultLike,
   ApsisSearchMemoryItemsOptionsLike,
   ApsisSkillFilterLike,
-  ApsisTriggersSnapshotLike,
   ApsisUpdateAgentProfileInputLike,
   ApsisUpdateMemoryItemInputLike,
   ApsisUpdateMemoryItemOptionsLike,
@@ -540,7 +510,6 @@ export interface MemoryPageAdapterState {
   readonly memoryEnabled: boolean
   /** Whether the host exposes a writable persistence path (`configForms` or `remote.settings`) for toggling `enabled`. */
   readonly memoryEnabledWritable: boolean
-  readonly autoDreamOnIdle: boolean
   readonly modelCatalogGroups: readonly MemoryPageModelCatalogGroup[]
   readonly defaultModel: MemoryPageDefaultModelSelection | null
   readonly modelCatalogStatus: 'idle' | 'loading' | 'ready' | 'error'
@@ -551,12 +520,6 @@ export interface MemoryPageAdapterState {
   readonly defaultAgentId: string
   readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
   readonly activeUserPersonaId: string | null
-  readonly availablePresets: readonly ApsisModePresetViewLike[]
-  readonly customBundleBackups: readonly ApsisCustomBundleBackupSummaryLike[]
-  readonly lastMemoryError: ApsisLastErrorLike | null
-  readonly lastAgentsError: ApsisLastErrorLike | null
-  readonly triggersAvailable?: boolean
-  readonly triggersSnapshot?: ApsisTriggersSnapshotLike | null
 }
 
 export type MemoryPageSnapshot = MemoryPageAdapterState
@@ -572,10 +535,6 @@ export interface MemoryPageMemoryActions {
   ): Promise<ApsisForgetItemResultLike>
   listFiles(agentId?: string): Promise<ApsisListMemoryFilesResultLike>
   readFile(relPath: string, agentId?: string): Promise<ApsisMemoryFileReadResultLike>
-  listTombstones(options?: ApsisListTombstonesOptionsLike): Promise<ApsisListTombstonesResultLike>
-  listGrowthProposals(
-    options?: string | ApsisListGrowthProposalsOptionsLike,
-  ): Promise<readonly ApsisGrowthProposalSummaryLike[]>
   reviewGrowthProposal(
     proposalId: string,
     options: {
@@ -591,29 +550,9 @@ export interface MemoryPageMemoryActions {
     versionId: string,
     agentId?: string,
   ): Promise<ApsisPersonaVersionBackupSummaryLike>
-  runDreaming(agentId?: string): Promise<unknown>
-  previewHistoricalSessions(
-    options?: string | ApsisPreviewHistoricalSessionsOptionsLike,
-  ): Promise<ApsisHistoricalSessionsPreviewLike>
-  consolidateHistoricalSessions(options?: {
-    readonly agentId?: string
-    readonly sessionIds?: readonly string[]
-    readonly maxSessions?: number
-  }): Promise<unknown>
-  readDiagnosticTraces(
-    options?: ApsisReadDiagnosticTracesOptionsLike,
-  ): Promise<readonly ApsisMemoryTraceEntryLike[]>
-  exportBundle(
-    options: ApsisExportMemoryBundleInputLike,
-  ): Promise<ApsisExportMemoryBundleResultLike>
-  importBundle(
-    options: ApsisImportMemoryBundleInputLike,
-  ): Promise<ApsisImportMemoryBundleResultLike>
-  clearLastError(): Promise<{ readonly cleared: boolean }>
 }
 
 export interface MemoryPageAgentProfileActions {
-  listProfiles(): Promise<readonly ApsisAgentProfileSummaryLike[]>
   getProfile(
     agentId: string,
     options?: { readonly includePersonaContent?: boolean },
@@ -632,10 +571,6 @@ export interface MemoryPageAgentProfileActions {
   purgeOrphanAgent(agentId: string): Promise<ApsisPurgeOrphanAgentResultLike>
   setActiveAgent(agentId: string): Promise<{ readonly activeAgentId: string }>
   uploadAvatar(input: ApsisUploadAgentAvatarInputLike): Promise<ApsisUploadAgentAvatarResultLike>
-  listUserPersonas(): Promise<{
-    readonly activeUserPersonaId: string | null
-    readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
-  }>
   createUserPersona(input: ApsisCreateUserPersonaInputLike): Promise<ApsisUserPersonaRecordLike>
   updateUserPersona(
     personaId: string,
@@ -671,12 +606,6 @@ export interface MemoryPageAgentProfileActions {
     agentId: string,
     versionId: string,
   ): Promise<ApsisRollbackManagedPersonaVersionResultLike>
-  listCustomBundleBackups(): Promise<readonly ApsisCustomBundleBackupSummaryLike[]>
-  backupCustomBundle(
-    bundleId: string,
-    note?: string,
-  ): Promise<ApsisCustomBundleBackupSummaryLike>
-  rollbackCustomBundle(backupId: string): Promise<ApsisCustomBundleBackupSummaryLike>
 }
 
 export interface ApsisMemoryPageAdapter {
@@ -688,8 +617,6 @@ export interface ApsisMemoryPageAdapter {
   setMemoryEnabled(enabled: boolean): Promise<void>
   readonly memory: MemoryPageMemoryActions
   readonly profiles: MemoryPageAgentProfileActions
-  toggleTriggerRule?(ruleId: string, enabled: boolean): Promise<void>
-  openTriggersSettings?(agentId: string): void
   dispose(): void
 }
 
@@ -702,7 +629,6 @@ export interface MockMemoryPageAdapterOptions {
   readonly nowMs?: number
   readonly dreamingStepDelayMs?: number
   readonly defaultModel?: MemoryPageDefaultModelSelection | null
-  readonly openTriggersSettings?: (agentId: string) => void
 }
 
 export interface LiveMemoryPageContextLike {
@@ -712,5 +638,6 @@ export interface LiveMemoryPageContextLike {
 
 export interface LiveMemoryPageAdapterOptions {
   readonly localeObservable?: MemoryPageLocaleSource
+  /** @deprecated Ignored; triggers navigation lives in Workshop. Retained temporarily until `index.tsx` stitch. */
   readonly openTriggersSettings?: (agentId: string) => void
 }

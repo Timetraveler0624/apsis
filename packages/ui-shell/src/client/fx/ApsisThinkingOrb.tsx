@@ -237,7 +237,7 @@ export function ApsisThinkingOrb({
         document.removeEventListener('visibilitychange', onVisibility)
       }
     }
-  }, [active, state, presetSize, speed, resolvedDotBoost, phaseOffset, reducedMotion, inkColor])
+  }, [active, state, presetSize, speed, resolvedDotBoost, phaseOffset, reducedMotion])
 
   if (!active) {
     return null

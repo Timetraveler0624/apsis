@@ -1921,7 +1921,7 @@ export function computeActionableClosedTurnSeq(
 }
 
 /**
- * Run incremental offline `Dreaming` consolidation (`Spec §4.2 & §5.1` + Clair's 2B Conventions):
+ * Run incremental offline `Dreaming` consolidation (`Spec §4.2 & §5.1` + Step 2B Conventions):
  * 1. Performs all async LLM calls (`organizer` + optional `follow_agent_primary` self-cognition synthesis)
  *    BEFORE entering `commitSync(...)`, honoring `signal` preemption and token budget watergates;
  * 2. Applies all plain-text `.md` updates, `.snapshots/baseline/*` syncs, and `dreaming_state.json`
@@ -2917,13 +2917,21 @@ export async function runIncrementalDreaming(
     }
   }
 
-  // --- Synchronous Generation-Fenced Commit Transaction (`Clair 2B Conventions #1 & #2`) ---
+  // --- Synchronous Generation-Fenced Commit Transaction (`Step 2B Conventions #1 & #2`) ---
   const runCommit = options.commitSync ?? (<R>(fn: () => R): R => fn())
 
   return runCommit(() => {
     const canWriteSharedAtCommit =
       sharePublicFacts &&
       (options.isSharePublicFactsEnabled ? options.isSharePublicFactsEnabled() : true)
+    // Re-read fresh agent + shared tombstones inside `runCommit` so an explicit cross-partner
+    // forget during LLM inference blocks resurrection even without bumping sibling generations (`M04`/`M06`)!
+    const commitTombstones = [
+      ...readAgentTombstones(options.cas, paths.forgottenFile),
+      ...(canWriteSharedAtCommit
+        ? readAgentTombstones(options.cas, options.topology.sharedForgottenFile)
+        : []),
+    ]
     let addedCount = 0
     let supersededCount = 0
     let proofIncrementedCount = 0
@@ -3174,7 +3182,7 @@ export async function runIncrementalDreaming(
             continue
           }
 
-          if (isBlockedByTombstone(cleanText, [srcAnchor], tombstones)) {
+          if (isBlockedByTombstone(cleanText, [srcAnchor], commitTombstones)) {
             blockedByTombstoneCount += 1
             if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
             continue
@@ -3261,7 +3269,7 @@ export async function runIncrementalDreaming(
           const newCleanText = op.newText
             ? sanitizeSecrets(op.newText.replace(/\r?\n/g, ' ').trim()).sanitizedText
             : ''
-          if (newCleanText && isBlockedByTombstone(newCleanText, [srcAnchor], tombstones)) {
+          if (newCleanText && isBlockedByTombstone(newCleanText, [srcAnchor], commitTombstones)) {
             blockedByTombstoneCount += 1
             if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
             continue
@@ -3442,7 +3450,7 @@ export async function runIncrementalDreaming(
           itemsMutated = true
         } else if (op.op === 'append_journal') {
           const cleanPara = sanitizeSecrets(op.paragraph.trim()).sanitizedText
-          if (!cleanPara || isBlockedByTombstone(cleanPara, [srcAnchor], tombstones)) {
+          if (!cleanPara || isBlockedByTombstone(cleanPara, [srcAnchor], commitTombstones)) {
             if (cleanPara) blockedByTombstoneCount += 1
             continue
           }
@@ -3536,7 +3544,7 @@ export async function runIncrementalDreaming(
         })
 
     // Regenerate derived synthesis pages (`CORE.md`, `cognition/self.md`, `cognition/worldview.md`, `cognition/relations/*.md`)
-    // AND synchronously update `.snapshots/baseline/` inside the exact same commit (`Clair 2B Convention #1`)!
+    // AND synchronously update `.snapshots/baseline/` inside the exact same commit (`Step 2B Convention #1`)!
     if (itemsMutated) {
       const activeFacts = extractAtomicItems(docsByCategory.get('facts_and_prefs')!.doc, {
         includeInvalidated: false,

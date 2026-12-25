@@ -40,14 +40,12 @@ import css from './LoungeCreateView.module.css'
 export interface LoungeCreateViewProps {
   readonly availableProfiles: readonly LoungeMember[]
   readonly defaultRoutingMode: LoungeRoutingMode
-  readonly defaultMaxRelayHops: number
   readonly userPersonas?: readonly ApsisUserPersonaRecordLike[]
   readonly defaultUserPersonaId?: string | null
   readonly humanDisplayName?: string
   readonly submitting?: boolean
   readonly submitError?: string | null
   readonly canCancel?: boolean
-  readonly hasTopCloseButton?: boolean
   readonly initialHideIdentityModalOpen?: boolean
   readonly onSubmit: (input: LoungeCreateInput) => Promise<void>
   readonly onCancel?: () => void
@@ -64,14 +62,12 @@ const ROUTING_MODES: readonly LoungeRoutingMode[] = [
 export function LoungeCreateView({
   availableProfiles,
   defaultRoutingMode,
-  defaultMaxRelayHops: _defaultMaxRelayHops,
   userPersonas = [],
   defaultUserPersonaId = null,
   humanDisplayName,
   submitting = false,
   submitError = null,
   canCancel = true,
-  hasTopCloseButton = false,
   initialHideIdentityModalOpen = false,
   onSubmit,
   onCancel,
@@ -167,7 +163,7 @@ export function LoungeCreateView({
   return (
     <div className={css.createScroll} data-apsis-lounge-create="true" data-testid="lounge-create-view">
       <form className={css.createForm} onSubmit={handleSubmit}>
-        <header className={cx(css.header, hasTopCloseButton && css.headerWithClose)}>
+        <header className={css.header}>
           <h2 className={css.title}>{t('lounge.create.title')}</h2>
         </header>
 

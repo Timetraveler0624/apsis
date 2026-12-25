@@ -52,13 +52,6 @@
     min-width: 0;
   }
 
-  .subtleHint {
-    margin: 0;
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-muted);
-  }
-
   .statsLine {
     display: flex;
     align-items: center;

@@ -24,7 +24,7 @@ import {
   type PiAiModality,
   type PiCatalogRegistry,
 } from './catalog.js'
-import { writeJsonAtomic } from './fs-atomic.js'
+import { resolveCanonicalPath, writeJsonAtomic } from './fs-atomic.js'
 import type { CatalogCacheSnapshot, CatalogRefreshOutcome } from './types.js'
 
 export const CATALOG_CACHE_SCHEMA_VERSION = 1 as const
@@ -545,7 +545,54 @@ export interface PiCatalogCacheManagerOptions {
  * Manages disk persistence, protocol-gated loading, and conditional HTTP refresh of
  * `$DSH_HOME/storages/pi-catalog-cache.json`.
  */
+interface SharedCachePathArbiter {
+  /** Monotonic generation shared by all managers targeting the same canonical cache path. */
+  generation: number
+  /** Owner ID of the newest live manager registered on this cache path. */
+  latestOwnerId: number
+  /** Live non-disposed managers referencing this path. */
+  refCount: number
+  /** In-flight disk commits associated with this path (used for clean draining). */
+  readonly inFlightWrites: Set<Promise<void>>
+}
+
+const sharedPathArbiters = new Map<string, SharedCachePathArbiter>()
+let nextManagerOwnerId = 1
+
+function normalizeArbiterPathKey(cachePath: string): string {
+  const canonical = resolveCanonicalPath(cachePath)
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical
+}
+
+function acquirePathArbiter(key: string, ownerId: number): SharedCachePathArbiter {
+  let arbiter = sharedPathArbiters.get(key)
+  if (!arbiter) {
+    arbiter = {
+      generation: 1,
+      latestOwnerId: ownerId,
+      refCount: 1,
+      inFlightWrites: new Set(),
+    }
+    sharedPathArbiters.set(key, arbiter)
+    return arbiter
+  }
+  arbiter.generation += 1
+  arbiter.latestOwnerId = ownerId
+  arbiter.refCount += 1
+  return arbiter
+}
+
+function maybeReleasePathArbiter(key: string, arbiter: SharedCachePathArbiter): void {
+  if (arbiter.refCount <= 0 && arbiter.inFlightWrites.size === 0 && sharedPathArbiters.get(key) === arbiter) {
+    sharedPathArbiters.delete(key)
+  }
+}
+
 export class PiCatalogCacheManager {
+  private readonly arbiterKey: string
+  private readonly ownerId: number
+  private readonly arbiter: SharedCachePathArbiter
+  private disposed = false
   private loadedFromDisk = false
   private fetchedAt: string | undefined
   private sourceUrl: string | undefined
@@ -555,7 +602,7 @@ export class PiCatalogCacheManager {
   private rejectedCount = 0
   private lastRefreshError: string | undefined
   private refreshSeq = 0
-  private writeQueue: Promise<void> = Promise.resolve()
+  private readonly inFlightWrites = new Set<Promise<void>>()
   private activeRefresh:
     | {
         readonly urlFingerprint: string
@@ -565,7 +612,37 @@ export class PiCatalogCacheManager {
       }
     | undefined
 
-  constructor(private readonly options: PiCatalogCacheManagerOptions) {}
+  constructor(private readonly options: PiCatalogCacheManagerOptions) {
+    this.arbiterKey = normalizeArbiterPathKey(options.cachePath)
+    this.ownerId = nextManagerOwnerId++
+    this.arbiter = acquirePathArbiter(this.arbiterKey, this.ownerId)
+  }
+
+  /** Wait for all in-flight disk commits started by this manager instance to settle. */
+  async drainWrites(): Promise<void> {
+    while (this.inFlightWrites.size > 0) {
+      await Promise.allSettled([...this.inFlightWrites])
+    }
+  }
+
+  /**
+   * Mark this manager disposed, cancel any active refresh, invalidate in-flight commits
+   * immediately (synchronously), and return a promise that resolves once all in-flight
+   * disk writes started by this instance have drained.
+   */
+  dispose(): Promise<void> {
+    if (!this.disposed) {
+      this.disposed = true
+      if (this.arbiter.latestOwnerId === this.ownerId) {
+        this.arbiter.generation += 1
+      }
+      this.arbiter.refCount = Math.max(0, this.arbiter.refCount - 1)
+      this.activeRefresh?.controller.abort('catalog cache manager disposed')
+    }
+    return this.drainWrites().finally(() => {
+      maybeReleasePathArbiter(this.arbiterKey, this.arbiter)
+    })
+  }
 
   /** Best-effort synchronous cold load from disk; malformed/missing files never throw. */
   loadFromDiskSync(): boolean {
@@ -622,6 +699,14 @@ export class PiCatalogCacheManager {
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
   }): Promise<CatalogRefreshOutcome> {
+    if (this.disposed || request.signal?.aborted) {
+      return {
+        status: 'skipped',
+        changedProviders: [],
+        acceptedModels: 0,
+        rejectedModels: 0,
+      }
+    }
     const url = request.url?.trim()
     if (!url) {
       return {
@@ -648,8 +733,10 @@ export class PiCatalogCacheManager {
     }
 
     const seq = ++this.refreshSeq
+    this.arbiter.latestOwnerId = this.ownerId
+    const globalGen = ++this.arbiter.generation
     const controller = new AbortController()
-    const run = this.performRefresh({ ...request, url, force: forceFlag, seq, controller }).finally(() => {
+    const run = this.performRefresh({ ...request, url, force: forceFlag, seq, globalGen, controller }).finally(() => {
       if (this.activeRefresh?.promise === run) {
         this.activeRefresh = undefined
       }
@@ -659,32 +746,47 @@ export class PiCatalogCacheManager {
   }
 
   /**
-   * Serialize disk commits and verify sequence ownership immediately before writing
-   * AND immediately before atomic rename so a delayed superseded refresh can NEVER
-   * overwrite a newer cache on disk.
+   * Verify both per-instance sequence ownership AND shared cross-instance cache-path
+   * arbitration + cancellation signal immediately before writing AND immediately before
+   * atomic rename so a delayed superseded or hot-reloaded instance can NEVER overwrite
+   * a newer cache on disk or in memory.
    */
-  private enqueueDiskCommit(seq: number, document: PiCatalogCacheDocument): Promise<boolean> {
+  private enqueueDiskCommit(
+    canCommit: () => boolean,
+    document: PiCatalogCacheDocument,
+  ): Promise<boolean> {
+    if (!canCommit()) return Promise.resolve(false)
     const writer = this.options.writeJsonImpl ?? writeJsonAtomic
-    const task = this.writeQueue.then(async (): Promise<boolean> => {
-      if (seq !== this.refreshSeq) return false
+    const task = (async (): Promise<boolean> => {
+      if (!canCommit()) return false
       try {
-        return await writer(this.options.cachePath, document, {
+        const written = await writer(this.options.cachePath, document, {
           mode: 0o600,
-          shouldCommit: () => seq === this.refreshSeq,
+          shouldCommit: canCommit,
         })
+        if (!written || !canCommit()) return false
+        return true
       } catch {
-        if (seq !== this.refreshSeq) return false
+        if (!canCommit()) return false
         this.options.logger?.warn?.(
           'llm-pi-ai: failed to persist catalog cache to %s (keeping in-memory update)',
           this.options.cachePath,
         )
         return true
       }
-    })
-    this.writeQueue = task.then(
+    })()
+
+    const settled = task.then(
       () => undefined,
       () => undefined,
     )
+    this.inFlightWrites.add(settled)
+    this.arbiter.inFlightWrites.add(settled)
+    void settled.finally(() => {
+      this.inFlightWrites.delete(settled)
+      this.arbiter.inFlightWrites.delete(settled)
+      maybeReleasePathArbiter(this.arbiterKey, this.arbiter)
+    })
     return task
   }
 
@@ -692,20 +794,33 @@ export class PiCatalogCacheManager {
     readonly url: string
     readonly force: boolean
     readonly seq: number
+    readonly globalGen: number
     readonly controller: AbortController
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
   }): Promise<CatalogRefreshOutcome> {
-    const { url, seq, controller } = request
+    const { url, seq, globalGen, controller } = request
     const safeUrl = sanitizeUrlForDisplay(url)
     const urlFingerprint = hashUrl(url)
 
     const fetchFn = this.options.fetchImpl ?? globalThis.fetch
     const timeoutMs = request.timeoutMs ?? DEFAULT_CATALOG_REFRESH_TIMEOUT_MS
     const timeoutSignal = AbortSignal.timeout(timeoutMs)
-    const signals: AbortSignal[] = [controller.signal, timeoutSignal]
-    if (request.signal !== undefined) signals.push(request.signal)
-    const signal = AbortSignal.any(signals)
+    const cancelSignals: AbortSignal[] = [controller.signal]
+    if (request.signal !== undefined) cancelSignals.push(request.signal)
+    const cancelSignal = AbortSignal.any(cancelSignals)
+    const signal = AbortSignal.any([...cancelSignals, timeoutSignal])
+
+    const canCommit = (): boolean =>
+      !this.disposed
+      && !cancelSignal.aborted
+      && seq === this.refreshSeq
+      && this.ownerId === this.arbiter.latestOwnerId
+      && globalGen === this.arbiter.generation
+
+    if (!canCommit()) {
+      return { status: 'skipped', changedProviders: [], acceptedModels: 0, rejectedModels: 0 }
+    }
 
     const headers = new Headers({ accept: 'application/json' })
     for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
@@ -720,7 +835,7 @@ export class PiCatalogCacheManager {
     try {
       response = await fetchFn(url, { method: 'GET', headers, signal })
     } catch (err) {
-      if (seq !== this.refreshSeq) {
+      if (!canCommit()) {
         return { status: 'skipped', changedProviders: [], acceptedModels: 0, rejectedModels: 0 }
       }
       const errName = err instanceof Error && err.name ? err.name : 'NetworkError'
@@ -730,7 +845,7 @@ export class PiCatalogCacheManager {
       return { status: 'error', changedProviders: [], acceptedModels: 0, rejectedModels: 0, error }
     }
 
-    if (seq !== this.refreshSeq) {
+    if (!canCommit()) {
       await response.body?.cancel().catch(() => {})
       return { status: 'skipped', changedProviders: [], acceptedModels: 0, rejectedModels: 0 }
     }
@@ -758,7 +873,7 @@ export class PiCatalogCacheManager {
       const text = await readBoundedText(response, safeUrl)
       parsed = JSON.parse(text) as unknown
     } catch (err) {
-      if (seq !== this.refreshSeq) {
+      if (!canCommit()) {
         return { status: 'skipped', changedProviders: [], acceptedModels: 0, rejectedModels: 0 }
       }
       const isSizeLimit = err instanceof Error && err.message.includes('exceeds')
@@ -770,7 +885,7 @@ export class PiCatalogCacheManager {
       return { status: 'error', changedProviders: [], acceptedModels: 0, rejectedModels: 0, error }
     }
 
-    if (seq !== this.refreshSeq) {
+    if (!canCommit()) {
       return { status: 'skipped', changedProviders: [], acceptedModels: 0, rejectedModels: 0 }
     }
 
@@ -808,8 +923,8 @@ export class PiCatalogCacheManager {
       providers: serializedProviders,
     }
 
-    const committed = await this.enqueueDiskCommit(seq, document)
-    if (!committed || seq !== this.refreshSeq) {
+    const committed = await this.enqueueDiskCommit(canCommit, document)
+    if (!committed || !canCommit()) {
       return { status: 'skipped', changedProviders: [], acceptedModels: 0, rejectedModels: 0 }
     }
 

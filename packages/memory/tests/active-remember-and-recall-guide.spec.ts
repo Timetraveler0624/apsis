@@ -105,7 +105,7 @@ async function bootRealHost(label: string, memoryConfig: Record<string, unknown>
     externalIndexRootDir: join(root, 'cache', 'memory-index'),
     externalModelsCacheDir: join(root, 'cache', 'models'),
     externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-    defaultAgentId: 'liora',
+    defaultAgentId: 'lyra',
     embedding: { mode: 'disabled' },
     autoDreamOnIdle: false,
     ...memoryConfig,
@@ -162,8 +162,8 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       expect(saved1.src).toBe('s_remember-main-01#t1')
 
       // Verify `CORE.md` updated in-place AND flushing quiet maintenance does NOT falsely mark `pinned`!
-      await mem.flushQuietMaintenance('liora')
-      const paths = mem.topology.forAgent('liora')
+      await mem.flushQuietMaintenance('lyra')
+      const paths = mem.topology.forAgent('lyra')
       const coreAfterSave = mem.cas.read(paths.coreFile).content
       expect(coreAfterSave).toContain('pnpm')
       expect(coreAfterSave).not.toContain('<!-- pinned')
@@ -208,7 +208,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       // Subsequent offline Dreaming sees existing active item and neither duplicates it nor double-counts proof!
       let organizerPromptSawExisting = false
       await mem.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         async customInvokeLlm(input) {
           if (input.prompt.includes(saved2.itemId!)) {
             organizerPromptSawExisting = true
@@ -340,12 +340,12 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       )) as { saved: boolean; itemId?: string; redactedSecrets?: number }
       expect(mixedSecretOut.saved).toBe(true)
       expect(mixedSecretOut.redactedSecrets).toBe(1)
-      const factsRaw = mem.cas.read(mem.topology.forAgent('liora').itemFiles.facts_and_prefs).content
+      const factsRaw = mem.cas.read(mem.topology.forAgent('lyra').itemFiles.facts_and_prefs).content
       expect(factsRaw).not.toContain('sk-proj-1234567890')
       expect(factsRaw).toContain('[REDACTED_API_KEY]')
 
       // E. Tombstone block: once forgotten via `forgetItem`, `memory_remember` refuses to resurrect the forgotten fact
-      await mem.forgetItem(mixedSecretOut.itemId!, { agentId: 'liora', reason: 'forget gateway port' })
+      await mem.forgetItem(mixedSecretOut.itemId!, { agentId: 'lyra', reason: 'forget gateway port' })
       const tombBlocked = (await rememberTool.execute(
         { text: '本地测试网关端口是 4310' },
         { agent: mainAgent } as any,
@@ -388,7 +388,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
         externalIndexRootDir: mem.topology.externalIndexRootDir,
         externalModelsCacheDir: mem.topology.externalModelsCacheDir,
         externalTraceLogFile: mem.topology.externalTraceLogFile,
-        defaultAgentId: 'liora',
+        defaultAgentId: 'lyra',
         embedding: { mode: 'disabled' },
         autoDreamOnIdle: false,
         enabled: false,
@@ -468,7 +468,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
         '运动健身安排：每周三晚上固定慢跑五公里。',
       ]) {
         await mem.rememberItem({
-          agentId: 'liora',
+          agentId: 'lyra',
           sessionId: 'guide-write-01',
           turnNumber: 1,
           text: filler,
@@ -477,13 +477,13 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
 
       // Seed 2 distinct items matching "星回架构": fits within `maxRecalledItems: 2` -> NO `omitted` attribute!
       await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'guide-write-01',
         turnNumber: 1,
         text: '星回架构第一条：采用明文 Markdown 作为唯一事实源。',
       })
       await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'guide-write-01',
         turnNumber: 1,
         text: '星回架构第二条：SQLite 影子索引外置到缓存目录隔离运行。',
@@ -503,13 +503,13 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       // In the SAME session, Turn 2 deduplicates the 2 items already surfaced in Turn 1 and delivers
       // the 2 brand-new items cleanly without falsely claiming `omitted="2"`:
       await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'guide-write-01',
         turnNumber: 2,
         text: '星回架构第三条：分叉对话只锁子分支为只读模式保护主线。',
       })
       await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'guide-write-01',
         turnNumber: 2,
         text: '星回架构第四条：双向受控成长建议卡须经双方共同审批才生效。',
@@ -600,7 +600,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
 
       // --- S-P3-01: Missing or shared `supersedesItemId` returns `supersede_target_not_found` without mutating disk ---
       await say(agent, '准备测试覆盖目标校验。')
-      const paths = mem.topology.forAgent('liora')
+      const paths = mem.topology.forAgent('lyra')
       mem.cas.write(
         mem.topology.sharedFactsFile,
         '# Shared Facts\n\n- 公共时区固定为东八区。 <!-- id:m_sharedtz01 src:manual since:2026-11-20 -->\n',
@@ -608,7 +608,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
           ? mem.cas.read(mem.topology.sharedFactsFile).sha256
           : null,
       )
-      await mem.reconcileAgentIndex('liora', true, false)
+      await mem.reconcileAgentIndex('lyra', true, false)
 
       const typoRes = (await rememberTool.execute(
         {
@@ -636,7 +636,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
 
       // --- S-P3-02: Superseding an item preserves historical recall nodes on the live session surface (Prefix KV Cache intact!) ---
       const v1 = await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'sp3-sess-01',
         turnNumber: 1,
         text: '测试编译器目标版本：当前固定锁定 ES2022。',
@@ -652,7 +652,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       expect(firstRecallMsg.source.itemIds).toContain(v1.itemId)
 
       const v2 = await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'sp3-sess-01',
         turnNumber: 2,
         text: '测试编译器目标版本：已升级为 ES2024。',
@@ -672,29 +672,34 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       expect(allRecallsInReq.at(-1).source.itemIds).toContain(v2.itemId)
       expect(allRecallsInReq.at(-1).source.itemIds).not.toContain(v1.itemId)
 
-      // --- S-P3-03: `forgetItem` scrubs existing `itemId` trace rows, and `blocked_by_tombstone` NEVER writes raw text into `memory-trace.jsonl` ---
+      // --- S-P3-03 + M08: `memory_remember` records only metadata (ID/length/source, NEVER plaintext),
+      // `forgetItem` scrubs existing `itemId` trace rows, and `blocked_by_tombstone` NEVER writes raw text into `memory-trace.jsonl` ---
       const secretPhraseSaved = await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'sp3-sess-01',
         turnNumber: 3,
         text: '私人暗语备忘：秋日银杏书签夹在第三卷。',
       })
       expect(secretPhraseSaved.saved).toBe(true)
-      expect(
-        readFileSync(mem.topology.externalTraceLogFile, 'utf8'),
-      ).toContain('秋日银杏书签')
+      const traceAfterRemember = readFileSync(mem.topology.externalTraceLogFile, 'utf8')
+      expect(traceAfterRemember).toContain(secretPhraseSaved.itemId!)
+      expect(traceAfterRemember).not.toContain('秋日银杏书签')
 
       await mem.forgetItem(secretPhraseSaved.itemId!, {
-        agentId: 'liora',
+        agentId: 'lyra',
         reason: 'user requested forget',
       })
       // Prior `memory_remember` row referencing `secretPhraseSaved.itemId` is scrubbed from `memory-trace.jsonl`!
+      const traceAfterForget = readFileSync(mem.topology.externalTraceLogFile, 'utf8')
+      expect(traceAfterForget).not.toContain('秋日银杏书签')
       expect(
-        readFileSync(mem.topology.externalTraceLogFile, 'utf8'),
-      ).not.toContain('秋日银杏书签')
+        mem
+          .readDiagnosticTraces({ sessionId: 'sp3-sess-01' })
+          .some(t => t.action === 'memory_remember' && t.details?.itemId === secretPhraseSaved.itemId),
+      ).toBe(false)
 
       const reRememberBlocked = await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'sp3-sess-01',
         turnNumber: 3,
         text: '私人暗语备忘：秋日银杏书签夹在第三卷。',
@@ -713,7 +718,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
         externalIndexRootDir: mem.topology.externalIndexRootDir,
         externalModelsCacheDir: mem.topology.externalModelsCacheDir,
         externalTraceLogFile: mem.topology.externalTraceLogFile,
-        defaultAgentId: 'liora',
+        defaultAgentId: 'lyra',
         embedding: {
           mode: 'openai_compatible',
           apiBaseUrl: `http://127.0.0.1:${String(addr.port)}/v1`,

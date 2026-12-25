@@ -65,7 +65,6 @@ import {
   compactGroupSession,
   estimateTextTokens,
   formatCompactionTimelineText,
-  rewriteCompactionStreamOptionsForGroup,
   type CompactGroupSessionResult,
 } from './compaction.js'
 import { GroupSessionAgent } from './group-agent.js'
@@ -562,8 +561,33 @@ interface InternalGroupRecord {
   readonly createdAt: string
   updatedAt: string
   readonly speakerAttributions: Map<string, GroupSpeakerAttributionView>
+  /** Incrementally maintained tail window (max `SSE_SPEAKER_WINDOW`) of recent speaker messageIds (`G02`). */
+  readonly recentSpeakerIds: string[]
   readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
+  /** Count of failed speaker records in `speakerByMessageId` for O(1) context-cache invalidation (`G02`). */
+  failedSpeakerCount: number
   readonly humanSpeakerByMessageId: Map<string, string>
+}
+
+function recordSpeakerAttributionEntry(
+  rec: InternalGroupRecord,
+  messageId: string,
+  attrView: GroupSpeakerAttributionView,
+  attribution: HistoricalSpeakerAttribution,
+): void {
+  const prev = rec.speakerByMessageId.get(messageId)
+  if (prev?.failed) rec.failedSpeakerCount = Math.max(0, rec.failedSpeakerCount - 1)
+  if (attribution.failed) rec.failedSpeakerCount += 1
+  rec.speakerAttributions.set(messageId, attrView)
+  rec.speakerByMessageId.set(messageId, attribution)
+  const existingIdx = rec.recentSpeakerIds.indexOf(messageId)
+  if (existingIdx !== -1) {
+    rec.recentSpeakerIds.splice(existingIdx, 1)
+  }
+  rec.recentSpeakerIds.push(messageId)
+  if (rec.recentSpeakerIds.length > SSE_SPEAKER_WINDOW) {
+    rec.recentSpeakerIds.splice(0, rec.recentSpeakerIds.length - SSE_SPEAKER_WINDOW)
+  }
 }
 
 const DEFAULT_MESSAGES_LIMIT = 50
@@ -2415,6 +2439,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           ? new Date(lastEventTs).toISOString()
           : createdAt
 
+    const initialRecentSpeakerIds: string[] = []
+    for (const mid of attributions.keys()) {
+      initialRecentSpeakerIds.push(mid)
+      if (initialRecentSpeakerIds.length > SSE_SPEAKER_WINDOW) {
+        initialRecentSpeakerIds.shift()
+      }
+    }
+    let initialFailedCount = 0
+    for (const sp of speakerMap.values()) {
+      if (sp.failed) initialFailedCount += 1
+    }
     return {
       sessionId: sid,
       groupId,
@@ -2433,7 +2468,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       createdAt,
       updatedAt,
       speakerAttributions: attributions,
+      recentSpeakerIds: initialRecentSpeakerIds,
       speakerByMessageId: speakerMap,
+      failedSpeakerCount: initialFailedCount,
       humanSpeakerByMessageId: humanSpeakerMap,
     }
   }
@@ -4534,8 +4571,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const attrView = toAttributionView(rec)
       const group = groupsBySessionId.get(sid)
       if (group) {
-        group.speakerAttributions.set(rec.messageId, attrView)
-        group.speakerByMessageId.set(rec.messageId, {
+        recordSpeakerAttributionEntry(group, rec.messageId, attrView, {
           agentId: rec.agentId,
           displayName: rec.displayName,
           ...(rec.error ? { failed: true } : {}),
@@ -4626,6 +4662,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     },
     consumePendingHumanSpeaker,
+    getPendingUserQueueSize: sid => {
+      const owned = ownedGroupAgents.get(sid)
+      if (owned) {
+        return owned.agent.inbox.nextTurn.length
+      }
+      const live = lookupLiveAgent(sid)
+      return live?.inbox?.nextTurn?.length ?? 0
+    },
     onError: (where, err) => {
       reportError(where, err)
     },
@@ -4684,11 +4728,47 @@ export function apply(ctx: Context, config: Config = {}): void {
     return tokens
   }
 
-  const computeRoomContextUsage = (
+  // G02: Per-session cached message-token & surface summary keyed by session log/surface/speaker version
+  // so relay-phase changes in room A never re-derive messages or re-read attachments for untouched rooms B..N.
+  interface CachedRoomMessageMetrics {
+    readonly nextSeq: number
+    readonly surfaceLen: number
+    readonly firstSurfaceSeq: number
+    readonly lastSurfaceSeq: number
+    readonly speakerCount: number
+    readonly failedSpeakerCount: number
+    readonly messageTokens: number
+    readonly surfaceMessageCount: number
+    readonly canCompact: boolean
+    readonly hasTurnStartedInLog: boolean
+  }
+  const roomMessageMetricsCache = new WeakMap<Session, CachedRoomMessageMetrics>()
+
+  const getCachedRoomMessageMetrics = (
     rec: InternalGroupRecord,
-    members: readonly GroupMemberInfo[],
     liveSession: Session,
-  ): GroupContextUsageView => {
+  ): CachedRoomMessageMetrics => {
+    const surfaceNodes = liveSession.surface.nodes
+    const surfaceLen = surfaceNodes.length
+    const firstSurfaceSeq = surfaceLen > 0 ? Number(surfaceNodes[0]!) : -1
+    const lastSurfaceSeq = surfaceLen > 0 ? Number(surfaceNodes[surfaceLen - 1]!) : -1
+    const nextSeq = Number(liveSession.seq)
+    const speakerCount = rec.speakerByMessageId.size
+    const failedSpeakerCount = rec.failedSpeakerCount
+
+    const cached = roomMessageMetricsCache.get(liveSession)
+    if (
+      cached &&
+      cached.nextSeq === nextSeq &&
+      cached.surfaceLen === surfaceLen &&
+      cached.firstSurfaceSeq === firstSurfaceSeq &&
+      cached.lastSurfaceSeq === lastSurfaceSeq &&
+      cached.speakerCount === speakerCount &&
+      cached.failedSpeakerCount === failedSpeakerCount
+    ) {
+      return cached
+    }
+
     let messageTokens = 0
     for (const msg of liveSession.deriveMessages()) {
       if (msg.role === 'system' || msg.role === 'developer' || msg.role === 'tool') {
@@ -4721,6 +4801,48 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
     }
+
+    const keepRecentDefault = 4
+    const hasLeadingSystem =
+      surfaceLen > 0 && liveSession.eventAt(surfaceNodes[0]!)?.type === 'system/message'
+    const surfaceMessageCount = hasLeadingSystem
+      ? Math.max(0, surfaceLen - 1)
+      : surfaceLen
+    const startIdx = hasLeadingSystem ? 1 : 0
+    const endIdx = surfaceLen - keepRecentDefault - 1
+    const canCompact = surfaceLen > keepRecentDefault + 1 && endIdx >= startIdx
+    const hasTurnStartedInLog =
+      rec.hasTurnStarted ||
+      cached?.hasTurnStartedInLog === true ||
+      readSessionEventsSafe(liveSession).some(e => e.type === 'turn/start')
+    if (hasTurnStartedInLog && !rec.hasTurnStarted) {
+      rec.hasTurnStarted = true
+    }
+
+    const computed: CachedRoomMessageMetrics = {
+      nextSeq,
+      surfaceLen,
+      firstSurfaceSeq,
+      lastSurfaceSeq,
+      speakerCount,
+      failedSpeakerCount,
+      messageTokens,
+      surfaceMessageCount,
+      canCompact,
+      hasTurnStartedInLog,
+    }
+    roomMessageMetricsCache.set(liveSession, computed)
+    return computed
+  }
+
+  const computeRoomContextUsage = (
+    rec: InternalGroupRecord,
+    members: readonly GroupMemberInfo[],
+    liveSession: Session,
+    precomputedMetrics?: CachedRoomMessageMetrics,
+  ): GroupContextUsageView => {
+    const metrics = precomputedMetrics ?? getCachedRoomMessageMetrics(rec, liveSession)
+    const { messageTokens, surfaceMessageCount, canCompact } = metrics
 
     const perMemberCached = lastObservedSystemTokensBySessionId.get(rec.sessionId)
     const topicTokens = estimateTextTokens(rec.topic)
@@ -4775,17 +4897,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
     }
 
-    const surfaceNodes = liveSession.surface.nodes
-    const keepRecentDefault = 4
-    const hasLeadingSystem =
-      surfaceNodes.length > 0 && liveSession.eventAt(surfaceNodes[0]!)?.type === 'system/message'
-    const surfaceMessageCount = hasLeadingSystem
-      ? Math.max(0, surfaceNodes.length - 1)
-      : surfaceNodes.length
-    const startIdx = hasLeadingSystem ? 1 : 0
-    const endIdx = surfaceNodes.length - keepRecentDefault - 1
-    const canCompact = surfaceNodes.length > keepRecentDefault + 1 && endIdx >= startIdx
-
     return {
       estimatedTokens: systemTokens + messageTokens,
       contextWindow: minWindow,
@@ -4803,16 +4914,22 @@ export function apply(ctx: Context, config: Config = {}): void {
     const members = resolveRosterMembers(rec.memberAgentIds)
     const totalCount = rec.speakerAttributions.size
     const includeAll = options?.includeAllSpeakers === true
-    const entries = [...rec.speakerAttributions.entries()]
-    const selectedEntries =
-      includeAll || entries.length <= SSE_SPEAKER_WINDOW
-        ? entries
-        : entries.slice(-SSE_SPEAKER_WINDOW)
-    const truncated = !includeAll && entries.length > SSE_SPEAKER_WINDOW
+    const truncated = !includeAll && totalCount > SSE_SPEAKER_WINDOW
 
+    // G02: Read only the incrementally maintained recent window (<= 16 entries) during regular snapshots
+    // instead of materializing the entire `speakerAttributions` Map into an array on every refresh.
     const speakerRecord: Record<string, GroupSpeakerAttributionView> = {}
-    for (const [mid, attr] of selectedEntries) {
-      speakerRecord[mid] = enrichSpeakerAttribution(attr)
+    if (includeAll || totalCount <= SSE_SPEAKER_WINDOW) {
+      for (const [mid, attr] of rec.speakerAttributions.entries()) {
+        speakerRecord[mid] = enrichSpeakerAttribution(attr)
+      }
+    } else {
+      for (const mid of rec.recentSpeakerIds) {
+        const attr = rec.speakerAttributions.get(mid)
+        if (attr) {
+          speakerRecord[mid] = enrichSpeakerAttribution(attr)
+        }
+      }
     }
     const memoryMode = resolveEffectiveMemoryMode(rec)
     const effectiveHuman = resolveEffectiveHumanIdentity(rec)
@@ -4823,11 +4940,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       rawLiveSession && verifiedGroupSessionObjects.get(rawLiveSession) === rec.groupId
         ? rawLiveSession
         : undefined
+    const cachedMetrics = liveSession ? getCachedRoomMessageMetrics(rec, liveSession) : undefined
     const memoryModeLocked =
       rec.hasTurnStarted ||
       rec.speakerAttributions.size > 0 ||
-      (liveSession ? readSessionEventsSafe(liveSession).some(e => e.type === 'turn/start') : false)
-    const contextUsage = liveSession ? computeRoomContextUsage(rec, members, liveSession) : undefined
+      Boolean(cachedMetrics?.hasTurnStartedInLog)
+    const contextUsage = liveSession
+      ? computeRoomContextUsage(rec, members, liveSession, cachedMetrics)
+      : undefined
     return {
       sessionId: rec.sessionId,
       groupId: rec.groupId,
@@ -5830,7 +5950,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         createdAt,
         updatedAt: createdAt,
         speakerAttributions: new Map(),
+        recentSpeakerIds: [],
         speakerByMessageId: new Map(),
+        failedSpeakerCount: 0,
         humanSpeakerByMessageId: new Map(),
       }
 
@@ -6824,6 +6946,33 @@ export function apply(ctx: Context, config: Config = {}): void {
       patch.memberAgentIds !== undefined
         ? validateMemberAgentIds(patch.memberAgentIds)
         : rec.memberAgentIds
+    // G01: Server-side member mutation guard — reject membership edits while judge routing is in flight
+    // or when attempting to remove the actively speaking member.
+    if (patch.memberAgentIds !== undefined) {
+      const membersChanged =
+        rec.memberAgentIds.length !== nextMembers.length ||
+        rec.memberAgentIds.some((id, idx) => id !== nextMembers[idx])
+      if (membersChanged) {
+        const liveRelay = orchestrator.getRelayState(rec.sessionId)
+        if (liveRelay.phase === 'routing') {
+          throw new GroupChatError(
+            `Group chat session "${rec.sessionId}" is currently selecting speakers; wait until routing finishes before modifying members.`,
+            'APSIS_GROUP_BUSY',
+            409,
+          )
+        }
+        if (
+          liveRelay.thinkingAgentId !== null &&
+          !nextMembers.includes(liveRelay.thinkingAgentId)
+        ) {
+          throw new GroupChatError(
+            `Member "${liveRelay.thinkingAgentId}" is currently speaking in group "${rec.sessionId}"; wait until it finishes before removing them.`,
+            'APSIS_GROUP_BUSY',
+            409,
+          )
+        }
+      }
+    }
     const nextMode = patch.routingMode ?? rec.routingMode
     if (typeof nextMode !== 'string' || !VALID_ROUTING_MODES.has(nextMode)) {
       throw new GroupChatError(
@@ -8147,54 +8296,62 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     assertNoTearingDownOrStaleAgent(liveRec.sessionId, session)
 
-    // P1-14: Capture effective human persona at the exact moment this message is sent
+    const owned = ownedGroupAgents.get(liveRec.sessionId)
+    if (owned && (tearingDownOwnedAgents.has(owned.agent) || owned.agent.session !== session)) {
+      throw new GroupChatError(
+        `Group chat session "${liveRec.sessionId}" is still finishing shutdown; retry shortly.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
+
+    // P1-14 + D3-25: Capture effective human persona ONLY after all synchronous pre-checks succeed,
+    // and clean it up on failure if never consumed.
+    const preparedMsgId = String(prepared.userMessage.id)
     capturePendingHumanSpeaker(liveRec, prepared.userMessage)
 
-    const owned = ownedGroupAgents.get(liveRec.sessionId)
     let result: RunGroupTurnResult
-    if (owned) {
-      if (tearingDownOwnedAgents.has(owned.agent) || owned.agent.session !== session) {
-        throw new GroupChatError(
-          `Group chat session "${liveRec.sessionId}" is still finishing shutdown; retry shortly.`,
-          'APSIS_GROUP_BUSY',
-          409,
-        )
-      }
-      result = await owned.agent.sendUserMessage(prepared.userMessage, options)
-    } else {
-      const liveAgent = lookupLiveAgent(liveRec.sessionId)
-      if (liveAgent) {
-        // P3R3-P0-01: Never bypass a live `ReactLoopAgent` by writing `turn/start` directly;
-        // route through `liveAgent.followup()` so turn ownership stays strictly singular.
-        const msg = prepared.userMessage
-        const turnResultPromise = new Promise<RunGroupTurnResult>((resolveResult, rejectResult) => {
-          pendingExternalTurnResults.set(String(msg.id), {
-            sessionId: liveRec.sessionId,
-            resolve: resolveResult,
-            reject: rejectResult,
-            ...(options?.customJudgeInvoker
-              ? { customJudgeInvoker: options.customJudgeInvoker }
-              : {}),
-          })
-        })
-        liveAgent.followup(msg)
-        result = await turnResultPromise
-        // Wait for the outer `ReactLoopAgent` to commit `turn/end` and settle before returning
-        // so immediate subsequent `enqueueGroupMessage` / flush calls see the closed boundary.
-        await liveAgent.whenIdle()
+    try {
+      if (owned) {
+        result = await owned.agent.sendUserMessage(prepared.userMessage, options)
       } else {
-        result = await orchestrator.runHumanTurn(
-          buildRunContextForRecord(session, liveRec),
-          prepared.triggerText,
-          {
-            appendHumanMessage: true,
-            prebuiltUserMessage: prepared.userMessage,
-            ...(options?.customJudgeInvoker
-              ? { customJudgeInvoker: options.customJudgeInvoker }
-              : {}),
-          },
-        )
+        const liveAgent = lookupLiveAgent(liveRec.sessionId)
+        if (liveAgent) {
+          // P3R3-P0-01: Never bypass a live `ReactLoopAgent` by writing `turn/start` directly;
+          // route through `liveAgent.followup()` so turn ownership stays strictly singular.
+          const msg = prepared.userMessage
+          const turnResultPromise = new Promise<RunGroupTurnResult>((resolveResult, rejectResult) => {
+            pendingExternalTurnResults.set(String(msg.id), {
+              sessionId: liveRec.sessionId,
+              resolve: resolveResult,
+              reject: rejectResult,
+              ...(options?.customJudgeInvoker
+                ? { customJudgeInvoker: options.customJudgeInvoker }
+                : {}),
+            })
+          })
+          liveAgent.followup(msg)
+          result = await turnResultPromise
+          // Wait for the outer `ReactLoopAgent` to commit `turn/end` and settle before returning
+          // so immediate subsequent `enqueueGroupMessage` / flush calls see the closed boundary.
+          await liveAgent.whenIdle()
+        } else {
+          result = await orchestrator.runHumanTurn(
+            buildRunContextForRecord(session, liveRec),
+            prepared.triggerText,
+            {
+              appendHumanMessage: true,
+              prebuiltUserMessage: prepared.userMessage,
+              ...(options?.customJudgeInvoker
+                ? { customJudgeInvoker: options.customJudgeInvoker }
+                : {}),
+            },
+          )
+        }
       }
+    } catch (err) {
+      pendingHumanSpeakerByMessageId.delete(preparedMsgId)
+      throw err
     }
     await flushSessionSafe(session)
     return result
@@ -8224,25 +8381,33 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     assertNoTearingDownOrStaleAgent(rec.sessionId, session)
 
-    // P1-14: Capture effective human persona at enqueue time before any queued persona switch
+    const owned = ownedGroupAgents.get(rec.sessionId)
+    if (owned && (tearingDownOwnedAgents.has(owned.agent) || owned.agent.session !== session)) {
+      throw new GroupChatError(
+        `Group chat session "${rec.sessionId}" is still finishing shutdown; retry shortly.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
+    }
+
+    // P1-14 + D3-25: Capture effective human persona ONLY after synchronous validation passes,
+    // and roll back the pending entry if enqueueing throws synchronously.
+    const msgId = String(userMessage.id)
     capturePendingHumanSpeaker(rec, userMessage)
 
-    const owned = ownedGroupAgents.get(rec.sessionId)
-    if (owned) {
-      if (tearingDownOwnedAgents.has(owned.agent) || owned.agent.session !== session) {
-        throw new GroupChatError(
-          `Group chat session "${rec.sessionId}" is still finishing shutdown; retry shortly.`,
-          'APSIS_GROUP_BUSY',
-          409,
-        )
+    try {
+      if (owned) {
+        const started = owned.agent.enqueueUserMessage(userMessage, options)
+        return {
+          accepted: true,
+          sessionId: rec.sessionId,
+          turn: started.turn,
+          mode: 'agent',
+        }
       }
-      const started = owned.agent.enqueueUserMessage(userMessage, options)
-      return {
-        accepted: true,
-        sessionId: rec.sessionId,
-        turn: started.turn,
-        mode: 'agent',
-      }
+    } catch (err) {
+      pendingHumanSpeakerByMessageId.delete(msgId)
+      throw err
     }
 
     const liveAgent = lookupLiveAgent(rec.sessionId)
@@ -9802,7 +9967,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           createdAt,
           updatedAt: createdAt,
           speakerAttributions: new Map(),
+          recentSpeakerIds: [],
           speakerByMessageId: new Map(),
+          failedSpeakerCount: 0,
           humanSpeakerByMessageId: new Map(),
         })
         bumpRoomRecordVersion(sid)
@@ -9867,8 +10034,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         sp.messageId &&
         sp.agentId
       ) {
-        existing.speakerAttributions.set(sp.messageId, toAttributionView(sp))
-        existing.speakerByMessageId.set(sp.messageId, {
+        recordSpeakerAttributionEntry(existing, sp.messageId, toAttributionView(sp), {
           agentId: sp.agentId,
           displayName: sp.displayName || sp.agentId,
           ...(sp.error ? { failed: true } : {}),
@@ -9910,19 +10076,67 @@ export function apply(ctx: Context, config: Config = {}): void {
       capturedExternalSessionDetachers.delete(sid)
     }
     const ownedDataEntry = ownedSessionData.get(sid)
-    if (ownedDataEntry && ownedDataEntry.session === session) {
-      ownedSessionData.delete(sid)
-      void ownedDataEntry.data.close().catch(() => {})
-    }
+    const matchedDataEntry = ownedDataEntry && ownedDataEntry.session === session ? ownedDataEntry : undefined
     const ownedAgent = ownedGroupAgents.get(sid)
-    if (ownedAgent && ownedAgent.agent.session === session) {
-      void ownedAgent.dispose().catch(() => {})
+    const matchedAgent = ownedAgent && ownedAgent.agent.session === session ? ownedAgent : undefined
+
+    // D3-12: Stop & drain the owned Agent BEFORE closing the `SessionData` write lock, and always
+    // clean up `roomLifecycleDisposers` + `memorySessionDisposers` for the disposed session!
+    const lifecycleEntry = roomLifecycleDisposers.get(sid)
+    const matchesLifecycle =
+      lifecycleEntry !== undefined &&
+      (lifecycleEntry.session === undefined || lifecycleEntry.session === session)
+    if (matchesLifecycle) {
+      roomLifecycleDisposers.delete(sid)
+      const unregMem = memorySessionDisposers.get(sid)
+      if (unregMem) {
+        memorySessionDisposers.delete(sid)
+        try {
+          unregMem()
+        } catch {
+          // Best-effort memory session disposer cleanup
+        }
+      }
+      void Promise.resolve(lifecycleEntry.dispose({ skipFlush: true })).catch(() => {})
+    } else {
+      if (matchedDataEntry) {
+        ownedSessionData.delete(sid)
+      }
+      if (matchedAgent || matchedDataEntry) {
+        void (async () => {
+          if (matchedAgent) {
+            try {
+              await matchedAgent.dispose()
+            } catch {
+              // Ignore best-effort agent dispose errors on external session/disposed
+            }
+          }
+          if (matchedDataEntry) {
+            try {
+              await matchedDataEntry.data.close()
+            } catch {
+              // Ignore best-effort session data close errors
+            }
+          }
+        })()
+      }
     }
     // R5-P0-01: If a newer live `Session` already replaced `session` under the same SID, NEVER wipe
     // shared per-SID state or clobber the newer room!
     const liveCurrent = lookupLiveSession(sid)
     if (liveCurrent && liveCurrent !== session) {
       return
+    }
+    if (!matchesLifecycle) {
+      const unregMem = memorySessionDisposers.get(sid)
+      if (unregMem) {
+        memorySessionDisposers.delete(sid)
+        try {
+          unregMem()
+        } catch {
+          // Best-effort memory session disposer cleanup
+        }
+      }
     }
     clearPendingHumanSpeakersForSession(sid)
     orchestrator.cleanupSession(sid)

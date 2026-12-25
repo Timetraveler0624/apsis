@@ -25,7 +25,6 @@ import {
   hasPendingSessionMemorySwitch,
   isMemorySessionModeLockedError,
   normalizeApsisSessionId,
-  openBtwCard,
   toggleBtwTab,
   resolveBackgroundActivityView,
   resolveSessionAgentView,

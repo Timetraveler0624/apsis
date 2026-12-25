@@ -1,26 +1,24 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ApsisShellLocaleKey } from '../../i18n.js'
 import type {
+  ApsisSettingsAdapter,
   SettingsPluginPhase,
   SettingsPluginRow,
 } from '../types.js'
 import opsCss from './OpsSections.module.css'
+import settingsControlsCss from './SettingsControls.module.css'
 import {
   SettingsBadge,
   SettingsBanner,
   SettingsButton,
-  SettingsCard,
   SettingsDisclosure,
   SettingsEmptyState,
   SettingsInput,
-  SettingsSectionHeader,
   SettingsSegment,
   SettingsToggle,
-  settingsControlsCss,
   useSettingsObservable,
   useSettingsTranslator,
   type SettingsBadgeProps,
-  type SettingsSectionProps,
 } from './SettingsControls.js'
 
 export type SettingsPluginOrigin = 'apsis' | 'external' | 'builtin'
@@ -92,7 +90,7 @@ function resolvePluginPhaseMeta(
 }
 
 export interface RuntimeModulesInventoryProps {
-  readonly adapter: SettingsSectionProps['adapter']
+  readonly adapter: ApsisSettingsAdapter
   readonly t: ReturnType<typeof useSettingsTranslator>
   readonly autoLoadOnMount?: boolean
 }
@@ -369,41 +367,6 @@ export function RuntimeModulesInventory({
           )}
         </div>
       )}
-    </div>
-  )
-}
-
-export function PluginsAdvancedSection({
-  adapter,
-  t: explicitT,
-}: SettingsSectionProps): ReactNode {
-  const t = useSettingsTranslator(adapter, explicitT)
-  const state = useSettingsObservable(adapter.plugins.state)
-
-  return (
-    <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="plugins">
-      <SettingsSectionHeader
-        title={t('settings.plugins.title')}
-        subtitle={t('settings.plugins.subtitle')}
-      />
-
-      <SettingsCard
-        title={t('settings.plugins.list.title')}
-        data-testid="settings-plugins-inventory"
-        actions={
-          <SettingsButton
-            variant="default"
-            size="sm"
-            disabled={!state.canOpenPluginManager}
-            data-testid="settings-open-plugin-manager"
-            onClick={() => adapter.plugins.openPluginManager()}
-          >
-            {t('settings.plugins.list.openManager')}
-          </SettingsButton>
-        }
-      >
-        <RuntimeModulesInventory adapter={adapter} t={t} autoLoadOnMount />
-      </SettingsCard>
     </div>
   )
 }

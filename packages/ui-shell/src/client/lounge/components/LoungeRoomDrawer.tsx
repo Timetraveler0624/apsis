@@ -41,10 +41,11 @@ import css from './LoungeRoomDrawer.module.css'
 
 export interface LoungeRoomDrawerProps {
   readonly open: boolean
-  /** When true, renders flush inside the standard shell Rightbar without creating a body Portal or separate backdrop. */
+  /** @deprecated LoungeRoomDrawer now always renders embedded inside the shell Rightbar or Star Atlas split pane. */
   readonly embeddedInRightbar?: boolean
   readonly room: LoungeRoomSummary
   readonly availableProfiles: readonly LoungeMember[]
+  /** @deprecated Unused since standalone body-portal drawer mode was removed. */
   readonly anchorRef?: RefObject<HTMLElement | null>
   /** Optional ref populated with a synchronous flush callback so composer send can enqueue pending text edits first. */
   readonly flushEditsRef?: MutableRefObject<(() => void) | null>
@@ -53,6 +54,7 @@ export interface LoungeRoomDrawerProps {
   readonly humanDisplayName?: string
   readonly saving?: boolean
   readonly savingHideHuman?: boolean
+  /** @deprecated Unused since the shell host owns the global Escape listener. */
   readonly hasTopModalOpen?: boolean
   readonly initialHideIdentityModalOpen?: boolean
   /** Optional tab/room scope key; changing it flushes edits and dismisses open modals cleanly. */
@@ -108,14 +110,6 @@ function syncAutoGrowTextareaHeight(
   // apsis-token-allow: dynamic auto-grow height measured from textarea scrollHeight
   el.style.height = `${String(Math.ceil(clamped))}px`
   el.style.overflowY = measured > maxPx ? 'auto' : 'hidden'
-}
-
-interface DrawerAnchorRect {
-  readonly top: number
-  readonly left: number
-  readonly right: number
-  readonly width: number
-  readonly height: number
 }
 
 interface RosterDragState {
@@ -194,17 +188,14 @@ function renderRoutingModeIcon(mode: LoungeRoutingMode): ReactNode {
 
 export function LoungeRoomDrawer({
   open,
-  embeddedInRightbar = false,
   room,
   availableProfiles,
-  anchorRef,
   flushEditsRef,
   userPersonas = [],
   defaultUserPersonaId = null,
   humanDisplayName,
   saving = false,
   savingHideHuman = false,
-  hasTopModalOpen = false,
   initialHideIdentityModalOpen = false,
   scopeKey,
   active = true,
@@ -239,8 +230,6 @@ export function LoungeRoomDrawer({
   const [justSaved, setJustSaved] = useState(false)
   const [topicSaveError, setTopicSaveError] = useState(false)
   const [dragState, setDragState] = useState<RosterDragState | null>(null)
-  const [anchorRect, setAnchorRect] = useState<DrawerAnchorRect | null>(null)
-  const [portalTheme, setPortalTheme] = useState<string>(() => resolveActiveApsisTheme(null))
 
   const panelRef = useRef<HTMLElement | null>(null)
   const inlineScenarioRef = useRef<HTMLTextAreaElement | null>(null)
@@ -549,54 +538,6 @@ export function LoungeRoomDrawer({
     }
   }, [])
 
-  const computeAnchorRect = useCallback((): DrawerAnchorRect => {
-    const vw =
-      (typeof document !== 'undefined' ? document.documentElement?.clientWidth : 0) ||
-      (typeof window !== 'undefined' ? window.innerWidth : 0) ||
-      1280
-    const vh =
-      (typeof document !== 'undefined' ? document.documentElement?.clientHeight : 0) ||
-      (typeof window !== 'undefined' ? window.innerHeight : 0) ||
-      860
-    const anchorEl = anchorRef?.current ?? null
-    if (!anchorEl || typeof anchorEl.getBoundingClientRect !== 'function') {
-      return { top: 0, left: 0, right: 0, width: vw, height: vh }
-    }
-    const rect = anchorEl.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) {
-      return { top: 0, left: 0, right: 0, width: vw, height: vh }
-    }
-    return {
-      top: rect.top,
-      left: rect.left,
-      right: Math.max(0, vw - rect.right),
-      width: rect.width,
-      height: rect.height,
-    }
-  }, [anchorRef])
-
-  useIsomorphicLayoutEffect(() => {
-    if (!open || embeddedInRightbar) return
-    const syncGeometry = (): void => {
-      setPortalTheme(resolveActiveApsisTheme(anchorRef?.current ?? null))
-      setAnchorRect(computeAnchorRect())
-    }
-    syncGeometry()
-    window.addEventListener('resize', syncGeometry)
-    window.addEventListener('scroll', syncGeometry, true)
-    let ro: ResizeObserver | null = null
-    const anchorEl = anchorRef?.current ?? null
-    if (anchorEl && typeof ResizeObserver === 'function') {
-      ro = new ResizeObserver(syncGeometry)
-      ro.observe(anchorEl)
-    }
-    return () => {
-      window.removeEventListener('resize', syncGeometry)
-      window.removeEventListener('scroll', syncGeometry, true)
-      ro?.disconnect()
-    }
-  }, [open, embeddedInRightbar, anchorRef, computeAnchorRect])
-
   // Sync incoming server updates field-by-field while preserving active local text edits and in-flight optimistic states.
   const nextMemberKey = room.memberAgentIds.join(',')
   useEffect(() => {
@@ -691,34 +632,6 @@ export function LoungeRoomDrawer({
     flushPendingTextEditsRef.current()
     onClose()
   }, [onClose])
-
-  const requestCloseRef = useRef(requestClose)
-  requestCloseRef.current = requestClose
-
-  // Standalone (non-Rightbar) Escape listener.
-  // When `embeddedInRightbar` is true, the shell host owns the single global Escape listener.
-  useEffect(() => {
-    if (!open || embeddedInRightbar || hasTopModalOpen || scenarioModalOpen) return
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      const kev = event as KeyboardEvent & { readonly keyCode?: number }
-      if (kev.isComposing || kev.keyCode === 229) return
-      if (event.key === 'Escape') {
-        if (typeof document !== 'undefined') {
-          const activeOverlay =
-            document.querySelector('[role="dialog"][aria-modal="true"]') ??
-            document.querySelector('[role="tooltip"][data-apsis-lounge-portal="true"]') ??
-            panelRef.current?.querySelector('[role="dialog"][aria-modal="true"]')
-          if (activeOverlay) return
-        }
-        event.stopPropagation()
-        requestCloseRef.current()
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [open, embeddedInRightbar, hasTopModalOpen, scenarioModalOpen])
 
   const profileById = useMemo(() => {
     const map = new Map<string, LoungeMember>()
@@ -1204,13 +1117,14 @@ export function LoungeRoomDrawer({
         if (focusables.length === 0) return
         const first = focusables[0]!
         const last = focusables[focusables.length - 1]!
-        const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+        const activeEl =
+          typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
         if (event.shiftKey) {
-          if (!active || !card.contains(active) || active === first) {
+          if (!activeEl || !card.contains(activeEl) || activeEl === first) {
             event.preventDefault()
             last.focus()
           }
-        } else if (!active || !card.contains(active) || active === last) {
+        } else if (!activeEl || !card.contains(activeEl) || activeEl === last) {
           event.preventDefault()
           first.focus()
         }
@@ -1220,7 +1134,7 @@ export function LoungeRoomDrawer({
     return () => {
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [open, scenarioModalOpen, handleCloseScenarioModal])
+  }, [open, active, scenarioModalOpen, handleCloseScenarioModal])
 
   const handleTitleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -1266,32 +1180,8 @@ export function LoungeRoomDrawer({
       ? humanDisplayName!.trim()
       : t('lounge.stream.youLabel')
 
-  const resolvedPortalTheme = open
-    ? resolveActiveApsisTheme(panelRef.current ?? anchorRef?.current ?? null) || portalTheme
-    : portalTheme
+  const resolvedPortalTheme = open ? resolveActiveApsisTheme(panelRef.current) : ''
   const canPortal = typeof document !== 'undefined' && Boolean(document.body)
-
-  const backdropStyle = useMemo<CSSProperties | undefined>(() => {
-    if (!anchorRect) return undefined
-    // apsis-token-allow: dynamic viewport anchor coordinates computed from workspace getBoundingClientRect()
-    return {
-      top: `${String(Math.round(anchorRect.top))}px`,
-      left: `${String(Math.round(anchorRect.left))}px`,
-      width: `${String(Math.round(anchorRect.width))}px`,
-      height: `${String(Math.round(anchorRect.height))}px`,
-    }
-  }, [anchorRect])
-
-  const drawerStyle = useMemo<CSSProperties | undefined>(() => {
-    if (!anchorRect) return undefined
-    // apsis-token-allow: dynamic viewport anchor coordinates computed from workspace getBoundingClientRect()
-    return {
-      top: `${String(Math.round(anchorRect.top))}px`,
-      right: `${String(Math.round(anchorRect.right))}px`,
-      height: `${String(Math.round(anchorRect.height))}px`,
-      maxWidth: `${String(Math.round(anchorRect.width * 0.92))}px`,
-    }
-  }, [anchorRect])
 
   if (!open) return null
 
@@ -1306,13 +1196,10 @@ export function LoungeRoomDrawer({
   const drawerPanel = (
     <aside
       ref={panelRef}
-      className={embeddedInRightbar ? css.drawerEmbedded : css.drawer}
-      style={embeddedInRightbar ? undefined : drawerStyle}
+      className={css.drawerEmbedded}
       role="complementary"
       aria-labelledby={titleId}
-      data-apsis-theme={embeddedInRightbar ? undefined : resolvedPortalTheme}
-      data-apsis-lounge-portal={!embeddedInRightbar && canPortal ? 'true' : undefined}
-      data-apsis-rightbar-content={embeddedInRightbar ? 'true' : undefined}
+      data-apsis-rightbar-content="true"
       data-apsis-lounge-drawer="true"
       data-testid="lounge-room-drawer"
     >
@@ -1865,32 +1752,9 @@ export function LoungeRoomDrawer({
       : scenarioModalNode
     : null
 
-  if (embeddedInRightbar) {
-    return (
-      <>
-        {drawerPanel}
-        {scenarioModalPortal}
-      </>
-    )
-  }
-
-  const drawerTree = (
-    <>
-      <div
-        className={css.backdrop}
-        style={backdropStyle}
-        data-apsis-theme={resolvedPortalTheme}
-        data-apsis-lounge-portal={canPortal ? 'true' : undefined}
-        data-testid="lounge-drawer-backdrop"
-        onClick={requestClose}
-      />
-      {drawerPanel}
-    </>
-  )
-
   return (
     <>
-      {canPortal ? createPortal(drawerTree, document.body) : drawerTree}
+      {drawerPanel}
       {scenarioModalPortal}
     </>
   )

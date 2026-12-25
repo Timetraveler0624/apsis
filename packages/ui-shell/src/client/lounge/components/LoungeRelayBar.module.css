@@ -76,18 +76,4 @@
     background: var(--apsis-speaker-accent, var(--apsis-text-muted));
     flex: none;
   }
-
-  .hopsBadge {
-    display: inline-flex;
-    align-items: center;
-    padding: var(--apsis-badge-pad);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
-    color: var(--apsis-text-dim);
-    font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-regular);
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-  }
 }

@@ -33,13 +33,14 @@ import {
   pruneTabKindsFromPersistedSidebarLayouts,
   type SidebarLayoutStorageLike,
 } from './sidebar-layout-pruner.js'
-import type {
-  WingChangedFileInput,
-  WingChangedFileItem,
-  WingHostChangesSummaryLike,
-  WingMediaAttachmentItem,
-  WingSessionEventLike,
-  WingSessionRecordLike,
+import {
+  resolveChangedFilePathWithCwd,
+  type WingChangedFileInput,
+  type WingChangedFileItem,
+  type WingHostChangesSummaryLike,
+  type WingMediaAttachmentItem,
+  type WingSessionEventLike,
+  type WingSessionRecordLike,
 } from './wing-model.js'
 
 /** DSH `ui-sidebar-right` per-session layout persistence prefix. */
@@ -309,7 +310,8 @@ function openFile(
         // No diff provider. A file viewer may still be available.
       }
     }
-    const address = buildSessionFileAddress(sessionId, path)
+    const openTargetPath = diff?.cwd ? resolveChangedFilePathWithCwd(path, diff.cwd) : path
+    const address = buildSessionFileAddress(sessionId, openTargetPath)
     if (address) {
       try {
         sidebar.openResource(address)

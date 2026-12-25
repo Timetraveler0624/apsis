@@ -4,7 +4,7 @@ import type { ApsisLastError } from '@apsis-ai/core-infra'
 export type GroupRoutingMode = 'mention_and_judge' | 'mention_only' | 'round_robin'
 
 /** Fine-grained live execution phase for a group chat room. */
-export type GroupRelayPhase = 'idle' | 'recalling' | 'thinking' | 'speaking' | 'compacting'
+export type GroupRelayPhase = 'idle' | 'routing' | 'recalling' | 'thinking' | 'speaking' | 'compacting'
 
 /** Allowed memory privacy modes for multi-agent group chat rooms (never `write` in v1). */
 export type GroupMemoryMode = 'readonly' | 'incognito'
@@ -120,9 +120,13 @@ export interface GroupMemberInfo {
 /** Live per-group relay state pushed over `/api/apsis/stream` (`groups` topic) and per-room stream. */
 export interface GroupRelayLiveState {
   readonly phase: GroupRelayPhase
+  /** Authoritative busy flag covering routing/judge selection, speaking, queued relays, compaction, and pending user turns (`G01`). */
+  readonly busy?: boolean
   readonly thinkingAgentId: string | null
   readonly activeSpeakerName?: string | null
   readonly queuedAgentIds: readonly string[]
+  /** Count of pending human messages waiting in queue (`G01`). */
+  readonly pendingUserQueueSize?: number
   readonly remainingRelayHops: number
   readonly interruptedByUser: boolean
   readonly activeTurn: number

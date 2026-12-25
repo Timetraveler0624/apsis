@@ -650,7 +650,7 @@ describe('UX-2 — Unified Workspace/Daily Chat grouping, Drawer slimming & keyb
         createElement(ApsisSessionDrawer, {
           sessions,
           activeCharacterId: 'default',
-          activeCharacterName: '洛洛',
+          activeCharacterName: '沐瑶',
           defaultScope: 'all',
           pinned: false,
           searchFocusSeq: 0,
@@ -690,7 +690,7 @@ describe('UX-2 — Unified Workspace/Daily Chat grouping, Drawer slimming & keyb
         createElement(ApsisSessionDrawer, {
           sessions,
           activeCharacterId: 'default',
-          activeCharacterName: '洛洛',
+          activeCharacterName: '沐瑶',
           defaultScope: 'all',
           pinned: false,
           searchFocusSeq: 1,
@@ -910,7 +910,7 @@ describe('UX-2 — Star Atlas Daily Chat grouping, workspace-star Black Hole dra
       characters: [
         {
           agentId: 'default',
-          displayName: '洛洛',
+          displayName: '沐瑶',
           presence: 'awake',
           activeSessionCount: 3,
           runningSessionCount: 0,
@@ -1234,7 +1234,7 @@ describe('UX-2 — Star Atlas Daily Chat grouping, workspace-star Black Hole dra
       characters: [
         {
           agentId: 'default',
-          displayName: '洛洛',
+          displayName: '沐瑶',
           presence: 'awake' as const,
           activeSessionCount: 2,
           runningSessionCount: 0,

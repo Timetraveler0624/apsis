@@ -36,6 +36,8 @@ export type { GroupRoomStreamEvent }
 interface OptionalCoreInfraStreamClient {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
   refresh(topic?: string): Promise<void>
+  subscribeInstanceChange?(listener: (nextInstanceId: string) => void): () => void
+  subscribeTopicReset?(topic: string, listener: () => void): () => void
 }
 
 const SNAPSHOT_ENDPOINT = '/api/apsis/groups/snapshot'
@@ -180,17 +182,61 @@ export function apply(ctx: Context): void {
   const activeRoomStreams = new Set<EventSource>()
   let activeInfraClient: OptionalCoreInfraStreamClient | undefined
   let detachImmediate: (() => void) | undefined
+  let sourceEpoch = 0
+  let lastAcceptedRevision: number | null = null
+  let directFetchAbort: AbortController | null = null
+
+  const acceptSnapshot = (incoming: ApsisGroupChatSnapshot | null): void => {
+    if (disposed || incoming === null) return
+    if (
+      lastAcceptedRevision !== null &&
+      typeof incoming.revision === 'number' &&
+      incoming.revision < lastAcceptedRevision
+    ) {
+      return
+    }
+    if (typeof incoming.revision === 'number') {
+      lastAcceptedRevision = incoming.revision
+    }
+    store.set(incoming)
+  }
 
   const bindInfraStream = (infraClient: OptionalCoreInfraStreamClient): (() => void) => {
+    // C03: Invalidate and abort any in-flight standalone fetch before switching to the shared SSE stream
+    sourceEpoch += 1
+    directFetchAbort?.abort()
+    directFetchAbort = null
     activeInfraClient = infraClient
+
     const upstream = infraClient.topicStore<ApsisGroupChatSnapshot>('groups', SNAPSHOT_ENDPOINT)
-    const cur = upstream.getSnapshot()
-    if (cur !== null) store.set(cur)
-    return upstream.subscribe(() => {
+    const handleReset = (): void => {
+      if (disposed) return
+      lastAcceptedRevision = null
+      if (upstream.getSnapshot() === null) {
+        store.set(null)
+      }
+    }
+    const unsubTopicReset = infraClient.subscribeTopicReset?.('groups', handleReset)
+    const unsubInstance =
+      unsubTopicReset === undefined
+        ? infraClient.subscribeInstanceChange?.(() => handleReset())
+        : undefined
+    acceptSnapshot(upstream.getSnapshot())
+    const unsubUpstream = upstream.subscribe(() => {
       if (disposed) return
       const latest = upstream.getSnapshot()
-      if (latest !== null) store.set(latest)
+      if (latest === null) {
+        lastAcceptedRevision = null
+        store.set(null)
+        return
+      }
+      acceptSnapshot(latest)
     })
+    return () => {
+      unsubUpstream()
+      unsubTopicReset?.()
+      unsubInstance?.()
+    }
   }
 
   const existingInfra = (
@@ -225,13 +271,25 @@ export function apply(ctx: Context): void {
       await activeInfraClient.refresh('groups')
       return
     }
+    const reqEpoch = sourceEpoch
+    directFetchAbort?.abort()
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+    directFetchAbort = controller
     try {
-      const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
-      if (!resp.ok || disposed) return
+      const resp = await fetch(SNAPSHOT_ENDPOINT, {
+        credentials: 'same-origin',
+        ...(controller ? { signal: controller.signal } : {}),
+      })
+      if (!resp.ok || disposed || reqEpoch !== sourceEpoch || activeInfraClient) return
       const data = (await resp.json()) as ApsisGroupChatSnapshot
-      if (!disposed) store.set(data)
+      if (disposed || reqEpoch !== sourceEpoch || activeInfraClient) return
+      acceptSnapshot(data)
     } catch {
-      // Ignore transient refresh failures
+      // Ignore transient or aborted refresh failures
+    } finally {
+      if (directFetchAbort === controller) {
+        directFetchAbort = null
+      }
     }
   }
 
@@ -698,6 +756,8 @@ export function apply(ctx: Context): void {
 
   ctx.effect(() => () => {
     disposed = true
+    directFetchAbort?.abort()
+    directFetchAbort = null
     for (const es of [...activeRoomStreams]) {
       try {
         es.close()

@@ -5,14 +5,14 @@ When the user asks in natural language to create or tweak a custom session mode 
 ## Step 1: Inspect Existing Presets & Available Plugins
 
 1. Load `dsh-doc` (`references/compositions.md` and `references/packages.md`) if you need exact upstream `@deepseek-ai/dsh-*` plugin options.
-2. Call `cordis_inspect_list` / `cordis_inspect_query` (when in `apsis-creator`) to verify plugin `Config` schemas before writing YAML.
+2. Call `cordis_inspect` (omit `query` to list providers; pass `query` to inspect live state and Config schemas) before writing YAML.
 
-## Step 2: Snapshot Before Editing an Existing Custom Bundle
+## Step 2: Prepare & Back Up Before Editing an Existing Custom Bundle
 
 Choose a clean kebab-case `bundleId` such as `custom-lit-review`.
 Target directory: `$DSH_HOME/profiles/apsis/custom-bundles/<bundleId>/`.
 
-If that directory already exists, make sure a registered backup is recorded BEFORE overwriting any file. Backups MUST go through `apsisAgentProfile.createCustomBundleBackup('<bundleId>', 'Before updating preset')` or the user's authenticated Apsis UI / `POST /api/apsis/agents/actions` (`{ "action": "backup_custom_bundle", "bundleId": "<bundleId>" }`) so the entry is indexed in `$DSH_HOME/profiles/apsis/.custom-bundle-backups/index.json` (manual directory copies are NOT tracked in `index.json` and cannot be restored by `rollback_custom_bundle`). Note that `/api/apsis/agents/actions` requires Host authentication, so the AI cannot call it directly without user credentials—remind the user to snapshot in the UI first if needed.
+If that directory already exists, save a backup copy outside the bundle directory (or commit the directory to Git) before overwriting any files so you can cleanly revert if needed.
 
 ## Step 3: Write the Minimal Two-File Bundle
 
@@ -83,19 +83,20 @@ Always declare a standalone `- insert:` preset with a `custom-*` `id` rather tha
             name: '@deepseek-ai/dsh-tool-present'
 ```
 
-> Note: When `persona.config.prefix` starts with `You are a helpful AI assistant`, `@apsis-ai/agent-profile` automatically replaces that generic line with the bound Agent's own `SOUL.md` or linked external `.md` persona! If you write a custom domain-specific prefix, `@apsis-ai/agent-profile` preserves both the Agent's persona and your custom instructions.
+> Note: `@apsis-ai/agent-profile` automatically replaces `persona.config.prefix` with the bound Agent's own `SOUL.md` or linked external `.md` persona **only** when `prefix` is an **exact match** for the built-in boilerplate string (for example `You are a helpful AI assistant powered by the {{model}} model.` or `You are a helpful AI assistant.`, after trimming whitespace) — arbitrary strings that merely start with `You are a helpful AI assistant` are NOT replaced. If you write a custom domain-specific prefix, `@apsis-ai/agent-profile` preserves both the Agent's persona and your custom instructions.
 
 ## Step 4: Install & Verify via `plugin_manager`
 
-1. Call `plugin_manager` with `action: "install_bundle"` and `target` set to the absolute `<bundleDir>` path (requires user approval unless Full Access is active).
+1. For a brand-new bundle, call `plugin_manager` with `action: "install_bundle"` and `target` set to the absolute `<bundleDir>` path (requires user approval unless Full Access is active).
+   - If the bundle package is **already registered**, `install_bundle` returns `already-installed`; update the files in place and let HMR / Host reload pick them up, or run `remove_bundle` first when switching bundle versions/names.
 2. Call `plugin_manager` `list_plugins` to confirm `preset-custom-lit-review` activated cleanly with no `broken` diagnostics.
 3. Tell the user they can now open a new session and select `custom-lit-review` (or run `/mode custom-lit-review` before sending the first message).
 
-## Step 5: Rollback When Needed
+## Step 5: Rollback, Disable or Remove When Needed
 
 If a custom bundle fails activation or the user wants to undo a customization:
-1. Ask the user to restore the prior indexed snapshot (`rollback_custom_bundle` via the Apsis UI or authenticated `POST /api/apsis/agents/actions`) and re-run `plugin_manager` `install_bundle`, **or**
-2. Disable or remove the bundle cleanly via `plugin_manager`:
+1. **Restore previous files in place**: copy back your prior backup/Git revision into `$DSH_HOME/profiles/apsis/custom-bundles/<bundleId>/` and reload the Host (if the bundle is still registered, you do not need to re-run `install_bundle`), **or**
+2. **Disable or remove cleanly via `plugin_manager`**:
    - Disable: `{ "action": "set_bundle", "target": "<bundle-package-name>", "enabled": false }`
    - Remove: `{ "action": "remove_bundle", "target": "<bundle-package-name>" }`
    Built-in presets (`apsis-chat`, `apsis-task`, `apsis-creator`) remain untouched at all times.

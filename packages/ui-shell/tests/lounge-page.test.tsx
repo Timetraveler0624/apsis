@@ -14,10 +14,8 @@ import { createApsisLayoutStore, resolveShellGeometry } from '../src/client/shel
 import {
   ApsisLoungePage,
   createLoungeRightbarBridge,
-  createMockLoungeAdapter,
   getLoungeAvatarInitial,
   LOUNGE_HIDE_HUMAN_DISMISSED_STORAGE_KEY,
-  LOUNGE_MOCK_FIXED_NOW_MS,
   LoungeComposer,
   LoungeHeader,
   LoungeRelayBar,
@@ -29,6 +27,10 @@ import {
   type LoungeSnapshot,
   type MockLoungeAdapterOptions,
 } from '../src/client/lounge/index.js'
+import {
+  createMockLoungeAdapter,
+  LOUNGE_MOCK_FIXED_NOW_MS,
+} from '../src/client/lounge/mock-adapters.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const createViewCssPath = resolve(
@@ -66,15 +68,6 @@ const sharedCssPath = resolve(
   'lounge',
   'components',
   'LoungeShared.module.css',
-)
-const roomListCssPath = resolve(
-  __dirname,
-  '..',
-  'src',
-  'client',
-  'lounge',
-  'components',
-  'LoungeRoomList.module.css',
 )
 const relayBarCssPath = resolve(
   __dirname,
@@ -964,7 +957,7 @@ describe('ApsisLoungePage — Frameless Option A Messages, Recall & Compaction',
       })
 
       expect(container.querySelector('[data-apsis-lounge-page="true"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="lounge-room-filter"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="lounge-room-filter"]')).toBeNull()
 
       // Assistant messages carry data-speaker-agent-id and speaker accent CSS var, zero nested bubble wrappers
       const agentMsgs = container.querySelectorAll('article[data-role="assistant"]')
@@ -1240,33 +1233,43 @@ describe('ApsisLoungePage — LoungeComposer IME-safe @mention, @all Hint & Meta
 // ---------------------------------------------------------------------------
 
 describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => {
-  it('supports instant-save roster add/reorder/remove with >=2 guard, mention bubble button, and deletes room via sidebar action menu', async () => {
+  it('supports instant-save roster add/reorder/remove with >=2 guard, mention bubble button, and rightbarBridge projection', async () => {
     await withMountedDom(async ({ doc, container, root, changeSelectValue, dispatchKeyDown }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
       const freshDraftStore = createApsisDraftStore()
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
       const updateSpy = vi.spyOn(adapter, 'updateRoom')
-      const deleteSpy = vi.spyOn(adapter, 'deleteRoom')
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, draftStore: freshDraftStore, t: tEn }))
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            draftStore: freshDraftStore,
+            rightbarBridge,
+            t: tEn,
+          }),
+        )
         await flushMicrotasks()
       })
 
-      // Open portaled room drawer from the far-right gear settings trigger
+      // Open Rightbar-projected room settings from the far-right gear trigger
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
-      expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
-      const drawerEl = doc.body.querySelector('[data-testid="lounge-room-drawer"]')
+      expect(rightbarBridge.getState().open).toBe(true)
+      const drawerEl = rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')
       expect(drawerEl).not.toBeNull()
-      expect(drawerEl?.getAttribute('data-apsis-lounge-portal')).toBe('true')
+      expect(drawerEl?.getAttribute('data-apsis-rightbar-content')).toBe('true')
       // Batch 3: Instant-save drawer removes Save/Reset footer and Maintenance section
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-footer"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-delete-btn"]')).toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-footer"]')).toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-delete-btn"]')).toBeNull()
 
       const readRosterOrder = () =>
-        doc.body
+        rightbarHost
           .querySelectorAll('[data-testid^="lounge-drawer-member-"]')
           .map(el => el.getAttribute('data-testid')!.replace('lounge-drawer-member-', ''))
 
@@ -1274,7 +1277,7 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
 
       // Batch 3: Selecting 'editor' from addableProfiles immediately adds & instant-saves
       await act(async () => {
-        changeSelectValue(doc.body.querySelector('[data-testid="lounge-drawer-add-select"]')!, 'editor')
+        changeSelectValue(rightbarHost.querySelector('[data-testid="lounge-drawer-add-select"]')!, 'editor')
         await flushMicrotasks()
       })
       expect(readRosterOrder()).toEqual(['architect', 'researcher', 'critic', 'editor'])
@@ -1286,7 +1289,7 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
       )
 
       // Batch 3: Member cards reorder via drag / Alt+Arrow (no ↑/↓ arrow buttons) and instant-save
-      const researcherRow = doc.body.querySelector('[data-testid="lounge-drawer-member-researcher"]')!
+      const researcherRow = rightbarHost.querySelector('[data-testid="lounge-drawer-member-researcher"]')!
       expect(researcherRow.querySelectorAll('button').length).toBe(2)
       await act(async () => {
         dispatchKeyDown(researcherRow, { key: 'ArrowUp', altKey: true })
@@ -1296,7 +1299,7 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
 
       // Clicking chat-bubble '@' button inserts @DisplayName into composer
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-mention-researcher"]')!.click()
+        rightbarHost.querySelector('[data-testid="lounge-drawer-mention-researcher"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-composer-input"]')!.value).toBe(
         '@Researcher ',
@@ -1304,18 +1307,18 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
 
       // Remove down to 2 members immediately and verify >=2 guard disables remaining remove buttons
       await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-drawer-remove-editor"]')!.click()
+        rightbarHost.querySelector('[data-testid="lounge-drawer-remove-editor"]')!.click()
         await flushMicrotasks()
       })
       await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-drawer-remove-critic"]')!.click()
+        rightbarHost.querySelector('[data-testid="lounge-drawer-remove-critic"]')!.click()
         await flushMicrotasks()
       })
       expect(readRosterOrder()).toEqual(['researcher', 'architect'])
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-remove-researcher"]')!.disabled).toBe(
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-remove-researcher"]')!.disabled).toBe(
         true,
       )
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-remove-architect"]')!.disabled).toBe(
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-remove-architect"]')!.disabled).toBe(
         true,
       )
       expect(updateSpy).toHaveBeenLastCalledWith(
@@ -1325,33 +1328,24 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
         }),
       )
 
-      // Delete room lives in the room sidebar action menu and opens portaled MemoryConfirmModal
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-delete"]')!.click()
-      })
-      expect(container.querySelector('[data-testid="lounge-delete-confirm-modal"]')).toBeNull()
-      const deleteModal = doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')
-      expect(deleteModal).not.toBeNull()
-      const modalButtons = deleteModal!.querySelectorAll('button')
-      const confirmDeleteBtn = modalButtons[modalButtons.length - 1]!
+      // Authoritative room deletion closes its open Rightbar drawer cleanly
       await act(async () => {
-        confirmDeleteBtn.click()
+        await adapter.deleteRoom('room-arch-review')
         await flushMicrotasks()
       })
-      expect(deleteSpy).toHaveBeenCalledWith('room-arch-review')
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
-      expect(
-        container.querySelector('[data-testid="lounge-room-item-room-arch-review"]'),
-      ).toBeNull()
+      expect(rightbarBridge.getState().open).toBe(false)
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
     })
   })
 
   it('exercises compact HideHumanIdentityField: portaled ? tooltip, portaled themed modal, Escape preserves drawer, cancel keeps OFF, confirm + dontShowAgain persists in localStorage and saves immediately', async () => {
     await withMountedDom(async ({ doc, container, root, localStorage, dispatchWindowKeyDown }) => {
       const adapter = makeAdapter({ scenario: 'room-drawer' })
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      rightbarHost.setAttribute('data-apsis-theme', 'blue-hour')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
       const updateSpy = vi.spyOn(adapter, 'updateRoom')
       container.setAttribute('data-apsis-theme', 'blue-hour')
 
@@ -1359,6 +1353,7 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
         root.render(
           createElement(ApsisLoungePage, {
             adapter,
+            rightbarBridge,
             initialDrawerOpen: true,
             t: tEn,
           }),
@@ -1366,14 +1361,12 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
         await flushMicrotasks()
       })
 
-      // Portaled drawer carries active theme directly in document.body
+      // Drawer renders embedded inside Rightbar portal host
       expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
-      expect(
-        doc.body.querySelector('[data-testid="lounge-room-drawer"]')?.getAttribute('data-apsis-theme'),
-      ).toBe('blue-hour')
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
-      // UX-5: '?' help button opens a portaled tooltip in document.body (never clipped by 332px drawer)
-      const helpBtn = doc.body.querySelector('[data-testid="lounge-drawer-hide-human-help"]')!
+      // UX-5: '?' help button opens a portaled tooltip in document.body (never clipped by Rightbar)
+      const helpBtn = rightbarHost.querySelector('[data-testid="lounge-drawer-hide-human-help"]')!
       expect(doc.body.querySelector('[data-testid="lounge-drawer-hide-human-tooltip"]')).toBeNull()
       act(() => {
         helpBtn.click()
@@ -1389,17 +1382,17 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
         dispatchWindowKeyDown({ key: 'Escape' })
       })
       expect(doc.body.querySelector('[data-testid="lounge-drawer-hide-human-tooltip"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
-      const toggle = doc.body.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!
+      const toggle = rightbarHost.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!
       expect(toggle.getAttribute('aria-checked')).toBe('false')
 
-      // V2: First toggle ON -> opens confirmation modal portaled to document.body with active theme (NOT trapped in 332px drawer)
+      // V2: First toggle ON -> opens confirmation modal portaled to document.body with active theme
       act(() => {
         toggle.click()
       })
       expect(
-        doc.body.querySelector('[data-testid="lounge-room-drawer"] [data-testid="lounge-drawer-hide-human-modal"]'),
+        rightbarHost.querySelector('[data-testid="lounge-drawer-hide-human-modal"]'),
       ).toBeNull()
       expect(container.querySelector('[data-testid="lounge-drawer-hide-human-modal"]')).toBeNull()
       const portaledModal = doc.body.querySelector('[data-testid="lounge-drawer-hide-human-modal"]')
@@ -1413,7 +1406,7 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
         dispatchWindowKeyDown({ key: 'Escape' })
       })
       expect(doc.body.querySelector('[data-testid="lounge-drawer-hide-human-modal"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
       expect(toggle.getAttribute('aria-checked')).toBe('false')
 
       // Re-open -> Cancel keeps toggle OFF
@@ -1448,8 +1441,7 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
       expect(updateSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({ hideHumanIdentity: true }),
       )
-      // Batch 3: Settings drawer uses instant-save (no Save footer)
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
 
       // Toggling OFF then ON again now skips modal immediately and persists each change
       await act(async () => {
@@ -1468,13 +1460,17 @@ describe('ApsisLoungePage — LoungeRoomDrawer & HideHumanIdentityField', () => 
 })
 
 // ---------------------------------------------------------------------------
-// 5. Cold room open on click, deep link consumption, empty & unavailable views
+// 5. Cold room open via deep link, empty & unavailable views
 // ---------------------------------------------------------------------------
 
 describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', () => {
-  it('activates cold indexed room on click and consumes observable deep links cleanly', async () => {
+  it('activates cold indexed room and consumes observable deep links cleanly', async () => {
     await withMountedDom(async ({ doc, container, root }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
       const openSpy = vi.spyOn(adapter, 'openRoom')
       const deepLink = createDeepLinkSubject(null)
       const onConsumeDeepLink = vi.fn()
@@ -1483,6 +1479,7 @@ describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', (
         root.render(
           createElement(ApsisLoungePage, {
             adapter,
+            rightbarBridge,
             deepLink: deepLink.observable,
             onConsumeDeepLink,
             t: tEn,
@@ -1491,28 +1488,22 @@ describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', (
         await flushMicrotasks()
       })
 
-      // UX-5: Cold room keeps data-room-state='indexed' internally without exposing noisy 'Saved/未加载' badge
-      const coldRoomBtn = container.querySelector(
-        '[data-testid="lounge-room-item-room-cold-archive"]',
-      )!
-      expect(coldRoomBtn.getAttribute('data-room-state')).toBe('indexed')
       expect(
-        container.querySelector('[data-testid="lounge-room-indexed-room-cold-archive"]'),
-      ).toBeNull()
+        adapter.state.getSnapshot().rooms.find(r => r.sessionId === 'room-cold-archive')?.state,
+      ).toBe('indexed')
 
-      // Clicking cold room invokes openRoom and transitions to 'loaded'
+      // Navigating via deep link to cold indexed room invokes openRoom and transitions to 'loaded'
       await act(async () => {
-        coldRoomBtn.click()
+        deepLink.push({ seq: 10, target: { sessionId: 'room-cold-archive' } })
         await flushMicrotasks()
       })
+      expect(onConsumeDeepLink).toHaveBeenCalledWith(10)
       expect(openSpy).toHaveBeenCalledWith('room-cold-archive')
       expect(
-        container
-          .querySelector('[data-testid="lounge-room-item-room-cold-archive"]')
-          ?.getAttribute('data-room-state'),
+        adapter.state.getSnapshot().rooms.find(r => r.sessionId === 'room-cold-archive')?.state,
       ).toBe('loaded')
 
-      // Deep link targeting a room with openDrawer: true switches active room & opens drawer
+      // Deep link targeting a room with openDrawer: true switches active room & opens drawer in Rightbar
       await act(async () => {
         deepLink.push({
           seq: 11,
@@ -1524,7 +1515,8 @@ describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', (
       expect(container.querySelector('[data-testid="lounge-header-title"]')?.textContent).toBe(
         'Documentation Desk',
       )
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarBridge.getState().open).toBe(true)
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
       // Deep link targeting create mode opens LoungeCreateView and closes drawer
       await act(async () => {
@@ -1533,7 +1525,8 @@ describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', (
       })
       expect(onConsumeDeepLink).toHaveBeenCalledWith(12)
       expect(container.querySelector('[data-testid="lounge-create-view"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
+      expect(rightbarBridge.getState().open).toBe(false)
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
     })
   })
 
@@ -1552,10 +1545,6 @@ describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', (
           ?.getAttribute('data-lounge-available'),
       ).toBe('false')
       expect(container.querySelector('[data-testid="lounge-unavailable-view"]')).not.toBeNull()
-      // V5: sidebar hides misleading "No rooms yet" empty hint when module is unavailable
-      expect(container.querySelector('[data-testid="lounge-room-list-empty"]')).toBeNull()
-      expect(container.querySelector('[data-testid="lounge-room-filter"]')!.disabled).toBe(true)
-      expect(container.querySelector('[data-testid="lounge-new-room-btn"]')!.disabled).toBe(true)
     })
 
     await withMountedDom(async ({ container, root }) => {
@@ -1567,7 +1556,6 @@ describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', (
       })
 
       expect(container.querySelector('[data-testid="lounge-empty-view"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="lounge-room-list-empty"]')).not.toBeNull()
       act(() => {
         container.querySelector('[data-testid="lounge-empty-new-room-btn"]')!.click()
       })
@@ -1577,13 +1565,14 @@ describe('ApsisLoungePage — Cold Room Open, Deep Links & Degradation Views', (
 })
 
 // ---------------------------------------------------------------------------
-// 6. Codex P1-10 / P2-07 & Liora V2 (Lightbox) / V3 / V4 / V7 Regressions
+// 6. Codex P1-10 / P2-07 & Visual/UX Regressions
 // ---------------------------------------------------------------------------
 
-describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions', () => {
+describe('ApsisLoungePage — Codex P1-10 / P2-07 & Visual/UX Regressions', () => {
   it('[P1-10] never leaks in-flight prepareAttachments or failed-send drafts into another room on switch', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const freshDraftStore = createApsisDraftStore()
 
       let resolvePrep!: (val: { accepted: readonly LoungeAttachmentDraft[]; errors: readonly [] }) => void
       vi.spyOn(adapter, 'prepareAttachments').mockImplementation(
@@ -1602,7 +1591,7 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
       )
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tEn }))
+        root.render(createElement(ApsisLoungePage, { adapter, draftStore: freshDraftStore, t: tEn }))
         await flushMicrotasks()
       })
 
@@ -1625,7 +1614,7 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
 
       // Switch to Room B BEFORE prepareAttachments resolves and BEFORE sendMessage rejects
       await act(async () => {
-        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        await adapter.selectRoom('room-doc-polish')
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="lounge-header-title"]')?.textContent).toBe(
@@ -1661,6 +1650,7 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
     // Also verify standalone LoungeComposer without external key remount guards roomId + generation
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const freshDraftStore = createApsisDraftStore()
       const snap = adapter.state.getSnapshot()
       const roomA = snap.rooms[0]!
       const roomB = snap.rooms[1]!
@@ -1685,6 +1675,7 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
           createElement(LoungeComposer, {
             room: roomA,
             adapter,
+            draftStore: freshDraftStore,
             onSend,
             onStopRelay: async () => {},
             t: tEn,
@@ -1712,6 +1703,7 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
           createElement(LoungeComposer, {
             room: roomB,
             adapter,
+            draftStore: freshDraftStore,
             onSend,
             onStopRelay: async () => {},
             t: tEn,
@@ -1743,9 +1735,10 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
     })
   })
 
-  it('[P2-07] slow cold-room click does not override a newer room click when openRoom resolves late', async () => {
+  it('[P2-07] slow cold-room selection does not override a newer room selection when openRoom resolves late', async () => {
     await withMountedDom(async ({ container, root }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const deepLink = createDeepLinkSubject(null)
       const origOpen = adapter.openRoom.bind(adapter)
       let releaseColdOpen!: () => void
       vi.spyOn(adapter, 'openRoom').mockImplementation(
@@ -1758,18 +1751,24 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
       )
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tEn }))
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            deepLink: deepLink.observable,
+            t: tEn,
+          }),
+        )
         await flushMicrotasks()
       })
 
-      // Click slow cold Room A
+      // Select slow cold Room A via deep link
       act(() => {
-        container.querySelector('[data-testid="lounge-room-item-room-cold-archive"]')!.click()
+        deepLink.push({ seq: 1, target: { sessionId: 'room-cold-archive' } })
       })
 
-      // Immediately click Room B before Room A finishes opening
+      // Immediately select Room B before Room A finishes opening
       await act(async () => {
-        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        deepLink.push({ seq: 2, target: { sessionId: 'room-doc-polish' } })
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="lounge-header-title"]')?.textContent).toBe(
@@ -2081,7 +2080,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
 
       // Switch to room-doc-polish (bound to 'product-morgan') and open drawer
       await act(async () => {
-        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        await adapter.selectRoom('room-doc-polish')
         await flushMicrotasks()
       })
       act(() => {
@@ -2163,7 +2162,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
 
       // Switch to room-doc-polish and open room drawer
       await act(async () => {
-        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        await adapter.selectRoom('room-doc-polish')
         await flushMicrotasks()
       })
       act(() => {
@@ -2215,213 +2214,14 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       expect(doc.body.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).toBeNull()
     })
   })
-
-  it('places top-right close button in LoungeHeader (room view) and workspace top-right (non-room views) and removes bottom-left footer close button', async () => {
-    // 1. Room view: lounge-page-close sits inside LoungeHeader, NOT inside sidebar aside
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeAdapter({ scenario: 'active-chat' })
-      const onClose = vi.fn()
-
-      await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
-        await flushMicrotasks()
-      })
-
-      const sidebar = container.querySelector('aside')!
-      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
-      expect(sidebar.querySelector('[data-testid="lounge-refresh-btn"]')).toBeNull()
-
-      const header = container.querySelector('[data-apsis-lounge-header="true"]')!
-      const headerClose = header.querySelector('[data-testid="lounge-page-close"]')!
-      expect(headerClose).not.toBeNull()
-      expect(headerClose.getAttribute('title')).toBe('Back to chat')
-      expect(headerClose.getAttribute('aria-label')).toBe('Back to chat')
-
-      act(() => {
-        headerClose.click()
-      })
-      expect(onClose).toHaveBeenCalledTimes(1)
-
-      // 2. Switch to create view -> close button renders floating inside <main>, NOT in sidebar
-      act(() => {
-        container.querySelector('[data-testid="lounge-new-room-btn"]')!.click()
-      })
-      expect(container.querySelector('[data-apsis-lounge-header="true"]')).toBeNull()
-      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
-      const mainEl = container.querySelector('main')!
-      const createClose = mainEl.querySelector('[data-testid="lounge-page-close"]')!
-      expect(createClose).not.toBeNull()
-      act(() => {
-        createClose.click()
-      })
-      expect(onClose).toHaveBeenCalledTimes(2)
-    })
-
-    // 3. Empty view: floating top-right close inside <main>
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeAdapter({ scenario: 'empty' })
-      const onClose = vi.fn()
-
-      await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
-        await flushMicrotasks()
-      })
-
-      const sidebar = container.querySelector('aside')!
-      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
-      const emptyClose = container.querySelector('main [data-testid="lounge-page-close"]')!
-      expect(emptyClose).not.toBeNull()
-      act(() => {
-        emptyClose.click()
-      })
-      expect(onClose).toHaveBeenCalledTimes(1)
-    })
-
-    // 4. Unavailable view: floating top-right close inside <main>, and sidebar omits navFooter completely
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeAdapter({ scenario: 'unavailable' })
-      const onClose = vi.fn()
-
-      await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
-        await flushMicrotasks()
-      })
-
-      const sidebar = container.querySelector('aside')!
-      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
-      expect(sidebar.querySelector('[data-testid="lounge-refresh-btn"]')).toBeNull()
-      const unavailableClose = container.querySelector('main [data-testid="lounge-page-close"]')!
-      expect(unavailableClose).not.toBeNull()
-      act(() => {
-        unavailableClose.click()
-      })
-      expect(onClose).toHaveBeenCalledTimes(1)
-    })
-  })
-
-  it('enforces Escape close precedence: modal -> drawer -> editable input/mention popover -> clean workspace closes Lounge', async () => {
-    await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchKeyDown, dispatchWindowKeyDown }) => {
-      const adapter = makeAdapter({ scenario: 'active-chat' })
-      const onClose = vi.fn()
-
-      await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
-        await flushMicrotasks()
-      })
-
-      // 1. Open portaled drawer, then open HideHumanIdentity modal inside drawer
-      act(() => {
-        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-hide-human-modal"]')).not.toBeNull()
-
-      // First Escape: closes modal ONLY (drawer stays open, Lounge does NOT close)
-      act(() => {
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-hide-human-modal"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      expect(onClose).toHaveBeenCalledTimes(0)
-
-      // Second Escape: closes drawer ONLY (Lounge does NOT close)
-      act(() => {
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
-      expect(onClose).toHaveBeenCalledTimes(0)
-
-      // 2. Open drawer + open portaled compact confirm modal via composer Context Vial -> Escape closes modal without closing drawer or Lounge
-      act(() => {
-        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      act(() => {
-        container.querySelector('[data-apsis-context-vial="true"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-apsis-vial-compact="true"]')!.click()
-      })
-      expect(container.querySelector('[data-testid="lounge-compact-confirm-modal"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')).not.toBeNull()
-      act(() => {
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-compact-confirm-modal"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      expect(onClose).toHaveBeenCalledTimes(0)
-      act(() => {
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
-      expect(onClose).toHaveBeenCalledTimes(0)
-
-      // 2b. Open ImageLightboxModal -> Escape closes lightbox without closing Lounge
-      await act(async () => {
-        await adapter.sendMessage({
-          sessionId: 'room-arch-review',
-          text: 'Lightbox check',
-          attachments: [
-            {
-              id: 'att-esc-img',
-              kind: 'image',
-              name: 'esc-shot.png',
-              mimeType: 'image/png',
-              sizeBytes: 64,
-              dataBase64: 'iVBORw0KGgo=',
-              previewUrl: 'data:image/png;base64,iVBORw0KGgo=',
-            },
-          ],
-        })
-        await flushMicrotasks()
-      })
-      act(() => {
-        container.querySelector('button[title="esc-shot.png"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-image-lightbox"]')).not.toBeNull()
-      act(() => {
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-image-lightbox"]')).toBeNull()
-      expect(onClose).toHaveBeenCalledTimes(0)
-
-      // 3. Focused editable composer / portaled mention popover blocks page Escape close
-      const composer = container.querySelector('[data-testid="lounge-composer-input"]')!
-      act(() => {
-        changeInputValue(composer, '@', 1)
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-mention-popover"]')).not.toBeNull()
-      act(() => {
-        dispatchKeyDown(composer, { key: 'Escape' })
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-mention-popover"]')).toBeNull()
-      expect(onClose).toHaveBeenCalledTimes(0)
-
-      // Still focused in textarea -> Escape does NOT close Lounge
-      act(() => {
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(onClose).toHaveBeenCalledTimes(0)
-
-      // Blur textarea -> clean workspace Escape closes Lounge!
-      act(() => {
-        composer.blur()
-        dispatchWindowKeyDown({ key: 'Escape' })
-      })
-      expect(onClose).toHaveBeenCalledTimes(1)
-    })
-  })
 })
 
 // ---------------------------------------------------------------------------
-// 8. Clair Aesthetic Audit Pass (1-char Avatars, Stacked Ring & Cap-3,
+// 8. Aesthetic Audit Pass (1-char Avatars, Stacked Ring & Cap-3,
 //    Neutral Status Tags, Hover-Reveal Meta & Soft Inline @Mentions)
 // ---------------------------------------------------------------------------
 
-describe('ApsisLoungePage — Clair Aesthetic Audit Pass', () => {
+describe('ApsisLoungePage — Aesthetic Audit Pass', () => {
   it('enforces 1-character initials everywhere and caps MemberAvatarStack at 3 with +N chip and soft hairline separation (no opaque dark border)', async () => {
     expect(getLoungeAvatarInitial('Architect')).toBe('A')
     expect(getLoungeAvatarInitial('researcher')).toBe('R')
@@ -2473,7 +2273,6 @@ describe('ApsisLoungePage — Clair Aesthetic Audit Pass', () => {
   it('reveals model ID and relay hop index only inside hover-reveal meta, softens @mentions to inline underline, and keeps status tags neutral', async () => {
     const streamCss = readFileSync(streamCssPath, 'utf8')
     const headerCss = readFileSync(headerCssPath, 'utf8')
-    const roomListCss = readFileSync(roomListCssPath, 'utf8')
     const relayBarCss = readFileSync(relayBarCssPath, 'utf8')
     const sharedCss = readFileSync(sharedCssPath, 'utf8')
 
@@ -2492,7 +2291,6 @@ describe('ApsisLoungePage — Clair Aesthetic Audit Pass', () => {
     // Neutral status badges (no champagne or amber fills on routine status tags)
     expect(headerCss).not.toContain('var(--apsis-mem-readonly-fill)')
     expect(headerCss).not.toContain('var(--apsis-lounge-mention-all-fill)')
-    expect(roomListCss).not.toContain('var(--apsis-lounge-mention-all-fill)')
     expect(relayBarCss).not.toContain('var(--apsis-lounge-mention-all-fill)')
     expect(sharedCss).not.toContain('var(--apsis-lounge-exp-fill)')
 
@@ -2534,19 +2332,25 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
     await withMountedDom(async ({ container, root, dispatchWindowKeyDown }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
-      const onClose = vi.fn()
+      const deepLink = createDeepLinkSubject(null)
       const createSpy = vi
         .spyOn(adapter, 'createRoom')
         .mockRejectedValueOnce(new Error('Room limit reached'))
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tZh }))
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            deepLink: deepLink.observable,
+            t: tZh,
+          }),
+        )
         await flushMicrotasks()
       })
 
-      // Enter create mode from sidebar
+      // Enter create mode via deep link (production unified session drawer entry)
       act(() => {
-        container.querySelector('[data-testid="lounge-new-room-btn"]')!.click()
+        deepLink.push({ seq: 1, target: { mode: 'create' } })
       })
       expect(container.querySelector('[data-testid="lounge-create-view"]')).not.toBeNull()
 
@@ -2579,19 +2383,22 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         container.querySelector('[data-testid="lounge-create-validation-error"]')?.textContent,
       ).toContain('Room limit reached')
 
-      // Pressing Escape while rooms exist returns to the previous active room WITHOUT closing Lounge
+      // Pressing Escape while rooms exist returns to the previous active room
       act(() => {
         dispatchWindowKeyDown({ key: 'Escape' })
       })
       expect(container.querySelector('[data-testid="lounge-create-view"]')).toBeNull()
       expect(container.querySelector('[data-apsis-lounge-header="true"]')).not.toBeNull()
-      expect(onClose).toHaveBeenCalledTimes(0)
     })
   })
 
-  it('instant-saves drawer edits on Enter/backdrop/close, preserves title across immediate hideHumanIdentity save, and echoes honest compaction results via Context Vial', async () => {
+  it('instant-saves drawer edits on Enter/close, preserves title across immediate hideHumanIdentity save, and echoes honest compaction results via Context Vial', async () => {
     await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
       const updateSpy = vi.spyOn(adapter, 'updateRoom')
       const compactSpy = vi
         .spyOn(adapter, 'compactRoom')
@@ -2604,39 +2411,40 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         })
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tZh }))
+        root.render(createElement(ApsisLoungePage, { adapter, rightbarBridge, t: tZh }))
         await flushMicrotasks()
       })
 
-      // Open portaled drawer & verify backdrop exists directly in document.body without Save/Reset footer
+      // Open Rightbar-projected drawer without Save/Reset footer
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-backdrop"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-reset-btn"]')).toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-save-btn"]')).toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-reset-btn"]')).toBeNull()
 
       // Edit room title -> immediate hideHumanIdentity confirmation saves WITHOUT clobbering active title edit
-      const titleInput = doc.body.querySelector('[data-testid="lounge-drawer-title-input"]')!
+      const titleInput = rightbarHost.querySelector('[data-testid="lounge-drawer-title-input"]')!
       act(() => {
         changeInputValue(titleInput, '架构讨论草稿')
       })
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!.click()
+        rightbarHost.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!.click()
       })
       await act(async () => {
         doc.body.querySelector('[data-testid="lounge-drawer-hide-human-confirm"]')!.click()
         await flushMicrotasks()
       })
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-title-input"]')!.value).toBe('架构讨论草稿')
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-title-input"]')!.value).toBe('架构讨论草稿')
 
-      // Clicking backdrop closes drawer cleanly AND flushes pending title instant-save
+      // Clicking close button closes Rightbar drawer cleanly AND flushes pending title instant-save
       await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-drawer-backdrop"]')!.click()
+        rightbarHost.querySelector('[data-testid="lounge-drawer-close-btn"]')!.click()
         await flushMicrotasks()
       })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
+      expect(rightbarBridge.getState().open).toBe(false)
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
       expect(updateSpy).toHaveBeenLastCalledWith({
         sessionId: 'room-arch-review',
         title: '架构讨论草稿',
@@ -2715,7 +2523,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
                 role: 'user',
                 text: '持久化身份名测试',
                 createdAt: LOUNGE_MOCK_FIXED_NOW_MS + 1000,
-                senderDisplayName: '团子',
+                senderDisplayName: 'Alex',
               },
               {
                 id: 'msg-failed-critic',
@@ -2764,7 +2572,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       const userMsgs = container.querySelectorAll('article[data-role="user"]')
       expect(userMsgs[0]?.textContent).toContain('你')
       expect(userMsgs[0]?.textContent).not.toContain('User')
-      expect(userMsgs[1]?.textContent).toContain('团子')
+      expect(userMsgs[1]?.textContent).toContain('Alex')
 
       const failedArticle = container.querySelector('[data-apsis-lounge-message="msg-failed-critic"]')!
       expect(failedArticle).not.toBeNull()
@@ -2796,7 +2604,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
   })
 
   it('wakes/loads the next room after deleting the active room and separates SSE streamDisconnected banner from history fetch errors', async () => {
-    await withMountedDom(async ({ doc, container, root }) => {
+    await withMountedDom(async ({ container, root }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
       const selectSpy = vi.spyOn(adapter, 'selectRoom')
       const openSpy = vi.spyOn(adapter, 'openRoom')
@@ -2806,17 +2614,9 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         await flushMicrotasks()
       })
 
-      // Delete active room-arch-review via hover '⋯' menu -> automatically selects next room (room-doc-polish)
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-delete"]')!.click()
-      })
+      // Deleting active room-arch-review automatically selects next room (room-doc-polish)
       await act(async () => {
-        const modal = doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')!
-        const btns = modal.querySelectorAll('button')
-        btns[btns.length - 1]!.click()
+        await adapter.deleteRoom('room-arch-review')
         await flushMicrotasks()
       })
 
@@ -2825,25 +2625,15 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       )
       expect(selectSpy).toHaveBeenCalledWith('room-doc-polish')
 
-      // Delete room-doc-polish too -> auto-switches to cold room-cold-archive and invokes openRoom (never fake empty)
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-doc-polish"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-delete"]')!.click()
-      })
+      // Deleting room-doc-polish too -> auto-switches to cold room-cold-archive and invokes openRoom (never fake empty)
       await act(async () => {
-        const modal = doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')!
-        const btns = modal.querySelectorAll('button')
-        btns[btns.length - 1]!.click()
+        await adapter.deleteRoom('room-doc-polish')
         await flushMicrotasks()
       })
       expect(selectSpy).toHaveBeenCalledWith('room-cold-archive')
       expect(openSpy).toHaveBeenCalledWith('room-cold-archive')
       expect(
-        container
-          .querySelector('[data-testid="lounge-room-item-room-cold-archive"]')
-          ?.getAttribute('data-room-state'),
+        adapter.state.getSnapshot().rooms.find(r => r.sessionId === 'room-cold-archive')?.state,
       ).toBe('loaded')
     })
 
@@ -2939,77 +2729,19 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
     })
   })
 
-  it('supports collapsible archived rooms section, portaled row quick actions (rename/archive/unarchive), and @ mention outside-click dismissal', async () => {
-    await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchDocumentPointerDown, dispatchKeyDown }) => {
+  it('dismisses portaled @ mention popover cleanly on outside pointerdown', async () => {
+    await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchDocumentPointerDown }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
-      const updateSpy = vi.spyOn(adapter, 'updateRoom')
-      const onArchiveRoom = vi.fn()
-      const onUnarchiveRoom = vi.fn()
 
       await act(async () => {
         root.render(
           createElement(ApsisLoungePage, {
             adapter,
-            archivedSessionIds: new Set(['room-cold-archive']),
-            onArchiveRoom,
-            onUnarchiveRoom,
             t: tZh,
           }),
         )
         await flushMicrotasks()
       })
-
-      // Archived room is hidden from main list and tucked under collapsible '已归档 (1)'
-      expect(container.querySelector('[data-testid="lounge-room-item-room-cold-archive"]')).toBeNull()
-      const archivedToggle = container.querySelector('[data-testid="lounge-archived-toggle"]')!
-      expect(archivedToggle.textContent).toContain('已归档 (1)')
-
-      // Expand archived section -> reveals archived room with Unarchive action in portaled '⋯' menu
-      act(() => {
-        archivedToggle.click()
-      })
-      expect(container.querySelector('[data-testid="lounge-room-item-room-cold-archive"]')).not.toBeNull()
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-cold-archive"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-action-menu"]')).not.toBeNull()
-      await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-room-action-unarchive"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(onUnarchiveRoom).toHaveBeenCalledWith('room-cold-archive')
-
-      // Archive an active room via '⋯' menu
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-doc-polish"]')!.click()
-      })
-      await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(onArchiveRoom).toHaveBeenCalledWith('room-doc-polish')
-
-      // Inline rename via '⋯' menu commits on Enter
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-rename"]')!.click()
-      })
-      const renameInput = container.querySelector(
-        '[data-testid="lounge-room-rename-input-room-arch-review"]',
-      )!
-      expect(renameInput).not.toBeNull()
-      act(() => {
-        changeInputValue(renameInput, '核心评审室')
-      })
-      await act(async () => {
-        dispatchKeyDown(renameInput, { key: 'Enter' })
-        await flushMicrotasks()
-      })
-      expect(updateSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ sessionId: 'room-arch-review', title: '核心评审室' }),
-      )
 
       // '@' mention popover portals to document.body and closes cleanly on outside pointerdown
       const composer = container.querySelector('[data-testid="lounge-composer-input"]')!
@@ -3039,7 +2771,6 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
             adapter,
             deepLink: deepLink.observable,
             onOpenUserPersonas,
-            onArchiveRoom,
             t: tZh,
           }),
         )
@@ -3277,11 +3008,13 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         },
       }
 
+      const freshDraftStore = createApsisDraftStore()
       await act(async () => {
         root.render(
           createElement(LoungeComposer, {
             room,
             adapter,
+            draftStore: freshDraftStore,
             onSend,
             onStopRelay: async () => {},
             t: tEn,
@@ -3329,42 +3062,6 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       ).toBe('0')
       expect(sendBtn.disabled).toBe(false)
       expect(container.querySelector('[data-testid="lounge-attach-error"]')).not.toBeNull()
-    })
-
-    // 3. B-P2-07 & B-P3-03: Action menu reads live relay state & toggles cleanly closed on re-click trigger
-    await withMountedDom(async ({ doc, container, root }) => {
-      const ctrl = makeControllablePhaseAdapter()
-      const onArchiveRoom = vi.fn().mockResolvedValue(undefined)
-
-      await act(async () => {
-        root.render(
-          createElement(ApsisLoungePage, {
-            adapter: ctrl.adapter,
-            onArchiveRoom,
-            t: tZh,
-          }),
-        )
-        await flushMicrotasks()
-      })
-
-      const moreBtn = container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!
-      act(() => {
-        moreBtn.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-action-menu"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!.disabled).toBe(false)
-
-      // Live relay transitions to thinking while menu is already open -> Archive immediately disables!
-      act(() => {
-        ctrl.setPhase('thinking')
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!.disabled).toBe(true)
-
-      // B-P3-03: Re-clicking the same trigger button toggles the menu cleanly closed
-      act(() => {
-        moreBtn.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-action-menu"]')).toBeNull()
     })
   })
 
@@ -3431,89 +3128,7 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
     })
   })
 
-  it('[R2-P1-03, R2-P2-06] guards async archive callback against createMode/navSeq/dirty-drawer races and re-verifies live relay busy state on deferred archive confirm', async () => {
-    // 1. R2-P1-03: Entering create mode while async archive is in flight MUST NOT be hijacked when archive resolves
-    await withMountedDom(async ({ doc, container, root }) => {
-      const adapter = makeAdapter({ scenario: 'active-chat' })
-      let resolveArchive!: () => void
-      const onArchiveRoom = vi.fn(
-        () =>
-          new Promise<void>(resolve => {
-            resolveArchive = resolve
-          }),
-      )
-
-      await act(async () => {
-        root.render(
-          createElement(ApsisLoungePage, {
-            adapter,
-            onArchiveRoom,
-            t: tZh,
-          }),
-        )
-        await flushMicrotasks()
-      })
-
-      // Trigger archive on active room-arch-review
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      await act(async () => {
-        doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(onArchiveRoom).toHaveBeenCalledWith('room-arch-review')
-
-      // Before archive resolves, user enters Create Room mode
-      act(() => {
-        container.querySelector('[data-testid="lounge-new-room-btn"]')!.click()
-      })
-      expect(container.querySelector('[data-lounge-view="create"]')).not.toBeNull()
-
-      // Resolve archive -> MUST remain in create mode (no forced room switch!)
-      await act(async () => {
-        resolveArchive()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-lounge-view="create"]')).not.toBeNull()
-    })
-
-    // 2. R2-P2-06: Archiving while live relay is active blocks archive and shows busy warning
-    await withMountedDom(async ({ doc, container, root }) => {
-      const ctrl = makeControllablePhaseAdapter()
-      const onArchiveRoom = vi.fn().mockResolvedValue(undefined)
-
-      await act(async () => {
-        root.render(
-          createElement(ApsisLoungePage, {
-            adapter: ctrl.adapter,
-            onArchiveRoom,
-            t: tZh,
-          }),
-        )
-        await flushMicrotasks()
-      })
-
-      // Open action menu while room is idle, then room transitions to thinking BEFORE clicking archive!
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        ctrl.setPhase('thinking')
-      })
-      const archiveItem = doc.body.querySelector('[data-testid="lounge-room-action-archive"]')!
-      expect(archiveItem.disabled).toBe(true)
-      await act(async () => {
-        archiveItem.click()
-        await flushMicrotasks()
-      })
-
-      // Live busy guard disables and blocks archive cleanly
-      expect(onArchiveRoom).toHaveBeenCalledTimes(0)
-    })
-  })
-
-  it('[R2-P2-05, R2-P2-07, R2-P3-02, R2-P3-04] unlocks pending retry on pre-start SSE error, rolls back composer draft atomically, isolates inline rename per room, and distinguishes compacted=false with refreshFailed', async () => {
+  it('[R2-P2-05, R2-P2-07, R2-P3-04] unlocks pending retry on pre-start SSE error, rolls back composer draft atomically, and distinguishes compacted=false with refreshFailed', async () => {
     // 1. R2-P2-05 & R2-P3-04: Pre-start SSE error unlocks pending retry without sawActive, and compacted=false + refreshFailed shows accurate copy
     await withMountedDom(async ({ doc, container, root }) => {
       const base = makeAdapter({ scenario: 'active-chat' })
@@ -3721,79 +3336,17 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       expect(textarea.value).toBe('Brand new draft')
       expect(container.querySelector('[data-testid="lounge-pending-attachments"]')).toBeNull()
     })
-
-    // 3. R2-P3-02: Inline rename blocks concurrent rename on another room while commit is in flight & ignores blur during commit
-    await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchKeyDown }) => {
-      const adapter = makeAdapter({ scenario: 'active-chat' })
-      let releaseRename!: () => void
-      const origUpdate = adapter.updateRoom.bind(adapter)
-      vi.spyOn(adapter, 'updateRoom').mockImplementation(
-        input =>
-          new Promise((resolve, reject) => {
-            releaseRename = () => {
-              void origUpdate(input).then(resolve, reject)
-            }
-          }),
-      )
-
-      await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tZh }))
-        await flushMicrotasks()
-      })
-
-      // Start rename on room-arch-review and press Enter (commit stays pending)
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-rename"]')!.click()
-      })
-      const renameInput = container.querySelector(
-        '[data-testid="lounge-room-rename-input-room-arch-review"]',
-      )!
-      act(() => {
-        changeInputValue(renameInput, '新标题A')
-      })
-      act(() => {
-        dispatchKeyDown(renameInput, { key: 'Enter' })
-      })
-
-      // Blur during pending commit MUST NOT cancel or clear the input
-      act(() => {
-        renameInput.dispatchEvent(createFakeEvent('blur', { bubbles: false }))
-      })
-      expect(
-        container.querySelector('[data-testid="lounge-room-rename-input-room-arch-review"]'),
-      ).not.toBeNull()
-
-      // Opening menu on room-doc-polish while room-arch-review is committing shows Rename disabled
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-doc-polish"]')!.click()
-      })
-      const secondRenameBtn = doc.body.querySelector('[data-testid="lounge-room-action-rename"]')!
-      expect(secondRenameBtn.disabled).toBe(true)
-      act(() => {
-        secondRenameBtn.click()
-      })
-      expect(
-        container.querySelector('[data-testid="lounge-room-rename-input-room-doc-polish"]'),
-      ).toBeNull()
-
-      // Release commit -> cleanly closes room-arch-review rename input
-      await act(async () => {
-        releaseRename()
-        await flushMicrotasks()
-      })
-      expect(
-        container.querySelector('[data-testid="lounge-room-rename-input-room-arch-review"]'),
-      ).toBeNull()
-    })
   })
 
-  it('[R3-B-P1-02, R3-B-P1-03, R3-B-P2-05, R3-B-P3-01] prevents createRoom/deleteRoom late callbacks from hijacking another room drawer, routes header toggle through dirty confirmation, and preserves tri-state directDeepLink dedup', async () => {
+  it('[R3-B-P1-02, R3-B-P1-03, R3-B-P2-05, R3-B-P3-01] prevents createRoom/deleteRoom late callbacks from hijacking another room drawer and preserves tri-state directDeepLink dedup', async () => {
     // 1. R3-B-P1-02: Switching to another room & opening its drawer while createRoom is in flight stays intact when createRoom resolves
     await withMountedDom(async ({ doc, container, root }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const deepLink = createDeepLinkSubject(null)
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
       const origCreate = adapter.createRoom.bind(adapter)
       let releaseCreate!: () => void
       vi.spyOn(adapter, 'createRoom').mockImplementation(
@@ -3806,13 +3359,20 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       )
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tZh }))
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            deepLink: deepLink.observable,
+            rightbarBridge,
+            t: tZh,
+          }),
+        )
         await flushMicrotasks()
       })
 
-      // Enter create mode, select 2 members, click submit (stays in flight)
+      // Enter create mode via deep link, select 2 members, click submit (stays in flight)
       act(() => {
-        container.querySelector('[data-testid="lounge-new-room-btn"]')!.click()
+        deepLink.push({ seq: 1, target: { mode: 'create' } })
       })
       act(() => {
         container.querySelector('[data-testid="lounge-create-member-architect"]')!.click()
@@ -3824,30 +3384,30 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
 
       // While createRoom is pending, user switches to room-doc-polish and opens its drawer
       await act(async () => {
-        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        deepLink.push({ seq: 2, target: { sessionId: 'room-doc-polish', openDrawer: true } })
         await flushMicrotasks()
       })
-      act(() => {
-        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
       expect(adapter.state.getSnapshot().activeRoomId).toBe('room-doc-polish')
 
-      // Resolve createRoom -> new room joins sidebar list, yet active room stays room-doc-polish AND its drawer stays open!
+      // Resolve createRoom -> active room stays room-doc-polish AND its drawer stays open!
       await act(async () => {
         releaseCreate()
         await flushMicrotasks()
       })
       expect(adapter.state.getSnapshot().activeRoomId).toBe('room-doc-polish')
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
     })
 
-    // 2. R3-B-P1-03: Late HTTP deleteRoom completion MUST NOT close another room's freshly opened drawer
+    // 2. R3-B-P1-03: Room vanish closes vanished room's drawer without hijacking newly opened drawer on another room
     await withMountedDom(async ({ doc, container, root }) => {
       const base = makeAdapter({ scenario: 'active-chat' })
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
       const listeners = new Set<() => void>()
       let snap = base.state.getSnapshot()
-      let resolveDeleteHttp!: () => void
       const adapter: LoungeAdapter = {
         ...base,
         state: {
@@ -3857,36 +3417,20 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
             return () => listeners.delete(fn)
           },
         },
-        deleteRoom: vi.fn(
-          () =>
-            new Promise<void>(resolve => {
-              resolveDeleteHttp = resolve
-            }),
-        ),
       }
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tZh }))
+        root.render(createElement(ApsisLoungePage, { adapter, rightbarBridge, t: tZh }))
         await flushMicrotasks()
       })
 
-      // Open active room-arch-review drawer -> open Delete modal via sidebar menu -> confirm delete (HTTP pending)
+      // Open active room-arch-review drawer
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-delete"]')!.click()
-      })
-      act(() => {
-        const modal = doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')!
-        const btns = modal.querySelectorAll('button')
-        btns[btns.length - 1]!.click()
-      })
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
-      // Simulate `room_deleted` SSE arriving first: removes room-arch-review & switches activeRoomId to room-doc-polish
+      // Simulate `room_deleted` SSE arriving: removes room-arch-review & switches activeRoomId to room-doc-polish
       act(() => {
         snap = {
           ...snap,
@@ -3895,21 +3439,13 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
         }
         for (const fn of listeners) fn()
       })
-      // Old drawer owned by room-arch-review closed cleanly when room-arch-review vanished
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
 
-      // User explicitly opens room-doc-polish's drawer BEFORE delete HTTP returns
+      // User explicitly opens room-doc-polish's drawer -> stays open cleanly
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-
-      // HTTP deleteRoom resolves -> MUST NOT close room-doc-polish's drawer!
-      await act(async () => {
-        resolveDeleteHttp()
-        await flushMicrotasks()
-      })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
     })
 
     // 3. R3-B-P2-05 & R3-B-P3-01: Header toggle closes cleanly (instant-save) & directDeepLink preserves tri-state openDrawer
@@ -4258,13 +3794,17 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       expect(draftStore.getLoungeDraft('room-arch-review')).toBe('Unsaved architecture draft')
     })
 
-    // 2. R4-B-P1-02: Opening clean drawer on Room A, clicking Room B, editing Room B's drawer,
+    // 2. R4-B-P1-02: Opening clean drawer on Room A, switching to Room B, editing Room B's drawer,
     // and deleting Room A MUST NOT close Room B's dirty drawer!
     await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
       const adapter = makeAdapter({ scenario: 'active-chat' })
+      const rightbarBridge = createLoungeRightbarBridge()
+      const rightbarHost = doc.createElement('div')
+      doc.body.appendChild(rightbarHost)
+      rightbarBridge.setPortalHost(rightbarHost as unknown as HTMLElement)
 
       await act(async () => {
-        root.render(createElement(ApsisLoungePage, { adapter, t: tZh }))
+        root.render(createElement(ApsisLoungePage, { adapter, rightbarBridge, t: tZh }))
         await flushMicrotasks()
       })
 
@@ -4272,43 +3812,35 @@ describe('ApsisLoungePage — UX-5 Overhaul Regressions', () => {
       act(() => {
         container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
       })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
-      // Switch to room-doc-polish via sidebar (drawer stays open and migrates ownership to room-doc-polish)
+      // Switch to room-doc-polish (drawer stays open and migrates ownership to room-doc-polish)
       await act(async () => {
-        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        await adapter.selectRoom('room-doc-polish')
         await flushMicrotasks()
       })
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
 
       // Expand Room B's scenario inside the drawer and start editing
       act(() => {
-        doc.body.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
+        rightbarHost.querySelector('[data-testid="lounge-drawer-scenario-toggle"]')!.click()
       })
       act(() => {
         changeInputValue(
-          doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!,
+          rightbarHost.querySelector('[data-testid="lounge-drawer-topic-input"]')!,
           '房间B情景草稿',
         )
       })
 
-      // Delete old room-arch-review via sidebar quick menu -> confirm delete
-      act(() => {
-        container.querySelector('[data-testid="lounge-room-more-room-arch-review"]')!.click()
-      })
-      act(() => {
-        doc.body.querySelector('[data-testid="lounge-room-action-delete"]')!.click()
-      })
+      // Delete old room-arch-review via host/adapter -> confirm Room B's drawer stays intact
       await act(async () => {
-        const modal = doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')!
-        const btns = modal.querySelectorAll('button')
-        btns[btns.length - 1]!.click()
+        await adapter.deleteRoom('room-arch-review')
         await flushMicrotasks()
       })
 
       // Room B's drawer MUST stay open with its active scenario edit completely intact!
-      expect(doc.body.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
-      expect(doc.body.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe(
+      expect(rightbarHost.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(rightbarHost.querySelector('[data-testid="lounge-drawer-topic-input"]')!.value).toBe(
         '房间B情景草稿',
       )
     })
@@ -4601,7 +4133,7 @@ describe('UX-5 Batch 2 — Single-Chat Shell Unification (Focus Stage, Unified D
           running: false,
           updatedAt: Date.now(),
           loungeTopic: '五个 AI 找卧底',
-          loungeMemberNames: ['大肥鱼', '极其喵', '大小姐', '防御龙'],
+          loungeMemberNames: ['星辰', '流云', '听风', '守望'],
         },
         {
           id: 'grp-room-archived',
@@ -4617,7 +4149,7 @@ describe('UX-5 Batch 2 — Single-Chat Shell Unification (Focus Stage, Unified D
         {
           id: 'single-1',
           title: '单聊日常',
-          agentId: 'liora',
+          agentId: 'nova',
           isGroup: false,
           blank: false,
           archived: false,
@@ -4676,7 +4208,7 @@ describe('UX-5 Batch 2 — Single-Chat Shell Unification (Focus Stage, Unified D
       // Fuzzy search matches member names and scenario topic
       const searchInput = container.querySelector('[data-apsis-drawer-search="true"]')!
       act(() => {
-        changeInputValue(searchInput, '极其喵')
+        changeInputValue(searchInput, '流云')
       })
       expect(container.querySelector('[data-apsis-session-row="grp-room-1"]')).not.toBeNull()
       act(() => {

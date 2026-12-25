@@ -1,6 +1,5 @@
 import type { ReactNode } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
-import { ApsisPageCloseButton } from '../../settings/components/SettingsControls.js'
 import type { LoungeRoomSummary } from '../types.js'
 import { cx } from './LoungeShared.js'
 import css from './LoungeHeader.module.css'
@@ -10,7 +9,6 @@ export interface LoungeHeaderProps {
   readonly drawerOpen: boolean
   readonly onToggleDrawer: () => void
   readonly onMinimizeToAtlas?: () => void
-  readonly onClose?: () => void
   readonly t: ShellTranslate
 }
 
@@ -50,7 +48,6 @@ export function LoungeHeader({
   drawerOpen,
   onToggleDrawer,
   onMinimizeToAtlas,
-  onClose,
   t,
 }: LoungeHeaderProps): ReactNode {
   const displayTitle = room.title.trim() || t('lounge.common.untitledRoom')
@@ -126,17 +123,6 @@ export function LoungeHeader({
         >
           {SETTINGS_GEAR_ICON}
         </button>
-
-        {onClose && (
-          <>
-            <span className={css.closeDivider} aria-hidden="true" />
-            <ApsisPageCloseButton
-              label={t('lounge.backToChat')}
-              onClose={onClose}
-              data-testid="lounge-page-close"
-            />
-          </>
-        )}
       </div>
     </header>
   )

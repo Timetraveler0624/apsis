@@ -87,14 +87,6 @@
     color: var(--apsis-text-strong);
   }
 
-  .subGroupTitle {
-    margin: 0;
-    font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-strong);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-strong);
-  }
-
   .cardDescription {
     margin: 0;
     font-size: var(--apsis-type-xs);
@@ -813,32 +805,6 @@
     flex: none;
   }
 
-  /* ── Static non-interactive stat labels (avoids button-like capsule affordance) ── */
-  .statGroup {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-3);
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .statLabel {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-1);
-    font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-regular);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-muted);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-  }
-
-  .statValue {
-    color: var(--apsis-text-dim);
-    font-weight: var(--apsis-weight-medium);
-  }
-
   /* ── Badges & status dots ── */
   .badge {
     display: inline-flex;
@@ -1319,51 +1285,6 @@
   .chipRemove:disabled {
     opacity: var(--apsis-disabled-opacity);
     cursor: not-allowed;
-  }
-
-  /* ── Compact key-value telemetry grid & recent list ── */
-  .kvGrid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(var(--apsis-settings-label-w), 1fr));
-    gap: var(--apsis-space-3);
-  }
-
-  .kvCell {
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--apsis-space-1) / 2);
-    min-width: 0;
-  }
-
-  .kvLabel {
-    font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-regular);
-    color: var(--apsis-text-muted);
-    line-height: var(--apsis-leading-ui);
-  }
-
-  .kvValue {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
-    font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-regular);
-    color: var(--apsis-text);
-    line-height: var(--apsis-leading-ui);
-    overflow-wrap: anywhere;
-  }
-
-  .metaFooter {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
-    padding-top: var(--apsis-space-2);
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
-    font-size: var(--apsis-type-xs);
-    color: var(--apsis-text-muted);
   }
 
   /* ── Shared top-right close button for full-page overlays ── */

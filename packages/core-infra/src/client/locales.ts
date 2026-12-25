@@ -6,15 +6,16 @@ export type CoreInfraLocaleKey =
   | 'groupModels'
   | 'auxiliaryLabel'
   | 'auxiliaryHint'
-  | 'organizerLabel'
-  | 'organizerHint'
-  | 'judgeLabel'
-  | 'judgeHint'
   | 'followDefaultOption'
   | 'fallbackEffectiveNotice'
   | 'advancedGroup'
   | 'yieldCooldownLabel'
   | 'maxConcurrentLabel'
+  | 'settingsReadOnlyNotice'
+  | 'saveFailedError'
+  | 'yieldCooldownRangeError'
+  | 'maxConcurrentRangeError'
+  | 'compactionSaveFailedError'
   | 'schedulerGroup'
   | 'statusIdle'
   | 'statusYielding'
@@ -66,15 +67,16 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   groupModels: '辅助模型槽位',
   auxiliaryLabel: '辅助模型（整理 / 裁决 / 自动起标题）',
   auxiliaryHint: '用于后台记忆整理、客厅路由裁决与会话自动起标题；留空则自动跟随默认模型。',
-  organizerLabel: '后台整理模型（离线巩固 / 结构化提取）',
-  organizerHint: '用于空闲期记忆沉淀与结构化整理，建议绑定高性价比模型；留空则自动跟随默认主模型。',
-  judgeLabel: '轻量判断模型（快速路由 / 微摘要）',
-  judgeHint: '用于极低延迟选路与交接微摘要；留空则自动跟随默认主模型。',
   followDefaultOption: '自动（跟随全局默认主模型）',
   fallbackEffectiveNotice: '当前跟随主模型运行：',
   advancedGroup: '调度器高级选项',
   yieldCooldownLabel: '前台空闲后恢复等待（毫秒）',
   maxConcurrentLabel: '空闲期最大并发后台任务数',
+  settingsReadOnlyNotice: '当前配置暂不可写（只读或服务未就绪）。',
+  saveFailedError: '保存设置失败，已恢复为当前生效值，请稍后重试。',
+  yieldCooldownRangeError: '前台空闲冷却时间须为 0 至 60000 之间的整数（毫秒）。',
+  maxConcurrentRangeError: '最大并发后台任务数须为 1 至 8 之间的整数。',
+  compactionSaveFailedError: '保存自动压缩阈值失败，已恢复为当前生效值。',
   schedulerGroup: '后台队列实时状态',
   statusIdle: '空闲待命（可运行后台任务）',
   statusYielding: '前台对话进行中（后台已自动让路）',
@@ -127,15 +129,16 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   groupModels: 'Auxiliary Model Slots',
   auxiliaryLabel: 'Auxiliary Model (Consolidation, Routing & Auto-Title)',
   auxiliaryHint: 'Used for background memory consolidation, Lounge routing, and automatic session titles. Leave auto to follow the default model.',
-  organizerLabel: 'Background Organizer Model (Consolidation & Extraction)',
-  organizerHint: 'Used for offline memory consolidation and structured extraction. Leave auto to follow default model.',
-  judgeLabel: 'Lightweight Judge Model (Fast Routing & Micro-Summary)',
-  judgeHint: 'Used for low-latency routing and handoff micro-summaries. Leave auto to follow default model.',
   followDefaultOption: 'Auto (Follow Default Agent Model)',
   fallbackEffectiveNotice: 'Currently following primary model: ',
   advancedGroup: 'Advanced Scheduler Options',
   yieldCooldownLabel: 'Foreground Idle Cooldown (ms)',
   maxConcurrentLabel: 'Max Concurrent Background Tasks',
+  settingsReadOnlyNotice: 'Settings are currently read-only or unavailable.',
+  saveFailedError: 'Failed to save setting; restored the current active value.',
+  yieldCooldownRangeError: 'Foreground idle cooldown must be an integer between 0 and 60000 ms.',
+  maxConcurrentRangeError: 'Max concurrent background tasks must be an integer between 1 and 8.',
+  compactionSaveFailedError: 'Failed to save auto-compaction threshold; restored the current active value.',
   schedulerGroup: 'Live Background Queue Status',
   statusIdle: 'Idle (Ready for background work)',
   statusYielding: 'Foreground Busy (Yielding)',

@@ -9,7 +9,6 @@ import {
   APSIS_THEME_CATALOG,
   createAppearanceStore,
   createLiveSettingsAdapter,
-  createMockSettingsAdapter,
   DEFAULT_SAVED_NOTICE_DURATION_MS,
   SETTINGS_SECTION_IDS,
   SettingsButton,
@@ -18,10 +17,10 @@ import {
   SettingsKbd,
   SettingsSelect,
   SettingsSlider,
-  SettingsStatLabel,
   type ApsisSettingsAdapter,
   type MockSettingsScenario,
 } from '../src/client/settings/index.js'
+import { createMockSettingsAdapter } from '../src/client/settings/mock-adapters.js'
 import {
   computeClampedHelpTipCoords,
   FieldHelpTip,
@@ -61,7 +60,7 @@ import {
 import { groupPickerCandidates } from '../src/client/settings/components/ModelCatalogPickerModal.js'
 import {
   classifyPluginOrigin,
-  PluginsAdvancedSection,
+  RuntimeModulesInventory,
 } from '../src/client/settings/components/PluginsAdvancedSection.js'
 import { SystemSection } from '../src/client/settings/components/SystemSection.js'
 import { ApsisAutomationPage } from '../src/client/automation/index.js'
@@ -1398,7 +1397,10 @@ describe('Settings Section 3 — WebSearchSection regressions & UX-7.5', () => {
         container.querySelector('[data-testid="web-test-search-btn"]')!.click()
         await flushMicrotasks()
       })
-      expect(testSearchSpy).toHaveBeenCalledWith({ providerId: 'claude-web-search' })
+      expect(testSearchSpy).toHaveBeenCalledWith({
+        providerId: 'claude-web-search',
+        query: 'Apsis',
+      })
 
       // When route is unresolved while enabled, compact status bar attaches a FieldHelpTip explaining why
       const unresolvedState = {
@@ -1532,7 +1534,10 @@ describe('Settings Section 3 — WebSearchSection regressions & UX-7.5', () => {
         dsRow.querySelector('[data-testid="web-deepseek-test-btn"]')!.click()
         await flushMicrotasks()
       })
-      expect(testSpy).toHaveBeenCalledWith({ providerId: 'deepseek-search-api' })
+      expect(testSpy).toHaveBeenCalledWith({
+        providerId: 'deepseek-search-api',
+        query: 'Apsis',
+      })
 
       // 3. Preferred engine select includes DeepSeek and persists selection
       const prefSelect = container.querySelector('[data-testid="web-preferred-engine-select"]')!
@@ -3580,16 +3585,15 @@ describe('Settings Section 6 — HotkeysDesktopSection', () => {
 // 5. Section 7 — Plugins & Advanced
 // ---------------------------------------------------------------------------
 
-describe('Settings Section 7 — PluginsAdvancedSection', () => {
+describe('Settings Section 7 — RuntimeModulesInventory & SystemSection', () => {
   it('filters plugins, toggles non-protected plugins, keeps protected UI shell locked, and fires escape-hatch callbacks', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter('default')
-      const openManagerSpy = vi.spyOn(adapter.plugins, 'openPluginManager')
       const openDocSpy = vi.spyOn(adapter.plugins, 'openSettingsDocument')
       const openClassicSpy = vi.spyOn(adapter.plugins, 'openClassicSettings')
 
       act(() => {
-        root.render(createElement(PluginsAdvancedSection, { adapter, t: tEn }))
+        root.render(createElement(RuntimeModulesInventory, { adapter, t: tEn }))
       })
 
       // Protected apsis-ui-shell toggle is disabled (Tier 1 upfront)
@@ -3632,12 +3636,6 @@ describe('Settings Section 7 — PluginsAdvancedSection', () => {
         changeInputValue(searchInput, 'Lounge')
       })
       expect(container.querySelectorAll('[data-apsis-plugin-row]')).toHaveLength(1)
-
-      // Plugin Manager callback fires from Plugins section
-      act(() => {
-        container.querySelector('[data-testid="settings-open-plugin-manager"]')!.click()
-      })
-      expect(openManagerSpy).toHaveBeenCalledTimes(1)
 
       // Developer tools toggle, Raw Config, and Classic Settings now live in SystemSection
       act(() => {
@@ -3735,7 +3733,7 @@ describe('Settings Section 7 — PluginsAdvancedSection', () => {
       const adapter = makeAdapter('default')
 
       act(() => {
-        root.render(createElement(PluginsAdvancedSection, { adapter, t: tEn }))
+        root.render(createElement(RuntimeModulesInventory, { adapter, t: tEn }))
       })
 
       expect(container.querySelector('[data-testid="settings-plugins-scroll-viewport"]')).not.toBeNull()
@@ -4430,7 +4428,7 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
       }
 
       act(() => {
-        root.render(createElement(PluginsAdvancedSection, { adapter, t: tZh }))
+        root.render(createElement(RuntimeModulesInventory, { adapter, t: tZh }))
       })
 
       // Normal active plugin: NO "运行中" badge
@@ -6061,7 +6059,7 @@ describe('UX-7.0 Shared Controls Infrastructure & UX-7.1 General Section', () =>
     expect(topFlipped.top).toBeGreaterThanOrEqual(34)
   })
 
-  it('exercises SettingsCheckbox, SettingsSelect chevron wrapper, SettingsEmptyState, SettingsStatLabel, and UX-7.0 CSS contracts', async () => {
+  it('exercises SettingsCheckbox, SettingsSelect chevron wrapper, SettingsEmptyState, and UX-7.0 CSS contracts', async () => {
     await withMountedDom(async ({ container, root, changeSelectValue }) => {
       const onCheck = vi.fn()
       const onSelect = vi.fn()
@@ -6099,7 +6097,6 @@ describe('UX-7.0 Shared Controls Infrastructure & UX-7.1 General Section', () =>
               message: '空态居中',
               action: createElement(SettingsButton, { variant: 'default' }, '添加'),
             }),
-            createElement(SettingsStatLabel, { label: '运行中', value: 2 }),
             createElement(FieldHelpTip, {
               text: '说明文案',
               'data-testid': 'ux7-help-trigger',
@@ -11263,7 +11260,7 @@ describe('UX-7.4 — ModelsSection & ModelCatalogPickerModal', () => {
                 getSnapshot: () => ({
                   view: { status: 'credential-stored', attempt: null },
                   details: {
-                    profile: { status: 'ready', value: { name: 'Liora', contact: null } },
+                    profile: { status: 'ready', value: { name: 'Nova', contact: null } },
                   },
                 }),
               }

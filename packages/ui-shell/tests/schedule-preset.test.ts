@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { APSIS_SHELL_EN, APSIS_SHELL_ZH, createShellTranslator } from '../src/client/i18n.js'
-import { createMockSettingsAdapter } from '../src/client/settings/settings-adapters.js'
+import { createMockSettingsAdapter } from '../src/client/settings/mock-adapters.js'
 import {
   buildRulePatchFromForm, changeScheduleFrequency, formStateFromRule, parseSchedulePreset, scheduleIssue,
   serializeSchedulePreset, summarizeSchedule, type Schedule,

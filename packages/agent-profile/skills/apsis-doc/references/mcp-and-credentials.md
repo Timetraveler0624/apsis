@@ -36,6 +36,18 @@ Each key under `servers` is the server's local namespace (`serverName`). Its exp
         url: https://mcp.example.com/mcp
         headers:
           Authorization: 'Bearer ${credential:MY_REMOTE_MCP_TOKEN}'
+        toolLoading: eager
+        enabled: true
+
+      my-native-oauth-mcp:
+        transport: streamable-http
+        url: https://oauth-mcp.example.com/mcp
+        oauth:
+          credentialKey: mcp-client/my-native-oauth-mcp
+          scope: read:all
+          requestTimeoutMs: 10000
+          authorizationTimeoutMs: 600000
+        toolLoading: on-demand
         enabled: true
 ```
 
@@ -47,7 +59,9 @@ Each key under `servers` is the server's local namespace (`serverName`). Its exp
 | `env` | `stdio` only | `{}` | Extra environment variables merged over the credential-scrubbed parent env (`KEY`/`PASSWORD`/`SECRET`/`TOKEN` and `DSH_*` are scrubbed from ambient env first). |
 | `cwd` | `stdio` only | `''` | Optional working directory for the child process. |
 | `url` | `streamable-http` only | Required | `http://` or `https://` endpoint URL (supports `${credential:REF}` templates). |
-| `headers` | `streamable-http` only | `{}` | Static HTTP request headers (values support `${credential:REF}` templates). |
+| `headers` | `streamable-http` only | `{}` | Static HTTP request headers (values support `${credential:REF}` templates). Cannot set a static `Authorization` header when `oauth` is configured. |
+| `oauth` | `streamable-http` only | — | Native DSH `0.3.0-rc.5` OAuth 2.1 config object: `{ credentialKey: string, clientId?: string, scope?: string, requestTimeoutMs?: number, authorizationTimeoutMs?: number }`. Mutually exclusive with a static `Authorization` header. |
+| `toolLoading` | Shared | `'eager'` | `'eager'` registers tools into every turn's tool list immediately; `'on-demand'` defers loading the server's tools until an agent explicitly requests them. |
 | `enabled` | Shared | `true` | Setting `false` unmounts the live instance while keeping the entry configured and probeable. |
 | `startupTimeoutMs` | Shared | `30000` | Positive integer `<= 2147483647` (ms) covering template resolution, connection, and initial tool sync. |
 | `toolCallTimeoutMs` | Shared | `60000` (client default) | Optional per-tool-call timeout override (ms), positive integer `<= 2147483647`. |
@@ -59,9 +73,12 @@ Each key under `servers` is the server's local namespace (`serverName`). Its exp
 ## 2. Validation Rules (Enforced by `dsh-mcp-manager` & `apsis-config-helper.mjs`)
 
 - **Server Name & Key Safety**: must match `/^[A-Za-z0-9_-]{1,32}$/`. Forbidden keys (`__proto__` and `__jsExpr` — which Cordis Loader evaluates as executable JS) are strictly rejected across server names, `env`, `headers`, and nested objects (matching Settings → MCP Servers and `dsh-mcp-manager`).
-- **Mutually Exclusive Transport Fields**:
-  - `transport: stdio` requires a non-empty `command` and **forbids** `url` and `headers`.
+- **Mutually Exclusive Transport & Auth Fields**:
+  - `transport: stdio` requires a non-empty `command` and **forbids** `url`, `headers`, and `oauth`.
   - `transport: streamable-http` requires a non-empty `url` and **forbids** `command`, `args`, `env`, and `cwd`.
+  - `oauth` (when set on `streamable-http`) requires a non-empty `credentialKey` (no whitespace) and **forbids** combining with a static `Authorization` header (case-insensitive).
+- **Tool Loading Mode**:
+  - `toolLoading` must be `'eager'` or `'on-demand'` (default `'eager'`).
 - **Template Syntax (`${credential:REF}`)**:
   - Allowed in `command`, `args`, `env` values, `cwd`, `url`, and `headers` values.
   - `REF` must match `/^[A-Za-z_][A-Za-z0-9_]*$/`.
@@ -113,7 +130,7 @@ Always verify a newly added or edited MCP server across three steps:
 1. **Static config & schema check**: run `node "$HELPER" --json validate` and `node "$HELPER" --json mcp list` to verify the YAML AST, transport fields, and `${credential:REF}` syntax.
 2. **Live runtime connection & probe check**:
    - In **Settings → MCP Servers** (`设置 → MCP`), confirm the server card transitions to **`Connected`** (showing its discovered tool count rather than `waiting-credentials`, `reconnecting`, or `failed`), or click **Test / Probe** to run a live handshake.
-   - In `apsis-creator` (Creator Mode), you can also inspect live server states via `cordis_inspect_query` on `mcpManager`.
+   - In `apsis-task` or `apsis-creator`, you can also inspect live server states via `cordis_inspect` querying `mcpManager`.
 3. **End-to-end tool call check**: start a fresh session (or refresh the tool catalog if the server just came online) and execute one lightweight read-only `mcp__<serverName>__*` tool call to verify real end-to-end availability.
 
 ---
@@ -131,7 +148,7 @@ Always verify a newly added or edited MCP server across three steps:
 
 Inside an Apsis session, `$DSH_HOME` is already set to the active isolated profile — **omit `--home`** in normal commands so you always target the running profile. Pass `--home <path>` **only** for intentional cross-profile administration outside an Apsis session (and never `~/.dsh`, which the helper refuses fail-closed).
 
-- Updates merge only explicitly supplied flags into the existing AST node (preserving `enabled`, `reconnect`, timeouts, untouched `env`/`headers`, and comments). Pass `--replace` to overwrite an entire server entry (required when switching `transport`), or `--clear-env` / `--clear-header` to clear existing maps.
+- Updates merge only explicitly supplied flags into the existing AST node (preserving `enabled`, `toolLoading`, `oauth`, `reconnect`, timeouts, untouched `env`/`headers`, and comments). Pass `--replace` to overwrite an entire server entry (required when switching `transport`; compatible existing `toolLoading` and `oauth` are preserved unless explicitly replaced or cleared via `--clear-oauth`), or `--clear-env` / `--clear-header` / `--clear-oauth` to clear existing sections.
 - Pass `--dry-run` for a redacted, target-only preview with zero disk writes (unrelated servers and secrets are never printed), and `--json` for structured output.
 - To pass a literal argument value that matches a helper option (for example `--dry-run`), use inline syntax: `--arg=--dry-run`.
 
@@ -161,12 +178,21 @@ node "$HELPER" --json mcp upsert \
   --url https://mcp.example.com/mcp \
   --header 'Authorization=Bearer ${credential:MY_REMOTE_MCP_TOKEN}'
 
-# 5. Add/update a remote OAuth 2.1 MCP server via mcp-remote bridge (60s startup budget for first browser sign-in)
+# 5. Add/update a native OAuth 2.1 streamable-http MCP server with on-demand tool loading
+node "$HELPER" --json mcp upsert \
+  --name my-native-oauth-mcp \
+  --transport streamable-http \
+  --url https://oauth-mcp.example.com/mcp \
+  --oauth-credential-key mcp-client/my-native-oauth-mcp \
+  --oauth-scope read:all \
+  --tool-loading on-demand
+
+# 6. Add/update a remote OAuth 2.1 MCP server via mcp-remote bridge (60s startup budget for first browser sign-in)
 node "$HELPER" --json mcp upsert-oauth-bridge \
   --name my-oauth-mcp \
   --url https://oauth-mcp.example.com/mcp \
   --startup-timeout-ms 60000
 
-# 6. Remove a single server without touching siblings or unrelated rows
+# 7. Remove a single server without touching siblings or unrelated rows
 node "$HELPER" --json mcp remove --name my-remote-mcp
 ```

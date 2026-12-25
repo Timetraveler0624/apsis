@@ -41,6 +41,7 @@ import {
 } from './cas-fs.js'
 import {
   buildDeterministicSessionHandoff,
+  buildDeterministicSessionHandoffFromTurns,
   buildFrozenMemoryPromptSection,
   buildHandoffFromCompactionSummary,
   hasSharedFactsSection,
@@ -67,6 +68,7 @@ import {
   classifyMemorySourceKind,
   extractAtomicItems,
   generateDeterministicItemId,
+  normalizeUntaggedBullets,
   parseAtomicDocument,
   serializeAtomicDocument,
   upsertAtomicItemsById,
@@ -75,15 +77,11 @@ import {
 import { reconcileDerivedPageManualEdit, serializeDerivedPage } from './parser/derived-page.js'
 import {
   exportMemoryBundle,
-  importExternalMarkdownDir,
   importIsomorphicBundle,
-  rollbackImportBatch,
   type ExportMemoryBundleOptions,
   type ExportMemoryBundleResult,
-  type ImportExternalMarkdownResult,
   type ImportIsomorphicOptions,
   type ImportIsomorphicResult,
-  type RollbackImportBatchResult,
 } from './porter.js'
 import {
   buildMemoryRecallUserMessage,
@@ -115,6 +113,7 @@ import {
 } from './embedding/index.js'
 import {
   archiveExpiredInvalidatedItemsSync,
+  assertHostSessionsPersistenceDeletableAsync,
   collectCascadedSessionIds,
   computeTimeWindowDisabledSeqRanges,
   executeExplicitForgetItemSync,
@@ -151,6 +150,7 @@ import {
   type PersistedSessionLineageEntry,
 } from './governance.js'
 import {
+  filterVisibleGrowthProposals,
   listPersonaVersionBackups,
   parseGrowthProposalRecords,
   reviewAndApplyGrowthProposal,
@@ -168,58 +168,60 @@ import {
   readAgentTombstonesReadOnly,
 } from './tombstone.js'
 import { MemoryTraceLogger, type MemoryTraceEntry, type MemoryTraceEventKind } from './trace-logger.js'
-import type {
-  AgentMemoryDiskSummary,
-  AgentMemoryView,
-  ApsisMemorySnapshot,
-  ArchiveExpiredItemsResult,
-  AtomicItemCategory,
-  AtomicMemoryItem,
-  DeleteSessionCascadeOptions,
-  DeleteSessionCascadePreview,
-  DeleteSessionCascadeResult,
-  DreamingStatusView,
-  ForgetItemResult,
-  GrowthProposalSummary,
-  HistoricalSessionPreviewItem,
-  HistoricalSessionsPreview,
-  LinearTurnReplacementResult,
-  ListMemoryFilesResult,
-  ListMemoryItemsOptions,
-  ListMemoryItemsResult,
-  ListSessionItemsOptions,
-  ListTombstonesOptions,
-  ListTombstonesResult,
-  MemoryBrowserItem,
-  MemoryClientActionRequest,
-  MemoryEmbeddingConfig,
-  MemoryEmbeddingRuntimeStatus,
-  MemoryFileEntry,
-  MemoryFileKind,
-  MemoryFileReadResult,
-  MemoryIndexStats,
-  MemoryOriginExcerpt,
-  MemorySearchHit,
-  MemorySearchResult,
-  MemoryTombstoneEntry,
-  PersonaVersionBackupSummary,
-  PreviewHistoricalSessionsOptions,
-  PurgeAgentMemoryResult,
-  RememberActionOptions,
-  RememberableCategory,
-  RememberItemOptions,
-  RememberItemResult,
-  SearchMemoryItemsOptions,
-  SelfModelSelectionRef,
-  SessionMemoryItemSource,
-  SessionMemoryItemSummary,
-  SessionMemoryMode,
-  SessionMemoryModeReason,
-  SessionOpeningMemoryOptions,
-  SessionOpeningMemorySnapshot,
-  SessionOpeningMemoryStatus,
-  UpdateMemoryItemOptions,
-  UpdateMemoryItemResult,
+import {
+  APSIS_SESSION_DELETED_EVENT,
+  type AgentMemoryDiskSummary,
+  type AgentMemoryView,
+  type ApsisMemorySnapshot,
+  type ApsisSessionDeletedDetail,
+  type ArchiveExpiredItemsResult,
+  type AtomicItemCategory,
+  type AtomicMemoryItem,
+  type DeleteSessionCascadeOptions,
+  type DeleteSessionCascadePreview,
+  type DeleteSessionCascadeResult,
+  type DreamingStatusView,
+  type ForgetItemResult,
+  type GrowthProposalSummary,
+  type HistoricalSessionPreviewItem,
+  type HistoricalSessionsPreview,
+  type LinearTurnReplacementResult,
+  type ListMemoryFilesResult,
+  type ListMemoryItemsOptions,
+  type ListMemoryItemsResult,
+  type ListSessionItemsOptions,
+  type ListTombstonesOptions,
+  type ListTombstonesResult,
+  type MemoryBrowserItem,
+  type MemoryClientActionRequest,
+  type MemoryEmbeddingConfig,
+  type MemoryEmbeddingRuntimeStatus,
+  type MemoryFileEntry,
+  type MemoryFileKind,
+  type MemoryFileReadResult,
+  type MemoryIndexStats,
+  type MemoryOriginExcerpt,
+  type MemorySearchHit,
+  type MemorySearchResult,
+  type MemoryTombstoneEntry,
+  type PersonaVersionBackupSummary,
+  type PreviewHistoricalSessionsOptions,
+  type PurgeAgentMemoryResult,
+  type RememberActionOptions,
+  type RememberableCategory,
+  type RememberItemOptions,
+  type RememberItemResult,
+  type SearchMemoryItemsOptions,
+  type SelfModelSelectionRef,
+  type SessionMemoryItemSource,
+  type SessionMemoryItemSummary,
+  type SessionMemoryMode,
+  type SessionMemoryModeReason,
+  type SessionOpeningMemoryOptions,
+  type SessionOpeningMemorySnapshot,
+  type SessionOpeningMemoryStatus,
+  type UpdateMemoryItemOptions,
+  type UpdateMemoryItemResult,
 } from './types.js'
 
 export * from './cas-fs.js'
@@ -616,11 +618,6 @@ export interface ApsisMemoryService {
     agentId?: string,
     options?: ImportIsomorphicOptions,
   ): Promise<ImportIsomorphicResult>
-  importExternalMarkdown(
-    externalSourceDir: string,
-    options?: { readonly agentId?: string; readonly batchId?: string },
-  ): Promise<ImportExternalMarkdownResult>
-  rollbackImportBatch(batchId: string, agentId?: string): Promise<RollbackImportBatchResult>
 
   reportError(where: string, err: unknown): ApsisLastError
   clearLastError(): void
@@ -639,6 +636,9 @@ export interface ApsisMemoryService {
 declare module '@deepseek-ai/cordis' {
   interface Context {
     apsisMemory: ApsisMemoryService
+  }
+  interface Events {
+    'apsis-session/deleted'(sessionId: SessionId, detail?: ApsisSessionDeletedDetail): void
   }
 }
 
@@ -877,6 +877,7 @@ interface AgentRuntimeState {
   handoffCache?: { sha256: string | null; doc: HandoffDocument }
   proposalsCache?: { sha256: string | null; pending: readonly GrowthProposalSummary[] }
   soloCache?: { sha256: string | null; summary: string | null }
+  plaintextStatsCache?: { key: string; stats: MemoryIndexStats }
 }
 
 interface HostSessionLifecycleRegistry {
@@ -958,6 +959,19 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const workerClients = new Map<string, MemoryIndexWorkerClient>()
+  const workerLastUsedAt = new Map<string, number>()
+  const MAX_ACTIVE_INDEX_WORKERS = Math.max(
+    1,
+    Math.floor((config as { readonly maxActiveWorkers?: number }).maxActiveWorkers ?? 3),
+  )
+  const WORKER_IDLE_EVICT_MS = Math.max(
+    1_000,
+    Math.floor((config as { readonly workerIdleEvictMs?: number }).workerIdleEvictMs ?? 5 * 60_000),
+  )
+  let sharedActiveIdsCache: {
+    readonly sha256: string | null
+    readonly activeIds: ReadonlySet<string>
+  } | null = null
   const purgingAgentIds = new Set<string>()
   const purgedAgentEpochs = new Map<string, number>()
   const hydratedAgentIds = new Set<string>()
@@ -1031,10 +1045,56 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   const sessionLastKnownSeqs = new Map<string, number>()
   const openDisabledTurnStartSeqs = new Map<string, number>()
+  /** Start `seq` of currently active open turns (`user/message` / `turn/start` without `turn/end`), keyed by normalized session ID. */
+  const activeOpenTurnStartSeqs = new Map<string, number>()
+  const governanceWriteScopeKey = (agentId: string): string =>
+    `apsis-memory:governance:${agentId}`
   const sessionAgentBindings = new Map<string, string>()
   const sessionStartedCache = new Set<string>()
   const sessionMutationGen = new Map<string, number>()
   const normalizeLineageSessionKey = (rawId: string): string => rawId.trim().replace(/^s_/, '')
+  const getOpenDisabledTurnStartSeq = (rawId: string): number | undefined => {
+    const trimmed = rawId.trim()
+    if (!trimmed) return undefined
+    const direct = openDisabledTurnStartSeqs.get(trimmed)
+    if (direct !== undefined) return direct
+    const clean = normalizeLineageSessionKey(trimmed)
+    return clean ? openDisabledTurnStartSeqs.get(clean) : undefined
+  }
+  const hasOpenDisabledTurn = (rawId: string): boolean =>
+    getOpenDisabledTurnStartSeq(rawId) !== undefined
+  const markOpenDisabledTurn = (rawId: string, startSeq: number): void => {
+    const clean = normalizeLineageSessionKey(rawId)
+    if (!clean) return
+    const normalizedSeq = Math.max(1, Math.floor(Number.isFinite(startSeq) ? startSeq : 1))
+    const prev = openDisabledTurnStartSeqs.get(clean)
+    openDisabledTurnStartSeqs.set(
+      clean,
+      prev !== undefined ? Math.min(prev, normalizedSeq) : normalizedSeq,
+    )
+  }
+  const clearOpenDisabledTurn = (rawId: string): void => {
+    const trimmed = rawId.trim()
+    if (trimmed) openDisabledTurnStartSeqs.delete(trimmed)
+    const clean = normalizeLineageSessionKey(rawId)
+    if (clean) openDisabledTurnStartSeqs.delete(clean)
+  }
+  const recordActiveOpenTurnStartSeq = (rawId: string, startSeq: number): void => {
+    const clean = normalizeLineageSessionKey(rawId)
+    if (!clean) return
+    const normalizedSeq = Math.max(1, Math.floor(Number.isFinite(startSeq) ? startSeq : 1))
+    const prev = activeOpenTurnStartSeqs.get(clean)
+    activeOpenTurnStartSeqs.set(
+      clean,
+      prev !== undefined ? Math.min(prev, normalizedSeq) : normalizedSeq,
+    )
+  }
+  const clearActiveOpenTurnStartSeq = (rawId: string): void => {
+    const trimmed = rawId.trim()
+    if (trimmed) activeOpenTurnStartSeqs.delete(trimmed)
+    const clean = normalizeLineageSessionKey(rawId)
+    if (clean) activeOpenTurnStartSeqs.delete(clean)
+  }
   const buildSessionIdCandidates = (rawId: string): readonly string[] => {
     const trimmed = rawId.trim()
     if (!trimmed) return []
@@ -1094,10 +1154,111 @@ export function apply(ctx: Context, config: Config = {}): void {
   let cachedGovernanceMeta: PersistedMemoryGovernanceMeta | undefined
   let activeLineageRebuildPromise: Promise<boolean> | null = null
 
+  /** Live foreground sessions currently mid-turn (`turn/start` seen without matching `turn/end`), keyed `sid -> agentId`. */
+  const activeOpenTurnSessions = new Map<string, string>()
+
+  /**
+   * Immediately scan and enroll ALL currently in-progress foreground turns into `openDisabledTurnStartSeqs`
+   * whenever memory switches to OFF (`M01`), so even toggling memory OFF and back ON within a single
+   * running turn conservatively excludes that entire turn from `HANDOFF.md`, compaction handoff, and Dreaming!
+   */
+  const markActiveOpenTurnsDisabled = (): void => {
+    const snapshotSessionEvents = (session: Session): readonly SessionEvent[] => {
+      try {
+        return typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+      } catch {
+        return []
+      }
+    }
+    const inspectOpenTurnStartSeq = (
+      session: Session,
+      forceOpen: boolean,
+    ): number | undefined => {
+      const events = snapshotSessionEvents(session)
+      let prevTurnEndSeq = 0
+      let sawOpenTurnMarker = false
+      let firstOpenEventSeq: number | undefined
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i]!
+        const evSeq = Number(ev.seq ?? 0)
+        if (ev.type === 'turn/end') {
+          prevTurnEndSeq = evSeq
+          break
+        }
+        if (ev.type === 'turn/start') {
+          sawOpenTurnMarker = true
+          if (evSeq > 0) firstOpenEventSeq = evSeq
+        } else if (ev.type === 'user/message' && ev.data && typeof ev.data === 'object') {
+          const srcKind = (ev.data as { source?: { kind?: string } }).source?.kind
+          if (srcKind === 'user' || srcKind === 'retry') {
+            sawOpenTurnMarker = true
+            if (evSeq > 0) firstOpenEventSeq = evSeq
+          }
+        }
+      }
+      if (!sawOpenTurnMarker && !forceOpen) return undefined
+      if (prevTurnEndSeq > 0) return prevTurnEndSeq + 1
+      return Math.max(1, firstOpenEventSeq ?? 1)
+    }
+
+    const handledCleanIds = new Set<string>()
+    const registerLiveSessionIfOpen = (session: Session | undefined, forceOpen: boolean): void => {
+      if (!session || session.header?.origin === 'subagent') return
+      const sid = String(session.id)
+      const clean = normalizeLineageSessionKey(sid)
+      if (!clean) return
+      const trackedStart = activeOpenTurnStartSeqs.get(clean)
+      const isOpen =
+        forceOpen ||
+        activeOpenTurnSessions.has(sid) ||
+        activeOpenTurnSessions.has(clean) ||
+        trackedStart !== undefined
+      const detectedStart = inspectOpenTurnStartSeq(session, isOpen)
+      if (detectedStart !== undefined) {
+        markOpenDisabledTurn(
+          clean,
+          trackedStart !== undefined ? Math.min(trackedStart, detectedStart) : detectedStart,
+        )
+        handledCleanIds.add(clean)
+      }
+    }
+
+    const agentsSvc = (
+      ctx as unknown as { get?(k: 'agents'): Context['agents'] | undefined }
+    ).get?.('agents')
+    if (agentsSvc && typeof agentsSvc.list === 'function') {
+      for (const liveAgent of agentsSvc.list()) {
+        if (!isForegroundAgent(liveAgent)) continue
+        registerLiveSessionIfOpen(liveAgent.session, liveAgent.status === 'running')
+      }
+    }
+
+    const sessionsSvc = (
+      ctx as unknown as { get?(k: 'sessions'): Context['sessions'] | undefined }
+    ).get?.('sessions')
+    if (sessionsSvc && typeof sessionsSvc.list === 'function') {
+      for (const liveSession of sessionsSvc.list()) {
+        registerLiveSessionIfOpen(liveSession, false)
+      }
+    }
+
+    for (const rawSid of activeOpenTurnSessions.keys()) {
+      const clean = normalizeLineageSessionKey(rawSid)
+      if (!clean || handledCleanIds.has(clean)) continue
+      markOpenDisabledTurn(clean, activeOpenTurnStartSeqs.get(clean) ?? 1)
+      handledCleanIds.add(clean)
+    }
+    for (const [clean, startSeq] of activeOpenTurnStartSeqs.entries()) {
+      if (handledCleanIds.has(clean)) continue
+      markOpenDisabledTurn(clean, startSeq)
+    }
+  }
+
   const syncEnabledGovernanceMeta = (): PersistedMemoryGovernanceMeta => {
     const enabledNow = isMemoryEnabled()
     const currentRead = readGovernanceMetaReadOnly(topology.memoryRootDir)
     if (currentRead.corrupt) {
+      if (!enabledNow) markActiveOpenTurnsDisabled()
       cachedGovernanceMeta = undefined
       return { lineageQuarantinedNeedsRebuild: true }
     }
@@ -1107,6 +1268,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       return currentRead.meta
     }
     lastObservedEnabledState = enabledNow
+    if (!enabledNow) {
+      markActiveOpenTurnsDisabled()
+    }
     cachedGovernanceMeta = recordMemoryEnabledStateInGovernanceMeta(
       topology.memoryRootDir,
       enabledNow,
@@ -1125,8 +1289,6 @@ export function apply(ctx: Context, config: Config = {}): void {
   const quietTagTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const idleDreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const continuationRoundsByAgent = new Map<string, number>()
-  /** Live foreground sessions currently mid-turn (`turn/start` seen without matching `turn/end`), keyed `sid -> agentId`. */
-  const activeOpenTurnSessions = new Map<string, string>()
   /** Monotonic generation of un-consolidated write-turn work waiting per agent (`P2-1` race guard). */
   let nextIdleDreamGen = 0
   const pendingIdleDreamGenByAgent = new Map<string, number>()
@@ -1351,6 +1513,67 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
   }
 
+  const evictIdleWorkers = (options?: {
+    readonly excludeAgentId?: string
+    readonly enforceCap?: boolean
+    readonly idleTtlMs?: number
+  }): void => {
+    const exclude = options?.excludeAgentId
+    const now = Date.now()
+
+    if (options?.idleTtlMs !== undefined) {
+      for (const [id, client] of [...workerClients.entries()]) {
+        if (id === exclude || !client.isIdle) continue
+        const lastUsed = workerLastUsedAt.get(id) ?? 0
+        if (now - lastUsed >= options.idleTtlMs) {
+          workerClients.delete(id)
+          workerLastUsedAt.delete(id)
+          workerEmbeddingSignatures.delete(id)
+          void client.dispose().catch(() => {})
+        }
+      }
+    }
+
+    if (options?.enforceCap && workerClients.size > MAX_ACTIVE_INDEX_WORKERS) {
+      const candidates = [...workerClients.entries()]
+        .filter(([id, client]) => id !== exclude && client.isIdle)
+        .sort((a, b) => (workerLastUsedAt.get(a[0]) ?? 0) - (workerLastUsedAt.get(b[0]) ?? 0))
+      let excess = workerClients.size - MAX_ACTIVE_INDEX_WORKERS
+      for (const [id, client] of candidates) {
+        if (excess <= 0) break
+        workerClients.delete(id)
+        workerLastUsedAt.delete(id)
+        workerEmbeddingSignatures.delete(id)
+        void client.dispose().catch(() => {})
+        excess -= 1
+      }
+    }
+  }
+
+  const workerIdleSweepTimer = setInterval(() => {
+    if (disposed) return
+    evictIdleWorkers({ idleTtlMs: WORKER_IDLE_EVICT_MS, enforceCap: true })
+  }, Math.min(60_000, Math.max(500, Math.floor(WORKER_IDLE_EVICT_MS / 2))))
+  workerIdleSweepTimer.unref?.()
+
+  const getActiveSharedFactIdsReadOnly = (): ReadonlySet<string> => {
+    const read = cas.peek(topology.sharedFactsFile)
+    if (sharedActiveIdsCache && sharedActiveIdsCache.sha256 === read.sha256) {
+      return sharedActiveIdsCache.activeIds
+    }
+    const activeIds = new Set<string>()
+    if (read.exists && read.content) {
+      const items = extractAtomicItems(parseAtomicDocument(read.content), {
+        includeInvalidated: false,
+      })
+      for (const item of items) {
+        activeIds.add(item.id)
+      }
+    }
+    sharedActiveIdsCache = { sha256: read.sha256, activeIds }
+    return activeIds
+  }
+
   const getWorkerForAgent = (rawAgentId?: string): MemoryIndexWorkerClient => {
     if (disposed) {
       throw conflictError('Memory service has been disposed; cannot open SQLite index worker.')
@@ -1395,14 +1618,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         },
       })
       workerClients.set(agentId, client)
+      workerLastUsedAt.set(agentId, Date.now())
       workerEmbeddingSignatures.set(agentId, embedSig)
-    } else if (workerEmbeddingSignatures.get(agentId) !== embedSig) {
-      workerEmbeddingSignatures.set(agentId, embedSig)
-      const gen = nextWorkerEmbeddingGeneration(agentId)
-      void client
-        .configureEmbedding(embedCfg)
-        .then(() => runGatedEmbeddingBackfill(agentId, client!, gen))
-        .catch(() => {})
+      evictIdleWorkers({ excludeAgentId: agentId, enforceCap: true })
+    } else {
+      workerLastUsedAt.set(agentId, Date.now())
+      if (workerEmbeddingSignatures.get(agentId) !== embedSig) {
+        workerEmbeddingSignatures.set(agentId, embedSig)
+        const gen = nextWorkerEmbeddingGeneration(agentId)
+        void client
+          .configureEmbedding(embedCfg)
+          .then(() => runGatedEmbeddingBackfill(agentId, client!, gen))
+          .catch(() => {})
+      }
     }
     return client
   }
@@ -1598,6 +1826,78 @@ export function apply(ctx: Context, config: Config = {}): void {
       .finally(() => {
         backgroundReconcileInFlight.delete(agentId)
       })
+  }
+
+  /**
+   * Broadcast a mutation of `shared/facts.md` across all affected agent partitions (`M04` / `M06`):
+   * 1. Synchronously marks all sibling partitions stale (`hydratedAgentIds.delete`) and clears
+   *    frozen prompt & active-shared caches so no concurrent search can trust stale SQLite rows;
+   * 2. Reconciles every warmed or on-disk-indexed sibling partition (keeping failed siblings
+   *    marked stale until a rebuild succeeds).
+   */
+  const broadcastSharedFactsMutation = async (
+    actorAgentId?: string,
+    opts?: { readonly forceFull?: boolean },
+  ): Promise<void> => {
+    sharedActiveIdsCache = null
+    frozenPromptCache.clear()
+    const affectedIds = new Set<string>([
+      ...getAllKnownAgentIds(),
+      ...workerClients.keys(),
+      ...hydratedAgentIds,
+    ])
+    for (const otherId of affectedIds) {
+      if (otherId === actorAgentId) continue
+      hydratedAgentIds.delete(otherId)
+    }
+    if (disposed) return
+    for (const otherId of affectedIds) {
+      if (otherId === actorAgentId || purgingAgentIds.has(otherId)) continue
+      if (
+        workerClients.has(otherId) ||
+        existsSync(topology.forAgent(otherId).sqliteIndexFile)
+      ) {
+        await reconcileAgentIndex(otherId, opts?.forceFull ?? false, false, true).catch(err => {
+          reportError(`memory:reconcile-shared-sibling:${otherId}`, err)
+        })
+      }
+    }
+  }
+
+  /**
+   * Pre-delivery validity guard (`M04`): verifies every recalled hit against `purgedItemIds`
+   * and live `shared/facts.md` active state right before delivering hits to the model. If any
+   * stale shared row is caught in SQLite, invalidates `hydratedAgentIds` and triggers reconcile.
+   */
+  const filterValidDeliveredHits = <
+    T extends { readonly itemId: string; readonly category: AtomicItemCategory },
+  >(
+    agentId: string,
+    hits: readonly T[],
+    allowShared: boolean,
+  ): T[] => {
+    let activeSharedIds: ReadonlySet<string> | null = null
+    let sawStaleShared = false
+    const filtered: T[] = []
+    for (const hit of hits) {
+      if (purgedItemIds.has(hit.itemId)) continue
+      if (hit.category === 'shared_facts') {
+        if (!allowShared) continue
+        if (activeSharedIds === null) {
+          activeSharedIds = getActiveSharedFactIdsReadOnly()
+        }
+        if (!activeSharedIds.has(hit.itemId)) {
+          sawStaleShared = true
+          continue
+        }
+      }
+      filtered.push(hit)
+    }
+    if (sawStaleShared) {
+      hydratedAgentIds.delete(agentId)
+      scheduleBackgroundIndexReconcile(agentId)
+    }
+    return filtered
   }
 
   /**
@@ -1897,10 +2197,19 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const target = topology.resolveFileTarget(ev.filePath)
       if (target.kind === 'shared') {
+        sharedActiveIdsCache = null
+        frozenPromptCache.clear()
         const agentIds = getAllKnownAgentIds()
+        for (const id of agentIds) {
+          hydratedAgentIds.delete(id)
+        }
         for (const id of agentIds) {
           if (disposed) return
           if (purgingAgentIds.has(id) || !existsSync(topology.forAgent(id).agentDir)) {
+            continue
+          }
+          if (!workerClients.has(id) && !existsSync(topology.forAgent(id).sqliteIndexFile)) {
+            bumpAgentRevision(id)
             continue
           }
           try {
@@ -1912,6 +2221,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             throw err
           }
         }
+        emitChange()
         if (!ev.deleted) {
           scheduleQuietMaintenanceWriteback(getDefaultAgentId())
         }
@@ -2428,48 +2738,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
     }
     watcher.start()
-    if (isMemoryEnabled()) {
-      void (async () => {
-        backgroundReconcileInFlight.add(bootAgentId)
-        try {
-          await reconcileAgentIndex(bootAgentId, false, false)
-          backgroundReconcileCooldownUntil.delete(bootAgentId)
-        } catch (err) {
-          backgroundReconcileCooldownUntil.set(bootAgentId, Date.now() + 30_000)
-          if (!disposed) {
-            reportError('memory:initial-reconcile', err)
-          }
-        } finally {
-          backgroundReconcileInFlight.delete(bootAgentId)
-        }
-        // Sequentially hydrate remaining known partners on boot so their index stats and
-        // vector coverage are immediately accurate without blocking foreground startup.
-        const otherAgents = getAllKnownAgentIds().filter(id => id !== bootAgentId)
-        for (const otherId of otherAgents) {
-          if (disposed || !isMemoryEnabled()) break
-          if (
-            purgingAgentIds.has(otherId) ||
-            !isKnownExistingAgentForBackfill(otherId) ||
-            hydratedAgentIds.has(otherId) ||
-            backgroundReconcileInFlight.has(otherId)
-          ) {
-            continue
-          }
-          backgroundReconcileInFlight.add(otherId)
-          try {
-            await reconcileAgentIndex(otherId, false, false, true)
-            backgroundReconcileCooldownUntil.delete(otherId)
-          } catch (err) {
-            backgroundReconcileCooldownUntil.set(otherId, Date.now() + 30_000)
-            if (!disposed && !purgingAgentIds.has(otherId)) {
-              reportError(`memory:initial-reconcile:${otherId}`, err)
-            }
-          } finally {
-            backgroundReconcileInFlight.delete(otherId)
-          }
-        }
-      })()
-    }
+    // Workers are lazily spawned on first use (`M05`) rather than eagerly spawning one thread
+    // per known agent partition on boot. Snapshot stats read plaintext files directly until
+    // a worker is hydrated for that agent.
   } catch (err) {
     reportError('memory:boot', err)
   }
@@ -4099,7 +4370,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       /^s_/,
       '',
     )
-    if (openDisabledTurnStartSeqs.has(sid)) return 'readonly'
+    if (hasOpenDisabledTurn(sid)) return 'readonly'
 
     const ledgerEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
     if (ledgerEntry?.disabledSeqRanges && ledgerEntry.disabledSeqRanges.length > 0) {
@@ -4693,7 +4964,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const cleanupDisposedSession = (sid: string, session?: Session, skipSeqFlush = false): void => {
     const pendingSeq = sessionLastKnownSeqs.get(sid)
     sessionLastKnownSeqs.delete(sid)
-    openDisabledTurnStartSeqs.delete(sid)
+    clearOpenDisabledTurn(sid)
+    clearActiveOpenTurnStartSeq(sid)
 
     const isGroupDisposed = groupSessionIds.has(sid) || (session ? isSharedGroupSession(session) : false)
 
@@ -4783,10 +5055,124 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   /**
+   * Shared disabled-window & `/btw` eligibility collector reused identically by BOTH deterministic
+   * turn handoff (`buildAllowedHandoffEntryForSession`) and compaction handoff (`compaction/summary`) (`M01`):
+   * combines lineage `disabledSeqRanges`, event-log `disabled-window` records, span-intersecting
+   * `disabledTimeIntervals`, and any active turn that saw memory switched OFF (`openDisabledTurnStartSeqs`).
+   */
+  const collectDisabledSeqRangesForSession = (
+    session: Session,
+    events: readonly SessionEvent[],
+  ): {
+    readonly isBtwSession: boolean
+    readonly disabledSeqRanges: readonly (readonly [number, number])[]
+  } => {
+    const sid = String(session.id)
+    const lineageEntry = lookupLedgerEntry(
+      loadSessionLineageLedger(topology.sessionLineageFile).sessions,
+      sid,
+    )
+    const logMeta = extractSessionLogGovernanceMeta(
+      events,
+      Number(session.inheritedEventCount ?? 0),
+    )
+    const govNow = syncEnabledGovernanceMeta()
+    const timeDisabledRanges = computeTimeWindowDisabledSeqRanges(
+      events,
+      govNow.disabledTimeIntervals,
+    )
+    let mergedDisabled = mergeDisabledRangeLists(
+      lineageEntry?.disabledSeqRanges,
+      mergeDisabledRangeLists(logMeta.disabledSeqRanges, timeDisabledRanges),
+    )
+    const openDisabledStart = getOpenDisabledTurnStartSeq(sid)
+    if (openDisabledStart !== undefined) {
+      mergedDisabled = mergeDisabledSeqRanges(mergedDisabled, [
+        openDisabledStart,
+        Number.MAX_SAFE_INTEGER,
+      ])
+    }
+    return {
+      isBtwSession: Boolean(logMeta.isBtwSession || lineageEntry?.isBtwSession),
+      disabledSeqRanges: mergedDisabled,
+    }
+  }
+
+  /**
+   * Build a deterministic handoff entry strictly from sequence-verified allowed closed turns
+   * (`M01` + `M02`), excluding:
+   * - sessions when memory is currently disabled;
+   * - `disabled-window` intervals (both event-stream records, ledger ranges, and time intervals);
+   * - currently open/unclosed turns (including any in-progress disabled turn);
+   * - sessions marked `pendingDelete`, shared group sessions, `/btw` branches, and non-`write` modes.
+   */
+  const buildAllowedHandoffEntryForSession = (
+    session: Session,
+    options?: { readonly minExclusiveSeq?: number },
+  ): ReturnType<typeof buildDeterministicSessionHandoff> => {
+    if (disposed || !isMemoryEnabled()) return null
+    if (isSubagentSession(session) || isSharedGroupSession(session)) return null
+    if (getSessionMode(session) !== 'write') return null
+
+    const sid = String(session.id)
+    const cleanSid = sid.replace(/^s_/, '')
+    if (hasPendingDeleteFlag(sid)) return null
+
+    const hasEventLog = typeof session.snapshotEvents === 'function'
+    if (hasEventLog) {
+      const events = readSessionEventsSafe(session)
+      const currentSeq = Number(session.seq ?? events.at(-1)?.seq ?? 0)
+      if (events.length === 0 || currentSeq <= 0) return null
+
+      const { isBtwSession, disabledSeqRanges: mergedDisabled } =
+        collectDisabledSeqRangesForSession(session, events)
+      if (isBtwSession) return null
+
+      const extracted = extractAuthenticIncrementalTurns({
+        events,
+        dreamedUpToSeq: 0,
+        currentSeq,
+        ...(mergedDisabled.length > 0 ? { disabledSeqRanges: mergedDisabled } : {}),
+      })
+      if (extracted.primaryTurns.length === 0) return null
+
+      const lastAllowedSeq = Math.max(...extracted.primaryTurns.map(t => t.endEventSeq))
+      if (options?.minExclusiveSeq !== undefined && lastAllowedSeq <= options.minExclusiveSeq) {
+        return null
+      }
+
+      return buildDeterministicSessionHandoffFromTurns({
+        sessionId: sid,
+        turns: extracted.primaryTurns,
+        lastEventSeq: lastAllowedSeq,
+      })
+    }
+
+    // Minimal unit-test stubs without `snapshotEvents`: still enforce open-turn/disabled/delete gates
+    if (
+      activeOpenTurnSessions.has(sid) ||
+      activeOpenTurnSessions.has(cleanSid) ||
+      hasOpenDisabledTurn(sid)
+    ) {
+      return null
+    }
+    const currentSeq = Number(session.seq ?? 0)
+    if (options?.minExclusiveSeq !== undefined && currentSeq <= options.minExclusiveSeq) {
+      return null
+    }
+    return buildDeterministicSessionHandoff({
+      sessionId: sid,
+      messages: session.deriveMessages(),
+      lastEventSeq: currentSeq,
+    })
+  }
+
+  /**
    * Lazy background handoff catch-up (moved OUT of `systemPrompt.section` `text()` per `P0-1`).
    */
   const catchUpStaleHandoffsSafe = (agentId: string, excludeSessionId: string): void => {
     try {
+      if (disposed || !isMemoryEnabled()) return
       const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
       if (!agentsSvc) return
 
@@ -4799,24 +5185,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       for (const liveAgent of agentsSvc.list()) {
         if (!isForegroundAgent(liveAgent)) continue
         const sid = String(liveAgent.session.id)
-        if (
-          sid === excludeSessionId ||
-          isSharedGroupSession(liveAgent.session) ||
-          getSessionMode(liveAgent.session) !== 'write'
-        ) {
-          continue
-        }
+        if (sid === excludeSessionId) continue
         const liveOwnership = resolveAgentOwnershipForSession(liveAgent.session)
         if (liveOwnership.conflict || liveOwnership.agentId !== agentId) continue
 
-        const currentSeq = Number(liveAgent.session.seq ?? 0)
         const recordedSeq = knownSeqBySession.get(sid) ?? 0
-        if (currentSeq <= recordedSeq) continue
-
-        const entry = buildDeterministicSessionHandoff({
-          sessionId: sid,
-          messages: liveAgent.session.deriveMessages(),
-          lastEventSeq: currentSeq,
+        const entry = buildAllowedHandoffEntryForSession(liveAgent.session, {
+          minExclusiveSeq: recordedSeq,
         })
         if (entry) {
           handoffDoc = upsertHandoffEntry(handoffDoc, entry, 5)
@@ -4824,7 +5199,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      if (mutated) {
+      if (mutated && isMemoryEnabled() && !disposed) {
         cas.write(
           paths.handoffFile,
           serializeHandoffDocument(handoffDoc),
@@ -4839,23 +5214,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
-  const syncSessionHandoff = (agent: Agent): void => {
+  const syncSessionHandoffForSession = (session: Session): void => {
     try {
-      if (!isMemoryEnabled() || !isForegroundAgent(agent)) return
-      if (isSharedGroupSession(agent.session) || getSessionMode(agent.session) !== 'write') return
+      if (disposed || !isMemoryEnabled()) return
+      if (isSubagentSession(session) || isSharedGroupSession(session)) return
+      if (getSessionMode(session) !== 'write') return
+      const sid = String(session.id)
+      if (hasPendingDeleteFlag(sid)) return
 
-      const sid = String(agent.session.id)
-      const ownership = resolveAgentOwnershipForSession(agent.session)
+      const ownership = resolveAgentOwnershipForSession(session)
       if (ownership.conflict) return
       const agentId = ownership.agentId || getDefaultAgentId()
-      const paths = topology.ensureAgentScaffold(agentId)
-      const entry = buildDeterministicSessionHandoff({
-        sessionId: sid,
-        messages: agent.session.deriveMessages(),
-        lastEventSeq: Number(agent.session.seq ?? 0),
-      })
+      const entry = buildAllowedHandoffEntryForSession(session)
       if (!entry) return
 
+      const paths = topology.ensureAgentScaffold(agentId)
       const cur = cas.read(paths.handoffFile)
       const nextDoc = upsertHandoffEntry(parseHandoffDocument(cur.content), entry, 5)
       cas.write(paths.handoffFile, serializeHandoffDocument(nextDoc), cur.exists ? cur.sha256 : null)
@@ -4865,6 +5238,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     } catch (err) {
       reportError('memory:handoff-sync', err)
     }
+  }
+
+  const syncSessionHandoff = (agent: Agent): void => {
+    if (!isForegroundAgent(agent)) return
+    syncSessionHandoffForSession(agent.session)
   }
 
   // 1. Mount Session-Frozen Core Memory + Handoff Snapshot onto `ctx.systemPrompt` (`interpolate: false`, pure read, fail-open!)
@@ -5125,7 +5503,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           sessionId: sid,
           action: 'pre_step',
           outcome: 'hydration_failed',
-          queryPreview: queryText,
+          queryLength: queryText.length,
           elapsedMs: Number((performance.now() - recallStartMs).toFixed(2)),
           details: { mode, turn: payload.turn, step: payload.step },
         })
@@ -5228,9 +5606,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const totalRecallElapsedMs = Number((performance.now() - recallStartMs).toFixed(2))
       const alreadyRecalledHitCount = outcome.diagnostics?.excludedAlreadyInSessionCount ?? 0
-      const freshHits = isSharePublicFactsEnabled()
-        ? outcome.hits
-        : outcome.hits.filter(h => h.category !== 'shared_facts')
+      const freshHits = filterValidDeliveredHits(agentId, outcome.hits, isSharePublicFactsEnabled())
 
       const recallOutcomeLabel = outcome.timedOut
         ? 'timeout'
@@ -5248,7 +5624,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         sessionId: sid,
         action: 'pre_step',
         outcome: recallOutcomeLabel,
-        queryPreview: queryText,
+        queryLength: queryText.length,
         elapsedMs: totalRecallElapsedMs,
         details: {
           mode,
@@ -5369,6 +5745,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (srcKind === 'user' || srcKind === 'retry') {
           markSessionStarted(sid)
           ensureSoloSessionModePersisted(session)
+          recordActiveOpenTurnStartSeq(sid, Math.max(1, Number(event.seq ?? 1)))
           // Debounce any imminent idle Dreaming timer while a new prompt is entering `turn/start`
           // without losing pending work if `turn/start` never fires (e.g. validation error / readonly turn).
           const msgOwnership = resolveAgentOwnershipForSession(session)
@@ -5377,8 +5754,8 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         }
         if (!memoryEnabled) {
-          if ((srcKind === 'user' || srcKind === 'retry') && !openDisabledTurnStartSeqs.has(sid)) {
-            openDisabledTurnStartSeqs.set(sid, Math.max(1, Number(event.seq ?? 1)))
+          if ((srcKind === 'user' || srcKind === 'retry') && !hasOpenDisabledTurn(sid)) {
+            markOpenDisabledTurn(sid, Math.max(1, Number(event.seq ?? 1)))
           }
           return
         }
@@ -5387,6 +5764,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (event.type === 'turn/start') {
         const turnOwnership = resolveAgentOwnershipForSession(session)
         sessionsTouchedSinceBoot.add(sid)
+        const evSeq = Math.max(1, Number(event.seq ?? 1))
+        recordActiveOpenTurnStartSeq(sid, evSeq)
         if (!turnOwnership.conflict) {
           activeOpenTurnSessions.set(sid, turnOwnership.agentId)
           cancelIdleDreamTimer(turnOwnership.agentId, false)
@@ -5394,9 +5773,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         markSessionStarted(sid)
         ensureSoloSessionModePersisted(session)
         if (!memoryEnabled) {
-          const evSeq = Math.max(1, Number(event.seq ?? 1))
-          const prevOpen = openDisabledTurnStartSeqs.get(sid)
-          openDisabledTurnStartSeqs.set(sid, prevOpen !== undefined ? Math.min(prevOpen, evSeq) : evSeq)
+          markOpenDisabledTurn(sid, evSeq)
         }
         return
       }
@@ -5407,9 +5784,10 @@ export function apply(ctx: Context, config: Config = {}): void {
           activeOpenTurnSessions.get(sid) ??
           (endOwnership.conflict ? undefined : endOwnership.agentId)
         activeOpenTurnSessions.delete(sid)
+        clearActiveOpenTurnStartSeq(sid)
         const seqNum = Number(event.seq ?? session.seq ?? 0)
-        const openDisabledStart = openDisabledTurnStartSeqs.get(sid)
-        openDisabledTurnStartSeqs.delete(sid)
+        const openDisabledStart = getOpenDisabledTurnStartSeq(sid)
+        clearOpenDisabledTurn(sid)
         const govNow = syncEnabledGovernanceMeta()
         const evs = seqNum > 0 ? readSessionEventsSafe(session) : []
         const timeDisabledForTurn =
@@ -5418,8 +5796,9 @@ export function apply(ctx: Context, config: Config = {}): void {
             ([lo, hi]) => seqNum >= lo && seqNum <= hi,
           )
 
-        // Approved Rule (`R2-P1-02`, `R3-P1-01` & `R3-P3-05`): if memory is OFF OR the turn started while memory was OFF,
-        // append a metadata-only `disabled-window` seal to the session event log (zero chat text!) and NEVER consolidate it!
+        // Approved Rule (`R2-P1-02`, `R3-P1-01`, `R3-P3-05` & `M01`): if memory is OFF, OR this turn
+        // overlapped ANY disabled time window (even toggling OFF then back ON mid-turn), append a
+        // metadata-only `disabled-window` seal to the session event log and NEVER consolidate or handoff it!
         if (!memoryEnabled || openDisabledStart !== undefined || timeDisabledForTurn) {
           if (seqNum > 0) {
             let prevTurnEndSeq = 0
@@ -5430,18 +5809,26 @@ export function apply(ctx: Context, config: Config = {}): void {
                 break
               }
             }
-            const spanStart = Math.max(
-              1,
-              openDisabledStart !== undefined
-                ? Math.min(openDisabledStart, prevTurnEndSeq + 1)
-                : prevTurnEndSeq + 1,
-            )
+            const spanStart =
+              evs.length > 0
+                ? Math.max(1, prevTurnEndSeq + 1)
+                : Math.max(1, openDisabledStart ?? 1)
             tryAppendPluginRecord(session, 'plugin:apsis-memory/disabled-window', {
               startSeq: spanStart,
               endSeq: seqNum,
             })
-            const existingEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
-            if (existingEntry) {
+            const existingEntry = lookupLedgerEntry(
+              loadSessionLineageLedger(topology.sessionLineageFile).sessions,
+              sid,
+            )
+            const isManagedLineageEntry = Boolean(
+              existingEntry &&
+                (existingEntry.origin !== undefined ||
+                  existingEntry.agentId !== undefined ||
+                  existingEntry.lastKnownSeq !== undefined ||
+                  (existingEntry.disabledSeqRanges && existingEntry.disabledSeqRanges.length > 0)),
+            )
+            if (isManagedLineageEntry && existingEntry) {
               const mergedDisabled = mergeDisabledSeqRanges(existingEntry.disabledSeqRanges, [
                 spanStart,
                 seqNum,
@@ -5464,6 +5851,30 @@ export function apply(ctx: Context, config: Config = {}): void {
           // Record in-memory first and coalesce disk flush into `agent/turn-stopping` / `session/disposed` (`R2-P2-03`)!
           sessionLastKnownSeqs.set(sid, seqNum)
           nonActionableColdSkipCache.delete(sid)
+          // Sync handoff ONLY after `turn/end` cleanly seals the turn (`M01`), never on unclosed turns.
+          const turnOwnership = resolveAgentOwnershipForSession(session)
+          if (!turnOwnership.conflict) {
+            const turnAgentId = turnOwnership.agentId || getDefaultAgentId()
+            const coreInfra = getCoreInfra()
+            if (coreInfra) {
+              const handle = coreInfra.enqueueTask({
+                kind: 'memory:handoff',
+                label: `Refresh HANDOFF.md for session ${sid.slice(0, 8)}`,
+                scopeKey: governanceWriteScopeKey(turnAgentId),
+                priority: 'high',
+                visibility: 'internal',
+                preemptible: false,
+                async run(taskCtx) {
+                  taskCtx.commit(() => {
+                    syncSessionHandoffForSession(session)
+                  })
+                },
+              })
+              attachTaskErrorReporter('memory:handoff', handle.result)
+            } else {
+              syncSessionHandoffForSession(session)
+            }
+          }
         }
         if (closedTurnAgentId) maybeReschedulePendingIdleDream(closedTurnAgentId)
         return
@@ -5544,6 +5955,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       if (getSessionMode(session) !== 'write') return
+      if (hasPendingDeleteFlag(sid)) return
 
       if (event.type !== 'compaction/summary') return
 
@@ -5554,15 +5966,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       if (!data.summary || data.summary.length === 0) return
 
-      // `R3-P1-02`: Never write a compaction summary into `HANDOFF.md` if its shadowed span overlaps a disabled window!
+      // `R3-P1-02` & `M01`: Reuse the EXACT same disabled-window & `/btw` filter as turn handoff!
+      // Never write a compaction summary into `HANDOFF.md` if its shadowed span overlaps any
+      // disabled window, disabled time interval, or in-progress disabled turn!
       const liveEventsForComp = readSessionEventsSafe(session)
-      const compLogMeta = extractSessionLogGovernanceMeta(liveEventsForComp)
-      const compLedgerDisabled =
-        loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]?.disabledSeqRanges
-      const compDisabledRanges = mergeDisabledRangeLists(
-        compLedgerDisabled,
-        compLogMeta.disabledSeqRanges,
-      )
+      const { isBtwSession: compIsBtw, disabledSeqRanges: compDisabledRanges } =
+        collectDisabledSeqRangesForSession(session, liveEventsForComp)
+      if (compIsBtw) return
       if (
         doesCompactionOverlapDisabledRanges({
           eventSeq: Number(event.seq ?? 0),
@@ -6758,18 +7168,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             })
           }
           if (res.sharedFactsMutated) {
-            const siblingIds = new Set([...getAllKnownAgentIds(), ...workerClients.keys()])
-            for (const otherId of siblingIds) {
-              if (otherId === agentId) continue
-              if (
-                workerClients.has(otherId) ||
-                existsSync(topology.forAgent(otherId).sqliteIndexFile)
-              ) {
-                await reconcileAgentIndex(otherId, false, false, true).catch(err => {
-                  reportError(`memory:reconcile-shared-sibling:${otherId}`, err)
-                })
-              }
-            }
+            await broadcastSharedFactsMutation(agentId)
           }
         }
         if (res.processedSessions > 0 || (res.archivedExpiredCount ?? 0) > 0) {
@@ -7588,6 +7987,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!isMemoryEnabled() || !isForegroundAgent(agent)) return
       if (
         hasPendingDeleteFlag(sid) ||
+        hasOpenDisabledTurn(sid) ||
         isSharedGroupSession(agent.session) ||
         getSessionMode(agent.session) !== 'write'
       ) {
@@ -7618,7 +8018,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const handle = coreInfra.enqueueTask({
           kind: 'memory:handoff',
           label: `Refresh HANDOFF.md for session ${sid.slice(0, 8)}`,
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -7675,7 +8075,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    const clean = text.trim()
+    const rawClean = text.trim()
+    if (!rawClean) throw badRequestError('Note text cannot be empty.')
+    // Always run credential sanitization BEFORE writing to `inbox/quick_notes.md` and `facts_and_prefs.md` (`M02`).
+    const clean = sanitizeSecrets(rawClean).sanitizedText.replace(/\r?\n/g, ' ').trim()
     if (!clean) throw badRequestError('Note text cannot be empty.')
     const agentId = assertSafeAgentSlug(rawAgentId ?? sessionCtx?.agentId ?? getDefaultAgentId())
     if (rawSid && sessionCtx && sessionCtx.agentId && agentId !== sessionCtx.agentId) {
@@ -7732,7 +8135,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const curNotes = cas.read(paths.quickNotesFile)
       cas.write(
         paths.quickNotesFile,
-        `${curNotes.content.trimEnd()}\n- [${today}] ${clean}\n`,
+        `${curNotes.content.trimEnd()}\n- [${today}] ${clean} <!-- id:${itemId} -->\n`,
         curNotes.exists ? curNotes.sha256 : null,
       )
 
@@ -7759,7 +8162,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? await coreInfra.enqueueTask({
           kind: 'memory:quick-note',
           label: `Persist quick note for ${agentId}`,
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -7811,7 +8214,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const rawSid = opts.sessionId?.trim() || undefined
     const cleanSid = rawSid ? normalizeLineageSessionKey(rawSid) : undefined
-    if (cleanSid && openDisabledTurnStartSeqs.has(cleanSid)) {
+    if (cleanSid && hasOpenDisabledTurn(rawSid ?? cleanSid)) {
       return { saved: false, blockedByMode: 'disabled' }
     }
 
@@ -7905,7 +8308,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       // Revalidate session mode, group status, disabled turn, subagent, ownership & sharing INSIDE the
       // synchronous commit barrier before any persistent mutation or shared lookup (`R4-P1-04`, `UX4-P1-02`)!
       if (rawSid && cleanSid && sessionCtx) {
-        if (openDisabledTurnStartSeqs.has(cleanSid)) {
+        if (hasOpenDisabledTurn(rawSid)) {
           return { saved: false, blockedByMode: 'disabled', didMutateDisk: false }
         }
         const liveSessionNow = lookupLiveSession(rawSid)
@@ -8224,7 +8627,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const handle = coreInfra.enqueueTask({
         kind: 'memory:remember',
         label: `Persist active memory item for ${agentId}`,
-        scopeKey: `agent:${agentId}`,
+        scopeKey: governanceWriteScopeKey(agentId),
         priority: 'high',
         visibility: 'internal',
         preemptible: false,
@@ -8260,10 +8663,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           ? 'deduplicated'
           : 'saved'
         : (publicRes.blockedByMode ?? publicRes.rejectedReason ?? 'rejected'),
-      // Never log raw candidate text when rejected/blocked (especially `blocked_by_tombstone`, `S-P3-03`)!
-      ...(publicRes.saved ? { queryPreview: cleanText } : {}),
+      // Never persist raw memory body plaintext in diagnostic governance traces (`M08` / `D2-02`):
+      // record only item ID, text length, source anchor, category, and outcome.
       details: {
         category: publicRes.category ?? opts.category ?? 'facts_and_prefs',
+        source: publicRes.src ?? srcAnchor,
+        textLength: cleanText.length,
         ...(publicRes.itemId ? { itemId: publicRes.itemId } : {}),
         ...(publicRes.supersededItemId ? { supersededItemId: publicRes.supersededItemId } : {}),
         ...(publicRes.redactedSecrets ? { redactedSecrets: publicRes.redactedSecrets } : {}),
@@ -8292,7 +8697,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     for (const rawLine of markdown.replace(/^\uFEFF/, '').split(/\r?\n/)) {
       const trimmed = rawLine.trim()
       if (!trimmed.startsWith('- ')) continue
-      const body = trimmed.slice(2).replace(/^\[[^\]]+\]\s*/u, '').trim()
+      const body = trimmed
+        .slice(2)
+        .replace(/^\[[^\]]+\]\s*/u, '')
+        .replace(/\s*<!--\s*id:[^\s>]+\s*-->$/u, '')
+        .trim()
       if (body) set.add(body)
     }
     return set
@@ -9091,8 +9500,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         opts.agentId ?? sessionAgentBindings.get(cleanSid) ?? getDefaultAgentId(),
       )
       const coreInfra = getCoreInfra()
-      // Bump generation immediately so any in-flight Dreaming reading pre-replacement turns aborts at commit!
-      coreInfra?.bumpGeneration(`agent:${agentId}`)
+      // Bump ONLY this agent's background Dreaming generation (`agent:${agentId}`); NEVER bump
+      // other agents or governance-write scopes (`apsis-memory:governance:*`) so interleaved user
+      // governance operations across partners never fail with `StaleGenerationError` (`M04`/`M06`)!
+      if (coreInfra) {
+        coreInfra.bumpGeneration(`agent:${agentId}`)
+      }
 
       const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
       const sharePublicFacts = isSharePublicFactsEnabled()
@@ -9116,7 +9529,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const handle = coreInfra.enqueueTask({
           kind: 'memory:turn-replacement',
           label: `Invalidate replaced turns for ${cleanSid.slice(0, 8)}`,
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -9135,6 +9548,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       redactPurgedRecallsAcrossLiveSessions()
       frozenPromptCache.clear()
       await reconcileAgentIndex(agentId, true, false)
+      // Broadcast shared-fact invalidation/pruning across ALL warmed sibling agents (`M04`)
+      // so other roles' SQLite indexes are marked stale and rebuilt immediately!
+      if (res.sharedFactsMutated) {
+        await broadcastSharedFactsMutation(agentId)
+      }
       return res
     }
 
@@ -9259,9 +9677,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         get(k: 'sessionPersistence'):
           | {
               list(): Promise<readonly { header: Session['header'] }[]>
-              stat(
+              stat?(
                 id: SessionId,
               ): Promise<{ location?: { kind: string; path: string } } | undefined>
+              delete?(id: SessionId): Promise<void>
               open?(
                 id: SessionId,
                 access: 'read' | 'write',
@@ -9891,26 +10310,27 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const coreInfra = getCoreInfra()
 
+      // Unified authoritative persistence deletability pre-check BEFORE mutating generations,
+      // `pendingDelete`, live session handles, or plain-text memory (`Y02`/`Y03`)!
+      await assertHostSessionsPersistenceDeletableAsync({
+        sessionIds: hostCascadedSessionIds,
+        ...(persistenceSvc ? { persistenceSvc } : {}),
+      })
+
       // P1-04: Inherit persisted `preserveMemory` intent on retry so interrupted retain-memory deletions
       // can NEVER silently downgrade into destructive memory cascade when retried from generic UI.
       const preserveMemory =
         opts?.preserveMemory === true || existingPending?.preserveMemory === true
 
-      // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any further work so in-flight Dreaming
-      // tasks that may have read this session are guaranteed to throw `StaleGenerationError` at `commit()`!
+      // STEP 1A (`Spec §5.4.2` & `M04`/`M06`): Bump ONLY the affected agents' background Dreaming
+      // generations (`agent:${id}`); governance writes run on `apsis-memory:governance:*` and
+      // unrelated partners are never generation-bumped!
       let generationAfterBump: number | null = null
-      const allKnownBeforeDelete = new Set<string>([
-        ...affectedAgentIds,
-        ...getAllKnownAgentIds(),
-      ])
-      for (const entry of Object.values(lineageLedger.sessions)) {
-        if (entry.agentId) allKnownBeforeDelete.add(entry.agentId)
-      }
       if (coreInfra) {
         generationAfterBump = coreInfra.bumpGeneration(`agent:${resolvedPrimaryAgentId}`)
-        for (const otherId of allKnownBeforeDelete) {
-          if (otherId !== resolvedPrimaryAgentId) {
-            coreInfra.bumpGeneration(`agent:${otherId}`)
+        for (const targetAgent of affectedAgentIds) {
+          if (targetAgent !== resolvedPrimaryAgentId) {
+            coreInfra.bumpGeneration(`agent:${targetAgent}`)
           }
         }
       }
@@ -9961,6 +10381,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       // STEP 3 (`CR-P1-3`): Run idempotent plain-text memory cascade FIRST (unless `preserveMemory` is active)!
       const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
       const sharePublicFacts = isSharePublicFactsEnabled()
+      let anySharedFactsMutated = false
 
       let primaryCascadeRes: ReturnType<typeof executeSessionMemoryCascadeSync> | null = preserveMemory
         ? {
@@ -9970,6 +10391,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             deletedItemIds: [],
             prunedMultiSourceItemIds: [],
             refreshedDerivedPages: [],
+            sharedFactsMutated: false,
           }
         : null
       if (!preserveMemory) {
@@ -9988,7 +10410,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             ? await coreInfra.enqueueTask({
                 kind: 'memory:delete-session',
                 label: `Delete session memory cascade for ${cleanSid.slice(0, 8)} (${targetAgent})`,
-                scopeKey: `agent:${targetAgent}`,
+                scopeKey: governanceWriteScopeKey(targetAgent),
                 priority: 'high',
                 visibility: 'internal',
                 preemptible: false,
@@ -9998,6 +10420,9 @@ export function apply(ctx: Context, config: Config = {}): void {
               }).result
             : runCascadeCommit()
 
+          if (resForAgent.sharedFactsMutated) {
+            anySharedFactsMutated = true
+          }
           for (const delId of resForAgent.deletedItemIds) {
             purgedItemIds.add(delId)
           }
@@ -10068,11 +10493,22 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      // W-01: Broadcast `api-session/removed` for every purged session after disk cleanup
-      // (`handleSessionRemoved` is idempotent) so all connected DSH clients drop deleted rows immediately.
+      // Y03 + W-01: ONLY AFTER plaintext cascade AND durable disk cleanup succeed, emit the
+      // authoritative permanent-deletion event (`apsis-session/deleted`) for durable indexes
+      // (`btw`, `triggers`) alongside `api-session/removed` for connected DSH UI clients.
       const hostEmit = (ctx as unknown as { emit?: (event: string, ...args: unknown[]) => void }).emit
       if (typeof hostEmit === 'function') {
+        const deletedDetail: ApsisSessionDeletedDetail = {
+          primarySessionId: cleanSid,
+          cascadedSessionIds,
+          source: 'memory-cascade',
+        }
         for (const hostSid of hostCascadedSessionIds) {
+          try {
+            hostEmit.call(ctx, APSIS_SESSION_DELETED_EVENT, hostSid as SessionId, deletedDetail)
+          } catch {
+            // Ignore event emission errors in minimal test harnesses
+          }
           try {
             hostEmit.call(ctx, 'api-session/removed', hostSid as SessionId)
           } catch {
@@ -10113,12 +10549,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
 
       if (!preserveMemory) {
-        const toReconcile = new Set<string>([
-          ...affectedAgentIds,
-          ...(sharePublicFacts ? getAllKnownAgentIds() : []),
-        ])
-        for (const idToRec of toReconcile) {
+        for (const idToRec of affectedAgentIds) {
           await reconcileAgentIndex(idToRec, true, false)
+        }
+        // Broadcast shared-fact deletion/pruning to ALL other affected agents even when the
+        // `sharePublicFacts` read switch is currently OFF (`M06`), so re-enabling sharing never
+        // resurrects stale SQLite rows.
+        if (anySharedFactsMutated) {
+          await broadcastSharedFactsMutation(undefined, { forceFull: true })
         }
       }
       emitChange()
@@ -10187,16 +10625,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       true,
     )
     const coreInfra = getCoreInfra()
-    // Fence any concurrent Dreaming run across primary & shared Agents so stale extractions cannot commit (`C-P1-03`)
+    // Fence ONLY this agent's background Dreaming (`agent:${agentId}`); cross-partner Dreaming
+    // re-reads fresh shared tombstones at commit and sibling governance writes are never cancelled (`M04`/`M06`)!
     if (coreInfra) {
       coreInfra.bumpGeneration(`agent:${agentId}`)
-      if (sharePublicFacts || opts?.scope === 'shared') {
-        for (const otherId of getAllKnownAgentIds()) {
-          if (otherId !== agentId) {
-            coreInfra.bumpGeneration(`agent:${otherId}`)
-          }
-        }
-      }
     }
 
     const todayDate = computeJournalDate(
@@ -10211,7 +10643,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       // Re-validate session write permission, master switch & agent binding INSIDE the
       // synchronous commit barrier so queued requests cannot mutate after mode flips (`P1-04`).
       if (rawSessionId && cleanSid && sessionCtx) {
-        if (!isMemoryEnabled() || openDisabledTurnStartSeqs.has(cleanSid)) {
+        if (!isMemoryEnabled() || hasOpenDisabledTurn(rawSessionId)) {
           throw conflictError('Memory system is currently disabled; cannot forget memory from a session.')
         }
         const liveSessionNow = lookupLiveSession(rawSessionId)
@@ -10270,7 +10702,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? await coreInfra.enqueueTask({
           kind: 'memory:forget-item',
           label: `Forget memory item ${itemId}`,
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -10285,13 +10717,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       redactPurgedRecallsAcrossLiveSessions()
       frozenPromptCache.clear()
       await reconcileAgentIndex(agentId, true, false)
-      // When forgetting a shared fact (`shared/facts.md`), immediately refresh all other Agents' indexes too (`C-P1-03`)!
+      // When forgetting a shared fact (`shared/facts.md`), immediately invalidate & refresh all other Agents' indexes too (`C-P1-03`, `M04`)!
       if (res.removedFromRelPath === 'shared/facts.md') {
-        for (const otherId of getAllKnownAgentIds()) {
-          if (otherId !== agentId) {
-            await reconcileAgentIndex(otherId, true, false)
-          }
-        }
+        await broadcastSharedFactsMutation(agentId, { forceFull: true })
       }
       traceLogger.scrubItems([res.itemId])
       traceLogger.record({
@@ -10708,6 +11136,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         topology.externalIndexRootContainmentSpec,
       )
 
+      // Scrub all historical trace records for this purged agent across active & rotated logs
+      // BEFORE writing the metadata-only purge audit entry (`D2-02` / `M08`).
+      traceLogger.scrubAgent(agentId)
       traceLogger.record({
         kind: 'governance',
         agentId,
@@ -10735,7 +11166,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       agentStates.delete(agentId)
       hydratedAgentIds.delete(agentId)
       inFlightInitialHydrate.delete(agentId)
-      dailyArchivedAgents.delete(agentId)
+      workerLastUsedAt.delete(agentId)
+      const archivePrefix = `${agentId}:`
+      for (const archiveKey of [...dailyArchivedAgents]) {
+        if (archiveKey === agentId || archiveKey.startsWith(archivePrefix)) {
+          dailyArchivedAgents.delete(archiveKey)
+        }
+      }
       backgroundReconcileInFlight.delete(agentId)
       backgroundReconcileCooldownUntil.delete(agentId)
       frozenPromptCache.clear()
@@ -10854,7 +11291,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? await coreInfra.enqueueTask({
           kind: 'memory:review-growth-proposal',
           label: `Review growth proposal ${proposalId}`,
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -10905,7 +11342,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? await coreInfra.enqueueTask({
           kind: 'memory:rollback-persona-version',
           label: `Rollback persona version ${versionId}`,
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -10939,18 +11376,38 @@ export function apply(ctx: Context, config: Config = {}): void {
   const cmdText = (enText: string, zhText: string): string =>
     resolveHostIsZh() ? zhText : enText
 
-  // 6. Register `/memory` Slash Command with strict `readonly` / `incognito`, self-delete guard (`CR-P2-09`), & i18n (`CR-P2-15`)
+  // 6. Register `/memory` Slash Command with strict `readonly` / `incognito`, self-delete guard (`CR-P2-09`), & i18n (`CR-P2-15`, `D2-10`, `D2-11`/`M09`)
+  const MEMORY_SLASH_SUBCOMMANDS = [
+    { name: 'status', syntax: 'status' },
+    { name: 'search', syntax: 'search <q>' },
+    { name: 'note', syntax: 'note <text>' },
+    { name: 'forget', syntax: 'forget <itemId> [reason]' },
+    { name: 'delete-session', syntax: 'delete-session <sid>' },
+    { name: 'proposals', syntax: 'proposals' },
+    { name: 'proposal-accept', syntax: 'proposal-accept <id> [targetRelPath]' },
+    { name: 'proposal-reject', syntax: 'proposal-reject <id>' },
+    { name: 'handoff', syntax: 'handoff' },
+    { name: 'dream', syntax: 'dream' },
+    { name: 'history-preview', syntax: 'history-preview' },
+    { name: 'history-import', syntax: 'history-import [max]' },
+    { name: 'mode', syntax: 'mode <write|readonly|incognito>' },
+    { name: 'rebuild', syntax: 'rebuild' },
+  ] as const
+  const MEMORY_SLASH_NAMES_LIST = MEMORY_SLASH_SUBCOMMANDS.map(s => s.name).join('|')
+  const MEMORY_SLASH_HINT = `[${MEMORY_SLASH_SUBCOMMANDS.map(s => s.syntax).join(' | ')}]`
+  const MEMORY_SLASH_HELP_SYNTAX = MEMORY_SLASH_SUBCOMMANDS.map(s => s.syntax).join(', ')
+
   ctx.inject(['commands'], child => {
     child.effect(() =>
       child.commands.register({
         definitionId: '@apsis-ai/memory:memory' as NonNullable<CommandDefinition['definitionId']>,
         name: 'memory',
         description: cmdText(
-          'Inspect, search, note, forget, govern, or select blank-session memory mode (/memory status|search|note|forget|delete-session|proposals|handoff|dream|history-preview|history-import|mode|rebuild)',
-          '查看、检索、速记、遗忘、治理长期记忆，或在开聊前切换会话记忆模式 (/memory status|search|note|forget|delete-session|proposals|handoff|dream|history-preview|history-import|mode|rebuild)',
+          `Inspect, search, note, forget, govern, or select blank-session memory mode (/memory ${MEMORY_SLASH_NAMES_LIST})`,
+          `查看、检索、速记、遗忘、治理长期记忆，或在开聊前切换会话记忆模式 (/memory ${MEMORY_SLASH_NAMES_LIST})`,
         ),
         input: {
-          hint: '[status | search <q> | note <text> | forget <itemId> [reason] | delete-session <sid> | proposals | handoff | dream | history-preview | history-import [max] | mode <write|readonly|incognito> | rebuild]',
+          hint: MEMORY_SLASH_HINT,
         },
         async handler({ agent, rawInput }) {
           const trimmed = rawInput.trim()
@@ -10981,7 +11438,12 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             const stats = await reconcileAgentIndex(agentId, false, false, true)
             const conflictHint =
-              conflictFiles.length > 0 ? `\nConflicts isolated: ${conflictFiles.join(', ')}` : ''
+              conflictFiles.length > 0
+                ? cmdText(
+                    `\nConflicts isolated: ${conflictFiles.join(', ')}`,
+                    `\n已隔离冲突副本: ${conflictFiles.join(', ')}`,
+                  )
+                : ''
             return {
               kind: 'success',
               text: cmdText(
@@ -10994,7 +11456,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           if (trimmed.startsWith('mode ')) {
             const nextMode = trimmed.slice(5).trim() as SessionMemoryMode
             if (nextMode !== 'write' && nextMode !== 'readonly' && nextMode !== 'incognito') {
-              return { kind: 'error', text: 'Usage: /memory mode <write|readonly|incognito>' }
+              return {
+                kind: 'error',
+                text: cmdText(
+                  'Usage: /memory mode <write|readonly|incognito>',
+                  '用法: /memory mode <write|readonly|incognito>',
+                ),
+              }
             }
             try {
               setSessionMode(agent.session, nextMode)
@@ -11071,20 +11539,59 @@ export function apply(ctx: Context, config: Config = {}): void {
             const dreamRes = await runDreaming({ agentId })
             return {
               kind: 'success',
-              text: `[Dreaming · ${agentId}] Processed ${String(dreamRes.processedSessions)} session(s): +${String(dreamRes.addedCount)} items, ${String(dreamRes.supersededCount)} superseded, ${String(dreamRes.proofIncrementedCount)} proof updates (${String(dreamRes.promotedCount)} promoted), ${String(dreamRes.journalAppendedCount)} journal blocks.`,
+              text: cmdText(
+                `[Dreaming · ${agentId}] Processed ${String(dreamRes.processedSessions)} session(s): +${String(dreamRes.addedCount)} items, ${String(dreamRes.supersededCount)} superseded, ${String(dreamRes.proofIncrementedCount)} proof updates (${String(dreamRes.promotedCount)} promoted), ${String(dreamRes.journalAppendedCount)} journal blocks.`,
+                `[记忆整理 · ${agentId}] 已处理 ${String(dreamRes.processedSessions)} 个会话：新增 ${String(dreamRes.addedCount)} 条，替代 ${String(dreamRes.supersededCount)} 条，印证更新 ${String(dreamRes.proofIncrementedCount)} 条（升格 ${String(dreamRes.promotedCount)} 条），追加手记 ${String(dreamRes.journalAppendedCount)} 段。`,
+              ),
             }
           }
 
           if (trimmed.startsWith('search ')) {
             const q = trimmed.slice(7).trim()
+            if (!q) {
+              return {
+                kind: 'error',
+                text: cmdText('Usage: /memory search <query>', '用法: /memory search <关键词>'),
+              }
+            }
+            // Cold-start index hydration before searching (`D2-10`): ensure fresh SQLite FTS rows
+            // exist on first search after boot and fail closed if hydration fails.
+            const searchTimeoutMs = Math.max(
+              2_500,
+              readVolatile(liveCfg().recallTimeoutMs ?? config.recallTimeoutMs, 800),
+            )
+            const deadlineMs = performance.now() + searchTimeoutMs
+            const hydrateStatus = await ensureInitialAgentIndexHydrated(agentId, deadlineMs)
+            if (hydrateStatus === 'failed') {
+              return {
+                kind: 'error',
+                text: cmdText(
+                  `Memory index hydration failed for "${agentId}"; try "/memory rebuild".`,
+                  `角色 "${agentId}" 的记忆索引预热失败，请先执行 "/memory rebuild" 重建索引。`,
+                ),
+              }
+            }
+            const remainingMs = Math.floor(deadlineMs - performance.now())
+            if (hydrateStatus === 'timed_out' || remainingMs <= 1) {
+              return {
+                kind: 'error',
+                text: cmdText(
+                  `Memory search timed out while hydrating index for "${agentId}".`,
+                  `预热 "${agentId}" 记忆索引超时，请稍后重试。`,
+                ),
+              }
+            }
+            const includeSharedNow = isSharePublicFactsEnabled()
             const res = await getWorkerForAgent(agentId).searchHybrid({
               query: q,
-              includeShared: readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true),
+              includeShared: includeSharedNow,
               limit: 5,
               knownVocatives: getKnownVocativeList(),
               disableVectorSearch: !isMemoryEnabled(),
+              timeoutMs: remainingMs,
             })
-            if (res.hits.length === 0) {
+            const validHits = filterValidDeliveredHits(agentId, res.hits, includeSharedNow)
+            if (validHits.length === 0) {
               return {
                 kind: 'success',
                 text: cmdText(`No memory items matched "${q}".`, `未检索到匹配 "${q}" 的记忆条目。`),
@@ -11092,7 +11599,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             return {
               kind: 'success',
-              text: res.hits
+              text: validHits
                 .map(
                   h =>
                     `[${h.itemId} · ${h.channel ?? 'fts'}:${String(h.score)} · ${h.sinceDate}] ${h.textPreview}`,
@@ -11112,7 +11619,12 @@ export function apply(ctx: Context, config: Config = {}): void {
               }
             }
             const noteBody = trimmed.slice(5).trim()
-            if (!noteBody) return { kind: 'error', text: 'Usage: /memory note <text>' }
+            if (!noteBody) {
+              return {
+                kind: 'error',
+                text: cmdText('Usage: /memory note <text>', '用法: /memory note <内容>'),
+              }
+            }
             const { itemId } = await addQuickNote(noteBody, agentId, sid)
             return {
               kind: 'success',
@@ -11138,7 +11650,13 @@ export function apply(ctx: Context, config: Config = {}): void {
             const targetItemId = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx).trim()
             const reason = spaceIdx === -1 ? undefined : rest.slice(spaceIdx + 1).trim()
             if (!targetItemId) {
-              return { kind: 'error', text: 'Usage: /memory forget <itemId> [reason]' }
+              return {
+                kind: 'error',
+                text: cmdText(
+                  'Usage: /memory forget <itemId> [reason]',
+                  '用法: /memory forget <条目ID> [原因]',
+                ),
+              }
             }
             const fRes = await forgetItem(targetItemId, {
               agentId,
@@ -11172,7 +11690,13 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             const targetSid = trimmed.slice('delete-session '.length).trim()
             if (!targetSid) {
-              return { kind: 'error', text: 'Usage: /memory delete-session <sessionId>' }
+              return {
+                kind: 'error',
+                text: cmdText(
+                  'Usage: /memory delete-session <sessionId>',
+                  '用法: /memory delete-session <会话ID>',
+                ),
+              }
             }
             // Self-delete deadlock guard (`CR-P2-09`): forbid deleting the active session executing this command!
             if (targetSid.replace(/^s_/, '') === sid.replace(/^s_/, '')) {
@@ -11191,7 +11715,10 @@ export function apply(ctx: Context, config: Config = {}): void {
               })
               return {
                 kind: 'success',
-                text: `[Session Cascade · ${delRes.sessionId}] Deleted ${String(delRes.deletedItemIds.length)} item(s), pruned ${String(delRes.prunedMultiSourceItemIds.length)} multi-source item(s), stripped ${String(delRes.strippedJournalParagraphs)} journal paragraph(s).`,
+                text: cmdText(
+                  `[Session Cascade · ${delRes.sessionId}] Deleted ${String(delRes.deletedItemIds.length)} item(s), pruned ${String(delRes.prunedMultiSourceItemIds.length)} multi-source item(s), stripped ${String(delRes.strippedJournalParagraphs)} journal paragraph(s).`,
+                  `[会话级联清理 · ${delRes.sessionId}] 已删除 ${String(delRes.deletedItemIds.length)} 条记忆，裁剪 ${String(delRes.prunedMultiSourceItemIds.length)} 条多源记忆，剥离 ${String(delRes.strippedJournalParagraphs)} 段手记。`,
+                ),
               }
             } catch (err) {
               return {
@@ -11202,17 +11729,24 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
 
           if (trimmed === 'proposals') {
-            const props = listGrowthProposals(agentId)
+            const props = filterVisibleGrowthProposals(listGrowthProposals(agentId))
             if (props.length === 0) {
-              return { kind: 'success', text: 'No growth proposals recorded.' }
+              return {
+                kind: 'success',
+                text: cmdText('No growth proposals recorded.', '当前暂无成长建议记录。'),
+              }
             }
             return {
               kind: 'success',
               text: props
-                .map(
-                  p =>
-                    `• [${p.status}] ${p.id} (${p.direction}, user:${String(p.userApproved)}, agent:${String(p.agentApproved)}) · ${p.title}`,
-                )
+                .map(p => {
+                  const targetHint = p.targetRelPath ? ` -> ${p.targetRelPath}` : ''
+                  const legacyHint =
+                    p.direction === 'user_to_agent'
+                      ? cmdText(' [legacy read-only]', ' [历史只读]')
+                      : ''
+                  return `• [${p.status}] ${p.id}${targetHint}${legacyHint} · ${p.title}`
+                })
                 .join('\n'),
             }
           }
@@ -11250,7 +11784,13 @@ export function apply(ctx: Context, config: Config = {}): void {
             const arg = trimmed === 'history-import' ? '' : trimmed.slice('history-import '.length).trim()
             const parsedMax = arg ? Number(arg) : undefined
             if (arg && (!Number.isInteger(parsedMax) || (parsedMax ?? 0) <= 0)) {
-              return { kind: 'error', text: 'Usage: /memory history-import [maxSessions]' }
+              return {
+                kind: 'error',
+                text: cmdText(
+                  'Usage: /memory history-import [maxSessions]',
+                  '用法: /memory history-import [最大会话数]',
+                ),
+              }
             }
             const impRes = await consolidateHistoricalSessions({
               agentId,
@@ -11258,7 +11798,10 @@ export function apply(ctx: Context, config: Config = {}): void {
             })
             return {
               kind: 'success',
-              text: `[Historical Import · ${agentId}] Consolidated ${String(impRes.processedSessions)} historical session(s): +${String(impRes.addedCount)} items, ${String(impRes.journalAppendedCount)} journal blocks.`,
+              text: cmdText(
+                `[Historical Import · ${agentId}] Consolidated ${String(impRes.processedSessions)} historical session(s): +${String(impRes.addedCount)} items, ${String(impRes.journalAppendedCount)} journal blocks.`,
+                `[历史旧会话导入 · ${agentId}] 已整理 ${String(impRes.processedSessions)} 个历史会话：新增 ${String(impRes.addedCount)} 条记忆，追加 ${String(impRes.journalAppendedCount)} 段手记。`,
+              ),
             }
           }
 
@@ -11266,7 +11809,10 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (mode !== 'write') {
               return {
                 kind: 'error',
-                text: `This session is in "${mode}" memory mode; reviewing growth proposals is disabled.`,
+                text: cmdText(
+                  `This session is in "${mode}" memory mode; reviewing growth proposals is disabled.`,
+                  `当前会话处于 "${mode}" 模式，不可审批成长建议。`,
+                ),
               }
             }
             const isAccept = trimmed.startsWith('proposal-accept ')
@@ -11280,25 +11826,41 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (!propId) {
               return {
                 kind: 'error',
-                text: 'Usage: /memory proposal-accept <id> [targetRelPath] | /memory proposal-reject <id>',
+                text: cmdText(
+                  'Usage: /memory proposal-accept <id> [targetRelPath] | /memory proposal-reject <id>',
+                  '用法: /memory proposal-accept <建议ID> [目标文件路径] | /memory proposal-reject <建议ID>',
+                ),
               }
             }
-            const revRes = await reviewGrowthProposal(propId, {
-              agentId,
-              sessionId: sid,
-              actor: 'user',
-              decision: isAccept ? 'accept' : 'reject',
-              ...(targetRelPath ? { targetRelPath } : {}),
-            })
-            return {
-              kind: 'success',
-              text: `Proposal ${revRes.proposal.id} -> status=${revRes.proposal.status}, applied=${String(revRes.applied)}${revRes.backupVersion ? ` (backup: ${revRes.backupVersion.versionId})` : ''}.`,
+            try {
+              const revRes = await reviewGrowthProposal(propId, {
+                agentId,
+                sessionId: sid,
+                actor: 'user',
+                decision: isAccept ? 'accept' : 'reject',
+                ...(targetRelPath ? { targetRelPath } : {}),
+              })
+              return {
+                kind: 'success',
+                text: cmdText(
+                  `Proposal ${revRes.proposal.id} -> status=${revRes.proposal.status}, applied=${String(revRes.applied)}${revRes.backupVersion ? ` (backup: ${revRes.backupVersion.versionId})` : ''}.`,
+                  `成长建议 ${revRes.proposal.id} -> 状态=${revRes.proposal.status}，已应用=${revRes.applied ? '是' : '否'}${revRes.backupVersion ? `（备份版本: ${revRes.backupVersion.versionId}）` : ''}。`,
+                ),
+              }
+            } catch (err) {
+              return {
+                kind: 'error',
+                text: err instanceof Error ? err.message : String(err),
+              }
             }
           }
 
           return {
             kind: 'error',
-            text: 'Unknown subcommand. Supported: status, search <q>, note <text>, forget <id>, delete-session <sid>, proposals, handoff, dream, history-preview, history-import [max], mode <write|readonly|incognito>, rebuild.',
+            text: cmdText(
+              `Unknown subcommand. Supported: ${MEMORY_SLASH_HELP_SYNTAX}.`,
+              `未知子命令。支持: ${MEMORY_SLASH_HELP_SYNTAX}。`,
+            ),
           }
         },
       }),
@@ -11416,9 +11978,11 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (outcome.timedOut || performance.now() > deadlineMs) {
               return { hits: [] }
             }
-            const filteredHits = isSharePublicFactsEnabled()
-              ? outcome.hits
-              : outcome.hits.filter(h => h.category !== 'shared_facts')
+            const filteredHits = filterValidDeliveredHits(
+              agentId,
+              outcome.hits,
+              isSharePublicFactsEnabled(),
+            )
             return {
               hits: filteredHits.map(h => ({
                 itemId: h.itemId,
@@ -12354,9 +12918,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
     const coreInfra = getCoreInfra()
     if (coreInfra) {
-      for (const id of getAllKnownAgentIds()) {
-        coreInfra.bumpGeneration(`agent:${id}`)
-      }
+      coreInfra.bumpGeneration(`agent:${agentId}`)
     }
 
     const runSync = (): RememberItemResult & { readonly didMutateDisk?: boolean } => {
@@ -12524,7 +13086,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? await coreInfra.enqueueTask({
           kind: 'memory:remember-shared',
           label: 'Persist shared memory fact',
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -12536,10 +13098,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const { didMutateDisk, ...publicRes } = rawRes
     if (didMutateDisk) {
-      frozenPromptCache.clear()
-      for (const id of getAllKnownAgentIds()) {
-        await reconcileAgentIndex(id, false, false)
-      }
+      await broadcastSharedFactsMutation(undefined)
     }
 
     traceLogger.record({
@@ -12551,9 +13110,10 @@ export function apply(ctx: Context, config: Config = {}): void {
           ? 'deduplicated'
           : 'saved'
         : (publicRes.blockedByMode ?? publicRes.rejectedReason ?? 'rejected'),
-      ...(publicRes.saved ? { queryPreview: cleanText } : {}),
       details: {
         category: 'shared_facts',
+        source: 'manual',
+        textLength: cleanText.length,
         ...(publicRes.itemId ? { itemId: publicRes.itemId } : {}),
         ...(publicRes.supersededItemId ? { supersededItemId: publicRes.supersededItemId } : {}),
         ...(publicRes.redactedSecrets ? { redactedSecrets: publicRes.redactedSecrets } : {}),
@@ -12696,13 +13256,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const coreInfra = getCoreInfra()
     if (coreInfra) {
-      if (initialTarget.scope === 'shared') {
-        for (const id of getAllKnownAgentIds()) {
-          coreInfra.bumpGeneration(`agent:${id}`)
-        }
-      } else {
-        coreInfra.bumpGeneration(`agent:${agentId}`)
-      }
+      coreInfra.bumpGeneration(`agent:${agentId}`)
     }
 
     interface CommittedUpdateState {
@@ -12897,7 +13451,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? await coreInfra.enqueueTask({
           kind: 'memory:update-item',
           label: `Update memory item ${targetItemId}`,
-          scopeKey: `agent:${agentId}`,
+          scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high',
           visibility: 'internal',
           preemptible: false,
@@ -13603,9 +14157,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         })
       }
       case 'list_growth_proposals': {
-        const all = listGrowthProposals(req.agentId).filter(
-          p => !(p.direction === 'user_to_agent' && p.status === 'pending'),
-        )
+        const all = filterVisibleGrowthProposals(listGrowthProposals(req.agentId))
         if (!req.status || req.status === 'all') return all
         return all.filter(p => p.status === req.status)
       }
@@ -13710,10 +14262,77 @@ export function apply(ctx: Context, config: Config = {}): void {
       return summary
     }
 
+    const readEffectiveIndexStats = (): MemoryIndexStats => {
+      // Once a SQLite worker has hydrated this agent, report its authoritative stats directly.
+      // Before first worker use (`M05` lazy-start), compute lightweight plaintext counts via `cas.peek()`
+      // without spawning a worker thread or mutating watcher hashes!
+      if (hydratedAgentIds.has(agentId) || st.stats.indexedFileCount > 0) {
+        return st.stats
+      }
+      const agentItemPaths = [
+        paths.itemFiles.facts_and_prefs,
+        paths.itemFiles.experiences,
+        paths.itemFiles.observations,
+        paths.itemFiles.passersby,
+      ]
+      const sharedPeek = cas.peek(topology.sharedFactsFile)
+      const agentPeeks = agentItemPaths.map(p => cas.peek(p))
+      const cacheKey = `${sharedPeek.sha256 ?? 'none'}|${agentPeeks.map(p => p.sha256 ?? 'none').join('|')}`
+      if (st.plaintextStatsCache?.key === cacheKey) {
+        return st.plaintextStatsCache.stats
+      }
+      const todayDate = computeJournalDate(
+        Date.now(),
+        readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+      )
+      let activeItemCount = 0
+      let invalidatedItemCount = 0
+      let indexedFileCount = 0
+      for (const peek of agentPeeks) {
+        if (!peek.exists) continue
+        indexedFileCount += 1
+        if (!peek.content) continue
+        // Normalize untagged manual bullets in memory only (zero disk write, zero CAS mutation)
+        const normalizedDoc = normalizeUntaggedBullets(parseAtomicDocument(peek.content), {
+          defaultDate: todayDate,
+        }).doc
+        const items = extractAtomicItems(normalizedDoc, {
+          includeInvalidated: true,
+        })
+        for (const item of items) {
+          if (item.invalidAt) invalidatedItemCount += 1
+          else activeItemCount += 1
+        }
+      }
+      let sharedFactCount = 0
+      if (sharedPeek.exists) {
+        indexedFileCount += 1
+        if (sharedPeek.content) {
+          const normalizedShared = normalizeUntaggedBullets(
+            parseAtomicDocument(sharedPeek.content),
+            { defaultDate: todayDate },
+          ).doc
+          sharedFactCount = extractAtomicItems(normalizedShared, {
+            includeInvalidated: false,
+          }).length
+        }
+      }
+      const fallbackStats: MemoryIndexStats = {
+        agentId,
+        activeItemCount,
+        invalidatedItemCount,
+        sharedFactCount,
+        indexedFileCount,
+        lastIndexedAt: st.stats.lastIndexedAt,
+      }
+      st.plaintextStatsCache = { key: cacheKey, stats: fallbackStats }
+      return fallbackStats
+    }
+
     return {
       revision: st.revision,
       agentId,
-      indexStats: st.stats,
+      indexStats: readEffectiveIndexStats(),
       ...(st.embeddingStatus ? { embeddingStatus: st.embeddingStatus } : {}),
       handoffEntryCount: readCachedHandoff().entries.length,
       lastHandoffSyncedAt: st.lastHandoffSyncedAt,
@@ -14114,9 +14733,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       const allowSharedPostSearch = isSessionBound
         ? opts.includeShared !== false && isSharePublicFactsEnabled()
         : (opts.includeShared ?? isSharePublicFactsEnabled())
-      const finalHits = allowSharedPostSearch
-        ? outcome.hits
-        : outcome.hits.filter(h => h.category !== 'shared_facts')
+      const resolvedTargetAgent = assertSafeAgentSlug(targetAgent ?? getDefaultAgentId())
+      const finalHits = filterValidDeliveredHits(
+        resolvedTargetAgent,
+        outcome.hits,
+        allowSharedPostSearch,
+      )
 
       return {
         ...outcome,
@@ -14190,25 +14812,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     rollbackPersonaVersion,
     exportBundle,
     importBundle,
-    async importExternalMarkdown(extDir, opts) {
-      const targetId = opts?.agentId ?? getDefaultAgentId()
-      const res = importExternalMarkdownDir({
-        topology,
-        cas,
-        agentId: targetId,
-        externalSourceDir: extDir,
-        ...(opts?.batchId ? { batchId: opts.batchId } : {}),
-        todayDate: computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4)),
-      })
-      await reconcileAgentIndex(targetId, false, false)
-      return res
-    },
-    async rollbackImportBatch(batchId, agentId) {
-      const targetId = agentId ?? getDefaultAgentId()
-      const res = rollbackImportBatch(topology, cas, targetId, batchId)
-      await reconcileAgentIndex(targetId, true, false)
-      return res
-    },
     reportError,
     clearLastError,
     readDiagnosticTraces: opts => traceLogger.readRecent(opts),
@@ -14237,6 +14840,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       wasMemoryEnabledForEmbedding = enabledNow
       syncEnabledGovernanceMeta()
       if (!enabledNow) {
+        markActiveOpenTurnsDisabled()
         for (const handle of [...pendingAutoMaintenanceTasks]) {
           try {
             handle.cancel('Memory disabled')
@@ -14249,15 +14853,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!enabledNow || !isAutoDreamOnIdleEnabled()) {
         cancelAllIdleDreamTimers()
         const cancelledAgents = new Map<string, DreamingLastOutcome>()
-        for (const handle of [...pendingAutoMaintenanceTasks]) {
-      try {
-        handle.cancel('Memory plugin disposed')
-      } catch {
-        // Best-effort cancellation on plugin teardown
-      }
-    }
-    pendingAutoMaintenanceTasks.clear()
-    for (const entry of [...pendingDreamTasks]) {
+        for (const entry of [...pendingDreamTasks]) {
           if (entry.isBackgroundAuto || !enabledNow) {
             try {
               const cancelled = entry.handle.cancel(
@@ -14289,42 +14885,82 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       const embedCfg = getEffectiveEmbeddingConfig()
       const embedSig = JSON.stringify(embedCfg)
-      for (const [agentId, client] of workerClients.entries()) {
-        const sigChanged = workerEmbeddingSignatures.get(agentId) !== embedSig
-        if (!enabledNow) {
-          // Immediately invalidate any in-progress batch backfill loop so disabled memory never makes outbound calls (`P1-2`).
+      if (!enabledNow) {
+        // Immediately invalidate in-flight backfill loops AND release inactive SQLite workers
+        // when memory is turned off (`M05`), instead of leaving worker threads resident forever.
+        for (const [agentId, client] of [...workerClients.entries()]) {
+          const sigChanged = workerEmbeddingSignatures.get(agentId) !== embedSig
           nextWorkerEmbeddingGeneration(agentId)
           if (embedCfg.mode !== 'disabled') {
             pendingEmbeddingBackfillAgents.add(agentId)
           } else {
             pendingEmbeddingBackfillAgents.delete(agentId)
+            const st = bumpAgentRevision(agentId)
+            st.embeddingStatus = {
+              mode: 'disabled',
+              modelKey: '',
+              state: 'disabled',
+              vectorizedCount: st.embeddingStatus?.vectorizedCount ?? 0,
+              activeCount: st.embeddingStatus?.activeCount ?? st.stats.activeItemCount,
+              coverageRatio: 0,
+            }
           }
+          workerClients.delete(agentId)
+          workerLastUsedAt.delete(agentId)
+          workerEmbeddingSignatures.delete(agentId)
+          if (sigChanged) {
+            void client
+              .configureEmbedding(embedCfg)
+              .catch(err => {
+                reportError(`memory:embedding-reconfigure:${agentId}`, err)
+              })
+              .finally(() => {
+                void client.dispose().catch(() => {})
+              })
+          } else {
+            void client.dispose().catch(() => {})
+          }
+        }
+      } else {
+        const handledAgents = new Set<string>()
+        for (const [agentId, client] of workerClients.entries()) {
+          handledAgents.add(agentId)
+          const sigChanged = workerEmbeddingSignatures.get(agentId) !== embedSig
           if (sigChanged) {
             workerEmbeddingSignatures.set(agentId, embedSig)
-            void client.configureEmbedding(embedCfg).catch(err => {
-              reportError(`memory:embedding-reconfigure:${agentId}`, err)
+            const gen = nextWorkerEmbeddingGeneration(agentId)
+            void client
+              .configureEmbedding(embedCfg)
+              .then(() => runGatedEmbeddingBackfill(agentId, client, gen))
+              .catch(err => {
+                reportError(`memory:embedding-reconfigure:${agentId}`, err)
+              })
+          } else if (
+            embedCfg.mode !== 'disabled' &&
+            (flippedBackOn || pendingEmbeddingBackfillAgents.has(agentId))
+          ) {
+            const gen = nextWorkerEmbeddingGeneration(agentId)
+            void runGatedEmbeddingBackfill(agentId, client, gen).catch(err => {
+              reportError(`memory:embedding-backfill:${agentId}`, err)
             })
           }
-          continue
         }
-
-        if (sigChanged) {
-          workerEmbeddingSignatures.set(agentId, embedSig)
-          const gen = nextWorkerEmbeddingGeneration(agentId)
-          void client
-            .configureEmbedding(embedCfg)
-            .then(() => runGatedEmbeddingBackfill(agentId, client, gen))
-            .catch(err => {
-              reportError(`memory:embedding-reconfigure:${agentId}`, err)
+        // Resume deferred embedding backfill for agents whose workers were released while disabled (`M05`)
+        if (embedCfg.mode !== 'disabled') {
+          for (const agentId of [...pendingEmbeddingBackfillAgents]) {
+            if (handledAgents.has(agentId) || purgingAgentIds.has(agentId)) continue
+            if (!existsSync(topology.forAgent(agentId).sqliteIndexFile)) {
+              pendingEmbeddingBackfillAgents.delete(agentId)
+              continue
+            }
+            const client = getWorkerForAgent(agentId)
+            const gen = nextWorkerEmbeddingGeneration(agentId)
+            void runGatedEmbeddingBackfill(agentId, client, gen).catch(err => {
+              reportError(`memory:embedding-backfill:${agentId}`, err)
             })
-        } else if (
-          embedCfg.mode !== 'disabled' &&
-          (flippedBackOn || pendingEmbeddingBackfillAgents.has(agentId))
-        ) {
-          const gen = nextWorkerEmbeddingGeneration(agentId)
-          void runGatedEmbeddingBackfill(agentId, client, gen).catch(err => {
-            reportError(`memory:embedding-backfill:${agentId}`, err)
-          })
+          }
+        } else {
+          pendingEmbeddingBackfillAgents.clear()
         }
       }
       emitChange()
@@ -14378,6 +15014,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     dailyArchivedAgents.clear()
     sessionsTouchedSinceBoot.clear()
     activeOpenTurnSessions.clear()
+    activeOpenTurnStartSeqs.clear()
+    openDisabledTurnStartSeqs.clear()
     pendingIdleDreamGenByAgent.clear()
     continuationRoundsByAgent.clear()
     for (const timer of pendingDerivedRepairTimers.values()) {
@@ -14395,6 +15033,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     webBridge?.dispose()
     webBridge = undefined
     listeners.clear()
+    clearInterval(workerIdleSweepTimer)
+    workerLastUsedAt.clear()
+    sharedActiveIdsCache = null
     const clients = [...workerClients.values()]
     workerClients.clear()
     await Promise.allSettled(clients.map(w => w.dispose()))

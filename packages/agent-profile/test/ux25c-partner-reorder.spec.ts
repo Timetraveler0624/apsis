@@ -72,21 +72,21 @@ describe('UX-2.5C · Partner Reordering Persistence, Concurrency & Validation', 
     const ap = ctx.apsisAgentProfile
 
     const guzhou = ap.createProfile({ agentId: 'guzhou', displayName: '顾舟' })
-    const liora = ap.createProfile({ agentId: 'liora', displayName: '洛洛' })
+    const lyra = ap.createProfile({ agentId: 'lyra', displayName: '沐瑶' })
     const linshu = ap.createProfile({ agentId: 'linshu', displayName: '林树' })
     const defaultBefore = ap.getProfile('default')!
 
-    expect(ap.listProfiles().map(p => p.agentId)).toEqual(['default', 'guzhou', 'liora', 'linshu'])
+    expect(ap.listProfiles().map(p => p.agentId)).toEqual(['default', 'guzhou', 'lyra', 'linshu'])
 
-    const res = ap.reorderProfiles(['liora', 'linshu', 'default', 'guzhou'])
-    expect(res.agentIds).toEqual(['liora', 'linshu', 'default', 'guzhou'])
-    expect(res.profiles.map(p => p.agentId)).toEqual(['liora', 'linshu', 'default', 'guzhou'])
+    const res = ap.reorderProfiles(['lyra', 'linshu', 'default', 'guzhou'])
+    expect(res.agentIds).toEqual(['lyra', 'linshu', 'default', 'guzhou'])
+    expect(res.profiles.map(p => p.agentId)).toEqual(['lyra', 'linshu', 'default', 'guzhou'])
 
     // Default & active identity and timestamps must remain intact.
     expect(ap.getDefaultAgentId()).toBe('default')
     expect(ap.getActiveAgentId()).toBe('default')
     expect(ap.getProfile('default')?.updatedAt).toBe(defaultBefore.updatedAt)
-    expect(ap.getProfile('liora')?.updatedAt).toBe(liora.updatedAt)
+    expect(ap.getProfile('lyra')?.updatedAt).toBe(lyra.updatedAt)
     expect(ap.getProfile('guzhou')?.updatedAt).toBe(guzhou.updatedAt)
     expect(ap.getProfile('linshu')?.updatedAt).toBe(linshu.updatedAt)
 
@@ -96,7 +96,7 @@ describe('UX-2.5C · Partner Reordering Persistence, Concurrency & Validation', 
       userHomeDir: dshHome,
     })
     expect(reloaded.listProfiles().map(p => p.agentId)).toEqual([
-      'liora',
+      'lyra',
       'linshu',
       'default',
       'guzhou',
@@ -262,7 +262,6 @@ describe('UX-2.5C · Partner Reordering Persistence, Concurrency & Validation', 
       userPersonas: [],
       availablePresets: [],
       sessions: {},
-      customBundleBackups: [],
       lastError: null,
     })
 

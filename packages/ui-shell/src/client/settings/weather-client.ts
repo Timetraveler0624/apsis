@@ -27,10 +27,16 @@ export {
 export const APSIS_WEATHER_ENDPOINT = '/api/apsis/ui-shell/weather'
 export const APSIS_WEATHER_SSE_TOPIC = 'ui-weather'
 
+export interface WeatherServiceContextLike {
+  on?(event: string, listener: (...args: unknown[]) => void): (() => void) | void
+}
+
 export interface CreateWeatherClientOptions {
   readonly windowEnvironmentStore?: WindowEnvironmentStore | null
   readonly coreInfraClient?: ApsisCoreInfraClientLike | null
   readonly getCoreInfraClient?: () => ApsisCoreInfraClientLike | undefined
+  readonly ctx?: WeatherServiceContextLike | null
+  readonly subscribeCoreInfraChange?: (listener: () => void) => () => void
   readonly fetchImpl?: typeof fetch
   readonly endpoint?: string
   readonly autoConnect?: boolean
@@ -142,12 +148,19 @@ export function createWeatherClient(
   let requestSeq = 0
   let latestAppliedSeq = 0
   let mutationEpoch = 0
+  let sourceEpoch = 0
   let activeSavingCount = 0
   let activeRefreshingCount = 0
 
-  const pendingControllers = new Set<AbortController>()
+  const pendingLoadControllers = new Set<AbortController>()
+  const pendingMutationControllers = new Set<AbortController>()
   const listeners = new Set<() => void>()
+  let boundCoreInfra: ApsisCoreInfraClientLike | undefined
   let unsubSse: (() => void) | null = null
+  let unsubTopicReset: (() => void) | null = null
+  let unsubInstanceChange: (() => void) | null = null
+  let unsubServiceLifecycle: (() => void) | null = null
+  let unsubCustomChange: (() => void) | null = null
 
   const buildSnapshot = (): WeatherClientState =>
     Object.freeze({
@@ -198,15 +211,28 @@ export function createWeatherClient(
     pushToWindowEnv(serverState)
   }
 
+  const abortPendingLoads = (): void => {
+    for (const controller of [...pendingLoadControllers]) {
+      try {
+        controller.abort()
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+    pendingLoadControllers.clear()
+  }
+
   const runTrackedFetch = async (
     init: RequestInit,
+    kind: 'load' | 'mutation',
   ): Promise<Response> => {
     const fetchFn = resolveFetch()
     if (!fetchFn) {
       throw new Error('Fetch API is unavailable')
     }
     const controller = new AbortController()
-    pendingControllers.add(controller)
+    const bucket = kind === 'load' ? pendingLoadControllers : pendingMutationControllers
+    bucket.add(controller)
     try {
       return await fetchFn(endpoint, {
         credentials: 'same-origin',
@@ -214,7 +240,7 @@ export function createWeatherClient(
         signal: controller.signal,
       })
     } finally {
-      pendingControllers.delete(controller)
+      bucket.delete(controller)
     }
   }
 
@@ -226,10 +252,76 @@ export function createWeatherClient(
     }
   }
 
+  const detachCoreInfraSubscriptions = (): void => {
+    unsubSse?.()
+    unsubSse = null
+    unsubTopicReset?.()
+    unsubTopicReset = null
+    unsubInstanceChange?.()
+    unsubInstanceChange = null
+  }
+
+  const rebindCoreInfra = (): void => {
+    if (disposed || options.autoConnect === false) return
+    const nextInfra = resolveCoreInfra()
+    if (nextInfra === boundCoreInfra) return
+
+    // Detach prior service instance listeners and invalidate any stale in-flight GET loads.
+    detachCoreInfraSubscriptions()
+    abortPendingLoads()
+    sourceEpoch += 1
+    const myEpoch = sourceEpoch
+    boundCoreInfra = nextInfra
+
+    if (!nextInfra || typeof nextInfra.topicStore !== 'function') {
+      return
+    }
+
+    try {
+      const topicObservable = nextInfra.topicStore<RealWeatherServerState>(
+        APSIS_WEATHER_SSE_TOPIC,
+        endpoint,
+      )
+      const adoptFromTopic = (): void => {
+        if (disposed || myEpoch !== sourceEpoch) return
+        const next = topicObservable.getSnapshot()
+        if (next !== null && next !== undefined) {
+          mutationEpoch += 1
+          adoptServerState(next, ++requestSeq)
+        }
+      }
+      adoptFromTopic()
+      unsubSse = topicObservable.subscribe(adoptFromTopic)
+
+      const extendedInfra = nextInfra as ApsisCoreInfraClientLike & {
+        readonly subscribeTopicReset?: (topic: string, listener: () => void) => () => void
+        readonly subscribeInstanceChange?: (listener: (nextId: string) => void) => () => void
+      }
+      if (typeof extendedInfra.subscribeTopicReset === 'function') {
+        unsubTopicReset = extendedInfra.subscribeTopicReset(APSIS_WEATHER_SSE_TOPIC, () => {
+          if (disposed || myEpoch !== sourceEpoch) return
+          abortPendingLoads()
+          requestSeq += 1
+        })
+      }
+      if (typeof extendedInfra.subscribeInstanceChange === 'function') {
+        unsubInstanceChange = extendedInfra.subscribeInstanceChange(() => {
+          if (disposed || myEpoch !== sourceEpoch) return
+          abortPendingLoads()
+          requestSeq += 1
+        })
+      }
+    } catch {
+      detachCoreInfraSubscriptions()
+    }
+  }
+
   const load = async (): Promise<RealWeatherServerState | null> => {
     if (disposed) return null
+    rebindCoreInfra()
     const seq = ++requestSeq
     const startEpoch = mutationEpoch
+    const startSourceEpoch = sourceEpoch
     if (serverState === null) {
       status = 'loading'
     }
@@ -237,10 +329,24 @@ export function createWeatherClient(
     emit()
 
     try {
-      const resp = await runTrackedFetch({ method: 'GET' })
-      if (disposed || seq < latestAppliedSeq || mutationEpoch !== startEpoch) return null
+      const resp = await runTrackedFetch({ method: 'GET' }, 'load')
+      if (
+        disposed ||
+        seq < latestAppliedSeq ||
+        mutationEpoch !== startEpoch ||
+        sourceEpoch !== startSourceEpoch
+      ) {
+        return null
+      }
       const payload = await parseJsonSafe(resp)
-      if (disposed || seq < latestAppliedSeq || mutationEpoch !== startEpoch) return null
+      if (
+        disposed ||
+        seq < latestAppliedSeq ||
+        mutationEpoch !== startEpoch ||
+        sourceEpoch !== startSourceEpoch
+      ) {
+        return null
+      }
       if (!resp.ok) {
         const msg =
           isRecord(payload) && typeof payload.error === 'string'
@@ -264,7 +370,13 @@ export function createWeatherClient(
       }
       return adopted
     } catch (err) {
-      if (disposed || isAbortError(err) || seq < latestAppliedSeq || mutationEpoch !== startEpoch) {
+      if (
+        disposed ||
+        isAbortError(err) ||
+        seq < latestAppliedSeq ||
+        mutationEpoch !== startEpoch ||
+        sourceEpoch !== startSourceEpoch
+      ) {
         return null
       }
       status = 'error'
@@ -279,6 +391,7 @@ export function createWeatherClient(
     mode: 'refresh' | 'configure',
   ): Promise<RealWeatherServerState | null> => {
     if (disposed) return null
+    rebindCoreInfra()
     const seq = ++requestSeq
     mutationEpoch += 1
     if (mode === 'refresh') {
@@ -292,11 +405,14 @@ export function createWeatherClient(
     emit()
 
     try {
-      const resp = await runTrackedFetch({
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
+      const resp = await runTrackedFetch(
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        'mutation',
+      )
       if (disposed) return null
       const payload = await parseJsonSafe(resp)
       if (disposed) return null
@@ -363,31 +479,26 @@ export function createWeatherClient(
     return postAction(payload, 'configure')
   }
 
-  // Subscribe to SSE topic `'ui-weather'` via core-infra when available; otherwise fetch directly.
+  // Subscribe to SSE topic `'ui-weather'` via core-infra when available; rebind dynamically
+  // whenever `apsisCoreInfra` arrives late, is replaced, or is unloaded (`U08`).
   if (options.autoConnect !== false) {
-    const infra = resolveCoreInfra()
-    if (infra && typeof infra.topicStore === 'function') {
-      try {
-        const topicObservable = infra.topicStore<RealWeatherServerState>(
-          APSIS_WEATHER_SSE_TOPIC,
-          endpoint,
-        )
-        const existing = topicObservable.getSnapshot()
-        if (existing !== null && existing !== undefined) {
-          mutationEpoch += 1
-          adoptServerState(existing, ++requestSeq)
-        }
-        unsubSse = topicObservable.subscribe(() => {
-          if (disposed) return
-          const next = topicObservable.getSnapshot()
-          if (next !== null && next !== undefined) {
-            mutationEpoch += 1
-            adoptServerState(next, ++requestSeq)
-          }
+    rebindCoreInfra()
+    try {
+      if (typeof options.ctx?.on === 'function') {
+        const disposeEvent = options.ctx.on('internal/service', () => {
+          rebindCoreInfra()
         })
-      } catch {
-        // Fall through to direct GET bootstrap if topicStore fails.
+        if (typeof disposeEvent === 'function') {
+          unsubServiceLifecycle = disposeEvent
+        }
       }
+    } catch {
+      // Ignore runtimes where `ctx.on('internal/service')` is unavailable.
+    }
+    if (typeof options.subscribeCoreInfraChange === 'function') {
+      unsubCustomChange = options.subscribeCoreInfraChange(() => {
+        rebindCoreInfra()
+      })
     }
     if (unsubSse === null && serverState === null && resolveFetch() !== undefined) {
       void load()
@@ -397,6 +508,7 @@ export function createWeatherClient(
   const stateObservable: HostObservable<WeatherClientState> = {
     getSnapshot: () => snapshot,
     subscribe(listener) {
+      rebindCoreInfra()
       listeners.add(listener)
       return () => {
         listeners.delete(listener)
@@ -410,19 +522,25 @@ export function createWeatherClient(
     load,
     refresh,
     configure,
+    rebindCoreInfra,
     dispose() {
       if (disposed) return
       disposed = true
-      unsubSse?.()
-      unsubSse = null
-      for (const controller of [...pendingControllers]) {
+      detachCoreInfraSubscriptions()
+      boundCoreInfra = undefined
+      unsubServiceLifecycle?.()
+      unsubServiceLifecycle = null
+      unsubCustomChange?.()
+      unsubCustomChange = null
+      abortPendingLoads()
+      for (const controller of [...pendingMutationControllers]) {
         try {
           controller.abort()
         } catch {
           // Ignore abort errors.
         }
       }
-      pendingControllers.clear()
+      pendingMutationControllers.clear()
       listeners.clear()
     },
   }

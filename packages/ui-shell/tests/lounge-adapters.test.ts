@@ -25,12 +25,14 @@ import {
 import { formatLoungeError } from '../src/client/lounge/components/LoungeShared.js'
 import {
   createLiveLoungeAdapter,
-  createMockLoungeAdapter,
   detectAllowedImageMagicMime,
-  LOUNGE_MOCK_FIXED_NOW_MS,
   prepareLoungeAttachments,
   uint8ArrayToBase64,
 } from '../src/client/lounge/adapters.js'
+import {
+  createMockLoungeAdapter,
+  LOUNGE_MOCK_FIXED_NOW_MS,
+} from '../src/client/lounge/mock-adapters.js'
 import {
   LoungeMarkdown,
   parseMarkdownBlocks,
@@ -203,8 +205,8 @@ describe('Batch 6 tokens.css & neutral lounge.* i18n contracts', () => {
     for (const token of expectedTokens) {
       expect(css, `missing token ${token}`).toContain(token)
     }
-    // V1: verify anti-bleed-through overlay fill & filter applied across popover, drawer, and tooltip
-    for (const filePath of [composerCssPath, drawerCssPath, sharedCssPath]) {
+    // V1: verify anti-bleed-through overlay fill & filter applied across popover and tooltip
+    for (const filePath of [composerCssPath, sharedCssPath]) {
       const sheet = readFileSync(filePath, 'utf8')
       expect(sheet, `${filePath} missing --apsis-lounge-overlay-fill`).toContain(
         'var(--apsis-lounge-overlay-fill)',

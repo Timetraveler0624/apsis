@@ -10,10 +10,8 @@ import {
   type HostObservable,
 } from '../src/client/chat/apsis-stores.js'
 import { APSIS_SHELL_EN, APSIS_SHELL_ZH, type ApsisShellLocaleKey } from '../src/client/i18n.js'
-import {
-  createLiveMemoryPageAdapter,
-  createMockMemoryPageAdapter,
-} from '../src/client/memory-page/adapters.js'
+import { createLiveMemoryPageAdapter } from '../src/client/memory-page/adapters.js'
+import { createMockMemoryPageAdapter } from '../src/client/memory-page/mock-adapters.js'
 import {
   AGENT_ACCENT_PRESETS,
   assertSafeAvatarDimensions,
@@ -1027,29 +1025,9 @@ describe('createLiveMemoryPageAdapter', () => {
     await adapter.memory.forgetItem('m_1', { reason: 'done' })
     await adapter.memory.listFiles('default')
     await adapter.memory.readFile('agents/default/CORE.md', 'default')
-    await adapter.memory.listTombstones({ agentId: 'default' })
-    await adapter.memory.listGrowthProposals({ agentId: 'default', status: 'pending' })
     await adapter.memory.reviewGrowthProposal('gp_1', { decision: 'accept' })
     await adapter.memory.listGrowthPersonaVersions('default')
     await adapter.memory.rollbackGrowthPersonaVersion('gv_1', 'default')
-    await adapter.memory.runDreaming('default')
-    await adapter.memory.previewHistoricalSessions({ agentId: 'default', limit: 10 })
-    await adapter.memory.consolidateHistoricalSessions({ agentId: 'default', sessionIds: ['s1'] })
-    await adapter.memory.readDiagnosticTraces({ kind: 'recall', limit: 20 })
-    await adapter.memory.exportBundle({ agentId: 'default', destinationDir: '/tmp/out', overwrite: true })
-    // importBundle preserves availableSlugs on thrown ambiguous-bundle error
-    await expect(
-      adapter.memory.importBundle({ agentId: 'default', sourceBundleDir: '/tmp/in' }),
-    ).rejects.toSatisfy((err: unknown) => {
-      const slugs = extractAmbiguousBundleSlugs(err)
-      return Array.isArray(slugs) && slugs.join(',') === 'nova,atlas'
-    })
-    await adapter.memory.importBundle({
-      agentId: 'default',
-      sourceBundleDir: '/tmp/in',
-      sourceAgentId: 'nova',
-    })
-    await adapter.memory.clearLastError()
 
     expect(listMemoryItems).toHaveBeenCalledTimes(1)
     expect(searchMemory).toHaveBeenCalledTimes(1)
@@ -1058,27 +1036,16 @@ describe('createLiveMemoryPageAdapter', () => {
     expect(forgetItem).toHaveBeenCalledTimes(1)
     expect(listMemoryFiles).toHaveBeenCalledTimes(1)
     expect(readMemoryFile).toHaveBeenCalledTimes(1)
-    expect(listTombstones).toHaveBeenCalledTimes(1)
-    expect(listGrowthProposals).toHaveBeenCalledTimes(1)
     expect(reviewGrowthProposal).toHaveBeenCalledTimes(1)
     expect(listMemPersonaVersions).toHaveBeenCalledTimes(1)
     expect(rollbackMemPersonaVersion).toHaveBeenCalledTimes(1)
-    expect(runDreaming).toHaveBeenCalledTimes(1)
-    expect(previewHistoricalSessions).toHaveBeenCalledTimes(1)
-    expect(consolidateHistoricalSessions).toHaveBeenCalledTimes(1)
-    expect(readDiagnosticTraces).toHaveBeenCalledTimes(1)
-    expect(exportBundle).toHaveBeenCalledTimes(1)
-    expect(importBundle).toHaveBeenCalledTimes(2)
-    expect(clearLastError).toHaveBeenCalledTimes(1)
 
-    await adapter.profiles.listProfiles()
     await adapter.profiles.getProfile('default', { includePersonaContent: true })
     await adapter.profiles.createProfile({ agentId: 'nova', displayName: 'Nova' })
     await adapter.profiles.updateProfile('default', { displayName: 'Updated' })
     await adapter.profiles.deleteProfile('nova')
     await adapter.profiles.setActiveAgent('nova')
     await adapter.profiles.uploadAvatar({ agentId: 'default', mimeType: 'image/png', dataBase64: 'AAAA' })
-    await adapter.profiles.listUserPersonas()
     await adapter.profiles.createUserPersona({ displayName: 'Reader' })
     await adapter.profiles.updateUserPersona('reader', { displayName: 'Night Reader', bio: 'Updated' })
     await adapter.profiles.setActiveUserPersona('architect')
@@ -1091,18 +1058,13 @@ describe('createLiveMemoryPageAdapter', () => {
     await adapter.profiles.listPersonaVersions('default')
     await adapter.profiles.getPersonaVersion('default', 'v-1')
     await adapter.profiles.rollbackPersonaVersion('default', 'v-1')
-    await adapter.profiles.listCustomBundleBackups()
-    await adapter.profiles.backupCustomBundle('custom-1', 'snap')
-    await adapter.profiles.rollbackCustomBundle('b1')
 
-    expect(invokeAgentAction).toHaveBeenCalledWith({ action: 'list_profiles' }, { skipRefresh: true })
     expect(getProfile).toHaveBeenCalledTimes(1)
     expect(createProfile).toHaveBeenCalledTimes(1)
     expect(updateProfile).toHaveBeenCalledTimes(1)
     expect(deleteProfile).toHaveBeenCalledTimes(1)
     expect(setActiveAgent).toHaveBeenCalledTimes(1)
     expect(uploadAvatar).toHaveBeenCalledTimes(1)
-    expect(listUserPersonas).toHaveBeenCalledTimes(1)
     expect(createUserPersona).toHaveBeenCalledTimes(1)
     expect(updateUserPersona).toHaveBeenCalledTimes(1)
     expect(setActiveUserPersona).toHaveBeenCalledTimes(1)
@@ -1115,9 +1077,6 @@ describe('createLiveMemoryPageAdapter', () => {
     expect(listPersonaVersions).toHaveBeenCalledTimes(1)
     expect(getPersonaVersion).toHaveBeenCalledTimes(1)
     expect(rollbackPersonaVersion).toHaveBeenCalledTimes(1)
-    expect(listCustomBundleBackups).toHaveBeenCalledTimes(1)
-    expect(backupCustomBundle).toHaveBeenCalledTimes(1)
-    expect(rollbackCustomBundle).toHaveBeenCalledTimes(1)
 
     adapter.dispose()
     expect(externalLocale.listenerCount()).toBe(0)
@@ -1269,33 +1228,22 @@ describe('createMockMemoryPageAdapter', () => {
     expect(blocked.saved).toBe(false)
     expect(blocked.rejectedReason).toBe('blocked_by_tombstone')
 
-    // List & read files + tombstones
+    // List & read files
     const files = await adapter.memory.listFiles('default')
     expect(files.files.some(f => f.kind === 'core')).toBe(true)
     expect(files.files.some(f => f.kind === 'conflict')).toBe(true)
     const coreContent = await adapter.memory.readFile('agents/default/CORE.md', 'default')
     expect(coreContent.content).toContain('# CORE Memory')
-
-    const tombstones = await adapter.memory.listTombstones({ agentId: 'default' })
-    expect(tombstones.entries.some(t => t.tombstoneId === forgotten.tombstoneId)).toBe(true)
+    expect(forgotten.tombstoneId).toBeTruthy()
 
     adapter.dispose()
   })
 
-  it('supports growth evaluation/review/rollback, dreaming transitions, historical pagination, and traces', async () => {
-    const adapter = createMockMemoryPageAdapter({ scenario: 'error' })
+  it('supports growth review and persona backup rollback in mock adapter', async () => {
+    const adapter = createMockMemoryPageAdapter({ scenario: 'default' })
 
-    // Clear initial error
-    expect(adapter.state.getSnapshot().lastMemoryError).not.toBeNull()
-    const clearRes = await adapter.memory.clearLastError()
-    expect(clearRes.cleared).toBe(true)
-    expect(adapter.state.getSnapshot().lastMemoryError).toBeNull()
-
-    // Growth proposals (agent_to_user only): filter, accept & rollback
-    const pending = await adapter.memory.listGrowthProposals({
-      agentId: 'default',
-      status: 'pending',
-    })
+    const pending =
+      adapter.state.getSnapshot().memorySnapshot?.agents?.default?.pendingGrowthProposals ?? []
     expect(pending).toHaveLength(1)
 
     const accepted = await adapter.memory.reviewGrowthProposal(pending[0]!.id!, {
@@ -1309,41 +1257,6 @@ describe('createMockMemoryPageAdapter', () => {
     const growthVersions = await adapter.memory.listGrowthPersonaVersions('default')
     expect(growthVersions.length).toBeGreaterThanOrEqual(3)
     await adapter.memory.rollbackGrowthPersonaVersion(accepted.proposal.backupVersionId!, 'default')
-
-    // Dreaming emits running -> idle transition deterministically
-    const observedStates: string[] = []
-    const unsub = adapter.state.subscribe(() => {
-      const s = adapter.state.getSnapshot().memorySnapshot?.agents?.default?.dreaming?.state
-      if (s) observedStates.push(s)
-    })
-    await adapter.memory.runDreaming('default')
-    unsub()
-    expect(observedStates).toContain('running')
-    expect(observedStates[observedStates.length - 1]).toBe('idle')
-
-    // Paginated historical sessions preview & selective consolidation
-    const page1 = await adapter.memory.previewHistoricalSessions({ agentId: 'default', limit: 3 })
-    expect(page1.items).toHaveLength(3)
-    expect(page1.hasMore).toBe(true)
-    expect(page1.nextCursor).toBe('3')
-
-    const page2 = await adapter.memory.previewHistoricalSessions({
-      agentId: 'default',
-      cursor: page1.nextCursor!,
-      limit: 3,
-    })
-    expect(page2.items).toHaveLength(3)
-    expect(page2.hasMore).toBe(true)
-
-    await adapter.memory.consolidateHistoricalSessions({
-      agentId: 'default',
-      sessionIds: [page1.items[0]!.sessionId, page1.items[1]!.sessionId],
-    })
-    const afterConsolidate = await adapter.memory.previewHistoricalSessions({ agentId: 'default' })
-    expect(afterConsolidate.sessionCount).toBe(page1.sessionCount - 2)
-
-    const traces = await adapter.memory.readDiagnosticTraces({ agentId: 'default', kind: 'dreaming' })
-    expect(traces.length).toBeGreaterThanOrEqual(2)
 
     adapter.dispose()
   })
@@ -1408,12 +1321,6 @@ describe('createMockMemoryPageAdapter', () => {
     const unlinked = await adapter.profiles.unlinkExternalPersona('scout', true)
     expect(unlinked.source.kind).toBe('managed')
     expect(unlinked.content.length).toBeGreaterThan(0)
-
-    // Custom bundle backup & rollback
-    const backup = await adapter.profiles.backupCustomBundle('code-reviewer', 'Before test')
-    expect(adapter.state.getSnapshot().customBundleBackups[0]?.backupId).toBe(backup.backupId)
-    const restoredBackup = await adapter.profiles.rollbackCustomBundle(backup.backupId)
-    expect(restoredBackup.backupId).toBe(backup.backupId)
 
     // Set active agent & delete protection on default
     await adapter.profiles.setActiveAgent('scout')
@@ -1563,12 +1470,6 @@ describe('createMockMemoryPageAdapter', () => {
     expect(adapter.state.getSnapshot().modelCatalogGroups).toEqual([])
     expect(adapter.state.getSnapshot().modelCatalogStatus).toBe('idle')
 
-    // [P2-08] live profiles.listProfiles() unwraps { activeAgentId, defaultAgentId, profiles } -> array
-    const listed = await adapter.profiles.listProfiles()
-    expect(Array.isArray(listed)).toBe(true)
-    expect(listed).toHaveLength(2)
-    expect(listed[1]?.agentId).toBe('nova')
-
     adapter.dispose()
   })
 
@@ -1667,82 +1568,6 @@ describe('createMockMemoryPageAdapter', () => {
     const deleted = await adapter.profiles.deleteUserPersona(created.personaId)
     expect(deleted).toEqual({ deletedPersonaId: created.personaId, activeUserPersonaId: null })
     expect(adapter.state.getSnapshot().activeUserPersonaId).toBeNull()
-
-    // Bundle export -> conflict without overwrite -> overwrite succeeds
-    const exported = await adapter.memory.exportBundle({
-      agentId: 'default',
-      destinationDir: '/backups/apsis-mem',
-    })
-    expect(exported.destinationDir).toBe('/backups/apsis-mem')
-    expect(exported.exportedFiles.length).toBeGreaterThan(0)
-
-    await expect(
-      adapter.memory.exportBundle({
-        agentId: 'default',
-        destinationDir: '/backups/apsis-mem',
-        overwrite: false,
-      }),
-    ).rejects.toMatchObject({ code: 'APSIS_MEMORY_EXPORT_TARGET_NOT_EMPTY' })
-
-    const overwritten = await adapter.memory.exportBundle({
-      agentId: 'nova',
-      destinationDir: '/backups/apsis-mem',
-      overwrite: true,
-    })
-    expect(overwritten.exportedFiles.length).toBeGreaterThan(0)
-
-    // Bundle import: merge, replace (with snapshotDir), ambiguous availableSlugs recovery
-    const merged = await adapter.memory.importBundle({
-      agentId: 'default',
-      sourceBundleDir: '/backups/apsis-mem',
-      mode: 'merge',
-      includeShared: true,
-    })
-    expect(merged.modeUsed).toBe('merge')
-    expect(merged.snapshotDir).toBeNull()
-    expect(merged.importedFiles).toContain('shared/facts.md')
-
-    const replaced = await adapter.memory.importBundle({
-      agentId: 'default',
-      sourceBundleDir: '/backups/apsis-mem',
-      mode: 'replace',
-    })
-    expect(replaced.modeUsed).toBe('replace')
-    expect(replaced.snapshotDir).toContain('.snapshots/pre-import-')
-
-    await expect(
-      adapter.memory.importBundle({
-        agentId: 'default',
-        sourceBundleDir: '/backups/ambiguous-pack',
-        mode: 'merge',
-      }),
-    ).rejects.toSatisfy((err: unknown) => {
-      const slugs = extractAmbiguousBundleSlugs(err)
-      return isAmbiguousBundleAgentError(err) && Array.isArray(slugs) && slugs.length >= 2
-    })
-
-    const resolvedImport = await adapter.memory.importBundle({
-      agentId: 'default',
-      sourceBundleDir: '/backups/ambiguous-pack',
-      sourceAgentId: 'nova',
-      mode: 'merge',
-    })
-    expect(resolvedImport.importedFiles.length).toBeGreaterThan(0)
-
-    // Disabled memory blocks import while allowing export
-    await adapter.setMemoryEnabled(false)
-    await expect(
-      adapter.memory.importBundle({
-        agentId: 'default',
-        sourceBundleDir: '/backups/apsis-mem',
-      }),
-    ).rejects.toSatisfy((err: unknown) => isMemoryDisabledError(err))
-
-    const exportWhileOff = await adapter.memory.exportBundle({
-      agentId: 'default',
-      destinationDir: '/backups/apsis-mem-offline',
-    })
-    expect(exportWhileOff.exportedFiles.length).toBeGreaterThan(0)
 
     adapter.dispose()
   })

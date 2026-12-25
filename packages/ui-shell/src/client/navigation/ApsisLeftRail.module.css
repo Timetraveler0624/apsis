@@ -243,20 +243,6 @@
     stroke-linejoin: round;
   }
 
-  .iconFill {
-    fill: currentColor;
-    stroke: none;
-  }
-
-  .iconWarm {
-    fill: currentColor;
-    stroke: none;
-  }
-
-  .railBtnActive .iconWarm {
-    fill: var(--apsis-warm);
-  }
-
   @keyframes apsisRailOrbHaloPulse {
     0%,
     100% {

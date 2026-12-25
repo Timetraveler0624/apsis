@@ -582,6 +582,17 @@ export function resolveSafeTargetPersonaFile(
   }
 }
 
+/**
+ * Unidirectional visibility filter shared by UI snapshots, HTTP `list_growth_proposals`,
+ * and `/memory proposals` (`D2-11` / `M09`): hides legacy unreviewable pending `user_to_agent`
+ * proposals while keeping historical accepted/rejected records readable.
+ */
+export function filterVisibleGrowthProposals(
+  records: readonly GrowthProposalRecord[],
+): GrowthProposalRecord[] {
+  return records.filter(p => !(p.direction === 'user_to_agent' && p.status === 'pending'))
+}
+
 export interface ReviewGrowthProposalOptions {
   readonly paths: AgentMemoryPaths
   readonly cas: CasFileStore
@@ -807,7 +818,7 @@ export function reviewAndApplyGrowthProposal(
       rendered,
       targetBefore.exists ? targetBefore.sha256 : null,
     )
-    // Clair 2B Convention #1: synchronously update `.snapshots/baseline/<rel>`!
+    // Step 2B Convention #1: synchronously update `.snapshots/baseline/<rel>`!
     const baselinePath = join(options.paths.baselineDir, targetInfo.relLabel)
     options.cas.write(baselinePath, rendered)
   } else {

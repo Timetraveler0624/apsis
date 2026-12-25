@@ -93,7 +93,6 @@ import type {
   ApsisAgentProfileSnapshot,
   CreateAgentProfileInput,
   CreateUserPersonaInput,
-  CustomBundleBackupSummary,
   DeleteAgentProfileOptions,
   DeleteAgentProfileResult,
   EditUserPromptInput,
@@ -199,7 +198,7 @@ const MODE_GUIDANCE_TASK_TEXT = [
 
 const MODE_GUIDANCE_CREATOR_TEXT = [
   '<apsis-session-mode mode="creator">',
-  'You are in Apsis Creator Mode for safely inspecting and customizing Apsis (presets, plugins, profiles, and local bundles) using available runtime reflection (`cordis_inspect_*`) and bundle management (`plugin_manager`) tools.',
+  'You are in Apsis Creator Mode for safely inspecting and customizing Apsis (presets, plugins, profiles, and local bundles) using available runtime reflection (`cordis_inspect`) and bundle management (`plugin_manager`) tools.',
   "- Respond in the user's language unless the user or your active persona instructions specify otherwise.",
   '- When available, load the `apsis-doc` and `dsh-doc` skills before proposing or making runtime or bundle changes.',
   '- Respect active plan-mode and approval rules; keep customizations inside local managed bundles, back up before risky mutations, verify changes after reload, and do not edit upstream core files unless explicitly requested.',
@@ -420,10 +419,6 @@ export interface ApsisAgentProfileService {
   ): Promise<ActivateTurnVersionResult>
   /** Pure read-only query of superseded assistant reply versions, superseded turns, and tool-turn state. */
   listTurnVersions(sessionOrId: Session | string): Promise<TurnVersionsListResult>
-
-  createCustomBundleBackup(bundleId: string, note?: string): CustomBundleBackupSummary
-  listCustomBundleBackups(): readonly CustomBundleBackupSummary[]
-  rollbackCustomBundleBackup(backupId: string): CustomBundleBackupSummary
 
   getSnapshot(): ApsisAgentProfileSnapshot
   subscribe(listener: (snapshot: ApsisAgentProfileSnapshot) => void): () => void
@@ -2109,7 +2104,13 @@ export function apply(ctx: Context, config: Config = {}): void {
         (ev.type === 'assistant/message' || (ev.type === 'user/message' && seq === startSeq)) &&
         (sliceSeqSet.has(seq) || (seq >= startSeq && seq <= endSeq))
       ) {
-        const explicitMsgTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+        const rawTurn = (ev.data as { turn?: unknown } | undefined)?.turn
+        const explicitMsgTurn = Number(rawTurn ?? 0)
+        // Sentinel `turn: 0` on a restored assistant/message marks a history-reactivated reply
+        // (`activateTurnVersion`) and must NOT fall back to the already-superseded `currentTurn` (`D2-01`).
+        if (ev.type === 'assistant/message' && rawTurn === 0) {
+          continue
+        }
         if (Number.isInteger(explicitMsgTurn) && explicitMsgTurn >= 1) {
           turns.add(explicitMsgTurn)
         } else if (sawExplicitTurnStart) {
@@ -2122,6 +2123,76 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     return [...turns].sort((a, b) => a - b)
+  }
+
+  const isRestoredSentinelAssistantSlice = (sliceEvents: readonly SessionEvent[]): boolean => {
+    const assistants = sliceEvents.filter(ev => ev.type === 'assistant/message')
+    return (
+      assistants.length > 0 &&
+      assistants.every(ev => Number((ev.data as { readonly turn?: unknown } | undefined)?.turn ?? 0) === 0)
+    )
+  }
+
+  const findLatestActivatedTurnFromEvents = (
+    allEvents: readonly SessionEvent[],
+    maxEventSeq?: number,
+  ): number | undefined => {
+    for (let i = allEvents.length - 1; i >= 0; i -= 1) {
+      const ev = allEvents[i]!
+      if (maxEventSeq !== undefined && Number(ev.seq) >= maxEventSeq) continue
+      const rec = pluginRecordOf(ev)
+      if (!rec || rec.type !== 'plugin:apsis-agent-profile/turn-versions') continue
+      const activated = (rec.data as { readonly activatedTurn?: unknown } | undefined)
+        ?.activatedTurn
+      if (typeof activated === 'number' && Number.isInteger(activated) && activated >= 1) {
+        return activated
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Shared active trailing turn resolver for `activateTurnVersion`, `regenerateLastTurn`, and `editUserPrompt` (`D2-01`).
+   * Recognizes restored sentinel `assistant/message` (`turn: 0, step: 0`) slices and recovers their true active turn
+   * from the latest `plugin:apsis-agent-profile/turn-versions` `activatedTurn` record instead of falling back to an
+   * already-superseded `currentTurn`.
+   */
+  const resolveActiveTrailingReplacedTurns = (
+    allEvents: readonly SessionEvent[],
+    sliceEvents: readonly SessionEvent[],
+    startSeq: number,
+    endSeq: number,
+    options?: { readonly maxEventSeq?: number },
+  ): { readonly turns: number[]; readonly fromRestoredSentinel: boolean } => {
+    if (isRestoredSentinelAssistantSlice(sliceEvents)) {
+      const activated = findLatestActivatedTurnFromEvents(allEvents, options?.maxEventSeq)
+      return {
+        turns: activated !== undefined ? [activated] : [],
+        fromRestoredSentinel: true,
+      }
+    }
+    return {
+      turns: extractTurnNumbersFromEventSlice(allEvents, sliceEvents, startSeq, endSeq),
+      fromRestoredSentinel: false,
+    }
+  }
+
+  const computeNextTurnVersionNumber = (
+    allEvents: readonly SessionEvent[],
+    summary: TurnVersionsListResult,
+  ): number => {
+    let maxRecordedVersion = 0
+    for (const ev of allEvents) {
+      const rec = pluginRecordOf(ev)
+      if (!rec || rec.type !== 'plugin:apsis-agent-profile/turn-versions') continue
+      const ver = (rec.data as { readonly version?: unknown } | undefined)?.version
+      if (typeof ver === 'number' && Number.isInteger(ver) && ver > maxRecordedVersion) {
+        maxRecordedVersion = ver
+      }
+    }
+    const summaryMax =
+      summary.versions.length > 0 ? summary.versions[summary.versions.length - 1]!.version : 0
+    return Math.max(maxRecordedVersion, summaryMax) + 1
   }
 
   const EMPTY_TURN_VERSIONS_LIST: TurnVersionsListResult = {
@@ -2443,6 +2514,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         let effectiveStartSeq: number
         let effectiveEndSeq: number
         let replacedTurnNumbersForFallback: number[] = []
+        let replacedFromRestoredSentinel = false
 
         if (!hasAssistantReply) {
           // M2: Recover a dangling replacement `user/message` at the surface tail (e.g. after crash or memory rollback failure).
@@ -2470,12 +2542,15 @@ export function apply(ctx: Context, config: Config = {}): void {
               ((s >= effectiveStartSeq && s <= effectiveEndSeq) || priorCitedSeqs.has(s))
             )
           })
-          replacedTurnNumbersForFallback = extractTurnNumbersFromEventSlice(
+          const resolvedPrior = resolveActiveTrailingReplacedTurns(
             events,
             priorShadowedEvents,
             effectiveStartSeq,
             effectiveEndSeq,
+            { maxEventSeq: Number(origUserEvent.seq) },
           )
+          replacedTurnNumbersForFallback = resolvedPrior.turns
+          replacedFromRestoredSentinel = resolvedPrior.fromRestoredSentinel
 
           const existingSummary = computeTurnVersionsSummaryFromEvents(events)
           if (!existingSummary.versions.some(v => v.startSeq === effectiveStartSeq)) {
@@ -2485,10 +2560,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               ? extractUserPromptText(priorUserEv.data.content)
               : extractUserPromptText(origUserEvent.data.content)
             const regenChain = resolveUserReplacementChain(eventBySeq, Number(tailUserSeq))
-            const nextVersion =
-              existingSummary.versions.length > 0
-                ? existingSummary.versions[existingSummary.versions.length - 1]!.version + 1
-                : 1
+            const nextVersion = computeNextTurnVersionNumber(events, existingSummary)
             const primaryTurn =
               replacedTurnNumbersForFallback.length > 0
                 ? replacedTurnNumbersForFallback[replacedTurnNumbersForFallback.length - 1]
@@ -2529,17 +2601,16 @@ export function apply(ctx: Context, config: Config = {}): void {
           effectiveEndSeq = Number(endSeq)
 
           const priorSummary = computeTurnVersionsSummaryFromEvents(events)
-          const nextVersion =
-            priorSummary.versions.length > 0
-              ? priorSummary.versions[priorSummary.versions.length - 1]!.version + 1
-              : 1
+          const nextVersion = computeNextTurnVersionNumber(events, priorSummary)
           const assistantText = extractAssistantTextFromEvents(trailingEvents)
-          replacedTurnNumbersForFallback = extractTurnNumbersFromEventSlice(
+          const resolvedCurrent = resolveActiveTrailingReplacedTurns(
             events,
             trailingEvents,
             effectiveStartSeq,
             effectiveEndSeq,
           )
+          replacedTurnNumbersForFallback = resolvedCurrent.turns
+          replacedFromRestoredSentinel = resolvedCurrent.fromRestoredSentinel
           const primaryTurn =
             replacedTurnNumbersForFallback.length > 0
               ? replacedTurnNumbersForFallback[replacedTurnNumbersForFallback.length - 1]
@@ -2581,11 +2652,23 @@ export function apply(ctx: Context, config: Config = {}): void {
           )
         }
 
-        // H4: Strictly await memory rollback BEFORE exiting maintenance & waking the model!
-        // Any rollback failure aborts regeneration without invoking `liveAgent.followup(sentinel)`.
+        // H4 + D2-01: Strictly await memory rollback BEFORE exiting maintenance & waking the model!
+        // When replacing a reactivated `turn: 0` sentinel reply, invoke `reconcileSessionTurnReplacement`
+        // directly with the recovered `activatedTurn` so memory rollback never misses the reactivated turn.
         const memSvc = getMemorySvc()
         if (memSvc) {
-          if (typeof memSvc.reconcileReplacementEvent === 'function') {
+          if (
+            replacedFromRestoredSentinel &&
+            replacedTurnNumbersForFallback.length > 0 &&
+            typeof memSvc.reconcileSessionTurnReplacement === 'function'
+          ) {
+            await memSvc.reconcileSessionTurnReplacement({
+              sessionId: cleanSid,
+              agentId: resolveAgentIdForSession(liveAgent.session),
+              replacedTurnNumbers: replacedTurnNumbersForFallback,
+              rewindDreamSeqTo: Math.max(0, effectiveStartSeq - 1),
+            })
+          } else if (typeof memSvc.reconcileReplacementEvent === 'function') {
             await memSvc.reconcileReplacementEvent(liveAgent.session, replacementEvent)
           } else if (
             typeof memSvc.reconcileSessionTurnReplacement === 'function' &&
@@ -3031,8 +3114,22 @@ export function apply(ctx: Context, config: Config = {}): void {
             evToReconcile: SessionEvent,
             fallbackTurns: readonly number[],
             rewindStartSeq: number,
+            fromRestoredSentinel = false,
           ): Promise<void> => {
             if (!memSvc) return
+            if (
+              fromRestoredSentinel &&
+              fallbackTurns.length > 0 &&
+              typeof memSvc.reconcileSessionTurnReplacement === 'function'
+            ) {
+              await memSvc.reconcileSessionTurnReplacement({
+                sessionId: cleanSid,
+                agentId: resolveAgentIdForSession(liveAgent.session),
+                replacedTurnNumbers: fallbackTurns,
+                rewindDreamSeqTo: Math.max(0, rewindStartSeq - 1),
+              })
+              return
+            }
             if (typeof memSvc.reconcileReplacementEvent === 'function') {
               await memSvc.reconcileReplacementEvent(liveAgent.session, evToReconcile)
             } else if (
@@ -3053,10 +3150,15 @@ export function apply(ctx: Context, config: Config = {}): void {
             sliceEvs: readonly SessionEvent[],
             sSeq: number,
             eSeq: number,
-          ): number[] => {
-            const turnSet = new Set<number>(
-              extractTurnNumbersFromEventSlice(allEvs, sliceEvs, sSeq, eSeq),
-            )
+            maxEventSeq?: number,
+          ): { readonly turns: number[]; readonly fromRestoredSentinel: boolean } => {
+            const resolved = resolveActiveTrailingReplacedTurns(allEvs, sliceEvs, sSeq, eSeq, {
+              ...(maxEventSeq === undefined ? {} : { maxEventSeq }),
+            })
+            if (resolved.fromRestoredSentinel) {
+              return resolved
+            }
+            const turnSet = new Set<number>(resolved.turns)
             // P1-05: Capture both the open turn owning `sSeq` (where `turn/start` precedes `user/message`)
             // and any subsequent retry turns started at or after `sSeq`!
             let curTurn = 0
@@ -3078,7 +3180,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (openTurnAtStart !== null && openTurnAtStart >= 1) {
               turnSet.add(openTurnAtStart)
             }
-            return [...turnSet].sort((a, b) => a - b)
+            return { turns: [...turnSet].sort((a, b) => a - b), fromRestoredSentinel: false }
           }
 
           let replacementEvent: SessionEvent
@@ -3087,6 +3189,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           let editedText: string
           let editedAt: string
           let replacedTurnNumbers: number[]
+          let replacedFromRestoredSentinel = false
 
           if (
             isDanglingReplacement &&
@@ -3111,12 +3214,15 @@ export function apply(ctx: Context, config: Config = {}): void {
                 ((s >= effectiveStartSeq && s <= effectiveEndSeq) || priorCitedSeqs.has(s))
               )
             })
-            replacedTurnNumbers = collectSupersededTurns(
+            const collectedPrior = collectSupersededTurns(
               events,
               priorShadowedEvents,
               effectiveStartSeq,
               effectiveEndSeq,
+              Number(origUserEvent.seq),
             )
+            replacedTurnNumbers = collectedPrior.turns
+            replacedFromRestoredSentinel = collectedPrior.fromRestoredSentinel
 
             const existingSummary = computeTurnVersionsSummaryFromEvents(events)
             if (!existingSummary.versions.some(v => v.startSeq === effectiveStartSeq)) {
@@ -3125,10 +3231,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               const previousPromptText = priorUserEv
                 ? extractUserPromptText(priorUserEv.data.content)
                 : undefined
-              const nextVersion =
-                existingSummary.versions.length > 0
-                  ? existingSummary.versions[existingSummary.versions.length - 1]!.version + 1
-                  : 1
+              const nextVersion = computeNextTurnVersionNumber(events, existingSummary)
               const primaryTurn =
                 replacedTurnNumbers.length > 0
                   ? replacedTurnNumbers[replacedTurnNumbers.length - 1]
@@ -3159,8 +3262,28 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (isDanglingReplacement) {
               const priorStart = Number(origUserEvent.surfaceOp.startSeq)
               const priorEnd = Number(origUserEvent.surfaceOp.endSeq)
-              const priorTurns = collectSupersededTurns(events, [], priorStart, priorEnd)
-              await reconcileMem(origUserEvent, priorTurns, priorStart)
+              const priorCited = new Set<number>(
+                Array.isArray(origUserEvent.sourceEventSeqs)
+                  ? origUserEvent.sourceEventSeqs.map(s => Number(s))
+                  : [],
+              )
+              const priorEvs = events.filter(ev => {
+                const s = Number(ev.seq)
+                return s < Number(origUserEvent.seq) && ((s >= priorStart && s <= priorEnd) || priorCited.has(s))
+              })
+              const priorCollected = collectSupersededTurns(
+                events,
+                priorEvs,
+                priorStart,
+                priorEnd,
+                Number(origUserEvent.seq),
+              )
+              await reconcileMem(
+                origUserEvent,
+                priorCollected.turns,
+                priorStart,
+                priorCollected.fromRestoredSentinel,
+              )
               assertNotAborted()
             }
 
@@ -3183,17 +3306,16 @@ export function apply(ctx: Context, config: Config = {}): void {
             editedAt = new Date().toISOString()
 
             const priorSummary = computeTurnVersionsSummaryFromEvents(events)
-            const nextVersion =
-              priorSummary.versions.length > 0
-                ? priorSummary.versions[priorSummary.versions.length - 1]!.version + 1
-                : 1
+            const nextVersion = computeNextTurnVersionNumber(events, priorSummary)
             const assistantText = extractAssistantTextFromEvents(trailingEvents)
-            replacedTurnNumbers = collectSupersededTurns(
+            const collectedCurrent = collectSupersededTurns(
               events,
               trailingEvents,
               Number(tailUserSeq),
               effectiveEndSeq,
             )
+            replacedTurnNumbers = collectedCurrent.turns
+            replacedFromRestoredSentinel = collectedCurrent.fromRestoredSentinel
             const primaryTurn =
               replacedTurnNumbers.length > 0
                 ? replacedTurnNumbers[replacedTurnNumbers.length - 1]
@@ -3233,7 +3355,12 @@ export function apply(ctx: Context, config: Config = {}): void {
             )
           }
 
-          await reconcileMem(replacementEvent, replacedTurnNumbers, effectiveStartSeq)
+          await reconcileMem(
+            replacementEvent,
+            replacedTurnNumbers,
+            effectiveStartSeq,
+            replacedFromRestoredSentinel,
+          )
           assertNotAborted()
 
           // P1-06: Re-check inbox and enqueue guarded sentinel wake INSIDE maintenance so cancellation
@@ -3807,55 +3934,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? extractUserPromptText(rootOriginalEvent.data.content)
         : currentPromptText
 
-      const trailingAssistantEvents = trailingEvents.filter(ev => ev.type === 'assistant/message')
-      const trailingIsRestoredSentinel =
-        trailingAssistantEvents.length > 0 &&
-        trailingAssistantEvents.every(
-          ev => Number((ev.data as { readonly turn?: unknown } | undefined)?.turn ?? 0) === 0,
-        )
-
-      let currentReplacedTurns = trailingIsRestoredSentinel
-        ? []
-        : extractTurnNumbersFromEventSlice(
-            events,
-            trailingEvents,
-            Number(tailUserSeq),
-            Number(asstReplaceEndSeq),
-          )
-      if (currentReplacedTurns.length === 0) {
-        // When swapping away from a previously reactivated version whose restored assistant used
-        // maintenance sentinel `turn: 0`, recover its active turn number from the latest activation record.
-        for (let i = events.length - 1; i >= 0; i -= 1) {
-          const rec = pluginRecordOf(events[i]!)
-          if (!rec || rec.type !== 'plugin:apsis-agent-profile/turn-versions') continue
-          const activated = (rec.data as { readonly activatedTurn?: unknown } | undefined)
-            ?.activatedTurn
-          if (typeof activated === 'number' && Number.isInteger(activated) && activated >= 1) {
-            currentReplacedTurns = [activated]
-            break
-          }
-        }
-      }
+      const resolvedCurrent = resolveActiveTrailingReplacedTurns(
+        events,
+        trailingEvents,
+        Number(tailUserSeq),
+        Number(asstReplaceEndSeq),
+      )
+      const currentReplacedTurns = resolvedCurrent.turns
       const currentPrimaryTurn =
         currentReplacedTurns.length > 0
           ? currentReplacedTurns[currentReplacedTurns.length - 1]
           : undefined
 
-      let maxRecordedVersion = 0
-      for (const ev of events) {
-        const rec = pluginRecordOf(ev)
-        if (!rec || rec.type !== 'plugin:apsis-agent-profile/turn-versions') continue
-        const ver = (rec.data as { readonly version?: unknown } | undefined)?.version
-        if (typeof ver === 'number' && Number.isInteger(ver) && ver > maxRecordedVersion) {
-          maxRecordedVersion = ver
-        }
-      }
-      const nextVersion = Math.max(
-        maxRecordedVersion,
-        priorSummary.versions.length > 0
-          ? priorSummary.versions[priorSummary.versions.length - 1]!.version
-          : 0,
-      ) + 1
+      const nextVersion = computeNextTurnVersionNumber(events, priorSummary)
       const replacedAt = new Date().toISOString()
 
       // 1. Replace current trailing turn (adjacent recall + user prompt + assistant reply) on the model surface
@@ -3931,6 +4022,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const finalSummary = computeTurnVersionsSummaryFromEvents(
         readSessionEventsSafe(liveAgent.session),
       )
+      emitChange()
       return {
         sessionId: cleanSid,
         activatedVersion: targetVersion,
@@ -4023,7 +4115,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       userPersonas: store.listUserPersonas(),
       availablePresets: cachedPresets,
       sessions: sessionsMap,
-      customBundleBackups: store.listCustomBundleBackups(),
       lastError: effectiveLastError,
     }
   }
@@ -4126,7 +4217,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const memorySvc = getExtendedMemorySvc()
     memorySvc?.assertAgentIdleForPartnerMutation?.(agentId)
 
-    // P1-05: Also verify partner is not actively speaking/queued/compacting in any Lounge group room
+    // P1-05 + G01: Also verify partner is not actively speaking/routing/queued/compacting in any Lounge group room
     const groupChatSvc = (
       ctx as unknown as {
         get(k: 'apsisGroupChat'):
@@ -4138,6 +4229,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                   readonly memberAgentIds?: readonly string[]
                   readonly relay?: {
                     readonly phase?: string
+                    readonly busy?: boolean
                     readonly thinkingAgentId?: string | null
                     readonly queuedAgentIds?: readonly string[]
                     readonly pendingUserQueueSize?: number
@@ -4157,7 +4249,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         relay.thinkingAgentId === agentId ||
         (relay.queuedAgentIds ?? []).includes(agentId) ||
         (isActiveMember &&
-          ((relay.phase !== undefined && relay.phase !== 'idle') ||
+          (relay.busy === true ||
+            (relay.phase !== undefined && relay.phase !== 'idle') ||
             (relay.pendingUserQueueSize ?? 0) > 0))
       if (isDirectlyBusy) {
         throw new AgentProfileError(
@@ -4168,12 +4261,21 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    // P1-05: Also verify no background automation trigger is currently running for this partner
+    // P1-05 + A01: Also verify no background automation trigger is currently running for this partner
+    // (including probe execution & session creation phases represented by `runningAgentIds` and `rules`).
     const triggersSvc = (
       ctx as unknown as {
         get(k: 'apsisTriggers'):
           | {
               getSnapshot?(): {
+                readonly runningAgentIds?: readonly string[]
+                readonly rules?: readonly {
+                  readonly id: string
+                  readonly name?: string
+                  readonly agentId?: string
+                  readonly running?: boolean
+                  readonly status?: string
+                }[]
                 readonly triggers?: readonly {
                   readonly id: string
                   readonly name?: string
@@ -4186,8 +4288,22 @@ export function apply(ctx: Context, config: Config = {}): void {
           | undefined
       }
     ).get('apsisTriggers')
-    const triggers = triggersSvc?.getSnapshot?.()?.triggers ?? []
-    for (const tr of triggers) {
+    const triggersSnap = triggersSvc?.getSnapshot?.()
+    const runningAgentIds = Array.isArray(triggersSnap?.runningAgentIds)
+      ? triggersSnap.runningAgentIds
+      : []
+    if (runningAgentIds.includes(agentId)) {
+      throw new AgentProfileError(
+        `Partner "${agentId}" has a background trigger currently running; wait until it finishes.`,
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+    const triggerRules = [
+      ...(Array.isArray(triggersSnap?.rules) ? triggersSnap.rules : []),
+      ...(Array.isArray(triggersSnap?.triggers) ? triggersSnap.triggers : []),
+    ]
+    for (const tr of triggerRules) {
       if (tr.agentId === agentId && (tr.running === true || tr.status === 'running')) {
         throw new AgentProfileError(
           `Partner "${agentId}" has a background trigger ("${tr.name || tr.id}") currently running; wait until it finishes.`,
@@ -4385,10 +4501,40 @@ export function apply(ctx: Context, config: Config = {}): void {
       return updated
     },
     deleteProfile(rawAgentId) {
-      const res = store.deleteProfile(rawAgentId, {
+      const safeId = assertSafeAgentSlug(rawAgentId)
+      if (activeLifecycleAgents.has(safeId)) {
+        throw new AgentProfileError(
+          `Agent "${safeId}" already has a delete/restore/purge operation in progress.`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+      if (safeId === store.getDefaultAgentId()) {
+        throw new AgentProfileError(
+          `Default agent profile "${safeId}" cannot be deleted.`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+      if (!store.getProfile(safeId)) {
+        throw new AgentProfileError(
+          `Agent profile "${safeId}" not found.`,
+          'APSIS_AGENT_NOT_FOUND',
+          404,
+        )
+      }
+      // A01 + G01: Enforce cross-service busy checks (active memory turn, Lounge room routing/busy,
+      // running automation triggers) on the synchronous deleteProfile entry as well.
+      assertPartnerIdleAcrossServices(safeId)
+      const res = store.deleteProfile(safeId, {
         preserveArchivedSnapshot: false,
         purgeAgentDir: false,
       })
+      try {
+        getExtendedMemorySvc()?.clearSessionAgentBindingsForAgent?.(safeId)
+      } catch {
+        // Best-effort binding cleanup
+      }
       invalidateOrphanCache()
       emitChange()
       return {
@@ -4636,17 +4782,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     editUserPrompt,
     activateTurnVersion,
     listTurnVersions,
-    createCustomBundleBackup(bundleId, note) {
-      const snap = store.createCustomBundleBackup(bundleId, note)
-      emitChange()
-      return snap
-    },
-    listCustomBundleBackups: () => store.listCustomBundleBackups(),
-    rollbackCustomBundleBackup(backupId) {
-      const restored = store.rollbackCustomBundleBackup(backupId)
-      emitChange()
-      return restored
-    },
     getSnapshot: buildSnapshot,
     subscribe(listener) {
       listeners.add(listener)
@@ -4674,6 +4809,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       persistedFrozenSessions.clear()
       frozenUserPersonaBySession.clear()
       persistedFrozenUserSessions.clear()
+      frozenModeGuidanceBySession.clear()
+      persistedFrozenModeGuidanceSessions.clear()
       frozenBlockedSkillsBySession.clear()
       warnedOverlapSessions.clear()
       startedSessions.clear()
@@ -5921,12 +6058,6 @@ export function apply(ctx: Context, config: Config = {}): void {
             ...(payload.note ? { note: payload.note } : {}),
             ...(payload.cwd ? { cwd: payload.cwd } : {}),
           })
-        case 'backup_custom_bundle':
-          return service.createCustomBundleBackup(payload.bundleId, payload.note)
-        case 'list_custom_bundle_backups':
-          return service.listCustomBundleBackups()
-        case 'rollback_custom_bundle':
-          return service.rollbackCustomBundleBackup(payload.backupId)
         case 'regenerate_last_turn':
           return regenerateLastTurn(payload.sessionId)
         case 'edit_user_prompt':

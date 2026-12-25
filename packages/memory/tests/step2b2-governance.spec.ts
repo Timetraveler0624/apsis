@@ -89,7 +89,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     const memFork = root.plugin(ApsisMemory, {
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
@@ -97,7 +97,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     await new Promise(resolve => setTimeout(resolve, 50))
     try {
       const memory = root.apsisMemory
-      await memory.addQuickNote('团子常用快捷键是 Alt+Shift+S。', 'liora')
+      await memory.addQuickNote('阿澈常用快捷键是 Alt+Shift+S。', 'lyra')
 
       const sharedFirstUserMsg = createUserMessage({
         id: 'msg_root_lineage_01' as ReturnType<typeof createUserMessage>['id'],
@@ -164,7 +164,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
 
       // `readonly` blocks all writes (`addQuickNote` & `forgetItem`) while keeping `searchMemory` open!
       await expect(
-        memory.addQuickNote('平行分支里的设定不应写入长期记忆', 'liora', 'sess_fork_child'),
+        memory.addQuickNote('平行分支里的设定不应写入长期记忆', 'lyra', 'sess_fork_child'),
       ).rejects.toThrow(SessionMemoryPermissionError)
       await expect(
         memory.forgetItem('m_nonexistent', { sessionId: 'sess_fork_child' }),
@@ -198,7 +198,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     const memFork = root.plugin(ApsisMemory, {
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
@@ -206,7 +206,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     await new Promise(resolve => setTimeout(resolve, 50))
     try {
       const memory = root.apsisMemory
-      const paths = memory.topology.ensureAgentScaffold('liora')
+      const paths = memory.topology.ensureAgentScaffold('lyra')
 
       const u1 = createUserMessage({
         source: { kind: 'user' },
@@ -243,7 +243,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
 
       // Consolidate Turns 1 & 2 via Dreaming
       await memory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
             sessionId: 'linear_undo',
@@ -262,13 +262,13 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
                 {
                   op: 'add_item',
                   target: 'facts_and_prefs',
-                  text: '团子桌面壁纸是星空深蓝配色。',
+                  text: '阿澈桌面壁纸是星空深蓝配色。',
                   turnNumbers: [1],
                 },
                 {
                   op: 'add_item',
                   target: 'facts_and_prefs',
-                  text: '团子打算用 MongoDB 存储运行日志。',
+                  text: '阿澈打算用 MongoDB 存储运行日志。',
                   turnNumbers: [2],
                 },
                 {
@@ -388,8 +388,12 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
         ]
       },
       async stat(id: SessionId) {
-        if (String(id) === 'sess_main_10') return { location: { kind: 'jsonl', path: parentLogFile } }
-        if (String(id) === 'sess_sub_10_child') return { location: { kind: 'jsonl', path: childSubLogFile } }
+        if (String(id) === 'sess_main_10' && existsSync(parentLogFile)) {
+          return { location: { kind: 'jsonl', path: parentLogFile } }
+        }
+        if (String(id) === 'sess_sub_10_child' && existsSync(childSubLogFile)) {
+          return { location: { kind: 'jsonl', path: childSubLogFile } }
+        }
         return undefined
       },
     } as unknown as Context['sessionPersistence'])
@@ -407,7 +411,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     const memFork = root.plugin(ApsisMemory, {
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       manualTagWritebackQuietMs: 250,
       autoDreamOnIdle: false,
@@ -416,7 +420,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     await new Promise(resolve => setTimeout(resolve, 60))
     try {
       const memory = root.apsisMemory
-      const paths = memory.topology.ensureAgentScaffold('liora')
+      const paths = memory.topology.ensureAgentScaffold('lyra')
 
       // Seed:
       // 1. An active item that the user will manually delete in editor (`m_manual_del`)
@@ -427,13 +431,13 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
         [
           {
             id: 'm_manual_del',
-            text: '团子随手记的一条待手改删除测试项。',
+            text: '阿澈随手记的一条待手改删除测试项。',
             src: ['s_other#t1'],
             since: '2026-11-18',
           },
           {
             id: 'm_keep_editor',
-            text: '团子书桌上放着一盏暖光台灯。',
+            text: '阿澈书桌上放着一盏暖光台灯。',
             src: ['s_other#t2'],
             since: '2026-11-18',
           },
@@ -454,7 +458,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
         ],
       )
       memory.cas.write(paths.itemFiles.facts_and_prefs, serializeAtomicDocument(seedDoc))
-      await memory.reconcileAgentIndex('liora', true, false)
+      await memory.reconcileAgentIndex('lyra', true, false)
 
       // 3A. Simulate external user editing `facts_and_prefs.md` directly in VS Code / Notepad and deleting `m_manual_del`!
       const rawEdited = readFileSync(paths.itemFiles.facts_and_prefs, 'utf8')
@@ -472,7 +476,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
 
       // 3B. Run 30-day archiving: `m_expired_45d` moves to `items/archive/facts_and_prefs.md`, `m_recent_5d` stays in main file!
       const archRes = await memory.archiveExpiredItems({
-        agentId: 'liora',
+        agentId: 'lyra',
         todayDate: '2026-11-18',
         archiveAfterDays: 30,
       })
@@ -487,7 +491,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
 
       // 3C. Delete `sess_main_10`: cascades to `sess_sub_10_child`, wipes both JSONL dirs, triggers `sessionQuery` reconcile,
       //     AND deletes `m_expired_45d` even inside `items/archive/facts_and_prefs.md`!
-      const delRes = await memory.deleteSessionCascade('sess_main_10', { agentId: 'liora' })
+      const delRes = await memory.deleteSessionCascade('sess_main_10', { agentId: 'lyra' })
       expect(delRes.cascadedSessionIds).toEqual(['sess_main_10', 'sess_sub_10_child'])
       expect(delRes.purgedPersistedSessionLogs).toBe(2)
       expect(existsSync(parentLogDir)).toBe(false)
@@ -514,7 +518,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     const memFork = root.plugin(ApsisMemory, {
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
@@ -522,11 +526,11 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     await new Promise(resolve => setTimeout(resolve, 50))
     try {
       const memory = root.apsisMemory
-      const paths = memory.topology.ensureAgentScaffold('liora')
+      const paths = memory.topology.ensureAgentScaffold('lyra')
 
       // Session 1: First passing mention -> Tier 2 `passersby.md` (`proof:1`)
       await memory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
             sessionId: 'soc_1',
@@ -561,7 +565,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
 
       // Sessions 2 & 3: Repeated meaningful interactions -> `proof` reaches 3 -> auto-promotes to Tier 1 `relations/<slug>.md`!
       await memory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
             sessionId: 'soc_2',
@@ -609,7 +613,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       expect(cardText).toContain('# 小林')
       expect(cardText).toContain('雪球')
       expect(cardText).toContain(`derived_from: ${linItemId}`)
-      // Clair 2B Convention #1: baseline synchronously matches derived relation card!
+      // Celia 2B Convention #1: baseline synchronously matches derived relation card!
       expect(cardBaseline).toBe(cardText)
 
       // Tier 1 acquaintance card does NOT consume `CORE.md` top-level quota (`Spec §2.2.2`)!
@@ -631,7 +635,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     const memFork = root.plugin(ApsisMemory, {
       memoryRootDir: join(sandbox, 'memory'),
       externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
@@ -639,7 +643,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
     await new Promise(resolve => setTimeout(resolve, 50))
     try {
       const memory = root.apsisMemory
-      const paths = memory.topology.ensureAgentScaffold('liora')
+      const paths = memory.topology.ensureAgentScaffold('lyra')
 
       const initialSelfContent = memory.cas.read(paths.selfCognitionFile).content
 
@@ -669,7 +673,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
 
       // 5B. User accepts Agent's suggestion -> Backup created & pinned block applied!
       const confirmed = await memory.reviewGrowthProposal(proposalId, {
-        agentId: 'liora',
+        agentId: 'lyra',
         actor: 'user',
         decision: 'accept',
       })
@@ -685,9 +689,9 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       )
 
       // 5D. Rollback to saved persona version restores exact byte-for-byte original `self.md` & baseline!
-      const versions = memory.listPersonaVersions('liora')
+      const versions = memory.listPersonaVersions('lyra')
       expect(versions).toHaveLength(1)
-      await memory.rollbackPersonaVersion(versions[0]!.versionId, 'liora')
+      await memory.rollbackPersonaVersion(versions[0]!.versionId, 'lyra')
       expect(memory.cas.read(paths.selfCognitionFile).content).toBe(initialSelfContent)
       expect(memory.cas.read(join(paths.baselineDir, 'cognition', 'self.md')).content).toBe(
         initialSelfContent,
@@ -696,15 +700,15 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       // 5E. Verify `llm/stream` strips purged/forgotten `itemId`s from historical `apsis:memory-recall` messages in live sessions!
       const { itemId: transientNoteId } = await memory.addQuickNote(
         '临时待遗忘召回项 LIVE_STREAM_PURGE_TEST',
-        'liora',
+        'lyra',
       )
       const { itemId: survivingNoteId } = await memory.addQuickNote(
         '长期保留召回项 LIVE_STREAM_KEEP_TEST',
-        'liora',
+        'lyra',
       )
 
       const recallMsg = buildMemoryRecallUserMessage({
-        agentId: 'liora',
+        agentId: 'lyra',
         hits: [
           {
             itemId: transientNoteId,
@@ -725,7 +729,7 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
         ],
       })
 
-      await memory.forgetItem(transientNoteId, { agentId: 'liora', reason: 'cleanup test' })
+      await memory.forgetItem(transientNoteId, { agentId: 'lyra', reason: 'cleanup test' })
 
       const streamOptions = {
         purpose: 'agent',

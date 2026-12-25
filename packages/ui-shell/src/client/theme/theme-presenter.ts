@@ -2,7 +2,7 @@
  * Apsis global theme DOM presenter (`@apsis-ai/ui-shell`).
  *
  * Parity with native `@deepseek-ai/dsh-client-ui-layout` `ThemePresenter` plus Apsis Phase 4 Batch 0
- * requirements (`collab/23_phase4_batch0_brief_clair.md` §3):
+ * dark-shell projection requirements:
  * - Forces dark DOM projection (`html.style.colorScheme = 'dark'`,
  *   `html[data-ds-theme-source="dark"]`, `body[data-ds-dark-theme=""]`) even when the user's
  *   persisted native preference resolves to `light`.

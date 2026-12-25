@@ -71,7 +71,6 @@ import {
   type NavigationSessionItem,
 } from '../src/client/navigation/index.js'
 import {
-  ApsisAtlasPlaceholder,
   ApsisWindowSillHome,
   createApsisHeroFrameSlot,
   createApsisWindowSillBrandMarkSlot,
@@ -870,7 +869,7 @@ describe('Module 1 — Analytical Spring & Motion Engine (springEngine.ts)', () 
 // ---------------------------------------------------------------------------
 
 describe('Module 2 — Spatial Shell Store & ApsisShellView v0.3 upgrades', () => {
-  it('supports posture state machine (home/focus/page/atlas), persisted drawerPinned, and floating-card/docked-wing rightbarCardMode', () => {
+  it('supports posture state machine (home/focus/page/atlas), persisted drawerPinned, and full-height docked-wing rightbar', () => {
     const storage = createMemoryStorage()
     const store = createApsisLayoutStore({
       initialWidth: 1800,
@@ -911,20 +910,14 @@ describe('Module 2 — Spatial Shell Store & ApsisShellView v0.3 upgrades', () =
     store.setPosture('atlas')
     expect(store.getState().posture).toBe('atlas')
 
-    // Rightbar card mode: wide-screen defaults to full-height docked-wing (UX-4); explicit floating-card still supported
+    // Wide-screen rightbar always docks full-height (`docked-wing`)
     store.openRightbar(true, false)
     expect(resolveShellGeometry(store.getState()).rightbarMode).toBe('docked')
     expect(resolveShellGeometry(store.getState()).rightbarCardMode).toBe('docked-wing')
 
-    store.setRightbarCardMode('floating-card')
-    expect(store.getState().rightbarCardMode).toBe('floating-card')
     store.setRightbarWidth(460)
-    expect(store.getState().rightbarCardMode).toBe('docked-wing')
+    expect(store.getState().rightbarWidth).toBe(460)
     expect(resolveShellGeometry(store.getState()).rightbarCardMode).toBe('docked-wing')
-
-    // Explicit switch back to floating-card
-    store.setRightbarCardMode('floating-card')
-    expect(store.getState().rightbarCardMode).toBe('floating-card')
 
     // Narrow <1600 floats without squeezing main reading column
     store.setAppWidth(1360)
@@ -935,12 +928,11 @@ describe('Module 2 — Spatial Shell Store & ApsisShellView v0.3 upgrades', () =
     expect(gNarrow.dockedTrackW).toBe(0)
   })
 
-  it('renders ApsisShellView with spatial rail, fit-content/pinned drawer, page glass shell, rightbar floating-card, aura & outline mounts', () => {
+  it('renders ApsisShellView with spatial rail, fit-content/pinned drawer, page glass shell, docked-wing rightbar, aura & outline mounts', () => {
     const store = createApsisLayoutStore({
       initialWidth: 1800,
       initialPosture: 'focus',
       spatialRailEnabled: true,
-      initialRightbarCardMode: 'floating-card',
       storage: createMemoryStorage(),
     })
     store.openRightbar(true, false)
@@ -965,8 +957,8 @@ describe('Module 2 — Spatial Shell Store & ApsisShellView v0.3 upgrades', () =
     expect(htmlFocus).toContain('data-apsis-posture="focus"')
     expect(htmlFocus).toContain('data-apsis-spatial-rail="true"')
     expect(htmlFocus).toContain('data-apsis-floating-drawer-open="true"')
-    expect(htmlFocus).toContain('data-apsis-rightbar-card-mode="floating-card"')
-    expect(htmlFocus).toContain('data-apsis-rightbar-card-wrap="floating-card"')
+    expect(htmlFocus).toContain('data-apsis-rightbar-card-mode="docked-wing"')
+    expect(htmlFocus).not.toContain('data-apsis-rightbar-card-wrap="floating-card"')
     expect(htmlFocus).toContain('data-apsis-slot="rail"')
     expect(htmlFocus).toContain('data-apsis-slot="session-drawer"')
     expect(htmlFocus).toContain('data-apsis-slot="bottom-aura"')
@@ -1612,38 +1604,11 @@ describe('Module 4 — Unified Window Sill Home, DSH Hero Adapters & Atlas Place
     })
   })
 
-  it('renders ApsisAtlasPlaceholder with neutral bilingual copy and one-click return callback', () => {
-    mountInteractive(({ doc }) => {
-      const container = doc.createElement('div')
-      doc.body.appendChild(container)
-      const root = createRoot(container as unknown as Element)
-      const onBack = vi.fn()
-
-      act(() => {
-        root.render(createElement(ApsisAtlasPlaceholder, { onReturnToWorkspace: onBack, t: tZh }))
-      })
-
-      const stage = container.querySelector('[data-apsis-atlas-placeholder="true"]')!
-      expect(stage.textContent).toContain(tZh('home.atlasPlaceholder.title'))
-      expect(stage.textContent).toContain(tZh('home.atlasPlaceholder.back'))
-
-      act(() => {
-        container.querySelector('[data-apsis-atlas-back="true"]')!.click()
-      })
-      expect(onBack).toHaveBeenCalledTimes(1)
-
-      act(() => {
-        root.unmount()
-      })
-    })
-  })
-
   it('keeps all new Batch 2 CSS modules strictly layered inside @layer apsis-base with zero hardcoded visual literals', () => {
     const cssFiles = [
       'src/client/navigation/ApsisLeftRail.module.css',
       'src/client/navigation/ApsisSessionDrawer.module.css',
       'src/client/home/ApsisWindowSillHome.module.css',
-      'src/client/home/ApsisAtlasPlaceholder.module.css',
     ]
 
     for (const rel of cssFiles) {

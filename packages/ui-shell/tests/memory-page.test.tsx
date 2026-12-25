@@ -9,15 +9,13 @@ import { createShellTranslator } from '../src/client/i18n.js'
 import {
   AgentCreateView,
   ApsisMemoryPage,
-  createMockMemoryPageAdapter,
   type ApsisMemoryPageAdapter,
   type MemoryPageDeepLinkEnvelope,
   type MockMemoryPageAdapterOptions,
 } from '../src/client/memory-page/index.js'
-import {
-  createMockSettingsAdapter,
-  type ApsisSettingsAdapter,
-} from '../src/client/settings/index.js'
+import { createMockMemoryPageAdapter } from '../src/client/memory-page/mock-adapters.js'
+import type { ApsisSettingsAdapter } from '../src/client/settings/index.js'
+import { createMockSettingsAdapter } from '../src/client/settings/mock-adapters.js'
 import { MemoryDefaultsSection } from '../src/client/settings/components/MemoryDefaultsSection.js'
 import { settingsControlsCss } from '../src/client/settings/components/SettingsControls.js'
 
@@ -1253,8 +1251,8 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       })
 
       expect(container.querySelector('[data-testid="memory-item-m_def0040g4h"]')).toBeNull()
-      const tombstones = await adapter.memory.listTombstones({ agentId: 'default', scope: 'agent' })
-      expect(tombstones.entries.some(e => e.itemId === 'm_def0040g4h')).toBe(true)
+      const remaining = await adapter.memory.listItems({ agentId: 'default' })
+      expect(remaining.items.some(e => e.itemId === 'm_def0040g4h')).toBe(false)
 
       // 5. Open raw File Inspector drawer (CORE.md -> HANDOFF.md -> conflict file -> Escape closes)
       await act(async () => {

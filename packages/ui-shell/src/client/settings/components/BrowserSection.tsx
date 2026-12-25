@@ -400,12 +400,6 @@ export function BrowserSection({
     })
   }
 
-  const setWriteError = (field: BrowserFieldName, message: string): void => {
-    if (writeQueue.errors[field] === message) return
-    writeQueue.errors[field] = message
-    notifyBrowserWriteQueue(writeQueue)
-  }
-
   const clearWriteError = (field: BrowserFieldName): void => {
     if (!(field in writeQueue.errors)) return
     delete writeQueue.errors[field]

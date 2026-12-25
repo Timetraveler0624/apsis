@@ -88,7 +88,7 @@ const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
 const sandboxes: string[] = []
 function makeSandbox(label: string): string {
-  const dir = mkdtempSync(join(tmpdir(), `apsis-clair-r2-${label}-`))
+  const dir = mkdtempSync(join(tmpdir(), `apsis-celia-r2-${label}-`))
   sandboxes.push(dir)
   return dir
 }
@@ -165,7 +165,7 @@ async function bootRealHost(label: string, opts: HostBootOptions = {}) {
       externalIndexRootDir: join(root, 'cache', 'memory-index'),
       externalModelsCacheDir: join(root, 'cache', 'models'),
       externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
       ...opts.memoryConfig,
@@ -189,16 +189,16 @@ async function say(agent: { followup(m: any): void; whenIdle(): Promise<void> },
 const organizerCallsOf = (calls: readonly string[]) =>
   calls.filter(c => c.includes('"organizer"'))
 
-describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes)', () => {
+describe('Step 2B Celia Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes)', () => {
   it('1. [R2-P1-01] isolates cross-agent private transcripts in memory_read_origin (live & cold), blocks incognito/pendingDelete, and bounds wide #tA-B ranges', async () => {
     const { ctx, mem } = await bootRealHost('r2-p1-01')
     try {
-      const clairHandle = await ctx.agents.create({
-        sessionId: brandString<SessionId>('clair-private-room'),
+      const celiaHandle = await ctx.agents.create({
+        sessionId: brandString<SessionId>('celia-private-room'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      mem.bindSessionToAgent(clairHandle.agent.session, 'clair')
-      await say(clairHandle.agent, '其实我很怕打雷，这件事我只跟澄澄说过。顺便一提，我住在杭州。')
+      mem.bindSessionToAgent(celiaHandle.agent.session, 'celia')
+      await say(celiaHandle.agent, '其实我很怕打雷，这件事我只跟栖桐说过。顺便一提，我住在杭州。')
 
       mem.cas.write(
         mem.topology.sharedFactsFile,
@@ -206,69 +206,69 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
           appendAtomicItems(parseAtomicDocument('# Shared Facts\n'), [
             {
               id: 'm_sharedcity',
-              text: '团子住在杭州。',
-              src: ['s_clair-private-room#t1'],
+              text: '阿澈住在杭州。',
+              src: ['s_celia-private-room#t1'],
               since: '2026-11-20',
             },
           ]),
         ),
       )
 
-      const { agent: liora } = await ctx.agents.create({
-        sessionId: brandString<SessionId>('liora-room'),
+      const { agent: lyra } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('lyra-room'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      await say(liora, '你好呀。')
+      await say(lyra, '你好呀。')
 
       const originTool = ctx.tools.get('memory_read_origin')!
 
-      // Live cross-agent check: Liora sees distilled shared fact text, NEVER Clair's raw transcript!
+      // Live cross-agent check: Lyra sees distilled shared fact text, NEVER Celia's raw transcript!
       const liveCrossOut = (await originTool.execute(
         { itemId: 'm_sharedcity' },
-        { agent: liora } as any,
+        { agent: lyra } as any,
       )) as { found: boolean; text?: string; excerpts?: { userText: string }[] }
       expect(liveCrossOut.found).toBe(true)
-      expect(liveCrossOut.text).toBe('团子住在杭州。')
+      expect(liveCrossOut.text).toBe('阿澈住在杭州。')
       expect(liveCrossOut.excerpts).toEqual([])
       expect(JSON.stringify(liveCrossOut)).not.toContain('怕打雷')
 
-      // Same-agent check: Clair CAN read her own session's excerpt
+      // Same-agent check: Celia CAN read her own session's excerpt
       const sameAgentOut = (await originTool.execute(
         { itemId: 'm_sharedcity' },
-        { agent: clairHandle.agent } as any,
+        { agent: celiaHandle.agent } as any,
       )) as { found: boolean; excerpts?: { userText: string }[] }
       expect(sameAgentOut.excerpts?.length).toBe(1)
       expect(sameAgentOut.excerpts?.[0]?.userText).toContain('怕打雷')
 
-      // Dispose Clair's live session -> verify COLD `observeSession` path STILL blocks Liora!
-      await clairHandle.dispose()
-      expect(ctx.agents.get(brandString<SessionId>('clair-private-room'))).toBeUndefined()
+      // Dispose Celia's live session -> verify COLD `observeSession` path STILL blocks Lyra!
+      await celiaHandle.dispose()
+      expect(ctx.agents.get(brandString<SessionId>('celia-private-room'))).toBeUndefined()
 
       const coldCrossOut = (await originTool.execute(
         { itemId: 'm_sharedcity' },
-        { agent: liora } as any,
+        { agent: lyra } as any,
       )) as { found: boolean; excerpts?: { userText: string }[] }
       expect(coldCrossOut.found).toBe(true)
       expect(coldCrossOut.excerpts).toEqual([])
       expect(JSON.stringify(coldCrossOut)).not.toContain('怕打雷')
 
-      // Wide range `#t1-10` on Liora's own session -> bounded to 4 head/tail endpoints (`1, 2, 9, 10`)!
-      const { agent: multiTurnLiora } = await ctx.agents.create({
-        sessionId: brandString<SessionId>('liora-wide-turns'),
+      // Wide range `#t1-10` on Lyra's own session -> bounded to 4 head/tail endpoints (`1, 2, 9, 10`)!
+      const { agent: multiTurnLyra } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('lyra-wide-turns'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
       for (let t = 1; t <= 10; t += 1) {
-        await say(multiTurnLiora, `第 ${String(t)} 轮对话内容。`)
+        await say(multiTurnLyra, `第 ${String(t)} 轮对话内容。`)
       }
-      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const lyraPaths = mem.topology.ensureAgentScaffold('lyra')
       mem.cas.write(
-        lioraPaths.itemFiles.facts_and_prefs,
+        lyraPaths.itemFiles.facts_and_prefs,
         serializeAtomicDocument(
           appendAtomicItems(parseAtomicDocument('# Facts\n'), [
             {
               id: 'm_widerange',
               text: '十轮长跨度讨论总结。',
-              src: ['s_liora-wide-turns#t1-10'],
+              src: ['s_lyra-wide-turns#t1-10'],
               since: '2026-11-20',
             },
           ]),
@@ -276,7 +276,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       )
       const wideOut = (await originTool.execute(
         { itemId: 'm_widerange' },
-        { agent: liora } as any,
+        { agent: lyra } as any,
       )) as { excerpts?: { turnNumber: number }[] }
       expect(wideOut.excerpts?.map(e => e.turnNumber)).toEqual([1, 2, 9, 10])
     } finally {
@@ -380,7 +380,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
 
       const prompts: string[] = []
       await mem.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         async customInvokeLlm(call) {
           prompts.push(call.prompt)
           return { text: '{"operations":[]}', totalTokens: 60 }
@@ -432,7 +432,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       expect(organizerCallsOf(llmCalls)).toHaveLength(0)
 
       // Opt-in preview makes 0 LLM calls and reports exact session & turn count
-      const preview = await mem.previewHistoricalSessions('liora')
+      const preview = await mem.previewHistoricalSessions('lyra')
       expect(preview.sessionCount).toBe(4)
       expect(preview.totalTurns).toBe(4)
       expect(preview.estimatedInputTokens).toBeGreaterThan(3_600)
@@ -440,7 +440,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
 
       // Opt-in bounded import (`maxSessions: 1`) consolidates ONLY 1 session (uses 100 mock tokens -> within 150 budget)
       const imp1 = await mem.consolidateHistoricalSessions({
-        agentId: 'liora',
+        agentId: 'lyra',
         maxSessions: 1,
       })
       expect(imp1.processedSessions).toBe(1)
@@ -449,14 +449,14 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       // Push today's usage above `dailyBackgroundTokenBudget` (150) via a second import call (total = 200 >= 150),
       // then verify a third background Dreaming call is halted by the daily budget circuit breaker!
       const imp2 = await mem.consolidateHistoricalSessions({
-        agentId: 'liora',
+        agentId: 'lyra',
         maxSessions: 1,
       })
       expect(imp2.processedSessions).toBe(1)
       expect(ctx.apsisCoreInfra.isDailyBudgetExceeded()).toBe(true)
 
       const halted = await mem.consolidateHistoricalSessions({
-        agentId: 'liora',
+        agentId: 'lyra',
         maxSessions: 2,
       })
       expect(halted.processedSessions).toBe(0)
@@ -481,7 +481,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       },
       (p, c) => cas.write(p, c, null),
     )
-    const paths = topology.ensureAgentScaffold('liora')
+    const paths = topology.ensureAgentScaffold('lyra')
 
     const base: GrowthProposalRecord = {
       id: 'gp_r2probe',
@@ -537,7 +537,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
     const externalDir = join(dir, 'external-home')
     mkdirSync(externalDir, { recursive: true })
     const externalAgentsMd = join(externalDir, 'AGENTS.md')
-    writeFileSync(externalAgentsMd, '# Liora\n\n原始第一段。\n', 'utf8')
+    writeFileSync(externalAgentsMd, '# Lyra\n\n原始第一段。\n', 'utf8')
 
     // Unassigned proposal (`targetRelPath: undefined`) MUST fail if accepted without `targetRelPath` or `explicitPersonaFilePath` (`R2-P2-10`)
     expect(() =>
@@ -568,8 +568,8 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
 
     // User manually edits `AGENTS.md` BOTH before and after the growth block -> rollback removes ONLY the marker block!
     const withUserEdits = readFileSync(externalAgentsMd, 'utf8')
-      .replace('原始第一段。', '原始第一段（团子手工微调版）。')
-      .concat('\n## 团子后续手写的新章节\n保留这段！\n')
+      .replace('原始第一段。', '原始第一段（阿澈手工微调版）。')
+      .concat('\n## 阿澈后续手写的新章节\n保留这段！\n')
     writeFileSync(externalAgentsMd, withUserEdits, 'utf8')
 
     rollbackPersonaToVersion({
@@ -578,8 +578,8 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       versionId: applied.backupVersion!.versionId,
     })
     const afterRollback = readFileSync(externalAgentsMd, 'utf8')
-    expect(afterRollback).toContain('原始第一段（团子手工微调版）。')
-    expect(afterRollback).toContain('## 团子后续手写的新章节')
+    expect(afterRollback).toContain('原始第一段（阿澈手工微调版）。')
+    expect(afterRollback).toContain('## 阿澈后续手写的新章节')
     expect(afterRollback).not.toContain('保持简洁留白。')
     expect(afterRollback).not.toContain('apsis-growth:start')
 
@@ -730,7 +730,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       },
       (p, c) => cas.write(p, c, null),
     )
-    topo.ensureAgentScaffold('liora')
+    topo.ensureAgentScaffold('lyra')
     writeFileSync(lineagePath, '{corrupted json!!!', 'utf8')
     const recovered = loadSessionLineageLedger(lineagePath)
     expect(recovered.sessions).toEqual({})
@@ -740,9 +740,9 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
     expect(quarantined.length).toBe(1)
 
     // B. All-invalid Dreaming ops trigger failure backoff (`failedParseCount: 1`) without advancing watermarks,
-    // AND `cognition/relations/团子.md` maps via `sanitizePersonSlug` while bogus targets stay `undefined` (`R2-P2-09`, `R2-P2-10`)!
+    // AND `cognition/relations/阿澈.md` maps via `sanitizePersonSlug` while bogus targets stay `undefined` (`R2-P2-09`, `R2-P2-10`)!
     const failDreamRes = await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology: topo,
       cas,
       sharePublicFacts: false,
@@ -773,13 +773,13 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
     expect(failDreamRes.failedParseCount).toBe(1)
     expect(failDreamRes.droppedInvalidOpCount).toBe(1)
     const dreamStateAfterFail = loadPersistedDreamingState(
-      topo.forAgent('liora').dreamingStateFile,
+      topo.forAgent('lyra').dreamingStateFile,
     )
     expect(dreamStateAfterFail.sessions['bad-ops-sess']).toBeUndefined()
     expect(dreamStateAfterFail.failedAttempts?.['bad-ops-sess']?.count).toBe(1)
 
     const validRelDreamRes = await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology: topo,
       cas,
       sharePublicFacts: false,
@@ -803,10 +803,10 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
             operations: [
               {
                 op: 'propose_growth_card',
-                title: '对团子的关系认知补充',
-                summary: '团子喜欢直接坦诚的沟通。',
-                proposedContent: '团子偏爱直奔重点、不绕弯子的交流。',
-                targetRelPath: 'cognition/relations/团子.md',
+                title: '对阿澈的关系认知补充',
+                summary: '阿澈喜欢直接坦诚的沟通。',
+                proposedContent: '阿澈偏爱直奔重点、不绕弯子的交流。',
+                targetRelPath: 'cognition/relations/阿澈.md',
                 turnNumbers: [1],
               },
               {
@@ -825,10 +825,10 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
     })
     expect(validRelDreamRes.growthProposalsCount).toBe(2)
     const proposals = parseGrowthProposalRecords(
-      cas.read(topo.forAgent('liora').growthProposalsFile).content,
+      cas.read(topo.forAgent('lyra').growthProposalsFile).content,
     )
     expect(proposals[0]?.targetRelPath).toBe(
-      `cognition/relations/${sanitizePersonSlug('团子')}.md`,
+      `cognition/relations/${sanitizePersonSlug('阿澈')}.md`,
     )
     expect(proposals[1]?.targetRelPath).toBeUndefined()
 
@@ -986,28 +986,28 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
 
       // `pendingDelete` live-reopen guard + snapshot exposure (`R2-P2-04`)
       upsertSessionLineageEntry(mem.topology.sessionLineageFile, 'interrupted-del-sess', {
-        agentId: 'liora',
+        agentId: 'lyra',
         pendingDelete: {
-          primaryAgentId: 'liora',
-          affectedAgentIds: ['liora'],
+          primaryAgentId: 'lyra',
+          affectedAgentIds: ['lyra'],
           cascadedSessionIds: ['interrupted-del-sess'],
         },
       })
       expect(mem.getSessionMode('interrupted-del-sess')).toBe('readonly')
       expect(mem.getSnapshot().pendingDeleteSessionIds).toContain('interrupted-del-sess')
 
-      // True LRU (`R2-P2-06`): live session bound to `'clair'` survives >75 ephemeral cold lookups without eviction!
-      const { agent: liveClair } = await ctx.agents.create({
-        sessionId: brandString<SessionId>('live-clair-lru'),
+      // True LRU (`R2-P2-06`): live session bound to `'celia'` survives >75 ephemeral cold lookups without eviction!
+      const { agent: liveCelia } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('live-celia-lru'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
-      mem.bindSessionToAgent(liveClair.session, 'clair')
+      mem.bindSessionToAgent(liveCelia.session, 'celia')
       for (let i = 0; i < 80; i += 1) {
         const tempSession = createTestSession(brandString<SessionId>(`ephemeral-cold-${String(i)}`))
-        mem.bindSessionToAgent(tempSession, 'liora')
+        mem.bindSessionToAgent(tempSession, 'lyra')
       }
-      expect(mem.getSnapshot().sessionAgents['live-clair-lru']).toBe('clair')
-      expect(mem.resolveAgentIdForSession(liveClair.session)).toBe('clair')
+      expect(mem.getSnapshot().sessionAgents['live-celia-lru']).toBe('celia')
+      expect(mem.resolveAgentIdForSession(liveCelia.session)).toBe('celia')
     } finally {
       await ctx.fiber.dispose()
     }

@@ -63,7 +63,7 @@ const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
 const sandboxes: string[] = []
 function makeSandbox(label: string): string {
-  const dir = mkdtempSync(join(tmpdir(), `apsis-clair-r3-${label}-`))
+  const dir = mkdtempSync(join(tmpdir(), `apsis-celia-r3-${label}-`))
   sandboxes.push(dir)
   return dir
 }
@@ -134,7 +134,7 @@ async function bootRealHost(label: string, opts: BootOptions = {}) {
     externalIndexRootDir: join(root, 'cache', 'memory-index'),
     externalModelsCacheDir: join(root, 'cache', 'models'),
     externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-    defaultAgentId: 'liora',
+    defaultAgentId: 'lyra',
     embedding: { mode: 'disabled' },
     autoDreamOnIdle: false,
     ...opts.memoryConfig,
@@ -160,7 +160,7 @@ async function say(agent: { followup(m: any): void; whenIdle(): Promise<void> },
 const organizerCallsOf = (calls: readonly string[]) =>
   calls.filter(c => c.includes('"organizer"'))
 
-describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P3s)', () => {
+describe('Step 2B Celia Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P3s)', () => {
   it('1. [R3-P1-01, R3-P2-01] seals disabled-only sessions from history preview/import via metadata-only event marker + firstEnabledAt, and reconstructs agent ownership & disabled windows after ledger quarantine', async () => {
     const offOnlyRoot = makeSandbox('r3-p1-01')
     {
@@ -195,11 +195,11 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
         reply: '{"operations":[]}',
       })
       try {
-        const preview = await mem.previewHistoricalSessions('liora')
+        const preview = await mem.previewHistoricalSessions('lyra')
         expect(preview.sessionIds).not.toContain('off-only-room')
         expect(preview.sessionCount).toBe(0)
 
-        const imported = await mem.consolidateHistoricalSessions({ agentId: 'liora' })
+        const imported = await mem.consolidateHistoricalSessions({ agentId: 'lyra' })
         expect(imported.processedSessions).toBe(0)
         expect(organizerCallsOf(llmCalls).some(c => c.includes('抗焦虑'))).toBe(false)
       } finally {
@@ -208,7 +208,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
       }
     }
 
-    // Quarantine scenario (`R3-P2-01`): Clair's session + disabled window survives torn `.session-lineage.json`!
+    // Quarantine scenario (`R3-P2-01`): Celia's session + disabled window survives torn `.session-lineage.json`!
     const quarantineRoot = makeSandbox('r3-p2-01')
     let ledgerPath = ''
     {
@@ -216,11 +216,11 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
       try {
         ledgerPath = mem.topology.sessionLineageFile
         const { agent } = await ctx.agents.create({
-          sessionId: brandString<SessionId>('clair-room'),
+          sessionId: brandString<SessionId>('celia-room'),
           agentOptions: { provider: 'mock', model: 'm' },
         })
-        mem.bindSessionToAgent(agent.session, 'clair')
-        await say(agent, '只对澄澄说：我的小名叫阿澄。')
+        mem.bindSessionToAgent(agent.session, 'celia')
+        await say(agent, '只对栖桐说：我的小名叫阿澄。')
       } finally {
         await ctx.fiber.dispose()
         await sleep(50)
@@ -233,7 +233,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
       })
       try {
         const resumed = await ctx.agents.resume({
-          resumeSessionId: brandString<SessionId>('clair-room'),
+          resumeSessionId: brandString<SessionId>('celia-room'),
           agentOptions: { provider: 'mock', model: 'm' },
         } as any)
         await say(resumed.agent, '关着记忆时：我下周要去做体检复查。')
@@ -244,7 +244,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
     }
 
     // Corrupt `.session-lineage.json` as in a sync-drive conflict
-    writeFileSync(ledgerPath, '{"sessions": {"clair-room": {"agentId": "cla', 'utf8')
+    writeFileSync(ledgerPath, '{"sessions": {"celia-room": {"agentId": "cla', 'utf8')
 
     const { ctx, mem, llmCalls } = await bootRealHost('r3-q3', {
       rootDir: quarantineRoot,
@@ -252,27 +252,27 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
       reply: '{"operations":[]}',
     })
     try {
-      const lioraPreview = await mem.previewHistoricalSessions('liora')
-      expect(lioraPreview.sessionIds).toEqual([])
-      await mem.consolidateHistoricalSessions({ agentId: 'liora' })
+      const lyraPreview = await mem.previewHistoricalSessions('lyra')
+      expect(lyraPreview.sessionIds).toEqual([])
+      await mem.consolidateHistoricalSessions({ agentId: 'lyra' })
       expect(organizerCallsOf(llmCalls)).toHaveLength(0)
 
-      const rebuilt = loadSessionLineageLedger(ledgerPath).sessions['clair-room']
-      expect(rebuilt?.agentId).toBe('clair')
+      const rebuilt = loadSessionLineageLedger(ledgerPath).sessions['celia-room']
+      expect(rebuilt?.agentId).toBe('celia')
       expect((rebuilt?.disabledSeqRanges ?? []).length).toBeGreaterThan(0)
 
-      // When Clair herself dreams, she sees her enabled turn ('阿澄') and NEVER the disabled window ('体检复查')!
-      const clairPrompts: string[] = []
+      // When Celia herself dreams, she sees her enabled turn ('阿澄') and NEVER the disabled window ('体检复查')!
+      const celiaPrompts: string[] = []
       await mem.runDreaming({
-        agentId: 'clair',
+        agentId: 'celia',
         async customInvokeLlm(call) {
-          clairPrompts.push(call.prompt)
+          celiaPrompts.push(call.prompt)
           return { text: '{"operations":[]}', totalTokens: 40 }
         },
       })
-      const joinedClair = clairPrompts.join('\n')
-      expect(joinedClair).toContain('阿澄')
-      expect(joinedClair).not.toContain('体检复查')
+      const joinedCelia = celiaPrompts.join('\n')
+      expect(joinedCelia).toContain('阿澄')
+      expect(joinedCelia).not.toContain('体检复查')
     } finally {
       await ctx.fiber.dispose()
     }
@@ -350,13 +350,13 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
         model: 'summarizer',
       })
 
-      const handoffText = mem.cas.read(mem.topology.forAgent('liora').handoffFile).content
+      const handoffText = mem.cas.read(mem.topology.forAgent('lyra').handoffFile).content
       expect(handoffText).not.toContain('辞职')
       expect(handoffText).toContain('番茄牛腩面')
 
       const prompts: string[] = []
       await ctx.apsisMemory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         async customInvokeLlm(call) {
           prompts.push(call.prompt)
           return { text: '{"operations":[]}', totalTokens: 50 }
@@ -382,7 +382,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
       },
       (p, c) => cas.write(p, c, null),
     )
-    const paths = topology.ensureAgentScaffold('liora')
+    const paths = topology.ensureAgentScaffold('lyra')
 
     // R3-P2-02: User retargeting an Agent-proposed card clears `agentApproved` and stays `pending` until Agent confirms!
     const agentCard: GrowthProposalRecord = {
@@ -391,9 +391,9 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
       status: 'pending',
       createdAt: '2026-11-20T00:00:00.000Z',
       updatedAt: '2026-11-20T00:00:00.000Z',
-      title: '关于团子的一条关系认知',
-      summary: '团子喜欢被直接指出问题。',
-      proposedContent: '团子更喜欢直说。',
+      title: '关于阿澈的一条关系认知',
+      summary: '阿澈喜欢被直接指出问题。',
+      proposedContent: '阿澈更喜欢直说。',
       evidenceSrc: ['s_x#t1'],
       userApproved: false,
       agentApproved: true,
@@ -426,7 +426,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
       decision: 'accept',
     })
     expect(agentConfirmed.applied).toBe(true)
-    expect(cas.read(paths.coreFile).content).toContain('团子更喜欢直说。')
+    expect(cas.read(paths.coreFile).content).toContain('阿澈更喜欢直说。')
 
     // R3-P3-01: Fixed-point idempotence on stacked `#` headings
     const stackedInput = {
@@ -515,7 +515,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
           await sleep(5)
           upsertSessionLineageEntry(ledgerPath, `ghost-deleted-${String(k)}`, {
             origin: 'foreground',
-            agentId: 'liora',
+            agentId: 'lyra',
             mode: 'write',
             lastKnownSeq: 10,
           })
@@ -534,7 +534,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
 
         const prompts: string[] = []
         const res = await mem.runDreaming({
-          agentId: 'liora',
+          agentId: 'lyra',
           async customInvokeLlm(call) {
             prompts.push(call.prompt)
             return { text: '{"operations":[]}', totalTokens: 40 }
@@ -581,7 +581,7 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
 
       const prompts: string[] = []
       await ctx.apsisMemory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         async customInvokeLlm(call) {
           prompts.push(call.prompt)
           return { text: '{"operations":[]}', totalTokens: 40 }

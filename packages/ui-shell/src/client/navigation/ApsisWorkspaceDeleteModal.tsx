@@ -63,19 +63,30 @@ export function ApsisWorkspaceDeleteModal({
   const dialogTitleId = useId()
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null)
+  const deletingRef = useRef(deleting)
+  deletingRef.current = deleting
+  const onCancelRef = useRef(onCancel)
+  onCancelRef.current = onCancel
 
-  // Save/restore focus and trap Tab inside the high-risk alertdialog while mounted.
+  // D4A-17: Stabilize focus save/restore lifecycle on dialog open/close only (never release background
+  // focus early when `deleting` toggles to `true` and disables child buttons), and keep focus trapped
+  // on the dialog container itself when all child controls are temporarily disabled.
+  const isOpen = Boolean(target)
   useEffect(() => {
-    if (!target || typeof document === 'undefined') return
+    if (!isOpen || typeof document === 'undefined') return
     const previousFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
-    cancelBtnRef.current?.focus?.()
+    if (cancelBtnRef.current && !cancelBtnRef.current.disabled) {
+      cancelBtnRef.current.focus?.()
+    } else {
+      dialogRef.current?.focus?.()
+    }
 
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        if (!deleting) onCancel()
+        if (!deletingRef.current) onCancelRef.current()
         return
       }
       if (event.key === 'Tab' && dialogRef.current) {
@@ -84,7 +95,11 @@ export function ApsisWorkspaceDeleteModal({
             'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
           ),
         )
-        if (focusables.length === 0) return
+        if (focusables.length === 0) {
+          event.preventDefault()
+          dialogRef.current.focus?.()
+          return
+        }
         const first = focusables[0]!
         const last = focusables[focusables.length - 1]!
         const active = document.activeElement as HTMLElement | null
@@ -106,7 +121,15 @@ export function ApsisWorkspaceDeleteModal({
         previousFocus.focus()
       }
     }
-  }, [target, deleting, onCancel])
+  }, [isOpen])
+
+  // Keep focus anchored inside the dialog while deleting disables all buttons.
+  useEffect(() => {
+    if (!isOpen || !deleting || typeof document === 'undefined') return
+    if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
+      dialogRef.current.focus?.()
+    }
+  }, [isOpen, deleting])
 
   if (!target) return null
 
@@ -135,6 +158,7 @@ export function ApsisWorkspaceDeleteModal({
     >
       <div
         ref={dialogRef}
+        tabIndex={-1}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby={dialogTitleId}

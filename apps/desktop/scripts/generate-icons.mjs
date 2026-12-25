@@ -15,7 +15,7 @@
  *   node apps/desktop/scripts/generate-icons.mjs
  */
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,17 +33,38 @@ const requireFromUiShell = createRequire(join(REPO_ROOT, 'packages', 'ui-shell',
 const { chromium } = requireFromUiShell('playwright-core')
 
 function findChromium() {
-  const candidates = [
-    process.env.APSIS_CHROMIUM_PATH,
-    join(process.env.LOCALAPPDATA || '', 'ms-playwright', 'chromium-1228', 'chrome-win64', 'chrome.exe'),
+  const candidates = [process.env.APSIS_CHROMIUM_PATH]
+  try {
+    const pwExec = chromium.executablePath()
+    if (pwExec) candidates.push(pwExec)
+  } catch {
+    // Ignore unresolved Playwright executable path
+  }
+  const msPlaywrightDir = process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, 'ms-playwright')
+    : ''
+  if (msPlaywrightDir && existsSync(msPlaywrightDir)) {
+    try {
+      const dirs = readdirSync(msPlaywrightDir)
+        .filter((name) => /^chromium-\d+$/.test(name))
+        .sort()
+        .reverse()
+      for (const dir of dirs) {
+        candidates.push(join(msPlaywrightDir, dir, 'chrome-win64', 'chrome.exe'))
+      }
+    } catch {
+      // Ignore unreadable cache directory
+    }
+  }
+  candidates.push(
     'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/usr/bin/chromium',
     '/usr/bin/google-chrome',
-  ].filter(Boolean)
+  )
 
-  for (const candidate of candidates) {
+  for (const candidate of candidates.filter(Boolean)) {
     if (existsSync(candidate)) return candidate
   }
   return undefined

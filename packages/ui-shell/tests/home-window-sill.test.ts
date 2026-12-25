@@ -18,7 +18,6 @@ import {
   type ApsisModePresetViewLike,
   type HostObservable,
 } from '../src/client/chat/index.js'
-import { aggregateSubagentsAndTasks } from '../src/client/wing/wing-model.js'
 import {
   ApsisLeftRail,
   buildCharacterNavItems,
@@ -2149,7 +2148,7 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
     expect(envCss).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*width:\s*var\(--apsis-switch-thumb\);/u)
   })
 
-  it('applies Clair aesthetic audit: responsive greeting clamp, de-carded Away strip, Hero chat placeholder attrs, neutral non-warning tokens, and 1-char avatar initials', () => {
+  it('applies Design aesthetic audit: responsive greeting clamp, de-carded Away strip, Hero chat placeholder attrs, neutral non-warning tokens, and 1-char avatar initials', () => {
     const tokensCss = readFileSync(resolve(pkgRoot, 'src', 'styles', 'tokens.css'), 'utf8')
     expect(tokensCss).toMatch(/--apsis-home-greeting-size:\s+clamp\(32px,\s*2\.2vw,\s*44px\);/u)
     expect(tokensCss).toMatch(/--apsis-hero-chat-placeholder:\s*"";/u)
@@ -2175,9 +2174,9 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
     expect(formatSingleAvatarInitial('Assistant', 'As')).toBe('A')
     expect(formatSingleAvatarInitial('assistant')).toBe('A')
     expect(formatSingleAvatarInitial('Alex Reviewer')).toBe('A')
-    expect(formatSingleAvatarInitial('洛洛', '洛洛')).toBe('洛')
-    expect(formatSingleAvatarInitial('Clair', '✨')).toBe('✨')
-    expect(formatSingleAvatarInitial('Clair', 'https://example.com/a.png')).toBe('C')
+    expect(formatSingleAvatarInitial('沐瑶', '沐瑶')).toBe('沐')
+    expect(formatSingleAvatarInitial('Celia', '✨')).toBe('✨')
+    expect(formatSingleAvatarInitial('Celia', 'https://example.com/a.png')).toBe('C')
     expect(formatSingleAvatarInitial('   ')).toBe('?')
 
     const characters: NavigationCharacterItem[] = [
@@ -2192,8 +2191,8 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
       },
       {
         agentId: 'a_luo',
-        displayName: '洛洛',
-        avatar: '洛洛',
+        displayName: '沐瑶',
+        avatar: '沐瑶',
         presence: 'awake',
         sessionCount: 1,
         runningSessionCount: 0,
@@ -2211,9 +2210,9 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
     )
     expect(homeMarkup).toContain(`data-apsis-chat-placeholder="${tZh('home.composer.placeholderChat')}"`)
     expect(homeMarkup).toContain('<span aria-hidden="true">A</span>')
-    expect(homeMarkup).toContain('<span aria-hidden="true">洛</span>')
+    expect(homeMarkup).toContain('<span aria-hidden="true">沐</span>')
     expect(homeMarkup).not.toContain('<span aria-hidden="true">AS</span>')
-    expect(homeMarkup).not.toContain('<span aria-hidden="true">洛洛</span>')
+    expect(homeMarkup).not.toContain('<span aria-hidden="true">沐瑶</span>')
 
     const railMarkup = renderToStaticMarkup(
       createElement(ApsisLeftRail, {
@@ -2223,16 +2222,16 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
       }),
     )
     expect(railMarkup).toContain('>A<')
-    expect(railMarkup).toContain('>洛<')
+    expect(railMarkup).toContain('>沐<')
     expect(railMarkup).not.toContain('>AS<')
-    expect(railMarkup).not.toContain('>洛洛<')
+    expect(railMarkup).not.toContain('>沐瑶<')
 
     // Live HeroFrame exposes data-apsis-hero-mode & localized chat placeholder in Hero and clears in Active
     mountInteractive(({ doc }) => {
       const container = doc.createElement('div')
       doc.body.appendChild(container)
       const agentsStore = createMutableStore<ApsisAgentProfileSnapshotLike>({
-        profiles: [{ agentId: 'a1', displayName: 'Liora', defaultMode: 'chat' }],
+        profiles: [{ agentId: 'a1', displayName: 'Lyra', defaultMode: 'chat' }],
         activeAgentId: 'a1',
         sessions: {
           s1: { sessionId: 's1', agentId: 'a1', presetId: null, modeKind: 'chat', locked: false },
@@ -2267,7 +2266,7 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
       // Switching session mode to task updates data-apsis-hero-mode immediately
       act(() => {
         agentsStore.set({
-          profiles: [{ agentId: 'a1', displayName: 'Liora', defaultMode: 'chat' }],
+          profiles: [{ agentId: 'a1', displayName: 'Lyra', defaultMode: 'chat' }],
           activeAgentId: 'a1',
           sessions: {
             s1: { sessionId: 's1', agentId: 'a1', presetId: null, modeKind: 'task', locked: false },
@@ -2442,16 +2441,6 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
     // Character presence must not flicker to 'solo' from internal housekeeping tasks
     expect(resolveCharacterPresence('a_empty', [], memorySnap, coreInfraSnap, { nowMs })).toBe('sleep')
     expect(resolveCharacterPresence('a_noop', [], memorySnap, coreInfraSnap, { nowMs })).toBe('sleep')
-
-    // Wing background tasks must omit internal housekeeping tasks
-    const wingTasks = aggregateSubagentsAndTasks({
-      sessionId: 's_1',
-      sessions: [],
-      coreInfraSnapshot: coreInfraSnap,
-      memorySnapshot: memorySnap,
-      agentId: 'a_empty',
-    })
-    expect(wingTasks).toEqual([])
 
     // Known machine task kinds localize cleanly for ops/failure views
     expect(

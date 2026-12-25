@@ -2,8 +2,6 @@ packages:
   - apps/*
   - packages/*
 
-allowUnusedPatches: true
-
 peerDependencyRules:
   ignoreMissing:
     - '@deepseek-ai/*'

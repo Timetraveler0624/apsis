@@ -580,6 +580,124 @@ export function clearSupersededTurnDomAttributes(stamped: Set<Element>): void {
   stamped.clear()
 }
 
+interface SupersededFlowSubscriber {
+  readonly turns: readonly number[]
+  readonly stamped: Set<Element>
+}
+
+interface SupersededFlowCoordinator {
+  readonly subscribers: Map<symbol, SupersededFlowSubscriber>
+  observer: MutationObserver | null
+  rafId: number
+  timerId: ReturnType<typeof setTimeout> | null
+}
+
+const SUPERSEDED_FLOW_COORDINATORS = new WeakMap<ParentNode, SupersededFlowCoordinator>()
+
+function mutationsAffectSupersededTurns(mutations: readonly MutationRecord[]): boolean {
+  for (const m of mutations) {
+    if (m.type === 'attributes') {
+      if (m.attributeName === 'data-chat-turn' || m.attributeName === 'data-chat-flow-kind') {
+        return true
+      }
+      continue
+    }
+    if (m.type === 'childList') {
+      for (const node of Array.from(m.addedNodes)) {
+        if (node.nodeType !== 1) continue
+        const el = node as Element
+        if (
+          el.hasAttribute?.('data-chat-turn') ||
+          el.hasAttribute?.('data-chat-flow-kind') ||
+          el.querySelector?.('[data-chat-turn], [data-chat-flow-kind]') !== null
+        ) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Coordinates superseded-turn DOM attribute stamping across all subscribers sharing the same
+ * `flowRoot` with a single mutation-filtered, rAF-batched `MutationObserver` (`D4A-04`).
+ */
+export function observeSupersededTurnDomSync(
+  flowRoot: ParentNode,
+  supersededTurns: readonly number[],
+): () => void {
+  const token = Symbol('superseded-flow-sub')
+  const stamped = new Set<Element>()
+  syncSupersededTurnDomAttributes(flowRoot, supersededTurns, stamped)
+
+  let coord = SUPERSEDED_FLOW_COORDINATORS.get(flowRoot)
+  if (!coord) {
+    coord = {
+      subscribers: new Map(),
+      observer: null,
+      rafId: 0,
+      timerId: null,
+    }
+    SUPERSEDED_FLOW_COORDINATORS.set(flowRoot, coord)
+  }
+  const activeCoord = coord
+  activeCoord.subscribers.set(token, { turns: supersededTurns, stamped })
+
+  const flush = (): void => {
+    activeCoord.rafId = 0
+    activeCoord.timerId = null
+    for (const sub of activeCoord.subscribers.values()) {
+      syncSupersededTurnDomAttributes(flowRoot, sub.turns, sub.stamped)
+    }
+  }
+
+  const scheduleFlush = (): void => {
+    if (activeCoord.rafId !== 0 || activeCoord.timerId !== null) return
+    if (typeof requestAnimationFrame === 'function') {
+      activeCoord.rafId = requestAnimationFrame(flush)
+    } else {
+      activeCoord.timerId = setTimeout(flush, 0)
+    }
+  }
+
+  if (
+    !activeCoord.observer &&
+    typeof MutationObserver !== 'undefined' &&
+    (flowRoot as { readonly nodeType?: number }).nodeType === 1
+  ) {
+    const observer = new MutationObserver(mutations => {
+      if (!mutationsAffectSupersededTurns(mutations)) return
+      scheduleFlush()
+    })
+    observer.observe(flowRoot as unknown as Node, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-chat-turn', 'data-chat-flow-kind'],
+    })
+    activeCoord.observer = observer
+  }
+
+  return () => {
+    activeCoord.subscribers.delete(token)
+    clearSupersededTurnDomAttributes(stamped)
+    if (activeCoord.subscribers.size === 0) {
+      activeCoord.observer?.disconnect()
+      activeCoord.observer = null
+      if (activeCoord.rafId !== 0 && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(activeCoord.rafId)
+        activeCoord.rafId = 0
+      }
+      if (activeCoord.timerId !== null) {
+        clearTimeout(activeCoord.timerId)
+        activeCoord.timerId = null
+      }
+      SUPERSEDED_FLOW_COORDINATORS.delete(flowRoot)
+    }
+  }
+}
+
 /**
  * Detects backend HTTP 409 / `APSIS_REGENERATE_TOOL_TURN_FORBIDDEN` errors.
  */
@@ -856,7 +974,8 @@ export function ApsisRegenerateAction({
   }, [externalSupersededTurns, localSupersededTurns, allVersions, isLastTurn, turnNumber])
   const supersededKey = effectiveSupersededTurns.join(',')
 
-  // H5: Mark superseded assistant/process/tail rows inside the chat flow and clean up 100% on unmount.
+  // H5 / D4A-04: Coordinate superseded assistant/process/tail marking with a single
+  // rAF-batched, mutation-filtered MutationObserver per flow container and zero residue on unmount.
   useEffect(() => {
     if ((!isLastTurn && !isSupersededTurn) || effectiveSupersededTurns.length === 0) return
     const flowRoot: ParentNode | null =
@@ -865,32 +984,7 @@ export function ApsisRegenerateAction({
       (typeof document !== 'undefined' ? document : null)
     if (!flowRoot) return
 
-    const stamped = new Set<Element>()
-    const sync = (): void => {
-      syncSupersededTurnDomAttributes(flowRoot, effectiveSupersededTurns, stamped)
-    }
-    sync()
-
-    let observer: MutationObserver | null = null
-    if (
-      typeof MutationObserver !== 'undefined' &&
-      (flowRoot as { readonly nodeType?: number }).nodeType === 1
-    ) {
-      observer = new MutationObserver(() => {
-        sync()
-      })
-      observer.observe(flowRoot as unknown as Node, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ['data-chat-turn', 'data-chat-flow-kind'],
-      })
-    }
-
-    return () => {
-      observer?.disconnect()
-      clearSupersededTurnDomAttributes(stamped)
-    }
+    return observeSupersededTurnDomSync(flowRoot, effectiveSupersededTurns)
   }, [isLastTurn, isSupersededTurn, flowContainer, supersededKey, effectiveSupersededTurns])
 
   // Keep previewIndex in bounds when versions list changes.

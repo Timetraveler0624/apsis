@@ -36,7 +36,6 @@ import {
   type NavigationSessionItem,
 } from '../src/client/navigation/index.ts'
 import {
-  ApsisAtlasPlaceholder,
   ApsisRainGlassCanvas,
   ApsisWindowEnvironmentPopover,
   ApsisWindowSillHome,
@@ -794,7 +793,7 @@ export function Batch3Showcase({
       posture,
       drawerPinned,
       floatingDrawerOpen,
-      rightbarCardMode: 'floating-card',
+      rightbarCardMode: 'docked-wing',
       spatialRailEnabled: true,
     }),
     [appWidth, posture, drawerPinned, floatingDrawerOpen],
@@ -997,7 +996,17 @@ export function Batch3Showcase({
 
   const mainContent =
     posture === 'atlas' ? (
-      <ApsisAtlasPlaceholder onReturnHome={() => setPosture('home')} t={t} />
+      <div className={styles.focusStage}>
+        <div className={styles.focusCard}>
+          <button
+            type="button"
+            className={styles.focusBackBtn}
+            onClick={() => setPosture('home')}
+          >
+            {t('atlas.window.maximizeFocus')}
+          </button>
+        </div>
+      </div>
     ) : posture === 'focus' ? (
       <div className={styles.focusStage} data-apsis-batch3-focus="true">
         <div className={styles.focusCard}>

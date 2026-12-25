@@ -253,6 +253,14 @@ export interface MemoryEmbeddingRuntimeStatus {
   readonly coverageRatio: number
 }
 
+export const APSIS_SESSION_DELETED_EVENT = 'apsis-session/deleted' as const
+
+export interface ApsisSessionDeletedDetail {
+  readonly primarySessionId?: string
+  readonly cascadedSessionIds?: readonly string[]
+  readonly source?: 'memory-cascade' | 'btw-delete'
+}
+
 export interface LinearTurnReplacementResult {
   readonly sessionId: string
   readonly agentId: string
@@ -262,6 +270,7 @@ export interface LinearTurnReplacementResult {
   readonly strippedJournalParagraphs: number
   readonly rewoundDreamWatermarkTo: number | null
   readonly refreshedDerivedPages: readonly string[]
+  readonly sharedFactsMutated?: boolean
 }
 
 export interface ForgetItemResult {
@@ -471,6 +480,7 @@ export interface MemoryTraceEntry {
   readonly action?: string
   readonly outcome?: string
   readonly queryPreview?: string
+  readonly queryLength?: number
   readonly elapsedMs?: number
   readonly details?: Readonly<Record<string, unknown>>
 }

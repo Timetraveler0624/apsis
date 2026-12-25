@@ -31,8 +31,4 @@ export {
   ApsisWindowEnvironmentPopover,
   type ApsisWindowEnvironmentPopoverProps,
 } from './ApsisWindowEnvironmentPopover.js'
-export {
-  ApsisAtlasPlaceholder,
-  type ApsisAtlasPlaceholderProps,
-} from './ApsisAtlasPlaceholder.js'
 export * from './rain/index.js'

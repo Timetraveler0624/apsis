@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useSyncExternalStore,
   type ReactNode,
@@ -700,6 +701,7 @@ export function createArtifactsController(
           chatSnapshot,
           eventSourceSnap,
           (filePath) => !isTransientTempFilePath(filePath, sessionCwd),
+          sessionCwd,
         ),
       [chatSnapshot, eventSourceSnap, sessionCwd],
     )
@@ -720,6 +722,10 @@ export function createArtifactsController(
       },
       [canonicalSessionId, effectiveSessionId, tabInfo],
     )
+
+    useEffect(() => {
+      store.setActiveSession?.(sessionKey)
+    }, [sessionKey])
 
     const liveBlocks = storeSnap.liveBySession[sessionKey] ?? []
     const scanned = useMemo(
@@ -964,14 +970,54 @@ export function createArtifactsController(
       }
       disposers.length = 0
       liveSidebarRight = undefined
+      activeArtifactStores.delete(store)
       store.clear()
     }
   }
+
+  activeArtifactStores.add(store)
 
   return {
     store,
     openInCanvas,
     dispose,
+  }
+}
+
+const activeArtifactStores = new Set<ArtifactStore>()
+
+/**
+ * Registers an `ArtifactStore` instance for automatic session-deletion cleanup (`U03`).
+ */
+export function registerArtifactStoreForCleanup(store: ArtifactStore): () => void {
+  activeArtifactStores.add(store)
+  return () => {
+    activeArtifactStores.delete(store)
+  }
+}
+
+/**
+ * Releases cached artifact source blocks, selections, and per-artifact external-asset toggles
+ * across all active artifact registries when sessions (and cascaded children) are deleted (`U03`).
+ */
+export function clearRegisteredArtifactSessions(
+  sessionIds: Iterable<string | null | undefined>,
+): void {
+  const cleanedIds: string[] = []
+  for (const raw of sessionIds) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (trimmed.length > 0) cleanedIds.push(trimmed)
+  }
+  if (cleanedIds.length === 0 || activeArtifactStores.size === 0) return
+  for (const store of [...activeArtifactStores]) {
+    for (const sid of cleanedIds) {
+      try {
+        store.clearSession(sid)
+      } catch {
+        // Isolate store cleanup errors so every deleted session ID is processed.
+      }
+    }
   }
 }
 

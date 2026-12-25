@@ -199,7 +199,7 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
       },
       { seq: 8, type: 'tool/call', data: { callId: 'c2', name: 'pwsh', arguments: '{"cmd":"dir"}' } },
       { seq: 9, type: 'tool/call', data: { callId: 'c3', name: 'pwsh', arguments: '{"cmd":"git status"}' } },
-      { seq: 10, type: 'tool/call', data: { callId: 'c4', name: 'skill', arguments: '{"name":"tuanzi"}' } },
+      { seq: 10, type: 'tool/call', data: { callId: 'c4', name: 'skill', arguments: '{"name":"kieran"}' } },
       {
         seq: 11,
         type: 'assistant/message',
@@ -227,19 +227,19 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
 
     const md = formatApsisSessionMarkdown(events, {
       lang: 'zh',
-      assistantName: '洛洛',
+      assistantName: '沐瑶',
       exportedAt: new Date(2026, 11, 8, 14, 25),
     })
 
     expect(md).toContain('# 图片可见性确认')
-    expect(md).toContain('*导出于 2026-12-08 14:25 · 伙伴：洛洛*')
+    expect(md).toContain('*导出于 2026-12-08 14:25 · 伙伴：沐瑶*')
     expect(md).toContain('---\n\n## 你\n\n')
     expect(md).toContain('*[图片：screenshot.png · 330×244]*')
     expect(md).toContain('*[音频：voice-memo.mp3 · 0:15]*')
     expect(md).toContain('*[视频：clip.mp4 · 1280×720 · 1:05]*')
     expect(md).toContain('*[文件：notes.pdf · 48 KB]*')
     expect(md).toContain('帮我看看这张图和附件里写着什么？')
-    expect(md).toContain('## 洛洛\n\n*本轮调用了 4 次工具：read_image、pwsh ×2、skill*\n\n看清楚了，图里是界面截图，我还顺手生成了对比图：')
+    expect(md).toContain('## 沐瑶\n\n*本轮调用了 4 次工具：read_image、pwsh ×2、skill*\n\n看清楚了，图里是界面截图，我还顺手生成了对比图：')
     expect(md).toContain('*[图片：annotated.png · 800×600]*')
 
     // Strictly excludes local path, internal prompts, thinking, raw tool JSON args & tool outputs
@@ -321,25 +321,25 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
 
     const md = formatApsisSessionMarkdown(events, {
       lang: 'en',
-      assistantName: 'Liora',
+      assistantName: 'Lyra',
       exportedAt: new Date(2026, 11, 8, 9, 5),
     })
 
     expect(md).toContain('# Shader Debug')
-    expect(md).toContain('*Exported 2026-12-08 09:05 · Partner: Liora*')
+    expect(md).toContain('*Exported 2026-12-08 09:05 · Partner: Lyra*')
     expect(md).toContain('## You\n\nCheck this code:\n```ts\nconst x = 1\n```')
     expect(md).not.toContain('OLD SUPERSEDED DRAFT')
     expect(md).not.toContain('sentinel')
-    expect(md).toContain('## Liora\n\n*Used tool: read_file*\n\nREGENERATED CLEAN ANSWER')
-    expect(md).toContain('## You\n\nRun checks\n\n## Liora\n\n*Used tool: pwsh*\n\nStarting test runner now.')
+    expect(md).toContain('## Lyra\n\n*Used tool: read_file*\n\nREGENERATED CLEAN ANSWER')
+    expect(md).toContain('## You\n\nRun checks\n\n## Lyra\n\n*Used tool: pwsh*\n\nStarting test runner now.')
   })
 
   it('extracts bound agentId and resolves partner displayName cleanly', () => {
     const events = [
       { seq: 1, type: 'plugin:apsis-memory/agent-binding', ignorable: true, data: { agentId: 'fallback' } },
-      { seq: 2, type: 'plugin:apsis-agent-profile/binding', ignorable: true, data: { agentId: 'liora' } },
+      { seq: 2, type: 'plugin:apsis-agent-profile/binding', ignorable: true, data: { agentId: 'lyra' } },
     ]
-    expect(extractBoundAgentIdFromEvents(events)).toBe('liora')
+    expect(extractBoundAgentIdFromEvents(events)).toBe('lyra')
 
     const ctx = {
       get(key: string) {
@@ -347,13 +347,13 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
           return {
             resolveAgentIdForSession: () => 'default',
             getProfile: (id: string) =>
-              id === 'liora' ? { displayName: '洛洛' } : { displayName: 'Assistant' },
+              id === 'lyra' ? { displayName: '沐瑶' } : { displayName: 'Assistant' },
           }
         }
         return undefined
       },
     }
-    expect(resolveSessionAssistantName(ctx, 's_1', events, 'zh')).toBe('洛洛')
+    expect(resolveSessionAssistantName(ctx, 's_1', events, 'zh')).toBe('沐瑶')
     expect(resolveSessionAssistantName(ctx, 's_2', [], 'en')).toBe('Assistant')
   })
 
@@ -369,7 +369,7 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
       return {
         events: [
           { seq: 1, type: 'session/title', data: { title: 'Clean Route Test' } },
-          { seq: 2, type: 'plugin:apsis-agent-profile/binding', ignorable: true, data: { agentId: 'liora' } },
+          { seq: 2, type: 'plugin:apsis-agent-profile/binding', ignorable: true, data: { agentId: 'lyra' } },
           { seq: 3, type: 'turn/start', data: {} },
           {
             seq: 4,
@@ -396,7 +396,7 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
           if (key === 'sessionQuery') return { readSession }
           if (key === 'apsisAgentProfile') {
             return {
-              getProfile: (id: string) => (id === 'liora' ? { displayName: 'Liora' } : undefined),
+              getProfile: (id: string) => (id === 'lyra' ? { displayName: 'Lyra' } : undefined),
             }
           }
           return undefined
@@ -425,8 +425,8 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
     expect(res.status).toBe(200)
     expect(res.headers['content-type']).toBe('text/markdown; charset=utf-8')
     expect(res.body).toContain('# Clean Route Test')
-    expect(res.body).toContain('*Exported 2026-12-08 14:30 · Partner: Liora*')
-    expect(res.body).toContain('## You\n\nHi\n\n## Liora\n\nHello!')
+    expect(res.body).toContain('*Exported 2026-12-08 14:30 · Partner: Lyra*')
+    expect(res.body).toContain('## You\n\nHi\n\n## Lyra\n\nHello!')
 
     const headRes = await server.invoke(`${APSIS_SESSION_MARKDOWN_ROUTE_PATH}?sessionId=s_1&lang=zh`, {
       method: 'HEAD',

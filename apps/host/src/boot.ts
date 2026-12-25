@@ -2,20 +2,27 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, posix, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { isMap, isSeq, parseDocument, type YAMLMap } from 'yaml'
 import {
   APSIS_CLEAN_KEEP_AMBIENT_LLM_ENV,
   APSIS_DESKTOP_SHELL_ENV,
+  assertIsolatedHostTargetPath,
   commitIsolatedEnvironment,
   isAmbientLlmEnvKey,
+  normalizeComparablePath,
   resolveDefaultPreferredPort,
   resolveIsolatedEnvironment,
   type ApsisHostMode,
 } from './env.js'
-import { acquireHostHomeLock, type HostHomeLockHandle } from './home-lock.js'
+import {
+  ApsisHostHomeLockError,
+  HOST_HOME_LOCK_FILENAME,
+  acquireHostHomeLock,
+  type HostHomeLockHandle,
+} from './home-lock.js'
 
 /** Profile name dedicated to Apsis (avoids reserved official names: web, desktop, headless, sdk, acp). */
 export const APSIS_PROFILE_NAME = 'apsis' as const
@@ -33,6 +40,66 @@ export const APSIS_DEFAULT_BUNDLES = [
 
 /** Anchor pointing to `@apsis-ai/host/package.json` so runtime BFS discovers both `@deepseek-ai/*` and `@apsis-ai/*`. */
 export const HOST_INSTALL_ANCHOR = fileURLToPath(new URL('../package.json', import.meta.url))
+
+/**
+ * Thrown when a second `bootApsisHost()` call attempts to start in the same Node process while
+ * another Host instance is already starting or running (prevents overlapping `process.env` mutation).
+ */
+export class ApsisHostProcessBusyError extends Error {
+  readonly code = 'APSIS_HOST_PROCESS_BUSY' as const
+  readonly activeHomeDir: string
+  readonly activeMode: ApsisHostMode
+  readonly requestedMode: ApsisHostMode
+  readonly requestedHomeDir: string | undefined
+
+  constructor(options: {
+    readonly activeHomeDir: string
+    readonly activeMode: ApsisHostMode
+    readonly requestedMode: ApsisHostMode
+    readonly requestedHomeDir?: string
+  }) {
+    const reqPart = options.requestedHomeDir ? ` (requested "${options.requestedHomeDir}")` : ''
+    super(
+      `[apsis-host] Refusing concurrent in-process boot [mode=${options.requestedMode}]${reqPart}: ` +
+        `this process already owns an active Apsis Host instance [mode=${options.activeMode}] at "${options.activeHomeDir}". ` +
+        `Stop the active Host first or launch each home in a separate process.`,
+    )
+    this.name = 'ApsisHostProcessBusyError'
+    this.activeHomeDir = options.activeHomeDir
+    this.activeMode = options.activeMode
+    this.requestedMode = options.requestedMode
+    this.requestedHomeDir = options.requestedHomeDir
+  }
+}
+
+/**
+ * Thrown when an existing profile's `pnpm-workspace.yaml` explicitly conflicts with
+ * `autoInstallPeers: false` or cannot be safely parsed.
+ */
+export class ApsisProfileWorkspacePolicyError extends Error {
+  readonly code = 'APSIS_PROFILE_WORKSPACE_POLICY_CONFLICT' as const
+  readonly workspacePath: string
+
+  constructor(workspacePath: string, detail: string) {
+    super(
+      `[apsis-host] Profile workspace policy conflict in "${workspacePath}": ${detail} ` +
+        `Set "autoInstallPeers: false" in "${workspacePath}" to prevent dynamic plugins from installing duplicate Cordis/React instances.`,
+    )
+    this.name = 'ApsisProfileWorkspacePolicyError'
+    this.workspacePath = workspacePath
+  }
+}
+
+interface ActiveInProcessHostRecord {
+  readonly token: symbol
+  readonly canonicalHomeDir: string
+  readonly mode: ApsisHostMode
+}
+
+/** Process-level singleton guard preventing overlapping `bootApsisHost` calls from corrupting `process.env` (H02). */
+let activeInProcessHost: ActiveInProcessHostRecord | null = null
+
+const DEFAULT_PROFILE_PNPM_WORKSPACE = `packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n`
 
 /** Ref-counted process-wide clean-mode ambient LLM env stripping so concurrent clean hosts do not prematurely restore keys. */
 let activeCleanEnvStripCount = 0
@@ -180,11 +247,86 @@ function isTransientRenameLockError(err: unknown): boolean {
   return typeof code === 'string' && WIN32_RETRYABLE_RENAME_CODES.has(code)
 }
 
+/** Profile-relative files and directories that `initProfile()` / boot / pnpm may read or create (H04). */
+export const APSIS_PROFILE_ISOLATED_SUBPATHS = [
+  'package.json',
+  'pnpm-workspace.yaml',
+  'cordis.patch.yml',
+  '.npmrc',
+  'compatibility.json',
+  '.env',
+  'node_modules',
+] as const
+
+/** Home-relative config files that boot / layered env / patch migration may read or write (H04). */
+export const APSIS_HOME_ISOLATED_SUBPATHS = ['cordis.patch.yml', '.env'] as const
+
+export interface AssertIsolatedProfileTargetsOptions {
+  readonly mustStayWithinDir?: string
+  readonly logicalRootDir?: string
+  readonly userHomeDir?: string
+  readonly platform?: NodeJS.Platform
+  readonly resolveCanonical?: (targetPath: string) => string
+}
+
+/**
+ * Validate `profileDir` AND every profile/home child file target that `initProfile()`,
+ * `ensureProfileAutoInstallPeersDisabled()`, `migrateLegacyLlmPiPatch*()`, `loadLayeredEnv()`,
+ * or pnpm may create, read, or mutate BEFORE calling upstream `initProfile()` (H04).
+ *
+ * Blocks both materialized and unmaterialized (dangling) symlink/junction escapes pointing into
+ * `~/.dsh` or outside the isolated host root.
+ */
+export function assertIsolatedProfileTargets(
+  profileDir: string,
+  homeDir: string,
+  options: AssertIsolatedProfileTargetsOptions = {},
+): void {
+  const mustStayWithinDir = options.mustStayWithinDir ?? homeDir
+  const joinForPlatform =
+    options.platform === undefined
+      ? join
+      : options.platform === 'win32'
+        ? win32.join
+        : posix.join
+  const common = {
+    mustStayWithinDir,
+    ...(options.logicalRootDir !== undefined ? { logicalRootDir: options.logicalRootDir } : {}),
+    ...(options.userHomeDir !== undefined ? { userHomeDir: options.userHomeDir } : {}),
+    ...(options.platform !== undefined ? { platform: options.platform } : {}),
+    ...(options.resolveCanonical !== undefined ? { resolveCanonical: options.resolveCanonical } : {}),
+  }
+
+  assertIsolatedHostTargetPath({
+    targetPath: profileDir,
+    label: 'profile directory',
+    ...common,
+  })
+
+  for (const subpath of APSIS_PROFILE_ISOLATED_SUBPATHS) {
+    assertIsolatedHostTargetPath({
+      targetPath: joinForPlatform(profileDir, subpath),
+      label: `profile ${subpath}`,
+      ...common,
+    })
+  }
+
+  for (const subpath of APSIS_HOME_ISOLATED_SUBPATHS) {
+    assertIsolatedHostTargetPath({
+      targetPath: joinForPlatform(homeDir, subpath),
+      label: `home ${subpath}`,
+      ...common,
+    })
+  }
+}
+
 export interface MigratePatchFileOptions {
   /** Override platform check in unit tests to simulate Windows `EBUSY`/`EPERM` rename contention on any OS. */
   readonly forceRetryOnLock?: boolean
   readonly backoffScheduleMs?: readonly number[]
   readonly renameImpl?: (src: string, dest: string) => void
+  readonly mustStayWithinDir?: string
+  readonly userHomeDir?: string
 }
 
 function resolvePreservedPosixMode(filePath: string): number {
@@ -359,6 +501,16 @@ export function migrateLegacyLlmPiPatchFile(
   patchPath: string,
   options: MigratePatchFileOptions = {},
 ): boolean {
+  if (options.mustStayWithinDir !== undefined || options.userHomeDir !== undefined) {
+    assertIsolatedHostTargetPath({
+      targetPath: patchPath,
+      label: 'cordis.patch.yml',
+      ...(options.userHomeDir !== undefined ? { userHomeDir: options.userHomeDir } : {}),
+      ...(options.mustStayWithinDir !== undefined
+        ? { mustStayWithinDir: options.mustStayWithinDir }
+        : {}),
+    })
+  }
   if (!existsSync(patchPath)) return false
 
   let raw: string
@@ -514,15 +666,147 @@ export async function resolveBootedHostEndpoints(
 }
 
 /**
+ * Audit and enforce `autoInstallPeers: false` in `<profileDir>/pnpm-workspace.yaml` before
+ * profile boot or dynamic plugin installation (H03):
+ * - Missing file: creates a clean workspace file with `autoInstallPeers: false`.
+ * - Missing `autoInstallPeers` key: safely migrates in-place (preserving comments and unrelated fields).
+ * - Explicit `autoInstallPeers: false`: passes with zero disk writes.
+ * - Explicit conflict (`true` / non-boolean) or invalid YAML: throws `ApsisProfileWorkspacePolicyError`.
+ */
+export function ensureProfileAutoInstallPeersDisabled(
+  profileDir: string,
+  options: MigratePatchFileOptions & {
+    readonly mustStayWithinDir?: string
+    readonly userHomeDir?: string
+  } = {},
+): { readonly status: 'ok' | 'migrated'; readonly workspacePath: string } {
+  const workspacePath = join(profileDir, 'pnpm-workspace.yaml')
+  assertIsolatedHostTargetPath({
+    targetPath: workspacePath,
+    label: 'profile pnpm-workspace.yaml',
+    ...(options.userHomeDir !== undefined ? { userHomeDir: options.userHomeDir } : {}),
+    ...(options.mustStayWithinDir !== undefined ? { mustStayWithinDir: options.mustStayWithinDir } : {}),
+  })
+
+  if (!existsSync(workspacePath)) {
+    writeUtf8AtomicWithRetry(workspacePath, DEFAULT_PROFILE_PNPM_WORKSPACE, options)
+    return { status: 'migrated', workspacePath }
+  }
+
+  let raw: string
+  try {
+    raw = readFileSync(workspacePath, 'utf8')
+  } catch (err) {
+    throw new ApsisProfileWorkspacePolicyError(
+      workspacePath,
+      `unable to read workspace file (${err instanceof Error ? err.message : String(err)}).`,
+    )
+  }
+
+  const document = parseDocument(raw)
+  if (document.errors.length > 0) {
+    throw new ApsisProfileWorkspacePolicyError(
+      workspacePath,
+      `YAML syntax error (${document.errors[0]?.message ?? 'invalid YAML'}).`,
+    )
+  }
+
+  if (document.contents === null || document.contents === undefined) {
+    writeUtf8AtomicWithRetry(workspacePath, DEFAULT_PROFILE_PNPM_WORKSPACE, options)
+    return { status: 'migrated', workspacePath }
+  }
+
+  if (!isMap(document.contents)) {
+    throw new ApsisProfileWorkspacePolicyError(
+      workspacePath,
+      'expected a YAML mapping at the root of pnpm-workspace.yaml.',
+    )
+  }
+
+  if (!document.has('autoInstallPeers')) {
+    document.set('autoInstallPeers', false)
+    const rendered = String(document)
+    const nextContent = rendered.endsWith('\n') ? rendered : `${rendered}\n`
+    writeUtf8AtomicWithRetry(workspacePath, nextContent, options)
+    return { status: 'migrated', workspacePath }
+  }
+
+  const currentValue: unknown = document.get('autoInstallPeers')
+  if (currentValue === false) {
+    return { status: 'ok', workspacePath }
+  }
+  if (currentValue === undefined || currentValue === null) {
+    document.set('autoInstallPeers', false)
+    const rendered = String(document)
+    const nextContent = rendered.endsWith('\n') ? rendered : `${rendered}\n`
+    writeUtf8AtomicWithRetry(workspacePath, nextContent, options)
+    return { status: 'migrated', workspacePath }
+  }
+
+  throw new ApsisProfileWorkspacePolicyError(
+    workspacePath,
+    `"autoInstallPeers" is set to ${JSON.stringify(currentValue)} instead of false.`,
+  )
+}
+
+/**
  * Programmatically boot an isolated Apsis Host instance.
  */
 export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise<BootedApsisHost> {
   const mode = options.mode ?? 'dev'
+
+  // Process-level singleton mutex (H02) enforced synchronously BEFORE any temp dir creation,
+  // `process.env` write, or `await` so overlapping boots can never corrupt global environment.
+  if (activeInProcessHost !== null) {
+    let requestedCanonicalHome: string | undefined
+    if (mode !== 'clean') {
+      try {
+        const preview = resolveIsolatedEnvironment({
+          mode,
+          customHome: options.customHome,
+          shareExternalAgents: options.shareExternalAgents,
+        })
+        requestedCanonicalHome = preview.canonicalHomeDir
+      } catch {
+        // Fall through to report the active host busy error (or let explicit validation error surface if same-home check N/A).
+      }
+      if (
+        requestedCanonicalHome !== undefined &&
+        normalizeComparablePath(requestedCanonicalHome) ===
+          normalizeComparablePath(activeInProcessHost.canonicalHomeDir)
+      ) {
+        throw new ApsisHostHomeLockError({
+          lockPath: join(activeInProcessHost.canonicalHomeDir, HOST_HOME_LOCK_FILENAME),
+          homeDir: activeInProcessHost.canonicalHomeDir,
+          holderPid: process.pid,
+          holderMode: activeInProcessHost.mode,
+        })
+      }
+    }
+    throw new ApsisHostProcessBusyError({
+      activeHomeDir: activeInProcessHost.canonicalHomeDir,
+      activeMode: activeInProcessHost.mode,
+      requestedMode: mode,
+      ...(requestedCanonicalHome !== undefined
+        ? { requestedHomeDir: requestedCanonicalHome }
+        : options.customHome !== undefined
+          ? { requestedHomeDir: options.customHome }
+          : {}),
+    })
+  }
+
   const resolvedEnv = resolveIsolatedEnvironment({
     mode,
     customHome: options.customHome,
     shareExternalAgents: options.shareExternalAgents,
   })
+
+  const inProcessToken = Symbol('apsis-host-instance')
+  activeInProcessHost = {
+    token: inProcessToken,
+    canonicalHomeDir: resolvedEnv.canonicalHomeDir,
+    mode,
+  }
 
   const hadDesktopShellOverride = options.desktopShell !== undefined
   const previousDesktopShellEnv = process.env[APSIS_DESKTOP_SHELL_ENV]
@@ -630,6 +914,9 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
             // Best-effort cleanup on Windows when OS handles release asynchronously.
           }
         }
+        if (activeInProcessHost?.token === inProcessToken) {
+          activeInProcessHost = null
+        }
       }
       if (disposeError !== undefined) {
         throw disposeError
@@ -667,11 +954,26 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
     const { runProfile } = await import('@deepseek-ai/dsh/profile-boot')
 
     const profileDir = resolveProfileDir(APSIS_PROFILE_NAME, envState.homeDir)
-    initProfile(profileDir, APSIS_DEFAULT_BUNDLES)
+    // Secondary isolation checks (H04) on `profileDir` AND all profile/home child targets
+    // (`package.json`, `pnpm-workspace.yaml`, `cordis.patch.yml`, `.npmrc`, `compatibility.json`,
+    // `.env`, `node_modules`) BEFORE upstream `initProfile()` can touch disk.
+    assertIsolatedProfileTargets(profileDir, envState.homeDir, {
+      mustStayWithinDir: envState.homeDir,
+    })
 
-    // Migrate both per-profile and home-level Apsis patches on disk so cold boot and HMR stay consistent.
-    migrateLegacyLlmPiPatch(profileDir)
-    migrateLegacyLlmPiPatchFile(join(envState.homeDir, 'cordis.patch.yml'))
+    initProfile(profileDir, APSIS_DEFAULT_BUNDLES)
+    // Post-init pre-write re-check & migration for profile `pnpm-workspace.yaml` `autoInstallPeers: false` (H03 + H04).
+    ensureProfileAutoInstallPeersDisabled(profileDir, {
+      mustStayWithinDir: envState.homeDir,
+    })
+
+    // Migrate both per-profile and home-level Apsis patches on disk (with pre-write isolation re-check).
+    migrateLegacyLlmPiPatch(profileDir, {
+      mustStayWithinDir: envState.homeDir,
+    })
+    migrateLegacyLlmPiPatchFile(join(envState.homeDir, 'cordis.patch.yml'), {
+      mustStayWithinDir: envState.homeDir,
+    })
 
     const profile = loadProfileDirectory('apsis', profileDir, HOST_INSTALL_ANCHOR)
     reportSkippedBundles('apsis', profile)

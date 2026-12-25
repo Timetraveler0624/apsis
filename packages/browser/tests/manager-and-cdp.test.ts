@@ -66,6 +66,7 @@ function createMockCdpRig(options?: {
   let deepActiveSensitive = false
   let forceFocusStatus: 'ok' | 'focus_mismatch' | 'sensitive_active' | null = null
   let redirectNextNavigateTo: string | null = null
+  let liveEvalUrlOverride: string | null = null
   let failNextDragMoveAtCall: number | null = null
   let failNextMousePressed = false
   let dragMoveCount = 0
@@ -178,6 +179,7 @@ function createMockCdpRig(options?: {
           const requestedUrl = String(msg.params?.url ?? 'about:blank')
           const finalUrl = redirectNextNavigateTo ?? requestedUrl
           redirectNextNavigateTo = null
+          liveEvalUrlOverride = null
           tab.url = finalUrl
           tab.title = finalUrl.includes('login') ? 'Sign In' : `Title for ${finalUrl}`
           result = { frameId: 'frame-1' }
@@ -427,7 +429,7 @@ function createMockCdpRig(options?: {
           } else if (expr.includes('__passwordReadAttempted')) {
             result = { result: { value: { value: `evaluated:${tab.title}`, passwordReadMasked: false } } }
           } else {
-            result = { result: { value: { url: tab.url, title: tab.title } } }
+            result = { result: { value: { url: liveEvalUrlOverride ?? tab.url, title: tab.title } } }
           }
           break
         }
@@ -466,6 +468,9 @@ function createMockCdpRig(options?: {
     },
     setRedirectNextNavigateTo: (url: string | null) => {
       redirectNextNavigateTo = url
+    },
+    setLiveEvalUrlOverride: (url: string | null) => {
+      liveEvalUrlOverride = url
     },
     setFailDragMoveAtCall: (callIdx: number | null) => {
       failNextDragMoveAtCall = callIdx
@@ -759,12 +764,13 @@ describe('@apsis-ai/browser manager & zero-dep CDP engine', () => {
       expect(newTabRes.ok).toBe(true)
       expect(newTabRes.tabs?.length).toBe(2)
 
-      // Diagnostic ring buffers capture console, network, and GUID-based local downloads
+      // Diagnostic ring buffers capture console, network, and GUID-based local downloads scoped to the active bound target
       const sock = rig.getSocket()!
-      sock.emitCdpEvent('Runtime.consoleAPICalled', { type: 'warn', args: [{ type: 'string', value: 'cache miss' }] }, 'sid-1')
-      sock.emitCdpEvent('Network.requestWillBeSent', { requestId: 'r1', request: { url: 'https://example.com/api', method: 'GET' }, type: 'Fetch' }, 'sid-1')
-      sock.emitCdpEvent('Network.responseReceived', { requestId: 'r1', response: { url: 'https://example.com/api', status: 200 }, type: 'Fetch' }, 'sid-1')
-      sock.emitCdpEvent('Browser.downloadWillBegin', { guid: 'dl-guid-1', suggestedFilename: 'report.pdf', url: 'https://example.com/report.pdf' })
+      const activeTab = rig.tabs[1]!
+      sock.emitCdpEvent('Runtime.consoleAPICalled', { type: 'warn', args: [{ type: 'string', value: 'cache miss' }] }, activeTab.sessionId)
+      sock.emitCdpEvent('Network.requestWillBeSent', { requestId: 'r1', request: { url: 'https://example.com/api', method: 'GET' }, type: 'Fetch' }, activeTab.sessionId)
+      sock.emitCdpEvent('Network.responseReceived', { requestId: 'r1', response: { url: 'https://example.com/api', status: 200 }, type: 'Fetch' }, activeTab.sessionId)
+      sock.emitCdpEvent('Browser.downloadWillBegin', { guid: 'dl-guid-1', frameId: activeTab.targetId, suggestedFilename: 'report.pdf', url: 'https://example.com/report.pdf' })
       sock.emitCdpEvent('Browser.downloadProgress', { guid: 'dl-guid-1', state: 'completed' })
 
       expect((await manager.executeToolAction({ action: 'console' }, undefined, execCtx)).console?.[0]?.text).toBe('cache miss')
@@ -1097,7 +1103,7 @@ describe('@apsis-ai/browser manager & zero-dep CDP engine', () => {
     releaseLaunch?.()
     const [openOutcome] = await Promise.all([pendingOpen, disposePromise])
     expect(openOutcome.ok).toBe(false)
-    expect(lateTerminated).toBeGreaterThanOrEqual(1)
+    expect(lateTerminated).toBe(1)
     expect(mgr1.getSnapshot().status).toBe('idle')
 
     // 2. WebSocket closing during CDP connect handshake rejects cleanly without ReferenceError/TDZ!
@@ -1451,6 +1457,633 @@ describe('@apsis-ai/browser manager & zero-dep CDP engine', () => {
     } finally {
       unsub()
       await manager.dispose()
+    }
+  })
+
+  it('[B01] binds handoff deltas to (sessionId, targetId) and partitions console/network/downloads per target without cross-session leakage', async () => {
+    const homeDir = makeTempDir('apsis-browser-b01-')
+    const rig = createMockCdpRig()
+    const manager = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig(),
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => ({
+          child: { pid: 3101, exitCode: 0, killed: false } as unknown as ChildProcess,
+          wsUrl: 'ws://127.0.0.1:3101/devtools/browser/1',
+          executablePath: opts.executablePath,
+          executableLabel: opts.executableLabel,
+          profileDir: opts.profileDir,
+          headless: opts.headless,
+        }),
+        terminateProcess: async (_child, cdpClose) => {
+          await cdpClose?.()
+        },
+      },
+    })
+
+    try {
+      // Session B opens page B; Session A has NOT bound a tab yet
+      await manager.executeToolAction(
+        { action: 'open', url: 'https://b.example.com/login' },
+        undefined,
+        { sessionId: 'session-B' },
+      )
+      const tabB = rig.tabs[0]!
+
+      // Emit diagnostics on tab B + an unattributable download (belongs to human UI only)
+      const sock = rig.getSocket()!
+      sock.emitCdpEvent('Runtime.consoleAPICalled', { type: 'error', args: [{ type: 'string', value: 'B-secret-log' }] }, tabB.sessionId)
+      sock.emitCdpEvent('Network.requestWillBeSent', { requestId: 'nb1', request: { url: 'https://b.example.com/private', method: 'POST' }, type: 'XHR' }, tabB.sessionId)
+      sock.emitCdpEvent('Network.responseReceived', { requestId: 'nb1', response: { url: 'https://b.example.com/private', status: 201 }, type: 'XHR' }, tabB.sessionId)
+      sock.emitCdpEvent('Browser.downloadWillBegin', { guid: 'dl-b', frameId: tabB.targetId, suggestedFilename: 'b-invoice.pdf', url: 'https://b.example.com/b-invoice.pdf' })
+      sock.emitCdpEvent('Browser.downloadWillBegin', { guid: 'dl-ui-only', suggestedFilename: 'manual.zip', url: 'https://manual.example.com/manual.zip' })
+
+      // B completes human handoff -> delta belongs strictly to (session-B, tabB)
+      await manager.executeToolAction({ action: 'handoff', reason: '2fa' }, undefined, { sessionId: 'session-B' })
+      rig.setActiveTabState('https://b.example.com/account', 'Secret Account B', 0)
+      await manager.executeUiAction({ action: 'handback' })
+
+      // Unbound Session A calls console/network/downloads: MUST get empty lists, empty url/title, and NEVER steal B's handoffDelta!
+      for (const diagAction of ['console', 'network', 'downloads'] as const) {
+        const resA = await manager.executeToolAction({ action: diagAction }, undefined, { sessionId: 'session-A' })
+        expect(resA.ok).toBe(true)
+        expect(resA.handoffDelta).toBeUndefined()
+        expect(resA.url).toBe('')
+        expect(resA.title).toBe('')
+        if (diagAction === 'console') expect(resA.console).toEqual([])
+        if (diagAction === 'network') expect(resA.network).toEqual([])
+        if (diagAction === 'downloads') expect(resA.downloads).toEqual([])
+      }
+
+      // Now Session A binds its own tab A and emits its own diagnostics; B's tab remains isolated
+      await manager.executeToolAction(
+        { action: 'open', url: 'https://a.example.com/home' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      const tabA = rig.tabs[1]!
+      sock.emitCdpEvent('Runtime.consoleAPICalled', { type: 'log', args: [{ type: 'string', value: 'A-log' }] }, tabA.sessionId)
+      sock.emitCdpEvent('Network.requestWillBeSent', { requestId: 'na1', request: { url: 'https://a.example.com/api', method: 'GET' }, type: 'Fetch' }, tabA.sessionId)
+      sock.emitCdpEvent('Network.responseReceived', { requestId: 'na1', response: { url: 'https://a.example.com/api', status: 200 }, type: 'Fetch' }, tabA.sessionId)
+      sock.emitCdpEvent('Browser.downloadWillBegin', { guid: 'dl-a', frameId: tabA.targetId, suggestedFilename: 'a-file.txt', url: 'https://a.example.com/a-file.txt' })
+
+      const aConsole = await manager.executeToolAction({ action: 'console' }, undefined, { sessionId: 'session-A' })
+      expect(aConsole.console?.map(c => c.text)).toEqual(['A-log'])
+      expect(aConsole.handoffDelta).toBeUndefined()
+      const aNet = await manager.executeToolAction({ action: 'network' }, undefined, { sessionId: 'session-A' })
+      expect(aNet.network?.map(n => n.url)).toEqual(['https://a.example.com/api'])
+      const aDl = await manager.executeToolAction({ action: 'downloads' }, undefined, { sessionId: 'session-A' })
+      expect(aDl.downloads?.map(d => d.guid)).toEqual(['dl-a'])
+
+      // Session B STILL receives its own handoffDelta and ONLY its own diagnostics (not A's, not unattributed ui-only)
+      const bConsole = await manager.executeToolAction({ action: 'console' }, undefined, { sessionId: 'session-B' })
+      expect(bConsole.handoffDelta).toContain('https://b.example.com/account')
+      expect(bConsole.url).toBe('https://b.example.com/account')
+      expect(bConsole.console?.map(c => c.text)).toEqual(['B-secret-log'])
+      const bDl = await manager.executeToolAction({ action: 'downloads' }, undefined, { sessionId: 'session-B' })
+      expect(bDl.downloads?.map(d => d.guid)).toEqual(['dl-b'])
+      expect(bDl.handoffDelta).toBeUndefined()
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('[B01 #13] never leaks another session tab URL or title when user switches to a foreign tab during handoff and hands back', async () => {
+    const homeDir = makeTempDir('apsis-browser-b01-foreign-tab-')
+    const rig = createMockCdpRig()
+    const manager = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig(),
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => ({
+          child: { pid: 3113, exitCode: 0, killed: false } as unknown as ChildProcess,
+          wsUrl: 'ws://127.0.0.1:3113/devtools/browser/1',
+          executablePath: opts.executablePath,
+          executableLabel: opts.executableLabel,
+          profileDir: opts.profileDir,
+          headless: opts.headless,
+        }),
+        terminateProcess: async (_child, cdpClose) => {
+          await cdpClose?.()
+        },
+      },
+    })
+
+    try {
+      // Session A owns tab A; Session B owns tab B with sensitive URL & title
+      await manager.executeToolAction(
+        { action: 'open', url: 'https://a.example.com/step1' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      const tabA = rig.tabs[0]!
+      rig.setActiveTabState('https://a.example.com/step1', 'Step One A', 0)
+
+      await manager.executeToolAction(
+        { action: 'open', url: 'https://b.example.com/private-vault' },
+        undefined,
+        { sessionId: 'session-B' },
+      )
+      const tabB = rig.tabs[1]!
+      rig.setActiveTabState('https://b.example.com/private-vault', 'Private Vault B', 1)
+
+      // 1. Session A enters handoff, user updates tab A then switches to Session B's tab B before handing back
+      const handoffA = await manager.executeToolAction(
+        { action: 'handoff', reason: 'login-A' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      expect(handoffA.ok).toBe(true)
+      expect(handoffA.pausedForHuman).toBe(true)
+
+      rig.setActiveTabState('https://a.example.com/verified', 'Verified A', 0)
+      const switched = await manager.executeUiAction({ action: 'selectTab', tabId: tabB.targetId })
+      expect(switched.ok).toBe(true)
+      expect(manager.getSnapshot().activeTabId).toBe(tabB.targetId)
+
+      // Even while paused, Session A polling tools/handoff MUST NOT see tab B's URL or title
+      const pausedPollA = await manager.executeToolAction(
+        { action: 'snapshot' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      expect(pausedPollA.pausedForHuman).toBe(true)
+      expect(pausedPollA.url).not.toContain('private-vault')
+      expect(pausedPollA.title).not.toContain('Private Vault B')
+      expect(pausedPollA.url).toBe('https://a.example.com/verified')
+
+      const repeatHandoffA = await manager.executeToolAction(
+        { action: 'handoff', reason: 'still-waiting' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      expect(repeatHandoffA.ok).toBe(true)
+      expect(repeatHandoffA.url).not.toContain('private-vault')
+      expect(repeatHandoffA.title).not.toContain('Private Vault B')
+
+      // User hands back while tab B is active -> summary & Session A's delta MUST reflect ONLY tab A!
+      const handback1 = await manager.executeUiAction({ action: 'handback' })
+      expect(handback1.ok).toBe(true)
+      expect(handback1.summary).not.toContain('private-vault')
+      expect(handback1.summary).not.toContain('Private Vault B')
+      expect(handback1.summary).toContain('https://a.example.com/verified')
+      expect(handback1.summary).toContain('Verified A')
+
+      const afterA = await manager.executeToolAction(
+        { action: 'snapshot' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      expect(afterA.ok).toBe(true)
+      expect(afterA.url).toBe('https://a.example.com/verified')
+      expect(afterA.handoffDelta).toContain('https://a.example.com/verified')
+      expect(afterA.handoffDelta).toContain('Verified A')
+      expect(afterA.handoffDelta).not.toContain('private-vault')
+      expect(afterA.handoffDelta).not.toContain('Private Vault B')
+
+      // Session B still owns tab B and has no stolen handoffDelta
+      const afterB = await manager.executeToolAction(
+        { action: 'snapshot' },
+        undefined,
+        { sessionId: 'session-B' },
+      )
+      expect(afterB.ok).toBe(true)
+      expect(afterB.url).toBe('https://b.example.com/private-vault')
+      expect(afterB.handoffDelta).toBeUndefined()
+
+      // 2. If user closes Session A's tab during handoff leaving Session B's tab active, handback
+      //    MUST produce a foreign-free summary and MUST NOT rebind Session A to Session B's tab!
+      await manager.executeToolAction(
+        { action: 'handoff', reason: 'recheck-A' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      await manager.executeUiAction({ action: 'closeTab', tabId: tabA.targetId })
+      expect(manager.getSnapshot().activeTabId).toBe(tabB.targetId)
+
+      const handback2 = await manager.executeUiAction({ action: 'handback' })
+      expect(handback2.ok).toBe(true)
+      expect(handback2.summary).not.toContain('private-vault')
+      expect(handback2.summary).not.toContain('Private Vault B')
+
+      const nextA = await manager.executeToolAction(
+        { action: 'snapshot' },
+        undefined,
+        { sessionId: 'session-A' },
+      )
+      expect(nextA.ok).toBe(true)
+      expect(nextA.url).not.toContain('private-vault')
+      expect(nextA.title).not.toContain('Private Vault B')
+      expect(nextA.handoffDelta).toBeUndefined()
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('[B02] keeps handoff owner pinned while paused and rejects competing session handoff without switching the user active tab', async () => {
+    const homeDir = makeTempDir('apsis-browser-b02-')
+    const rig = createMockCdpRig()
+    const manager = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig(),
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => ({
+          child: { pid: 3102, exitCode: 0, killed: false } as unknown as ChildProcess,
+          wsUrl: 'ws://127.0.0.1:3102/devtools/browser/1',
+          executablePath: opts.executablePath,
+          executableLabel: opts.executableLabel,
+          profileDir: opts.profileDir,
+          headless: opts.headless,
+        }),
+        terminateProcess: async (_child, cdpClose) => {
+          await cdpClose?.()
+        },
+      },
+    })
+
+    try {
+      await manager.executeToolAction({ action: 'open', url: 'https://a.example.com/' }, undefined, { sessionId: 'session-A' })
+      await manager.executeToolAction({ action: 'open', url: 'https://b.example.com/login' }, undefined, { sessionId: 'session-B' })
+      const tabB = manager.getSnapshot().activeTabId!
+
+      // Session B enters human handoff
+      const bHandoff = await manager.executeToolAction({ action: 'handoff', reason: 'login-B' }, undefined, { sessionId: 'session-B' })
+      expect(bHandoff.ok).toBe(true)
+      expect(bHandoff.pausedForHuman).toBe(true)
+      expect(manager.getSnapshot().idleExpiresAt).toBeNull() // [D3-23] pausedForHuman clears idleExpiresAt
+
+      // Competing Session A requests handoff -> MUST report busy and NOT switch active tab away from tabB!
+      const aCompeting = await manager.executeToolAction({ action: 'handoff', reason: 'hijack-A' }, undefined, { sessionId: 'session-A' })
+      expect(aCompeting.ok).toBe(false)
+      expect(aCompeting.pausedForHuman).toBe(true)
+      expect(aCompeting.error).toMatch(/busy|another session/i)
+      expect(manager.getSnapshot().activeTabId).toBe(tabB)
+      expect(manager.getSnapshot().pauseReason).toBe('login-B')
+
+      // Same Session B requesting handoff again is idempotent and preserves original baseline
+      rig.setActiveTabState('https://b.example.com/done', 'Done B', 1)
+      const bRepeat = await manager.executeToolAction({ action: 'handoff', reason: 'repeat-B' }, undefined, { sessionId: 'session-B' })
+      expect(bRepeat.ok).toBe(true)
+      expect(bRepeat.pausedForHuman).toBe(true)
+
+      // Handback delivers delta strictly to Session B (with original baseline URL -> done URL)
+      await manager.executeUiAction({ action: 'handback' })
+      const snapA = await manager.executeToolAction({ action: 'snapshot' }, undefined, { sessionId: 'session-A' })
+      expect(snapA.handoffDelta).toBeUndefined()
+      const snapB = await manager.executeToolAction({ action: 'snapshot' }, undefined, { sessionId: 'session-B' })
+      expect(snapB.handoffDelta).toContain('https://b.example.com/login')
+      expect(snapB.handoffDelta).toContain('https://b.example.com/done')
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('[B03] strips userinfo, path, query, fragment, and raw cause from all remote CDP HTTP/WS errors in snapshots and tool results', async () => {
+    const homeDir = makeTempDir('apsis-browser-b03-')
+    const secretToken = 'tok_super_secret_cdp_999'
+    const secretUser = 'admin_user'
+    const secretPass = 'hunter2_secret'
+    const httpCdpUrl = `https://${secretUser}:${secretPass}@cdp.example.com:9443/relay/v1?token=${secretToken}#frag1`
+    const wsCdpUrl = `wss://${secretUser}:${secretPass}@cdp.example.com:9443/devtools/browser/abc123?token=${secretToken}#frag2`
+
+    // 1. HTTP 401 failure on remote CDP endpoint
+    const mgrHttp = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig({ customCdpUrl: httpCdpUrl }),
+      deps: {
+        fetchFn: (async () => ({ ok: false, status: 401, text: async () => '' })) as unknown as typeof fetch,
+      },
+    })
+    try {
+      const res = await mgrHttp.executeToolAction({ action: 'open', url: 'https://example.com' })
+      expect(res.ok).toBe(false)
+      const serialized = JSON.stringify({ res, snap: mgrHttp.getSnapshot() })
+      expect(serialized).toContain('https://cdp.example.com:9443')
+      expect(serialized).toContain('401')
+      for (const secret of [secretToken, secretUser, secretPass, '/relay/v1', '#frag1']) {
+        expect(serialized).not.toContain(secret)
+      }
+    } finally {
+      await mgrHttp.dispose()
+    }
+
+    // 2. WebSocket handshake close + error event carrying raw URL in detail
+    const mgrWs = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig({ customCdpUrl: wsCdpUrl }),
+      deps: {
+        webSocketFactory: () => {
+          const listeners = new Map<string, Set<(ev: unknown) => void>>()
+          const ws: CdpWebSocketLike = {
+            readyState: 0,
+            send() {},
+            close() {},
+            addEventListener(type, fn) {
+              if (!listeners.has(type)) listeners.set(type, new Set())
+              listeners.get(type)!.add(fn)
+              if (type === 'error') {
+                queueMicrotask(() => {
+                  const err = new Error(`Unexpected server response 403 for ${wsCdpUrl}`)
+                  for (const cb of [...(listeners.get('error') ?? [])]) cb({ message: err.message, error: err })
+                })
+              }
+            },
+            removeEventListener(type, fn) {
+              listeners.get(type)?.delete(fn)
+            },
+          }
+          return ws
+        },
+      },
+    })
+    try {
+      const res = await mgrWs.executeToolAction({ action: 'open', url: 'https://example.com' })
+      expect(res.ok).toBe(false)
+      const serialized = JSON.stringify({ res, snap: mgrWs.getSnapshot() })
+      expect(serialized).toContain('wss://cdp.example.com:9443')
+      for (const secret of [secretToken, secretUser, secretPass, '/devtools/browser/abc123', '#frag2']) {
+        expect(serialized).not.toContain(secret)
+      }
+      const probe = await mgrWs.testRemoteCdp(wsCdpUrl)
+      expect(probe.ok).toBe(false)
+      expect(probe.error).toContain('wss://cdp.example.com:9443')
+      expect(probe.error).not.toContain(secretToken)
+    } finally {
+      await mgrWs.dispose()
+    }
+  })
+
+  it('[B04] discards queued human inputs when browser is disabled or rapidly disabled-and-reenabled before execution', async () => {
+    const homeDir = makeTempDir('apsis-browser-b04-')
+    const rig = createMockCdpRig()
+    let enabled = true
+    const manager = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig({ enabled }),
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => ({
+          child: { pid: 3104, exitCode: 0, killed: false } as unknown as ChildProcess,
+          wsUrl: 'ws://127.0.0.1:3104/devtools/browser/1',
+          executablePath: opts.executablePath,
+          executableLabel: opts.executableLabel,
+          profileDir: opts.profileDir,
+          headless: opts.headless,
+        }),
+        terminateProcess: async (_child, cdpClose) => {
+          await cdpClose?.()
+        },
+      },
+    })
+
+    try {
+      await manager.executeToolAction({ action: 'open', url: 'https://example.com/' })
+      rig.sentCommands.length = 0
+
+      // Block queue briefly with a wait action, queue human clickAt & typeText, then disable (and even re-enable!)
+      const blocker = manager.executeToolAction({ action: 'wait', ms: 40 })
+      const queuedClick = manager.executeUiAction({ action: 'clickAt', x: 100, y: 120 })
+      const queuedPaste = manager.executeUiAction({ action: 'typeText', text: 'stale-human-text' })
+
+      enabled = false
+      manager.notifyConfigChanged()
+      // Rapid disable -> re-enable must STILL invalidate the previous generation's queued inputs!
+      enabled = true
+      manager.notifyConfigChanged()
+
+      const [, clickRes, pasteRes] = await Promise.all([blocker, queuedClick, queuedPaste])
+      expect(clickRes.ok).toBe(false)
+      expect(pasteRes.ok).toBe(false)
+      expect(rig.sentCommands.some(c => c.method === 'Input.dispatchMouseEvent')).toBe(false)
+      expect(rig.sentCommands.some(c => c.method === 'Input.insertText')).toBe(false)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('[B06] lets handoff retry from error state and refuses paused_for_human unless connection and active page succeed', async () => {
+    const homeDir = makeTempDir('apsis-browser-b06-')
+    const rig = createMockCdpRig()
+    let failLaunch = true
+    let launchAttempts = 0
+
+    const manager = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig(),
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => {
+          launchAttempts += 1
+          if (failLaunch) throw new Error('Simulated launch crash')
+          return {
+            child: { pid: 3106, exitCode: 0, killed: false } as unknown as ChildProcess,
+            wsUrl: 'ws://127.0.0.1:3106/devtools/browser/1',
+            executablePath: opts.executablePath,
+            executableLabel: opts.executableLabel,
+            profileDir: opts.profileDir,
+            headless: opts.headless,
+          }
+        },
+        terminateProcess: async (_child, cdpClose) => {
+          await cdpClose?.()
+        },
+      },
+    })
+
+    try {
+      // Initial open fails -> status becomes error
+      const failOpen = await manager.executeToolAction({ action: 'open', url: 'https://example.com/' })
+      expect(failOpen.ok).toBe(false)
+      expect(manager.getSnapshot().status).toBe('error')
+
+      // Calling handoff while launch STILL fails must NOT leave browser in paused_for_human!
+      const failHandoff = await manager.executeToolAction({ action: 'handoff', reason: 'login' })
+      expect(failHandoff.ok).toBe(false)
+      expect(manager.getSnapshot().pausedForHuman).toBe(false)
+      expect(manager.getSnapshot().status).toBe('error')
+
+      // Now launch recovers -> handoff from error state retries, connects, and enters paused_for_human!
+      failLaunch = false
+      const okHandoff = await manager.executeToolAction({ action: 'handoff', reason: 'login' })
+      expect(okHandoff.ok).toBe(true)
+      expect(okHandoff.pausedForHuman).toBe(true)
+      expect(manager.getSnapshot().status).toBe('paused_for_human')
+      expect(manager.getSnapshot().activeTabId).toBeTruthy()
+      expect(launchAttempts).toBe(3)
+    } finally {
+      await manager.dispose()
+    }
+  })
+
+  it('[D3-03] serializes unexpected disconnect terminateProcess via cleanupGate before allowing a subsequent launch on the same profileDir', async () => {
+    const homeDir = makeTempDir('apsis-browser-d303-')
+    const rig = createMockCdpRig()
+    const timeline: string[] = []
+    let releaseTerminate: (() => void) | null = null
+    let launchCount = 0
+
+    const manager = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig(),
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => {
+          launchCount += 1
+          timeline.push(`launch-${String(launchCount)}`)
+          return {
+            child: { pid: 3200 + launchCount, exitCode: null, killed: false } as unknown as ChildProcess,
+            wsUrl: `ws://127.0.0.1:${String(3200 + launchCount)}/devtools/browser/1`,
+            executablePath: opts.executablePath,
+            executableLabel: opts.executableLabel,
+            profileDir: opts.profileDir,
+            headless: opts.headless,
+          }
+        },
+        terminateProcess: async () => {
+          timeline.push('terminate-start')
+          if (!releaseTerminate) {
+            await new Promise<void>(r => {
+              releaseTerminate = r
+            })
+          }
+          timeline.push('terminate-end')
+        },
+      },
+    })
+
+    try {
+      await manager.executeToolAction({ action: 'open', url: 'https://example.com/first' })
+      expect(timeline).toEqual(['launch-1'])
+
+      // Trigger unexpected WS disconnect -> begins slow async terminateProcess inside cleanupGate
+      rig.getSocket()!.close()
+      await new Promise(r => setTimeout(r, 10))
+      expect(timeline).toEqual(['launch-1', 'terminate-start'])
+
+      // Immediately start a new open while old terminateProcess is still running!
+      const secondOpen = manager.executeToolAction({ action: 'open', url: 'https://example.com/second' })
+      await new Promise(r => setTimeout(r, 15))
+      // launch-2 MUST NOT have started before terminate-end!
+      expect(timeline).toEqual(['launch-1', 'terminate-start'])
+
+      // Complete old termination -> launch-2 now proceeds strictly after terminate-end
+      releaseTerminate?.()
+      const res2 = await secondOpen
+      expect(res2.ok).toBe(true)
+      expect(timeline).toEqual(['launch-1', 'terminate-start', 'terminate-end', 'launch-2'])
+    } finally {
+      releaseTerminate?.()
+      await manager.dispose()
+    }
+  })
+
+  it('[D3-07 & D3-08] blocks SSRF/metadata/Apsis-port/redirect/oversized responses on remote CDP, blocks testRemoteCdp when disabled, and checks assertLiveActiveUrlSafe before click/type/press/scroll/upload', async () => {
+    const homeDir = makeTempDir('apsis-browser-d307-d308-')
+    const workspaceDir = join(homeDir, 'ws')
+    mkdirSync(workspaceDir, { recursive: true })
+    writeFileSync(join(workspaceDir, 'a.txt'), 'ok', 'utf8')
+
+    // D3-07a: resolveCdpEndpoint enforces redirect: 'error', body limit, metadata & Apsis port blocks
+    let seenRedirectOption: RequestRedirect | undefined
+    const redirectFetch = (async (_url: string, init?: RequestInit) => {
+      seenRedirectOption = init?.redirect
+      throw new TypeError('Failed to fetch: redirect not allowed')
+    }) as unknown as typeof fetch
+    await expect(
+      resolveCdpEndpoint('http://127.0.0.1:9223', { fetchFn: redirectFetch }),
+    ).rejects.toThrow()
+    expect(seenRedirectOption).toBe('error')
+
+    await expect(
+      resolveCdpEndpoint('http://169.254.169.254:80', { fetchFn: redirectFetch }),
+    ).rejects.toThrow(/metadata/i)
+    await expect(
+      resolveCdpEndpoint('http://127.0.0.1:3180', { blockedLocalPorts: [3180], fetchFn: redirectFetch }),
+    ).rejects.toThrow(/3180/i)
+
+    const hugeFetch = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(5 * 1024 * 1024) }),
+      text: async () => 'x'.repeat(2048),
+    })) as unknown as typeof fetch
+    await expect(
+      resolveCdpEndpoint('http://127.0.0.1:9223', { fetchFn: hugeFetch, maxBodyBytes: 1024 }),
+    ).rejects.toThrow(/byte limit/i)
+
+    // D3-07b: disabled browser rejects testRemoteCdp without firing fetch!
+    let disabledFetchCalled = 0
+    const disabledMgr = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig({ enabled: false, customCdpUrl: 'http://127.0.0.1:9223' }),
+      getBlockedLocalPorts: () => [3180],
+      deps: {
+        fetchFn: (async () => {
+          disabledFetchCalled += 1
+          return { ok: true, status: 200, json: async () => ({}) } as unknown as Response
+        }) as unknown as typeof fetch,
+      },
+    })
+    try {
+      const uiProbe = await disabledMgr.executeUiAction({ action: 'testRemoteCdp', cdpUrl: 'http://127.0.0.1:9223' })
+      expect(uiProbe.ok).toBe(false)
+      expect(uiProbe.error).toMatch(/disabled/i)
+      expect(disabledFetchCalled).toBe(0)
+    } finally {
+      await disabledMgr.dispose()
+    }
+
+    // D3-08: click/type/press/scroll/upload MUST fail and reset to about:blank if live active URL jumped to file:// or blocked host
+    const rig = createMockCdpRig()
+    const mgr = new ApsisBrowserManager({
+      dshHomeDir: homeDir,
+      getConfig: () => makeDefaultConfig(),
+      getBlockedLocalPorts: () => [3180],
+      deps: {
+        webSocketFactory: rig.webSocketFactory,
+        discoverExecutable: () => ({ executablePath: '/mock/chrome', label: 'Google Chrome' }),
+        launchBrowser: async opts => ({
+          child: { pid: 3308, exitCode: 0, killed: false } as unknown as ChildProcess,
+          wsUrl: 'ws://127.0.0.1:3308/devtools/browser/1',
+          executablePath: opts.executablePath,
+          executableLabel: opts.executableLabel,
+          profileDir: opts.profileDir,
+          headless: opts.headless,
+        }),
+        terminateProcess: async (_child, cdpClose) => {
+          await cdpClose?.()
+        },
+      },
+    })
+    const execCtx = { sessionId: 'sess-d308', workingDirectory: workspaceDir, workspaceRoot: workspaceDir }
+    try {
+      await mgr.executeToolAction({ action: 'open', url: 'https://example.com/' }, undefined, execCtx)
+      const cases = [
+        { action: 'click', ref: 'e3' },
+        { action: 'type', ref: 'e1', text: 'abc' },
+        { action: 'press', key: 'Enter' },
+        { action: 'scroll', direction: 'down', amount: 200 },
+        { action: 'upload', selector: 'input[type="file"]', files: ['a.txt'] },
+      ] as const
+      for (const toolInput of cases) {
+        rig.setActiveTabState('https://example.com/', 'Safe Prior Meta', 0)
+        rig.setLiveEvalUrlOverride('file:///etc/passwd')
+        const res = await mgr.executeToolAction(toolInput, undefined, execCtx)
+        expect(res.ok, `${toolInput.action} must reject unsafe live URL`).toBe(false)
+        expect(res.error).toMatch(/blocked|scheme/i)
+        expect(rig.tabs[0]?.url).toBe('about:blank')
+      }
+    } finally {
+      await mgr.dispose()
     }
   })
 })

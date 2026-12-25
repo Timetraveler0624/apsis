@@ -7,25 +7,12 @@
     min-width: 0;
   }
 
-  .inlineGroupNowrap {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: nowrap;
-    min-width: 0;
-  }
-
   .inlineInputRow {
     display: flex;
     align-items: center;
     gap: var(--apsis-space-2);
     width: 100%;
     min-width: 0;
-  }
-
-  .compactInput {
-    width: var(--apsis-settings-label-w);
-    max-width: 100%;
   }
 
   .compactNumberInput {
@@ -37,10 +24,6 @@
   .flexInput {
     flex: 1 1 auto;
     min-width: 0;
-  }
-
-  .modelSelect {
-    max-width: min(18rem, 100%);
   }
 
   /* ── Status strips & subtle notes ── */
@@ -145,7 +128,7 @@
   }
 
   .pathLinkBtn:hover .pathLinkIcon {
-    color: var(--apsis-accent);
+    color: var(--apsis-warm);
   }
 
   .pathLinkText {
@@ -153,54 +136,12 @@
     overflow-wrap: anywhere;
   }
 
-  /* ── Budget metrics grid & tabular breakdown/records tables (Section 5) ── */
-  .metricGrid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--apsis-space-2);
-  }
-
-  @media (max-width: 768px) {
-    .metricGrid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  .metricCell {
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--apsis-space-1) / 2);
-    padding: var(--apsis-space-2) var(--apsis-space-3);
-    border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-1);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    min-width: 0;
-  }
-
+  /* ── Budget metrics & tabular breakdown/records tables (Section 5) ── */
   .metricLabel {
     font-size: var(--apsis-type-xs);
     font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
-  }
-
-  .metricValue {
-    font-size: var(--apsis-type-lg);
-    font-weight: var(--apsis-weight-regular);
-    line-height: var(--apsis-leading-tight);
-    color: var(--apsis-text-strong);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .budgetBlock {
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-2);
-  }
-
-  .budgetBlock + .budgetBlock {
-    padding-top: var(--apsis-settings-row-gap);
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
   .tableWrap {
@@ -527,59 +468,11 @@
     font-size: var(--apsis-type-xs);
   }
 
-  /* ── Scheduler task list (Section 5) ── */
+  /* ── Scheduler task group (Section 5) ── */
   .taskGroup {
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-2);
-  }
-
-  .taskList {
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-2);
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
-  .taskItem {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--apsis-space-3);
-    padding: var(--apsis-space-2) var(--apsis-space-3);
-    border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-1);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    min-width: 0;
-  }
-
-  .taskMeta {
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--apsis-space-1) / 2);
-    min-width: 0;
-    flex: 1 1 auto;
-  }
-
-  .taskTitle {
-    font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-regular);
-    color: var(--apsis-text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .taskSub {
-    font-size: var(--apsis-type-xs);
-    font-family: var(--apsis-font-mono);
-    font-weight: var(--apsis-weight-regular);
-    color: var(--apsis-text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
   /* ── Hotkeys recorder & shortcuts list (Section 6) ── */
@@ -601,10 +494,6 @@
   .hotkeyStageRecording {
     background: var(--apsis-fill-2);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
-  }
-
-  .hotkeyStageDisabled {
-    opacity: var(--apsis-disabled-opacity);
   }
 
   .hotkeyValueGroup {
@@ -669,12 +558,6 @@
     font-size: var(--apsis-type-sm);
     font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text);
-  }
-
-  .shortcutId {
-    font-size: var(--apsis-type-xs);
-    font-family: var(--apsis-font-mono);
-    color: var(--apsis-text-faint);
   }
 
   .shortcutError {
@@ -822,18 +705,6 @@
     min-width: 0;
   }
 
-  .pluginCardModule {
-    font-size: var(--apsis-type-xs);
-    font-family: var(--apsis-font-mono);
-    font-weight: var(--apsis-weight-regular);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-faint);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-
   .pluginCardDesc {
     font-size: var(--apsis-type-xs);
     font-weight: var(--apsis-weight-regular);
@@ -856,13 +727,6 @@
     align-items: center;
     gap: var(--apsis-space-2);
     flex: none;
-  }
-
-  .escapeActions {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
   }
 
   /* ── Web Search compact status bar & master-switch linkage (UX-7.5) ── */

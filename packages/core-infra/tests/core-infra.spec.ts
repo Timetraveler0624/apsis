@@ -72,7 +72,7 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
       id: 'dream_1',
       kind: 'memory:dreaming',
       label: 'Consolidate episodic items',
-      scopeKey: 'agent:liora',
+      scopeKey: 'agent:lyra',
       preemptible: true,
       async run(ctx) {
         events.push(`start:attempt-${String(ctx.attempt)}`)
@@ -144,7 +144,7 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
       id: 'dream_commit_safe',
       kind: 'memory:dreaming',
       label: 'Dreaming with post-commit index refresh',
-      scopeKey: 'agent:liora',
+      scopeKey: 'agent:lyra',
       async run(ctx) {
         executionCount += 1
         ctx.commit(() => {
@@ -160,7 +160,7 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
     await committedGate
     // Preempt AND bump generation AFTER disk commit already happened
     scheduler.notifyForegroundActivity(true)
-    scheduler.bumpGeneration('agent:liora')
+    scheduler.bumpGeneration('agent:lyra')
 
     const result = await handle.result
     expect(result).toBe('committed-once')
@@ -270,7 +270,7 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
       getMaxConcurrent: () => 1,
     })
 
-    expect(scheduler.getGeneration('agent:liora')).toBe(1)
+    expect(scheduler.getGeneration('agent:lyra')).toBe(1)
 
     let taskStartedResolve!: () => void
     const taskStarted = new Promise<void>(res => {
@@ -282,7 +282,7 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
       id: 'dream_race',
       kind: 'memory:dreaming',
       label: 'In-flight dreaming during session deletion',
-      scopeKey: 'agent:liora',
+      scopeKey: 'agent:lyra',
       async run(ctx) {
         taskStartedResolve()
         await sleep(50)
@@ -296,31 +296,31 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
       id: 'dream_queued',
       kind: 'memory:dreaming',
       label: 'Queued behind in-flight',
-      scopeKey: 'agent:liora',
+      scopeKey: 'agent:lyra',
       async run() {
         return 'should-never-start'
       },
     })
 
     const otherScopeTask = scheduler.enqueue({
-      id: 'clair_task',
+      id: 'celia_task',
       kind: 'memory:dreaming',
-      label: 'Clair independent dreaming',
-      scopeKey: 'agent:clair',
+      label: 'Celia independent dreaming',
+      scopeKey: 'agent:celia',
       async run() {
         await sleep(10)
-        return 'clair-ok'
+        return 'celia-ok'
       },
     })
 
     await taskStarted
-    const nextGen = scheduler.bumpGeneration('agent:liora')
+    const nextGen = scheduler.bumpGeneration('agent:lyra')
     expect(nextGen).toBe(2)
 
     await expect(inFlight.result).rejects.toBeInstanceOf(StaleGenerationError)
     await expect(queuedBehind.result).rejects.toBeInstanceOf(StaleGenerationError)
     expect(commitReached).toBe(false)
-    expect(await otherScopeTask.result).toBe('clair-ok')
+    expect(await otherScopeTask.result).toBe('celia-ok')
 
     await scheduler.dispose()
 
@@ -329,7 +329,7 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
       getYieldCooldownMs: () => 0,
       getMaxConcurrent: () => 1,
     })
-    expect(restarted.getGeneration('agent:liora')).toBe(2)
+    expect(restarted.getGeneration('agent:lyra')).toBe(2)
     await restarted.dispose()
   })
 
@@ -390,7 +390,7 @@ describe('BackgroundUsageLedger, Pricing Disambiguation & Multiplexed SSE Hub', 
       slot: 'organizer',
       provider: 'google',
       model: 'gemini-2.5-flash',
-      scopeKey: 'agent:liora',
+      scopeKey: 'agent:lyra',
       durationMs: 620,
       status: 'ok',
       usage: { inputTokens: 2000, cacheReadTokens: 8000, outputTokens: 500 },
@@ -463,7 +463,7 @@ describe('BackgroundUsageLedger, Pricing Disambiguation & Multiplexed SSE Hub', 
     const res = await gateway.invoke({
       category: 'memory:dreaming',
       slot: 'organizer',
-      scopeKey: 'agent:liora',
+      scopeKey: 'agent:lyra',
       system: 'Output JSON only.',
       prompt: 'Summarize turn.',
     })

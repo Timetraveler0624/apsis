@@ -1,18 +1,24 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
+  rmSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 export const DESKTOP_APP_NAME = 'Apsis'
 export const DESKTOP_DEV_USER_DATA_DIR_NAME = 'Apsis-Dev'
@@ -78,6 +84,27 @@ export const MAX_SAVE_TEXT_FILE_BYTES = 20 * 1024 * 1024
 export const MAX_SAVE_TEXT_FILENAME_LENGTH = 180
 export const MAX_CLIPBOARD_WRITE_BYTES = 10 * 1024 * 1024
 
+export const EPHEMERAL_USER_DATA_DIR_PREFIX = 'apsis-desktop-clean-userdata-'
+export const EPHEMERAL_USER_DATA_PID_MARKER = '.apsis-desktop-ephemeral.pid'
+export const EPHEMERAL_USER_DATA_MARKER_APP = 'apsis-desktop'
+export const EPHEMERAL_USER_DATA_MARKER_KIND = 'ephemeral-clean-userdata'
+export const EPHEMERAL_USER_DATA_MARKER_VERSION = 1
+
+export type DesktopBridgeErrorCode =
+  | 'UNTRUSTED_SENDER'
+  | 'WINDOW_UNAVAILABLE'
+  | 'DIALOG_ALREADY_OPEN'
+  | 'DIALOG_FAILED'
+  | 'INVALID_OPTIONS'
+  | 'INVALID_CONTENT'
+  | 'CONTENT_TOO_LARGE'
+  | 'SAVE_FAILED'
+  | 'CLIPBOARD_FAILED'
+  | 'HOTKEY_INVALID'
+  | 'HOTKEY_CONFLICT'
+  | 'HOTKEY_REGISTER_FAILED'
+  | 'PREFS_SAVE_FAILED'
+
 export interface DesktopSaveFileFilter {
   readonly name: string
   readonly extensions: readonly string[]
@@ -95,11 +122,13 @@ export interface DesktopSaveTextFileResult {
   readonly canceled: boolean
   readonly path: string | null
   readonly error?: string
+  readonly errorCode?: DesktopBridgeErrorCode
 }
 
 export interface DesktopWriteClipboardTextResult {
   readonly ok: boolean
   readonly error?: string
+  readonly errorCode?: DesktopBridgeErrorCode
 }
 
 export interface DesktopPickDirectoryOptions {
@@ -113,6 +142,7 @@ export interface DesktopPickDirectoryResult {
   readonly canceled: boolean
   readonly path: string | null
   readonly error?: string
+  readonly errorCode?: DesktopBridgeErrorCode
 }
 
 export interface DesktopPickFileOptions {
@@ -139,6 +169,7 @@ export interface DesktopHotkeyState {
 export interface DesktopHotkeyMutationResult extends DesktopHotkeyState {
   readonly ok: boolean
   readonly error?: string
+  readonly errorCode?: DesktopBridgeErrorCode
 }
 
 export interface GlobalShortcutRegistrarLike {
@@ -318,36 +349,76 @@ export function getDesktopPrefsPath(userDataDir: string): string {
   return join(userDataDir, DESKTOP_PREFS_FILENAME)
 }
 
-function extractDesktopPrefsFromObject(obj: Record<string, unknown>): DesktopPrefs {
-  if (obj.globalHotkey === null) {
-    return { globalHotkey: null }
-  }
-  if (typeof obj.globalHotkey === 'string') {
-    const trimmed = obj.globalHotkey.trim()
-    return trimmed.length > 0 ? { globalHotkey: trimmed } : {}
-  }
-  return {}
-}
+const WIN32_RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const DEFAULT_ATOMIC_RENAME_BACKOFF_MS = [15, 30, 60, 120, 240, 480] as const
+const sharedAtomicSleepBuf = new Int32Array(new SharedArrayBuffer(4))
 
-export function readDesktopPrefs(userDataDir: string): DesktopPrefs {
-  const filePath = getDesktopPrefsPath(userDataDir)
-  if (!existsSync(filePath)) return {}
+function sleepSyncDesktop(ms: number): void {
+  if (ms <= 0) return
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    return extractDesktopPrefsFromObject(parsed as Record<string, unknown>)
+    Atomics.wait(sharedAtomicSleepBuf, 0, 0, ms)
   } catch {
-    return {}
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      // Fallback spin if Atomics.wait is restricted
+    }
   }
 }
 
-export function writeDesktopPrefsAtomic(userDataDir: string, prefs: DesktopPrefs): void {
-  const filePath = getDesktopPrefsPath(userDataDir)
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`
+function isTransientDesktopRenameError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const code = (err as { code?: unknown }).code
+  return typeof code === 'string' && WIN32_RETRYABLE_RENAME_CODES.has(code)
+}
+
+export interface AtomicFileWriteOptions {
+  /** Force Windows `EBUSY`/`EPERM`/`EACCES` rename retries on any platform for deterministic tests. */
+  readonly forceRetryOnLock?: boolean
+  readonly backoffScheduleMs?: readonly number[]
+  readonly renameImpl?: (src: string, dest: string) => void
+  readonly mode?: number
+}
+
+function writeUtf8AtomicWithRetry(
+  filePath: string,
+  content: string,
+  options: AtomicFileWriteOptions = {},
+): void {
+  const dir = dirname(filePath)
+  const nonce = randomBytes(8).toString('hex')
+  const tmpPath = `${filePath}.tmp.${String(process.pid)}.${nonce}`
+  const doRename = options.renameImpl ?? renameSync
+  const shouldRetry = options.forceRetryOnLock ?? process.platform === 'win32'
+  const schedule = options.backoffScheduleMs ?? DEFAULT_ATOMIC_RENAME_BACKOFF_MS
+
   try {
-    mkdirSync(userDataDir, { recursive: true })
-    writeFileSync(tmpPath, JSON.stringify(prefs, null, 2), 'utf8')
-    renameSync(tmpPath, filePath)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(tmpPath, content, {
+      encoding: 'utf8',
+      flag: 'wx',
+      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+    })
+    if (options.mode !== undefined && process.platform !== 'win32') {
+      try {
+        chmodSync(tmpPath, options.mode)
+      } catch {
+        // Best-effort POSIX permission preservation
+      }
+    }
+
+    let attempt = 0
+    while (true) {
+      try {
+        doRename(tmpPath, filePath)
+        return
+      } catch (err) {
+        if (!shouldRetry || !isTransientDesktopRenameError(err) || attempt >= schedule.length) {
+          throw err
+        }
+        sleepSyncDesktop(schedule[attempt]!)
+        attempt += 1
+      }
+    }
   } catch (err) {
     try {
       unlinkSync(tmpPath)
@@ -358,11 +429,81 @@ export function writeDesktopPrefsAtomic(userDataDir: string, prefs: DesktopPrefs
   }
 }
 
+interface ExtractedDesktopPrefsResult {
+  readonly prefs: DesktopPrefs
+  readonly invalidHotkey?: { readonly raw: unknown; readonly reason: string }
+}
+
+/**
+ * Extract & validate `desktop-prefs.json` fields using the exact same accelerator validator
+ * as interactive hotkey configuration (E02): preserves `null` (disabled), canonicalizes valid
+ * modifier+key accelerators, and rejects bare keys or malformed values.
+ */
+function extractValidatedDesktopPrefsFromObject(
+  obj: Record<string, unknown>,
+): ExtractedDesktopPrefsResult {
+  if (!Object.prototype.hasOwnProperty.call(obj, 'globalHotkey') || obj.globalHotkey === undefined) {
+    return { prefs: {} }
+  }
+  if (obj.globalHotkey === null) {
+    return { prefs: { globalHotkey: null } }
+  }
+  if (typeof obj.globalHotkey === 'string') {
+    const validated = normalizeAndValidateAccelerator(obj.globalHotkey)
+    if (validated.ok) {
+      return { prefs: { globalHotkey: validated.accelerator } }
+    }
+    return {
+      prefs: {},
+      invalidHotkey: { raw: obj.globalHotkey, reason: validated.error },
+    }
+  }
+  return {
+    prefs: {},
+    invalidHotkey: {
+      raw: obj.globalHotkey,
+      reason: 'Global hotkey must be a non-empty string or null.',
+    },
+  }
+}
+
+export function readDesktopPrefs(
+  userDataDir: string,
+  options?: { readonly onInvalidHotkey?: (raw: unknown, reason: string) => void },
+): DesktopPrefs {
+  const filePath = getDesktopPrefsPath(userDataDir)
+  if (!existsSync(filePath)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const extracted = extractValidatedDesktopPrefsFromObject(parsed as Record<string, unknown>)
+    if (extracted.invalidHotkey) {
+      options?.onInvalidHotkey?.(extracted.invalidHotkey.raw, extracted.invalidHotkey.reason)
+    }
+    return extracted.prefs
+  } catch {
+    return {}
+  }
+}
+
+export function writeDesktopPrefsAtomic(
+  userDataDir: string,
+  prefs: DesktopPrefs,
+  options: AtomicFileWriteOptions = {},
+): void {
+  const filePath = getDesktopPrefsPath(userDataDir)
+  writeUtf8AtomicWithRetry(filePath, JSON.stringify(prefs, null, 2), {
+    mode: 0o600,
+    ...options,
+  })
+}
+
 export function resolveInitialDesktopHotkey(input: {
   readonly hotkeyFlag?: string
   readonly disableHotkey: boolean
   readonly persistedPrefs: DesktopPrefs
   readonly defaultHotkey?: string | null
+  readonly onInvalidHotkey?: (source: 'flag' | 'prefs', raw: string, reason: string) => void
 }): { readonly hotkey: string | null; readonly overriddenByFlag: boolean } {
   const defaultHotkey = input.defaultHotkey === undefined ? DEFAULT_DESKTOP_HOTKEY : input.defaultHotkey
   if (input.disableHotkey) {
@@ -370,10 +511,24 @@ export function resolveInitialDesktopHotkey(input: {
   }
   if (input.hotkeyFlag !== undefined) {
     const trimmed = input.hotkeyFlag.trim()
-    return { hotkey: trimmed.length > 0 ? trimmed : null, overriddenByFlag: true }
+    if (trimmed.length === 0) {
+      return { hotkey: null, overriddenByFlag: true }
+    }
+    const validated = normalizeAndValidateAccelerator(trimmed)
+    if (validated.ok) {
+      return { hotkey: validated.accelerator, overriddenByFlag: true }
+    }
+    input.onInvalidHotkey?.('flag', trimmed, validated.error)
   }
   if (input.persistedPrefs.globalHotkey !== undefined) {
-    return { hotkey: input.persistedPrefs.globalHotkey, overriddenByFlag: false }
+    if (input.persistedPrefs.globalHotkey === null) {
+      return { hotkey: null, overriddenByFlag: false }
+    }
+    const validated = normalizeAndValidateAccelerator(input.persistedPrefs.globalHotkey)
+    if (validated.ok) {
+      return { hotkey: validated.accelerator, overriddenByFlag: false }
+    }
+    input.onInvalidHotkey?.('prefs', input.persistedPrefs.globalHotkey, validated.error)
   }
   return { hotkey: defaultHotkey, overriddenByFlag: false }
 }
@@ -404,12 +559,23 @@ export function createDesktopHotkeyManager(
   const defaultHotkey = options.defaultHotkey === undefined ? DEFAULT_DESKTOP_HOTKEY : options.defaultHotkey
   const platform = options.platform ?? process.platform
   const writePrefs = options.writePrefs ?? writeDesktopPrefsAtomic
-  const persisted = readDesktopPrefs(options.userDataDir)
+  const persisted = readDesktopPrefs(options.userDataDir, {
+    onInvalidHotkey: (raw, reason) => {
+      options.warn?.(
+        `[apsis-desktop] Ignoring invalid persisted globalHotkey (${JSON.stringify(raw)}): ${reason} Falling back to default hotkey.`,
+      )
+    },
+  })
   const initial = resolveInitialDesktopHotkey({
     ...(options.hotkeyFlag !== undefined ? { hotkeyFlag: options.hotkeyFlag } : {}),
     disableHotkey: options.disableHotkey,
     persistedPrefs: persisted,
     defaultHotkey,
+    onInvalidHotkey: (source, raw, reason) => {
+      options.warn?.(
+        `[apsis-desktop] Ignoring invalid globalHotkey from ${source} (${JSON.stringify(raw)}): ${reason}`,
+      )
+    },
   })
 
   let currentHotkey: string | null = initial.hotkey
@@ -424,17 +590,24 @@ export function createDesktopHotkeyManager(
     platform,
   })
 
-  const tryRegister = (accelerator: string): { readonly ok: boolean; readonly error?: string } => {
+  const tryRegister = (
+    accelerator: string,
+  ): { readonly ok: boolean; readonly error?: string; readonly errorCode?: DesktopBridgeErrorCode } => {
     try {
       const ok = Boolean(options.shortcutRegistrar.register(accelerator, options.onTrigger))
       if (!ok) {
-        return { ok: false, error: `Global shortcut "${accelerator}" is already in use or rejected by OS.` }
+        return {
+          ok: false,
+          error: `Global shortcut "${accelerator}" is already in use or rejected by OS.`,
+          errorCode: 'HOTKEY_CONFLICT',
+        }
       }
       return { ok: true }
     } catch (err) {
       return {
         ok: false,
         error: `Global shortcut "${accelerator}" registration failed: ${err instanceof Error ? err.message : String(err)}`,
+        errorCode: 'HOTKEY_REGISTER_FAILED',
       }
     }
   }
@@ -467,11 +640,16 @@ export function createDesktopHotkeyManager(
     } else if (typeof rawNext === 'string') {
       const validated = normalizeAndValidateAccelerator(rawNext)
       if (!validated.ok) {
-        return { ok: false, ...getState(), error: validated.error }
+        return { ok: false, ...getState(), error: validated.error, errorCode: 'HOTKEY_INVALID' }
       }
       target = validated.accelerator
     } else {
-      return { ok: false, ...getState(), error: 'Global hotkey must be a non-empty string or null.' }
+      return {
+        ok: false,
+        ...getState(),
+        error: 'Global hotkey must be a non-empty string or null.',
+        errorCode: 'HOTKEY_INVALID',
+      }
     }
 
     const prevHotkey = currentHotkey
@@ -498,6 +676,7 @@ export function createDesktopHotkeyManager(
           ok: false,
           ...getState(),
           error: `Failed to save desktop preferences: ${err instanceof Error ? err.message : String(err)}`,
+          errorCode: 'PREFS_SAVE_FAILED',
         }
       }
       overriddenByFlag = false
@@ -518,6 +697,7 @@ export function createDesktopHotkeyManager(
           ok: false,
           ...getState(),
           error: `Failed to save desktop preferences: ${err instanceof Error ? err.message : String(err)}`,
+          errorCode: 'PREFS_SAVE_FAILED',
         }
       }
       currentHotkey = null
@@ -534,6 +714,7 @@ export function createDesktopHotkeyManager(
         ok: false,
         ...getState(),
         error: attempt.error ?? 'Failed to register global hotkey.',
+        errorCode: attempt.errorCode ?? 'HOTKEY_REGISTER_FAILED',
       }
     }
 
@@ -546,6 +727,7 @@ export function createDesktopHotkeyManager(
         ok: false,
         ...getState(),
         error: `Failed to save desktop preferences: ${err instanceof Error ? err.message : String(err)}`,
+        errorCode: 'PREFS_SAVE_FAILED',
       }
     }
 
@@ -804,6 +986,7 @@ export function createDesktopDirectoryPicker(
         canceled: true,
         path: null,
         error: 'Directory picker is already open.',
+        errorCode: 'DIALOG_ALREADY_OPEN',
       }
     }
 
@@ -844,6 +1027,7 @@ export function createDesktopDirectoryPicker(
           err instanceof Error && err.message.trim().length > 0
             ? err.message
             : String(err || 'Failed to open directory picker.'),
+        errorCode: 'DIALOG_FAILED',
       }
     } finally {
       inFlight = false
@@ -882,6 +1066,7 @@ export function createDesktopDirectoryPickerIpcHandler(
         canceled: true,
         path: null,
         error: 'Untrusted sender',
+        errorCode: 'UNTRUSTED_SENDER',
       }
     }
     if (options.isWindowAvailable && !options.isWindowAvailable()) {
@@ -890,6 +1075,7 @@ export function createDesktopDirectoryPickerIpcHandler(
         canceled: true,
         path: null,
         error: 'Main window is not available.',
+        errorCode: 'WINDOW_UNAVAILABLE',
       }
     }
     return picker.pickDirectory(rawOptions)
@@ -948,6 +1134,7 @@ export function createDesktopFilePicker(
         canceled: true,
         path: null,
         error: 'File picker is already open.',
+        errorCode: 'DIALOG_ALREADY_OPEN',
       }
     }
 
@@ -988,6 +1175,7 @@ export function createDesktopFilePicker(
           err instanceof Error && err.message.trim().length > 0
             ? err.message
             : String(err || 'Failed to open file picker.'),
+        errorCode: 'DIALOG_FAILED',
       }
     } finally {
       inFlight = false
@@ -1026,6 +1214,7 @@ export function createDesktopFilePickerIpcHandler(
         canceled: true,
         path: null,
         error: 'Untrusted sender',
+        errorCode: 'UNTRUSTED_SENDER',
       }
     }
     if (options.isWindowAvailable && !options.isWindowAvailable()) {
@@ -1034,6 +1223,7 @@ export function createDesktopFilePickerIpcHandler(
         canceled: true,
         path: null,
         error: 'Main window is not available.',
+        errorCode: 'WINDOW_UNAVAILABLE',
       }
     }
     return picker.pickFile(rawOptions)
@@ -1085,16 +1275,18 @@ function normalizeSaveFileFilters(raw: unknown): readonly DesktopSaveFileFilter[
 
 export function normalizeSaveTextFileOptions(
   raw: unknown,
-): { readonly ok: true; readonly options: DesktopSaveTextFileOptions } | { readonly ok: false; readonly error: string } {
+):
+  | { readonly ok: true; readonly options: DesktopSaveTextFileOptions }
+  | { readonly ok: false; readonly error: string; readonly errorCode: DesktopBridgeErrorCode } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { ok: false, error: 'Save options must be an object.' }
+    return { ok: false, error: 'Save options must be an object.', errorCode: 'INVALID_OPTIONS' }
   }
   const rec = raw as Record<string, unknown>
   if (typeof rec.content !== 'string') {
-    return { ok: false, error: 'File content must be a string.' }
+    return { ok: false, error: 'File content must be a string.', errorCode: 'INVALID_CONTENT' }
   }
   if (Buffer.byteLength(rec.content, 'utf8') > MAX_SAVE_TEXT_FILE_BYTES) {
-    return { ok: false, error: 'File content exceeds size limit.' }
+    return { ok: false, error: 'File content exceeds size limit.', errorCode: 'CONTENT_TOO_LARGE' }
   }
   const title = sanitizeOptionalDialogText(rec.title, MAX_PICK_DIRECTORY_TITLE_LENGTH)
   const defaultFileName = sanitizeSaveDefaultFileName(rec.defaultFileName, 'session.md')
@@ -1110,21 +1302,12 @@ export function normalizeSaveTextFileOptions(
   }
 }
 
-export function writeTextFileAtomic(filePath: string, content: string): void {
-  const dir = dirname(filePath)
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`
-  try {
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(tmpPath, content, 'utf8')
-    renameSync(tmpPath, filePath)
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath)
-    } catch {
-      // Ignore cleanup errors
-    }
-    throw err
-  }
+export function writeTextFileAtomic(
+  filePath: string,
+  content: string,
+  options: AtomicFileWriteOptions = {},
+): void {
+  writeUtf8AtomicWithRetry(filePath, content, options)
 }
 
 export interface SaveTextDialogOptions {
@@ -1170,6 +1353,7 @@ export function createDesktopSaveTextFileIpcHandler(
         canceled: true,
         path: null,
         error: 'Untrusted sender',
+        errorCode: 'UNTRUSTED_SENDER',
       }
     }
     if (options.isWindowAvailable && !options.isWindowAvailable()) {
@@ -1178,6 +1362,7 @@ export function createDesktopSaveTextFileIpcHandler(
         canceled: true,
         path: null,
         error: 'Main window is not available.',
+        errorCode: 'WINDOW_UNAVAILABLE',
       }
     }
     if (inFlight) {
@@ -1186,6 +1371,7 @@ export function createDesktopSaveTextFileIpcHandler(
         canceled: true,
         path: null,
         error: 'Save dialog is already open.',
+        errorCode: 'DIALOG_ALREADY_OPEN',
       }
     }
 
@@ -1196,6 +1382,7 @@ export function createDesktopSaveTextFileIpcHandler(
         canceled: true,
         path: null,
         error: parsed.error,
+        errorCode: parsed.errorCode,
       }
     }
 
@@ -1240,6 +1427,7 @@ export function createDesktopSaveTextFileIpcHandler(
           err instanceof Error && err.message.trim().length > 0
             ? err.message
             : String(err || 'Failed to save file.'),
+        errorCode: 'SAVE_FAILED',
       }
     } finally {
       inFlight = false
@@ -1266,13 +1454,13 @@ export function createDesktopWriteClipboardIpcHandler(
 ): (event: unknown, rawText: unknown) => DesktopWriteClipboardTextResult {
   return (event: unknown, rawText: unknown): DesktopWriteClipboardTextResult => {
     if (!options.isTrustedSender(event)) {
-      return { ok: false, error: 'Untrusted sender' }
+      return { ok: false, error: 'Untrusted sender', errorCode: 'UNTRUSTED_SENDER' }
     }
     if (typeof rawText !== 'string') {
-      return { ok: false, error: 'Clipboard text must be a string.' }
+      return { ok: false, error: 'Clipboard text must be a string.', errorCode: 'INVALID_CONTENT' }
     }
     if (Buffer.byteLength(rawText, 'utf8') > MAX_CLIPBOARD_WRITE_BYTES) {
-      return { ok: false, error: 'Clipboard text exceeds size limit.' }
+      return { ok: false, error: 'Clipboard text exceeds size limit.', errorCode: 'CONTENT_TOO_LARGE' }
     }
     try {
       options.writeText(rawText)
@@ -1284,6 +1472,7 @@ export function createDesktopWriteClipboardIpcHandler(
           err instanceof Error && err.message.trim().length > 0
             ? err.message
             : 'Failed to write clipboard.',
+        errorCode: 'CLIPBOARD_FAILED',
       }
     }
   }
@@ -1662,6 +1851,15 @@ export function resolveDesktopModeDisplaySuffix(mode: DesktopRunMode): string {
   }
 }
 
+/**
+ * Resolve the locale-aware main window title matching the OS tray tooltip (`D1-12`):
+ * Chinese locales use `Apsis · 星回`, English/other locales use `Apsis`.
+ */
+export function resolveDesktopWindowTitle(locale: string, mode: DesktopRunMode): string {
+  const baseTitle = locale.trim().toLowerCase().startsWith('zh') ? 'Apsis · 星回' : 'Apsis'
+  return `${baseTitle}${resolveDesktopModeDisplaySuffix(mode)}`
+}
+
 export interface ResolveDesktopUserDataTargetInput {
   readonly mode: DesktopRunMode
   readonly smoke: boolean
@@ -1713,7 +1911,7 @@ export function resolveDesktopUserDataTarget(
   }
 
   if (input.mode === 'clean' || input.smoke) {
-    const prefix = join(input.tempRootDir ?? tmpdir(), 'apsis-desktop-clean-userdata-')
+    const prefix = join(input.tempRootDir ?? tmpdir(), EPHEMERAL_USER_DATA_DIR_PREFIX)
     const ephemeralDir = input.createEphemeralDir
       ? input.createEphemeralDir(prefix)
       : mkdtempSync(prefix)
@@ -1730,6 +1928,49 @@ export function resolveDesktopUserDataTarget(
   const appName = input.appName?.trim() || DESKTOP_APP_NAME
   const devDirName =
     appName === DESKTOP_APP_NAME ? DESKTOP_DEV_USER_DATA_DIR_NAME : `${appName}-Dev`
+  const customPrefix =
+    appName === DESKTOP_APP_NAME ? DESKTOP_CUSTOM_USER_DATA_DIR_PREFIX : `${appName}-Custom`
+  const customHomeTrimmed = typeof input.customHome === 'string' ? input.customHome.trim() : ''
+
+  // Partition `userData` by canonical physical data directory (E01):
+  // Whenever `prod`, `dev`, or `custom` supplies an explicit `--home` differing from the
+  // canonical default `~/.apsis` / `~/.apsis-dev`, derive a distinct hash-partitioned userData
+  // directory so two `--home` directories never share Chromium `localStorage` drafts.
+  if (customHomeTrimmed.length > 0) {
+    assertDesktopPathNotUpstreamDshHome(customHomeTrimmed, userHomeDir, platform)
+    const aliasMode = resolveCanonicalHomeAliasMode(customHomeTrimmed, userHomeDir, platform)
+    if (aliasMode === 'prod') {
+      const prodDir = resolve(input.appDataDir, appName)
+      assertDesktopPathNotUpstreamDshHome(prodDir, userHomeDir, platform)
+      return {
+        userDataDir: prodDir,
+        source: 'apsis',
+        isEphemeral: false,
+        shouldMigrateLegacyPrefs: input.mode === 'prod',
+      }
+    }
+    if (aliasMode === 'dev') {
+      const devDir = resolve(input.appDataDir, devDirName)
+      assertDesktopPathNotUpstreamDshHome(devDir, userHomeDir, platform)
+      return {
+        userDataDir: devDir,
+        source: 'apsis',
+        isEphemeral: false,
+        shouldMigrateLegacyPrefs: false,
+      }
+    }
+    const partitionedDir = resolve(
+      input.appDataDir,
+      `${customPrefix}-${hashCustomHomeTag(customHomeTrimmed, platform, 12)}`,
+    )
+    assertDesktopPathNotUpstreamDshHome(partitionedDir, userHomeDir, platform)
+    return {
+      userDataDir: partitionedDir,
+      source: 'apsis',
+      isEphemeral: false,
+      shouldMigrateLegacyPrefs: false,
+    }
+  }
 
   if (input.mode === 'prod') {
     const prodDir = resolve(input.appDataDir, appName)
@@ -1753,38 +1994,7 @@ export function resolveDesktopUserDataTarget(
     }
   }
 
-  const customPrefix =
-    appName === DESKTOP_APP_NAME ? DESKTOP_CUSTOM_USER_DATA_DIR_PREFIX : `${appName}-Custom`
-  const customHomeTrimmed = typeof input.customHome === 'string' ? input.customHome.trim() : ''
-  if (customHomeTrimmed.length > 0) {
-    const aliasMode = resolveCanonicalHomeAliasMode(customHomeTrimmed, userHomeDir, platform)
-    if (aliasMode === 'prod') {
-      const prodDir = resolve(input.appDataDir, appName)
-      assertDesktopPathNotUpstreamDshHome(prodDir, userHomeDir, platform)
-      return {
-        userDataDir: prodDir,
-        source: 'apsis',
-        isEphemeral: false,
-        shouldMigrateLegacyPrefs: false,
-      }
-    }
-    if (aliasMode === 'dev') {
-      const devDir = resolve(input.appDataDir, devDirName)
-      assertDesktopPathNotUpstreamDshHome(devDir, userHomeDir, platform)
-      return {
-        userDataDir: devDir,
-        source: 'apsis',
-        isEphemeral: false,
-        shouldMigrateLegacyPrefs: false,
-      }
-    }
-  }
-
-  const customDirName =
-    customHomeTrimmed.length > 0
-      ? `${customPrefix}-${hashCustomHomeTag(customHomeTrimmed, platform, 12)}`
-      : customPrefix
-  const customDir = resolve(input.appDataDir, customDirName)
+  const customDir = resolve(input.appDataDir, customPrefix)
   assertDesktopPathNotUpstreamDshHome(customDir, userHomeDir, platform)
   return {
     userDataDir: customDir,
@@ -1865,7 +2075,11 @@ export function migrateLegacyDesktopPrefsIfNeeded(
     return { migrated: false, reason: 'invalid-legacy-prefs', sourcePath, targetPath }
   }
 
-  const sanitizedPrefs = extractDesktopPrefsFromObject(parsed as Record<string, unknown>)
+  const extracted = extractValidatedDesktopPrefsFromObject(parsed as Record<string, unknown>)
+  if (extracted.invalidHotkey) {
+    return { migrated: false, reason: 'invalid-legacy-prefs', sourcePath, targetPath }
+  }
+  const sanitizedPrefs = extracted.prefs
   try {
     writeDesktopPrefsAtomic(targetDir, sanitizedPrefs)
   } catch {
@@ -2538,5 +2752,484 @@ export function createDesktopTitleBarOverlayIpcHandler(
       overlay: { ...currentOverlay },
       backgroundColor: currentBackgroundColor,
     }),
+  }
+}
+
+export interface DesktopWindowOpenDecision {
+  readonly action: 'deny'
+  readonly openExternalUrl?: string
+}
+
+/**
+ * Evaluate `webContents.setWindowOpenHandler` strictly (`D1-02`):
+ * NEVER returns bare `{ action: 'allow' }` (which would spawn an unguarded child
+ * BrowserWindow inheriting `preload.cjs`). Cross-origin safe HTTP(S) URLs are forwarded
+ * to the system browser while denying Electron popup creation; same-origin and unsafe/malformed
+ * URLs are cleanly denied.
+ */
+export function evaluateDesktopWindowOpen(
+  rawUrl: string,
+  hostOrigin: string,
+): DesktopWindowOpenDecision {
+  try {
+    if (new URL(rawUrl).origin !== hostOrigin) {
+      if (isSafeExternalBrowserUrl(rawUrl)) {
+        return { action: 'deny', openExternalUrl: rawUrl }
+      }
+      return { action: 'deny' }
+    }
+  } catch {
+    return { action: 'deny' }
+  }
+  return { action: 'deny' }
+}
+
+export interface DesktopWillNavigateDecision {
+  readonly allow: boolean
+  readonly openExternalUrl?: string
+}
+
+/** Evaluate top-level `will-navigate`: allow only exact `hostOrigin`; open safe external HTTP(S) in OS browser. */
+export function evaluateDesktopWillNavigate(
+  rawUrl: string,
+  hostOrigin: string,
+): DesktopWillNavigateDecision {
+  try {
+    if (new URL(rawUrl).origin === hostOrigin) {
+      return { allow: true }
+    }
+    if (isSafeExternalBrowserUrl(rawUrl)) {
+      return { allow: false, openExternalUrl: rawUrl }
+    }
+  } catch {
+    // Malformed URL blocked
+  }
+  return { allow: false }
+}
+
+/** Evaluate child-frame `will-frame-navigate`: allow `about:srcdoc`, `about:blank`, or exact `hostOrigin`. */
+export function evaluateDesktopWillFrameNavigate(
+  rawUrl: string,
+  isMainFrame: boolean,
+  hostOrigin: string,
+): boolean {
+  if (isMainFrame) return true
+  if (rawUrl === 'about:srcdoc' || rawUrl === 'about:blank') return true
+  try {
+    return new URL(rawUrl).origin === hostOrigin
+  } catch {
+    return false
+  }
+}
+
+export interface GuardableWebContentsLike {
+  setWindowOpenHandler(
+    handler: (details: { readonly url: string }) => { readonly action: 'deny' },
+  ): void
+  on(
+    event: 'will-navigate',
+    listener: (event: { preventDefault(): void }, navigationUrl: string) => void,
+  ): void
+  on(
+    event: 'will-frame-navigate',
+    listener: (event: { preventDefault(): void; readonly isMainFrame: boolean; readonly url: string }) => void,
+  ): void
+}
+
+const guardedWebContents = new WeakSet<object>()
+
+/**
+ * Idempotently attach navigation, child-frame, and window-open guards to any Electron `WebContents`
+ * (`mainWindow.webContents` plus every `web-contents-created` child for defense in depth, `D1-02`).
+ */
+export function attachDesktopWebContentsGuards(
+  contents: GuardableWebContentsLike,
+  options: {
+    readonly getHostOrigin: () => string
+    readonly openExternal: (url: string) => void
+  },
+): boolean {
+  if (guardedWebContents.has(contents)) return false
+  guardedWebContents.add(contents)
+
+  contents.setWindowOpenHandler(({ url }) => {
+    const decision = evaluateDesktopWindowOpen(url, options.getHostOrigin())
+    if (decision.openExternalUrl) {
+      options.openExternal(decision.openExternalUrl)
+    }
+    return { action: 'deny' }
+  })
+
+  contents.on('will-navigate', (event, navigationUrl) => {
+    const decision = evaluateDesktopWillNavigate(navigationUrl, options.getHostOrigin())
+    if (!decision.allow) {
+      event.preventDefault()
+      if (decision.openExternalUrl) {
+        options.openExternal(decision.openExternalUrl)
+      }
+    }
+  })
+
+  contents.on('will-frame-navigate', (event) => {
+    if (!evaluateDesktopWillFrameNavigate(event.url, event.isMainFrame, options.getHostOrigin())) {
+      event.preventDefault()
+    }
+  })
+
+  return true
+}
+
+export interface ManagedHostWorkerLaunchPlan {
+  readonly workerScriptPath: string
+  readonly execArgs: readonly string[]
+  readonly usesTsx: boolean
+}
+
+/**
+ * Resolve how Desktop launches `@apsis-ai/host/ipc-worker` (`D1-07`):
+ * 1. Prefer the compiled JavaScript artifact (`lib/ipc-worker.js`) run directly by system `node`
+ *    with zero runtime dependency on `devDependencies` (`tsx`).
+ * 2. Fall back to `--import <tsx> src/ipc-worker.ts` ONLY in unbuilt source checkouts when the
+ *    compiled worker file does not exist yet.
+ */
+export function resolveManagedHostWorkerLaunch(options?: {
+  readonly resolveModule?: (specifier: string) => string
+  readonly exists?: (filePath: string) => boolean
+}): ManagedHostWorkerLaunchPlan {
+  const defaultRequire = createRequire(import.meta.url)
+  const resolveModule = options?.resolveModule ?? ((id: string) => defaultRequire.resolve(id))
+  const fileExists = options?.exists ?? existsSync
+
+  let resolvedWorkerPath: string | undefined
+  try {
+    resolvedWorkerPath = resolveModule('@apsis-ai/host/ipc-worker')
+  } catch {
+    resolvedWorkerPath = undefined
+  }
+
+  if (resolvedWorkerPath && /\.(?:mjs|cjs|js)$/i.test(resolvedWorkerPath) && fileExists(resolvedWorkerPath)) {
+    return {
+      workerScriptPath: resolvedWorkerPath,
+      execArgs: [resolvedWorkerPath],
+      usesTsx: false,
+    }
+  }
+
+  // Fallback for unbuilt source development trees
+  let sourceWorkerPath =
+    resolvedWorkerPath && /\.tsx?$/i.test(resolvedWorkerPath) && fileExists(resolvedWorkerPath)
+      ? resolvedWorkerPath
+      : undefined
+  if (!sourceWorkerPath) {
+    const hostPkgJson = resolveModule('@apsis-ai/host/package.json')
+    const candidateSrc = join(dirname(hostPkgJson), 'src', 'ipc-worker.ts')
+    if (fileExists(candidateSrc)) {
+      sourceWorkerPath = candidateSrc
+    }
+  }
+
+  if (!sourceWorkerPath) {
+    throw new Error(
+      `[apsis-desktop] Could not locate compiled "@apsis-ai/host/ipc-worker" (${String(resolvedWorkerPath ?? 'unresolved')}) or source fallback. Run "pnpm --filter @apsis-ai/host run build".`,
+    )
+  }
+
+  const tsxLoaderUrl = pathToFileURL(resolveModule('tsx')).href
+  return {
+    workerScriptPath: sourceWorkerPath,
+    execArgs: ['--import', tsxLoaderUrl, sourceWorkerPath],
+    usesTsx: true,
+  }
+}
+
+export interface ManagedHostChildLike {
+  readonly exitCode: number | null
+  readonly signalCode: NodeJS.Signals | null
+  readonly connected: boolean
+  send(message: object, callback?: (error: Error | null) => void): boolean
+  kill(signal?: NodeJS.Signals | number): boolean
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
+  off?(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown
+}
+
+/**
+ * Gracefully terminate a managed Host child process (`D1-05`):
+ * - Immediately resolves when `exitCode !== null || signalCode !== null` (never misclassifies
+ *   externally signal-killed processes as alive).
+ * - Wraps `child.send({ type: 'shutdown' })` in `try/catch` + callback error check, falling back
+ *   to `SIGTERM` on IPC pipe errors.
+ * - Escalates to `SIGKILL` after `timeoutMs` and waits briefly for OS exit before resolving.
+ */
+export function shutdownManagedHostChild(
+  child: ManagedHostChildLike,
+  options?: {
+    readonly timeoutMs?: number
+    readonly postSigkillGraceMs?: number
+  },
+): Promise<void> {
+  const timeoutMs = options?.timeoutMs ?? 4000
+  const postSigkillGraceMs = options?.postSigkillGraceMs ?? 500
+
+  return new Promise<void>((resolveShutdown) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolveShutdown()
+      return
+    }
+
+    let settled = false
+    let forceKillTimer: ReturnType<typeof setTimeout> | undefined
+    let postKillTimer: ReturnType<typeof setTimeout> | undefined
+
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      if (forceKillTimer !== undefined) clearTimeout(forceKillTimer)
+      if (postKillTimer !== undefined) clearTimeout(postKillTimer)
+      child.off?.('exit', onExit)
+      resolveShutdown()
+    }
+
+    const onExit = (): void => {
+      finish()
+    }
+
+    const sendSigtermFallback = (): void => {
+      if (settled || child.exitCode !== null || child.signalCode !== null) {
+        finish()
+        return
+      }
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // Ignore ESRCH / already exited
+      }
+    }
+
+    child.once('exit', onExit)
+
+    forceKillTimer = setTimeout(() => {
+      if (settled || child.exitCode !== null || child.signalCode !== null) {
+        finish()
+        return
+      }
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // Ignore ESRCH / already exited
+      }
+      postKillTimer = setTimeout(finish, postSigkillGraceMs)
+      postKillTimer.unref?.()
+    }, timeoutMs)
+    forceKillTimer.unref?.()
+
+    if (child.connected) {
+      try {
+        const sent = child.send({ type: 'shutdown' }, (err) => {
+          if (err) {
+            sendSigtermFallback()
+          }
+        })
+        if (sent === false) {
+          sendSigtermFallback()
+        }
+      } catch {
+        sendSigtermFallback()
+      }
+    } else {
+      sendSigtermFallback()
+    }
+  })
+}
+
+export interface EphemeralUserDataOwnershipMarker {
+  readonly app: typeof EPHEMERAL_USER_DATA_MARKER_APP
+  readonly kind: typeof EPHEMERAL_USER_DATA_MARKER_KIND
+  readonly version: typeof EPHEMERAL_USER_DATA_MARKER_VERSION
+  readonly pid: number
+}
+
+export function writeEphemeralUserDataPidMarker(userDataDir: string, pid = process.pid): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return
+  try {
+    mkdirSync(userDataDir, { recursive: true })
+    const payload: EphemeralUserDataOwnershipMarker = {
+      app: EPHEMERAL_USER_DATA_MARKER_APP,
+      kind: EPHEMERAL_USER_DATA_MARKER_KIND,
+      version: EPHEMERAL_USER_DATA_MARKER_VERSION,
+      pid,
+    }
+    writeFileSync(
+      join(userDataDir, EPHEMERAL_USER_DATA_PID_MARKER),
+      `${JSON.stringify(payload)}\n`,
+      'utf8',
+    )
+  } catch {
+    // Best-effort marker write
+  }
+}
+
+/**
+ * Parse and validate an Apsis desktop ephemeral userData ownership marker.
+ * Returns `null` for any missing, malformed, or foreign marker so startup cleanup
+ * never deletes unverified directories (`D1-05`).
+ */
+export function parseEphemeralUserDataOwnershipMarker(
+  raw: string,
+): EphemeralUserDataOwnershipMarker | null {
+  try {
+    const parsed: unknown = JSON.parse(raw.trim())
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+    const rec = parsed as Record<string, unknown>
+    if (
+      rec.app !== EPHEMERAL_USER_DATA_MARKER_APP ||
+      rec.kind !== EPHEMERAL_USER_DATA_MARKER_KIND ||
+      rec.version !== EPHEMERAL_USER_DATA_MARKER_VERSION
+    ) {
+      return null
+    }
+    const pid = rec.pid
+    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+      return null
+    }
+    return {
+      app: EPHEMERAL_USER_DATA_MARKER_APP,
+      kind: EPHEMERAL_USER_DATA_MARKER_KIND,
+      version: EPHEMERAL_USER_DATA_MARKER_VERSION,
+      pid,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function removeEphemeralUserDataDir(
+  userDataDir: string,
+  options?: { readonly maxRetries?: number; readonly retryDelay?: number },
+): boolean {
+  try {
+    rmSync(userDataDir, {
+      recursive: true,
+      force: true,
+      maxRetries: options?.maxRetries ?? 6,
+      retryDelay: options?.retryDelay ?? 40,
+    })
+    return !existsSync(userDataDir)
+  } catch {
+    return false
+  }
+}
+
+function defaultIsDesktopPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false
+  if (pid === process.pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code !== 'ESRCH'
+  }
+}
+
+/**
+ * Reclaim stale `apsis-desktop-clean-userdata-*` directories left behind by previous clean runs
+ * (e.g., on Windows where Chromium releases LevelDB/Cache handles only after process exit, `D1-05`).
+ *
+ * Security / safety invariant: ONLY directories carrying a verifiable regular (non-symlink)
+ * Apsis ownership marker whose recorded PID has exited are deleted. Live instances and any
+ * unknown/unmarked directories sharing the prefix are ALWAYS preserved regardless of age.
+ */
+export function pruneStaleEphemeralUserDataDirs(options?: {
+  readonly tempRootDir?: string
+  readonly excludeDir?: string
+  readonly isPidAlive?: (pid: number) => boolean
+  readonly platform?: NodeJS.Platform
+}): number {
+  const tempRootDir = options?.tempRootDir ?? tmpdir()
+  const platform = options?.platform ?? process.platform
+  const excludeComparable = options?.excludeDir
+    ? normalizeDesktopComparisonPath(resolve(options.excludeDir), platform)
+    : undefined
+  const checkPidAlive = options?.isPidAlive ?? defaultIsDesktopPidAlive
+
+  let entries: string[]
+  try {
+    entries = readdirSync(tempRootDir)
+  } catch {
+    return 0
+  }
+
+  let removedCount = 0
+  for (const name of entries) {
+    if (!name.startsWith(EPHEMERAL_USER_DATA_DIR_PREFIX)) continue
+    const candidateDir = resolve(tempRootDir, name)
+    if (
+      excludeComparable !== undefined &&
+      normalizeDesktopComparisonPath(candidateDir, platform) === excludeComparable
+    ) {
+      continue
+    }
+
+    let st
+    try {
+      st = lstatSync(candidateDir)
+    } catch {
+      continue
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) continue
+
+    const markerPath = join(candidateDir, EPHEMERAL_USER_DATA_PID_MARKER)
+    let markerStat
+    try {
+      markerStat = lstatSync(markerPath)
+    } catch {
+      // Missing ownership marker: NEVER blind-delete unknown directories by age.
+      continue
+    }
+    if (!markerStat.isFile() || markerStat.isSymbolicLink()) continue
+
+    let marker: EphemeralUserDataOwnershipMarker | null = null
+    try {
+      marker = parseEphemeralUserDataOwnershipMarker(readFileSync(markerPath, 'utf8'))
+    } catch {
+      // Leave locked/unreadable markers untouched
+      continue
+    }
+    if (!marker || checkPidAlive(marker.pid)) {
+      continue
+    }
+
+    if (removeEphemeralUserDataDir(candidateDir, { maxRetries: 2, retryDelay: 20 })) {
+      removedCount += 1
+    }
+  }
+  return removedCount
+}
+
+export interface BoundedDedupeSet<T> {
+  has(value: T): boolean
+  add(value: T): void
+  size(): number
+  clear(): void
+}
+
+/** FIFO-bounded deduplication set preventing unbounded growth in long-lived desktop sessions (`D1-17`). */
+export function createBoundedDedupeSet<T>(maxEntries = 128): BoundedDedupeSet<T> {
+  const cap = Math.max(1, Math.floor(maxEntries))
+  const entries = new Set<T>()
+  return {
+    has: (value) => entries.has(value),
+    add(value) {
+      if (entries.has(value)) {
+        entries.delete(value)
+      }
+      while (entries.size >= cap) {
+        const oldest = entries.values().next().value
+        if (oldest === undefined) break
+        entries.delete(oldest)
+      }
+      entries.add(value)
+    },
+    size: () => entries.size,
+    clear: () => entries.clear(),
   }
 }

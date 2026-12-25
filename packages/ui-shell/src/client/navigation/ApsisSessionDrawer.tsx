@@ -68,10 +68,6 @@ export interface ApsisSessionDrawerProps {
   readonly scope?: SessionDrawerScope
   readonly defaultScope?: SessionDrawerScope
   readonly onScopeChange?: (scope: SessionDrawerScope) => void
-  /** Deprecated compatibility prop; drawer now groups strictly by workspace & Daily Chat by default. */
-  readonly groupMode?: SessionGroupMode
-  readonly defaultGroupMode?: SessionGroupMode
-  readonly onGroupModeChange?: (mode: SessionGroupMode) => void
   /** Whether the drawer is pinned full-height in flow. */
   readonly pinned?: boolean
   readonly onTogglePin?: (nextPinned: boolean) => void
@@ -299,9 +295,6 @@ export function ApsisSessionDrawer({
   scope: controlledScope,
   defaultScope = 'character',
   onScopeChange,
-  groupMode: controlledGroupMode,
-  defaultGroupMode = 'workspace',
-  onGroupModeChange: _onGroupModeChange,
   pinned = false,
   onTogglePin,
   searchFocusSeq = 0,
@@ -379,9 +372,7 @@ export function ApsisSessionDrawer({
   const effectiveScope: SessionDrawerScope =
     controlledScope ?? (activeCharacterId ? uncontrolledScope : 'all')
   const isLoungeScope = effectiveScope === 'lounge'
-  const effectiveGroupMode: SessionGroupMode = isLoungeScope
-    ? 'time'
-    : (controlledGroupMode ?? defaultGroupMode)
+  const effectiveGroupMode: SessionGroupMode = isLoungeScope ? 'time' : 'workspace'
   const sourceSessions = isLoungeScope ? (loungeSessions ?? []) : sessions
   const effectiveDraftIds = isLoungeScope
     ? (loungeDraftSessionIds ?? draftSessionIds)

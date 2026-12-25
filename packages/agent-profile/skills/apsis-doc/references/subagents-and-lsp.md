@@ -142,22 +142,24 @@ Each group probes candidates in priority order and picks the **first** executabl
 
 ### Inspecting Live Detection vs. Static Configuration
 
-Distinguish between **live runtime detection status** and **static profile configuration**, and match the inspection path to the active session mode:
+Distinguish between **live runtime detection status** and **static profile configuration**:
 
-- **In Creator Mode (`apsis-creator`) — Live Cordis Reflection**: `tool-cordis` is mounted. Call `cordis_inspect_list` to confirm the read-only `ApsisLspAuto` host provider is active, then call `cordis_inspect_query`:
+- **Live Cordis Reflection (`apsis-task` & `apsis-creator`)**: both engineering presets mount `tool-cordis` (`cordis_inspect`). Call `cordis_inspect` with no `query` to confirm the read-only `ApsisLspAuto` host provider is active, then query it:
 
 ```json
 {
-  "platform": "host",
-  "provider": "ApsisLspAuto",
-  "method": "snapshot",
-  "input": { "wait": true }
+  "query": {
+    "platform": "host",
+    "provider": "ApsisLspAuto",
+    "method": "snapshot",
+    "input": { "wait": true }
+  }
 }
 ```
 
 Pass `"input": {}` for an immediate non-blocking snapshot, or `"input": { "wait": true }` to await completion of the initial PATH probe pass (`active`, `not-found`, `disabled`, `conflict`, `timeout`, `error`).
 
-- **In Task Mode (`apsis-task`) — No `tool-cordis` Mounted**: `cordis_inspect_*` tools are intentionally omitted from `apsis-task`. Verify Auto LSP in three direct steps instead:
+- **Additional Direct Checks (any engineering mode)**:
   1. **Static overrides**: run `node "$HELPER" --json lsp show` to inspect whether auto-detection or specific language groups are disabled in `cordis.patch.yml`.
   2. **UI live status**: guide the user to check the read-only **Code Intelligence (Auto LSP)** status card under **Settings → System** (`设置 → 系统`), which polls `GET /api/apsis/lsp-auto/snapshot` live.
   3. **End-to-end tool probe**: invoke the read-only `lsp` tool (e.g. `hover` or `goToDefinition` on a known symbol in the workspace) to confirm the target language server lazily spawns and responds.

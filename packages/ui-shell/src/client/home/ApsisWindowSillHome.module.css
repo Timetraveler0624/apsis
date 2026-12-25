@@ -337,11 +337,6 @@
     transform: scale(1);
   }
 
-  .charAvatarGlyph {
-    font-size: var(--apsis-home-avatar-font);
-    line-height: 1;
-  }
-
   .charAvatarImg {
     width: 100%;
     height: 100%;

@@ -128,7 +128,7 @@ function createMockWebGL2(opts?: {
 }
 
 describe('UX-2.5A Page Ambient Backdrop palettes, config normalization & signed-off defaults', () => {
-  it('locks Tuanzi signed-off defaults (slow cadence, 26% jewel accent ratio, 1.50 chroma, lush gains)', () => {
+  it('locks signed-off baseline defaults (slow cadence, 26% jewel accent ratio, 1.50 chroma, lush gains)', () => {
     expect(DEFAULT_PAGE_AMBIENT_CONFIG.timeScale).toBeCloseTo(0.378, 3)
     expect(DEFAULT_PAGE_AMBIENT_CONFIG.accentRatio).toBeCloseTo(0.26, 3)
     expect(DEFAULT_PAGE_AMBIENT_CONFIG.chroma).toBeCloseTo(1.5, 3)

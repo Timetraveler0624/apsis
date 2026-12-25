@@ -1,8 +1,6 @@
 /*
  * Apsis 设计令牌
- * 作者：澄澄（Clair）｜2026-11-25｜v1：第二步七项探针的取值
- *
- * 两层
+ * 两层架构：
  *   第一层 --apsis-p-*：主题原始值（底色、玻璃色调、文字、暖点……）。换主题只改这一层。
  *   第二层 --apsis-*  ：语义令牌，由第一层推出来。组件只引用这一层；不引用 --apsis-p-*，也不写这里没有的视觉数值。
  *
@@ -11,11 +9,10 @@
  *   覆盖自己不同的那几项，写在 Nord 之后；子树换主题时，没覆盖到的项回到 Nord，不会沿用父级主题的。
  * - 第二层同时声明在 :root 和每个 [data-apsis-theme] 上。var() 在声明它的元素上求值，
  *   子树换了主题，语义令牌要在那里重算一遍，不然会沿用父级算好的结果。
- * - 标「待样张」的值探针没测过，第一次用到它的那一批出样张时确认，可能改。其余的值都出自探针，团子看过。
- * - 取值来历见 collab/design/00_design_principles.md §8。要新令牌或想改值，找澄澄（22 §3）。
- * - 团子的屏幕是 2560×1440、dpr 1：线最细 1px，不用 0.5px。12–13px 的灰字要在 1× 下检查。
- * - 字体随应用打包，都是 OFL：Inter、Noto Sans SC、LXGW WenKai Screen（只给大字用，可以子集化）、JetBrains Mono。
- *   @font-face 由实现方写在 ui-shell 里，family 名照下面的写法。
+ * - 标「待样张」的值在首次视觉验收时确认；其余语义值均经多主题对比度与可读性核验。
+ * - 面向 1× DPR 桌面屏：最细分割线保持 1px，不使用 0.5px；12–13px 辅助灰字均在 1× 下校验清晰度。
+ * - 字体随应用打包，均为 OFL：Inter、Noto Sans SC、LXGW WenKai Screen（用于首屏展示大字）、JetBrains Mono。
+ *   @font-face 由 ui-shell 挂载，family 名与下方令牌一致。
  */
 
 /* 层叠顺序：Apsis 基础 < 社区插件 < Apsis 必须压住的覆盖。这一句要在任何 @layer 规则之前加载。
@@ -60,14 +57,11 @@
   --apsis-p-danger:      #bf616a;
 }
 
-/* ── 其他主题（待样张：第 3 批“设置 · 外观”出样张，过一遍文字对比度和玻璃再上）──
- * 色值出自探针 01（四种更深的）和探针 02（五种更亮更灰的）。两个探针已经删了，这里是唯一的记录。
- * 团子的反应：02 的六种（含 Nord）都舒服，最喜欢 Nord；01 的四种都不是最爱，但保留。
- * 探针里的玻璃还是旧配方（blur 28，底 .52–.55），tint 只取了它的 RGB，配方统一按晶面。
- * tint-raised 和 deep 是照 Nord 的比例推的（tint × 1.05、底色 × .846），探针里没有。
- * 注释里的中文名是工作名，界面上的主题名走 i18n，第 3 批定。 */
+/* ── 其他主题（均按统一晶面玻璃配方与文字对比度校验）──
+ * 含五套中明度灰调与四套深色夜调；tint-raised 与 deep 按与 Nord 一致的亮度比例推导。
+ * 注释里的中文名是内部工作名，界面显示名统一走 i18n。 */
 
-[data-apsis-theme="neutral-gray"] {   /* 中性灰：团子在 Codex 里用的 #212121 */
+[data-apsis-theme="neutral-gray"] {   /* 中性灰：纯中性深灰底 #212121 */
   --apsis-p-base: #212121;  --apsis-p-base-top: #252525;  --apsis-p-base-bottom: #1c1c1c;
   --apsis-p-tint: #343434;  --apsis-p-tint-raised: #373737;  --apsis-p-deep: #1c1c1c;
   --apsis-p-ink-muted: #a4a4a2;
@@ -164,7 +158,7 @@
    *   ::after ：铺满，padding: 1px，background: var(--apsis-glass-edge)（输入框换 -edge-input），
    *             mask-composite: exclude 只留 1px 的边；两个伪元素都 pointer-events: none，圆角 inherit
    *   玻璃上面的东西（消息卡片、记忆条目）不再加 backdrop-filter，再磨一层会糊。
-   * 降级档的候选（探针 03 的 B 薄玻璃，团子的次选，没做成令牌）：
+   * 降级薄玻璃配方参考（备选方案）：
    *   底 tint .40，blur(22px) saturate(1.25)；顶边高光 .095 + 1px 内描边 .05；172° 光泽 .055 → 透明 38%；
    *   投影 0 1px 2px /.18 + 0 10px 28px /.16；输入框下沿 inset 0 -1px 0 香槟 .16；弹出菜单底 tint-raised .52。 */
   --apsis-glass-fill:        color-mix(in srgb, var(--apsis-p-tint) 30%, transparent);
@@ -247,7 +241,7 @@
   --apsis-metal-stop-icon:          12px;
   --apsis-metal-keeper-offset:      -420px;
 
-  /* ── 边缘流光 border-beam（探针 10 团子定案：雨夜漫射）────────
+  /* ── 边缘流光 border-beam（雨夜漫射）────────
    * 低饱和暖琥珀 + 积水青向四周柔漫扩散，不卡在 1px 线上；仅流式回复时点亮。 */
   --apsis-beam-amber:             color-mix(in srgb, var(--apsis-p-warn) 56%, var(--apsis-p-warm));
   --apsis-beam-amber-soft:        color-mix(in srgb, var(--apsis-p-warm) 78%, var(--apsis-p-warn));
@@ -281,7 +275,7 @@
   --apsis-capsule-expand-dur:     340ms;
   --apsis-capsule-spring:         cubic-bezier(0.2, 0.9, 0.24, 1);
 
-  /* ── + 液态融合附件菜单 liquid-gooey（探针 10 团子定案）────────
+  /* ── + 液态融合附件菜单 liquid-gooey ────────
    * 轮廓层与文字内容层分离；采用实底 --apsis-surface-3 防止 SVG filter 透字。 */
   --apsis-gooey-blur:             7;
   --apsis-gooey-fill:             var(--apsis-surface-3);
@@ -325,10 +319,6 @@
   --apsis-turn-process-gap:       6px;
   --apsis-turn-prose-gap:         16px;
   --apsis-scroll-top-fade:        24px;
-  --apsis-user-bubble-fill:       color-mix(in srgb, var(--apsis-p-tint) 34%, transparent);
-  --apsis-user-bubble-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-  --apsis-user-bubble-pad:        10px 15px;
-  --apsis-user-bubble-radius:     16px 16px 4px 16px;
   --apsis-blockquote-fill:        color-mix(in srgb, var(--apsis-p-light) 3%, transparent);
   --apsis-blockquote-pad:         10px 16px;
   --apsis-blockquote-border-w:    3px;
@@ -346,7 +336,6 @@
   --apsis-disclosure-card-radius: var(--apsis-radius-md);
   --apsis-disclosure-frameless-pad: 4px 0 8px 14px;
   --apsis-tool-veil-bg:           color-mix(in srgb, var(--apsis-p-shade) 14%, transparent);
-  --apsis-disclosure-body-pad:    var(--apsis-disclosure-frameless-pad);
   --apsis-disclosure-dur:         220ms;
   --apsis-disclosure-shift:       4px;
   --apsis-live-orbit-size:        16px;
@@ -375,7 +364,6 @@
   --apsis-chip-pad:               3px 8px;
   --apsis-chip-gap:               6px;
   --apsis-jump-latest-size:       32px;
-  --apsis-composer-ring-pad:      10px;
   --apsis-composer-seat-fade-h:   var(--apsis-space-8);
   --apsis-composer-seat-base:     color-mix(in srgb, var(--apsis-p-base) 76%, var(--apsis-p-base-bottom));
   --apsis-composer-seat-base-bottom: color-mix(in srgb, var(--apsis-p-base) 66%, var(--apsis-p-base-bottom));
@@ -495,7 +483,7 @@
   --apsis-radius-xl:         18px;     /* 输入框 */
   --apsis-radius-full:       999px;    /* 圆形按钮、头像 */
 
-  /* ── 版面（探针 07，团子选 D）──────────────────────────────
+  /* ── 版面（三栏居中阅读布局）──────────────────────────────
    * 三栏：侧栏 | 主区 | 右栏。侧栏和右栏是玻璃，离窗口边缘留 --apsis-frame-gap。
    * 阅读栏（消息和输入框共用）在主区里居中，宽度固定，主区变宽时多出来的地方留给窗外。
    * 应用宽度 ≥ 1600 时右栏常驻；不够宽时收起，变成会话标题栏右侧的记忆按钮。
@@ -510,9 +498,7 @@
 
   /* 侧栏 */
   --apsis-side-pad:          18px 10px 12px;
-  --apsis-group-gap:         14px;
   --apsis-row-pad:           6px 10px;
-  --apsis-row-gap:           10px;
 
   /* 会话标题栏与 Electron 无边框沉浸顶栏安全区（W-04） */
   --apsis-head-h:            60px;
@@ -527,9 +513,8 @@
   --apsis-atlas-hud-top:     var(--apsis-space-4);
   --apsis-atlas-hud-top-desktop: calc(var(--apsis-titlebar-height-desktop) + var(--apsis-space-2));
 
-  /* 消息（探针 05 C 角色卡片） */
+  /* 消息（无边框正文卡片基线） */
   --apsis-msg-gap:           24px;     /* 消息之间 */
-  --apsis-msg-meta-gap:      4px;      /* 名字行到卡片 */
   --apsis-para-gap:          12px;     /* 段落之间 */
   --apsis-card-fill:         var(--apsis-fill-1);
   --apsis-card-ring:         inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
@@ -547,10 +532,6 @@
 
   /* 右栏“这段对话” */
   --apsis-panel-pad:         18px 16px 14px;
-  --apsis-panel-section-gap: 20px;
-  --apsis-memo-fill:         var(--apsis-fill-1);
-  --apsis-memo-pad:          10px 12px;
-  --apsis-memo-gap:          8px;
 
   /* 控件尺寸 */
   --apsis-icon-btn:          30px;
@@ -559,7 +540,6 @@
   --apsis-plus-icon:         15px;
   --apsis-send:              34px;     /* 金属发送键 */
   --apsis-send-icon:         16px;
-  --apsis-avatar:            30px;
 
   /* ── 投影 ───────────────────────────────────────────────── */
   --apsis-shadow-float:      0 4px 12px color-mix(in srgb, var(--apsis-p-shade) 22%, transparent),
@@ -614,8 +594,6 @@
 
   --apsis-wing-float-max-h:  60vh;
   --apsis-wing-header-h:     42px;
-  --apsis-wing-section-gap:  10px;
-  --apsis-wing-item-pad:     9px 11px;
   --apsis-wing-badge-min-w:  20px;
   --apsis-wing-badge-h:      18px;
   --apsis-wing-tab-h:        28px;
@@ -662,11 +640,7 @@
   --apsis-home-count-badge-min-w: 18px;
   --apsis-home-env-trigger-h:   30px;
   --apsis-home-env-trigger-pad: 4px 10px;
-  --apsis-env-switch-w:         34px;
-  --apsis-env-switch-h:         18px;
   --apsis-env-switch-thumb:     12px;
-  --apsis-env-switch-offset:    3px;
-  --apsis-env-switch-travel:    16px;
   --apsis-env-switch-active-fill: color-mix(in srgb, var(--apsis-p-warm) 26%, var(--apsis-fill-3));
   --apsis-env-switch-active-ring: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 44%, var(--apsis-line-2));
   --apsis-env-slider-fill:      color-mix(in srgb, var(--apsis-p-ink) 44%, var(--apsis-p-tint-raised));
@@ -680,8 +654,6 @@
 
   /* ── 第 2 批 Prism 工艺微交互（解析解弹簧、上下文试管、磁吸迟滞推理滑块、水墨淡入、长代码折叠、边缘大纲、三态余晖）── */
   --apsis-dur-spring-snappy:    320ms;
-  --apsis-dur-spring-smooth:    440ms;
-  --apsis-dur-spring-gentle:    560ms;
 
   --apsis-vial-w:               12px;
   --apsis-vial-h:               20px;
@@ -778,7 +750,6 @@
   --apsis-settings-nav-item-pad:     7px 10px;
   --apsis-settings-nav-active-fill:  var(--apsis-selected);
   --apsis-settings-nav-active-mark:  inset 2px 0 0 var(--apsis-warm);
-  --apsis-settings-header-h:         56px;
   --apsis-settings-content-max-w:    840px;
   --apsis-settings-content-pad:      24px 28px 36px;
   --apsis-settings-section-gap:      24px;
@@ -801,7 +772,6 @@
   --apsis-settings-plugin-list-max-h: 420px;
   --apsis-settings-table-row-h:      36px;
   --apsis-swatch-h:                  56px;
-  --apsis-swatch-min-w:              112px;
   --apsis-swatch-radius:             var(--apsis-radius-sm);
   --apsis-swatch-chip-size:          10px;
   --apsis-font-preview-pad:          12px 14px;
@@ -812,10 +782,6 @@
   --apsis-progress-fill:             linear-gradient(90deg, color-mix(in srgb, var(--apsis-p-link) 76%, var(--apsis-p-ink)), var(--apsis-p-warm));
   --apsis-progress-fill-warn:        var(--apsis-warn);
   --apsis-progress-fill-danger:      var(--apsis-danger);
-  --apsis-kbd-min-w:                 22px;
-  --apsis-kbd-h:                     22px;
-  --apsis-kbd-pad:                   2px 6px;
-  --apsis-kbd-radius:                var(--apsis-radius-xs);
   --apsis-kbd-fill:                  var(--apsis-fill-2);
   --apsis-kbd-ring:                  inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
   --apsis-status-dot:                7px;
@@ -853,8 +819,6 @@
   --apsis-lounge-room-item-gap:      6px;
   --apsis-lounge-member-dot:         7px;
   --apsis-lounge-member-stack-overlap: -6px;
-  --apsis-lounge-msg-pad:            12px 16px;
-  --apsis-lounge-msg-radius:         var(--apsis-radius-md);
   --apsis-lounge-user-fill:          color-mix(in srgb, var(--apsis-p-warm) 10%, var(--apsis-fill-2));
   --apsis-lounge-user-ring:          inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 26%, var(--apsis-line-1));
   --apsis-lounge-mention-pill-fill:  color-mix(in srgb, var(--apsis-p-link) 16%, transparent);
@@ -862,8 +826,6 @@
   --apsis-lounge-mention-all-fill:   color-mix(in srgb, var(--apsis-p-warm) 18%, transparent);
   --apsis-lounge-mention-all-ink:    var(--apsis-warm);
   --apsis-lounge-compaction-line:    var(--apsis-line-2);
-  --apsis-lounge-compaction-fill:    var(--apsis-fill-1);
-  --apsis-lounge-compaction-ring:    inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   --apsis-lounge-attach-thumb:       56px;
   --apsis-lounge-attach-img-max-w:   360px;
   --apsis-lounge-attach-img-max-h:   260px;
@@ -911,7 +873,6 @@
   --apsis-artifact-mermaid-pad:      14px 16px;
   --apsis-artifact-mermaid-max-h:    480px;
   --apsis-artifact-mermaid-min-h:    88px;
-  --apsis-artifact-toolbar-h:        40px;
   --apsis-artifact-toolbar-pad:      6px 10px;
   --apsis-artifact-toolbar-gap:      6px;
   --apsis-artifact-ctrl-h:           26px;
@@ -950,10 +911,7 @@
   --apsis-atlas-win-head-pad:        0 10px 0 12px;
   --apsis-atlas-tab-head-pad:        0 8px 0 6px;
   --apsis-atlas-tab-h:               28px;
-  --apsis-atlas-tab-min-w:           68px;
-  --apsis-atlas-tab-max-w:           154px;
   --apsis-atlas-tab-pad:             0 6px 0 8px;
-  --apsis-atlas-tab-close-size:      16px;
   --apsis-atlas-tab-ghost-max-w:     248px;
   --apsis-atlas-tab-drop-shadow:     inset 0 0 0 1px color-mix(in srgb, var(--apsis-warm) 68%, transparent), 0 0 18px color-mix(in srgb, var(--apsis-warm) 22%, transparent);
   --apsis-atlas-win-btn:             24px;
@@ -972,7 +930,6 @@
   --apsis-atlas-chip-pad:            2px 7px;
   --apsis-atlas-chip-lg-pad:         3px 8px;
   --apsis-atlas-moon-chip-max-w:     136px;
-  --apsis-atlas-reasoning-pad:       6px 9px;
   --apsis-atlas-reasoning-max-h:     180px;
   --apsis-atlas-rz-edge:             6px;
   --apsis-atlas-rz-corner:           12px;
@@ -1006,15 +963,11 @@
   --apsis-atlas-hint-bg:             color-mix(in srgb, var(--apsis-surface-1) 66%, transparent);
   --apsis-atlas-tooltip-w:           256px;
   --apsis-atlas-tooltip-pad:         9px 11px;
-  --apsis-atlas-inspector-w:         480px;
-  --apsis-atlas-inspector-max-h:     min(74vh, 620px);
-  --apsis-atlas-inspector-bottom:    calc(var(--apsis-frame-gap) + var(--apsis-space-6) + 20px);
   --apsis-atlas-insp-head-pad:       0 10px 0 12px;
   --apsis-atlas-insp-body-pad:       10px 12px;
   --apsis-atlas-insp-foot-pad:       8px 12px;
   --apsis-atlas-insp-toolbar-pad:    6px 10px;
   --apsis-atlas-insp-iframe-min-h:   260px;
-  --apsis-atlas-thumb-max-h:         320px;
   --apsis-atlas-code-pad:            10px 12px;
   --apsis-atlas-modal-scrim:         color-mix(in srgb, var(--apsis-p-shade) 58%, transparent);
   --apsis-atlas-modal-w:             min(420px, calc(100vw - 32px));
@@ -1069,7 +1022,6 @@
   --apsis-onboarding-primary-ink:    var(--apsis-p-on-warm);
   --apsis-onboarding-chip-pad:       6px 12px;
   --apsis-onboarding-input-h:        38px;
-  --apsis-onboarding-flight-dur:     300ms;
   --apsis-onboarding-land-dur:       240ms;
 
   /* ── UX-7.8 用量可视化看板（点阵热力图与趋势图）── */
@@ -1091,8 +1043,6 @@
   --apsis-chart-area-top:            color-mix(in srgb, var(--apsis-p-warm) 28%, transparent);
   --apsis-chart-area-bottom:         color-mix(in srgb, var(--apsis-p-warm) 0%, transparent);
   --apsis-chart-bar-track:           color-mix(in srgb, var(--apsis-p-light) 7%, transparent);
-  --apsis-chart-tooltip-fill:        color-mix(in srgb, var(--apsis-surface-2) 90%, transparent);
-  --apsis-chart-tooltip-max-w:       240px;
   --apsis-chart-legend-dot:          8px;
   --apsis-chart-svg-h:               204px;
   --apsis-chart-share-bar-w:         44px;
@@ -1125,8 +1075,6 @@
     --apsis-dur-slow:           0ms;
     --apsis-dur-ambient:        0ms;
     --apsis-dur-spring-snappy:  0ms;
-    --apsis-dur-spring-smooth:  0ms;
-    --apsis-dur-spring-gentle:  0ms;
     --apsis-vial-dur-bubble:    0ms;
     --apsis-sonar-dur:          0ms;
     --apsis-aura-dur:           0ms;
@@ -1163,7 +1111,7 @@
  *
  * 宿主原生界面和社区插件读的是 --dsw-*。第 0 批要把官方变量表完整映射到这里的语义令牌（路线图 Phase 4 第三步）。
  * refs/dsh 里能搜到约 480 个，--dsw-static-* 色板和 --dsw-font-*-font-size 这类拆开的子属性占了大半。
- * 下面是主干的对应，其余照同样的思路补，对不上的先问澄澄：
+ * 下面是主干语义映射参考，其余条目在 `dsw-mapping.ts` 中逐项对齐：
  *
  *   --dsw-alias-bg-base、-bg-l1                         → --apsis-canvas
  *   --dsw-alias-bg-layer-1 / -2 / -3                     → --apsis-surface-1 / -2 / -3

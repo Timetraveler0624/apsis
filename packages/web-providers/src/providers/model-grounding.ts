@@ -17,10 +17,12 @@ import {
   clampMaxResults,
   isRecord,
   isValidHttpUrl,
+  mergeHeadersCaseInsensitive,
   nonEmptyString,
   normalizeBaseUrl,
   normalizeSources,
   requestJson,
+  throwIfAborted,
   type FetchLike,
 } from '../http.js'
 import type { ModelGroundingProviderId } from '../types.js'
@@ -216,6 +218,9 @@ export const OPENAI_WEB_SEARCH_FEE_BY_CONTEXT_USD: Readonly<Record<'low' | 'medi
 }
 
 export const MAX_CLAUDE_PAUSE_TURN_CONTINUATIONS = 4
+export const MAX_CLAUDE_MAX_USES = 10
+export const GEMINI_REDIRECT_CONCURRENCY = 4
+export const GEMINI_REDIRECT_MAX_CANDIDATES = 24
 
 export interface ModelGroundingRuntimeConfig {
   readonly enableWebSearch: boolean
@@ -245,6 +250,7 @@ export interface ModelGroundingProviderDeps {
   readonly getConfig: () => ModelGroundingRuntimeConfig
   readonly getLedger: () => BackgroundUsageLedger | undefined
   readonly isForegroundBudgetExceeded?: () => boolean
+  readonly lifecycleSignal?: AbortSignal
   readonly fetchImpl?: FetchLike
   readonly onSearchComplete?: (info: {
     readonly providerId: ModelGroundingProviderId
@@ -254,6 +260,12 @@ export interface ModelGroundingProviderDeps {
     readonly status: 'ok' | 'aborted' | 'error'
     readonly errorMessage?: string
   }) => void
+}
+
+function combineOptionalSignals(a: AbortSignal | undefined, b: AbortSignal | undefined): AbortSignal | undefined {
+  if (!a) return b
+  if (!b) return a
+  return AbortSignal.any([a, b])
 }
 
 function assertSearchEnabled(cfg: ModelGroundingRuntimeConfig): void {
@@ -268,7 +280,7 @@ function assertSearchEnabled(cfg: ModelGroundingRuntimeConfig): void {
 function assertForegroundBudgetAvailable(deps: ModelGroundingProviderDeps, providerLabel: string): void {
   if (deps.isForegroundBudgetExceeded?.()) {
     throw new WebError(
-      `${providerLabel}: daily foreground auxiliary token budget exceeded. Raise or disable dailyForegroundTokenBudget in Apsis settings, or use a third-party search engine.`,
+      `${providerLabel}: daily foreground auxiliary token budget exceeded. Adjust or disable dailyForegroundTokenBudget in apsis-core-infra configuration, or switch to a third-party search engine.`,
       'WEB_BUDGET_EXCEEDED',
     )
   }
@@ -317,6 +329,91 @@ function addOptionalUsage(a: Partial<TokenUsage> | undefined, b: Partial<TokenUs
     cacheWriteTokens: toSafeInt(a.cacheWriteTokens) + toSafeInt(b.cacheWriteTokens),
     outputTokens: toSafeInt(a.outputTokens) + toSafeInt(b.outputTokens),
     reasoningTokens: toSafeInt(a.reasoningTokens) + toSafeInt(b.reasoningTokens),
+  }
+}
+
+function extractGeminiUsage(payload: unknown): Partial<TokenUsage> | undefined {
+  if (!isRecord(payload) || !isRecord(payload.usageMetadata)) return undefined
+  const promptTotal = toSafeInt(payload.usageMetadata.promptTokenCount)
+  const cached = toSafeInt(payload.usageMetadata.cachedContentTokenCount)
+  const candidatesOut = toSafeInt(payload.usageMetadata.candidatesTokenCount)
+  const reasoning = toSafeInt(payload.usageMetadata.thoughtsTokenCount)
+  return {
+    inputTokens: Math.max(0, promptTotal - cached),
+    cacheReadTokens: cached,
+    cacheWriteTokens: 0,
+    outputTokens: candidatesOut + reasoning,
+    reasoningTokens: reasoning,
+  }
+}
+
+function extractOpenAiUsage(payload: unknown): Partial<TokenUsage> | undefined {
+  if (!isRecord(payload) || !isRecord(payload.usage)) return undefined
+  const inputTotal = toSafeInt(payload.usage.input_tokens)
+  const inputDetails = isRecord(payload.usage.input_tokens_details) ? payload.usage.input_tokens_details : undefined
+  const cached = toSafeInt(inputDetails?.cached_tokens)
+  const output = toSafeInt(payload.usage.output_tokens)
+  const outputDetails = isRecord(payload.usage.output_tokens_details)
+    ? payload.usage.output_tokens_details
+    : undefined
+  const reasoning = toSafeInt(outputDetails?.reasoning_tokens)
+  return {
+    inputTokens: Math.max(0, inputTotal - cached),
+    cacheReadTokens: cached,
+    cacheWriteTokens: 0,
+    outputTokens: output,
+    reasoningTokens: reasoning,
+  }
+}
+
+function extractClaudeUsageAndFee(payload: unknown): {
+  readonly usage?: Partial<TokenUsage>
+  readonly searchFeeUsd: number
+} {
+  if (!isRecord(payload)) return { searchFeeUsd: 0 }
+  let usage: Partial<TokenUsage> | undefined
+  let billedSearches = 0
+  if (isRecord(payload.usage)) {
+    usage = {
+      inputTokens: toSafeInt(payload.usage.input_tokens),
+      cacheReadTokens: toSafeInt(payload.usage.cache_read_input_tokens),
+      cacheWriteTokens: toSafeInt(payload.usage.cache_creation_input_tokens),
+      outputTokens: toSafeInt(payload.usage.output_tokens),
+      reasoningTokens: 0,
+    }
+    const serverToolUse = isRecord(payload.usage.server_tool_use) ? payload.usage.server_tool_use : undefined
+    billedSearches = toSafeInt(serverToolUse?.web_search_requests)
+  }
+  if (billedSearches === 0 && Array.isArray(payload.content)) {
+    for (const block of payload.content) {
+      if (isRecord(block) && block.type === 'web_search_tool_result' && Array.isArray(block.content)) {
+        billedSearches += 1
+      }
+    }
+  }
+  const searchFeeUsd = Number((billedSearches * ANTHROPIC_WEB_SEARCH_FEE_PER_REQUEST_USD).toFixed(8))
+  return {
+    ...(usage ? { usage } : {}),
+    searchFeeUsd,
+  }
+}
+
+function extractOpenRouterUsage(payload: unknown): Partial<TokenUsage> | undefined {
+  if (!isRecord(payload) || !isRecord(payload.usage)) return undefined
+  const promptTotal = toSafeInt(payload.usage.prompt_tokens)
+  const promptDetails = isRecord(payload.usage.prompt_tokens_details) ? payload.usage.prompt_tokens_details : undefined
+  const cached = toSafeInt(promptDetails?.cached_tokens)
+  const completion = toSafeInt(payload.usage.completion_tokens)
+  const compDetails = isRecord(payload.usage.completion_tokens_details)
+    ? payload.usage.completion_tokens_details
+    : undefined
+  const reasoning = toSafeInt(compDetails?.reasoning_tokens)
+  return {
+    inputTokens: Math.max(0, promptTotal - cached),
+    cacheReadTokens: cached,
+    cacheWriteTokens: 0,
+    outputTokens: completion,
+    reasoningTokens: reasoning,
   }
 }
 
@@ -606,6 +703,7 @@ export function mapClaudeWebSearchResponse(payload: unknown): {
   }
 
   const sources = normalizeSources(sourceCandidates)
+  const { usage, searchFeeUsd } = extractClaudeUsageAndFee(payload)
   if (toolErrorCodes.length > 0 && sources.length === 0) {
     throw new WebError(
       `claude-web-search: web_search_tool_result_error (${toolErrorCodes.join(', ')})`,
@@ -614,24 +712,6 @@ export function mapClaudeWebSearchResponse(payload: unknown): {
   }
 
   const content = textParts.length > 0 ? textParts.join('\n\n') : undefined
-
-  let usage: Partial<TokenUsage> | undefined
-  let billedSearches = 0
-  if (isRecord(payload.usage)) {
-    usage = {
-      inputTokens: toSafeInt(payload.usage.input_tokens),
-      cacheReadTokens: toSafeInt(payload.usage.cache_read_input_tokens),
-      cacheWriteTokens: toSafeInt(payload.usage.cache_creation_input_tokens),
-      outputTokens: toSafeInt(payload.usage.output_tokens),
-      reasoningTokens: 0,
-    }
-    const serverToolUse = isRecord(payload.usage.server_tool_use) ? payload.usage.server_tool_use : undefined
-    billedSearches = toSafeInt(serverToolUse?.web_search_requests)
-  }
-  if (billedSearches === 0) {
-    billedSearches = toolResultBlockCount
-  }
-  const searchFeeUsd = Number((billedSearches * ANTHROPIC_WEB_SEARCH_FEE_PER_REQUEST_USD).toFixed(8))
 
   return {
     result: {
@@ -853,24 +933,78 @@ async function resolveGeminiGroundingSources(
     readonly fetchImpl?: FetchLike
     readonly signal?: AbortSignal
     readonly remainingMs: number
+    readonly targetCount?: number
+    readonly concurrency?: number
   },
 ): Promise<WebSearchSource[]> {
   if (options.remainingMs < 250 || !sources.some(s => isGeminiGroundingRedirectUrl(s.url))) {
     return [...sources]
   }
-  const perUrlTimeout = Math.min(GEMINI_REDIRECT_RESOLVE_TIMEOUT_MS, options.remainingMs)
-  const unwrapped = await Promise.all(
-    sources.map(async source => {
-      if (!isGeminiGroundingRedirectUrl(source.url)) return source
+  if (options.signal?.aborted) {
+    return [...sources]
+  }
+
+  const targetCount = Math.max(1, Math.floor(options.targetCount ?? sources.length))
+  const maxCandidates = Math.min(
+    sources.length,
+    Math.max(targetCount * 2, targetCount + 4),
+    GEMINI_REDIRECT_MAX_CANDIDATES,
+  )
+  const candidates = sources.slice(0, maxCandidates)
+  const deadline = Date.now() + options.remainingMs
+  const workerCount = Math.max(
+    1,
+    Math.min(options.concurrency ?? GEMINI_REDIRECT_CONCURRENCY, targetCount, candidates.length),
+  )
+
+  const resolvedSlots: Array<WebSearchSource | undefined> = new Array(candidates.length)
+  const seenUrls = new Set<string>()
+  let nextIndex = 0
+
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (options.signal?.aborted) break
+      const remainingNow = deadline - Date.now()
+      if (remainingNow < 200) break
+      if (seenUrls.size >= targetCount) break
+      const idx = nextIndex++
+      if (idx >= candidates.length) break
+
+      const source = candidates[idx]!
+      if (!isGeminiGroundingRedirectUrl(source.url)) {
+        resolvedSlots[idx] = source
+        seenUrls.add(source.url)
+        continue
+      }
+      const perUrlTimeout = Math.min(GEMINI_REDIRECT_RESOLVE_TIMEOUT_MS, remainingNow)
       const resolvedUrl = await resolveGeminiGroundingRedirectUrl(source.url, {
         ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
         timeoutMs: perUrlTimeout,
       })
-      return resolvedUrl === source.url ? source : { ...source, url: resolvedUrl }
-    }),
-  )
-  return normalizeSources(unwrapped)
+      if (options.signal?.aborted) break
+      const finalSource = resolvedUrl === source.url ? source : { ...source, url: resolvedUrl }
+      resolvedSlots[idx] = finalSource
+      seenUrls.add(finalSource.url)
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+
+  const collected: WebSearchSource[] = []
+  for (const slot of resolvedSlots) {
+    if (slot) collected.push(slot)
+  }
+  // If redirect resolution stopped early or fell short of targetCount, append any untouched non-redirect sources
+  if (!options.signal?.aborted && collected.length < targetCount) {
+    for (let i = nextIndex; i < sources.length; i += 1) {
+      const s = sources[i]!
+      if (!isGeminiGroundingRedirectUrl(s.url)) {
+        collected.push(s)
+      }
+    }
+  }
+  return normalizeSources(collected)
 }
 
 export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps): WebSearchProvider {
@@ -911,6 +1045,8 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'gemini-grounding')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       if (!cfg.geminiGroundingEnabled) {
@@ -942,15 +1078,19 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
       const normalizedModel = model.replace(/^models\//u, '')
       const endpoint = `${resolved.baseURL}/models/${encodeURIComponent(normalizedModel)}:generateContent`
       const maxResults = clampMaxResults(request.maxResults, 10, 20)
+      const merged = mergeHeadersCaseInsensitive(
+        resolved.headers,
+        { 'x-goog-api-key': resolved.value },
+        { stripAuthHeaders: true },
+      )
+      let confirmedUsage: Partial<TokenUsage> | undefined
+      let confirmedSearchFeeUsd = 0
 
       try {
         const resp = await requestJson({
           url: endpoint,
           method: 'POST',
-          headers: {
-            ...(resolved.headers ?? {}),
-            'x-goog-api-key': resolved.value,
-          },
+          headers: merged.headers,
           body: {
             contents: [
               {
@@ -964,19 +1104,25 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
             },
           },
           timeoutMs: cfg.requestTimeoutMs,
-          signal,
-          secretsToRedact: [resolved.value],
+          signal: effectiveSignal,
+          secretsToRedact: [resolved.value, ...merged.strippedSecrets, ...merged.sensitiveSecrets],
           providerLabel: 'gemini-grounding',
           fetchImpl: deps.fetchImpl,
+          allowUrlBasicAuth: false,
         })
+        // Extract confirmed usage BEFORE parsing/dereferencing so abort or downstream error never drops billed tokens (W06).
+        confirmedUsage = extractGeminiUsage(resp.data)
         const { result: mappedResult, usage, searchFeeUsd } = mapGeminiGroundingResponse(resp.data)
+        if (usage) confirmedUsage = usage
+        if (searchFeeUsd && searchFeeUsd > 0) confirmedSearchFeeUsd = searchFeeUsd
         const remainingMs = Math.max(0, cfg.requestTimeoutMs - (Date.now() - startedAt))
         const resolvedSources = await resolveGeminiGroundingSources(mappedResult.sources, {
           ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
-          ...(signal !== undefined ? { signal } : {}),
+          ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
           remainingMs,
+          targetCount: maxResults,
         })
-        if (signal?.aborted) {
+        if (effectiveSignal?.aborted) {
           throw new WebError('gemini-grounding: request aborted', 'WEB_ABORTED')
         }
         const result: WebSearchResult = {
@@ -989,8 +1135,8 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
           model: normalizedModel,
           durationMs,
           status: 'ok',
-          ...(usage ? { usage } : {}),
-          ...(searchFeeUsd ? { extraCostUsd: searchFeeUsd } : {}),
+          ...(confirmedUsage ? { usage: confirmedUsage } : {}),
+          ...(confirmedSearchFeeUsd > 0 ? { extraCostUsd: confirmedSearchFeeUsd } : {}),
         })
         deps.onSearchComplete?.({
           providerId: 'gemini-grounding',
@@ -1008,6 +1154,8 @@ export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps):
           model: normalizedModel,
           durationMs,
           status,
+          ...(confirmedUsage ? { usage: confirmedUsage } : {}),
+          ...(confirmedSearchFeeUsd > 0 ? { extraCostUsd: confirmedSearchFeeUsd } : {}),
         })
         deps.onSearchComplete?.({
           providerId: 'gemini-grounding',
@@ -1060,6 +1208,8 @@ export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps):
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'openai-web-search')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       if (!cfg.openaiWebSearchEnabled) {
@@ -1091,15 +1241,19 @@ export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps):
       const endpoint = resolved.baseURL.endsWith('/responses') ? resolved.baseURL : `${resolved.baseURL}/responses`
       const maxResults = clampMaxResults(request.maxResults, 10, 20)
       const contextSize = cfg.openaiSearchContextSize || 'medium'
+      const merged = mergeHeadersCaseInsensitive(
+        resolved.headers,
+        { authorization: `Bearer ${resolved.value}` },
+        { stripAuthHeaders: true },
+      )
+      let confirmedUsage: Partial<TokenUsage> | undefined
+      let confirmedSearchFeeUsd = 0
 
       try {
         const resp = await requestJson({
           url: endpoint,
           method: 'POST',
-          headers: {
-            ...(resolved.headers ?? {}),
-            authorization: `Bearer ${resolved.value}`,
-          },
+          headers: merged.headers,
           body: {
             model,
             input: buildSearchPrompt(request.query, maxResults),
@@ -1111,24 +1265,28 @@ export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps):
             ],
           },
           timeoutMs: cfg.requestTimeoutMs,
-          signal,
-          secretsToRedact: [resolved.value],
+          signal: effectiveSignal,
+          secretsToRedact: [resolved.value, ...merged.strippedSecrets, ...merged.sensitiveSecrets],
           providerLabel: 'openai-web-search',
           fetchImpl: deps.fetchImpl,
+          allowUrlBasicAuth: false,
         })
+        confirmedUsage = extractOpenAiUsage(resp.data)
         const { result, usage, searchCallCount } = mapOpenAiWebSearchResponse(resp.data)
-        const searchFeeUsd =
+        if (usage) confirmedUsage = usage
+        confirmedSearchFeeUsd =
           searchCallCount && searchCallCount > 0
             ? Number((searchCallCount * OPENAI_WEB_SEARCH_FEE_BY_CONTEXT_USD[contextSize]).toFixed(8))
             : 0
+        throwIfAborted(effectiveSignal, 'openai-web-search')
         const durationMs = Date.now() - startedAt
         recordGroundingUsage(deps.getLedger, {
           provider: 'openai',
           model,
           durationMs,
           status: 'ok',
-          ...(usage ? { usage } : {}),
-          ...(searchFeeUsd > 0 ? { extraCostUsd: searchFeeUsd } : {}),
+          ...(confirmedUsage ? { usage: confirmedUsage } : {}),
+          ...(confirmedSearchFeeUsd > 0 ? { extraCostUsd: confirmedSearchFeeUsd } : {}),
         })
         deps.onSearchComplete?.({
           providerId: 'openai-web-search',
@@ -1146,6 +1304,8 @@ export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps):
           model,
           durationMs,
           status,
+          ...(confirmedUsage ? { usage: confirmedUsage } : {}),
+          ...(confirmedSearchFeeUsd > 0 ? { extraCostUsd: confirmedSearchFeeUsd } : {}),
         })
         deps.onSearchComplete?.({
           providerId: 'openai-web-search',
@@ -1199,6 +1359,8 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'claude-web-search')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       if (!cfg.claudeWebSearchEnabled) {
@@ -1243,8 +1405,40 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
         typeof cfg.claudeMaxUses === 'number' && Number.isFinite(cfg.claudeMaxUses)
           ? Math.floor(cfg.claudeMaxUses)
           : 0
-      const maxUses = rawMaxUses > 0 ? Math.min(20, rawMaxUses) : undefined
+      const maxUses = rawMaxUses > 0 ? Math.min(MAX_CLAUDE_MAX_USES, rawMaxUses) : undefined
       const deadline = startedAt + Math.max(1_000, cfg.requestTimeoutMs)
+
+      // Strip ALL case-insensitive auth headers AND any legacy OAuth header/beta token before setting authoritative x-api-key (D3-04)
+      const sanitizedBaseHeaders: Record<string, string> = {}
+      if (resolved.headers) {
+        for (const [k, v] of Object.entries(resolved.headers)) {
+          const lower = k.trim().toLowerCase()
+          if (lower === 'anthropic-beta' && typeof v === 'string') {
+            const filteredBetas = v
+              .split(',')
+              .map(part => part.trim())
+              .filter(part => part.length > 0 && !/oauth/iu.test(part))
+            if (filteredBetas.length > 0) {
+              sanitizedBaseHeaders[k] = filteredBetas.join(',')
+            }
+            continue
+          }
+          sanitizedBaseHeaders[k] = v
+        }
+      }
+      const merged = mergeHeadersCaseInsensitive(
+        sanitizedBaseHeaders,
+        {
+          'x-api-key': resolved.value,
+          'anthropic-version': DEFAULT_ANTHROPIC_VERSION,
+        },
+        {
+          stripAuthHeaders: true,
+          rejectBaseHeader: (nameLower, value) =>
+            nameLower.includes('oauth') || isAnthropicOAuthTokenValue(value),
+        },
+      )
+      const secretsToRedact = [resolved.value, ...merged.strippedSecrets, ...merged.sensitiveSecrets]
 
       let totalUsage: Partial<TokenUsage> | undefined
       let totalSearchFeeUsd = 0
@@ -1262,15 +1456,12 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
         let truncated = false
 
         for (let turn = 0; turn <= MAX_CLAUDE_PAUSE_TURN_CONTINUATIONS; turn += 1) {
+          throwIfAborted(effectiveSignal, 'claude-web-search')
           const remainingMs = Math.max(1_000, deadline - Date.now())
           const resp = await requestJson({
             url: endpoint,
             method: 'POST',
-            headers: {
-              ...(resolved.headers ?? {}),
-              'x-api-key': resolved.value,
-              'anthropic-version': DEFAULT_ANTHROPIC_VERSION,
-            },
+            headers: merged.headers,
             body: {
               model,
               max_tokens: 4096,
@@ -1284,15 +1475,19 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
               ],
             },
             timeoutMs: remainingMs,
-            signal,
-            secretsToRedact: [resolved.value],
+            signal: effectiveSignal,
+            secretsToRedact,
             providerLabel: 'claude-web-search',
             fetchImpl: deps.fetchImpl,
+            allowUrlBasicAuth: false,
           })
 
+          // Extract & accumulate billed turn usage BEFORE mapping business payload (which may throw tool_result_error) (W06).
+          const turnBilling = extractClaudeUsageAndFee(resp.data)
+          totalUsage = addOptionalUsage(totalUsage, turnBilling.usage)
+          totalSearchFeeUsd += turnBilling.searchFeeUsd
+
           const mapped = mapClaudeWebSearchResponse(resp.data)
-          totalUsage = addOptionalUsage(totalUsage, mapped.usage)
-          totalSearchFeeUsd += mapped.searchFeeUsd ?? 0
           if (mapped.result.content) aggregatedTextParts.push(mapped.result.content)
           aggregatedSources.push(...mapped.result.sources)
 
@@ -1303,10 +1498,13 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
             Array.isArray(resp.data.content) &&
             Date.now() < deadline - 500
           ) {
+            // Re-check abort/unload BEFORE dispatching continuation turn (W02)
+            throwIfAborted(effectiveSignal, 'claude-web-search')
             messages.push({ role: 'assistant', content: resp.data.content })
             continue
           }
 
+          throwIfAborted(effectiveSignal, 'claude-web-search')
           truncated = mapped.result.truncated
           break
         }
@@ -1395,6 +1593,8 @@ export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps)
     },
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
+      const effectiveSignal = combineOptionalSignals(signal, deps.lifecycleSignal)
+      throwIfAborted(effectiveSignal, 'openrouter-online')
       const cfg = deps.getConfig()
       assertSearchEnabled(cfg)
       if (!cfg.openrouterOnlineEnabled) {
@@ -1430,17 +1630,23 @@ export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps)
         ? resolved.baseURL
         : `${resolved.baseURL}/chat/completions`
       const maxResults = clampMaxResults(request.maxResults, 10, 20)
+      const merged = mergeHeadersCaseInsensitive(
+        resolved.headers,
+        {
+          authorization: `Bearer ${resolved.value}`,
+          'http-referer': 'https://apsis.local',
+          'x-title': 'Apsis',
+        },
+        { stripAuthHeaders: true },
+      )
+      let confirmedUsage: Partial<TokenUsage> | undefined
+      let confirmedSearchFeeUsd = 0
 
       try {
         const resp = await requestJson({
           url: endpoint,
           method: 'POST',
-          headers: {
-            ...(resolved.headers ?? {}),
-            authorization: `Bearer ${resolved.value}`,
-            'http-referer': 'https://apsis.local',
-            'x-title': 'Apsis',
-          },
+          headers: merged.headers,
           body: {
             model: rawModel,
             messages: [
@@ -1457,20 +1663,25 @@ export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps)
             ],
           },
           timeoutMs: cfg.requestTimeoutMs,
-          signal,
-          secretsToRedact: [resolved.value],
+          signal: effectiveSignal,
+          secretsToRedact: [resolved.value, ...merged.strippedSecrets, ...merged.sensitiveSecrets],
           providerLabel: 'openrouter-online',
           fetchImpl: deps.fetchImpl,
+          allowUrlBasicAuth: false,
         })
+        confirmedUsage = extractOpenRouterUsage(resp.data)
         const { result, usage, searchFeeUsd } = mapOpenRouterOnlineResponse(resp.data)
+        if (usage) confirmedUsage = usage
+        if (searchFeeUsd && searchFeeUsd > 0) confirmedSearchFeeUsd = searchFeeUsd
+        throwIfAborted(effectiveSignal, 'openrouter-online')
         const durationMs = Date.now() - startedAt
         recordGroundingUsage(deps.getLedger, {
           provider: 'openrouter',
           model: rawModel,
           durationMs,
           status: 'ok',
-          ...(usage ? { usage } : {}),
-          ...(searchFeeUsd ? { extraCostUsd: searchFeeUsd } : {}),
+          ...(confirmedUsage ? { usage: confirmedUsage } : {}),
+          ...(confirmedSearchFeeUsd > 0 ? { extraCostUsd: confirmedSearchFeeUsd } : {}),
         })
         deps.onSearchComplete?.({
           providerId: 'openrouter-online',
@@ -1488,6 +1699,8 @@ export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps)
           model: rawModel,
           durationMs,
           status,
+          ...(confirmedUsage ? { usage: confirmedUsage } : {}),
+          ...(confirmedSearchFeeUsd > 0 ? { extraCostUsd: confirmedSearchFeeUsd } : {}),
         })
         deps.onSearchComplete?.({
           providerId: 'openrouter-online',

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { AttachmentId, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, type ImageBlock } from '@deepseek-ai/dsh-llm'
 import type { AssistantMessage, AssistantMessageEvent, ProviderResponse } from '@earendil-works/pi-ai'
-import { PiAiAdapter } from '../src/adapter.js'
+import { PiAiAdapter, type PiAiAuthInjection } from '../src/adapter.js'
 import { resolveProfiles, type PiAiProviderProfile } from '../src/config.js'
 import { requestImageTarget } from '../src/context.js'
 import { resolveImageRequestBudget } from '../src/image-policy.js'
@@ -11,25 +11,25 @@ import { mapStopReason, toStreamChunks } from '../src/stream.js'
 
 const noopAuth = {
   credentials: {
-    get: async () => undefined,
-    set: async () => {},
+    read: async () => undefined,
+    modify: async () => undefined,
     delete: async () => {},
     list: async () => [],
   },
   authContext: {
-    getEnv: () => undefined,
+    env: async () => undefined,
+    fileExists: async () => false,
   },
-}
+} satisfies PiAiAuthInjection
 
-const sampleRef: ImageAttachmentRef = {
+const sampleRef = {
   attachmentId: brandString<AttachmentId>(`sha256:${'a'.repeat(64)}`),
   mediaType: 'image/png',
   width: 2400,
   height: 1200,
   bytes: 900_000,
-  sha256: 'a'.repeat(64),
-  filename: 'shot.png',
-}
+  name: 'shot.png',
+} satisfies ImageAttachmentRef
 
 function makeBaseAssistant(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
   return {
@@ -195,20 +195,30 @@ describe('@apsis-ai/llm-pi DSH 0.3.0-rc.5 compatibility', () => {
 
     expect(adapter.imageRequestPricing('custom', 'nonexistent')).toBeUndefined()
 
+    const liveImageBlock = {
+      type: 'image',
+      attachment: sampleRef,
+    } satisfies ImageBlock
+    const offloadedImageBlock = {
+      type: 'image',
+      attachment: sampleRef,
+      offloaded: true,
+    } satisfies ImageBlock
+
     const textPricing = adapter.imageRequestPricing('custom', 'text-only')
     expect(textPricing).toBeDefined()
-    const textPrices = textPricing!.priceImages([{ attachment: sampleRef, offloaded: false }])
+    const textBlocks = [liveImageBlock] satisfies readonly ImageBlock[]
+    const textPrices = textPricing!.priceImages(textBlocks)
     expect(textPrices[0]?.visualTokens).toBe(0)
     expect(textPrices[0]?.text).toContain('text only')
     expect(textPrices[0]?.text).toContain('sha256:aaaaaaaa')
 
     const visionPricing = adapter.imageRequestPricing('custom', 'vision-reasoner')
     expect(visionPricing).toBeDefined()
-    const visionPrices = visionPricing!.priceImages([
-      { attachment: sampleRef, offloaded: false },
-      { attachment: sampleRef, offloaded: true },
-    ])
+    const visionBlocks = [liveImageBlock, offloadedImageBlock] satisfies readonly ImageBlock[]
+    const visionPrices = visionPricing!.priceImages(visionBlocks)
     expect(visionPrices[0]?.visualTokens).toBeGreaterThan(0)
+    expect(visionPrices[0]?.text).toContain('sha256:aaaaaaaa')
     expect(visionPrices[1]?.visualTokens).toBe(0)
     expect(visionPrices[1]?.text).toContain('image omitted to fit request image limits')
   })

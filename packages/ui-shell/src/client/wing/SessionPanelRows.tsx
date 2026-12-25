@@ -119,35 +119,70 @@ export function ArtifactRows({ items, onOpen, ...list }: ListProps & {
   )
 }
 
-export function FileRows({ items, onOpen, ...list }: ListProps & {
+export function FileRows({ items, onOpen, failedCount = 0, onRetryFailed, ...list }: ListProps & {
   readonly items: readonly WingChangedFileItem[]
   readonly onOpen?: (item: WingChangedFileItem) => void
+  readonly failedCount?: number
+  readonly onRetryFailed?: () => void
 }): ReactNode {
+  const displayCounts = new Map<string, number>()
+  for (const item of items) {
+    const label = item.display ?? item.path
+    displayCounts.set(label, (displayCounts.get(label) ?? 0) + 1)
+  }
+
   return (
-    <PanelList {...list} items={items} label={list.t('wing.section.files')}>
-      {item => {
-        const diff = item.sourceKind !== 'presented' && item.sourceKind !== 'produced' &&
-          item.turn !== undefined && item.seq !== undefined
-        const action = list.t(diff ? 'wing.section.filesOpenDiff' : 'wing.section.mediaOpen')
-        return (
-          <div key={item.path} data-wing-file-path={item.path}>
-            <PanelRow
-              icon={<FileCode className={styles[item.status]} />}
-              text={item.basename}
-              title={`${item.path} · ${action}`}
-              detail={item.directory}
-              trailing={(item.added > 0 || item.deleted > 0) && (
-                <>
-                  {item.added > 0 && <span className={styles.added}>+{item.added}</span>}
-                  {item.deleted > 0 && <span className={styles.deleted}>-{item.deleted}</span>}
-                </>
-              )}
-              onOpen={onOpen && (() => onOpen(item))}
-            />
-          </div>
-        )
-      }}
-    </PanelList>
+    <>
+      <PanelList {...list} items={items} label={list.t('wing.section.files')}>
+        {item => {
+          const diff = item.sourceKind !== 'presented' && item.sourceKind !== 'produced' &&
+            item.turn !== undefined && item.seq !== undefined
+          const action = list.t(diff ? 'wing.section.filesOpenDiff' : 'wing.section.mediaOpen')
+          const displayLabel = item.display ?? item.path
+          const duplicateDisplay = (displayCounts.get(displayLabel) ?? 0) > 1
+          const detail = duplicateDisplay && item.cwd
+            ? (item.directory ? `${item.cwd} · ${item.directory}` : item.cwd)
+            : (item.directory ?? item.cwd)
+          const rowKey = item.identityKey ?? (item.cwd ? `${item.cwd}::${item.path}` : item.path)
+          const titlePath = item.cwd && duplicateDisplay ? `${item.cwd}/${displayLabel}` : displayLabel
+          return (
+            <div
+              key={rowKey}
+              data-wing-file-path={item.path}
+              data-wing-file-cwd={item.cwd}
+            >
+              <PanelRow
+                icon={<FileCode className={styles[item.status]} />}
+                text={item.basename}
+                title={`${titlePath} · ${action}`}
+                detail={detail}
+                trailing={(item.added > 0 || item.deleted > 0) && (
+                  <>
+                    {item.added > 0 && <span className={styles.added}>+{item.added}</span>}
+                    {item.deleted > 0 && <span className={styles.deleted}>-{item.deleted}</span>}
+                  </>
+                )}
+                onOpen={onOpen && (() => onOpen(item))}
+              />
+            </div>
+          )
+        }}
+      </PanelList>
+      {failedCount > 0 && onRetryFailed && (
+        <div data-session-panel-row="retry" data-wing-files-retry-count={failedCount}>
+          <button
+            type="button"
+            data-row-part="body"
+            data-wing-files-retry="true"
+            onClick={onRetryFailed}
+          >
+            <span data-row-part="content" className={styles.quiet}>
+              {list.t('chat.error.retry')}
+            </span>
+          </button>
+        </div>
+      )}
+    </>
   )
 }
 

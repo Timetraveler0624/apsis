@@ -150,52 +150,6 @@ import {
   attachPresenceReturnTracker,
 } from './shell/desktop-notifications.js'
 
-export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
-export type { ApsisShellViewProps } from './shell/ApsisShellFrame.js'
-export {
-  ShellCrashScreen,
-  ShellErrorBoundary,
-  SlotCrashFallback,
-  SlotErrorBoundary,
-} from './shell/SlotErrorBoundary.js'
-export { APSIS_BOKEH_DOTS, generateBokehDots } from './shell/bokeh.js'
-export {
-  createApsisLayoutStore,
-  DEFAULT_SHELL_METRICS,
-  DRAWER_BREAKPOINT,
-  DRAWER_PINNED_STORAGE_KEY,
-  readPersistedDrawerPinned,
-  readShellMetrics,
-  resolveRightbarEscapeAction,
-  resolveShellGeometry,
-  RIGHTBAR_MAX_RATIO,
-  RIGHTBAR_MIN_WIDTH,
-  shouldHandleDrawerSearchKeydown,
-  shouldHandleSidebarToggleKeydown,
-  writePersistedDrawerPinned,
-} from './shell/layout-store.js'
-export type { RightbarCardMode, ShellPosture } from './shell/layout-store.js'
-export {
-  APSIS_SHELL_EN,
-  APSIS_SHELL_LOCALE_NS,
-  APSIS_SHELL_LOCALES,
-  APSIS_SHELL_ZH,
-  createShellTranslator,
-} from './i18n.js'
-export * from './fx/index.js'
-export * from './chat/index.js'
-export * from './motion/index.js'
-export * from './navigation/index.js'
-export * from './home/index.js'
-export * from './wing/index.js'
-export * from './prism/index.js'
-export * from './settings/index.js'
-export * from './memory-page/index.js'
-export * from './lounge/index.js'
-export * from './atlas/index.js'
-export { mountApsisBrandFavicons } from './shell/brand-favicon.js'
-export * from './shell/desktop-notifications.js'
-
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 type PublicSlotName =
@@ -508,7 +462,6 @@ interface ConnectedShellBodyProps {
   readonly onOpenUserPersonas?: () => void
   readonly loungeAdapter?: LoungeAdapter
   readonly loungeRightbarBridge?: LoungeRightbarBridge
-  readonly onOpenSession?: (sessionId: string) => void | Promise<void>
   readonly onOpenArtifactInFocus?: (
     sessionId: string,
     moon: AtlasMoonItem,
@@ -571,7 +524,6 @@ function ConnectedApsisShellBody({
   onOpenUserPersonas,
   loungeAdapter,
   loungeRightbarBridge,
-  onOpenSession,
   onOpenArtifactInFocus,
   atlasMinimizeBridge,
   draftStore,
@@ -714,7 +666,6 @@ function ConnectedApsisShellBody({
       ...layoutState,
       rightbarShown: loungeRightbarState.open,
       rightbarFullscreen: false,
-      rightbarCardMode: 'docked-wing' as const,
       rightbarWidth: loungeRightbarWidth,
       rightbarFloatWidth: loungeRightbarWidth,
       pendingCollapseRightbar: false,
@@ -1188,9 +1139,6 @@ function ConnectedApsisShellBody({
     }
   }, [ctx])
 
-  // UX-4: `/btw` side questions live natively in the right-sidebar `apsis-btw` tab (no floating chat overlay).
-  const sideQuestionOverlayContent: ReactNode = null
-
   // Lazy-mount 3D Star Atlas on first visit and keep WebGL2 + baked cubemap warm at 0fps
   // when inactive so Expand & Shrink transitions start on frame 0 without cold-boot stalls.
   const isAtlasActive = layoutState.posture === 'atlas' && activePanelId === null
@@ -1238,6 +1186,7 @@ function ConnectedApsisShellBody({
   )
 
   const hasSessionsRetain = useMemo(() => {
+    void serviceRev
     if (typeof ctx.get !== 'function') return false
     try {
       const svc = ctx.get('sessions') as { readonly retain?: unknown } | undefined
@@ -1245,7 +1194,7 @@ function ConnectedApsisShellBody({
     } catch {
       return false
     }
-  }, [ctx])
+  }, [ctx, serviceRev])
 
   const renderAtlasEmbeddedConversation = useMemo(() => {
     const SessionProvider = rootProps.SessionProvider
@@ -1367,7 +1316,6 @@ function ConnectedApsisShellBody({
         drawerPinned={layoutState.drawerPinned}
         floatingDrawerOpen={layoutState.floatingDrawerOpen}
         onCloseFloatingDrawer={handleCloseFloatingDrawer}
-        rightbarCardMode={effectiveLayoutState.rightbarCardMode}
         mainContent={mainContent}
         focusOverlayContent={focusOverlayContent}
         pageContent={pageContent}
@@ -1385,7 +1333,6 @@ function ConnectedApsisShellBody({
         homeOverlaySlot={homeOverlaySlot}
         bottomAuraContent={spatialBridge.bottomAuraContent}
         edgeOutlineContent={spatialBridge.edgeOutlineContent}
-        sideQuestionOverlayContent={sideQuestionOverlayContent}
         atlasTransition={spatialBridge.atlasTransition}
         onAtlasTransitionComplete={spatialBridge.clearAtlasTransition}
         onboardingCardOpen={onboardingCardOpen}
@@ -1436,9 +1383,14 @@ export function apply(ctx: ClientContextLike): void {
       if (!hasSessionPanelAlready) return () => {}
       let settled = false
       let observer: MutationObserver | null = null
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null
       const stop = (): void => {
         if (settled) return
         settled = true
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle)
+          timeoutHandle = null
+        }
         observer?.disconnect()
         observer = null
       }
@@ -1451,6 +1403,13 @@ export function apply(ctx: ClientContextLike): void {
           }
         } catch {
           // Proceed with DOM check
+        }
+        const alreadyCollapsed = document.querySelector<HTMLButtonElement>(
+          "[data-apsis-root-shell] [data-session-panel-toggle][aria-expanded='false']",
+        )
+        if (alreadyCollapsed) {
+          stop()
+          return true
         }
         const toggle = document.querySelector<HTMLButtonElement>(
           "[data-apsis-root-shell] [data-session-panel-toggle][aria-expanded='true']:not([aria-disabled='true'])",
@@ -1472,6 +1431,7 @@ export function apply(ctx: ClientContextLike): void {
           attributes: true,
           attributeFilter: ['aria-expanded', 'aria-disabled', 'data-session-panel'],
         })
+        timeoutHandle = setTimeout(stop, 3_000)
       }
       return stop
     }, 'apsis-ui-shell: default session panel collapsed on first launch')
@@ -1757,6 +1717,7 @@ export function apply(ctx: ClientContextLike): void {
     const weatherClient = createWeatherClient({
       windowEnvironmentStore,
       getCoreInfraClient: () => readApsisClients(ctx).coreInfra,
+      ctx,
     })
     const resolveClassicSettingsOpener = (): (() => void) | null => {
       try {
@@ -1983,7 +1944,6 @@ export function apply(ctx: ClientContextLike): void {
     })
     const liveMemoryPageAdapter = createLiveMemoryPageAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
-      openTriggersSettings: agentId => openAutomationPanel({ agentId }),
     })
     const liveLoungeAdapter = createLiveLoungeAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
@@ -2219,7 +2179,6 @@ export function apply(ctx: ClientContextLike): void {
                 onOpenUserPersonas={openUserPersonasFromLounge}
                 loungeAdapter={liveLoungeAdapter}
                 loungeRightbarBridge={loungeRightbarBridge}
-                onOpenSession={openHomeSession}
                 onOpenArtifactInFocus={openArtifactInFocus}
                 atlasMinimizeBridge={atlasMinimizeBridge}
                 draftStore={draftStore}
@@ -2444,7 +2403,6 @@ export function apply(ctx: ClientContextLike): void {
           onMinimizeToAtlas={sessionId =>
             atlasMinimizeBridge.requestMinimize({ sessionId, isGroup: true })
           }
-          hideRoomList
           rightbarBridge={loungeRightbarBridge}
         />
       </SlotErrorBoundary>

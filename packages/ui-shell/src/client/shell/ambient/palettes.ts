@@ -2,7 +2,7 @@
  * Optical theme palettes & signed-off defaults for the Apsis Page Ambient Backdrop
  * ("Ambient Drift" / 流光织境, UX-2.5A).
  *
- * Design invariants (signed off by Tuanzi 2026-12-18):
+ * Design invariants:
  * - Zero aurora mesh fog (pure theme vertical base + gentle vignette + anti-banding dither;
  *   avoids generic blue-purple AI gradient aesthetics).
  * - ~74% calm low-saturation silver-slate base elements paired with ~26% crisp jewel accents.
@@ -263,6 +263,24 @@ export function lerpPaletteInPlace(
   }
 }
 
+function getPaletteAccentColor(
+  pal: MutablePageAmbientPalette | PageAmbientPalette,
+  index: number,
+): RgbTuple {
+  switch (index) {
+    case 0:
+      return pal.colA
+    case 1:
+      return pal.colB
+    case 2:
+      return pal.colC
+    case 3:
+      return pal.colD
+    default:
+      return pal.colE
+  }
+}
+
 /**
  * Sample a blended muted-base vs jewel-accent color into `out[offset..offset+2]` (zero allocations).
  */
@@ -274,13 +292,12 @@ export function sampleAmbientColor(
   out: Float32Array | number[],
   offset: number,
 ): void {
-  const cols = [pal.colA, pal.colB, pal.colC, pal.colD, pal.colE] as const
   const wrapped = ((slot % 5) + 5) % 5
   const i0 = Math.floor(wrapped)
   const i1 = (i0 + 1) % 5
   const f = wrapped - i0
-  const c0 = cols[i0]!
-  const c1 = cols[i1]!
+  const c0 = getPaletteAccentColor(pal, i0)
+  const c1 = getPaletteAccentColor(pal, i1)
 
   let ar = c0[0] + (c1[0] - c0[0]) * f
   let ag = c0[1] + (c1[1] - c0[1]) * f

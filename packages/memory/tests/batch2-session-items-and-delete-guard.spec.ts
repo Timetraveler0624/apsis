@@ -161,7 +161,7 @@ async function bootMemoryHost(root: string) {
     externalIndexRootDir: join(root, 'cache', 'memory-index'),
     externalModelsCacheDir: join(root, 'cache', 'models'),
     externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-    defaultAgentId: 'liora',
+    defaultAgentId: 'lyra',
     embedding: { mode: 'disabled' },
     autoDreamOnIdle: false,
   })
@@ -201,12 +201,12 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       const sid = 'sess-alpha'
 
       // 1. Quick note with `s_` prefix
-      const qn = await mem.addQuickNote('雨夜偏爱暖琥珀台灯', 'liora', `s_${sid}`)
+      const qn = await mem.addQuickNote('雨夜偏爱暖琥珀台灯', 'lyra', `s_${sid}`)
       await sleep(15)
 
       // 2. Active rememberItem v1 -> superseded by v2
       const rem1 = await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: sid,
         turnNumber: 1,
         text: '测试字体默认使用 Inter 400。',
@@ -215,7 +215,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       await sleep(15)
 
       const rem2 = await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: `s_${sid}`,
         turnNumber: 2,
         text: '测试字体正文 400 且加粗升级为 700。',
@@ -251,7 +251,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       dreamSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
       const dreamRes = await mem.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
             sessionId: sid,
@@ -278,15 +278,15 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
 
       // 4. Unrelated prefix-colliding session `sess-alpha2` must NEVER leak into `sess-alpha`
       await mem.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: 'sess-alpha2',
         turnNumber: 1,
         text: '这是另一个前缀相似会话的私密条目。',
       })
 
       // 5. Query via service (both bare and `s_`-prefixed)
-      const activeViaPrefixed = await mem.listSessionItems(`s_${sid}`, { agentId: 'liora' })
-      const activeViaBare = await mem.listSessionItems(sid, { agentId: 'liora' })
+      const activeViaPrefixed = await mem.listSessionItems(`s_${sid}`, { agentId: 'lyra' })
+      const activeViaBare = await mem.listSessionItems(sid, { agentId: 'lyra' })
       expect(activeViaPrefixed).toEqual(activeViaBare)
       expect(activeViaBare).toHaveLength(3)
       expect(activeViaBare.some(i => i.text.includes('前缀相似'))).toBe(false)
@@ -307,7 +307,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
 
       // `includeInvalidated: true` includes the superseded v1 remember item with non-null `invalidAt`
       const withInvalid = await mem.listSessionItems(sid, {
-        agentId: 'liora',
+        agentId: 'lyra',
         includeInvalidated: true,
       })
       expect(withInvalid).toHaveLength(4)
@@ -320,15 +320,15 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       const httpRes = await host.postAction({
         action: 'list_session_items',
         sessionId: `s_${sid}`,
-        agentId: 'liora',
+        agentId: 'lyra',
       })
       expect(httpRes.status).toBe(200)
       expect(httpRes.body.ok).toBe(true)
       expect((httpRes.body.result as SessionMemoryItemSummary[])).toHaveLength(3)
 
       // 7. Wipe SQLite index and add a bare-`cleanSid` item directly on disk -> disk fallback still returns all items WITHOUT creating SQLite!
-      const paths = mem.topology.forAgent('liora')
-      await mem.wipeExternalSqliteIndex('liora')
+      const paths = mem.topology.forAgent('lyra')
+      await mem.wipeExternalSqliteIndex('lyra')
       expect(existsSync(paths.sqliteIndexFile)).toBe(false)
 
       const curObs = mem.cas.read(paths.itemFiles.observations)
@@ -338,7 +338,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
         'utf8',
       )
 
-      const diskFallbackItems = await mem.listSessionItems(sid, { agentId: 'liora' })
+      const diskFallbackItems = await mem.listSessionItems(sid, { agentId: 'lyra' })
       expect(diskFallbackItems).toHaveLength(4)
       expect(diskFallbackItems.some(i => i.itemId === 'm_bare000001')).toBe(true)
       expect(diskFallbackItems.find(i => i.itemId === qn.itemId)?.source).toBe('quick_note')
@@ -405,16 +405,16 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
         })
         const childSession = childHandle.agent.session
         upsertSessionLineageEntry(mem.topology.sessionLineageFile, 'parent-live', {
-          agentId: 'liora',
+          agentId: 'lyra',
           origin: 'foreground',
         })
         upsertSessionLineageEntry(mem.topology.sessionLineageFile, 'child-live', {
-          agentId: 'liora',
+          agentId: 'lyra',
           origin: 'foreground',
           parentSessionId: 'parent-live',
         })
         await mem.rememberItem({
-          agentId: 'liora',
+          agentId: 'lyra',
           sessionId: 'parent-live',
           turnNumber: 1,
           text: '父会话的关键记忆不得被误删。',
@@ -479,7 +479,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
 
         // Verify zero side effects: session still live & memory item still active
         expect(host.ctx.sessions.get(parentSession.id)).toBeDefined()
-        expect(await mem.listSessionItems('parent-live', { agentId: 'liora' })).toHaveLength(1)
+        expect(await mem.listSessionItems('parent-live', { agentId: 'lyra' })).toHaveLength(1)
 
         // 2. Parent becomes idle while child is still running -> cascade MUST still block with 409!
         parentRunning = false
@@ -519,7 +519,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
         expect(host.ctx.sessions.get(childSession.id)).toBeUndefined()
         expect(host.ctx.agents.get(parentSession.id)).toBeUndefined()
         expect(host.ctx.agents.get(childSession.id)).toBeUndefined()
-        expect(await mem.listSessionItems('parent-live', { agentId: 'liora' })).toHaveLength(0)
+        expect(await mem.listSessionItems('parent-live', { agentId: 'lyra' })).toHaveLength(0)
         expect(removedBroadcasts).toContain('parent-live')
         expect(removedBroadcasts).toContain('child-live')
         expect(unarchiveCalls).toContain('parent-live')
@@ -647,7 +647,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
 
         // 10. Codex #4: Cross-process JSONL write lease held by another owner blocks cold deletion with 409 BEFORE memory mutation
         await mem.rememberItem({
-          agentId: 'liora',
+          agentId: 'lyra',
           sessionId: 'leased-cold-sess',
           turnNumber: 1,
           text: '跨进程持有租约时不得被误删的记忆。',
@@ -667,7 +667,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
           code: 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
         })
         openSpy.mockRestore()
-        expect(await mem.listSessionItems('leased-cold-sess', { agentId: 'liora' })).toHaveLength(1)
+        expect(await mem.listSessionItems('leased-cold-sess', { agentId: 'lyra' })).toHaveLength(1)
 
         // 11. Codex #6: DSH path-encoded session directory (`team:1` -> `team~003A1`) purges entire dir including legacy logs
         expect(encodeDshSessionSegment('team:1')).toBe('team~003A1')
@@ -753,7 +753,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
           ok: true,
           result: {
             sessionId: parsedBody?.sessionId ?? 's1',
-            agentId: parsedBody?.agentId ?? 'liora',
+            agentId: parsedBody?.agentId ?? 'lyra',
             generationAfterBump: 2,
             cascadedSessionIds: [parsedBody?.sessionId ?? 's1'],
             removedHandoffCount: 0,
@@ -802,7 +802,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
 
       // 1. Read-only `listSessionItems` must NOT trigger `refreshSnapshot()`!
       const items = await client.listSessionItems('s_s1', {
-        agentId: 'liora',
+        agentId: 'lyra',
         includeInvalidated: true,
       })
       expect(items).toHaveLength(1)
@@ -811,16 +811,16 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       expect(fetchCalls[0]?.body).toEqual({
         action: 'list_session_items',
         sessionId: 's_s1',
-        agentId: 'liora',
+        agentId: 'lyra',
         includeInvalidated: true,
       })
 
-      // 2. Legacy `deleteSession(sessionId, 'liora')` string signature defaults `forbidLive: true` (H1) and refreshes snapshot
-      await client.deleteSession('s1', 'liora')
+      // 2. Legacy `deleteSession(sessionId, 'lyra')` string signature defaults `forbidLive: true` (H1) and refreshes snapshot
+      await client.deleteSession('s1', 'lyra')
       expect(fetchCalls[1]?.body).toEqual({
         action: 'delete_session',
         sessionId: 's1',
-        agentId: 'liora',
+        agentId: 'lyra',
         forbidLive: true,
       })
       expect(refreshSpy).toHaveBeenCalledTimes(1)
@@ -828,7 +828,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       // 3. New object options signature forwards `forbidLive` + `activeSessionId` and propagates 409 error code
       await expect(
         client.deleteSession('s1', {
-          agentId: 'liora',
+          agentId: 'lyra',
           forbidLive: true,
           activeSessionId: 's_s1',
         }),
@@ -839,7 +839,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       expect(fetchCalls[2]?.body).toEqual({
         action: 'delete_session',
         sessionId: 's1',
-        agentId: 'liora',
+        agentId: 'lyra',
         forbidLive: true,
         activeSessionId: 's_s1',
       })
@@ -953,7 +953,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
 
       // Run Dreaming citing #t1 and #t3 -> both saved cleanly
       const dreamRes = await mem.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         customInvokeLlm: async () => ({
           text: JSON.stringify({
             operations: [
@@ -990,7 +990,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       )
       await mem.reconcileReplacementEvent(session, rep2Ev)
 
-      const remainingActive = await mem.listSessionItems(sid, { agentId: 'liora' })
+      const remainingActive = await mem.listSessionItems(sid, { agentId: 'lyra' })
       expect(remainingActive).toHaveLength(1)
       expect(remainingActive[0]?.text).toContain('杭州西湖区')
     } finally {
@@ -1011,9 +1011,9 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       mem.setSessionMode(session, 'readonly')
       expect(mem.getSessionMode(session)).toBe('readonly')
 
-      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const lyraPaths = mem.topology.ensureAgentScaffold('lyra')
       mem.cas.write(
-        lioraPaths.itemFiles.facts_and_prefs,
+        lyraPaths.itemFiles.facts_and_prefs,
         [
           '# Facts & Preferences',
           '',
@@ -1046,7 +1046,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       )
       session.append('turn/end', { turn: 1 })
 
-      expect(await mem.listSessionItems(sid, { agentId: 'liora' })).toHaveLength(1)
+      expect(await mem.listSessionItems(sid, { agentId: 'lyra' })).toHaveLength(1)
 
       const repEv = session.append(
         'user/message',
@@ -1062,9 +1062,9 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
 
       const rbRes = await mem.reconcileReplacementEvent(session, repEv)
       expect(rbRes?.invalidatedItemIds).toContain('m_readonlyrb')
-      expect(await mem.listSessionItems(sid, { agentId: 'liora' })).toHaveLength(0)
+      expect(await mem.listSessionItems(sid, { agentId: 'lyra' })).toHaveLength(0)
       const withInv = await mem.listSessionItems(sid, {
-        agentId: 'liora',
+        agentId: 'lyra',
         includeInvalidated: true,
       })
       expect(withInv[0]?.invalidAt).toBeTruthy()
@@ -1078,7 +1078,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
     const host = await bootMemoryHost(root)
     try {
       const mem = host.ctx.apsisMemory
-      const unloadedAgentId = 'clair-v4'
+      const unloadedAgentId = 'celia-v4'
       const paths = mem.topology.ensureAgentScaffold(unloadedAgentId)
       writeFileSync(
         paths.itemFiles.facts_and_prefs,
@@ -1256,13 +1256,13 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       const mem = host.ctx.apsisMemory
       const sid = 'sess-reactivate-v1'
       const sess = await createStoreSession(host.ctx, sid as SessionId, { meta: { cwd: root } })
-      mem.bindSessionToAgent(sess, 'liora')
+      mem.bindSessionToAgent(sess, 'lyra')
 
       // Turn 1 (v1)
       sess.append('turn/start', { turn: 1 })
       const u1 = sess.append(
         'user/message',
-        createUserMessage({ content: [{ type: 'text', text: '我最喜欢的猫咪叫团子，它是纯白英短。' }], source: { kind: 'user' } }),
+        createUserMessage({ content: [{ type: 'text', text: '我最喜欢的猫咪叫阿澈，它是纯白英短。' }], source: { kind: 'user' } }),
         { surfaceOp: 'append' },
       )
       const a1 = sess.append(
@@ -1271,7 +1271,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
           turn: 1,
           step: 1,
           message: createAssistantMessage({
-            content: [{ type: 'text', text: '纯白英短团子一定软乎乎的！' }],
+            content: [{ type: 'text', text: '纯白英短阿澈一定软乎乎的！' }],
           }),
           stream: [],
         },
@@ -1303,7 +1303,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       // Reactivate v1: replace [u2..a2] with restored v1 user message, then append sentinel turn:0 assistant reply
       sess.append(
         'user/message',
-        createUserMessage({ content: [{ type: 'text', text: '我最喜欢的猫咪叫团子，它是纯白英短。' }], source: { kind: 'user' } }),
+        createUserMessage({ content: [{ type: 'text', text: '我最喜欢的猫咪叫阿澈，它是纯白英短。' }], source: { kind: 'user' } }),
         { surfaceOp: { op: 'replace', startSeq: u2.seq, endSeq: a2.seq }, sourceEventSeqs: [u2.seq, a2.seq] },
       )
       sess.append(
@@ -1312,7 +1312,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
           turn: 0,
           step: 0,
           message: createAssistantMessage({
-            content: [{ type: 'text', text: '纯白英短团子一定软乎乎的！' }],
+            content: [{ type: 'text', text: '纯白英短阿澈一定软乎乎的！' }],
             source: { provider: 'mock', model: 'mock-model' },
           }),
           stream: [],
@@ -1359,15 +1359,15 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
         currentSeq: Number(sess.seq),
       })
       expect(extracted.primaryTurns.map(t => t.turnNumber)).toEqual([1, 3])
-      expect(extracted.primaryTurns[0]?.userText).toContain('我最喜欢的猫咪叫团子，它是纯白英短。')
-      expect(extracted.primaryTurns[0]?.assistantText).toContain('纯白英短团子一定软乎乎的！')
+      expect(extracted.primaryTurns[0]?.userText).toContain('我最喜欢的猫咪叫阿澈，它是纯白英短。')
+      expect(extracted.primaryTurns[0]?.assistantText).toContain('纯白英短阿澈一定软乎乎的！')
       expect(extracted.primaryTurns[1]?.userText).toContain('它已经陪伴我十年了。')
       expect(JSON.stringify(extracted.primaryTurns)).not.toContain('橘猫')
       expect(JSON.stringify(extracted.primaryTurns)).not.toContain('胖虎')
 
       let seenPrompt = ''
       const dreamRes = await mem.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
             sessionId: sid,
@@ -1383,7 +1383,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
                 {
                   op: 'add_item',
                   target: 'facts_and_prefs',
-                  text: '家里有一只陪伴十年的纯白英短猫，名叫团子。',
+                  text: '家里有一只陪伴十年的纯白英短猫，名叫阿澈。',
                   turnNumbers: [1, 3],
                 },
               ],
@@ -1392,8 +1392,8 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
         },
       })
       expect(dreamRes.addedCount).toBe(1)
-      expect(seenPrompt).toContain('我最喜欢的猫咪叫团子，它是纯白英短。')
-      expect(seenPrompt).toContain('纯白英短团子一定软乎乎的！')
+      expect(seenPrompt).toContain('我最喜欢的猫咪叫阿澈，它是纯白英短。')
+      expect(seenPrompt).toContain('纯白英短阿澈一定软乎乎的！')
       expect(seenPrompt).toContain('它已经陪伴我十年了。')
       expect(seenPrompt).not.toContain('橘猫')
       expect(seenPrompt).not.toContain('胖虎')

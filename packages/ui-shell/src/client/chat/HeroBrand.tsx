@@ -5,16 +5,10 @@ import {
   type ShellTranslate,
 } from '../i18n.js'
 import {
-  resolveSessionAgentView,
   type ApsisSessionMemoryMode,
   type ResolvedSessionMemoryView,
 } from './apsis-stores.js'
-import {
-  resolveMemoryLockMessage,
-  useSessionMemoryController,
-  type HeaderSlotFactoryDeps,
-  type SessionSlotRuntimeProps,
-} from './HeaderWidgets.js'
+import { resolveMemoryLockMessage } from './HeaderWidgets.js'
 import styles from './HeroBrand.module.css'
 
 const MEMORY_MODES: readonly ApsisSessionMemoryMode[] = ['write', 'readonly', 'incognito']
@@ -34,7 +28,7 @@ const MODE_DESC_KEYS: Readonly<Record<ApsisSessionMemoryMode, ApsisShellLocaleKe
 type HeroBrandCssVars = CSSProperties & Record<`--${string}`, string>
 
 // ---------------------------------------------------------------------------
-// 1. ApsisHeroBrandMark (pure) & ApsisHeroBrandMarkSlot (DSH slot adapter)
+// 1. ApsisHeroBrandMark (pure)
 // ---------------------------------------------------------------------------
 
 export interface ApsisHeroBrandMarkProps {
@@ -251,48 +245,8 @@ export function createApsisSidebarBrandNameSlot(): (
   }
 }
 
-export interface HeroBrandMarkSlotProps extends SessionSlotRuntimeProps {
-  readonly size?: number
-  readonly className?: string
-}
-
-export function createApsisHeroBrandMarkSlot(
-  deps: HeaderSlotFactoryDeps,
-): (props: HeroBrandMarkSlotProps) => ReactNode {
-  function ApsisHeroBrandMarkSlotInner(props: HeroBrandMarkSlotProps): ReactNode {
-    const sessionBlank =
-      typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.blank)) : false
-    const agentsSnapshot = deps.hooks.useAgents()
-    const memorySnapshot = deps.hooks.useMemory()
-
-    const agent = useMemo(
-      () =>
-        resolveSessionAgentView({
-          sessionId: props.sessionId,
-          sessionBlank,
-          agentsSnapshot,
-          memorySnapshot,
-        }),
-      [props.sessionId, sessionBlank, agentsSnapshot, memorySnapshot],
-    )
-
-    return (
-      <ApsisHeroBrandMark
-        size={props.size}
-        accentColor={agent.accentColor}
-        className={props.className}
-      />
-    )
-  }
-
-  return function ApsisHeroBrandMarkSlot(props: HeroBrandMarkSlotProps): ReactNode {
-    const hookKey = `${Number(Boolean(props.sessionId))}:${Number(typeof props.useSession === 'function')}`
-    return <ApsisHeroBrandMarkSlotInner key={hookKey} {...props} />
-  }
-}
-
 // ---------------------------------------------------------------------------
-// 2. ApsisHeroMemoryQuickRow (pure) & ApsisHeroMemoryQuickRowSlot (DSH adapter)
+// 2. ApsisHeroMemoryQuickRow (pure)
 // ---------------------------------------------------------------------------
 
 export interface ApsisHeroMemoryQuickRowProps {
@@ -402,55 +356,4 @@ export function ApsisHeroMemoryQuickRow({
       ) : null}
     </div>
   )
-}
-
-export function createApsisHeroMemoryQuickRowSlot(
-  deps: HeaderSlotFactoryDeps,
-): (props: SessionSlotRuntimeProps) => ReactNode {
-  function ApsisHeroMemoryQuickRowSlotInner(props: SessionSlotRuntimeProps): ReactNode {
-    const t = deps.resolveT(props.t)
-    const sessionId = props.sessionId
-    const sessionBlank =
-      typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.blank)) : false
-    const agentsSnapshot = deps.hooks.useAgents()
-    const memorySnapshot = deps.hooks.useMemory()
-
-    const agentView = useMemo(
-      () =>
-        resolveSessionAgentView({
-          sessionId,
-          sessionBlank,
-          agentsSnapshot,
-          memorySnapshot,
-        }),
-      [sessionId, sessionBlank, agentsSnapshot, memorySnapshot],
-    )
-
-    const controller = useSessionMemoryController({
-      sessionId,
-      sessionBlank,
-      agentLocked: agentView.locked,
-      hooks: deps.hooks,
-      getClients: deps.getClients,
-      t,
-    })
-
-    const hasMemorySetter = Boolean(deps.getClients().memory?.setSessionMode)
-
-    return (
-      <ApsisHeroMemoryQuickRow
-        memory={controller.memory}
-        pending={controller.pending}
-        errorMessage={controller.errorMessage}
-        onDismissError={controller.clearError}
-        onSelectMode={hasMemorySetter ? controller.selectMode : undefined}
-        t={t}
-      />
-    )
-  }
-
-  return function ApsisHeroMemoryQuickRowSlot(props: SessionSlotRuntimeProps): ReactNode {
-    const hookKey = `${Number(Boolean(props.sessionId))}:${Number(typeof props.useSession === 'function')}`
-    return <ApsisHeroMemoryQuickRowSlotInner key={hookKey} {...props} />
-  }
 }

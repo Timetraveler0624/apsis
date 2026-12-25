@@ -137,7 +137,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
         memoryRootDir: join(sandbox, 'memory'),
         externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
         externalModelsCacheDir: join(sandbox, 'cache', 'models'),
-        defaultAgentId: 'liora',
+        defaultAgentId: 'lyra',
         embedding: { mode: 'disabled' },
         autoDreamOnIdle: false,
       })
@@ -145,8 +145,8 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
 
       const memory = ctx.apsisMemory
       const note = await memory.addQuickNote(
-        '团子的备用实验台代号是 polarisworkstation77。',
-        'liora',
+        '阿澈的备用实验台代号是 polarisworkstation77。',
+        'lyra',
       )
 
       const sid = brandString<SessionId>('session-real-loop-01')
@@ -169,8 +169,12 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       expect(Object.isFrozen(capturedRequests[0]!)).toBe(true)
       expect(JSON.stringify(capturedRequests[0]!.messages)).toContain('polarisworkstation77')
 
-      // Explicitly forget the recalled item
-      const forgetRes = await memory.forgetItem(note.itemId, { agentId: 'liora' })
+      // Verify diagnostic flight recorder captured Turn-1 recall hit BEFORE forgetting
+      const tracesBeforeForget = memory.readDiagnosticTraces({ sessionId: String(sid) })
+      expect(tracesBeforeForget.some(t => t.kind === 'recall' && t.outcome === 'hit')).toBe(true)
+
+      // Explicitly forget the recalled item (`D2-02`: also scrubs recall trace hit referencing `note.itemId`)
+      const forgetRes = await memory.forgetItem(note.itemId, { agentId: 'lyra' })
       expect(forgetRes.found).toBe(true)
 
       // Turn 2: real AgentLoop builds a frozen request; historical recall node MUST be redacted cleanly before freeze!
@@ -191,10 +195,11 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       expect(recallMessagesInTurn2).toHaveLength(0)
       expect(memory.getSnapshot().lastError).toBeNull()
 
-      // Verify diagnostic flight recorder (`memory-trace.jsonl`) captured both `hit` and `gated_out` recalls outside `memory/`
+      // Verify diagnostic flight recorder (`memory-trace.jsonl`) scrubbed forgotten Turn-1 recall hit (`D2-02`)
+      // while retaining unrelated `gated_out` recall outside `memory/`
       expect(memory.topology.externalTraceLogFile.startsWith(memory.topology.memoryRootDir)).toBe(false)
       const tracesBeforeDel = memory.readDiagnosticTraces({ sessionId: String(sid) })
-      expect(tracesBeforeDel.some(t => t.kind === 'recall' && t.outcome === 'hit')).toBe(true)
+      expect(tracesBeforeDel.some(t => t.kind === 'recall' && t.outcome === 'hit')).toBe(false)
       expect(tracesBeforeDel.some(t => t.kind === 'recall' && t.outcome === 'gated_out')).toBe(true)
 
       // Verify live session is searchable in real SqliteSessionQueryEngine BEFORE deletion
@@ -233,16 +238,16 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
         memoryRootDir: join(sandbox, 'memory'),
         externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
         externalModelsCacheDir: join(sandbox, 'cache', 'models'),
-        defaultAgentId: 'liora',
+        defaultAgentId: 'lyra',
         embedding: { mode: 'disabled' },
         autoDreamOnIdle: false,
       })
       await new Promise(resolve => setTimeout(resolve, 60))
 
       const memory = ctx.apsisMemory
-      memory.topology.ensureAgentScaffold('clair')
+      memory.topology.ensureAgentScaffold('celia')
 
-      // Seed shared fact & index across both `liora` and `clair` (`C-P1-03`)
+      // Seed shared fact & index across both `lyra` and `celia` (`C-P1-03`)
       memory.cas.write(
         memory.topology.sharedFactsFile,
         serializeAtomicDocument(
@@ -256,27 +261,27 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
           ]),
         ),
       )
-      await memory.reconcileAgentIndex('liora', true)
-      await memory.reconcileAgentIndex('clair', true)
+      await memory.reconcileAgentIndex('lyra', true)
+      await memory.reconcileAgentIndex('celia', true)
 
-      const clairBefore = await memory.searchMemory({
-        agentId: 'clair',
+      const celiaBefore = await memory.searchMemory({
+        agentId: 'celia',
         query: 'zephyrbox99',
         includeShared: true,
       })
-      expect(clairBefore.hits.some(h => h.itemId === 'm_shared_host')).toBe(true)
+      expect(celiaBefore.hits.some(h => h.itemId === 'm_shared_host')).toBe(true)
 
-      await memory.forgetItem('m_shared_host', { agentId: 'liora' })
+      await memory.forgetItem('m_shared_host', { agentId: 'lyra' })
 
-      const clairAfter = await memory.searchMemory({
-        agentId: 'clair',
+      const celiaAfter = await memory.searchMemory({
+        agentId: 'celia',
         query: 'zephyrbox99',
         includeShared: true,
       })
-      expect(clairAfter.hits).toHaveLength(0)
+      expect(celiaAfter.hits).toHaveLength(0)
 
-      const clairDream = await memory.runDreaming({
-        agentId: 'clair',
+      const celiaDream = await memory.runDreaming({
+        agentId: 'celia',
         sessions: [
           {
             sessionId: 'origin_shared',
@@ -307,13 +312,13 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
           }
         },
       })
-      expect(clairDream.blockedByTombstoneCount).toBe(1)
+      expect(celiaDream.blockedByTombstoneCount).toBe(1)
       expect(memory.cas.read(memory.topology.sharedFactsFile).content).not.toContain('zephyrbox99')
 
       // Fault-injection on tombstone write (`C-P1-05`): item stays intact when tombstone write throws, then succeeds on retry!
-      const lioraPaths = memory.topology.forAgent('liora')
+      const lyraPaths = memory.topology.forAgent('lyra')
       memory.cas.write(
-        lioraPaths.itemFiles.facts_and_prefs,
+        lyraPaths.itemFiles.facts_and_prefs,
         serializeAtomicDocument(
           appendAtomicItems(parseAtomicDocument('# Facts\n'), [
             {
@@ -334,21 +339,21 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
 
       // Seed nested pre-import backup + persona backup (`C-P1-04`)
       const nestedSnap = join(
-        lioraPaths.snapshotsDir,
+        lyraPaths.snapshotsDir,
         'pre-import-999',
         'agent',
         'items',
         'facts_and_prefs.md',
       )
       mkdirSync(dirname(nestedSnap), { recursive: true })
-      writeFileSync(nestedSnap, readFileSync(lioraPaths.itemFiles.facts_and_prefs))
-      const personaBackup = join(lioraPaths.personaVersionsDir, 'pv_keep.bak.md')
+      writeFileSync(nestedSnap, readFileSync(lyraPaths.itemFiles.facts_and_prefs))
+      const personaBackup = join(lyraPaths.personaVersionsDir, 'pv_keep.bak.md')
       mkdirSync(dirname(personaBackup), { recursive: true })
       writeFileSync(personaBackup, '# Persona Backup Keep\n', 'utf8')
 
       const origWrite = memory.cas.write.bind(memory.cas)
       memory.cas.write = ((p: string, content: string, expectedSha?: string | null) => {
-        if (p === lioraPaths.forgottenFile) {
+        if (p === lyraPaths.forgottenFile) {
           throw new Error('simulated transient EBUSY')
         }
         return origWrite(p, content, expectedSha)
@@ -356,7 +361,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
 
       expect(() =>
         executeExplicitForgetItemSync({
-          agentId: 'liora',
+          agentId: 'lyra',
           itemId: 'm_retry_tomb',
           topology: memory.topology,
           cas: memory.cas,
@@ -367,7 +372,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
 
       memory.cas.write = origWrite
       const retryForget = executeExplicitForgetItemSync({
-        agentId: 'liora',
+        agentId: 'lyra',
         itemId: 'm_retry_tomb',
         topology: memory.topology,
         cas: memory.cas,
@@ -375,9 +380,9 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
         todayDate: '2026-11-19',
       })
       expect(retryForget.found).toBe(true)
-      expect(readAgentTombstones(memory.cas, lioraPaths.forgottenFile)).toHaveLength(1)
+      expect(readAgentTombstones(memory.cas, lyraPaths.forgottenFile)).toHaveLength(1)
 
-      await memory.deleteSessionCascade('snap_del', { agentId: 'liora' })
+      await memory.deleteSessionCascade('snap_del', { agentId: 'lyra' })
       expect(readFileSync(nestedSnap, 'utf8')).not.toContain('m_snap_target')
       expect(existsSync(personaBackup)).toBe(true)
     } finally {
@@ -414,40 +419,40 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       memoryRootDir: memRoot,
       externalIndexRootDir: idxRoot,
       externalModelsCacheDir: modRoot,
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
     await new Promise(resolve => setTimeout(resolve, 60))
 
     try {
-      // Cold session bound to `clair`, then disposed from RAM (`C-P1-06`)
-      const clairSess = createTestSession(brandString<SessionId>('cold-clair-sess'))
-      ctx1.apsisMemory.bindSessionToAgent(clairSess, 'clair')
-      const clairPaths = ctx1.apsisMemory.topology.forAgent('clair')
+      // Cold session bound to `celia`, then disposed from RAM (`C-P1-06`)
+      const celiaSess = createTestSession(brandString<SessionId>('cold-celia-sess'))
+      ctx1.apsisMemory.bindSessionToAgent(celiaSess, 'celia')
+      const celiaPaths = ctx1.apsisMemory.topology.forAgent('celia')
       ctx1.apsisMemory.cas.write(
-        clairPaths.itemFiles.facts_and_prefs,
+        celiaPaths.itemFiles.facts_and_prefs,
         serializeAtomicDocument(
-          appendAtomicItems(parseAtomicDocument('# Clair Facts\n'), [
+          appendAtomicItems(parseAtomicDocument('# Celia Facts\n'), [
             {
-              id: 'm_clair_only',
-              text: '澄澄独有的冷会话测试记忆。',
-              src: ['s_cold-clair-sess#t1'],
+              id: 'm_celia_only',
+              text: '栖桐独有的冷会话测试记忆。',
+              src: ['s_cold-celia-sess#t1'],
               since: '2026-11-19',
             },
           ]),
         ),
       )
-      ctx1.emit('session/disposed', clairSess)
+      ctx1.emit('session/disposed', celiaSess)
 
-      // Explicit wrong agentId must be rejected; omitted agentId resolves `clair` from persistent lineage!
+      // Explicit wrong agentId must be rejected; omitted agentId resolves `celia` from persistent lineage!
       await expect(
-        ctx1.apsisMemory.deleteSessionCascade('cold-clair-sess', { agentId: 'liora' }),
-      ).rejects.toThrow(/bound to agent "clair"/)
+        ctx1.apsisMemory.deleteSessionCascade('cold-celia-sess', { agentId: 'lyra' }),
+      ).rejects.toThrow(/bound to agent "celia"/)
 
-      const delClair = await ctx1.apsisMemory.deleteSessionCascade('cold-clair-sess')
-      expect(delClair.agentId).toBe('clair')
-      expect(delClair.deletedItemIds).toContain('m_clair_only')
+      const delCelia = await ctx1.apsisMemory.deleteSessionCascade('cold-celia-sess')
+      expect(delCelia.agentId).toBe('celia')
+      expect(delCelia.deletedItemIds).toContain('m_celia_only')
 
       // Create forked child while `parent` was never loaded in `ctx1` (`C-P1-07`)
       const child = await createStoreSession(ctx1, brandString<SessionId>('cold-child-fork'), {
@@ -467,7 +472,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       memoryRootDir: memRoot,
       externalIndexRootDir: idxRoot,
       externalModelsCacheDir: modRoot,
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
@@ -510,7 +515,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       },
       (p, c) => cas.write(p, c, null),
     )
-    const paths = topology.ensureAgentScaffold('liora')
+    const paths = topology.ensureAgentScaffold('lyra')
 
     // C-P1-08: Authentic event-log turn numbering does NOT drift after `compact-checkpoint` replacement
     const session = createTestSession(brandString<SessionId>('compacted-turn-align'))
@@ -606,7 +611,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     // C-P1-09: Truncated JSON must NOT advance watermark; subsequent valid run succeeds
     let invalidRetryCalls = 0
     const badRun = await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology,
       cas,
       sessions: [
@@ -626,7 +631,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     expect(loadPersistedDreamingState(paths.dreamingStateFile).sessions.bad_json_sess).toBeUndefined()
 
     const goodRetry = await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology,
       cas,
       sessions: [
@@ -678,7 +683,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
 
     const seenPrompts: string[] = []
     await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology,
       cas,
       sessions: [
@@ -741,7 +746,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     // C-P1-11: Manual edit during LLM inference wins over stale Dreaming supersede
     const juiceItem = activePrefs[0]!
     await runIncrementalDreaming({
-      agentId: 'liora',
+      agentId: 'lyra',
       topology,
       cas,
       sessions: [
@@ -824,7 +829,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
         memoryRootDir: join(sandbox, 'mem-m'),
         externalIndexRootDir: join(sandbox, 'idx-m'),
         externalModelsCacheDir: join(sandbox, 'mod-m'),
-        defaultAgentId: 'liora',
+        defaultAgentId: 'lyra',
         embedding: { mode: 'disabled' },
         autoDreamOnIdle: false,
       })
@@ -892,7 +897,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       },
       (p, c) => cas.write(p, c, null),
     )
-    const paths = topology.ensureAgentScaffold('liora')
+    const paths = topology.ensureAgentScaffold('lyra')
 
     // C-P1-13: Unapproved / tampered proposal (`agentApproved: false`) must NOT auto-apply on user accept
     const nowIso = new Date().toISOString()

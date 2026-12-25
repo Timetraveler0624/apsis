@@ -1,13 +1,16 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   assertDesktopPathNotUpstreamDshHome,
+  attachDesktopWebContentsGuards,
   buildDesktopPlatformLoginUrl,
   buildDesktopWindowChromeOptions,
   computeNextZoomFactor,
   createActiveNotificationTracker,
+  createBoundedDedupeSet,
   createDesktopDirectoryPicker,
   createDesktopDirectoryPickerIpcHandler,
   createDesktopFilePickerIpcHandler,
@@ -47,6 +50,11 @@ import {
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
+  EPHEMERAL_USER_DATA_DIR_PREFIX,
+  EPHEMERAL_USER_DATA_PID_MARKER,
+  evaluateDesktopWillFrameNavigate,
+  evaluateDesktopWillNavigate,
+  evaluateDesktopWindowOpen,
   extractDesktopCliArgv,
   getDesktopPrefsPath,
   isSafeExternalBrowserUrl,
@@ -69,6 +77,8 @@ import {
   normalizeSaveTextFileOptions,
   normalizeTitleBarOverlayUpdate,
   parseDesktopFlags,
+  parseEphemeralUserDataOwnershipMarker,
+  pruneStaleEphemeralUserDataDirs,
   readDesktopPrefs,
   resolveCanonicalDesktopPath,
   resolveDefaultDesktopHotkey,
@@ -77,11 +87,18 @@ import {
   resolveDesktopModeDisplaySuffix,
   resolveDesktopTitlebarMode,
   resolveDesktopUserDataTarget,
+  resolveDesktopWindowTitle,
   resolveInitialDesktopHotkey,
+  resolveManagedHostWorkerLaunch,
   resolveZoomActionFromInput,
   sanitizeSaveDefaultFileName,
+  shutdownManagedHostChild,
   writeDesktopPrefsAtomic,
+  writeEphemeralUserDataPidMarker,
+  writeTextFileAtomic,
   type GlobalShortcutRegistrarLike,
+  type GuardableWebContentsLike,
+  type ManagedHostChildLike,
   type OpenDirectoryDialogOptions,
 } from '../src/desktop-bridge.js'
 
@@ -584,6 +601,7 @@ describe('apps/desktop native folder picker IPC helpers', () => {
       canceled: true,
       path: null,
       error: 'Directory picker is already open.',
+      errorCode: 'DIALOG_ALREADY_OPEN',
     })
     expect(showOpenDialog).toHaveBeenCalledTimes(1)
 
@@ -625,6 +643,7 @@ describe('apps/desktop native folder picker IPC helpers', () => {
       canceled: true,
       path: null,
       error: 'OS dialog backend unavailable',
+      errorCode: 'DIALOG_FAILED',
     })
     expect(picker.isBusy()).toBe(false)
 
@@ -681,6 +700,7 @@ describe('apps/desktop native folder picker IPC helpers', () => {
       canceled: true,
       path: null,
       error: 'Untrusted sender',
+      errorCode: 'UNTRUSTED_SENDER',
     })
 
     // Subframe -> rejected
@@ -691,6 +711,7 @@ describe('apps/desktop native folder picker IPC helpers', () => {
       canceled: true,
       path: null,
       error: 'Untrusted sender',
+      errorCode: 'UNTRUSTED_SENDER',
     })
 
     // Null senderFrame -> rejected
@@ -701,6 +722,7 @@ describe('apps/desktop native folder picker IPC helpers', () => {
       canceled: true,
       path: null,
       error: 'Untrusted sender',
+      errorCode: 'UNTRUSTED_SENDER',
     })
 
     // Foreign origin on mainFrame -> rejected
@@ -725,6 +747,7 @@ describe('apps/desktop native folder picker IPC helpers', () => {
       canceled: true,
       path: null,
       error: 'Untrusted sender',
+      errorCode: 'UNTRUSTED_SENDER',
     })
     expect(showOpenDialog).not.toHaveBeenCalled()
 
@@ -1105,14 +1128,14 @@ describe('Step 5B desktop OS notification IPC normalizer & pending navigation br
       title: '  Heartbeat\u0007 Ready  ',
       body: 'Found 2 new PRs\u0000',
       sessionId: 'session-trig-1',
-      agentId: 'liora',
+      agentId: 'lyra',
     })
     expect(valid).toEqual({
       id: 'notif-1',
       title: 'Heartbeat Ready',
       body: 'Found 2 new PRs',
       sessionId: 'session-trig-1',
-      agentId: 'liora',
+      agentId: 'lyra',
     })
 
     // Truncates oversized title/body and supplies deterministic id fallback
@@ -1917,5 +1940,456 @@ describe('P0-3 runtime mode detection, AUMID/hotkey/port isolation & DeepSeek ac
     expect(
       buildDesktopPlatformLoginUrl('https://platform.deepseek.com/dsh/authorize?state=xyz&theme=dark', false),
     ).toBe('https://platform.deepseek.com/dsh/authorize?state=xyz&theme=light')
+  })
+})
+
+describe('Step B Desktop security, partition, lifecycle & i18n regressions (D1-02/D1-05/D1-07/D1-10/D1-12/D1-17/E01/E02)', () => {
+  it('[D1-02] strictly denies same-origin popups and attaches WebContents navigation/frame guards idempotently', () => {
+    const hostOrigin = 'http://127.0.0.1:3180'
+    expect(evaluateDesktopWindowOpen(`${hostOrigin}/chat`, hostOrigin)).toEqual({ action: 'deny' })
+    expect(evaluateDesktopWindowOpen('https://example.com/docs', hostOrigin)).toEqual({
+      action: 'deny',
+      openExternalUrl: 'https://example.com/docs',
+    })
+    expect(evaluateDesktopWindowOpen('about:blank', hostOrigin)).toEqual({ action: 'deny' })
+    expect(evaluateDesktopWindowOpen('javascript:alert(1)', hostOrigin)).toEqual({ action: 'deny' })
+    expect(evaluateDesktopWindowOpen('file:///C:/Windows/win.ini', hostOrigin)).toEqual({ action: 'deny' })
+    expect(evaluateDesktopWindowOpen('not a url', hostOrigin)).toEqual({ action: 'deny' })
+
+    expect(evaluateDesktopWillNavigate(`${hostOrigin}/settings`, hostOrigin)).toEqual({ allow: true })
+    expect(evaluateDesktopWillNavigate('https://external.example/a', hostOrigin)).toEqual({
+      allow: false,
+      openExternalUrl: 'https://external.example/a',
+    })
+    expect(evaluateDesktopWillNavigate('file:///etc/passwd', hostOrigin)).toEqual({ allow: false })
+    expect(evaluateDesktopWillFrameNavigate('about:srcdoc', false, hostOrigin)).toBe(true)
+    expect(evaluateDesktopWillFrameNavigate('about:blank', false, hostOrigin)).toBe(true)
+    expect(evaluateDesktopWillFrameNavigate(`${hostOrigin}/frame`, false, hostOrigin)).toBe(true)
+    expect(evaluateDesktopWillFrameNavigate('https://evil.example/iframe', false, hostOrigin)).toBe(false)
+    expect(evaluateDesktopWillFrameNavigate('https://evil.example/top', true, hostOrigin)).toBe(true)
+
+    const openedExternal: string[] = []
+    let windowOpenHandler: ((details: { readonly url: string }) => { readonly action: 'deny' }) | undefined
+    const navListeners: Array<(event: { preventDefault(): void }, url: string) => void> = []
+    const frameNavListeners: Array<
+      (event: { preventDefault(): void; readonly isMainFrame: boolean; readonly url: string }) => void
+    > = []
+    const fakeWc: GuardableWebContentsLike = {
+      setWindowOpenHandler(fn) {
+        windowOpenHandler = fn
+      },
+      on(event: string, listener: (...args: never[]) => void) {
+        if (event === 'will-navigate') navListeners.push(listener as never)
+        if (event === 'will-frame-navigate') frameNavListeners.push(listener as never)
+      },
+    }
+
+    expect(
+      attachDesktopWebContentsGuards(fakeWc, {
+        getHostOrigin: () => hostOrigin,
+        openExternal: (url) => openedExternal.push(url),
+      }),
+    ).toBe(true)
+    expect(
+      attachDesktopWebContentsGuards(fakeWc, {
+        getHostOrigin: () => hostOrigin,
+        openExternal: (url) => openedExternal.push(url),
+      }),
+    ).toBe(false)
+
+    expect(windowOpenHandler?.({ url: `${hostOrigin}/popup` })).toEqual({ action: 'deny' })
+    expect(windowOpenHandler?.({ url: 'https://docs.example/page' })).toEqual({ action: 'deny' })
+    expect(openedExternal).toEqual(['https://docs.example/page'])
+
+    let prevented = false
+    navListeners[0]!({ preventDefault: () => { prevented = true } }, 'https://other.example/')
+    expect(prevented).toBe(true)
+    expect(openedExternal).toEqual(['https://docs.example/page', 'https://other.example/'])
+
+    let framePrevented = false
+    frameNavListeners[0]!({
+      preventDefault: () => { framePrevented = true },
+      isMainFrame: false,
+      url: 'https://evil.example/frame',
+    })
+    expect(framePrevented).toBe(true)
+  })
+
+  it('[E01] partitions userData per canonical --home even in prod and dev modes to prevent cross-directory draft bleed', () => {
+    const appDataDir = makeTempDir('apsis-e01-appdata-')
+    const fakeUserHome = makeTempDir('apsis-e01-userhome-')
+    const linkSandbox = makeTempDir('apsis-e01-links-')
+
+    const prodDefaultHome = join(fakeUserHome, '.apsis')
+    const devDefaultHome = join(fakeUserHome, '.apsis-dev')
+    const customHomeA = join(fakeUserHome, 'workspace-home-a')
+    const customHomeB = join(fakeUserHome, 'workspace-home-b')
+    mkdirSync(prodDefaultHome, { recursive: true })
+    mkdirSync(devDefaultHome, { recursive: true })
+    mkdirSync(customHomeA, { recursive: true })
+    mkdirSync(customHomeB, { recursive: true })
+
+    const aliasA = join(linkSandbox, 'alias-home-a')
+    symlinkSync(customHomeA, aliasA, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const defaultProd = resolveDesktopUserDataTarget({
+      mode: 'prod',
+      smoke: false,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    const defaultDev = resolveDesktopUserDataTarget({
+      mode: 'dev',
+      smoke: false,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+
+    const devHomeA = resolveDesktopUserDataTarget({
+      mode: 'dev',
+      smoke: false,
+      customHome: customHomeA,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    const devHomeB = resolveDesktopUserDataTarget({
+      mode: 'dev',
+      smoke: false,
+      customHome: customHomeB,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    const prodHomeA = resolveDesktopUserDataTarget({
+      mode: 'prod',
+      smoke: false,
+      customHome: customHomeA,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    const devAliasA = resolveDesktopUserDataTarget({
+      mode: 'dev',
+      smoke: false,
+      customHome: aliasA,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+
+    expect(devHomeA.userDataDir).not.toBe(defaultDev.userDataDir)
+    expect(devHomeA.userDataDir).not.toBe(defaultProd.userDataDir)
+    expect(devHomeA.userDataDir).not.toBe(devHomeB.userDataDir)
+    expect(prodHomeA.userDataDir).toBe(devHomeA.userDataDir)
+    expect(devAliasA.userDataDir).toBe(devHomeA.userDataDir)
+    expect(prodHomeA.shouldMigrateLegacyPrefs).toBe(false)
+
+    const explicitDefaultProd = resolveDesktopUserDataTarget({
+      mode: 'prod',
+      smoke: false,
+      customHome: prodDefaultHome,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    expect(explicitDefaultProd.userDataDir).toBe(defaultProd.userDataDir)
+    expect(explicitDefaultProd.shouldMigrateLegacyPrefs).toBe(true)
+
+    const forbiddenDsh = join(fakeUserHome, '.dsh')
+    for (const mode of ['prod', 'dev', 'custom'] as const) {
+      expect(() =>
+        resolveDesktopUserDataTarget({
+          mode,
+          smoke: false,
+          customHome: forbiddenDsh,
+          appDataDir,
+          userHomeDir: fakeUserHome,
+        }),
+      ).toThrow(/strictly off-limits/i)
+    }
+  })
+
+  it('[E02] enforces global accelerator validation on cold-start read and legacy migration while preserving null disable', () => {
+    const appDataDir = makeTempDir('apsis-e02-appdata-')
+    const legacyDir = join(appDataDir, 'Electron')
+    const targetDir = join(appDataDir, DESKTOP_APP_NAME)
+    mkdirSync(legacyDir, { recursive: true })
+
+    writeFileSync(join(legacyDir, DESKTOP_PREFS_FILENAME), JSON.stringify({ globalHotkey: 'Z' }), 'utf8')
+    expect(
+      migrateLegacyDesktopPrefsIfNeeded({ appDataDir, targetUserDataDir: targetDir }),
+    ).toMatchObject({ migrated: false, reason: 'invalid-legacy-prefs' })
+    expect(existsSync(getDesktopPrefsPath(targetDir))).toBe(false)
+
+    writeFileSync(
+      join(legacyDir, DESKTOP_PREFS_FILENAME),
+      JSON.stringify({ globalHotkey: 'ctrl+shift+m' }),
+      'utf8',
+    )
+    expect(
+      migrateLegacyDesktopPrefsIfNeeded({ appDataDir, targetUserDataDir: targetDir }),
+    ).toMatchObject({ migrated: true, reason: 'migrated' })
+    expect(readDesktopPrefs(targetDir)).toEqual({ globalHotkey: 'Ctrl+Shift+M' })
+
+    const coldDir = makeTempDir('apsis-e02-cold-')
+    writeFileSync(getDesktopPrefsPath(coldDir), JSON.stringify({ globalHotkey: 'Z' }), 'utf8')
+    const warnings: string[] = []
+    const registeredKeys: string[] = []
+    const mgr = createDesktopHotkeyManager({
+      userDataDir: coldDir,
+      disableHotkey: false,
+      defaultHotkey: DEFAULT_DESKTOP_HOTKEY,
+      shortcutRegistrar: {
+        register: (acc) => {
+          registeredKeys.push(acc)
+          return true
+        },
+        unregister: () => {},
+      },
+      onTrigger: () => {},
+      warn: (msg) => warnings.push(msg),
+    })
+
+    expect(mgr.registerInitial()).toBe(true)
+    expect(registeredKeys).toEqual([DEFAULT_DESKTOP_HOTKEY])
+    expect(warnings.some((w) => w.includes('invalid persisted globalHotkey'))).toBe(true)
+
+    const disabledDir = makeTempDir('apsis-e02-null-')
+    writeFileSync(getDesktopPrefsPath(disabledDir), JSON.stringify({ globalHotkey: null }), 'utf8')
+    const nullWarnings: string[] = []
+    const nullRegs: string[] = []
+    const disabledMgr = createDesktopHotkeyManager({
+      userDataDir: disabledDir,
+      disableHotkey: false,
+      defaultHotkey: DEFAULT_DESKTOP_HOTKEY,
+      shortcutRegistrar: {
+        register: (acc) => {
+          nullRegs.push(acc)
+          return true
+        },
+        unregister: () => {},
+      },
+      onTrigger: () => {},
+      warn: (msg) => nullWarnings.push(msg),
+    })
+    expect(disabledMgr.registerInitial()).toBe(false)
+    expect(nullRegs).toEqual([])
+    expect(nullWarnings).toEqual([])
+    expect(disabledMgr.getState().hotkey).toBeNull()
+  })
+
+  it('[D1-05] shutdownManagedHostChild handles signalCode exit, IPC send error fallback to SIGTERM, and SIGKILL timeout', async () => {
+    const killedCalls: Array<NodeJS.Signals | number | undefined> = []
+    const alreadySignaledChild: ManagedHostChildLike = {
+      exitCode: null,
+      signalCode: 'SIGKILL',
+      connected: false,
+      send: () => true,
+      kill: (sig) => {
+        killedCalls.push(sig)
+        return true
+      },
+      once: () => alreadySignaledChild,
+    }
+    await shutdownManagedHostChild(alreadySignaledChild, { timeoutMs: 200 })
+    expect(killedCalls).toEqual([])
+
+    const ee = new EventEmitter()
+    const signals2: Array<NodeJS.Signals | number | undefined> = []
+    const throwingSendChild: ManagedHostChildLike = {
+      exitCode: null,
+      signalCode: null,
+      connected: true,
+      send: () => {
+        throw new Error('ERR_IPC_CHANNEL_CLOSED')
+      },
+      kill: (sig) => {
+        signals2.push(sig)
+        queueMicrotask(() => ee.emit('exit', null, 'SIGTERM'))
+        return true
+      },
+      once: (ev, fn) => ee.once(ev, fn),
+      off: (ev, fn) => ee.off(ev, fn),
+    }
+    await shutdownManagedHostChild(throwingSendChild, { timeoutMs: 500 })
+    expect(signals2).toEqual(['SIGTERM'])
+
+    const ee3 = new EventEmitter()
+    const signals3: Array<NodeJS.Signals | number | undefined> = []
+    const hungChild: ManagedHostChildLike = {
+      exitCode: null,
+      signalCode: null,
+      connected: true,
+      send: (_msg, cb) => {
+        cb?.(null)
+        return true
+      },
+      kill: (sig) => {
+        signals3.push(sig)
+        if (sig === 'SIGKILL') {
+          queueMicrotask(() => ee3.emit('exit', null, 'SIGKILL'))
+        }
+        return true
+      },
+      once: (ev, fn) => ee3.once(ev, fn),
+      off: (ev, fn) => ee3.off(ev, fn),
+    }
+    await shutdownManagedHostChild(hungChild, { timeoutMs: 30, postSigkillGraceMs: 50 })
+    expect(signals3).toEqual(['SIGKILL'])
+  })
+
+  it('[D1-05] pruneStaleEphemeralUserDataDirs deletes only dead-PID verified Apsis dirs and NEVER blind-deletes unmarked or foreign dirs by age', () => {
+    const tempRoot = makeTempDir('apsis-d105-prune-')
+    const deadDir = join(tempRoot, `${EPHEMERAL_USER_DATA_DIR_PREFIX}dead`)
+    const liveDir = join(tempRoot, `${EPHEMERAL_USER_DATA_DIR_PREFIX}live`)
+    const currentDir = join(tempRoot, `${EPHEMERAL_USER_DATA_DIR_PREFIX}current`)
+    const oldUnmarkedDir = join(tempRoot, `${EPHEMERAL_USER_DATA_DIR_PREFIX}unmarked-ancient`)
+    const freshUnmarkedDir = join(tempRoot, `${EPHEMERAL_USER_DATA_DIR_PREFIX}unmarked-fresh`)
+    const plainNumberMarkerDir = join(tempRoot, `${EPHEMERAL_USER_DATA_DIR_PREFIX}plain-number`)
+    const foreignMarkerDir = join(tempRoot, `${EPHEMERAL_USER_DATA_DIR_PREFIX}foreign-app`)
+    const unrelatedDir = join(tempRoot, 'other-unrelated-dir')
+
+    for (const d of [
+      deadDir,
+      liveDir,
+      currentDir,
+      oldUnmarkedDir,
+      freshUnmarkedDir,
+      plainNumberMarkerDir,
+      foreignMarkerDir,
+      unrelatedDir,
+    ]) {
+      mkdirSync(d, { recursive: true })
+    }
+    writeEphemeralUserDataPidMarker(deadDir, 99991)
+    writeEphemeralUserDataPidMarker(liveDir, 88881)
+    writeEphemeralUserDataPidMarker(currentDir, 99992)
+
+    // Verify marker parser accepts authentic markers and rejects malformed/foreign payloads
+    expect(
+      parseEphemeralUserDataOwnershipMarker(
+        readFileSync(join(deadDir, EPHEMERAL_USER_DATA_PID_MARKER), 'utf8'),
+      ),
+    ).toMatchObject({ app: 'apsis-desktop', kind: 'ephemeral-clean-userdata', version: 1, pid: 99991 })
+    expect(parseEphemeralUserDataOwnershipMarker('99991\n')).toBeNull()
+    expect(parseEphemeralUserDataOwnershipMarker('{"app":"other","pid":99991}')).toBeNull()
+
+    // Non-verifiable markers MUST NOT authorize recursive deletion
+    writeFileSync(join(plainNumberMarkerDir, EPHEMERAL_USER_DATA_PID_MARKER), '99993\n', 'utf8')
+    writeFileSync(
+      join(foreignMarkerDir, EPHEMERAL_USER_DATA_PID_MARKER),
+      JSON.stringify({ app: 'other-app', kind: 'ephemeral-clean-userdata', version: 1, pid: 99994 }),
+      'utf8',
+    )
+
+    // Even a 24-hour-old unmarked directory matching the prefix MUST be preserved
+    const ancientTime = new Date(Date.now() - 24 * 3600_000)
+    utimesSync(oldUnmarkedDir, ancientTime, ancientTime)
+
+    const removed = pruneStaleEphemeralUserDataDirs({
+      tempRootDir: tempRoot,
+      excludeDir: currentDir,
+      isPidAlive: (pid) => pid === 88881,
+    })
+
+    expect(removed).toBe(1)
+    expect(existsSync(deadDir)).toBe(false)
+    expect(existsSync(oldUnmarkedDir)).toBe(true)
+    expect(existsSync(freshUnmarkedDir)).toBe(true)
+    expect(existsSync(plainNumberMarkerDir)).toBe(true)
+    expect(existsSync(foreignMarkerDir)).toBe(true)
+    expect(existsSync(liveDir)).toBe(true)
+    expect(existsSync(currentDir)).toBe(true)
+    expect(existsSync(unrelatedDir)).toBe(true)
+  })
+
+  it('[D1-10/D1-12/D1-07/D1-17] retries atomic writes on Windows EBUSY/EPERM, switches window title by locale, emits structured errorCode, resolves compiled host worker, and bounds dedupe sets', () => {
+    const outDir = makeTempDir('apsis-d110-retry-')
+    let prefRenameAttempts = 0
+    writeDesktopPrefsAtomic(
+      outDir,
+      { globalHotkey: 'Alt+Shift+S' },
+      {
+        forceRetryOnLock: true,
+        backoffScheduleMs: [1, 1, 1],
+        renameImpl: (src, dest) => {
+          prefRenameAttempts += 1
+          if (prefRenameAttempts <= 2) {
+            throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' })
+          }
+          writeFileSync(dest, readFileSync(src, 'utf8'), 'utf8')
+          rmSync(src, { force: true })
+        },
+      },
+    )
+    expect(prefRenameAttempts).toBe(3)
+    expect(readDesktopPrefs(outDir)).toEqual({ globalHotkey: 'Alt+Shift+S' })
+    expect(readdirSync(outDir)).toEqual([DESKTOP_PREFS_FILENAME])
+
+    let textRenameAttempts = 0
+    const exportPath = join(outDir, 'export.md')
+    writeTextFileAtomic(exportPath, '# Hello', {
+      forceRetryOnLock: true,
+      backoffScheduleMs: [1, 1],
+      renameImpl: (src, dest) => {
+        textRenameAttempts += 1
+        if (textRenameAttempts === 1) {
+          throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+        }
+        writeFileSync(dest, readFileSync(src, 'utf8'), 'utf8')
+        rmSync(src, { force: true })
+      },
+    })
+    expect(textRenameAttempts).toBe(2)
+    expect(readFileSync(exportPath, 'utf8')).toBe('# Hello')
+
+    expect(resolveDesktopWindowTitle('zh-CN', 'prod')).toBe('Apsis · 星回')
+    expect(resolveDesktopWindowTitle('zh-TW', 'dev')).toBe('Apsis · 星回 (Dev)')
+    expect(resolveDesktopWindowTitle('en-US', 'prod')).toBe('Apsis')
+    expect(resolveDesktopWindowTitle('en-GB', 'clean')).toBe('Apsis (Clean)')
+
+    const hotkeyMgr = createDesktopHotkeyManager({
+      userDataDir: outDir,
+      disableHotkey: false,
+      shortcutRegistrar: { register: () => false, unregister: () => {} },
+      onTrigger: () => {},
+    })
+    const conflict = hotkeyMgr.setHotkey('Ctrl+Shift+Y')
+    expect(conflict.ok).toBe(false)
+    expect(conflict.errorCode).toBe('HOTKEY_CONFLICT')
+    const invalid = hotkeyMgr.setHotkey('Z')
+    expect(invalid.ok).toBe(false)
+    expect(invalid.errorCode).toBe('HOTKEY_INVALID')
+
+    const compiledPlan = resolveManagedHostWorkerLaunch({
+      resolveModule: (id) => {
+        if (id === '@apsis-ai/host/ipc-worker') return '/app/host/lib/ipc-worker.js'
+        throw new Error(`Unexpected resolve ${id}`)
+      },
+      exists: (p) => p === '/app/host/lib/ipc-worker.js',
+    })
+    expect(compiledPlan).toEqual({
+      workerScriptPath: '/app/host/lib/ipc-worker.js',
+      execArgs: ['/app/host/lib/ipc-worker.js'],
+      usesTsx: false,
+    })
+
+    const fallbackPlan = resolveManagedHostWorkerLaunch({
+      resolveModule: (id) => {
+        if (id === '@apsis-ai/host/ipc-worker') return '/app/host/lib/ipc-worker.js'
+        if (id === '@apsis-ai/host/package.json') return '/app/host/package.json'
+        if (id === 'tsx') return '/app/node_modules/tsx/dist/loader.mjs'
+        throw new Error(`Unexpected resolve ${id}`)
+      },
+      exists: (p) => p.endsWith('src\\ipc-worker.ts') || p.endsWith('src/ipc-worker.ts'),
+    })
+    expect(fallbackPlan.usesTsx).toBe(true)
+    expect(fallbackPlan.execArgs[0]).toBe('--import')
+    expect(fallbackPlan.workerScriptPath).toMatch(/ipc-worker\.ts$/)
+
+    const dedupe = createBoundedDedupeSet<string>(2)
+    dedupe.add('a')
+    dedupe.add('b')
+    dedupe.add('c')
+    expect(dedupe.size()).toBe(2)
+    expect(dedupe.has('a')).toBe(false)
+    expect(dedupe.has('b')).toBe(true)
+    expect(dedupe.has('c')).toBe(true)
   })
 })

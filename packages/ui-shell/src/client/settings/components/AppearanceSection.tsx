@@ -1315,8 +1315,10 @@ export function AppearanceSection({
     void commitCity(picked)
   }
 
-  const isZh = localeState.active.toLowerCase().startsWith('zh')
-  const localeSegmentValue = isZh ? 'zh' : 'en'
+  // Separate real host locale (`localeState.active`, which may be e.g. `'ja'` or provisional `'en'`)
+  // from the 2-option UI display value (`'zh' | 'en'`), where non-zh falls back to `'en'` (`U07`).
+  const isZh = localeState.active.trim().toLowerCase().startsWith('zh')
+  const localeDisplayValue: 'zh' | 'en' = isZh ? 'zh' : 'en'
 
   const handleCityKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
     if (isImeComposing(event, cityComposingRef)) return
@@ -1631,14 +1633,16 @@ export function AppearanceSection({
           label={t('settings.appearance.locale.label')}
           control={
             <SettingsSegment<'zh' | 'en'>
-              value={localeSegmentValue}
+              value={localeDisplayValue}
               ariaLabel={t('settings.appearance.locale.label')}
               options={[
                 { value: 'zh', label: t('settings.appearance.locale.zh') },
                 { value: 'en', label: t('settings.appearance.locale.en') },
               ]}
               onChange={next => {
-                if (next === localeSegmentValue) return
+                // Always forward explicit selection to the host locale service even when it
+                // matches the displayed fallback value (e.g. third-language `'ja'` or
+                // auto-detected provisional `'en'`) so the user's choice is persisted (`U07`).
                 adapter.appearance.setLocale(next)
                 notifySyncSaved()
               }}

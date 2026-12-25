@@ -220,7 +220,7 @@
   .mdHeading {
     margin: var(--apsis-space-2) 0 0;
     color: var(--apsis-text-strong);
-    font-weight: var(--apsis-weight-semibold);
+    font-weight: var(--apsis-weight-strong);
     line-height: var(--apsis-leading-snug);
   }
 
@@ -290,7 +290,7 @@
   }
 
   .mdLink {
-    color: var(--apsis-accent);
+    color: var(--apsis-link);
     text-decoration: underline;
     text-underline-offset: 2px;
   }

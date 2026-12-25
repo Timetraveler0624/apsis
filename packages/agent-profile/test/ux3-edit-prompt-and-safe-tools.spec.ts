@@ -473,14 +473,14 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       externalIndexRootDir: join(dshHome, 'cache', 'memory-index'),
       externalModelsCacheDir: join(dshHome, 'cache', 'models'),
       externalTraceLogFile: join(dshHome, 'logs', 'memory-trace.jsonl'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
     ctx.plugin(ApsisAgentProfile, {
       dshHomeDir: dshHome,
       userHomeDir: userHome,
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
     })
     await sleep(100)
 
@@ -523,12 +523,12 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
 
       // Save a Turn 1 memory item to verify Path-A edit rolls it back synchronously
       await ctx.apsisMemory.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: sid,
         turnNumber: 1,
         text: '编辑前临时记住的内容',
       })
-      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'liora' })).toHaveLength(1)
+      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'lyra' })).toHaveLength(1)
 
       // Path A Edit #1 on Turn 1 via HTTP
       const edit1Resp = await postAction({
@@ -548,7 +548,7 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       expect(edit1.supersededTurns).toContain(1)
 
       // Memory from superseded Turn 1 was rolled back synchronously
-      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'liora' })).toHaveLength(0)
+      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'lyra' })).toHaveLength(0)
 
       await agent.whenIdle()
       await sleep(80)
@@ -673,7 +673,7 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
         agentOptions: { provider: 'mock', model: 'm-1' },
       })
       await ctx.apsisMemory.setSessionMode(incogAgent.session, 'incognito', {
-        agentId: 'liora',
+        agentId: 'lyra',
         reason: 'explicit',
       })
       expect(ctx.apsisMemory.getSessionMode(incogAgent.session)).toBe('incognito')
@@ -819,12 +819,12 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
 
       // Record a Turn 2 memory item (from v2) that MUST be rolled back when switching back to v1!
       await ctx.apsisMemory.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: actSid,
         turnNumber: 2,
         text: '第二版临时记录：正在讨论 Apsis UI。',
       })
-      expect(await ctx.apsisMemory.listSessionItems(actSid, { agentId: 'liora' })).toHaveLength(1)
+      expect(await ctx.apsisMemory.listSessionItems(actSid, { agentId: 'lyra' })).toHaveLength(1)
 
       // Activate archived version 1 so follow-up messages continue from v1 instead of v2!
       const activateResp = await postAction({
@@ -852,7 +852,7 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       expect(activated.previousVersions[0]?.previousPromptText).toBe('想给你看看 apsis 的 UI~')
 
       // Turn 2 memory was rolled back synchronously
-      expect(await ctx.apsisMemory.listSessionItems(actSid, { agentId: 'liora' })).toHaveLength(0)
+      expect(await ctx.apsisMemory.listSessionItems(actSid, { agentId: 'lyra' })).toHaveLength(0)
 
       // Model-visible derived messages now hold v1 prompt (+attachment) and v1 reply, NOT v2!
       const derivedAfterActivate = actAgent.session.deriveMessages()
@@ -911,6 +911,114 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       expect(afterFollowupDerived).toContain('不知道呢~就是想随便聊聊')
       expect(afterFollowupDerived).toContain('那我们聊聊扫雷吧')
       expect(afterFollowupDerived).not.toContain('想给你看看 apsis 的 UI~')
+
+      // [D2-01] Regression: activate historical version (writes `turn: 0` sentinel) -> immediately
+      // regenerate OR edit_user_prompt MUST supersede the reactivated turn (not stale `currentTurn`),
+      // keep exact version metadata, roll back memories belonging to the reactivated turn, and emitChange()!
+      const { agent: d201Agent } = await ctx.agents.create({
+        sessionId: SessionId('d201-activate-then-regen-edit'),
+        meta: { cwd: root },
+        agentOptions: { provider: 'mock', model: 'm-1' },
+      })
+      const d201Sid = String(d201Agent.session.id)
+      d201Agent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'D2-01 prompt v1' }],
+        }),
+      )
+      await d201Agent.whenIdle()
+
+      // Record a Turn 1 memory item
+      await ctx.apsisMemory.rememberItem({
+        agentId: 'lyra',
+        sessionId: d201Sid,
+        turnNumber: 1,
+        text: 'D2-01 Turn 1 memory that must roll back when v1 is later regenerated.',
+      })
+      expect(await ctx.apsisMemory.listSessionItems(d201Sid, { agentId: 'lyra' })).toHaveLength(1)
+
+      // Regenerate once -> Turn 2 becomes live, Turn 1 archived as version 1 (supersededTurns: [1])
+      const regen1 = await postAction({ action: 'regenerate_last_turn', sessionId: d201Sid })
+      expect(regen1.status).toBe(200)
+      await d201Agent.whenIdle()
+
+      // Re-record a Turn 1 memory item (simulating preserved/restored Turn 1 memory) and observe emitChange on activate
+      let observedProfileChanges = 0
+      const unsubProfile = ctx.apsisAgentProfile.subscribe(() => {
+        observedProfileChanges += 1
+      })
+      const revBeforeActivate = ctx.apsisAgentProfile.getSnapshot().revision
+      const actV1Resp = await postAction({
+        action: 'activate_turn_version',
+        sessionId: d201Sid,
+        targetVersion: 1,
+      })
+      unsubProfile()
+      expect(actV1Resp.status).toBe(200)
+      // D2-01: activateTurnVersion MUST call emitChange()
+      expect(observedProfileChanges).toBeGreaterThanOrEqual(1)
+      expect(ctx.apsisAgentProfile.getSnapshot().revision).toBeGreaterThan(revBeforeActivate)
+
+      await ctx.apsisMemory.rememberItem({
+        agentId: 'lyra',
+        sessionId: d201Sid,
+        turnNumber: 1,
+        text: 'D2-01 reactivated Turn 1 memory.',
+      })
+      expect(await ctx.apsisMemory.listSessionItems(d201Sid, { agentId: 'lyra' })).toHaveLength(1)
+
+      // Immediately regenerate AFTER activating v1 (`turn: 0` sentinel is at tail!)
+      const regenAfterActivateResp = await postAction({
+        action: 'regenerate_last_turn',
+        sessionId: d201Sid,
+      })
+      expect(regenAfterActivateResp.status).toBe(200)
+      const regenAfterActivate = regenAfterActivateResp.body.result as {
+        readonly supersededTurns: readonly number[]
+        readonly previousVersions: readonly { readonly version: number; readonly turn?: number }[]
+      }
+      // Both Turn 1 (reactivated and now replaced) AND Turn 2 (previously swapped out) MUST be superseded!
+      expect(regenAfterActivate.supersededTurns).toContain(1)
+      expect(regenAfterActivate.supersededTurns).toContain(2)
+      const archivedV1AfterRegen = regenAfterActivate.previousVersions.at(-1)
+      expect(archivedV1AfterRegen?.turn).toBe(1)
+      // Turn 1 memory MUST have been rolled back cleanly!
+      expect(await ctx.apsisMemory.listSessionItems(d201Sid, { agentId: 'lyra' })).toHaveLength(0)
+      await d201Agent.whenIdle()
+
+      // Now activate v2 (Turn 2) and immediately call `edit_user_prompt` on the `turn: 0` sentinel tail!
+      const v2Entry = regenAfterActivate.previousVersions.find(v => v.turn === 2)
+      expect(v2Entry).toBeDefined()
+      const actV2Resp = await postAction({
+        action: 'activate_turn_version',
+        sessionId: d201Sid,
+        targetVersion: v2Entry!.version,
+      })
+      expect(actV2Resp.status).toBe(200)
+
+      await ctx.apsisMemory.rememberItem({
+        agentId: 'lyra',
+        sessionId: d201Sid,
+        turnNumber: 2,
+        text: 'D2-01 reactivated Turn 2 memory before edit.',
+      })
+      expect(await ctx.apsisMemory.listSessionItems(d201Sid, { agentId: 'lyra' })).toHaveLength(1)
+
+      const editAfterActivateResp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: d201Sid,
+        text: 'D2-01 edited prompt after activating v2',
+      })
+      expect(editAfterActivateResp.status).toBe(200)
+      const editAfterActivate = editAfterActivateResp.body.result as EditUserPromptResult
+      expect(editAfterActivate.mode).toBe('replace')
+      expect(editAfterActivate.supersededTurns).toContain(1)
+      expect(editAfterActivate.supersededTurns).toContain(2)
+      expect(editAfterActivate.supersededTurns).toContain(3)
+      // Turn 2 memory MUST be rolled back!
+      expect(await ctx.apsisMemory.listSessionItems(d201Sid, { agentId: 'lyra' })).toHaveLength(0)
+      await d201Agent.whenIdle()
     } finally {
       await ctx.fiber.dispose()
       await new Promise<void>(r => httpServer.close(() => r()))

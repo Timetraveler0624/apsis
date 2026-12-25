@@ -85,7 +85,7 @@
   .subHeading {
     margin: 0;
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-semibold, var(--apsis-weight-medium));
+    font-weight: var(--apsis-weight-strong);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-strong);
   }

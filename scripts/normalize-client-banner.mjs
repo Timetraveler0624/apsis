@@ -9,6 +9,7 @@
  *
  * Usage: node scripts/normalize-client-banner.mjs [--pkg-dir <dir>] [--entry <relPath>] [--out <relPath>]
  */
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -176,6 +177,8 @@ export function registerStyle(id, css, options) {
   apsisStyles.push(entry);
 }
 
+export const apsisStylesRegistry = { registerStyle };
+
 export function mountApsisStyles(doc) {
   const targetDoc = doc ?? (typeof document !== 'undefined' ? document : undefined);
   if (!targetDoc || !targetDoc.head) {
@@ -255,10 +258,82 @@ function deterministicStyleId(pkgName, pkgDir, absFile) {
   if (!rel.startsWith('..') && !isAbsolute(rel)) {
     return `${pkgName}/${rel}`
   }
-  return `${pkgName}/${rel.replace(/^(\.\.\/)+/, '')}`
+  const normalizedAbs = absFile.split(sep).join('/')
+  const nmMarker = '/node_modules/'
+  const nmIdx = normalizedAbs.lastIndexOf(nmMarker)
+  if (nmIdx !== -1) {
+    return `${pkgName}/node_modules/${normalizedAbs.slice(nmIdx + nmMarker.length)}`
+  }
+  const sanitizedRel = rel.replace(/^[A-Za-z]:\//, '').replace(/^(\.\.\/)+/, '').replace(/^\/+/, '')
+  return `${pkgName}/${sanitizedRel}`
 }
 
-function createApsisCssPlugin(pkgName, pkgDir) {
+const __scriptDir = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = resolve(__scriptDir, '..')
+
+let cachedEsbuild
+function loadOptionalEsbuild() {
+  if (cachedEsbuild !== undefined) return cachedEsbuild
+  const anchorCandidates = [
+    join(REPO_ROOT, 'package.json'),
+    join(REPO_ROOT, 'packages', 'ui-shell', 'package.json'),
+  ]
+  for (const anchor of anchorCandidates) {
+    if (!existsSync(anchor)) continue
+    const req = createRequire(anchor)
+    try {
+      cachedEsbuild = req('esbuild')
+      return cachedEsbuild
+    } catch {
+      // Try resolving via root `tsx` or `vite` dependencies (zero extra installs).
+      for (const carrier of ['tsx', 'vite']) {
+        try {
+          const carrierPkg = req.resolve(`${carrier}/package.json`)
+          const carrierReq = createRequire(carrierPkg)
+          cachedEsbuild = carrierReq('esbuild')
+          return cachedEsbuild
+        } catch {
+          // Continue searching carriers.
+        }
+      }
+    }
+  }
+  cachedEsbuild = null
+  return null
+}
+
+function escapeJsonStringForJs(value) {
+  return JSON.stringify(value)
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
+function createApsisCssPlugin(pkgName, pkgDir, cssPayloadPlaceholders) {
+  const virtualCssTargets = new Map()
+  const nonce = randomBytes(8).toString('hex')
+  let cssPayloadSeq = 0
+
+  const stashCssLiteral = (cssText) => {
+    if (!cssPayloadPlaceholders) {
+      return escapeJsonStringForJs(cssText)
+    }
+    const token = `__APSIS_CSS_PAYLOAD_${nonce}_${String(cssPayloadSeq++)}__`
+    cssPayloadPlaceholders.set(token, escapeJsonStringForJs(cssText))
+    return JSON.stringify(token)
+  }
+
+  const registerVirtualTarget = (prefix, absPath) => {
+    const styleId = deterministicStyleId(pkgName, pkgDir, absPath)
+    let virtualId = `${prefix}${styleId}${CSS_VIRTUAL_SUFFIX}`
+    const existing = virtualCssTargets.get(virtualId)
+    if (existing && existing.absPath !== absPath) {
+      const disambiguator = createHash('sha256').update(absPath).digest('hex').slice(0, 8)
+      virtualId = `${prefix}${styleId}#${disambiguator}${CSS_VIRTUAL_SUFFIX}`
+    }
+    virtualCssTargets.set(virtualId, { absPath, styleId })
+    return virtualId
+  }
+
   return {
     name: 'apsis-client-css',
     resolveId: {
@@ -269,23 +344,23 @@ function createApsisCssPlugin(pkgName, pkgDir) {
         }
         if (source.endsWith('.css?inline')) {
           const abs = resolveCssPath(pkgDir, source.slice(0, -'?inline'.length), importer)
-          return `${CSS_INLINE_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+          return registerVirtualTarget(CSS_INLINE_PREFIX, abs)
         }
         if (source.endsWith('.css?prepend')) {
           const abs = resolveCssPath(pkgDir, source.slice(0, -'?prepend'.length), importer)
-          return `${CSS_PREPEND_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+          return registerVirtualTarget(CSS_PREPEND_PREFIX, abs)
         }
         if (source.endsWith('.css?tail')) {
           const abs = resolveCssPath(pkgDir, source.slice(0, -'?tail'.length), importer)
-          return `${CSS_TAIL_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+          return registerVirtualTarget(CSS_TAIL_PREFIX, abs)
         }
         if (source.endsWith('.module.css')) {
           const abs = resolveCssPath(pkgDir, source, importer)
-          return `${CSS_MODULE_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+          return registerVirtualTarget(CSS_MODULE_PREFIX, abs)
         }
         if (source.endsWith('.css')) {
           const abs = resolveCssPath(pkgDir, source, importer)
-          return `${CSS_GLOBAL_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+          return registerVirtualTarget(CSS_GLOBAL_PREFIX, abs)
         }
         return null
       },
@@ -296,23 +371,23 @@ function createApsisCssPlugin(pkgName, pkgDir) {
       }
 
       if (id.startsWith(CSS_INLINE_PREFIX)) {
-        const fileId = id.slice(CSS_INLINE_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
-        const styleId = deterministicStyleId(pkgName, pkgDir, fileId)
-        const source = readFileSync(fileId)
+        const target = virtualCssTargets.get(id)
+        if (!target) return null
+        const source = readFileSync(target.absPath)
         const { code } = transformCss({
-          filename: styleId,
+          filename: target.styleId,
           code: source,
           minify: true,
         })
-        return `export default ${JSON.stringify(code.toString())};`
+        return `export default ${stashCssLiteral(code.toString())};`
       }
 
       if (id.startsWith(CSS_MODULE_PREFIX)) {
-        const fileId = id.slice(CSS_MODULE_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
-        const styleId = deterministicStyleId(pkgName, pkgDir, fileId)
-        const source = readFileSync(fileId)
+        const target = virtualCssTargets.get(id)
+        if (!target) return null
+        const source = readFileSync(target.absPath)
         const { code, exports: cssExports } = transformCss({
-          filename: styleId,
+          filename: target.styleId,
           code: source,
           cssModules: { pattern: '[hash]_[local]' },
           minify: true,
@@ -324,8 +399,8 @@ function createApsisCssPlugin(pkgName, pkgDir) {
         }
         return {
           code:
-            `import { registerStyle } from ${JSON.stringify(VIRTUAL_STYLES_SPECIFIER)};\n` +
-            `registerStyle(${JSON.stringify(styleId)}, ${JSON.stringify(code.toString())}, { prepend: false });\n` +
+            `import { apsisStylesRegistry } from ${JSON.stringify(VIRTUAL_STYLES_SPECIFIER)};\n` +
+            `apsisStylesRegistry.registerStyle(${JSON.stringify(target.styleId)}, ${stashCssLiteral(code.toString())}, { prepend: false });\n` +
             `export default ${JSON.stringify(classMap)};\n`,
           moduleSideEffects: 'no-treeshake',
         }
@@ -338,19 +413,18 @@ function createApsisCssPlugin(pkgName, pkgDir) {
       ) {
         const prepend = id.startsWith(CSS_PREPEND_PREFIX)
         const tail = id.startsWith(CSS_TAIL_PREFIX)
-        const prefix = prepend ? CSS_PREPEND_PREFIX : tail ? CSS_TAIL_PREFIX : CSS_GLOBAL_PREFIX
-        const fileId = id.slice(prefix.length, -CSS_VIRTUAL_SUFFIX.length)
-        const styleId = deterministicStyleId(pkgName, pkgDir, fileId)
-        const source = readFileSync(fileId)
+        const target = virtualCssTargets.get(id)
+        if (!target) return null
+        const source = readFileSync(target.absPath)
         const { code } = transformCss({
-          filename: styleId,
+          filename: target.styleId,
           code: source,
           minify: true,
         })
         return {
           code:
-            `import { registerStyle } from ${JSON.stringify(VIRTUAL_STYLES_SPECIFIER)};\n` +
-            `registerStyle(${JSON.stringify(styleId)}, ${JSON.stringify(code.toString())}, { prepend: ${String(prepend)}, tail: ${String(tail)} });\n` +
+            `import { apsisStylesRegistry } from ${JSON.stringify(VIRTUAL_STYLES_SPECIFIER)};\n` +
+            `apsisStylesRegistry.registerStyle(${JSON.stringify(target.styleId)}, ${stashCssLiteral(code.toString())}, { prepend: ${String(prepend)}, tail: ${String(tail)} });\n` +
             `export {};\n`,
           moduleSideEffects: 'no-treeshake',
         }
@@ -389,6 +463,8 @@ export async function buildClientBundle(options = {}) {
   const externals = [...new Set([...PLATFORM_MODULES, ...platformClientSubpaths, ...extraExternals])]
 
   const tempOutDir = mkdtempSync(join(tmpdir(), 'apsis-client-staging-'))
+  const esbuild = loadOptionalEsbuild()
+  const cssPayloadPlaceholders = new Map()
 
   try {
     await build({
@@ -398,13 +474,16 @@ export async function buildClientBundle(options = {}) {
       format: ['cjs'],
       platform: 'browser',
       target: 'es2022',
+      // Prefer esbuild minification below so standard double-quoted JS string literals are
+      // preserved for downstream bundle-inspection guards; fall back to Rolldown minify if absent.
+      minify: !esbuild,
       dts: false,
       sourcemap: false,
       clean: true,
       define: {
         'process.env.NODE_ENV': JSON.stringify('production'),
       },
-      plugins: [createApsisCssPlugin(manifest.name, pkgDir)],
+      plugins: [createApsisCssPlugin(manifest.name, pkgDir, cssPayloadPlaceholders)],
       outputOptions: {
         exports: 'named',
       },
@@ -422,7 +501,25 @@ export async function buildClientBundle(options = {}) {
       throw new Error(`[normalize-client-banner] tsdown did not emit expected CJS bundle in ${tempOutDir}`)
     }
 
-    const rawBody = readFileSync(stagedFile, 'utf8')
+    let rawBody = readFileSync(stagedFile, 'utf8')
+    if (esbuild) {
+      const minified = await esbuild.transform(rawBody, {
+        loader: 'js',
+        target: 'es2022',
+        minifyWhitespace: true,
+        minifyIdentifiers: true,
+        minifySyntax: false,
+        charset: 'utf8',
+        legalComments: 'none',
+      })
+      rawBody = minified.code.trimEnd()
+    }
+    for (const [token, jsonLiteral] of cssPayloadPlaceholders.entries()) {
+      rawBody = rawBody
+        .replaceAll(`"${token}"`, jsonLiteral)
+        .replaceAll(`'${token}'`, jsonLiteral)
+        .replaceAll(`\`${token}\``, jsonLiteral)
+    }
     const wrapped =
       `window.__ModuleLoader__.load({\n` +
       `  id: ${JSON.stringify(manifest.name)},\n` +
@@ -436,12 +533,13 @@ export async function buildClientBundle(options = {}) {
 
     const finalOutPath = resolve(pkgDir, outRel)
     mkdirSync(dirname(finalOutPath), { recursive: true })
-    writeFileSync(finalOutPath, wrapped, 'utf8')
+    const encoded = Buffer.from(wrapped, 'utf8')
+    writeFileSync(finalOutPath, encoded)
     return {
       packageName: manifest.name,
       outPath: finalOutPath,
       outRel,
-      bytes: wrapped.length,
+      bytes: encoded.byteLength,
     }
   } finally {
     rmSync(tempOutDir, { recursive: true, force: true })

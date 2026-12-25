@@ -1,4 +1,6 @@
+import { existsSync, rmSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { basename, dirname, resolve } from 'node:path'
 import {
   ApsisHttpError,
   DEFAULT_APSIS_ACTION_BODY_BYTES,
@@ -42,6 +44,7 @@ import {
   extractPresetFromEvents,
   normalizeBtwSessionId,
   resolveLocalBranchStartSeq,
+  resolveStableHostContext,
   safeAppendPluginRecord,
   strictestMemoryMode,
   type LiveStreamOverlay,
@@ -49,6 +52,7 @@ import {
 } from './fork.js'
 import { BtwIndexStore } from './store.js'
 import {
+  APSIS_SESSION_DELETED_EVENT,
   BTW_ACTIONS_PATH,
   BTW_CONTEXT_SOURCE_KIND,
   BTW_MESSAGES_PATH,
@@ -57,6 +61,7 @@ import {
   BTW_SNAPSHOT_PATH,
   BtwError,
   type ApsisBtwService,
+  type ApsisSessionDeletedDetail,
   type BtwBranchActionResult,
   type BtwBranchView,
   type BtwClientActionRequest,
@@ -110,13 +115,39 @@ function getService<T>(ctx: Context, key: string): T | undefined {
   return (ctx as unknown as { get?(name: string): T | undefined }).get?.(key)
 }
 
-function isUnsafeInternalJsError(err: unknown): boolean {
-  return (
-    err instanceof TypeError ||
-    err instanceof ReferenceError ||
-    err instanceof RangeError ||
-    err instanceof SyntaxError
-  )
+function encodeDshSessionSegment(raw: string): string {
+  if (raw.length === 0) return ''
+  if (raw === '.') return '~002E'
+  if (raw === '..') return '~002E~002E'
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      out += ch
+    } else {
+      out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
+    }
+  }
+  return out
+}
+
+function matchesDedicatedSessionDirName(parentDirName: string, rawSid: string): boolean {
+  if (!parentDirName || !rawSid) return false
+  const encodedSid = encodeDshSessionSegment(rawSid)
+  const candidates = encodedSid && encodedSid !== rawSid ? [rawSid, encodedSid] : [rawSid]
+  for (const candidate of candidates) {
+    if (parentDirName === candidate) return true
+    if (parentDirName === `session-${candidate}` || parentDirName === `s_${candidate}`) return true
+    const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`(?:^|[-_.])${escaped}$`, 'u').test(parentDirName)) return true
+  }
+  return false
+}
+
+function isNotFoundPersistenceError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code
+  return code === 'ENOENT' || /not[-_ ]?found/i.test(String(err))
 }
 
 export class BtwServiceImpl implements ApsisBtwService {
@@ -130,6 +161,7 @@ export class BtwServiceImpl implements ApsisBtwService {
     Array<{ readonly id: string; readonly text: string; readonly timestamp: number }>
   >()
   private readonly pendingCreatesByParent = new Map<string, number>()
+  private readonly sessionLifecycleLocks = new Map<string, Promise<void>>()
   private readonly streamThrottleTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly lastStreamEmitAt = new Map<string, number>()
   private readonly listeners = new Set<(snapshot: BtwSnapshotPayload) => void>()
@@ -227,11 +259,31 @@ export class BtwServiceImpl implements ApsisBtwService {
       }),
     )
 
+    // `api-session/removed` is emitted by DSH `dsh-api-session-controller` on ANY `session/disposed`
+    // (including turning cold or detach prior to a failed disk purge). Only clear live runtime
+    // tracking here; NEVER wipe the persisted branch index until permanent deletion commits!
     this.eventDisposers.push(
       on.call(this.ctx, 'api-session/removed', (removedSid: unknown) => {
         try {
           if (typeof removedSid !== 'string' || !removedSid.trim()) return
           const normId = normalizeBtwSessionId(removedSid)
+          this.clearLiveTracking(normId)
+          if (this.store.has(normId)) {
+            this.bumpStreamRevision(normId, true)
+          }
+        } catch (err) {
+          this.options.onInternalError?.('btw:session-removed', err)
+        }
+      }),
+    )
+
+    // Authoritative permanent deletion committed (`Y03`): prune the branch index ONLY after
+    // durable disk deletion succeeds.
+    this.eventDisposers.push(
+      on.call(this.ctx, APSIS_SESSION_DELETED_EVENT, (deletedSid: unknown) => {
+        try {
+          if (typeof deletedSid !== 'string' || !deletedSid.trim()) return
+          const normId = normalizeBtwSessionId(deletedSid)
           this.clearLiveTracking(normId)
           const removed = this.store.delete(normId, true)
           if (removed) {
@@ -239,7 +291,7 @@ export class BtwServiceImpl implements ApsisBtwService {
             this.emitChange()
           }
         } catch (err) {
-          this.options.onInternalError?.('btw:session-removed', err)
+          this.options.onInternalError?.('btw:session-deleted', err)
         }
       }),
     )
@@ -534,7 +586,33 @@ export class BtwServiceImpl implements ApsisBtwService {
         this.liveStreams.delete(normId)
       }
       if (event.type === 'turn/end') {
-        this.pendingUserPrompts.delete(normId)
+        const pendingList = this.pendingUserPrompts.get(normId)
+        if (pendingList && pendingList.length > 0) {
+          const committedIds = new Set<string>()
+          for (const ev of events) {
+            if (Number(ev.seq) < localCutoff || ev.type !== 'user/message') continue
+            const id = (ev.data as { readonly id?: unknown } | undefined)?.id
+            if (typeof id === 'string' && id) committedIds.add(id)
+          }
+          const liveAgent = this.lookupLiveAgent(String(session.id))
+          const inbox = liveAgent?.inbox
+          const hasInboxField = inbox !== undefined && inbox !== null
+          const queuedInbox = hasInboxField
+            ? [...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])]
+            : []
+          const remaining = pendingList.filter(p => !committedIds.has(p.id))
+          if (remaining.length === 0) {
+            this.pendingUserPrompts.delete(normId)
+          } else if (
+            hasInboxField &&
+            queuedInbox.length === 0 &&
+            liveAgent?.status === 'idle'
+          ) {
+            this.pendingUserPrompts.delete(normId)
+          } else {
+            this.pendingUserPrompts.set(normId, remaining)
+          }
+        }
       }
       this.bumpStreamRevision(normId, immediate)
     }
@@ -781,10 +859,13 @@ export class BtwServiceImpl implements ApsisBtwService {
       }
     }
 
-    const agentsSvc = getService<Context['agents']>(this.ctx, 'agents')
+    const stableCtx = resolveStableHostContext(this.ctx)
+    const agentsSvc = getService<Context['agents']>(stableCtx, 'agents')
     if (agentsSvc && typeof agentsSvc.resume === 'function') {
       const { header, events } = await this.readSessionEvents(record.sessionId)
-      const presets = getService<AgentPresetRegistry>(this.ctx, 'agentPresets')
+      const presets =
+        getService<AgentPresetRegistry>(stableCtx, 'agentPresets') ??
+        getService<AgentPresetRegistry>(this.ctx, 'agentPresets')
       const presetId = extractPresetFromEvents(events, header?.agentPreset)
       const resumeCall = () =>
         agentsSvc.resume({
@@ -977,6 +1058,15 @@ export class BtwServiceImpl implements ApsisBtwService {
     }
     if (!trimmedQuestion) {
       throw new BtwError(400, 'APSIS_BTW_EMPTY_QUESTION', 'question is required.')
+    }
+
+    const parentRecord = this.store.get(trimmedParent)
+    if (parentRecord && !parentRecord.promoted) {
+      throw new BtwError(
+        400,
+        'APSIS_BTW_INVALID_PARENT',
+        'Cannot start a /btw side question from an unpromoted /btw branch. Promote it first.',
+      )
     }
 
     const parentKey = normalizeBtwSessionId(trimmedParent)
@@ -1179,103 +1269,153 @@ export class BtwServiceImpl implements ApsisBtwService {
     }
   }
 
+  private async withSessionLifecycleLock<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = normalizeBtwSessionId(sessionId)
+    const prev = this.sessionLifecycleLocks.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const nextGate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const tail = prev.then(
+      () => nextGate,
+      () => nextGate,
+    )
+    this.sessionLifecycleLocks.set(key, tail)
+    await prev.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (this.sessionLifecycleLocks.get(key) === tail) {
+        this.sessionLifecycleLocks.delete(key)
+      }
+    }
+  }
+
   async promoteBranch(sessionId: string): Promise<BtwBranchActionResult> {
     const trimmedSid = sessionId.trim()
     if (!trimmedSid) {
       throw new BtwError(400, 'APSIS_BTW_INVALID_SESSION', 'sessionId is required.')
     }
-    const record = this.store.get(trimmedSid)
-    if (!record) {
-      throw new BtwError(404, 'APSIS_BTW_NOT_FOUND', `/btw branch "${trimmedSid}" not found.`)
-    }
+    return this.withSessionLifecycleLock(trimmedSid, async () => {
+      const record = this.store.get(trimmedSid)
+      if (!record) {
+        throw new BtwError(404, 'APSIS_BTW_NOT_FOUND', `/btw branch "${trimmedSid}" not found.`)
+      }
 
-    if (record.promoted) {
+      if (record.promoted) {
+        return {
+          ok: true,
+          branch: this.toBranchView(record),
+          snapshot: this.getSnapshot(),
+        }
+      }
+
+      const promotedAt = Date.now()
+      let session = this.lookupLiveSession(record.sessionId)
+      if (!session) {
+        try {
+          const agent = await this.resolveOrResumeBranchAgent(record)
+          session = agent.session
+        } catch {
+          session = undefined
+        }
+      }
+
+      if (session) {
+        const promotedRecord: BtwPromotedRecord = {
+          parentSessionId: record.parentSessionId,
+          promotedAt,
+          memoryMode: record.memoryMode,
+        }
+        safeAppendPluginRecord(session, BTW_PROMOTED_RECORD_TYPE, promotedRecord)
+
+        // Flush durable promoted marker best-effort so cold restarts immediately recognize detachment
+        const parallel = (
+          this.ctx as unknown as {
+            parallel?: (event: string, ...args: unknown[]) => Promise<unknown>
+          }
+        ).parallel
+        if (typeof parallel === 'function') {
+          try {
+            await parallel.call(this.ctx, 'session/flush', session)
+          } catch {
+            // Ignore flush errors in minimal host setups
+          }
+        }
+
+        // Best-effort friendly formal session title
+        const titleSvc = getService<SessionTitleLike>(this.ctx, 'sessionTitle')
+        if (titleSvc?.rename && record.title) {
+          try {
+            await titleSvc.rename(session, record.title)
+          } catch {
+            // Ignore title errors
+          }
+        }
+      }
+
+      // Notify memory service so promoted session is detached from parent cascade delete
+      // while strictly preserving its locked `readonly` / `incognito` memory mode!
+      const memorySvc = getService<LooseMemoryServiceForBtw>(this.ctx, 'apsisMemory')
+      try {
+        memorySvc?.markBtwSessionPromoted?.(session ?? record.sessionId)
+      } catch {
+        // Ignore if memory plugin is unmounted
+      }
+
+      // Attach to parent workspace if needed so the promoted session shows in the right workspace
+      await this.attachPromotedSessionToParentWorkspace(
+        record.sessionId,
+        record.parentSessionId,
+        session?.header?.cwd,
+      )
+
+      const normId = normalizeBtwSessionId(record.sessionId)
+
+      // Transfer session teardown ownership away from `@apsis-ai/btw`'s ephemeral plugin disposer
+      // so hot-unloading `btw` neither disposes the formal AgentLoop nor strips `apsisMemory`'s
+      // ability to later delete the promoted formal session (`Y01`).
+      const promotedHandle = this.ownedHandles.get(normId)
+      const btwUnreg = this.disposerUnregisters.get(normId)
+      if (btwUnreg) {
+        this.disposerUnregisters.delete(normId)
+        try {
+          btwUnreg()
+        } catch {
+          // Ignore
+        }
+        if (promotedHandle && memorySvc?.registerSessionDisposer) {
+          try {
+            memorySvc.registerSessionDisposer(record.sessionId, () => promotedHandle.dispose())
+          } catch {
+            // Ignore if memory plugin is unavailable
+          }
+        }
+      }
+
+      const updated =
+        this.store.update(normId, {
+          promoted: true,
+          promotedAt,
+          updatedAt: promotedAt,
+        }) ?? {
+          ...record,
+          promoted: true,
+          promotedAt,
+          updatedAt: promotedAt,
+        }
+
+      this.emitChange()
       return {
         ok: true,
-        branch: this.toBranchView(record),
+        branch: this.toBranchView(updated),
         snapshot: this.getSnapshot(),
       }
-    }
-
-    const promotedAt = Date.now()
-    let session = this.lookupLiveSession(record.sessionId)
-    if (!session) {
-      try {
-        const agent = await this.resolveOrResumeBranchAgent(record)
-        session = agent.session
-      } catch {
-        session = undefined
-      }
-    }
-
-    if (session) {
-      const promotedRecord: BtwPromotedRecord = {
-        parentSessionId: record.parentSessionId,
-        promotedAt,
-        memoryMode: record.memoryMode,
-      }
-      safeAppendPluginRecord(session, BTW_PROMOTED_RECORD_TYPE, promotedRecord)
-
-      // Flush durable promoted marker best-effort so cold restarts immediately recognize detachment
-      const parallel = (
-        this.ctx as unknown as {
-          parallel?: (event: string, ...args: unknown[]) => Promise<unknown>
-        }
-      ).parallel
-      if (typeof parallel === 'function') {
-        try {
-          await parallel.call(this.ctx, 'session/flush', session)
-        } catch {
-          // Ignore flush errors in minimal host setups
-        }
-      }
-
-      // Best-effort friendly formal session title
-      const titleSvc = getService<SessionTitleLike>(this.ctx, 'sessionTitle')
-      if (titleSvc?.rename && record.title) {
-        try {
-          await titleSvc.rename(session, record.title)
-        } catch {
-          // Ignore title errors
-        }
-      }
-    }
-
-    // Notify memory service so promoted session is detached from parent cascade delete
-    // while strictly preserving its locked `readonly` / `incognito` memory mode!
-    const memorySvc = getService<LooseMemoryServiceForBtw>(this.ctx, 'apsisMemory')
-    try {
-      memorySvc?.markBtwSessionPromoted?.(session ?? record.sessionId)
-    } catch {
-      // Ignore if memory plugin is unmounted
-    }
-
-    // Attach to parent workspace if needed so the promoted session shows in the right workspace
-    await this.attachPromotedSessionToParentWorkspace(
-      record.sessionId,
-      record.parentSessionId,
-      session?.header?.cwd,
-    )
-
-    const normId = normalizeBtwSessionId(record.sessionId)
-    const updated =
-      this.store.update(normId, {
-        promoted: true,
-        promotedAt,
-        updatedAt: promotedAt,
-      }) ?? {
-        ...record,
-        promoted: true,
-        promotedAt,
-        updatedAt: promotedAt,
-      }
-
-    this.emitChange()
-    return {
-      ok: true,
-      branch: this.toBranchView(updated),
-      snapshot: this.getSnapshot(),
-    }
+    })
   }
 
   async deleteBranch(sessionId: string): Promise<BtwSnapshotActionResult> {
@@ -1283,66 +1423,303 @@ export class BtwServiceImpl implements ApsisBtwService {
     if (!trimmedSid) {
       throw new BtwError(400, 'APSIS_BTW_INVALID_SESSION', 'sessionId is required.')
     }
-    const record = this.store.get(trimmedSid)
-    if (!record) {
-      throw new BtwError(404, 'APSIS_BTW_NOT_FOUND', `/btw branch "${trimmedSid}" not found.`)
-    }
 
-    const normId = normalizeBtwSessionId(record.sessionId)
-    const liveAgent = this.lookupLiveAgent(record.sessionId)
-    if (liveAgent && liveAgent.status === 'running') {
-      try {
-        liveAgent.cancel({ kind: 'user' })
-        await Promise.race([
-          liveAgent.whenIdle?.() ?? Promise.resolve(),
-          new Promise<void>(resolve => setTimeout(resolve, 2_000)),
-        ])
-      } catch {
-        // Proceed with forced teardown
+    return this.withSessionLifecycleLock(trimmedSid, async () => {
+      const record = this.store.get(trimmedSid)
+      if (!record) {
+        throw new BtwError(404, 'APSIS_BTW_NOT_FOUND', `/btw branch "${trimmedSid}" not found.`)
       }
-    }
 
-    const memorySvc = getService<LooseMemoryServiceForBtw>(this.ctx, 'apsisMemory')
-    if (memorySvc?.deleteSessionCascade) {
-      // Authoritative delete FIRST: if disk/cascade deletion fails, preserve the index entry
-      // and propagate the error instead of silently dropping an undeleted branch!
-      await memorySvc.deleteSessionCascade(record.sessionId, { forbidLive: false })
-    } else {
-      await this.disposeOwnedHandle(record.sessionId)
-      const sessionsSvc = getService<{ detach?(id: SessionId): boolean }>(this.ctx, 'sessions')
-      try {
-        sessionsSvc?.detach?.(record.sessionId as SessionId)
-      } catch {
-        // Ignore
+      const normId = normalizeBtwSessionId(record.sessionId)
+
+      // Guard #11 (`Y01`/`Y02`): Immediately reject deleting any already-promoted formal session
+      // under the shared promote/delete lock (checking in-memory store, persisted index, AND
+      // live/observed session event log) BEFORE cancelling, detaching, deleting, or emitting events!
+      if (record.promoted) {
+        throw new BtwError(
+          409,
+          'APSIS_BTW_ALREADY_PROMOTED',
+          `Session "${record.sessionId}" has already been promoted to a formal session and cannot be deleted via /btw.`,
+        )
       }
-      const registry = getService<WorkspaceRegistryLike>(this.ctx, 'workspaceRegistry')
-      if (registry?.list) {
-        for (const ws of registry.list()) {
-          await ws.detachSession?.(record.sessionId as SessionId)
+      const persistedPromoted = this.store.readPersistedPromotedFlag(record.sessionId)
+      const { events: latestEvents, inheritedEventCount: latestInherited } =
+        await this.readSessionEvents(record.sessionId)
+      const parsedLatest = extractBtwRecordsFromEvents(
+        latestEvents,
+        Math.max(record.inheritedEventCount, latestInherited ?? 0),
+      )
+      if (persistedPromoted || parsedLatest.promoted) {
+        const promotedAt = parsedLatest.promotedAt ?? Date.now()
+        this.store.update(
+          normId,
+          {
+            promoted: true,
+            promotedAt,
+            updatedAt: Math.max(record.updatedAt, promotedAt),
+          },
+          true,
+        )
+        this.emitChange()
+        throw new BtwError(
+          409,
+          'APSIS_BTW_ALREADY_PROMOTED',
+          `Session "${record.sessionId}" has already been promoted to a formal session and cannot be deleted via /btw.`,
+        )
+      }
+
+      const rawSid = record.sessionId
+      const sidCandidates = normId && normId !== rawSid ? [rawSid, normId] : [rawSid]
+      const persistenceSvc = getService<{
+        delete?(id: SessionId): Promise<void>
+        stat?(id: SessionId): Promise<{ location?: { kind: string; path: string } } | undefined>
+        flush?(): Promise<void>
+      }>(this.ctx, 'sessionPersistence')
+      const statStored = async (): Promise<{
+        readonly matchedId: string
+        readonly snap: { location?: { kind: string; path: string } }
+      } | null> => {
+        if (typeof persistenceSvc?.stat !== 'function') return null
+        for (const cand of sidCandidates) {
+          try {
+            const snap = await persistenceSvc.stat(cand as SessionId)
+            if (snap) return { matchedId: cand, snap }
+          } catch (err) {
+            if (!isNotFoundPersistenceError(err)) throw err
+          }
+        }
+        return null
+      }
+
+      const memorySvc = getService<LooseMemoryServiceForBtw>(this.ctx, 'apsisMemory')
+
+      // Unified authoritative persistence pre-check BEFORE cancelling a running agent, detaching,
+      // or mutating memory (`Y02`/`Y03`): fail closed on SQLite or any backend lacking both
+      // `delete()` and a valid materialized `location.path`!
+      if (!memorySvc?.deleteSessionCascade) {
+        const canDeleteAuthoritatively =
+          Boolean(persistenceSvc) &&
+          (typeof persistenceSvc?.delete === 'function' || typeof persistenceSvc?.stat === 'function')
+        if (!canDeleteAuthoritatively || !persistenceSvc) {
+          throw new BtwError(
+            503,
+            'APSIS_BTW_DELETE_UNAVAILABLE',
+            'Authoritative session persistence is unavailable to permanently delete this /btw branch.',
+          )
         }
       }
-      const emit = (
-        this.ctx as unknown as { emit?: (event: string, ...args: unknown[]) => void }
-      ).emit
-      if (typeof emit === 'function') {
+      if (persistenceSvc && typeof persistenceSvc.delete !== 'function') {
+        if (typeof persistenceSvc.stat !== 'function') {
+          throw new BtwError(
+            503,
+            'APSIS_BTW_DELETE_UNAVAILABLE',
+            'Session persistence backend does not support permanent deletion for this /btw branch.',
+          )
+        }
+        if (typeof persistenceSvc.flush === 'function') {
+          try {
+            await persistenceSvc.flush()
+          } catch {
+            // Best-effort pre-flush to materialize pending file path before stat
+          }
+        }
+        const preStored = await statStored()
+        const prePath =
+          typeof preStored?.snap.location?.path === 'string'
+            ? preStored.snap.location.path.trim()
+            : ''
+        if (preStored && (!prePath || !existsSync(prePath))) {
+          throw new BtwError(
+            503,
+            'APSIS_BTW_DELETE_UNAVAILABLE',
+            'Session persistence backend does not support permanent deletion for this /btw branch.',
+          )
+        }
+      }
+
+      const liveAgent = this.lookupLiveAgent(record.sessionId)
+      if (liveAgent && liveAgent.status === 'running') {
         try {
-          emit.call(this.ctx, 'api-session/removed', record.sessionId as SessionId)
+          liveAgent.cancel({ kind: 'user' })
+          await Promise.race([
+            liveAgent.whenIdle?.() ?? Promise.resolve(),
+            new Promise<void>(resolve => setTimeout(resolve, 2_000)),
+          ])
+        } catch {
+          // Proceed with forced teardown
+        }
+      }
+
+      if (memorySvc?.deleteSessionCascade) {
+        // Authoritative delete FIRST: if disk/cascade deletion fails, preserve the index entry
+        // and propagate the error instead of silently dropping an undeleted branch!
+        await memorySvc.deleteSessionCascade(record.sessionId, { forbidLive: false })
+      } else {
+        if (!persistenceSvc) {
+          throw new BtwError(
+            503,
+            'APSIS_BTW_DELETE_UNAVAILABLE',
+            'Authoritative session persistence is unavailable to permanently delete this /btw branch.',
+          )
+        }
+
+        await this.disposeOwnedHandle(rawSid)
+        const residualAgent = this.lookupLiveAgent(rawSid) as
+          | (Agent & { dispose?(): Promise<void> | void })
+          | undefined
+        if (residualAgent && typeof residualAgent.dispose === 'function') {
+          await residualAgent.dispose()
+        }
+        const sessionsSvc = getService<{ detach?(id: SessionId): boolean }>(this.ctx, 'sessions')
+        try {
+          sessionsSvc?.detach?.(rawSid as SessionId)
         } catch {
           // Ignore
         }
+
+        if (typeof persistenceSvc.flush === 'function') {
+          try {
+            await persistenceSvc.flush()
+          } catch {
+            // Best-effort flush to release file descriptors before deleting
+          }
+        }
+
+        if (typeof persistenceSvc.delete === 'function') {
+          try {
+            await persistenceSvc.delete(rawSid as SessionId)
+          } catch (err) {
+            if (!isNotFoundPersistenceError(err)) {
+              throw err
+            }
+          }
+          const postStored = await statStored()
+          if (postStored) {
+            throw new BtwError(
+              500,
+              'APSIS_BTW_DELETE_FAILED',
+              `Persisted session "${rawSid}" remained after deletion attempt.`,
+            )
+          }
+        } else {
+          const stored = await statStored()
+          if (stored) {
+            const locPath =
+              typeof stored.snap.location?.path === 'string'
+                ? stored.snap.location.path.trim()
+                : ''
+            if (!locPath || !existsSync(locPath)) {
+              throw new BtwError(
+                503,
+                'APSIS_BTW_DELETE_UNAVAILABLE',
+                'Session persistence backend does not support permanent deletion for this /btw branch.',
+              )
+            }
+            const absLoc = resolve(locPath)
+            const parentDir = dirname(absLoc)
+            const parentName = basename(parentDir)
+            const targetToRemove = matchesDedicatedSessionDirName(parentName, stored.matchedId)
+              ? parentDir
+              : absLoc
+            try {
+              rmSync(targetToRemove, {
+                recursive: targetToRemove === parentDir,
+                force: false,
+                maxRetries: 3,
+                retryDelay: 60,
+              })
+            } catch (err) {
+              if (!isNotFoundPersistenceError(err)) {
+                throw err
+              }
+            }
+            const postStored = await statStored()
+            if (postStored) {
+              throw new BtwError(
+                500,
+                'APSIS_BTW_DELETE_FAILED',
+                `Persisted session "${rawSid}" remained after deletion attempt.`,
+              )
+            }
+          }
+        }
+
+        // Trigger best-effort sessionQuery FTS reconciliation so cold search drops the deleted row
+        const sessionQuerySvc = getService<{
+          searchSessions?(req: { query: string; limit: number }): Promise<unknown>
+        }>(this.ctx, 'sessionQuery')
+        if (typeof sessionQuerySvc?.searchSessions === 'function') {
+          try {
+            await sessionQuerySvc.searchSessions({
+              query: 'apsis_btw_delete_reconcile_probe',
+              limit: 1,
+            })
+          } catch {
+            // Ignore search disabled or empty corpus errors
+          }
+        }
+
+        const registry = getService<
+          WorkspaceRegistryLike & {
+            unarchiveSession?(id: SessionId): Promise<void>
+            unpinSession?(id: SessionId): Promise<void>
+          }
+        >(this.ctx, 'workspaceRegistry')
+        if (registry) {
+          try {
+            await registry.unarchiveSession?.(rawSid as SessionId)
+          } catch {
+            // Ignore
+          }
+          try {
+            await registry.unpinSession?.(rawSid as SessionId)
+          } catch {
+            // Ignore
+          }
+          if (registry.list) {
+            for (const ws of registry.list()) {
+              try {
+                await ws.detachSession?.(rawSid as SessionId)
+              } catch {
+                // Ignore
+              }
+            }
+          }
+        }
+
+        const emit = (
+          this.ctx as unknown as { emit?: (event: string, ...args: unknown[]) => void }
+        ).emit
+        if (typeof emit === 'function') {
+          const detail: ApsisSessionDeletedDetail = {
+            primarySessionId: rawSid,
+            cascadedSessionIds: [rawSid],
+            source: 'btw-delete',
+          }
+          try {
+            emit.call(this.ctx, APSIS_SESSION_DELETED_EVENT, rawSid as SessionId, detail)
+          } catch {
+            // Ignore
+          }
+          try {
+            emit.call(this.ctx, 'api-session/removed', rawSid as SessionId)
+          } catch {
+            // Ignore
+          }
+        }
       }
-    }
 
-    // Commit index removal ONLY after authoritative delete succeeds
-    this.clearLiveTracking(normId)
-    this.store.delete(normId, true)
-    this.streamRevisions.delete(normId)
-    this.emitChange()
+      // Commit index removal ONLY after authoritative delete succeeds
+      this.clearLiveTracking(normId)
+      this.store.delete(normId, true)
+      this.streamRevisions.delete(normId)
+      this.emitChange()
 
-    return {
-      ok: true,
-      snapshot: this.getSnapshot(),
-    }
+      return {
+        ok: true,
+        snapshot: this.getSnapshot(),
+      }
+    })
   }
 
   async getMessages(sessionId: string): Promise<BtwMessagesResult> {
@@ -1527,18 +1904,34 @@ function sendBtwRouteError(
     return
   }
   if (err instanceof BtwError) {
-    sendApsisJson(res, err.statusCode, { ok: false, code: err.code, error: err.message })
+    const safeMsg = err.statusCode === 500 ? 'Internal server error' : err.message
+    if (err.statusCode >= 500) {
+      onInternalError?.('btw:http', err)
+    }
+    sendApsisJson(res, err.statusCode, { ok: false, code: err.code, error: safeMsg })
+    return
+  }
+  const maybeDomain = err as { readonly statusCode?: unknown; readonly code?: unknown; readonly message?: unknown } | null
+  if (
+    err instanceof Error &&
+    typeof maybeDomain?.statusCode === 'number' &&
+    ((maybeDomain.statusCode >= 400 && maybeDomain.statusCode < 500) ||
+      maybeDomain.statusCode === 503) &&
+    typeof maybeDomain.code === 'string' &&
+    maybeDomain.code.startsWith('APSIS_')
+  ) {
+    sendApsisJson(res, maybeDomain.statusCode, {
+      ok: false,
+      code: maybeDomain.code,
+      error: err.message,
+    })
     return
   }
   onInternalError?.('btw:http', err)
-  const safeMsg =
-    !isUnsafeInternalJsError(err) && err instanceof Error && (err as { code?: unknown }).code
-      ? err.message
-      : 'Internal server error'
   sendApsisJson(res, 500, {
     ok: false,
     code: 'APSIS_INTERNAL_ERROR',
-    error: safeMsg,
+    error: 'Internal server error',
   })
 }
 

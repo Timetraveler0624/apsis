@@ -11,6 +11,8 @@ export interface HostConnectionHandleLike {
 }
 
 const NOOP_UNSUB = () => {}
+const NOOP_SUBSCRIBE = (): (() => void) => NOOP_UNSUB
+const GET_UNDEFINED_SNAPSHOT = (): HostConnectionStateLike => undefined
 
 export interface ApsisConnectionBannerProps {
   readonly connection?: HostConnectionHandleLike | null
@@ -35,9 +37,9 @@ export const ApsisConnectionBanner = memo(function ApsisConnectionBanner({
   const t = providedT ?? fallbackT
 
   const liveState = useSyncExternalStore<HostConnectionStateLike>(
-    connection?.state?.subscribe ?? (() => NOOP_UNSUB),
-    connection?.state?.getSnapshot ?? (() => undefined),
-    () => undefined,
+    connection?.state?.subscribe ?? NOOP_SUBSCRIBE,
+    connection?.state?.getSnapshot ?? GET_UNDEFINED_SNAPSHOT,
+    GET_UNDEFINED_SNAPSHOT,
   )
 
   const state = stateOverride !== undefined ? stateOverride : liveState

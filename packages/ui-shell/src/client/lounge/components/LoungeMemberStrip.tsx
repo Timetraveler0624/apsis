@@ -1,6 +1,7 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
 import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
+import { isSafeLocalAvatarSrc } from '../../shared/avatar-utils.js'
 import type { LoungeMember } from '../types.js'
 import { cx, getLoungeAvatarInitial, sanitizeSpeakerAccent } from './LoungeShared.js'
 import css from './LoungeMemberStrip.module.css'
@@ -14,14 +15,7 @@ export interface LoungeMemberStripProps {
 }
 
 function isImageAvatarUrl(avatar: string | undefined): boolean {
-  if (!avatar) return false
-  const trimmed = avatar.trim()
-  return (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('data:image/') ||
-    trimmed.startsWith('/')
-  )
+  return isSafeLocalAvatarSrc(avatar)
 }
 
 /**

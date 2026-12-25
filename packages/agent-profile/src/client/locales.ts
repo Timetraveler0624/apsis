@@ -28,7 +28,7 @@ export type AgentProfileLocaleKey =
 
 export const zh: Record<AgentProfileLocaleKey, string> = {
   title: '伙伴档案',
-  subtitle: '管理不可变身份角色档案、外部 Markdown 人设关联、对话/任务/创造开窗预设与自定义快照备份。',
+  subtitle: '管理不可变身份角色档案、外部 Markdown 人设关联与对话/任务/创造开窗预设。',
   autoApplyLabel: '新开空白对话自动绑定当前活跃角色与专属主模型',
   rosterTitle: '已登记角色档案',
   activeTag: '当前默认',
@@ -57,7 +57,7 @@ export const zh: Record<AgentProfileLocaleKey, string> = {
 export const en: Record<AgentProfileLocaleKey, string> = {
   title: 'Partner Profiles',
   subtitle:
-    'Manage immutable agent identities, linked external Markdown personas, Chat/Task/Creator session presets, and custom bundle backups.',
+    'Manage immutable agent identities, linked external Markdown personas, and Chat/Task/Creator session presets.',
   autoApplyLabel: 'Auto-bind newly opened blank sessions to active agent & primary model',
   rosterTitle: 'Registered Agent Profiles',
   activeTag: 'Active Default',

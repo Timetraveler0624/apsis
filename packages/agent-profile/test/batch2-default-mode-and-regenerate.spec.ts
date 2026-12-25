@@ -191,13 +191,13 @@ describe('Phase 4 Batch 2 · Blank new session inherits activeProfile.defaultMod
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         defaultMode: 'chat',
       })
-      ctx.apsisAgentProfile.setActiveAgentId('liora')
+      ctx.apsisAgentProfile.setActiveAgentId('lyra')
 
-      // 1. Blank new session at global default (`apsis-task`) inherits `liora.defaultMode` (`chat` -> `apsis-chat`)!
+      // 1. Blank new session at global default (`apsis-task`) inherits `lyra.defaultMode` (`chat` -> `apsis-chat`)!
       const sDefault = makeBlankSession('sess-blank-default', root, 'apsis-task')
       const aDefault = { id: sDefault.id, session: sDefault, ctx } as unknown as Agent
       liveSessions.set('sess-blank-default', sDefault)
@@ -243,7 +243,7 @@ describe('Phase 4 Batch 2 · Blank new session inherits activeProfile.defaultMod
       await ctx.serial('agent/created', { agent: aStarted, source: 'resume' })
       expect(readLatestPresetFromSession(sStarted)).toBe('apsis-task')
 
-      // 6. `handoffToTaskSession` from `liora`'s chat session stays `apsis-task` even though active agent `liora` has `defaultMode: 'chat'`!
+      // 6. `handoffToTaskSession` from `lyra`'s chat session stays `apsis-task` even though active agent `lyra` has `defaultMode: 'chat'`!
       sDefault.append('turn/start', { turn: 1 })
       sDefault.append(
         'user/message',
@@ -356,11 +356,11 @@ describe('Phase 4 Batch 2 · Blank new session inherits activeProfile.defaultMod
 
     try {
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         defaultMode: 'chat',
       })
-      ctx.apsisAgentProfile.setActiveAgentId('liora')
+      ctx.apsisAgentProfile.setActiveAgentId('lyra')
 
       // 1. Omitted `agentPreset` -> controller puts default `apsis-task` in header, but `agent/created` knows it was omitted and inherits `apsis-chat`!
       const omittedCreated = await (
@@ -505,14 +505,14 @@ describe('Phase 4 Batch 2 · Path-A regenerate_last_turn + list_turn_versions + 
       externalIndexRootDir: join(dshHome, 'cache', 'memory-index'),
       externalModelsCacheDir: join(dshHome, 'cache', 'models'),
       externalTraceLogFile: join(dshHome, 'logs', 'memory-trace.jsonl'),
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
       embedding: { mode: 'disabled' },
       autoDreamOnIdle: false,
     })
     ctx.plugin(ApsisAgentProfile, {
       dshHomeDir: dshHome,
       userHomeDir: userHome,
-      defaultAgentId: 'liora',
+      defaultAgentId: 'lyra',
     })
     await sleep(100)
 
@@ -576,13 +576,13 @@ describe('Phase 4 Batch 2 · Path-A regenerate_last_turn + list_turn_versions + 
 
       // Record a single-source memory item for Turn 1 so we prove Path-A replacement triggers `@apsis-ai/memory` invalidation!
       const remTurn1 = await ctx.apsisMemory.rememberItem({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessionId: sid,
         turnNumber: 1,
         text: 'Turn1-v1 阶段临时记下的玻璃质感草案。',
       })
       expect(remTurn1.saved).toBe(true)
-      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'liora' })).toHaveLength(1)
+      expect(await ctx.apsisMemory.listSessionItems(sid, { agentId: 'lyra' })).toHaveLength(1)
 
       // 2. Regenerate #1 via HTTP action
       const regen1Http = await postAction({ action: 'regenerate_last_turn', sessionId: `s_${sid}` })
@@ -615,7 +615,7 @@ describe('Phase 4 Batch 2 · Path-A regenerate_last_turn + list_turn_versions + 
       })
 
       // H4: Memory item was ALREADY rolled back synchronously inside maintenance BEFORE awaiting agent idle!
-      const activeMemImmediate = await ctx.apsisMemory.listSessionItems(sid, { agentId: 'liora' })
+      const activeMemImmediate = await ctx.apsisMemory.listSessionItems(sid, { agentId: 'lyra' })
       expect(activeMemImmediate).toHaveLength(0)
 
       await agent.whenIdle()
@@ -652,10 +652,10 @@ describe('Phase 4 Batch 2 · Path-A regenerate_last_turn + list_turn_versions + 
       expect(req2Messages.at(-1)?.role).toBe('user')
 
       // `@apsis-ai/memory` automatically invalidated Turn-1 single-source item upon ReplacementSurfaceEvent!
-      const activeMemAfterRegen1 = await ctx.apsisMemory.listSessionItems(sid, { agentId: 'liora' })
+      const activeMemAfterRegen1 = await ctx.apsisMemory.listSessionItems(sid, { agentId: 'lyra' })
       expect(activeMemAfterRegen1).toHaveLength(0)
       const allMemAfterRegen1 = await ctx.apsisMemory.listSessionItems(sid, {
-        agentId: 'liora',
+        agentId: 'lyra',
         includeInvalidated: true,
       })
       expect(allMemAfterRegen1).toHaveLength(1)

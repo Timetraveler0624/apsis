@@ -761,6 +761,12 @@
     box-sizing: border-box;
   }
 
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+    .actionMenu {
+      background: var(--apsis-surface-2);
+    }
+  }
+
   .actionMenu::after {
     content: '';
     position: absolute;
@@ -861,7 +867,6 @@
     .scopeBtn,
     .iconBtn,
     .queryInput,
-    .groupToggle,
     .row,
     .rowQuietMeta,
     .rowTime,

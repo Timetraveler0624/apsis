@@ -67,7 +67,9 @@
     overflow-y: auto;
     padding: var(--apsis-popover-pad);
     border-radius: var(--apsis-radius-popover);
-    background: var(--apsis-surface-2);
+    background: var(--apsis-popover-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     isolation: isolate;
     z-index: var(--apsis-z-popover);
@@ -92,11 +94,9 @@
     transform: translateX(0);
   }
 
-  @supports (backdrop-filter: blur(1px)) {
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
     .directory {
-      background: var(--apsis-popover-fill);
-      -webkit-backdrop-filter: var(--apsis-glass-filter);
-      backdrop-filter: var(--apsis-glass-filter);
+      background: var(--apsis-surface-2);
     }
   }
 

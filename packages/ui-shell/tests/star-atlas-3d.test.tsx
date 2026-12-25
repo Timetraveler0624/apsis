@@ -2053,22 +2053,27 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
     expect(dom!.container.textContent).toContain('还原回原星系')
   })
 
-  it('P1-6: preserves composer draft when connecting, on send failure, and across floating window minimize/restore', async () => {
+  it('P1-6: renders lightweight read-only fallback window while connecting and across minimize/restore', async () => {
     let resolveReady: ((binding: unknown) => void) | null = null
-    const promptSpy = vi
-      .fn()
-      .mockResolvedValueOnce({ ok: false, error: { message: 'Temporary failure' } })
-      .mockResolvedValueOnce({ ok: true })
     const liveBinding = {
       sessionId: 's-draft',
       session: {
         getSnapshot: () => ({ running: false, loadingOlder: false }),
         subscribe: () => () => {},
-        prompt: promptSpy,
-        cancel: vi.fn(),
       },
       eventSource: {
-        getSnapshot: () => ({ entries: [], hasMore: false }),
+        getSnapshot: () => ({
+          entries: [
+            {
+              event: {
+                type: 'assistant/message',
+                seq: 1,
+                data: { message: { content: [{ type: 'text', text: 'Read-only history message' }] } },
+              },
+            },
+          ],
+          hasMore: false,
+        }),
         subscribe: () => () => {},
       },
     }
@@ -2105,51 +2110,17 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
     })
 
     const winEl = dom!.container.querySelector('[data-apsis-atlas-window="s-draft"]')!
-    const inputBefore = winEl.querySelector('[data-atlas-composer-input="true"]')!
-    // While retain.ready is still pending, canSend MUST be false
-    expect(inputBefore.disabled).toBe(true)
+    // Pre-UX-4 legacy composer is removed; fallback window shows clean read-only notice bar
+    expect(winEl.querySelector('[data-atlas-composer-input="true"]')).toBeNull()
+    expect(winEl.querySelector('[data-atlas-readonly-bar="true"]')).not.toBeNull()
 
-    // Resolve binding -> textarea becomes enabled
+    // Resolve binding -> renders read-only history message
     await act(async () => {
       resolveReady?.(liveBinding)
     })
-    expect(winEl.querySelector('[data-atlas-composer-input="true"]')!.disabled).toBe(false)
+    expect(winEl.textContent).toContain('Read-only history message')
 
-    // Type draft into floating composer (notify React 19 _valueTracker cleanly)
-    const setReactInputValue = (el: unknown, val: string) => {
-      const fake = el as {
-        value: string
-        focus(): void
-        _valueTracker?: { setValue(v: string): void }
-        emitPropertyChange(prop: string): void
-        dispatchEvent(e: FakeEvent): boolean
-      }
-      fake.focus()
-      const prev = fake.value
-      const protoSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(fake), 'value')?.set
-      if (protoSetter) protoSetter.call(fake, val)
-      else fake.value = val
-      fake._valueTracker?.setValue(prev)
-      fake.emitPropertyChange('value')
-      fake.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
-      fake.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
-    }
-    await act(async () => {
-      setReactInputValue(winEl.querySelector('[data-atlas-composer-input="true"]'), 'Keep this draft safe')
-    })
-    expect(winEl.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('Keep this draft safe')
-
-    // First send fails (`ok: false`) -> draft MUST be preserved!
-    const sendBtn = winEl.querySelector('[aria-label="发送消息"]')!
-    expect(sendBtn.disabled).toBe(false)
-    await act(async () => {
-      sendBtn.click()
-    })
-    expect(promptSpy).toHaveBeenCalledTimes(1)
-    expect(winEl.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('Keep this draft safe')
-    expect(winEl.textContent).toContain('Temporary failure')
-
-    // Minimize and restore from dock -> draft MUST still be preserved!
+    // Minimize and restore from dock -> window restores cleanly with read-only bar & history
     const minBtn = winEl.querySelector('[data-atlas-win-act="minimize"]')!
     await act(async () => {
       minBtn.click()
@@ -2161,14 +2132,8 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
       dockPill.click()
     })
     const restoredWin = dom!.container.querySelector('[data-apsis-atlas-window="s-draft"]')!
-    expect(restoredWin.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('Keep this draft safe')
-
-    // Second send succeeds (`ok: true`) -> draft clears cleanly
-    await act(async () => {
-      restoredWin.querySelector('[aria-label="发送消息"]')!.click()
-    })
-    expect(promptSpy).toHaveBeenCalledTimes(2)
-    expect(restoredWin.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('')
+    expect(restoredWin.querySelector('[data-atlas-readonly-bar="true"]')).not.toBeNull()
+    expect(restoredWin.textContent).toContain('Read-only history message')
   })
 
   it('P1-7: keeps <main> visible and interactive when entering atlas posture while rightbarMode is fullscreen', async () => {
@@ -2906,7 +2871,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       moons: [],
     }
 
-    let draftValue = 'Hello'
+    const onMaximizeFocus = vi.fn()
     const renderWin = async () => {
       await act(async () => {
         root!.render(
@@ -2915,14 +2880,10 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
             win: { sessionId: 's-rich', x: 80, y: 80, w: 420, h: 460, z: 30, minimized: false },
             session: richSession,
             focused: true,
-            draft: draftValue,
-            onDraftChange: (_sid, v) => {
-              draftValue = v
-            },
             onFocus: vi.fn(),
             onUpdateGeometry: vi.fn(),
             onLocatePlanet: vi.fn(),
-            onMaximizeFocus: vi.fn(),
+            onMaximizeFocus,
             onMinimize: vi.fn(),
             onClose: vi.fn(),
             onSelectMoon: vi.fn(),
@@ -2940,61 +2901,16 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(mdWrap?.querySelector('pre')).not.toBeNull()
     expect(mdWrap?.querySelector('a')).toBeNull()
 
-    // Live model selector renders current model & switches model on click
-    const modelBtn = dom!.container.querySelector('[data-atlas-composer-model="true"]')!
-    expect(modelBtn.textContent).toContain('DeepSeek Chat')
+    // Stripped legacy composer controls are gone; lightweight read-only bar + focus trigger remain
+    expect(dom!.container.querySelector('[data-atlas-composer-input="true"]')).toBeNull()
+    expect(dom!.container.querySelector('[data-atlas-composer-model="true"]')).toBeNull()
+    expect(dom!.container.querySelector('[data-atlas-readonly-bar="true"]')).not.toBeNull()
+    const openFocusBtn = dom!.container.querySelector('[data-atlas-readonly-open-focus="true"]')!
+    expect(openFocusBtn).not.toBeNull()
     await act(async () => {
-      modelBtn.click()
+      openFocusBtn.click()
     })
-    const modelMenu = dom!.container.querySelector('[data-atlas-composer-menu="model"]')!
-    const modelItems = modelMenu.querySelectorAll('button')
-    expect(modelItems.length).toBe(2)
-    await act(async () => {
-      modelItems[1]!.click()
-    })
-    expect(selectModelSpy).toHaveBeenCalledWith({
-      provider: 'deepseek',
-      model: 'deepseek-reasoner',
-    })
-
-    // Live Context Occupancy mini-ring renders 25% and opens breakdown popover
-    const ctxBtn = dom!.container.querySelector('[data-atlas-composer-context="true"]')!
-    expect(ctxBtn.textContent).toContain('25%')
-    await act(async () => {
-      ctxBtn.click()
-    })
-    const ctxPop = dom!.container.querySelector('[data-atlas-composer-menu="context"]')
-    expect(ctxPop?.textContent).toContain('32K')
-    expect(ctxPop?.textContent).toContain('128K')
-
-    // Quick slash menu inserts /compact into draft
-    await act(async () => {
-      dom!.container.querySelector('[data-atlas-composer-quick="true"]')!.click()
-    })
-    const quickMenu = dom!.container.querySelector('[data-atlas-composer-menu="quick"]')!
-    const quickItems = quickMenu.querySelectorAll('button')
-    expect(quickItems.length).toBe(3)
-    await act(async () => {
-      quickItems[1]!.click()
-    })
-    expect(draftValue).toContain('/compact')
-
-    // Shift+Enter & CJK IME composing guards MUST NOT submit
-    const ta = dom!.container.querySelector('[data-atlas-composer-input="true"]')!
-    await act(async () => {
-      ta.dispatchEvent(
-        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }), {
-          shiftKey: true,
-        }),
-      )
-      ta.dispatchEvent(
-        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }), {
-          isComposing: true,
-          keyCode: 229,
-        }),
-      )
-    })
-    expect(promptSpy).not.toHaveBeenCalled()
+    expect(onMaximizeFocus).toHaveBeenCalledTimes(1)
 
     // #4 Performance math invariant: ORBIT_BASES precomputed table is orthonormal across all planes
     expect(ORBIT_BASES.length).toBeGreaterThanOrEqual(4)
@@ -3004,9 +2920,8 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     }
   })
 
-  it('Codex P1-1..P1-4 & P2 regressions: cold-session retain order, /btw & /compact isolation, readBytes value.data, eof truncation, group memoryMode & deferred fly-planet', async () => {
-    // P1-1: Cold session — directoryFor MUST NOT be called before sessions.retain resolves, and throwing retain cleans up memory subscription
-    const memUnsub = vi.fn()
+  it('Codex P1-1..P1-4 & P2 regressions: cold-session retain error handling, readBytes value.data, eof truncation & deferred fly-planet', async () => {
+    // P1-1: Cold session — throwing retain surfaces error cleanly without calling legacy modelDirectories
     const dirForSpy = vi.fn()
     const throwingCtx = {
       get: (name: string) => {
@@ -3018,14 +2933,6 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
           }
         }
         if (name === 'modelDirectories') return { directoryFor: dirForSpy }
-        if (name === 'apsisMemoryClient') {
-          return {
-            store: {
-              getSnapshot: () => ({ defaultSessionMemoryMode: 'write' }),
-              subscribe: () => memUnsub,
-            },
-          }
-        }
         return undefined
       },
     }
@@ -3071,80 +2978,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       )
     })
     expect(dirForSpy).not.toHaveBeenCalled()
-    expect(memUnsub).toHaveBeenCalledTimes(1)
-
-    // P1-3: `/btw` and `/compact` execute via btwClient & remote.commands, NEVER leaking to face.prompt
-    const promptSpy = vi.fn().mockResolvedValue({ ok: true })
-    const btwCreateSpy = vi.fn().mockResolvedValue({ branch: { sessionId: 'btw-1' } })
-    const cmdExecSpy = vi.fn().mockResolvedValue({ ok: true, value: { result: { kind: 'ok' } } })
-    const cmdCtx = {
-      get: (name: string) => {
-        if (name === 'sessions') {
-          return {
-            retain: () => ({
-              sessionId: 's-cmd',
-              binding: {
-                sessionId: 's-cmd',
-                session: {
-                  getSnapshot: () => ({ running: false, loadingOlder: false }),
-                  subscribe: () => () => {},
-                  prompt: promptSpy,
-                },
-                eventSource: {
-                  getSnapshot: () => ({ entries: [], hasMore: false }),
-                  subscribe: () => () => {},
-                },
-              },
-              release: vi.fn(),
-            }),
-          }
-        }
-        if (name === 'apsisBtwClient') {
-          return {
-            store: { getSnapshot: () => null, subscribe: () => () => {} },
-            create: btwCreateSpy,
-          }
-        }
-        if (name === 'remote.commands') return { execute: cmdExecSpy }
-        return undefined
-      },
-    }
-    const renderCmdWin = async (draftVal: string) => {
-      await act(async () => {
-        root!.render(
-          createElement(ApsisAtlasFloatingWindow, {
-            ctx: cmdCtx,
-            win: { sessionId: 's-cmd', x: 80, y: 80, w: 420, h: 440, z: 20, minimized: false },
-            session: { ...baseSession, id: 's-cmd' },
-            focused: true,
-            draft: draftVal,
-            onDraftChange: vi.fn(),
-            onFocus: vi.fn(),
-            onUpdateGeometry: vi.fn(),
-            onLocatePlanet: vi.fn(),
-            onMaximizeFocus: vi.fn(),
-            onMinimize: vi.fn(),
-            onClose: vi.fn(),
-            onSelectMoon: vi.fn(),
-            onMoonsHydrated: vi.fn(),
-            t: createShellTranslator('zh'),
-          }),
-        )
-      })
-    }
-    await renderCmdWin('/btw quick side question')
-    await act(async () => {
-      dom!.container.querySelector('[aria-label="发送消息"]')!.click()
-    })
-    expect(btwCreateSpy).toHaveBeenCalledWith('s-cmd', 'quick side question')
-    expect(promptSpy).not.toHaveBeenCalled()
-
-    await renderCmdWin('/compact')
-    await act(async () => {
-      dom!.container.querySelector('[aria-label="发送消息"]')!.click()
-    })
-    expect(cmdExecSpy).toHaveBeenCalledWith('s-cmd', '/compact', [])
-    expect(promptSpy).not.toHaveBeenCalled()
+    expect(dom!.container.textContent).toContain('Cold retain rejected')
 
     // P1-4 & P2-6: readBytes reads `value.data` (not numeric `value.bytes`!) & readText honors `eof: false` + preserves empty file
     let capturedBlob: Blob | null = null
@@ -3187,38 +3021,13 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       URL.createObjectURL = origCreateObjectURL
     }
 
-    // P2-5: Group floating window displays room's `incognito` memory mode, never single-chat default `write`
-    const groupMemCtx = {
-      get: (name: string) => {
-        if (name === 'apsisGroupChatClient') {
-          return {
-            store: {
-              getSnapshot: () => ({
-                groups: [{ sessionId: 'grp-inc', memoryMode: 'incognito' }],
-              }),
-              subscribe: () => () => {},
-            },
-            getMessages: vi.fn().mockResolvedValue({ messages: [], hasMore: false }),
-            sendMessage: vi.fn().mockResolvedValue({}),
-          }
-        }
-        if (name === 'apsisMemoryClient') {
-          return {
-            store: {
-              getSnapshot: () => ({ defaultSessionMemoryMode: 'write', sessionModes: {} }),
-              subscribe: () => () => {},
-            },
-          }
-        }
-        return undefined
-      },
-    }
+    // Read-only archived floating window hides Focus maximize link in read-only bar
     await act(async () => {
       root!.render(
         createElement(ApsisAtlasFloatingWindow, {
-          ctx: groupMemCtx,
-          win: { sessionId: 'grp-inc', x: 80, y: 80, w: 420, h: 440, z: 20, minimized: false },
-          session: { ...baseSession, id: 'grp-inc', isGroup: true },
+          ctx: undefined,
+          win: { sessionId: 's-arch', x: 80, y: 80, w: 420, h: 440, z: 20, minimized: false },
+          session: { ...baseSession, id: 's-arch', archived: true },
           focused: true,
           onFocus: vi.fn(),
           onUpdateGeometry: vi.fn(),
@@ -3232,8 +3041,8 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
         }),
       )
     })
-    expect(dom!.container.textContent).toContain('记忆 · 关闭')
-    expect(dom!.container.textContent).not.toContain('记忆 · 开启')
+    expect(dom!.container.querySelector('[data-atlas-readonly-bar="true"]')).not.toBeNull()
+    expect(dom!.container.querySelector('[data-atlas-readonly-open-focus="true"]')).toBeNull()
 
     // P2-1 & P2-4: External https:// image URL requires opt-in & group inspector hides Focus Canvas action
     const extImgMoon: AtlasMoonItem = {
@@ -4097,7 +3906,6 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       scale: vi.fn(),
       clearRect: vi.fn(),
       beginPath: vi.fn(),
-      closePath: vi.fn(),
       moveTo: vi.fn(),
       lineTo: vi.fn(),
       closePath: vi.fn(),
@@ -4286,7 +4094,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     }))
     const universe = buildAtlasUniverseModel({
       sessions,
-      characters: [{ agentId: 'liora', displayName: 'Liora', accentColor: '#88c0d0' }],
+      characters: [{ agentId: 'nova', displayName: 'Nova', accentColor: '#88c0d0' }],
       workspaces: [{ workspaceId: 'ws-alpha', title: 'Alpha' }],
       labels: {
         defaultPartnerName: 'Assistant',
@@ -4308,7 +4116,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(searchIndex.queryActive).toBe(true)
     expect(searchIndex.matchedSessionIds?.has('sess-perf-7')).toBe(true)
     expect(searchIndex.matchedSessionIds?.size).toBe(1)
-    expect(searchIndex.sysMatchCounts.get('liora')).toBe(1)
+    expect(searchIndex.sysMatchCounts.get('nova')).toBe(1)
 
     const cam = computeGalaxyCam(1440)
     const camBasis = computeCameraBasis(cam)
@@ -4333,7 +4141,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       moonClock: 0,
       warmRgb: [0.85, 0.72, 0.54],
     })
-    expect(planWithIndex.sysMatchCounts.get('liora')).toBe(1)
+    expect(planWithIndex.sysMatchCounts.get('nova')).toBe(1)
 
     // Incremental single-planet moon sync updates only the changed planet
     const prevRawMoons = new Map<string, readonly AtlasMoonItem[]>()
@@ -4504,8 +4312,8 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
             session: {
               id: 'sess-drag',
               title: 'Drag Test',
-              partnerId: 'liora',
-              partnerName: 'Liora',
+              partnerId: 'nova',
+              partnerName: 'Nova',
               partnerColor: '#88c0d0',
               workspaceId: 'ws-1',
               workspaceName: 'Alpha',
@@ -4732,8 +4540,8 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     const renderSession: AtlasSessionNode = {
       id: 's-render',
       title: 'Render Upgrade Session',
-      partnerId: 'liora',
-      partnerName: 'Liora',
+      partnerId: 'nova',
+      partnerName: 'Nova',
       partnerColor: '#88C0D0',
       workspaceId: 'ws-1',
       workspaceName: 'Apsis',
@@ -6594,37 +6402,10 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       })
     }
 
-    const setReactTextareaValue = (el: unknown, val: string) => {
-      const fake = el as {
-        value: string
-        focus(): void
-        _valueTracker?: { setValue(v: string): void }
-        emitPropertyChange(prop: string): void
-        dispatchEvent(e: FakeEvent): boolean
-      }
-      fake.focus()
-      const prev = fake.value
-      const protoSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(fake), 'value')?.set
-      if (protoSetter) protoSetter.call(fake, val)
-      else fake.value = val
-      fake._valueTracker?.setValue(prev)
-      fake.emitPropertyChange('value')
-      fake.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
-      fake.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
-    }
-
     // 1. Open s-tab-1, then open s-tab-2 -> both share 1 floating window with 2 tabs; only active tab retains live session
     await renderAtlas({ seq: 1, kind: 'fly-planet', targetId: 's-tab-1', openWindow: true })
     expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(1)
     expect(dom!.container.querySelectorAll('[data-atlas-tab]').length).toBe(1)
-
-    // Write draft in Tab 1 before opening Tab 2
-    await act(async () => {
-      setReactTextareaValue(
-        dom!.container.querySelector('[data-atlas-composer-input="true"]'),
-        'Draft for Alpha',
-      )
-    })
 
     await renderAtlas({ seq: 2, kind: 'fly-planet', targetId: 's-tab-2', openWindow: true })
     expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(1)
@@ -6634,15 +6415,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(releasedIds).toContain('s-tab-1')
     expect(retainedIds).toContain('s-tab-2')
 
-    // Write distinct draft in Tab 2
-    await act(async () => {
-      setReactTextareaValue(
-        dom!.container.querySelector('[data-atlas-composer-input="true"]'),
-        'Draft for Beta',
-      )
-    })
-
-    // 2. Click Tab 1 -> switches back and preserves Draft for Alpha!
+    // 2. Click Tab 1 -> switches back cleanly to s-tab-1!
     const tab1El = dom!.container.querySelector('[data-atlas-tab="s-tab-1"]')!
     await act(async () => {
       tab1El.dispatchEvent(
@@ -6662,10 +6435,6 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       )
     })
     expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')).not.toBeNull()
-    expect(
-      (dom!.container.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string })
-        .value,
-    ).toBe('Draft for Alpha')
 
     // 3. Overflowing tab strip supports vertical wheel -> smooth horizontal scroll
     const tabStrip = dom!.container.querySelector('[data-atlas-tab-strip="true"]') as unknown as {
@@ -6738,12 +6507,8 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(2)
     const win1 = dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')!
     const win2 = dom!.container.querySelector('[data-apsis-atlas-window="s-tab-2"]')!
-    expect(
-      (win1.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string }).value,
-    ).toBe('Draft for Alpha')
-    expect(
-      (win2.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string }).value,
-    ).toBe('Draft for Beta')
+    expect(win1.querySelector('[data-atlas-readonly-bar="true"]')).not.toBeNull()
+    expect(win2.querySelector('[data-atlas-readonly-bar="true"]')).not.toBeNull()
 
     // 4b. Open s-tab-3 into focused win2 (now win2 has 2 tabs: s-tab-2, s-tab-3) and focus win1 to open s-tab-4 -> both have 2 tabs!
     await renderAtlas({ seq: 3, kind: 'fly-planet', targetId: 's-tab-3', openWindow: true })
@@ -6838,11 +6603,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       bgTabBtn!.click()
     })
     expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')).not.toBeNull()
-    // Draft for Alpha still intact after live-detach + multi-tab whole-window merge + minimize/restore!
-    expect(
-      (dom!.container.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string })
-        .value,
-    ).toBe('Draft for Alpha')
+    expect(dom!.container.querySelector('[data-atlas-readonly-bar="true"]')).not.toBeNull()
 
     // 7. Clicking tab close button closes only that tab while keeping the remaining 3 tabs open
     const tab2ElForClose = dom!.container.querySelector('[data-atlas-tab="s-tab-2"]')
@@ -6862,8 +6623,8 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     const baseSession: AtlasSessionNode = {
       id: 'sess-emb-1',
       title: 'Single Chat Planet',
-      partnerId: 'liora',
-      partnerName: '洛洛',
+      partnerId: 'nova',
+      partnerName: '星辰',
       partnerColor: '#7ca2c9',
       workspaceId: 'ws-1',
       workspaceName: 'Apsis',

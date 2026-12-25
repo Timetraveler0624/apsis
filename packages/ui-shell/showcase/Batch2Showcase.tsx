@@ -37,11 +37,20 @@ import {
   type NavigationSessionItem,
 } from '../src/client/navigation/index.ts'
 import {
-  ApsisAtlasPlaceholder,
   ApsisWindowSillHome,
   type WindowSillMode,
 } from '../src/client/home/index.ts'
-import { ApsisBtwBranchBadge, buildWingConversationData } from '../src/client/wing/index.ts'
+import {
+  ApsisBtwBranchBadge,
+  aggregateActiveSkills,
+  aggregateContextMedia,
+  aggregateRecalledMemories,
+  normalizeChangedFiles,
+  normalizeSavedMemoryItems,
+  resolveHandoffAnchor,
+  type WingArtifactItem,
+  type WingSessionEventLike,
+} from '../src/client/wing/index.ts'
 import { SessionMemory } from '../src/client/wing/SessionMemory.tsx'
 import { ArtifactRows, FileRows, MediaRows, SkillRows } from '../src/client/wing/SessionPanelRows.tsx'
 import {
@@ -552,90 +561,109 @@ export function Batch2Showcase({
 
   const wingData = useMemo(() => {
     if (activePreset.emptyWing) {
-      return buildWingConversationData({
-        sessionId: activeSessionId,
-        events: [],
-        savedMemories: [],
-        changedFiles: [],
-        sessions: [],
-        untitledFallback: t('drawer.untitled'),
-      })
+      return {
+        memory: { recalled: [], saved: [] },
+        artifacts: [] as readonly WingArtifactItem[],
+        files: normalizeChangedFiles([]),
+        media: aggregateContextMedia([], []),
+        skills: { skills: aggregateActiveSkills({}), handoff: null },
+      }
     }
 
     const isTask = modeKind !== 'chat'
-    return buildWingConversationData({
-      sessionId: activeSessionId,
-      events: [
-        {
-          type: 'user/message',
-          data: {
-            source: {
-              kind: 'apsis:memory-recall',
-              form: 'recall',
-              agentId: activeAgentId,
-              itemIds: ['m_rec_1', 'm_rec_2'],
-              items: [
-                {
-                  itemId: 'm_rec_1',
-                  sinceDate: '2026-11-25',
-                  sourceKind: 'session',
-                  category: 'facts_and_prefs',
-                },
-                {
-                  itemId: 'm_rec_2',
-                  sinceDate: '2026-11-29',
-                  sourceKind: 'manual',
-                  category: 'shared_facts',
-                },
-              ],
-            },
-            content: [
+    const sampleEvents: readonly WingSessionEventLike[] = [
+      {
+        type: 'user/message',
+        data: {
+          source: {
+            kind: 'apsis:memory-recall',
+            form: 'recall',
+            agentId: activeAgentId,
+            itemIds: ['m_rec_1', 'm_rec_2'],
+            items: [
               {
-                type: 'text',
-                text:
-                  '- [m_rec_1 · since:2026-11-25] 默认配色选用 Nord 蓝灰底色配香槟暖点，单屏只保留一处主暖光。\n' +
-                  '- [m_rec_2 · since:2026-11-29] 验收屏幕固定为 2560×1440 1× DPR，禁止使用 0.5px 发丝线。',
+                itemId: 'm_rec_1',
+                sinceDate: '2026-11-25',
+                sourceKind: 'session',
+                category: 'facts_and_prefs',
+              },
+              {
+                itemId: 'm_rec_2',
+                sinceDate: '2026-11-29',
+                sourceKind: 'manual',
+                category: 'shared_facts',
               },
             ],
           },
+          content: [
+            {
+              type: 'text',
+              text:
+                '- [m_rec_1 · since:2026-11-25] 默认配色选用 Nord 蓝灰底色配香槟暖点，单屏只保留一处主暖光。\n' +
+                '- [m_rec_2 · since:2026-11-29] 验收屏幕固定为 2560×1440 1× DPR，禁止使用 0.5px 发丝线。',
+            },
+          ],
         },
-        ...(isTask
-          ? [
-              {
-                type: 'user/message',
-                data: {
-                  source: {
-                    kind: 'apsis:task-handoff',
-                    form: 'notice',
-                    fromSessionId: 's_demo_1',
-                    summary: '从单聊讨论转入任务窗继续收尾空间壳与双视口验证',
-                  },
-                  content: [],
+      },
+      ...(isTask
+        ? [
+            {
+              type: 'user/message',
+              data: {
+                source: {
+                  kind: 'apsis:task-handoff',
+                  form: 'notice',
+                  fromSessionId: 's_demo_1',
+                  summary: '从单聊讨论转入任务窗继续收尾空间壳与双视口验证',
                 },
+                content: [],
               },
+            },
+          ]
+        : []),
+    ]
+
+    return {
+      memory: {
+        recalled: aggregateRecalledMemories(sampleEvents),
+        saved: normalizeSavedMemoryItems(savedItems, activeAgentId),
+      },
+      artifacts: (isTask
+        ? [{ id: 'a1', title: '工作区结构图', kind: 'mermaid' }]
+        : []) as readonly WingArtifactItem[],
+      files: normalizeChangedFiles(
+        isTask
+          ? [
+              { path: 'packages/ui-shell/src/client/shell/ApsisShellFrame.tsx', added: 142, deleted: 28, status: 'modified' },
+              { path: 'packages/ui-shell/src/client/prism/ApsisContextVial.tsx', added: 318, deleted: 0, status: 'added' },
+              { path: 'packages/ui-shell/src/client/wing/SessionMemory.tsx', added: 410, deleted: 0, status: 'added' },
             ]
-          : []),
-      ],
-      savedMemories: savedItems,
-      agentId: activeAgentId,
-      artifacts: isTask ? [{ id: 'a1', title: '工作区结构图', kind: 'mermaid' }] : [],
-      changedFiles: isTask
-        ? [
-            { path: 'packages/ui-shell/src/client/shell/ApsisShellFrame.tsx', added: 142, deleted: 28, status: 'modified' },
-            { path: 'packages/ui-shell/src/client/prism/ApsisContextVial.tsx', added: 318, deleted: 0, status: 'added' },
-            { path: 'packages/ui-shell/src/client/wing/SessionMemory.tsx', added: 410, deleted: 0, status: 'added' },
-          ]
-        : [],
-      extraMedia: isTask
-        ? [
-            { id: 'att_1', name: 'master-2560x1440.png', mediaKind: 'image' as const, sizeBytes: 248_900 },
-            { id: 'att_2', name: 'tokens.css', mediaKind: 'code' as const, sizeBytes: 18_420 },
-          ]
-        : [],
-      sessionSkills: isTask ? ['design-tokens', 'playwright-capture', 'vitest-runner', 'lint', 'typecheck', 'build'] : [],
-      untitledFallback: t('drawer.untitled'),
-    })
-  }, [activePreset.emptyWing, activeSessionId, modeKind, activeAgentId, savedItems, t])
+          : [],
+      ),
+      media: aggregateContextMedia(
+        sampleEvents,
+        isTask
+          ? [
+              { id: 'att_1', name: 'master-2560x1440.png', mediaKind: 'image' as const, sizeBytes: 248_900 },
+              { id: 'att_2', name: 'tokens.css', mediaKind: 'code' as const, sizeBytes: 18_420 },
+            ]
+          : [],
+      ),
+      skills: {
+        skills: aggregateActiveSkills({
+          sessionSkills: isTask
+            ? ['design-tokens', 'playwright-capture', 'vitest-runner', 'lint', 'typecheck', 'build']
+            : [],
+          events: sampleEvents,
+        }),
+        handoff: resolveHandoffAnchor({
+          events: sampleEvents,
+          sessions: [],
+          untitledFallback: t('drawer.untitled'),
+        }),
+      },
+    }
+  }, [activePreset.emptyWing, modeKind, activeAgentId, savedItems, t])
 
   const windowTokens = 200_000
   const usedTokens = Math.round(windowTokens * vialRatio)
@@ -847,7 +875,11 @@ export function Batch2Showcase({
 
   const mainContent =
     posture === 'atlas' ? (
-      <ApsisAtlasPlaceholder onReturnToWorkspace={() => applyPreset('b2-chat')} t={t} />
+      <div className={styles.homeWrap}>
+        <button type="button" onClick={() => applyPreset('b2-chat')}>
+          {t('atlas.window.maximizeFocus')}
+        </button>
+      </div>
     ) : posture === 'home' ? (
       <div className={styles.homeWrap}>
         <ApsisWindowSillHome

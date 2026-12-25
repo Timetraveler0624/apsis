@@ -22,12 +22,12 @@ import {
   AppearanceProvider,
   ApsisSettingsPage,
   createAppearanceStore,
-  createMockSettingsAdapter,
   SETTINGS_SECTION_IDS,
   type ApsisThemeId,
   type MockSettingsScenario,
   type SettingsSectionId,
 } from '../src/client/settings/index.ts'
+import { createMockSettingsAdapter } from '../src/client/settings/mock-adapters.ts'
 import { ApsisShellView } from '../src/client/shell/ApsisShellFrame.tsx'
 import {
   DEFAULT_SHELL_METRICS,
@@ -55,23 +55,23 @@ const FIXED_NOW_MS = new Date(2026, 11, 2, 11, 30, 0).getTime()
 
 const MOCK_RAIL_CHARACTERS: readonly NavigationCharacterItem[] = [
   {
-    agentId: 'liora',
-    displayName: '洛洛',
-    initial: '洛',
+    agentId: 'nova',
+    displayName: 'Nova',
+    initial: 'N',
     presence: 'awake',
     runningCount: 0,
     sessionCount: 4,
-    latestSessionId: 's_liora_1',
+    latestSessionId: 's_nova_1',
     hasUnread: false,
   },
   {
-    agentId: 'clair',
-    displayName: '澄澄',
-    initial: '澄',
+    agentId: 'atlas',
+    displayName: 'Atlas',
+    initial: 'A',
     presence: 'solo',
     runningCount: 0,
     sessionCount: 3,
-    latestSessionId: 's_clair_1',
+    latestSessionId: 's_atlas_1',
     hasUnread: false,
   },
 ]
@@ -230,7 +230,7 @@ export function Batch4Showcase(): ReactNode {
       spatialRailEnabled: true,
       drawerPinned: false,
       floatingDrawerOpen: false,
-      rightbarCardMode: 'floating-card',
+      rightbarCardMode: 'docked-wing',
     }),
     [appWidth],
   )

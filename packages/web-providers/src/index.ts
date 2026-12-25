@@ -64,6 +64,7 @@ import {
   mapGeminiGroundingResponse,
   mapOpenAiWebSearchResponse,
   mapOpenRouterOnlineResponse,
+  MAX_CLAUDE_MAX_USES,
   resolveGeminiGroundingRedirectUrl,
   resolveGroundingModel,
   WEB_GROUNDING_LEDGER_CATEGORY,
@@ -392,7 +393,7 @@ export const Config = z.object({
   claudeMaxUses: z
     .number()
     .min(0)
-    .max(10)
+    .max(MAX_CLAUDE_MAX_USES)
     .step(1)
     .default(0)
     .volatile()
@@ -700,12 +701,15 @@ const WEB_ACTION_SCHEMAS = {
 }
 
 function queryPreview(query: string): string {
-  const clean = query.replace(/\s+/gu, ' ').trim()
+  // Scrub potential credentials/tokens BEFORE whitespace collapse and truncation (W05)
+  const sanitized = redactSecrets(query)
+  const clean = sanitized.replace(/\s+/gu, ' ').trim()
   return clean.length > 96 ? `${clean.slice(0, 93)}...` : clean
 }
 
 function readActiveWebSelection(ctx: Context): {
   readonly configuredSearchProvider: string | undefined
+  readonly configuredFetchProvider: string | undefined
   readonly searchProvider: string
   readonly fetchProvider: string
 } {
@@ -764,6 +768,7 @@ function readActiveWebSelection(ctx: Context): {
 
   return {
     configuredSearchProvider,
+    configuredFetchProvider,
     searchProvider: configuredSearchProvider ?? APSIS_AUTO_PROVIDER_ID,
     fetchProvider: configuredFetchProvider ?? 'http',
   }
@@ -786,6 +791,9 @@ export function apply(ctx: Context, config: Config = {}): void {
 
 function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvidersRuntimeOverrides): void {
   let disposed = false
+  const lifecycleAbortController = new AbortController()
+  const combineLifecycleSignal = (callerSignal?: AbortSignal): AbortSignal =>
+    callerSignal ? AbortSignal.any([lifecycleAbortController.signal, callerSignal]) : lifecycleAbortController.signal
   let snapshotRevision = 1
   let lastError: WebProvidersLastError | null = null
   const recentSearches: RecentWebSearchEvent[] = []
@@ -882,6 +890,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     const safeErrorMessage = event.errorMessage ? redactSecrets(event.errorMessage) : undefined
     const safeEvent: RecentWebSearchEvent = {
       ...event,
+      queryPreview: queryPreview(event.queryPreview),
       ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
     }
     recentSearches.unshift(safeEvent)
@@ -914,6 +923,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       getConfig: readSettings,
       getLedger,
       isForegroundBudgetExceeded,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
     'openai-web-search': createOpenAiWebSearchProvider({
@@ -921,6 +931,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       getConfig: readSettings,
       getLedger,
       isForegroundBudgetExceeded,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
     'claude-web-search': createClaudeWebSearchProvider({
@@ -928,6 +939,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       getConfig: readSettings,
       getLedger,
       isForegroundBudgetExceeded,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
     'openrouter-online': createOpenRouterOnlineProvider({
@@ -935,6 +947,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       getConfig: readSettings,
       getLedger,
       isForegroundBudgetExceeded,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
   }
@@ -943,27 +956,37 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     bocha: createBochaSearchProvider({
       ctx,
       getConfig: readSettings,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
     tavily: createTavilySearchProvider({
       ctx,
       getConfig: readSettings,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
     brave: createBraveSearchProvider({
       ctx,
       getConfig: readSettings,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
     searxng: createSearxngSearchProvider({
       ctx,
       getConfig: readSettings,
+      lifecycleSignal: lifecycleAbortController.signal,
       fetchImpl: overrides.fetchImpl,
     }),
   }
 
   const deepseekDelegate: DeepSeekSearchDelegate =
-    overrides.deepseekDelegate ?? createDeepSeekNativeDelegate(ctx, () => readSettings().requestTimeoutMs, overrides.fetchImpl)
+    overrides.deepseekDelegate ??
+    createDeepSeekNativeDelegate(
+      ctx,
+      () => readSettings().requestTimeoutMs,
+      overrides.fetchImpl,
+      lifecycleAbortController.signal,
+    )
 
   const apsisAutoProvider = createApsisAutoSearchProvider({
     ctx,
@@ -971,6 +994,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     modelProviders: rawModelProviders,
     thirdPartyProviders: rawThirdPartyProviders,
     deepseekDelegate,
+    lifecycleSignal: lifecycleAbortController.signal,
     onRouteExecuted: info => {
       pushSearchEvent({
         timestamp: Date.now(),
@@ -1002,9 +1026,10 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     ...(raw.ready ? { ready: (llmProvider: string | undefined) => raw.ready!(llmProvider) } : {}),
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
-      const llmProvider = resolveCurrentLlmProvider(ctx)
+      const effectiveSignal = combineLifecycleSignal(signal)
+      const llmProvider = nonEmptyString(request.llmProvider) ?? resolveCurrentLlmProvider(ctx)
       try {
-        const result = await raw.search(request, signal)
+        const result = await raw.search(request, effectiveSignal)
         pushSearchEvent({
           timestamp: Date.now(),
           queryPreview: queryPreview(request.query),
@@ -1308,6 +1333,39 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       }
     }
 
+    // Verify the explicitly configured search provider is actually registered & selectable
+    // BEFORE trusting ctx.web.searchReady() (which returns true on selection errors in rc.5: W03).
+    const registeredSearchIds = ctx.web.listProviders().search.map(p => p.id)
+    if (!registeredSearchIds.includes(selection.searchProvider)) {
+      return {
+        requestedProvider: selection.searchProvider,
+        ...(effectiveLlm ? { llmProvider: effectiveLlm } : {}),
+        resolvedProviderId: null,
+        kind: 'unconfigured',
+        reason: `Configured search provider "${selection.searchProvider}" is not registered or has been removed.`,
+      }
+    }
+    const webRuntimeInspect = ctx.web as unknown as {
+      selectSearchProvider?: (llmProvider?: string) => unknown
+      selectFetchProvider?: () => unknown
+    }
+    if (typeof webRuntimeInspect.selectSearchProvider === 'function') {
+      try {
+        webRuntimeInspect.selectSearchProvider(effectiveLlm)
+      } catch (err) {
+        return {
+          requestedProvider: selection.searchProvider,
+          ...(effectiveLlm ? { llmProvider: effectiveLlm } : {}),
+          resolvedProviderId: null,
+          kind: 'unconfigured',
+          reason:
+            err instanceof Error
+              ? err.message
+              : `Configured search provider "${selection.searchProvider}" is unavailable.`,
+        }
+      }
+    }
+
     const explicitReady = await ctx.web.searchReady(effectiveLlm)
     return {
       requestedProvider: selection.searchProvider,
@@ -1335,7 +1393,21 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       isDeepSeekApiKeyReady(ctx),
     ])
     const fetchList = ctx.web.listProviders().fetch
-    const fetchHealthy = fetchList.length > 0 && (await ctx.web.fetchReady(effectiveLlm))
+    let fetchSelectable =
+      selection.configuredFetchProvider !== undefined
+        ? fetchList.some(p => p.id === selection.configuredFetchProvider)
+        : fetchList.length > 0
+    if (fetchSelectable) {
+      const runtimeInspect = ctx.web as unknown as { selectFetchProvider?: () => unknown }
+      if (typeof runtimeInspect.selectFetchProvider === 'function') {
+        try {
+          runtimeInspect.selectFetchProvider()
+        } catch {
+          fetchSelectable = false
+        }
+      }
+    }
+    const fetchHealthy = fetchSelectable && (await ctx.web.fetchReady(effectiveLlm))
 
     return {
       revision,
@@ -1490,14 +1562,26 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     readonly signal?: AbortSignal
   } = {}): Promise<WebSearchTestResult> => {
     const startedAt = Date.now()
-    const query = nonEmptyString(options.query) ?? 'Apsis DeepSeek Harness latest status'
+    const effectiveSignal = combineLifecycleSignal(options.signal)
+    if (disposed || effectiveSignal.aborted) {
+      throw new WebError('apsis-web-providers: test search aborted', 'WEB_ABORTED', {
+        cause: effectiveSignal.reason,
+      })
+    }
+    const query = nonEmptyString(options.query) ?? 'Apsis'
     const targetId = nonEmptyString(options.providerId) ?? APSIS_AUTO_PROVIDER_ID
+    const explicitLlm = nonEmptyString(options.llmProvider)
+    const searchReq: WebSearchRequest = {
+      query,
+      maxResults: 3,
+      ...(explicitLlm ? { llmProvider: explicitLlm } : {}),
+    }
 
     let result: WebSearchResult
     let resolvedProviderId: string | null = targetId
 
     if (targetId === APSIS_AUTO_PROVIDER_ID) {
-      const outcome = await apsisAutoProvider.searchForLlmProvider({ query, maxResults: 3 }, options.llmProvider, options.signal)
+      const outcome = await apsisAutoProvider.searchForLlmProvider(searchReq, explicitLlm, effectiveSignal)
       result = outcome.result
       resolvedProviderId = outcome.resolution.resolvedProviderId
     } else if (targetId === DEEPSEEK_SEARCH_API_PROVIDER_ID) {
@@ -1507,7 +1591,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
           'WEB_SEARCH_DISABLED',
         )
       }
-      const effectiveLlm = options.llmProvider ?? resolveCurrentLlmProvider(ctx)
+      const effectiveLlm = explicitLlm ?? resolveCurrentLlmProvider(ctx)
       // Direct testing of deepseek-search-api ALWAYS enforces the API-key cross-model contract (P1-01);
       // native DeepSeek account sessions are tested via apsis-auto.
       if (!deepseekDelegate.searchCrossModel) {
@@ -1517,7 +1601,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
         )
       }
       try {
-        result = await deepseekDelegate.searchCrossModel({ query, maxResults: 3 }, options.signal)
+        result = await deepseekDelegate.searchCrossModel(searchReq, effectiveSignal)
         pushSearchEvent({
           timestamp: Date.now(),
           queryPreview: queryPreview(query),
@@ -1550,10 +1634,12 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       if (!provider) {
         throw new WebError(`Unknown web search provider "${targetId}"`, 'WEB_PROVIDER_CONFIGURED_MISSING')
       }
-      result = await provider.search({ query, maxResults: 3 }, options.signal)
+      result = await provider.search(searchReq, effectiveSignal)
     }
 
-    await refreshSnapshot()
+    if (!disposed) {
+      await refreshSnapshot()
+    }
     return {
       providerId: targetId,
       resolvedProviderId,
@@ -1650,7 +1736,8 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
                 code === 'WEB_INVALID_CREDENTIAL_REF' ||
                 code === 'WEB_INVALID_CREDENTIAL_VALUE' ||
                 code === 'WEB_PROVIDER_OAUTH_DISALLOWED' ||
-                code === 'WEB_PROVIDER_CONFIGURED_MISSING'
+                code === 'WEB_PROVIDER_CONFIGURED_MISSING' ||
+                code === 'WEB_PROVIDER_MISCONFIGURED'
               ) {
                 return { status: 400, code, message: redactSecrets(err.message) }
               }
@@ -1708,6 +1795,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
 
   ctx.effect(() => () => {
     disposed = true
+    lifecycleAbortController.abort(new Error('apsis-web-providers plugin disposed'))
     if (refreshTimer !== undefined) {
       clearTimeout(refreshTimer)
       refreshTimer = undefined

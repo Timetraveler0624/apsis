@@ -43,6 +43,19 @@ export const DEFAULT_PROBE_INTERVAL_MS = 5 * 60 * 1000
 export const DEFAULT_PRESENCE_MIN_AWAY_MS = 4 * 60 * 60 * 1000
 export const DEFAULT_PRESENCE_COOLDOWN_MS = 6 * 60 * 60 * 1000
 
+const VALID_TRIGGER_KINDS = new Set<string>([
+  'schedule',
+  'heartbeat',
+  'script_probe',
+  'file_watch',
+  'webhook',
+  'presence_return',
+])
+const VALID_SESSION_MODES = new Set<string>(['chat', 'task', 'creator', 'custom'])
+const VALID_MEMORY_MODES = new Set<string>(['write', 'readonly', 'incognito'])
+const VALID_CONTEXT_MODES = new Set<string>(['continuous', 'stateless'])
+const VALID_POLICY_MODES = new Set<string>(['convenient', 'strict', 'custom'])
+
 export interface PersistedWebhookSecret {
   readonly hookId: string
   readonly token: string
@@ -117,6 +130,17 @@ export function verifyWebhookTokenConstantTime(expected: string, provided: strin
   return timingSafeEqual(expectedBuf, providedBuf)
 }
 
+function validatePolicyInput(raw?: Partial<TriggerPolicy>): void {
+  if (!raw || raw.mode === undefined) return
+  if (typeof raw.mode !== 'string' || !VALID_POLICY_MODES.has(raw.mode)) {
+    throw new TriggersError(
+      'INVALID_RULE',
+      `Unsupported trigger policy mode "${String(raw.mode)}". Expected one of: convenient, strict, custom.`,
+      400,
+    )
+  }
+}
+
 function normalizePolicy(raw?: Partial<TriggerPolicy>): TriggerPolicy {
   const mode =
     raw?.mode === 'strict' || raw?.mode === 'custom' || raw?.mode === 'convenient'
@@ -178,6 +202,34 @@ function cloneStoredRule(rule: StoredTriggerRule): StoredTriggerRule {
 }
 
 function validateFullCandidateRule(candidate: StoredTriggerRule, nowMs: number): void {
+  if (typeof candidate.kind !== 'string' || !VALID_TRIGGER_KINDS.has(candidate.kind)) {
+    throw new TriggersError(
+      'INVALID_RULE',
+      `Unsupported trigger kind "${String(candidate.kind)}".`,
+      400,
+    )
+  }
+  if (typeof candidate.mode !== 'string' || !VALID_SESSION_MODES.has(candidate.mode)) {
+    throw new TriggersError(
+      'INVALID_RULE',
+      `Unsupported trigger session mode "${String(candidate.mode)}". Expected one of: chat, task, creator, custom.`,
+      400,
+    )
+  }
+  if (typeof candidate.memoryMode !== 'string' || !VALID_MEMORY_MODES.has(candidate.memoryMode)) {
+    throw new TriggersError(
+      'INVALID_RULE',
+      `Unsupported trigger memoryMode "${String(candidate.memoryMode)}". Expected one of: write, readonly, incognito.`,
+      400,
+    )
+  }
+  if (typeof candidate.contextMode !== 'string' || !VALID_CONTEXT_MODES.has(candidate.contextMode)) {
+    throw new TriggersError(
+      'INVALID_RULE',
+      `Unsupported trigger contextMode "${String(candidate.contextMode)}". Expected one of: continuous, stateless.`,
+      400,
+    )
+  }
   if (!candidate.name.trim()) {
     throw new TriggersError('INVALID_RULE', 'Rule name cannot be empty.', 400)
   }
@@ -359,6 +411,7 @@ export class TriggerStore {
       }
     }
 
+    let repairedRules = false
     if (existsSync(this.rulesFile)) {
       try {
         const parsed = JSON.parse(readFileSync(this.rulesFile, 'utf8')) as unknown
@@ -369,6 +422,10 @@ export class TriggerStore {
               if (!Array.isArray(r.recentBriefSummaries)) {
                 r.recentBriefSummaries = []
               }
+              if (r.lastOutcome === 'running') {
+                r.lastOutcome = 'skipped'
+                repairedRules = true
+              }
               this.rules.set(r.id, r)
             }
           }
@@ -377,17 +434,84 @@ export class TriggerStore {
         // Tolerate corrupted rules file
       }
     }
+    if (repairedRules) {
+      try {
+        this.saveRules()
+      } catch {
+        // Non-fatal startup recovery persist error
+      }
+    }
 
+    let repairedRuns = false
     if (existsSync(this.runsFile)) {
       try {
         const parsed = JSON.parse(readFileSync(this.runsFile, 'utf8')) as unknown
         if (Array.isArray(parsed)) {
-          this.recentRuns = (parsed as TriggerRunLogEntry[]).slice(0, MAX_RECENT_RUN_LOGS)
+          const nowMs = Date.now()
+          this.recentRuns = (parsed as TriggerRunLogEntry[]).slice(0, MAX_RECENT_RUN_LOGS).map(entry => {
+            if (entry && entry.outcome === 'running') {
+              repairedRuns = true
+              return {
+                ...entry,
+                outcome: 'skipped' as const,
+                finishedAt: entry.finishedAt ?? nowMs,
+                summary:
+                  entry.summary ??
+                  'Interrupted: triggers service restarted before previous run completed.',
+              }
+            }
+            return entry
+          })
         }
       } catch {
         // Tolerate corrupted runs file
       }
     }
+    if (repairedRuns) {
+      try {
+        this.saveRuns()
+      } catch {
+        // Non-fatal startup recovery persist error
+      }
+    }
+  }
+
+  reconcileInFlightRunningEntries(nowMs: number, summary: string): boolean {
+    let changed = false
+    this.recentRuns = this.recentRuns.map(entry => {
+      if (entry.outcome === 'running') {
+        changed = true
+        return {
+          ...entry,
+          outcome: 'skipped' as const,
+          finishedAt: entry.finishedAt ?? nowMs,
+          summary,
+        }
+      }
+      return entry
+    })
+    if (changed) {
+      try {
+        this.saveRuns()
+      } catch {
+        // Ignore teardown persist errors
+      }
+    }
+    let rulesChanged = false
+    for (const rule of this.rules.values()) {
+      if (rule.lastOutcome === 'running') {
+        rule.lastOutcome = 'skipped'
+        rulesChanged = true
+      }
+    }
+    if (rulesChanged) {
+      try {
+        this.saveRules()
+      } catch {
+        // Ignore teardown persist errors
+      }
+    }
+    return changed || rulesChanged
   }
 
   saveRules(): void {
@@ -492,6 +616,7 @@ export class TriggerStore {
       throw new TriggersError('INVALID_RULE', 'Trigger rule prompt cannot be empty.', 400)
     }
 
+    validatePolicyInput(input.policy)
     const id = `trig-${randomUUID().slice(0, 12)}`
     const enabled = input.enabled ?? true
     const agentId = (input.agentId?.trim() || options.defaultAgentId).trim()
@@ -854,6 +979,7 @@ export class TriggerStore {
     if (patch.cooldownMs === null) delete candidate.cooldownMs
     else if (patch.cooldownMs !== undefined) candidate.cooldownMs = Math.floor(patch.cooldownMs)
     if (patch.policy !== undefined) {
+      validatePolicyInput(patch.policy)
       candidate.policy = normalizePolicy({ ...candidate.policy, ...patch.policy })
     }
 

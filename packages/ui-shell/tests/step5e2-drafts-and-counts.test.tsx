@@ -17,10 +17,8 @@ import {
   type InputSlotSessionSnapshotLike,
 } from '../src/client/chat/ComposerFxBridge.js'
 import { createShellTranslator } from '../src/client/i18n.js'
-import {
-  ApsisLoungePage,
-  createMockLoungeAdapter,
-} from '../src/client/lounge/index.js'
+import { ApsisLoungePage } from '../src/client/lounge/index.js'
+import { createMockLoungeAdapter } from '../src/client/lounge/mock-adapters.js'
 import {
   APSIS_DRAFTS_STORAGE_KEY,
   ApsisSessionDrawer,
@@ -646,18 +644,18 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
   it('W-24: aligns session counts strictly across Drawer, Home partner badges, and Star Atlas when blank tasks exist', () => {
     const nowMs = Date.UTC(2026, 11, 8, 15, 0, 0)
     const sessions: readonly NavigationSessionItem[] = [
-      { id: 's_1', title: 'Morning Note', agentId: 'liora', workspaceId: 'ws_1', updatedAt: nowMs - 1000, blank: false },
-      { id: 's_2', title: 'Design Polish', agentId: 'liora', workspaceId: 'ws_1', updatedAt: nowMs - 2000, blank: false },
-      { id: 's_3', title: 'Shader Study', agentId: 'liora', workspaceId: 'ws_2', updatedAt: nowMs - 3000, blank: false },
-      { id: 's_4', title: 'Audio Notes', agentId: 'liora', workspaceId: 'ws_2', updatedAt: nowMs - 4000, blank: false },
+      { id: 's_1', title: 'Morning Note', agentId: 'nova', workspaceId: 'ws_1', updatedAt: nowMs - 1000, blank: false },
+      { id: 's_2', title: 'Design Polish', agentId: 'nova', workspaceId: 'ws_1', updatedAt: nowMs - 2000, blank: false },
+      { id: 's_3', title: 'Shader Study', agentId: 'nova', workspaceId: 'ws_2', updatedAt: nowMs - 3000, blank: false },
+      { id: 's_4', title: 'Audio Notes', agentId: 'nova', workspaceId: 'ws_2', updatedAt: nowMs - 4000, blank: false },
       // Two provisional never-sent blank tasks (e.g. `downloads`, `default-workspace`)
-      { id: 's_blank_dl', title: 'downloads', agentId: 'liora', workspaceId: 'ws_dl', updatedAt: nowMs - 500, blank: true },
-      { id: 's_blank_def', title: 'default-workspace', agentId: 'liora', workspaceId: 'ws_def', updatedAt: nowMs - 600, blank: true },
+      { id: 's_blank_dl', title: 'downloads', agentId: 'nova', workspaceId: 'ws_dl', updatedAt: nowMs - 500, blank: true },
+      { id: 's_blank_def', title: 'default-workspace', agentId: 'nova', workspaceId: 'ws_def', updatedAt: nowMs - 600, blank: true },
       // Even an archived blank task must never pollute formal archived counts
-      { id: 's_blank_arch', title: 'empty-archived', agentId: 'liora', archived: true, updatedAt: nowMs - 700, blank: true },
+      { id: 's_blank_arch', title: 'empty-archived', agentId: 'nova', archived: true, updatedAt: nowMs - 700, blank: true },
     ]
 
-    const profiles = [{ agentId: 'liora', displayName: 'Liora', accentColor: '#88C0D0' }]
+    const profiles = [{ agentId: 'nova', displayName: 'Nova', accentColor: '#88C0D0' }]
     const characters = buildCharacterNavItems(profiles, sessions, null, null, { nowMs })
     const homeCount = characters[0]!.activeSessionCount
 
@@ -684,7 +682,7 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
       nowMs,
     })
 
-    const drawerFiltered = filterSessions(sessions, { scope: 'liora' })
+    const drawerFiltered = filterSessions(sessions, { scope: 'nova' })
     const drawerAll = filterSessions(sessions, { scope: 'all' })
     const drawerArchived = filterSessions(sessions, { scope: 'all', archivedMode: 'only' })
     const explicitWithBlank = filterSessions(sessions, { scope: 'all', excludeBlank: false })
@@ -702,8 +700,8 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
     const html = renderToStaticMarkup(
       createElement(ApsisSessionDrawer, {
         sessions,
-        activeCharacterId: 'liora',
-        activeCharacterName: 'Liora',
+        activeCharacterId: 'nova',
+        activeCharacterName: 'Nova',
         defaultScope: 'character',
         nowMs,
         portalDialog: false,
@@ -754,8 +752,8 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
     })
     expect(readDshConversationDraft('structured', storage).text).toBe('Continue refactor')
     expect(normalizeDraftWorkspaceKey({ cwd: 'D:\\Workspace\\Apsis\\' })).toBe('cwd:d:/workspace/apsis')
-    expect(buildHomeDraftKey('liora', { workspaceId: 'ws_1' })).not.toBe(
-      buildHomeDraftKey('clair', { workspaceId: 'ws_1' }),
+    expect(buildHomeDraftKey('nova', { workspaceId: 'ws_1' })).not.toBe(
+      buildHomeDraftKey('atlas', { workspaceId: 'ws_1' }),
     )
 
     const store1 = createApsisDraftStore({ storage, win: fakeWin })
@@ -765,9 +763,9 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
     expect(store1.hasSessionDraft('s_whitespace')).toBe(false)
 
     // Home drafts isolated per (partner, workspace)
-    store1.setHomeDraft('liora', { workspaceId: 'ws_1' }, 'Draft for Liora in ws_1')
-    store1.setHomeDraft('clair', { workspaceId: 'ws_1' }, 'Draft for Clair in ws_1')
-    store1.setHomeDraft('liora', { workspaceId: 'ws_2' }, 'Draft for Liora in ws_2')
+    store1.setHomeDraft('nova', { workspaceId: 'ws_1' }, 'Draft for Nova in ws_1')
+    store1.setHomeDraft('atlas', { workspaceId: 'ws_1' }, 'Draft for Atlas in ws_1')
+    store1.setHomeDraft('nova', { workspaceId: 'ws_2' }, 'Draft for Nova in ws_2')
     // Lounge drafts isolated per room
     store1.setLoungeDraft('room_alpha', 'Hello everyone in Alpha')
     store1.setLoungeDraft('room_beta', '   ') // whitespace does not count as draft
@@ -789,9 +787,9 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
     expect(storageListeners.size).toBe(0)
 
     const store2 = createApsisDraftStore({ storage, win: fakeWin })
-    expect(store2.getHomeDraft('liora', { workspaceId: 'ws_1' })).toBe('Draft for Liora in ws_1')
-    expect(store2.getHomeDraft('clair', { workspaceId: 'ws_1' })).toBe('Draft for Clair in ws_1')
-    expect(store2.getHomeDraft('liora', { workspaceId: 'ws_2' })).toBe('Draft for Liora in ws_2')
+    expect(store2.getHomeDraft('nova', { workspaceId: 'ws_1' })).toBe('Draft for Nova in ws_1')
+    expect(store2.getHomeDraft('atlas', { workspaceId: 'ws_1' })).toBe('Draft for Atlas in ws_1')
+    expect(store2.getHomeDraft('nova', { workspaceId: 'ws_2' })).toBe('Draft for Nova in ws_2')
     expect(store2.getLoungeDraft('room_alpha')).toBe('Hello everyone in Alpha')
     expect(store2.hasLoungeDraft('room_alpha')).toBe(true)
     expect(store2.hasLoungeDraft('room_beta')).toBe(false)
@@ -818,9 +816,9 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
     expect(store2.hasSessionDraft('s_remote')).toBe(false)
 
     // Clearing last Apsis draft removes the root storage entry cleanly
-    store2.clearHomeDraftByKey(buildHomeDraftKey('liora', { workspaceId: 'ws_1' }))
-    store2.clearHomeDraftByKey(buildHomeDraftKey('clair', { workspaceId: 'ws_1' }))
-    store2.clearHomeDraftByKey(buildHomeDraftKey('liora', { workspaceId: 'ws_2' }))
+    store2.clearHomeDraftByKey(buildHomeDraftKey('nova', { workspaceId: 'ws_1' }))
+    store2.clearHomeDraftByKey(buildHomeDraftKey('atlas', { workspaceId: 'ws_1' }))
+    store2.clearHomeDraftByKey(buildHomeDraftKey('nova', { workspaceId: 'ws_2' }))
     store2.clearLoungeDraft('room_alpha')
     expect(storage.getItem(APSIS_DRAFTS_STORAGE_KEY)).toBeNull()
 
@@ -836,15 +834,15 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
       const draftStore = createApsisDraftStore({ storage })
 
       const agentsStore = createMutableStore<ApsisAgentProfileSnapshotLike | null>({
-        activeAgentId: 'liora',
-        defaultAgentId: 'liora',
+        activeAgentId: 'nova',
+        defaultAgentId: 'nova',
         profiles: [
-          { agentId: 'liora', displayName: 'Liora' },
-          { agentId: 'clair', displayName: 'Clair' },
+          { agentId: 'nova', displayName: 'Nova' },
+          { agentId: 'atlas', displayName: 'Atlas' },
         ],
         sessions: {
-          s_blank_1: { sessionId: 's_blank_1', agentId: 'liora', modeKind: 'chat' },
-          s_blank_2: { sessionId: 's_blank_2', agentId: 'liora', modeKind: 'chat' },
+          s_blank_1: { sessionId: 's_blank_1', agentId: 'nova', modeKind: 'chat' },
+          s_blank_2: { sessionId: 's_blank_2', agentId: 'nova', modeKind: 'chat' },
         },
       })
       const memoryStore = createMutableStore<ApsisMemorySnapshotLike | null>(null)
@@ -901,79 +899,79 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
         })
       }
 
-      // 1. Type Home draft for (liora, ws-a)
+      // 1. Type Home draft for (nova, ws-a)
       renderBridge()
-      inputSnap = { draft: '给洛洛的窗前草稿', attachmentIds: [], phase: 'plain' }
+      inputSnap = { draft: '给星辰的窗前草稿', attachmentIds: [], phase: 'plain' }
       renderBridge()
-      expect(draftStore.getHomeDraft('liora', { workspaceId: 'ws-a' })).toBe('给洛洛的窗前草稿')
+      expect(draftStore.getHomeDraft('nova', { workspaceId: 'ws-a' })).toBe('给星辰的窗前草稿')
 
-      // 2. Switch Home partner liora -> clair on same blank sessionId: MUST clear editor to Clair's empty slot
+      // 2. Switch Home partner nova -> atlas on same blank sessionId: MUST clear editor to Atlas's empty slot
       act(() => {
         agentsStore.set({
           ...agentsStore.getSnapshot()!,
-          activeAgentId: 'clair',
+          activeAgentId: 'atlas',
           sessions: {
             ...agentsStore.getSnapshot()!.sessions,
-            s_blank_1: { sessionId: 's_blank_1', agentId: 'clair', modeKind: 'chat' },
+            s_blank_1: { sessionId: 's_blank_1', agentId: 'atlas', modeKind: 'chat' },
           },
         })
       })
       renderBridge()
       expect(setDraftCalls[setDraftCalls.length - 1]).toBe('')
-      expect(draftStore.getHomeDraft('liora', { workspaceId: 'ws-a' })).toBe('给洛洛的窗前草稿')
+      expect(draftStore.getHomeDraft('nova', { workspaceId: 'ws-a' })).toBe('给星辰的窗前草稿')
 
-      // Type Clair's own Home draft
+      // Type Atlas's own Home draft
       renderBridge()
-      inputSnap = { draft: '给澄澄的窗前草稿', attachmentIds: [], phase: 'plain' }
+      inputSnap = { draft: '给流云的窗前草稿', attachmentIds: [], phase: 'plain' }
       renderBridge()
-      expect(draftStore.getHomeDraft('clair', { workspaceId: 'ws-a' })).toBe('给澄澄的窗前草稿')
+      expect(draftStore.getHomeDraft('atlas', { workspaceId: 'ws-a' })).toBe('给流云的窗前草稿')
 
-      // 3. Switch back to Liora -> restores Liora's exact draft
+      // 3. Switch back to Nova -> restores Nova's exact draft
       act(() => {
         agentsStore.set({
           ...agentsStore.getSnapshot()!,
-          activeAgentId: 'liora',
+          activeAgentId: 'nova',
           sessions: {
             ...agentsStore.getSnapshot()!.sessions,
-            s_blank_1: { sessionId: 's_blank_1', agentId: 'liora', modeKind: 'chat' },
+            s_blank_1: { sessionId: 's_blank_1', agentId: 'nova', modeKind: 'chat' },
           },
         })
       })
       renderBridge()
-      expect(setDraftCalls[setDraftCalls.length - 1]).toBe('给洛洛的窗前草稿')
+      expect(setDraftCalls[setDraftCalls.length - 1]).toBe('给星辰的窗前草稿')
       renderBridge()
 
       // 4. Switch workspace ws-a -> ws-b even if DSH carried text onto s_blank_2:
       //    MUST isolate ws-b (empty) and keep ws-a's draft untouched!
       currentSessionId = 's_blank_2'
-      inputSnap = { draft: '给洛洛的窗前草稿', attachmentIds: [], phase: 'plain' }
+      inputSnap = { draft: '给星辰的窗前草稿', attachmentIds: [], phase: 'plain' }
       renderBridge()
       expect(setDraftCalls[setDraftCalls.length - 1]).toBe('')
-      expect(draftStore.getHomeDraft('liora', { workspaceId: 'ws-a' })).toBe('给洛洛的窗前草稿')
-      expect(draftStore.getHomeDraft('liora', { workspaceId: 'ws-b' })).toBeUndefined()
+      expect(draftStore.getHomeDraft('nova', { workspaceId: 'ws-a' })).toBe('给星辰的窗前草稿')
+      expect(draftStore.getHomeDraft('nova', { workspaceId: 'ws-b' })).toBeUndefined()
 
-      // 5. Switch back to (liora, ws-a), simulate failed send -> draft stays safe
+      // 5. Switch back to (nova, ws-a), simulate failed send -> draft stays safe
       currentSessionId = 's_blank_1'
       inputSnap = { draft: '', attachmentIds: [], phase: 'plain' }
       renderBridge()
-      expect(setDraftCalls[setDraftCalls.length - 1]).toBe('给洛洛的窗前草稿')
+      expect(setDraftCalls[setDraftCalls.length - 1]).toBe('给星辰的窗前草稿')
       renderBridge()
 
-      inputSnap = { draft: '给洛洛的窗前草稿', attachmentIds: [], phase: 'sending' }
+      inputSnap = { draft: '给星辰的窗前草稿', attachmentIds: [], phase: 'sending' }
       renderBridge()
-      inputSnap = { draft: '给洛洛的窗前草稿', attachmentIds: [], phase: 'plain' }
+      inputSnap = { draft: '给星辰的窗前草稿', attachmentIds: [], phase: 'plain' }
       renderBridge()
-      expect(draftStore.getHomeDraft('liora', { workspaceId: 'ws-a' })).toBe('给洛洛的窗前草稿')
+      expect(draftStore.getHomeDraft('nova', { workspaceId: 'ws-a' })).toBe('给星辰的窗前草稿')
 
       // 6. Simulate successful first-turn send -> blank transitions true -> false on same sessionId:
-      //    Home draft for (liora, ws-a) MUST clear cleanly!
-      inputSnap = { draft: '给洛洛的窗前草稿', attachmentIds: [], phase: 'sending' }
+      //    Home draft for (nova, ws-a) MUST clear cleanly!
+      inputSnap = { draft: '给星辰的窗前草稿', attachmentIds: [], phase: 'sending' }
       renderBridge()
       sessionSnap = { running: true, blank: false }
       inputSnap = { draft: '', attachmentIds: [], phase: 'plain' }
       renderBridge()
-      expect(draftStore.getHomeDraft('liora', { workspaceId: 'ws-a' })).toBeUndefined()
-      expect(draftStore.getHomeDraft('clair', { workspaceId: 'ws-a' })).toBe('给澄澄的窗前草稿')
+      expect(draftStore.getHomeDraft('nova', { workspaceId: 'ws-a' })).toBeUndefined()
+      expect(draftStore.getHomeDraft('atlas', { workspaceId: 'ws-a' })).toBe('给流云的窗前草稿')
 
       // 7. Existing formal session typing updates `sessionDraftIds` live for Drawer pencil badge
       currentSessionId = 's_formal_1'
@@ -995,17 +993,17 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
   it('W-10: renders subtle pencil indicator beside timestamp on ApsisSessionDrawer rows with unsent drafts', () => {
     const nowMs = Date.UTC(2026, 11, 8, 15, 30, 0)
     const sessions: readonly NavigationSessionItem[] = [
-      { id: 's_has_draft', title: 'Drafted Chat', agentId: 'liora', updatedAt: nowMs - 120_000, blank: false },
-      { id: 's_clean', title: 'Clean Chat', agentId: 'liora', updatedAt: nowMs - 300_000, blank: false },
-      { id: 's_blank_with_draft', title: 'downloads', agentId: 'liora', updatedAt: nowMs - 60_000, blank: true },
+      { id: 's_has_draft', title: 'Drafted Chat', agentId: 'nova', updatedAt: nowMs - 120_000, blank: false },
+      { id: 's_clean', title: 'Clean Chat', agentId: 'nova', updatedAt: nowMs - 300_000, blank: false },
+      { id: 's_blank_with_draft', title: 'downloads', agentId: 'nova', updatedAt: nowMs - 60_000, blank: true },
     ]
     const draftIds = new Set(['has_draft', 'blank_with_draft'])
 
     const html = renderToStaticMarkup(
       createElement(ApsisSessionDrawer, {
         sessions,
-        activeCharacterId: 'liora',
-        activeCharacterName: 'Liora',
+        activeCharacterId: 'nova',
+        activeCharacterName: 'Nova',
         draftSessionIds: draftIds,
         nowMs,
         portalDialog: false,
@@ -1050,13 +1048,11 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
         dom.changeInputValue(inputA, 'Draft for Room Alpha')
       })
       expect(store1.getLoungeDraft(roomA.sessionId)).toBe('Draft for Room Alpha')
-      expect(
-        dom.container.querySelector(`[data-testid="lounge-room-draft-${roomA.sessionId}"]`),
-      ).not.toBeNull()
+      expect(store1.hasLoungeDraft(roomA.sessionId)).toBe(true)
 
-      // Switch to Room B and type a separate draft
+      // Switch to Room B (production single-column layout switches rooms via unified session drawer / adapter.selectRoom)
       await act(async () => {
-        dom.container.querySelector(`[data-testid="lounge-room-item-${roomB.sessionId}"]`)!.click()
+        await adapter.selectRoom(roomB.sessionId)
         await Promise.resolve()
       })
       const inputB = dom.container.querySelector('[data-testid="lounge-composer-input"]')!
@@ -1065,16 +1061,12 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
         dom.changeInputValue(inputB, 'Draft for Room Beta')
       })
       expect(store1.getLoungeDraft(roomB.sessionId)).toBe('Draft for Room Beta')
-      expect(
-        dom.container.querySelector(`[data-testid="lounge-room-draft-${roomA.sessionId}"]`),
-      ).not.toBeNull()
-      expect(
-        dom.container.querySelector(`[data-testid="lounge-room-draft-${roomB.sessionId}"]`),
-      ).not.toBeNull()
+      expect(store1.hasLoungeDraft(roomA.sessionId)).toBe(true)
+      expect(store1.hasLoungeDraft(roomB.sessionId)).toBe(true)
 
       // Switch back to Room A -> restores Room A draft intact
       await act(async () => {
-        dom.container.querySelector(`[data-testid="lounge-room-item-${roomA.sessionId}"]`)!.click()
+        await adapter.selectRoom(roomA.sessionId)
         await Promise.resolve()
       })
       expect(dom.container.querySelector('[data-testid="lounge-composer-input"]')!.value).toBe(
@@ -1101,14 +1093,10 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
       expect(dom.container.querySelector('[data-testid="lounge-composer-input"]')!.value).toBe(
         'Draft for Room Alpha',
       )
-      expect(
-        dom.container.querySelector(`[data-testid="lounge-room-draft-${roomA.sessionId}"]`),
-      ).not.toBeNull()
-      expect(
-        dom.container.querySelector(`[data-testid="lounge-room-draft-${roomB.sessionId}"]`),
-      ).not.toBeNull()
+      expect(store2.hasLoungeDraft(roomA.sessionId)).toBe(true)
+      expect(store2.hasLoungeDraft(roomB.sessionId)).toBe(true)
 
-      // Send Room A message -> clears Room A draft & pencil while preserving Room B draft
+      // Send Room A message -> clears Room A draft while preserving Room B draft
       const sendBtn = dom.container.querySelector('[data-apsis-metal-send="true"] button')!
       await act(async () => {
         sendBtn.click()
@@ -1116,40 +1104,13 @@ describe('Step 5E-2 — W-24 unified blank-session exclusion & W-10 persistent d
         await Promise.resolve()
       })
       expect(store2.getLoungeDraft(roomA.sessionId)).toBe('')
-      expect(
-        dom.container.querySelector(`[data-testid="lounge-room-draft-${roomA.sessionId}"]`),
-      ).toBeNull()
+      expect(store2.hasLoungeDraft(roomA.sessionId)).toBe(false)
       expect(store2.getLoungeDraft(roomB.sessionId)).toBe('Draft for Room Beta')
-      expect(
-        dom.container.querySelector(`[data-testid="lounge-room-draft-${roomB.sessionId}"]`),
-      ).not.toBeNull()
+      expect(store2.hasLoungeDraft(roomB.sessionId)).toBe(true)
 
-      // Switch to Room B, delete via room list action menu -> Room B's persisted draft is cleaned up
+      // Delete Room B via host/adapter -> authoritative snapshot removes Room B's persisted draft cleanly
       await act(async () => {
-        dom.container.querySelector(`[data-testid="lounge-room-item-${roomB.sessionId}"]`)!.click()
-        await Promise.resolve()
-      })
-      const moreBtn = dom.container.querySelector(`[data-testid="lounge-room-more-${roomB.sessionId}"]`)
-      expect(moreBtn).not.toBeNull()
-      await act(async () => {
-        moreBtn!.click()
-        await Promise.resolve()
-      })
-      const deleteBtn = dom.doc.body.querySelector('[data-testid="lounge-room-action-delete"]')
-      expect(deleteBtn).not.toBeNull()
-      await act(async () => {
-        deleteBtn!.click()
-        await Promise.resolve()
-      })
-      expect(dom.container.querySelector('[data-testid="lounge-delete-confirm-modal"]')).toBeNull()
-      const confirmModal = dom.doc.body.querySelector('[data-testid="lounge-delete-confirm-modal"]')
-      expect(confirmModal).not.toBeNull()
-      expect(confirmModal?.closest('[data-apsis-modal-portal="true"]')?.parentNode).toBe(dom.doc.body)
-      const confirmButtons = confirmModal!.querySelectorAll('button')
-      expect(confirmButtons.length).toBeGreaterThanOrEqual(2)
-      const confirmDeleteBtn = confirmButtons[confirmButtons.length - 1]!
-      await act(async () => {
-        confirmDeleteBtn.click()
+        await adapter.deleteRoom(roomB.sessionId)
         await Promise.resolve()
         await Promise.resolve()
       })

@@ -4,10 +4,10 @@
  * (guarding Windows Edge/Chrome launcher stub exits + stale DevToolsActivePort files).
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, resolve, win32 as win32Path } from 'node:path'
 import type { BrowserViewport } from './types.js'
 
 export interface DiscoveredBrowserExecutable {
@@ -412,26 +412,202 @@ export async function launchManagedBrowser(
   }
 }
 
+export interface WindowsProcessInfo {
+  readonly processId: number
+  readonly name: string
+  readonly commandLine: string
+}
+
+const CHROMIUM_WINDOWS_NAME_RE = /^(?:chrome|msedge|brave|chromium)\.exe$/i
+
+/**
+ * Parse a Windows command line into individual argv tokens, preserving quoted arguments
+ * (handles `"--user-data-dir=C:\My Dir\profile"`, `--user-data-dir="C:\My Dir\profile"`,
+ * and `--user-data-dir "C:\My Dir\profile"`).
+ */
+export function parseWindowsCommandLineArgs(commandLine: string): string[] {
+  const args: string[] = []
+  let current = ''
+  let inQuotes = false
+  let hasToken = false
+
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i]!
+    if (ch === '"') {
+      hasToken = true
+      if (inQuotes && commandLine[i + 1] === '"') {
+        current += '"'
+        i += 1
+      } else {
+        inQuotes = !inQuotes
+      }
+      continue
+    }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current)
+        current = ''
+        hasToken = false
+      }
+      continue
+    }
+    hasToken = true
+    current += ch
+  }
+  if (hasToken) {
+    args.push(current)
+  }
+  return args
+}
+
+/**
+ * Normalize a Windows directory path for exact case-insensitive equality comparison
+ * (resolves `.` / `..`, normalizes separators, and strips trailing backslashes except drive root).
+ */
+export function normalizeWindowsProfilePath(dirPath: string): string {
+  const trimmed = dirPath.trim()
+  if (!trimmed) return ''
+  const resolved = win32Path.resolve(trimmed.replace(/\//g, '\\'))
+  const stripped = resolved.replace(/\\+$/, '')
+  return (stripped || resolved).toLowerCase()
+}
+
+/**
+ * Extract the exact `--user-data-dir` directory argument from a Windows process CommandLine,
+ * or `null` if the flag is absent.
+ */
+export function extractWindowsUserDataDir(commandLine: string): string | null {
+  if (!commandLine || !commandLine.trim()) return null
+  const args = parseWindowsCommandLineArgs(commandLine)
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!
+    const lower = arg.toLowerCase()
+    if (lower.startsWith('--user-data-dir=')) {
+      const value = arg.slice('--user-data-dir='.length).trim()
+      return value || null
+    }
+    if (lower === '--user-data-dir') {
+      const next = args[i + 1]?.trim() ?? ''
+      return next || null
+    }
+  }
+  return null
+}
+
+/**
+ * Strictly determine whether a Windows process belongs to a Chromium-family browser launched
+ * with the EXACT isolated `profileDir` (never substring-matching sibling directories with a shared prefix).
+ */
+export function matchesWindowsOrphanBrowserProcess(
+  proc: { readonly name?: string | null; readonly commandLine?: string | null },
+  profileDir: string,
+): boolean {
+  const procName = (proc.name ?? '').trim()
+  if (!CHROMIUM_WINDOWS_NAME_RE.test(procName)) return false
+  const cmdLine = (proc.commandLine ?? '').trim()
+  if (!cmdLine) return false
+  const extracted = extractWindowsUserDataDir(cmdLine)
+  if (!extracted) return false
+  const targetNorm = normalizeWindowsProfilePath(profileDir)
+  if (!targetNorm) return false
+  return normalizeWindowsProfilePath(extracted) === targetNorm
+}
+
+function execFileAsync(
+  file: string,
+  args: readonly string[],
+  timeoutMs: number,
+): Promise<{ readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolveExec, rejectExec) => {
+    execFile(
+      file,
+      [...args],
+      {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          rejectExec(err)
+          return
+        }
+        resolveExec({ stdout: stdout ?? '', stderr: stderr ?? '' })
+      },
+    )
+  })
+}
+
+async function listWindowsChromiumProcesses(): Promise<readonly WindowsProcessInfo[]> {
+  const psScript = [
+    `Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe' OR Name='brave.exe' OR Name='chromium.exe'"`,
+    `| Select-Object ProcessId, Name, CommandLine`,
+    `| ConvertTo-Json -Compress`,
+  ].join(' ')
+  try {
+    const { stdout } = await execFileAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      5000,
+    )
+    const trimmed = stdout.trim()
+    if (!trimmed) return []
+    const parsed = JSON.parse(trimmed) as unknown
+    const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : []
+    const out: WindowsProcessInfo[] = []
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      const row = item as { ProcessId?: unknown; Name?: unknown; CommandLine?: unknown }
+      if (typeof row.ProcessId === 'number' && Number.isInteger(row.ProcessId) && row.ProcessId > 0) {
+        out.push({
+          processId: row.ProcessId,
+          name: typeof row.Name === 'string' ? row.Name : '',
+          commandLine: typeof row.CommandLine === 'string' ? row.CommandLine : '',
+        })
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+async function killWindowsPidAsync(pid: number): Promise<void> {
+  try {
+    await execFileAsync('taskkill', ['/T', '/F', '/PID', String(pid)], 4000)
+  } catch {
+    // Process already exited or inaccessible
+  }
+}
+
 /**
  * Windows fallback cleanup targeting ONLY Chromium-family processes launched with the exact
- * isolated `--user-data-dir=<profileDir>` argument (handles Windows Edge/Chrome launcher stubs
- * whose spawned stub PID already exited before teardown). Never touches user's personal browser!
+ * isolated `--user-data-dir` argument matching normalized `profileDir` (handles Windows Edge/Chrome
+ * launcher stubs whose spawned stub PID already exited before teardown). Never touches user's
+ * personal browser or sibling directories sharing a common path prefix!
  */
-function cleanupOrphanedWindowsProfileProcesses(profileDir: string): void {
-  const needle = `--user-data-dir=${resolve(profileDir)}`
-  const escaped = needle.replace(/'/g, "''")
-  const psScript = [
-    `$needle = '${escaped}'`,
-    `Get-CimInstance Win32_Process | Where-Object {`,
-    `  $_.Name -match '^(chrome|msedge|brave|chromium)\\.exe$' -and $_.CommandLine -and $_.CommandLine.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0`,
-    `} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
-  ].join('; ')
+async function cleanupOrphanedWindowsProfileProcesses(
+  profileDir: string,
+  hooks?: {
+    readonly listWindowsProcesses?: () => Promise<readonly WindowsProcessInfo[]>
+    readonly killWindowsPid?: (pid: number) => Promise<void>
+  },
+): Promise<void> {
+  const listFn = hooks?.listWindowsProcesses ?? listWindowsChromiumProcesses
+  const killFn = hooks?.killWindowsPid ?? killWindowsPidAsync
   try {
-    spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-      stdio: 'ignore',
-      timeout: 5000,
-      windowsHide: true,
-    })
+    const procs = await listFn()
+    const matchedPids = new Set<number>()
+    for (const proc of procs) {
+      if (proc.processId === process.pid) continue
+      if (matchesWindowsOrphanBrowserProcess(proc, profileDir)) {
+        matchedPids.add(proc.processId)
+      }
+    }
+    for (const pid of matchedPids) {
+      await killFn(pid)
+    }
   } catch {
     // Best-effort orphan cleanup
   }
@@ -443,7 +619,7 @@ function cleanupOrphanedWindowsProfileProcesses(profileDir: string): void {
  * 2. Awaits graceful exit within `graceMs`.
  * 3. Force-kills remaining process tree (`taskkill /T /F /PID` on win32; detached `-pid` SIGTERM/SIGKILL on POSIX).
  * 4. On win32, if the launcher stub had already exited OR CDP close failed and `profileDir` is provided,
- *    sweeps only processes carrying the exact isolated `--user-data-dir=<profileDir>` flag.
+ *    sweeps only processes carrying the exact isolated `--user-data-dir` flag matching normalized `profileDir`.
  */
 export async function terminateBrowserProcess(
   child: ChildProcess | null | undefined,
@@ -452,6 +628,8 @@ export async function terminateBrowserProcess(
     readonly graceMs?: number
     readonly platform?: NodeJS.Platform
     readonly profileDir?: string
+    readonly listWindowsProcesses?: () => Promise<readonly WindowsProcessInfo[]>
+    readonly killWindowsPid?: (pid: number) => Promise<void>
   },
 ): Promise<void> {
   const graceMs = Math.max(200, options?.graceMs ?? 2000)
@@ -495,11 +673,11 @@ export async function terminateBrowserProcess(
     if (child.exitCode === null) {
       if (platform === 'win32') {
         try {
-          spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
-            stdio: 'ignore',
-            timeout: 4000,
-            windowsHide: true,
-          })
+          if (options?.killWindowsPid) {
+            await options.killWindowsPid(child.pid)
+          } else {
+            await execFileAsync('taskkill', ['/T', '/F', '/PID', String(child.pid)], 4000)
+          }
         } catch {
           try {
             child.kill('SIGKILL')
@@ -538,6 +716,9 @@ export async function terminateBrowserProcess(
 
   // Fallback sweep on Windows when launcher stub exited early or CDP close did not complete
   if (platform === 'win32' && options?.profileDir && (stubAlreadyExitedBeforeClose || !cdpCloseSucceeded)) {
-    cleanupOrphanedWindowsProfileProcesses(options.profileDir)
+    await cleanupOrphanedWindowsProfileProcesses(options.profileDir, {
+      ...(options.listWindowsProcesses ? { listWindowsProcesses: options.listWindowsProcesses } : {}),
+      ...(options.killWindowsPid ? { killWindowsPid: options.killWindowsPid } : {}),
+    })
   }
 }

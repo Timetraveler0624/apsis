@@ -14,6 +14,7 @@ import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { ApsisThinkingOrb } from '../fx/index.js'
 import { animateFlipSlot, cancelSpringSlot, type FlipRectLike } from '../motion/springEngine.js'
 import { renderPresetAvatarIcon } from '../shared/avatar-presets.js'
+import { isSafeAvatarUrl } from '../shared/avatar-utils.js'
 import { formatSingleAvatarInitial, type NavigationCharacterItem } from './session-model.js'
 import { WorkshopPanelFallbackIcon, type WorkshopPanelItem } from './workshop-panels.js'
 import css from './ApsisLeftRail.module.css'
@@ -169,13 +170,7 @@ function cx(...values: readonly (string | false | null | undefined)[]): string {
 }
 
 function isImageAvatar(avatar: string | undefined): boolean {
-  if (!avatar) return false
-  return (
-    avatar.startsWith('http://') ||
-    avatar.startsWith('https://') ||
-    avatar.startsWith('data:image/') ||
-    avatar.startsWith('/')
-  )
+  return isSafeAvatarUrl(avatar)
 }
 
 function avatarGlyph(displayName: string, avatar?: string): string {

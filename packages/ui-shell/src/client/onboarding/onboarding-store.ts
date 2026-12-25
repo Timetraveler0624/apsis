@@ -748,7 +748,7 @@ export function createApsisOnboardingController(
 
       const locale = deps.getLocale?.() || 'zh'
       const metadata = deps.getAccountUi?.()?.clientMetadata?.(locale) ?? {
-        version: '0.2.2-rc.3',
+        version: '0.3.0-rc.5',
         locale,
         timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
       }

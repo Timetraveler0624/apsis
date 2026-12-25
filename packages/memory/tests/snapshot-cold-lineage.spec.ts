@@ -197,7 +197,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
         appendPluginRecord(groupSession, 'plugin:apsis-group-chat/session' as any, {
           groupId: 'grp_incog_1',
           title: 'Secret Salon',
-          memberAgentIds: ['clair', 'liora'],
+          memberAgentIds: ['celia', 'lyra'],
           maxRelayHops: 2,
           routingMode: 'mention_only',
           memoryMode: 'incognito',

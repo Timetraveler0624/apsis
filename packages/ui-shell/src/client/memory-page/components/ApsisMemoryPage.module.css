@@ -167,30 +167,6 @@
     flex: none;
   }
 
-  .navConflictPill {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: var(--apsis-badge-pad);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-warn-fill);
-    box-shadow: var(--apsis-warn-ring);
-    color: var(--apsis-warn);
-    font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-regular);
-    line-height: 1;
-    font-variant-numeric: tabular-nums;
-    flex: none;
-  }
-
-  .navPausedDot {
-    width: var(--apsis-status-dot);
-    height: var(--apsis-status-dot);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-warn);
-    flex: none;
-  }
-
   .createNavBtn {
     color: var(--apsis-text-dim);
   }
@@ -391,14 +367,6 @@
     font-weight: var(--apsis-weight-regular);
     line-height: 1;
     font-variant-numeric: tabular-nums;
-  }
-
-  .tabRunningDot {
-    width: var(--apsis-status-dot);
-    height: var(--apsis-status-dot);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-link);
-    flex: none;
   }
 
   .tabContent {

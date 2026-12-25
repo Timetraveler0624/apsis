@@ -31,6 +31,7 @@ import {
 import type { ShellTranslate } from '../../i18n.js'
 import {
   getSharedApsisDraftStore,
+  MAX_DRAFT_CHARS,
   type ApsisDraftStore,
 } from '../../navigation/draft-store.js'
 import { scoreFuzzyMatch } from '../../navigation/session-model.js'
@@ -617,6 +618,40 @@ export function LoungeComposer({
   const dragDepthRef = useRef(0)
   const composingRef = useRef(false)
   const mountedRef = useRef(true)
+  // U02: Distinguish local draft writes from external storage mutations so >32K local input
+  // is never overwritten by draft-store's persistence clamp (or unrelated room draft updates).
+  const writingLocalDraftRef = useRef(false)
+  const lastObservedStoreDraftRef = useRef<string>(draftStore.getLoungeDraft(room.sessionId))
+
+  const persistLocalDraft = useCallback(
+    (sessionId: string, nextValue: string) => {
+      writingLocalDraftRef.current = true
+      try {
+        draftStore.setLoungeDraft(sessionId, nextValue)
+        if (currentRoomIdRef.current === sessionId) {
+          lastObservedStoreDraftRef.current = draftStore.getLoungeDraft(sessionId)
+        }
+      } finally {
+        writingLocalDraftRef.current = false
+      }
+    },
+    [draftStore],
+  )
+
+  const clearPersistedLocalDraft = useCallback(
+    (sessionId: string) => {
+      writingLocalDraftRef.current = true
+      try {
+        draftStore.clearLoungeDraft(sessionId)
+        if (currentRoomIdRef.current === sessionId) {
+          lastObservedStoreDraftRef.current = ''
+        }
+      } finally {
+        writingLocalDraftRef.current = false
+      }
+    },
+    [draftStore],
+  )
 
   useEffect(() => {
     mountedRef.current = true
@@ -639,6 +674,7 @@ export function LoungeComposer({
     if (prevRoomIdRef.current !== room.sessionId) {
       prevRoomIdRef.current = room.sessionId
       const restored = draftStore.getLoungeDraft(room.sessionId)
+      lastObservedStoreDraftRef.current = restored
       textRef.current = restored
       setText(restored)
       setSubmitting(false)
@@ -651,9 +687,18 @@ export function LoungeComposer({
   // Stay in sync when another surface (e.g. Star Atlas floating window or Focus Lounge) updates this room's text draft.
   useEffect(() => {
     return draftStore.state.subscribe(() => {
-      if (!mountedRef.current || composingRef.current || initialMentionOpen) return
+      if (
+        !mountedRef.current ||
+        composingRef.current ||
+        initialMentionOpen ||
+        writingLocalDraftRef.current
+      ) {
+        return
+      }
       const activeId = currentRoomIdRef.current
       const external = draftStore.getLoungeDraft(activeId)
+      if (external === lastObservedStoreDraftRef.current) return
+      lastObservedStoreDraftRef.current = external
       if (external !== textRef.current) {
         bumpLoungeDraftRevision(draftStore, activeId)
         textRef.current = external
@@ -683,7 +728,7 @@ export function LoungeComposer({
     bumpLoungeDraftRevision(draftStore, room.sessionId)
     textRef.current = nextText
     setText(nextText)
-    draftStore.setLoungeDraft(room.sessionId, nextText)
+    persistLocalDraft(room.sessionId, nextText)
     setMentionSpan(null)
     setMentionDismissed(false)
     setActiveMentionIdx(0)
@@ -701,7 +746,7 @@ export function LoungeComposer({
     } else {
       focusCaret()
     }
-  }, [pendingMention, draftStore, room.sessionId])
+  }, [pendingMention, draftStore, persistLocalDraft, room.sessionId])
 
   const relayActive = isRoomRelayActive(room.relay)
   // Strict §3/§5 single-protagonist mutex: BorderBeam lights up ONLY during `speaking`.
@@ -979,7 +1024,7 @@ export function LoungeComposer({
       bumpLoungeDraftRevision(draftStore, room.sessionId)
       textRef.current = nextText
       setText(nextText)
-      draftStore.setLoungeDraft(room.sessionId, nextText)
+      persistLocalDraft(room.sessionId, nextText)
       setMentionSpan(null)
       setMentionDismissed(false)
       setActiveMentionIdx(0)
@@ -998,7 +1043,7 @@ export function LoungeComposer({
         focusCaret()
       }
     },
-    [mentionSpan, text, draftStore, room.sessionId],
+    [mentionSpan, text, draftStore, persistLocalDraft, room.sessionId],
   )
 
   const ingestFiles = useCallback(
@@ -1120,7 +1165,7 @@ export function LoungeComposer({
     setSubmitting(true)
     textRef.current = ''
     setText('')
-    draftStore.clearLoungeDraft(targetRoomId)
+    clearPersistedLocalDraft(targetRoomId)
     clearStagedLoungeAttachments(draftStore, targetRoomId, { revokeBlobUrls: false })
     bumpLoungeDraftRevision(draftStore, targetRoomId)
     const sendGuard = getLoungeDraftGuardState(draftStore, targetRoomId)
@@ -1164,9 +1209,9 @@ export function LoungeComposer({
           draftStore.getLoungeDraft(targetRoomId).length === 0
         if (composerUntouched) {
           if (snapshotText.length > 0) {
-            draftStore.setLoungeDraft(targetRoomId, snapshotText)
             textRef.current = snapshotText
             setText(snapshotText)
+            persistLocalDraft(targetRoomId, snapshotText)
           }
           if (snapshotAttachments.length > 0) {
             setStagedLoungeAttachments(draftStore, targetRoomId, snapshotAttachments)
@@ -1176,7 +1221,7 @@ export function LoungeComposer({
       } else {
         // User switched away or transitioned Focus <-> Atlas without touching this room's draft: restore to owning room caches.
         if (snapshotText.length > 0 && draftStore.getLoungeDraft(targetRoomId).length === 0) {
-          draftStore.setLoungeDraft(targetRoomId, snapshotText)
+          persistLocalDraft(targetRoomId, snapshotText)
         }
         if (
           snapshotAttachments.length > 0 &&
@@ -1209,6 +1254,8 @@ export function LoungeComposer({
     onSend,
     draftStore,
     adapter,
+    clearPersistedLocalDraft,
+    persistLocalDraft,
   ])
 
   const handleStop = useCallback(() => {
@@ -1344,6 +1391,17 @@ export function LoungeComposer({
     </div>
   ) : null
 
+  const exceedsDraftLimit = text.length > MAX_DRAFT_CHARS
+  const isEnUi =
+    t('lounge.composer.send') === 'Send' ||
+    (t('lounge.composer.send') === 'lounge.composer.send' &&
+      adapter.locale.getSnapshot() === 'en')
+  const draftLimitNoticeText = exceedsDraftLimit
+    ? isEnUi
+      ? `Text is ${text.length.toLocaleString()} chars (above the ${MAX_DRAFT_CHARS.toLocaleString()}-char draft persistence limit). Full input stays intact here; only the first ${MAX_DRAFT_CHARS.toLocaleString()} chars persist across reload.`
+      : `当前文本共 ${text.length.toLocaleString()} 字（超过 ${MAX_DRAFT_CHARS.toLocaleString()} 字草稿持久化上限）。完整内容已保留在输入框中不会截断；刷新页面后仅恢复前 ${MAX_DRAFT_CHARS.toLocaleString()} 字。`
+    : null
+
   return (
     <div
       className={cx(css.composerDock, variant === 'embedded' && css.composerDockEmbedded)}
@@ -1354,6 +1412,15 @@ export function LoungeComposer({
     >
       <div ref={composerWrapRef} className={css.composerWrap}>
         {memberStrip}
+        {draftLimitNoticeText && (
+          <div
+            className={css.draftLimitHint}
+            role="status"
+            data-testid="lounge-composer-draft-limit-hint"
+          >
+            {draftLimitNoticeText}
+          </div>
+        )}
         {attachErrors.length > 0 && (
           <div className={css.attachErrorBar} role="alert" data-testid="lounge-attach-error">
             <span>{attachErrors.join(' · ')}</span>
@@ -1436,7 +1503,7 @@ export function LoungeComposer({
                   bumpLoungeDraftRevision(draftStore, room.sessionId)
                   textRef.current = next
                   setText(next)
-                  draftStore.setLoungeDraft(room.sessionId, next)
+                  persistLocalDraft(room.sessionId, next)
                   if (!composingRef.current) {
                     syncMentionAtCaret(next, event.target.selectionStart)
                   }

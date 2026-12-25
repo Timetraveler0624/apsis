@@ -288,11 +288,18 @@ export interface ApsisCoreInfraSnapshotLike {
   readonly lastError?: ApsisLastErrorLike | null
 }
 
+export type ApsisTopicAvailability = 'loading' | 'ready' | 'unavailable' | 'disconnected'
+
 export interface ApsisCoreInfraClientLike {
   readonly store: HostObservable<ApsisCoreInfraSnapshotLike | null>
   topicStore?<T>(topic: string, fallbackSnapshotUrl?: string): HostObservable<T | null>
   refresh?(topic?: string): Promise<void>
   clearCompactionError?(sessionId: string): Promise<boolean | void>
+  getInstanceId?(): string | null
+  getTopicStatus?(topic: string): ApsisTopicAvailability
+  subscribeTopicStatus?(topic: string, listener: () => void): () => void
+  subscribeInstanceChange?(listener: (nextInstanceId: string) => void): () => void
+  subscribeTopicReset?(topic: string, listener: () => void): () => void
 }
 
 // -- @apsis-ai/memory -------------------------------------------------------
@@ -814,7 +821,6 @@ export interface ApsisMemoryClientLike {
   importBundle?(
     options: ApsisImportMemoryBundleInputLike,
   ): Promise<ApsisImportMemoryBundleResultLike>
-  clearLastError?(): Promise<{ readonly cleared: boolean }>
 }
 
 // -- @apsis-ai/agent-profile ------------------------------------------------
@@ -973,15 +979,6 @@ export interface ApsisRollbackManagedPersonaVersionResultLike {
   readonly persona: ApsisPersonaReadResultLike
 }
 
-export interface ApsisCustomBundleBackupSummaryLike {
-  readonly backupId: string
-  readonly bundleId: string
-  readonly bundleDir: string
-  readonly existedBefore: boolean
-  readonly createdAt: string
-  readonly note?: string
-}
-
 export interface ApsisTurnVersionEntryLike {
   readonly version: number
   readonly replacedAt: string
@@ -1129,7 +1126,6 @@ export interface ApsisAgentProfileSnapshotLike {
   readonly userPersonas?: readonly ApsisUserPersonaRecordLike[]
   readonly availablePresets?: readonly ApsisModePresetViewLike[]
   readonly sessions?: Readonly<Record<string, ApsisSessionAgentModeViewLike>>
-  readonly customBundleBackups?: readonly ApsisCustomBundleBackupSummaryLike[]
   readonly lastError?: ApsisLastErrorLike | null
 }
 
@@ -1235,12 +1231,6 @@ export interface ApsisAgentProfileClientLike {
   listTurnVersions?(
     sessionId: string,
   ): Promise<readonly ApsisTurnVersionEntryLike[] | ApsisTurnVersionsListResultLike>
-  listCustomBundleBackups?(): Promise<readonly ApsisCustomBundleBackupSummaryLike[]>
-  backupCustomBundle?(
-    bundleId: string,
-    note?: string,
-  ): Promise<ApsisCustomBundleBackupSummaryLike>
-  rollbackCustomBundle?(backupId: string): Promise<ApsisCustomBundleBackupSummaryLike>
 }
 
 // -- @apsis-ai/web-providers ------------------------------------------------
@@ -2568,6 +2558,7 @@ function readSnapshotRevision(snapshot: unknown): number | null {
 
 function createMergedTopicStore<T>(
   upstream: HostObservable<T | null> | undefined,
+  subscribeReset?: (listener: () => void) => () => void,
 ): {
   readonly store: HostObservable<T | null>
   readonly adoptSnapshot: (snapshot: T | null | undefined) => void
@@ -2576,6 +2567,7 @@ function createMergedTopicStore<T>(
   let lastUpstream: T | null | undefined = upstream ? upstream.getSnapshot() : undefined
   const listeners = new Set<() => void>()
   let upstreamUnsub: (() => void) | null = null
+  let resetUnsub: (() => void) | null = null
 
   const emit = (): void => {
     for (const listener of [...listeners]) {
@@ -2587,7 +2579,7 @@ function createMergedTopicStore<T>(
     if (Object.is(next, lastUpstream)) return false
     lastUpstream = next
     if (next === null) {
-      // Explicit SSE reconnect/reset clears the monotonic override baseline.
+      // Explicit SSE reconnect/reset or topic removal clears the monotonic override baseline.
       overrideSnapshot = undefined
       return true
     }
@@ -2604,19 +2596,38 @@ function createMergedTopicStore<T>(
   }
 
   const ensureUpstreamSubscription = (): void => {
-    if (!upstream || upstreamUnsub || listeners.size === 0) return
-    upstreamUnsub = upstream.subscribe(() => {
-      const next = upstream.getSnapshot()
-      if (reconcileUpstream(next)) {
-        emit()
-      }
-    })
+    if (listeners.size === 0) return
+    if (upstream && !upstreamUnsub) {
+      upstreamUnsub = upstream.subscribe(() => {
+        const next = upstream.getSnapshot()
+        if (reconcileUpstream(next)) {
+          emit()
+        }
+      })
+    }
+    if (subscribeReset && !resetUnsub) {
+      resetUnsub = subscribeReset(() => {
+        const prevOverride = overrideSnapshot
+        const live = upstream ? upstream.getSnapshot() : null
+        overrideSnapshot = undefined
+        lastUpstream = live
+        if (prevOverride !== undefined || live === null) {
+          emit()
+        }
+      })
+    }
   }
 
   const releaseUpstreamIfIdle = (): void => {
-    if (listeners.size === 0 && upstreamUnsub) {
-      upstreamUnsub()
-      upstreamUnsub = null
+    if (listeners.size === 0) {
+      if (upstreamUnsub) {
+        upstreamUnsub()
+        upstreamUnsub = null
+      }
+      if (resetUnsub) {
+        resetUnsub()
+        resetUnsub = null
+      }
     }
   }
 
@@ -2751,7 +2762,11 @@ export function createHttpTriggersClient(
     typeof coreInfra?.topicStore === 'function'
       ? coreInfra.topicStore<ApsisTriggersSnapshotLike>('triggers', APSIS_TRIGGERS_SNAPSHOT_ENDPOINT)
       : undefined
-  const merged = createMergedTopicStore<ApsisTriggersSnapshotLike>(upstream)
+  const subscribeReset =
+    typeof coreInfra?.subscribeTopicReset === 'function'
+      ? (listener: () => void) => coreInfra.subscribeTopicReset!('triggers', listener)
+      : undefined
+  const merged = createMergedTopicStore<ApsisTriggersSnapshotLike>(upstream, subscribeReset)
 
   const invokeAction = async <R = Record<string, unknown>>(
     request: Readonly<Record<string, unknown>>,
@@ -2885,7 +2900,11 @@ export function createHttpBtwClient(
     typeof coreInfra?.topicStore === 'function'
       ? coreInfra.topicStore<ApsisBtwSnapshotLike>('btw', APSIS_BTW_SNAPSHOT_ENDPOINT)
       : undefined
-  const merged = createMergedTopicStore<ApsisBtwSnapshotLike>(upstream)
+  const subscribeReset =
+    typeof coreInfra?.subscribeTopicReset === 'function'
+      ? (listener: () => void) => coreInfra.subscribeTopicReset!('btw', listener)
+      : undefined
+  const merged = createMergedTopicStore<ApsisBtwSnapshotLike>(upstream, subscribeReset)
 
   const invokeAction = async <R = Record<string, unknown>>(
     request: Readonly<Record<string, unknown>>,
@@ -3050,22 +3069,28 @@ export function readApsisClients(ctx: ApsisServiceLookupLike | null | undefined)
 
   let triggers = readService<ApsisTriggersClientLike>('apsisTriggersClient')
   if (!triggers && coreInfra && typeof coreInfra.topicStore === 'function') {
-    let cached = synthesizedTriggersClientCache.get(coreInfra)
-    if (!cached) {
-      cached = createHttpTriggersClient(coreInfra)
-      synthesizedTriggersClientCache.set(coreInfra, cached)
+    const triggersStatus = readApsisTopicStatus(coreInfra, 'triggers')
+    if (triggersStatus !== 'unavailable') {
+      let cached = synthesizedTriggersClientCache.get(coreInfra)
+      if (!cached) {
+        cached = createHttpTriggersClient(coreInfra)
+        synthesizedTriggersClientCache.set(coreInfra, cached)
+      }
+      triggers = cached
     }
-    triggers = cached
   }
 
   let btw = readService<ApsisBtwClientLike>('apsisBtwClient')
   if (!btw && coreInfra && typeof coreInfra.topicStore === 'function') {
-    let cached = synthesizedBtwClientCache.get(coreInfra)
-    if (!cached) {
-      cached = createHttpBtwClient(coreInfra)
-      synthesizedBtwClientCache.set(coreInfra, cached)
+    const btwStatus = readApsisTopicStatus(coreInfra, 'btw')
+    if (btwStatus !== 'unavailable') {
+      let cached = synthesizedBtwClientCache.get(coreInfra)
+      if (!cached) {
+        cached = createHttpBtwClient(coreInfra)
+        synthesizedBtwClientCache.set(coreInfra, cached)
+      }
+      btw = cached
     }
-    btw = cached
   }
 
   return {
@@ -3109,6 +3134,45 @@ export function shallowEqualRecord<T>(a: T, b: T): boolean {
 
 const NOOP_UNSUBSCRIBE = (): void => {}
 const NOOP_SUBSCRIBE = (_listener: () => void): (() => void) => NOOP_UNSUBSCRIBE
+
+/**
+ * Reads the current availability of a multiplexed core-infra topic (`C07`).
+ * Returns `undefined` when `coreInfra` is absent or does not expose topic status tracking.
+ */
+export function readApsisTopicStatus(
+  coreInfra: ApsisCoreInfraClientLike | null | undefined,
+  topic: string,
+): ApsisTopicAvailability | undefined {
+  if (!coreInfra || typeof coreInfra.getTopicStatus !== 'function') return undefined
+  try {
+    return coreInfra.getTopicStatus(topic)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Reactively subscribes to a core-infra multiplexed topic's availability (`loading` / `ready` /
+ * `unavailable` / `disconnected`) so UI guards distinguish disabled optional plugins from
+ * in-flight loading or transient disconnection (`C07`).
+ */
+export function useApsisTopicStatus(
+  coreInfra: ApsisCoreInfraClientLike | null | undefined,
+  topic: string,
+): ApsisTopicAvailability | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      coreInfra && typeof coreInfra.subscribeTopicStatus === 'function'
+        ? coreInfra.subscribeTopicStatus(topic, listener)
+        : NOOP_UNSUBSCRIBE,
+    [coreInfra, topic],
+  )
+  const getSnapshot = useCallback(
+    () => readApsisTopicStatus(coreInfra, topic),
+    [coreInfra, topic],
+  )
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
 
 /**
  * Subscribes to an optional `HostObservable` store without breaking hook ordering

@@ -18,6 +18,7 @@ import {
 } from '../i18n.js'
 import { ApsisThinkingOrb } from '../fx/index.js'
 import { renderPresetAvatarIcon } from '../shared/avatar-presets.js'
+import { isSafeAvatarUrl } from '../shared/avatar-utils.js'
 import {
   normalizeApsisSessionId,
   resolveSessionAgentView,
@@ -231,13 +232,7 @@ function cx(...values: readonly (string | false | null | undefined)[]): string {
 }
 
 function isImageAvatar(avatar: string | undefined): boolean {
-  if (!avatar) return false
-  return (
-    avatar.startsWith('http://') ||
-    avatar.startsWith('https://') ||
-    avatar.startsWith('data:image/') ||
-    avatar.startsWith('/')
-  )
+  return isSafeAvatarUrl(avatar)
 }
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect

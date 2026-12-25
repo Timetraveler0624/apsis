@@ -119,6 +119,7 @@ export class MemoryIndexWorkerClient {
   private embeddingConfig: MemoryEmbeddingConfig
   private readonly modelsCacheDir: string
   private readonly liveWorkers = new Set<Worker>()
+  private readonly reportedUsageBatchIds = new Set<string>()
   private readonly onEmbeddingUsage?: (usage: EmbeddingUsageMeta) => void
   private readonly onEmbeddingStatus?: (status: MemoryEmbeddingRuntimeStatus) => void
 
@@ -138,6 +139,23 @@ export class MemoryIndexWorkerClient {
 
   get isWriting(): boolean {
     return this.activeWriteCount > 0
+  }
+
+  get isIdle(): boolean {
+    return this.activeWriteCount === 0 && this.pending.size === 0
+  }
+
+  private reportEmbeddingUsageOnce(usage: EmbeddingUsageMeta | undefined): void {
+    if (!usage) return
+    if (usage.batchId) {
+      if (this.reportedUsageBatchIds.has(usage.batchId)) return
+      this.reportedUsageBatchIds.add(usage.batchId)
+      if (this.reportedUsageBatchIds.size > 512) {
+        const oldest = this.reportedUsageBatchIds.values().next().value
+        if (oldest !== undefined) this.reportedUsageBatchIds.delete(oldest)
+      }
+    }
+    this.onEmbeddingUsage?.(usage)
   }
 
   private ensureWorker(): Worker {
@@ -184,6 +202,8 @@ export class MemoryIndexWorkerClient {
         }
         if (msg.event === 'embedding_status' && this.worker === w) {
           this.onEmbeddingStatus?.(msg.status)
+        } else if (msg.event === 'embedding_usage' && this.worker === w) {
+          this.reportEmbeddingUsageOnce(msg.usage)
         }
         return
       }
@@ -392,7 +412,7 @@ export class MemoryIndexWorkerClient {
         options?.timeoutMs ?? 180_000,
       )
       if (res.apiUsage) {
-        this.onEmbeddingUsage?.(res.apiUsage)
+        this.reportEmbeddingUsageOnce(res.apiUsage)
       }
       return res
     } finally {
@@ -745,7 +765,7 @@ export class MemoryIndexWorkerClient {
         timeoutMs,
       )
       if (data.apiUsage) {
-        this.onEmbeddingUsage?.(data.apiUsage)
+        this.reportEmbeddingUsageOnce(data.apiUsage)
       }
       return {
         hits: data.hits,

@@ -326,6 +326,9 @@ function makeFakeHost(sandboxDir: string) {
     list: async () => [...persisted.values()].map(v => ({ header: v.header })),
     stat: async (id: SessionId) =>
       persisted.has(String(id)) ? { location: { kind: 'memory', path: String(id) } } : undefined,
+    delete: async (id: SessionId) => {
+      persisted.delete(String(id))
+    },
   } as unknown as Context['sessionPersistence'])
 
   root.provide('sessionQuery', {
@@ -368,7 +371,7 @@ function makeFakeHost(sandboxDir: string) {
   root.provide('apsisAgentProfile' as never, {
     resolveAgentIdForSession: (sessionOrId: Session | string) => {
       const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
-      return boundProfiles.get(sid)?.agentId ?? 'liora'
+      return boundProfiles.get(sid)?.agentId ?? 'lyra'
     },
     hasSessionStarted: (sessionOrId: Session | string) => {
       const s = typeof sessionOrId === 'string' ? sessions.get(sessionOrId) : sessionOrId
@@ -577,7 +580,7 @@ function makeFakeHost(sandboxDir: string) {
   const memFork = root.plugin(ApsisMemory, {
     memoryRootDir: join(sandboxDir, 'memory'),
     externalIndexRootDir: join(sandboxDir, 'cache', 'memory-index'),
-    defaultAgentId: 'liora',
+    defaultAgentId: 'lyra',
     embedding: { mode: 'disabled' },
     autoDreamOnIdle: false,
   })
@@ -645,7 +648,7 @@ describe('@apsis-ai/btw side-question branches', () => {
           model: 'deepseek-reasoner',
           reasoningEffort: 'medium' as ReasoningEffortId,
         },
-        agentId: 'clair',
+        agentId: 'celia',
         running: true,
         completedTurns: 1,
       })
@@ -730,7 +733,7 @@ describe('@apsis-ai/btw side-question branches', () => {
       // Case A: incognito parent -> child locked to incognito forever (even after promote!)
       const { session: incogParent } = host.createLiveParent({
         id: 'parent-incog',
-        agentId: 'liora',
+        agentId: 'lyra',
         completedTurns: 0,
       })
       host.root.apsisMemory.setSessionMode(incogParent, 'incognito')
@@ -740,7 +743,7 @@ describe('@apsis-ai/btw side-question branches', () => {
       expect(incogCreated.branch.inheritedEventCount).toBe(0)
       expect(host.root.apsisMemory.getSessionMode(incogCreated.branch.sessionId)).toBe('incognito')
       // 0-turn parent bound partner via bindSessionToAgent(preservePreset: true)
-      expect(host.boundProfiles.get(incogCreated.branch.sessionId)?.agentId).toBe('liora')
+      expect(host.boundProfiles.get(incogCreated.branch.sessionId)?.agentId).toBe('lyra')
       expect(host.boundProfiles.get(incogCreated.branch.sessionId)?.preservePreset).toBe(true)
 
       // Promote keeps incognito locked and removes from hiddenSessionIds
@@ -757,7 +760,7 @@ describe('@apsis-ai/btw side-question branches', () => {
       // Case B: write parent -> child locked to readonly (and stays readonly after promote + attaches to workspace)
       host.createLiveParent({
         id: 'parent-write',
-        agentId: 'liora',
+        agentId: 'lyra',
         completedTurns: 1,
       })
       const roCreated = await host.root.apsisBtw.createBranch('parent-write', 'Readonly check?')
@@ -1008,10 +1011,15 @@ describe('@apsis-ai/btw side-question branches', () => {
       expect(postMsgRes.status).toBe(200)
       expect((postMsgRes.json as unknown as BtwMessagesResult).items).toHaveLength(1)
 
-      // Verify `api-session/removed` prunes branch from index
+      // Verify `api-session/removed` (turn-cold / detach) preserves branch in index (`Y03`),
+      // while authoritative `apsis-session/deleted` prunes the branch from index!
       host.root.emit('api-session/removed' as never, branch.sessionId)
-      const afterRemove = host.root.apsisBtw.getSnapshot()
-      expect(afterRemove.branches).toHaveLength(0)
+      const afterDetach = host.root.apsisBtw.getSnapshot()
+      expect(afterDetach.branches).toHaveLength(1)
+
+      host.root.emit('apsis-session/deleted' as never, branch.sessionId)
+      const afterDelete = host.root.apsisBtw.getSnapshot()
+      expect(afterDelete.branches).toHaveLength(0)
       expect(BTW_SSE_TOPIC).toBe('btw')
     } finally {
       await host.dispose()
@@ -1256,8 +1264,8 @@ describe('@apsis-ai/btw side-question branches', () => {
     await new Promise(resolve => setTimeout(resolve, 40))
 
     try {
-      // Cold parent NOT in live sessions, NOT in memory lineage ledger, while active profile fallback is 'liora'
-      const coldId = SessionId('parent-cold-incog-clair')
+      // Cold parent NOT in live sessions, NOT in memory lineage ledger, while active profile fallback is 'lyra'
+      const coldId = SessionId('parent-cold-incog-celia')
       const coldSession = createTestSession(coldId, undefined, {
         version: SESSION_FORMAT_VERSION,
         id: coldId,
@@ -1269,7 +1277,7 @@ describe('@apsis-ai/btw side-question branches', () => {
       appendPluginRecord(
         coldSession,
         'plugin:apsis-agent-profile/binding' as keyof import('@deepseek-ai/dsh-session').PluginRecordMap,
-        { agentId: 'clair', boundAt: new Date().toISOString() } as never,
+        { agentId: 'celia', boundAt: new Date().toISOString() } as never,
       )
       appendPluginRecord(coldSession, 'plugin:apsis-memory/session-mode', {
         mode: 'incognito',
@@ -1297,14 +1305,14 @@ describe('@apsis-ai/btw side-question branches', () => {
       coldSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
       // Change cwd after turn/end -> must also propagate as effective cwd onto child!
       coldSession.append('working-directory/change' as never, { cwd: '/workspace/secret/sub' } as never)
-      host.persisted.set('parent-cold-incog-clair', {
+      host.persisted.set('parent-cold-incog-celia', {
         header: coldSession.header,
         events: [...coldSession.snapshotEvents()],
       })
 
-      const created = await host.root.apsisBtw.createBranch('parent-cold-incog-clair', 'Cold incognito side question')
+      const created = await host.root.apsisBtw.createBranch('parent-cold-incog-celia', 'Cold incognito side question')
       expect(created.branch.memoryMode).toBe('incognito')
-      expect(created.branch.agentId).toBe('clair')
+      expect(created.branch.agentId).toBe('celia')
       expect(host.root.apsisMemory.getSessionMode(created.branch.sessionId)).toBe('incognito')
 
       const childSession = host.sessions.get(created.branch.sessionId)!

@@ -18,8 +18,11 @@ export type RightbarMode = 'collapsed' | 'docked' | 'float' | 'fullscreen'
 /** Top-level v0.3 spatial postures (with `atlas` seam reserved for post-Phase 4). */
 export type ShellPosture = 'home' | 'focus' | 'page' | 'atlas'
 
-/** Wide-screen right wing presentation: fit-content floating card vs full-height docked wing. */
-export type RightbarCardMode = 'floating-card' | 'docked-wing'
+/**
+ * @deprecated Retained solely as a narrow compatibility alias while `index.tsx` finishes removing
+ * the retired `floating-card` seam; the right sidebar always docks full-height (`docked-wing`).
+ */
+export type RightbarCardMode = 'docked-wing'
 
 export interface ShellMetrics {
   /** `--apsis-side-w` (includes left `--apsis-frame-gap`, default 272). */
@@ -99,7 +102,7 @@ export interface ApsisLayoutState {
   readonly rightbarShown: boolean
   /** Reported by `ui-sidebar-right` via `openRightbar(track, fullscreen)`. */
   readonly rightbarFullscreen: boolean
-  /** Wide-screen rightbar presentation (`floating-card` default vs full-height `docked-wing`). */
+  /** @deprecated Always `'docked-wing'`; kept briefly for `index.tsx` compatibility. */
   readonly rightbarCardMode: RightbarCardMode
   /** Persisted visible glass width of the docked rightbar in px, or null for default (`panelW - frameGap`). */
   readonly rightbarWidth: number | null
@@ -137,7 +140,7 @@ export interface ResolvedShellGeometry {
   /** Glass container width for drawer mode (`min(sideW - frameGap, appWidth - 2 * frameGap)`). */
   readonly drawerWidth: number
   readonly rightbarMode: RightbarMode
-  /** Effective rightbar card mode (`floating-card` vs full-height `docked-wing`). */
+  /** @deprecated Always `'docked-wing'`; kept briefly for `index.tsx` compatibility. */
   readonly rightbarCardMode: RightbarCardMode
   /** Grid column 3 width in px (`dockedVisibleW + frameGap` when docked, else `0`). */
   readonly dockedTrackW: number
@@ -309,10 +312,7 @@ export function resolveShellGeometry(
           ? 'docked'
           : 'float'
 
-  const rightbarCardMode: RightbarCardMode =
-    rightbarMode === 'fullscreen'
-      ? 'docked-wing'
-      : state.rightbarCardMode ?? 'docked-wing'
+  const rightbarCardMode: RightbarCardMode = 'docked-wing'
 
   const baseVisibleRightbarW = Math.max(RIGHTBAR_MIN_WIDTH, metrics.panelW - metrics.frameGap)
   const defaultVisibleRightbarW =
@@ -408,7 +408,6 @@ export interface ApsisLayoutStore {
   toggleDrawerPinned(): void
   setFloatingDrawerOpen(open: boolean): void
   focusDrawerSearch(): void
-  setRightbarCardMode(mode: RightbarCardMode): void
   toggleSidebar(): void
   closeDrawer(): void
   setAppWidth(width: number, metrics?: ShellMetrics): void
@@ -423,7 +422,6 @@ export function createApsisLayoutStore(options?: {
   readonly initialWidth?: number
   readonly initialPosture?: ShellPosture
   readonly spatialRailEnabled?: boolean
-  readonly initialRightbarCardMode?: RightbarCardMode
   readonly storage?: StorageLike | null
 }): ApsisLayoutStore {
   const initialWidth =
@@ -443,7 +441,7 @@ export function createApsisLayoutStore(options?: {
     drawerSearchFocusSeq: 0,
     rightbarShown: false,
     rightbarFullscreen: false,
-    rightbarCardMode: options?.initialRightbarCardMode ?? 'docked-wing',
+    rightbarCardMode: 'docked-wing',
     rightbarWidth: readPersistedRightbarWidth(storage, RIGHTBAR_WIDTH_STORAGE_KEY),
     rightbarFloatWidth: readPersistedRightbarWidth(storage, RIGHTBAR_FLOAT_WIDTH_STORAGE_KEY),
     pendingCollapseRightbar: false,
@@ -595,13 +593,6 @@ export function createApsisLayoutStore(options?: {
       }
     },
 
-    setRightbarCardMode(mode: RightbarCardMode) {
-      commit({
-        ...current,
-        rightbarCardMode: mode,
-      })
-    },
-
     toggleSidebar() {
       if (current.spatialRailEnabled) {
         const wideEnoughForPin = current.appWidth >= DRAWER_BREAKPOINT
@@ -702,13 +693,9 @@ export function createApsisLayoutStore(options?: {
         return
       }
       writePersistedRightbarWidth(clamped, storage, RIGHTBAR_WIDTH_STORAGE_KEY)
-      const defaultVisibleW = Math.max(RIGHTBAR_MIN_WIDTH, metrics.panelW - metrics.frameGap)
-      const promotedCardMode: RightbarCardMode =
-        clamped > defaultVisibleW ? 'docked-wing' : current.rightbarCardMode
       commit({
         ...current,
         rightbarWidth: clamped,
-        rightbarCardMode: promotedCardMode,
       })
     },
 

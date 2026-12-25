@@ -339,7 +339,9 @@
     max-width: min(var(--apsis-panel-w), calc(100vw - var(--apsis-space-4)));
     padding: var(--apsis-popover-pad);
     border-radius: var(--apsis-radius-popover);
-    background: var(--apsis-surface-2);
+    background: var(--apsis-popover-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     isolation: isolate;
     color: var(--apsis-text);
@@ -349,11 +351,9 @@
     gap: 2px;
   }
 
-  @supports (backdrop-filter: blur(1px)) {
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
     .popover {
-      background: var(--apsis-popover-fill);
-      -webkit-backdrop-filter: var(--apsis-glass-filter);
-      backdrop-filter: var(--apsis-glass-filter);
+      background: var(--apsis-surface-2);
     }
   }
 

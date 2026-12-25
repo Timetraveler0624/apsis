@@ -16,7 +16,7 @@
 
   .title {
     margin: 0;
-    font-size: var(--apsis-type-xl);
+    font-size: var(--apsis-type-h2);
     font-weight: var(--apsis-weight-medium);
     line-height: var(--apsis-leading-tight);
     color: var(--apsis-text-strong);
@@ -57,12 +57,6 @@
     font-weight: var(--apsis-weight-medium);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-strong);
-  }
-
-  .fieldHint {
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-muted);
   }
 
   .fieldError {
@@ -194,13 +188,6 @@
   .avatarGlyph {
     line-height: 1;
     letter-spacing: var(--apsis-tracking-meta);
-  }
-
-  .avatarActions {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
   }
 
   /* ── Textarea & persona editor ── */

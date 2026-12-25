@@ -647,39 +647,3 @@ export function buildRewrittenCompactionStreamFieldsForGroup(
     ],
   }
 }
-
-/**
- * Side-channel interceptor for host `llm/stream` calls with `purpose === 'compaction'`
- * targeting a group session: rewrites unfrozen request messages into a leak-free neutral
- * third-party meeting-recorder compaction request.
- */
-export function rewriteCompactionStreamOptionsForGroup(
-  options: GenerateOptions,
-  speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>,
-  participantLabels: readonly string[],
-  humanDisplayName = 'User',
-  opts?: {
-    readonly hideHumanIdentity?: boolean
-    readonly groupId?: string
-    readonly memberDisplayNames?: readonly string[]
-    readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
-    readonly humanSpeakerByMessageId?: ReadonlyMap<string, string>
-  },
-): boolean {
-  if (Object.isFrozen(options)) {
-    return false
-  }
-  const rewritten = buildRewrittenCompactionStreamFieldsForGroup(
-    options,
-    speakerByMessageId,
-    participantLabels,
-    humanDisplayName,
-    opts,
-  )
-  if (!rewritten) {
-    return false
-  }
-  options.system = rewritten.system
-  options.messages = rewritten.messages
-  return true
-}

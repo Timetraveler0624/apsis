@@ -29,7 +29,6 @@ import type {
 
 export const APSIS_THEME_STORAGE_KEY = 'apsis.ui-shell.theme.v1'
 export const APSIS_TYPOGRAPHY_STORAGE_KEY = 'apsis.ui-shell.typography.v1'
-export const APSIS_STARTUP_LANDING_STORAGE_KEY = 'apsis.ui-shell.startupLanding.v1'
 export const APSIS_STARTUP_HANDLED_SESSION_KEY = 'apsis.ui-shell.startupHandled.v1'
 
 export const FONT_SANS_OVERRIDE_VAR = '--apsis-font-sans-override'
@@ -451,20 +450,9 @@ export function writePersistedTypography(
   }
 }
 
-export function isStartupLandingMode(value: unknown): value is StartupLandingMode {
-  return value === 'home' || value === 'last-session'
-}
-
 export function readPersistedStartupLanding(_storage?: StorageLike | null): StartupLandingMode {
-  // UX-7.1: Always land on Rain Window Home; ignore any legacy persisted 'last-session' values.
+  // UX-7.1: Always land on Rain Window Home; retained as lightweight stub until shell entry stitch.
   return DEFAULT_STARTUP_LANDING
-}
-
-export function writePersistedStartupLanding(
-  _landing: StartupLandingMode,
-  _storage?: StorageLike | null,
-): void {
-  // UX-7.1: Startup landing is fixed to 'home'; no-op retained for compatibility.
 }
 
 /**
@@ -789,10 +777,6 @@ export function createAppearanceStore(
       writePersistedTypography(typography, storage)
       applyTypographyToDom(typography, true)
       emit()
-    },
-
-    setStartupLanding(_nextLanding) {
-      // UX-7.1: Startup landing is fixed to 'home' so removed UI never strands users on 'last-session'.
     },
 
     async loadLocalSystemFonts(): Promise<LocalFontsLoadResult> {

@@ -79,7 +79,7 @@ export function parseGroupMentions(
     readonly agentId: string
   }
 
-  // Build candidate tokens sorted longest-first so e.g. `@Liora Lin` wins over `@Liora`
+  // Build candidate tokens sorted longest-first so e.g. `@Lyra Lin` wins over `@Lyra`
   const candidates: Array<{ readonly token: string; readonly agentId: string; readonly isAsciiSlug: boolean }> = []
   for (const m of members) {
     candidates.push({ token: m.agentId, agentId: m.agentId, isAsciiSlug: true })

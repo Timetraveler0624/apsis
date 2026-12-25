@@ -1,9 +1,17 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { isSupportedNodeVersion, parseNodeVersion, REQUIRED_NODE_RANGE } from '../src/node-runtime.js'
 
+const rootPackageJsonPath = fileURLToPath(new URL('../../../package.json', import.meta.url))
+
 describe('Desktop system Node.js runtime gate (DSH 0.3.0-rc.5: ^24.22.3 || >=26.13.1)', () => {
-  it('advertises the same range as the root package.json engines field', () => {
-    expect(REQUIRED_NODE_RANGE).toBe('^24.22.3 || >=26.13.1')
+  it('advertises the exact same range as the root package.json engines.node field', () => {
+    const rootPkg = JSON.parse(readFileSync(rootPackageJsonPath, 'utf8')) as {
+      engines?: { node?: string }
+    }
+    expect(rootPkg.engines?.node).toBeTruthy()
+    expect(REQUIRED_NODE_RANGE).toBe(rootPkg.engines?.node)
   })
 
   it('parses v-prefixed, bare, build metadata, and pre-release version strings', () => {

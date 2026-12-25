@@ -77,7 +77,6 @@ export interface ApsisWorkspacePickerProps {
     options?: WorkspaceDeleteRequestOptions,
   ) => void
   readonly directoryFlowEntry?: ModelSlotStoredEntryLike | null
-  readonly directoryFlowCtx?: unknown
   readonly localeFace?: ModelSlotLocaleFaceLike
   readonly t?: ShellTranslate
 }
@@ -216,7 +215,6 @@ export function ApsisWorkspacePicker({
   onCreateWorkspace,
   onRequestDeleteWorkspace,
   directoryFlowEntry = null,
-  directoryFlowCtx,
   localeFace,
   t: providedT,
 }: ApsisWorkspacePickerProps): ReactNode {
@@ -682,7 +680,6 @@ export function createApsisWorkspacePickerSlot(
         onCreateWorkspace={handleCreateWorkspace}
         onRequestDeleteWorkspace={deps.onRequestDeleteWorkspace}
         directoryFlowEntry={directoryFlowEntry}
-        directoryFlowCtx={deps.ctx}
         localeFace={deps.ctx.locale}
         t={t}
       />

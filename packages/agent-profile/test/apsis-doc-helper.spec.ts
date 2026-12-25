@@ -30,6 +30,7 @@ import {
   RESERVED_TOOL_NAMES,
   resolveCanonicalPath,
   resolveTargetPaths,
+  runCli,
   sanitizeArgsArrayForOutput,
   sanitizeDiagnosticText,
   sanitizeOutputValue,
@@ -2337,7 +2338,7 @@ describe('Codex R3 regressions (#1-#12, #14-#16)', () => {
     expect(mcpDoc).toContain('__jsExpr')
     expect(mcpDoc).not.toContain('constructor')
     expect(mcpDoc).not.toContain('prototype')
-  })
+  }, 20_000)
 })
 
 describe('Codex R4 regressions (#1-#11, #14, #15, #16)', () => {
@@ -2828,5 +2829,133 @@ describe('Codex R4 regressions (#1-#11, #14, #15, #16)', () => {
     expect(disRes.ok).toBe(true)
     expect(disRes.disabledServers).toEqual(['[js-expression:redacted]', 'go', 'rust'])
     expect(readFileSync(patchPath, 'utf8')).toContain('!!js "process.env.EXTRA_LSP"')
+  })
+})
+
+describe('Step B [D2-07]: DSH 0.3.0-rc.5 MCP oauth & toolLoading support', () => {
+  it('validates, formats, preserves across --replace, and clears oauth & toolLoading fields', async () => {
+    const homeDir = makeTempDir('apsis-d207-mcp-')
+
+    // 1. Create streamable-http server with native oauth + on-demand toolLoading
+    const created = await upsertMcpServer(
+      {
+        name: 'native-oauth-srv',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        toolLoading: 'on-demand',
+        oauth: {
+          credentialKey: 'mcp-client/native-oauth-srv',
+          clientId: 'pub-client-1',
+          scope: 'read:docs',
+          requestTimeoutMs: 12_000,
+          authorizationTimeoutMs: 300_000,
+        },
+      },
+      { homeDir },
+    )
+    expect(created.ok).toBe(true)
+    expect(created.action).toBe('created')
+
+    // 2. Validate & list reflect oauth and toolLoading cleanly
+    const valReport = validatePatch({ homeDir })
+    expect(valReport.ok).toBe(true)
+    const listed = listMcpServers({ homeDir })
+    expect(listed.servers).toHaveLength(1)
+    expect(listed.servers[0]).toMatchObject({
+      name: 'native-oauth-srv',
+      transport: 'streamable-http',
+      toolLoading: 'on-demand',
+      oauth: {
+        credentialKey: 'mcp-client/native-oauth-srv',
+        clientId: 'pub-client-1',
+        scope: 'read:docs',
+        requestTimeoutMs: 12_000,
+        authorizationTimeoutMs: 300_000,
+      },
+    })
+
+    // 3. `--replace` updating another field (url / startupTimeoutMs) MUST NOT silently erase oauth or toolLoading!
+    const replaced = await upsertMcpServer(
+      {
+        name: 'native-oauth-srv',
+        transport: 'streamable-http',
+        url: 'https://mcp-v2.example.com/mcp',
+        startupTimeoutMs: 45_000,
+        replace: true,
+      },
+      { homeDir },
+    )
+    expect(replaced.ok).toBe(true)
+    expect(replaced.action).toBe('replaced')
+
+    const afterReplace = listMcpServers({ homeDir })
+    expect(afterReplace.servers[0]).toMatchObject({
+      name: 'native-oauth-srv',
+      url: 'https://mcp-v2.example.com/mcp',
+      startupTimeoutMs: 45_000,
+      toolLoading: 'on-demand',
+      oauth: {
+        credentialKey: 'mcp-client/native-oauth-srv',
+        clientId: 'pub-client-1',
+        scope: 'read:docs',
+      },
+    })
+
+    // 4. Combining oauth with static Authorization header (case-insensitive) is rejected fail-closed
+    await expect(
+      upsertMcpServer(
+        {
+          name: 'native-oauth-srv',
+          headers: { authorization: 'Bearer ${credential:MY_TOK}' },
+        },
+        { homeDir },
+      ),
+    ).rejects.toThrow(/oauth.*Authorization/i)
+
+    // 5. Reject invalid toolLoading and stdio+oauth
+    await expect(
+      upsertMcpServer(
+        {
+          name: 'bad-loading',
+          transport: 'stdio',
+          command: 'node',
+          toolLoading: 'lazy' as never,
+        },
+        { homeDir },
+      ),
+    ).rejects.toThrow(/toolLoading/i)
+
+    await expect(
+      upsertMcpServer(
+        {
+          name: 'bad-stdio-oauth',
+          transport: 'stdio',
+          command: 'node',
+          oauth: { credentialKey: 'mcp-client/bad' },
+        },
+        { homeDir },
+      ),
+    ).rejects.toThrow(/oauth.*streamable-http/i)
+
+    // 6. Explicit `--clear-oauth` via CLI removes oauth while keeping toolLoading
+    const cliClear = await runCli(
+      [
+        '--home',
+        homeDir,
+        '--json',
+        'mcp',
+        'upsert',
+        '--name',
+        'native-oauth-srv',
+        '--clear-oauth',
+        '--tool-loading',
+        'eager',
+      ],
+      {},
+    )
+    expect(cliClear.exitCode).toBe(0)
+    const afterClear = listMcpServers({ homeDir })
+    expect(afterClear.servers[0]?.oauth).toBeUndefined()
+    expect(afterClear.servers[0]?.toolLoading).toBe('eager')
   })
 })

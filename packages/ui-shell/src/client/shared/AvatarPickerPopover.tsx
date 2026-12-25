@@ -16,6 +16,7 @@ import {
   PRESET_AVATAR_ICONS,
   type PresetAvatarEmojiGroup,
 } from './avatar-presets.js'
+import { isAvatarUrlLike } from './avatar-utils.js'
 import css from './AvatarPickerPopover.module.css'
 
 function cx(...parts: readonly (string | false | null | undefined)[]): string {
@@ -64,7 +65,7 @@ export function AvatarPickerPopover({
   'data-testid': testId,
 }: AvatarPickerPopoverProps): ReactNode {
   const initialTab: 'icons' | 'emoji' =
-    currentAvatar && !parsePresetAvatarIconId(currentAvatar) && !/^(?:\/|https?:\/\/|data:image\/)/i.test(currentAvatar.trim())
+    currentAvatar && !parsePresetAvatarIconId(currentAvatar) && !isAvatarUrlLike(currentAvatar)
       ? 'emoji'
       : 'icons'
 
@@ -82,7 +83,7 @@ export function AvatarPickerPopover({
     if (
       currentAvatar &&
       !parsePresetAvatarIconId(currentAvatar) &&
-      !/^(?:\/|https?:\/\/|data:image\/)/i.test(currentAvatar.trim())
+      !isAvatarUrlLike(currentAvatar)
     ) {
       setTab('emoji')
     } else {

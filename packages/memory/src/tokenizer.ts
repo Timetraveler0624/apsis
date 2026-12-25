@@ -1,11 +1,11 @@
 /**
  * Zero-dependency multilingual tokenizer combining built-in `Intl.Segmenter('zh')`
  * with Concept-Unit CJK character bigrams:
- * - Out-of-vocabulary proper nouns ("星回", "团子", "澄澄", "年糕") never suffer segment-boundary misses;
+ * - Out-of-vocabulary proper nouns ("星回", "阿墨", "星河", "年糕") never suffer segment-boundary misses;
  * - Vocative short-circuit (`Carry-Over #1`) strictly checks known agent/user vocatives so topic queries
  *   like "MIT许可证你怎么看" or "乌龙茶你觉得呢" never short-circuit to 0;
  * - Preserves raw CJK character sequences on `'cjk_run'` units so the SQLite worker can split leading
- *   high-DF entity prefixes (e.g. `[团子] + [显卡]`) dynamically via `fts5vocab` without hardcoded dictionaries.
+ *   high-DF entity prefixes (e.g. `[阿墨] + [显卡]`) dynamically via `fts5vocab` without hardcoded dictionaries.
  */
 
 const zhWordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' })
@@ -415,7 +415,7 @@ export function isTrivialGreetingOrAck(
   if (TRIVIAL_PURE_PATTERNS.some(re => re.test(rawTrimmed))) return true
 
   // Linear-time length guard + punctuation collapse avoids regex backtracking on long inputs
-  // while cleanly recognizing vocative greetings with `?` / `？` / `~` separators (e.g. "洛洛在吗？我们继续").
+  // while cleanly recognizing vocative greetings with `?` / `？` / `~` separators (e.g. "星河在吗？我们继续").
   if (rawTrimmed.length <= MAX_VOCATIVE_UTTERANCE_CHARS) {
     const normalizedVoc = rawTrimmed.replace(/[\s,，、~～!！?？。.…]+/gu, ' ').trim()
     const vocMatch = VOCATIVE_TAIL_NORMALIZED_RE.exec(normalizedVoc)
@@ -493,9 +493,9 @@ export function extractCjkBigrams(chars: readonly string[]): string[] {
  * Group a natural-language query into semantic **Concept Units**:
  * - Multi-char non-stopword ICU words form `'word'` units (merging adjacent 1-char noun suffixes like `许可+证`);
  * - Consecutive 1-char CJK segments form `'cjk_run'` units carrying `rawChars` so the worker can split
- *   high-DF entity prefixes (`[团子] + [显卡]`) dynamically via `fts5vocab`;
+ *   high-DF entity prefixes (`[阿澈] + [显卡]`) dynamically via `fts5vocab`;
  * - Attitude verb `'爱'` before another verb (`爱吃`, `爱喝`, `爱看`) yields the action verb cleanly (`吃`),
- *   while standalone `'澄澄爱什么配色'` preserves `'配色'` without bigram dilution.
+ *   while standalone `'林岚爱什么配色'` preserves `'配色'` without bigram dilution.
  */
 export function prepareFtsSearchQuery(
   rawQuery: string,
@@ -532,7 +532,7 @@ export function prepareFtsSearchQuery(
     } else if (chars.length === 1) {
       const ch = chars[0]!
       if (ATTITUDE_VERB_CHARS.has(ch)) {
-        // Standalone `'爱'` before stopwords (`"澄澄爱什么配色"`) acts like `'喜欢'` scaffolding unless query has nothing else
+        // Standalone `'爱'` before stopwords (`"林岚爱什么配色"`) acts like `'喜欢'` scaffolding unless query has nothing else
         return
       }
       if (prevWasKeptMultiCjkWord && conceptUnits.length > 0) {
@@ -557,7 +557,7 @@ export function prepareFtsSearchQuery(
       return
     }
 
-    // Split known vocative prefix cleanly from following CJK chars (e.g. `团子爱吃` -> `团子` + `吃`, `团子显卡` -> `团子` + `显卡`)
+    // Split known vocative prefix cleanly from following CJK chars (e.g. `阿澈爱吃` -> `阿澈` + `吃`, `阿澈显卡` -> `阿澈` + `显卡`)
     let cursor = 0
     while (cursor < singleCjkBuf.length) {
       let matchedVocLen = 0

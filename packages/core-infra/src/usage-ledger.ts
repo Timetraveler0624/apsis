@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { copyFileSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import { readUtf8SyncWithRetry, writeJsonAtomicSync } from './fs-atomic.js'
 import type {
@@ -11,6 +12,7 @@ import type {
   UsageDailyActivity,
   UsageDailyModelBucket,
   UsageLedgerSnapshot,
+  UsageLedgerStorageHealth,
   UsagePricingSource,
   UsageRecord,
   UsageRecordsPage,
@@ -493,6 +495,15 @@ export interface BackgroundUsageLedgerOptions {
   readonly getDailyTokenBudget?: () => number
   readonly getDailyForegroundTokenBudget?: () => number
   readonly onChange?: () => void
+  readonly onStorageError?: (
+    health: Exclude<UsageLedgerStorageHealth, 'ok'>,
+    err: unknown,
+    corruptBackupPath?: string,
+  ) => void
+  /** Optional low-level file read hook for deterministic fault-injection testing. */
+  readonly readFileImpl?: (filePath: string, encoding: BufferEncoding) => string
+  /** Optional low-level atomic JSON write hook for deterministic fault-injection testing. */
+  readonly writeJsonImpl?: (filePath: string, payload: unknown) => void
 }
 
 interface PersistedDailyUsageCounter {
@@ -503,7 +514,18 @@ interface PersistedDailyUsageCounter {
   readonly foregroundTokens?: number
 }
 
+interface PersistedPendingSidecarFile {
+  readonly version: 1
+  readonly batchId: string
+  readonly writerId: string
+  readonly createdAt: number
+  readonly records: readonly UsageRecord[]
+}
+
 interface PersistedUsageLedgerFile {
+  readonly writerId?: string
+  readonly writeSeq?: number
+  readonly mergedPendingBatchIds?: readonly string[]
   readonly totals?: UsageBucket
   readonly byBudgetClass?: {
     readonly background?: UsageBucket
@@ -517,7 +539,291 @@ interface PersistedUsageLedgerFile {
   readonly updatedAt?: number
 }
 
+interface ParsedLedgerState {
+  totals: UsageBucket
+  byBudgetClass: { background: UsageBucket; foreground: UsageBucket }
+  byCategory: Record<string, UsageBucket>
+  byModel: Record<string, UsageBucket>
+  byDate: Record<string, UsageDailyActivity>
+  recentRecords: UsageRecord[]
+  dailyUsage: PersistedDailyUsageCounter
+  mergedPendingBatchIds: string[]
+  updatedAt: number
+  writerId?: string
+  writeSeq: number
+}
+
+type DiskLedgerReadResult =
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'ok'; readonly state: ParsedLedgerState }
+  | { readonly kind: 'unreadable'; readonly error: unknown }
+  | { readonly kind: 'corrupt'; readonly error: unknown }
+
+function normalizeLedgerPathKey(filePath?: string): string | undefined {
+  if (!filePath) return undefined
+  const resolved = resolvePath(filePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+const liveLedgersByPath = new Map<string, Set<BackgroundUsageLedger>>()
+const liveShutdownFlushers = new Map<BackgroundUsageLedger, () => void>()
+let processExitFlushRegistered = false
+
+function ensureProcessExitFlushHook(): void {
+  if (processExitFlushRegistered) return
+  processExitFlushRegistered = true
+  process.on('exit', () => {
+    for (const flush of [...liveShutdownFlushers.values()]) {
+      try {
+        flush()
+      } catch {
+        // Best-effort durable sidecar flush on process exit
+      }
+    }
+  })
+}
+
 const MAX_DAILY_ACTIVITY_DAYS = 370
+const MAX_MERGED_PENDING_BATCH_IDS = 128
+const CALENDAR_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isFiniteNonNegNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function validateUsageBucket(raw: unknown, fieldPath: string): UsageBucket {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Malformed usage bucket at ${fieldPath}: expected object`)
+  }
+  const numericFields = [
+    'callCount',
+    'errorCount',
+    'abortedCount',
+    'uncachedInputTokens',
+    'cacheReadTokens',
+    'cacheWriteTokens',
+    'totalInputTokens',
+    'outputTokens',
+    'reasoningTokens',
+    'estimatedCostUsd',
+    'unpricedCallCount',
+    'accountQuotaCallCount',
+  ] as const
+  for (const key of numericFields) {
+    if (raw[key] !== undefined && !isFiniteNonNegNumber(raw[key])) {
+      throw new Error(`Malformed usage bucket field ${fieldPath}.${key}`)
+    }
+  }
+  return { ...emptyBucket(), ...(raw as Partial<UsageBucket>) }
+}
+
+function validateUsageRecord(raw: unknown, label: string): UsageRecord {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Malformed usage record at ${label}: expected object`)
+  }
+  if (typeof raw.id !== 'string' || raw.id.trim().length === 0) {
+    throw new Error(`Malformed ${label}.id`)
+  }
+  if (!isFiniteNonNegNumber(raw.timestamp)) {
+    throw new Error(`Malformed ${label}.timestamp`)
+  }
+  if (typeof raw.category !== 'string' || raw.category.trim().length === 0) {
+    throw new Error(`Malformed ${label}.category`)
+  }
+  if (
+    raw.budgetClass !== undefined &&
+    raw.budgetClass !== 'background' &&
+    raw.budgetClass !== 'foreground'
+  ) {
+    throw new Error(`Malformed ${label}.budgetClass`)
+  }
+  if (
+    raw.slot !== 'auxiliary' &&
+    raw.slot !== 'organizer' &&
+    raw.slot !== 'judge' &&
+    raw.slot !== 'custom'
+  ) {
+    throw new Error(`Malformed ${label}.slot`)
+  }
+  if (typeof raw.provider !== 'string' || raw.provider.trim().length === 0) {
+    throw new Error(`Malformed ${label}.provider`)
+  }
+  if (typeof raw.model !== 'string' || raw.model.trim().length === 0) {
+    throw new Error(`Malformed ${label}.model`)
+  }
+  if (raw.scopeKey !== undefined && typeof raw.scopeKey !== 'string') {
+    throw new Error(`Malformed ${label}.scopeKey`)
+  }
+  if (!isFiniteNonNegNumber(raw.durationMs)) {
+    throw new Error(`Malformed ${label}.durationMs`)
+  }
+  if (raw.status !== 'ok' && raw.status !== 'aborted' && raw.status !== 'error') {
+    throw new Error(`Malformed ${label}.status`)
+  }
+  const tokenKeys = [
+    'uncachedInputTokens',
+    'cacheReadTokens',
+    'cacheWriteTokens',
+    'totalInputTokens',
+    'outputTokens',
+    'reasoningTokens',
+  ] as const
+  for (const key of tokenKeys) {
+    if (!isFiniteNonNegNumber(raw[key])) {
+      throw new Error(`Malformed ${label}.${key}`)
+    }
+  }
+  if (raw.extraCostUsd !== undefined && !isFiniteNonNegNumber(raw.extraCostUsd)) {
+    throw new Error(`Malformed ${label}.extraCostUsd`)
+  }
+  if (
+    raw.billingKind !== undefined &&
+    raw.billingKind !== 'api' &&
+    raw.billingKind !== 'account_quota' &&
+    raw.billingKind !== 'unpriced'
+  ) {
+    throw new Error(`Malformed ${label}.billingKind`)
+  }
+  if (
+    raw.pricingSource !== undefined &&
+    raw.pricingSource !== 'custom' &&
+    raw.pricingSource !== 'catalog' &&
+    raw.pricingSource !== 'fallback'
+  ) {
+    throw new Error(`Malformed ${label}.pricingSource`)
+  }
+  if (raw.tokenCostPriced !== undefined && typeof raw.tokenCostPriced !== 'boolean') {
+    throw new Error(`Malformed ${label}.tokenCostPriced`)
+  }
+  if (raw.estimatedCostUsd !== null && !isFiniteNonNegNumber(raw.estimatedCostUsd)) {
+    throw new Error(`Malformed ${label}.estimatedCostUsd`)
+  }
+  return raw as unknown as UsageRecord
+}
+
+function validateDailyModelBucketMap(
+  raw: unknown,
+  fieldPath: string,
+): Record<string, UsageDailyModelBucket> {
+  if (!isPlainObject(raw)) {
+    throw new Error(`Malformed daily model bucket map at ${fieldPath}: expected object`)
+  }
+  const out: Record<string, UsageDailyModelBucket> = {}
+  for (const [k, b] of Object.entries(raw)) {
+    if (!isPlainObject(b)) {
+      throw new Error(`Malformed daily bucket at ${fieldPath}[${k}]: expected object`)
+    }
+    const fields = [
+      'callCount',
+      'totalTokens',
+      'estimatedCostUsd',
+      'accountQuotaCallCount',
+      'unpricedCallCount',
+    ] as const
+    for (const f of fields) {
+      if (b[f] !== undefined && !isFiniteNonNegNumber(b[f])) {
+        throw new Error(`Malformed daily bucket field ${fieldPath}[${k}].${f}`)
+      }
+    }
+    out[k] = {
+      callCount: Math.max(0, Math.floor((b.callCount as number | undefined) ?? 0)),
+      totalTokens: Math.max(0, Math.floor((b.totalTokens as number | undefined) ?? 0)),
+      estimatedCostUsd: Number((((b.estimatedCostUsd as number | undefined) ?? 0)).toFixed(8)),
+      accountQuotaCallCount: Math.max(
+        0,
+        Math.floor((b.accountQuotaCallCount as number | undefined) ?? 0),
+      ),
+      unpricedCallCount: Math.max(0, Math.floor((b.unpricedCallCount as number | undefined) ?? 0)),
+    }
+  }
+  return out
+}
+
+function validateDailyActivityEntry(dateKey: string, raw: unknown): UsageDailyActivity {
+  if (!CALENDAR_DATE_RE.test(dateKey)) {
+    throw new Error(`Malformed byDate key "${dateKey}": expected YYYY-MM-DD`)
+  }
+  if (!isPlainObject(raw)) {
+    throw new Error(`Malformed byDate[${dateKey}]: expected object`)
+  }
+  if (raw.date !== undefined && (typeof raw.date !== 'string' || raw.date !== dateKey)) {
+    throw new Error(`Malformed byDate[${dateKey}].date`)
+  }
+  const numericFields = [
+    'callCount',
+    'errorCount',
+    'abortedCount',
+    'uncachedInputTokens',
+    'cacheReadTokens',
+    'cacheWriteTokens',
+    'totalInputTokens',
+    'outputTokens',
+    'reasoningTokens',
+    'totalTokens',
+    'estimatedCostUsd',
+    'accountQuotaCallCount',
+    'unpricedCallCount',
+  ] as const
+  for (const f of numericFields) {
+    if (raw[f] !== undefined && !isFiniteNonNegNumber(raw[f])) {
+      throw new Error(`Malformed byDate[${dateKey}].${f}`)
+    }
+  }
+  const byModel = validateDailyModelBucketMap(raw.byModel, `byDate[${dateKey}].byModel`)
+  const byCategory =
+    raw.byCategory !== undefined
+      ? validateDailyModelBucketMap(raw.byCategory, `byDate[${dateKey}].byCategory`)
+      : {}
+  return {
+    date: dateKey,
+    callCount: Math.max(0, Math.floor((raw.callCount as number | undefined) ?? 0)),
+    errorCount: Math.max(0, Math.floor((raw.errorCount as number | undefined) ?? 0)),
+    abortedCount: Math.max(0, Math.floor((raw.abortedCount as number | undefined) ?? 0)),
+    uncachedInputTokens: Math.max(
+      0,
+      Math.floor((raw.uncachedInputTokens as number | undefined) ?? 0),
+    ),
+    cacheReadTokens: Math.max(0, Math.floor((raw.cacheReadTokens as number | undefined) ?? 0)),
+    cacheWriteTokens: Math.max(0, Math.floor((raw.cacheWriteTokens as number | undefined) ?? 0)),
+    totalInputTokens: Math.max(0, Math.floor((raw.totalInputTokens as number | undefined) ?? 0)),
+    outputTokens: Math.max(0, Math.floor((raw.outputTokens as number | undefined) ?? 0)),
+    reasoningTokens: Math.max(0, Math.floor((raw.reasoningTokens as number | undefined) ?? 0)),
+    totalTokens: Math.max(0, Math.floor((raw.totalTokens as number | undefined) ?? 0)),
+    estimatedCostUsd: Number(((raw.estimatedCostUsd as number | undefined) ?? 0).toFixed(8)),
+    accountQuotaCallCount: Math.max(
+      0,
+      Math.floor((raw.accountQuotaCallCount as number | undefined) ?? 0),
+    ),
+    unpricedCallCount: Math.max(0, Math.floor((raw.unpricedCallCount as number | undefined) ?? 0)),
+    byModel,
+    byCategory,
+  }
+}
+
+function listPendingSidecarFiles(filePath: string): string[] {
+  const dir = dirname(filePath)
+  const prefix = `${basename(filePath)}.pending.`
+  let entries: string[]
+  try {
+    entries = readdirSync(dir)
+  } catch {
+    return []
+  }
+  return entries
+    .filter(
+      name =>
+        name.startsWith(prefix) &&
+        name.endsWith('.json') &&
+        !name.includes('.corrupt.') &&
+        !name.endsWith('.tmp'),
+    )
+    .sort()
+    .map(name => join(dir, name))
+}
 
 function emptyDailyModelBucket(): UsageDailyModelBucket {
   return {
@@ -753,11 +1059,128 @@ export class BackgroundUsageLedger {
   private readonly maxRecent: number
   private customRates: ModelPricingRatePerMillion[]
   private pricingResolvers: ModelPricingResolver[] = []
+  private readonly writerId = `w_${randomUUID().slice(0, 12)}`
+  private writeSeq = 0
+  private lastPersistedWriterId: string | undefined
+  private lastPersistedWriteSeq = 0
+  private readonly pathKey: string | undefined
+  private readonly appliedRecordIds = new Set<string>()
+  /** Unbounded durable queue of records not yet confirmed written to main ledger or sidecar (decoupled from UI `maxRecent` cap). */
+  private readonly pendingUnflushedRecords: UsageRecord[] = []
+  private mergedPendingBatchIds: string[] = []
+  private storageHealth: UsageLedgerStorageHealth = 'ok'
+  private storageError: string | undefined
+  private corruptBackupPath: string | undefined
+  private disposed = false
 
   constructor(private readonly options: BackgroundUsageLedgerOptions = {}) {
     this.maxRecent = Math.max(10, options.maxRecentRecords ?? 200)
     this.customRates = [...(options.customPricingRates ?? [])]
+    this.pathKey = normalizeLedgerPathKey(options.storageFilePath)
+    if (this.pathKey) {
+      let bucket = liveLedgersByPath.get(this.pathKey)
+      if (!bucket) {
+        bucket = new Set<BackgroundUsageLedger>()
+        liveLedgersByPath.set(this.pathKey, bucket)
+      }
+      bucket.add(this)
+      liveShutdownFlushers.set(this, () => this.flushPendingForShutdown())
+      ensureProcessExitFlushHook()
+    }
     this.loadFromDisk()
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed
+  }
+
+  getStorageHealth(): UsageLedgerStorageHealth {
+    return this.storageHealth
+  }
+
+  getStorageError(): string | undefined {
+    return this.storageError
+  }
+
+  getCorruptBackupPath(): string | undefined {
+    return this.corruptBackupPath
+  }
+
+  isBudgetUnknown(): boolean {
+    return this.storageHealth !== 'ok'
+  }
+
+  /**
+   * Attempt to re-read a temporarily unreadable ledger file from disk and merge any
+   * unflushed in-memory records + on-disk pending sidecars into it. Returns true when storage health is `'ok'`.
+   */
+  reloadFromDisk(): boolean {
+    if (this.storageHealth === 'corrupt') return false
+    const filePath = this.options.storageFilePath
+    if (!filePath) return true
+    const readRes = this.readDiskLedger(filePath)
+    if (readRes.kind === 'unreadable') {
+      this.enterUnreadableState(readRes.error)
+      return false
+    }
+    if (readRes.kind === 'corrupt') {
+      this.enterCorruptState(filePath, readRes.error)
+      return false
+    }
+
+    const pending = [...this.pendingUnflushedRecords]
+    try {
+      if (readRes.kind === 'ok') {
+        this.adoptParsedState(readRes.state)
+        this.reconcileUnpricedRecords()
+      }
+    } catch (err) {
+      this.resetInMemoryAggregates()
+      this.enterCorruptState(filePath, err)
+      return false
+    }
+
+    this.storageHealth = 'ok'
+    this.storageError = undefined
+    const sidecarMerge = this.absorbPendingSidecarsIntoMemory(filePath)
+    for (const rec of pending) {
+      this.applySingleRecordInMemory(rec)
+    }
+    if (pending.length > 0 || sidecarMerge.mergedPaths.length > 0) {
+      const persistedOk = this.persistFullStateBestEffort(true)
+      if (persistedOk && sidecarMerge.mergedPaths.length > 0) {
+        this.cleanupMergedSidecars(sidecarMerge.mergedPaths)
+      }
+    }
+    this.revision += 1
+    this.options.onChange?.()
+    return this.storageHealth === 'ok'
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    liveShutdownFlushers.delete(this)
+    if (this.pathKey) {
+      const bucket = liveLedgersByPath.get(this.pathKey)
+      if (bucket) {
+        bucket.delete(this)
+        if (bucket.size === 0) {
+          liveLedgersByPath.delete(this.pathKey)
+        }
+      }
+    }
+    this.flushPendingForShutdown()
+  }
+
+  private flushPendingForShutdown(): void {
+    if (this.pendingUnflushedRecords.length === 0) return
+    if (this.storageHealth !== 'corrupt') {
+      this.persistWithDiskMerge()
+    }
+    if (this.pendingUnflushedRecords.length > 0) {
+      this.persistPendingSidecar()
+    }
   }
 
   registerPricingRate(rate: ModelPricingRatePerMillion): void {
@@ -769,8 +1192,8 @@ export class BackgroundUsageLedger {
       this.customRates.unshift(rate)
     }
     const changed = this.reconcileUnpricedRecords()
-    if (changed) {
-      this.saveToDiskBestEffort()
+    if (changed && this.storageHealth === 'ok') {
+      this.persistFullStateBestEffort(false)
     }
     this.revision += 1
     this.options.onChange?.()
@@ -780,7 +1203,9 @@ export class BackgroundUsageLedger {
     this.pricingResolvers.push(resolver)
     const changed = this.reconcileUnpricedRecords({ allowFallbackUpgrade: true })
     if (changed) {
-      this.saveToDiskBestEffort()
+      if (this.storageHealth === 'ok') {
+        this.persistFullStateBestEffort(false)
+      }
       this.revision += 1
       this.options.onChange?.()
     }
@@ -1123,6 +1548,85 @@ export class BackgroundUsageLedger {
     return changed
   }
 
+  private applySingleRecordInMemory(record: UsageRecord): boolean {
+    if (this.appliedRecordIds.has(record.id)) {
+      return false
+    }
+    this.appliedRecordIds.add(record.id)
+    const modelKey = `${record.provider}/${record.model}`
+    const budgetClass: UsageBudgetClass = resolveRecordBudgetClass(record)
+
+    this.totals = accumulateBucket(this.totals, record)
+    this.byBudgetClass = {
+      ...this.byBudgetClass,
+      [budgetClass]: accumulateBucket(this.byBudgetClass[budgetClass], record),
+    }
+    this.byCategory[record.category] = accumulateBucket(
+      this.byCategory[record.category] ?? emptyBucket(),
+      record,
+    )
+    this.byModel[modelKey] = accumulateBucket(this.byModel[modelKey] ?? emptyBucket(), record)
+    addRecordToDailyActivity(this.byDate, record)
+    pruneOldDailyActivity(this.byDate, record.timestamp)
+
+    const todayStr = formatLocalCalendarDate(record.timestamp)
+    const callTokens = computeRecordTotalTokens(record)
+    if (todayStr > this.dailyUsage.date) {
+      this.dailyUsage = {
+        date: todayStr,
+        totalTokens: budgetClass === 'background' ? callTokens : 0,
+        foregroundTokens: budgetClass === 'foreground' ? callTokens : 0,
+      }
+    } else if (todayStr === this.dailyUsage.date) {
+      const prevBg = this.dailyUsage.totalTokens
+      const prevFg = this.dailyUsage.foregroundTokens ?? 0
+      this.dailyUsage = {
+        date: todayStr,
+        totalTokens: budgetClass === 'background' ? prevBg + callTokens : prevBg,
+        foregroundTokens: budgetClass === 'foreground' ? prevFg + callTokens : prevFg,
+      }
+    }
+
+    this.recentRecords.unshift(record)
+    if (this.recentRecords.length > this.maxRecent) {
+      this.recentRecords.length = this.maxRecent
+    }
+
+    this.updatedAt = Math.max(this.updatedAt, record.timestamp)
+    return true
+  }
+
+  private queuePendingUnflushedRecord(record: UsageRecord): void {
+    // Strictly decoupled from UI `maxRecent` (200) cap: never evict unpersisted records!
+    if (this.pendingUnflushedRecords.some(r => r.id === record.id)) return
+    this.pendingUnflushedRecords.push(record)
+  }
+
+  private findLivePeerForSamePath(): BackgroundUsageLedger | undefined {
+    if (!this.pathKey) return undefined
+    const bucket = liveLedgersByPath.get(this.pathKey)
+    if (!bucket) return undefined
+    let chosen: BackgroundUsageLedger | undefined
+    for (const candidate of bucket) {
+      if (candidate !== this && !candidate.disposed) {
+        chosen = candidate
+      }
+    }
+    return chosen
+  }
+
+  /**
+   * Idempotently absorb a settled usage record handed off by a disposed predecessor instance
+   * targeting the same ledger file (hot-reload safety, `C06`).
+   */
+  private ingestDelegatedRecord(record: UsageRecord): void {
+    if (!this.applySingleRecordInMemory(record)) return
+    this.queuePendingUnflushedRecord(record)
+    this.revision += 1
+    this.persistWithDiskMerge()
+    this.options.onChange?.()
+  }
+
   record(input: RecordBackgroundUsageInput): UsageRecord {
     const breakdown = normalizeDisjointTokenUsage(input.usage)
     const extraUsd =
@@ -1135,7 +1639,6 @@ export class BackgroundUsageLedger {
       breakdown,
       extraUsd,
     )
-    const modelKey = `${input.provider}/${input.model}`
     const budgetClass: UsageBudgetClass = input.budgetClass ?? inferUsageBudgetClass(input.category)
 
     const record: UsageRecord = {
@@ -1157,43 +1660,35 @@ export class BackgroundUsageLedger {
       estimatedCostUsd,
     }
 
-    this.totals = accumulateBucket(this.totals, record)
-    this.byBudgetClass = {
-      ...this.byBudgetClass,
-      [budgetClass]: accumulateBucket(this.byBudgetClass[budgetClass], record),
-    }
-    this.byCategory[input.category] = accumulateBucket(
-      this.byCategory[input.category] ?? emptyBucket(),
-      record,
-    )
-    this.byModel[modelKey] = accumulateBucket(this.byModel[modelKey] ?? emptyBucket(), record)
-    addRecordToDailyActivity(this.byDate, record)
-    pruneOldDailyActivity(this.byDate, record.timestamp)
-
-    const todayStr = formatLocalCalendarDate(record.timestamp)
-    const callTokens = computeRecordTotalTokens(record)
-    const sameDay = this.dailyUsage.date === todayStr
-    const prevBg = sameDay ? this.dailyUsage.totalTokens : 0
-    const prevFg = sameDay ? (this.dailyUsage.foregroundTokens ?? 0) : 0
-    this.dailyUsage = {
-      date: todayStr,
-      totalTokens: budgetClass === 'background' ? prevBg + callTokens : prevBg,
-      foregroundTokens: budgetClass === 'foreground' ? prevFg + callTokens : prevFg,
+    // Hot-reload safety (`C06`): if this ledger belongs to a disposed core-infra instance and
+    // a newer live instance owns the same file, delegate idempotently so the live owner merges
+    // and persists once without any stale-snapshot overwrite.
+    if (this.disposed) {
+      const livePeer = this.findLivePeerForSamePath()
+      if (livePeer) {
+        this.applySingleRecordInMemory(record)
+        livePeer.ingestDelegatedRecord(record)
+        return record
+      }
     }
 
-    this.recentRecords.unshift(record)
-    if (this.recentRecords.length > this.maxRecent) {
-      this.recentRecords.length = this.maxRecent
-    }
-
-    this.updatedAt = record.timestamp
+    this.applySingleRecordInMemory(record)
+    this.queuePendingUnflushedRecord(record)
     this.revision += 1
-    this.saveToDiskBestEffort()
-    this.options.onChange?.()
+    this.persistWithDiskMerge()
+    if (this.disposed && this.pendingUnflushedRecords.length > 0) {
+      this.persistPendingSidecar()
+    }
+    if (!this.disposed) {
+      this.options.onChange?.()
+    }
     return record
   }
 
   getTodayBackgroundTokens(nowMs = Date.now()): number {
+    if (this.storageHealth === 'unreadable') {
+      this.trySilentRecoverFromUnreadable()
+    }
     const todayStr = formatLocalCalendarDate(nowMs)
     const counterVal = this.dailyUsage.date === todayStr ? this.dailyUsage.totalTokens : 0
     let fromRecent = 0
@@ -1209,6 +1704,9 @@ export class BackgroundUsageLedger {
   }
 
   getTodayForegroundTokens(nowMs = Date.now()): number {
+    if (this.storageHealth === 'unreadable') {
+      this.trySilentRecoverFromUnreadable()
+    }
     const todayStr = formatLocalCalendarDate(nowMs)
     const counterVal = this.dailyUsage.date === todayStr ? (this.dailyUsage.foregroundTokens ?? 0) : 0
     let fromRecent = 0
@@ -1230,13 +1728,17 @@ export class BackgroundUsageLedger {
   isDailyBackgroundBudgetExceeded(budgetOverride?: number, nowMs = Date.now()): boolean {
     const rawBudget = budgetOverride ?? this.options.getDailyTokenBudget?.() ?? 0
     if (!Number.isFinite(rawBudget) || rawBudget <= 0) return false
-    return this.getTodayBackgroundTokens(nowMs) >= rawBudget
+    const usedToday = this.getTodayBackgroundTokens(nowMs)
+    if (this.isBudgetUnknown()) return true
+    return usedToday >= rawBudget
   }
 
   isDailyForegroundBudgetExceeded(budgetOverride?: number, nowMs = Date.now()): boolean {
     const rawBudget = budgetOverride ?? this.options.getDailyForegroundTokenBudget?.() ?? 0
     if (!Number.isFinite(rawBudget) || rawBudget <= 0) return false
-    return this.getTodayForegroundTokens(nowMs) >= rawBudget
+    const usedToday = this.getTodayForegroundTokens(nowMs)
+    if (this.isBudgetUnknown()) return true
+    return usedToday >= rawBudget
   }
 
   /** Checks the unattended daily background token circuit-breaker budget (excludes foreground auxiliary calls). */
@@ -1244,7 +1746,7 @@ export class BackgroundUsageLedger {
     return this.isDailyBackgroundBudgetExceeded(budgetOverride, nowMs)
   }
 
-  reset(): void {
+  private resetInMemoryAggregates(): void {
     this.totals = emptyBucket()
     this.byBudgetClass = {
       background: emptyBucket(),
@@ -1254,14 +1756,28 @@ export class BackgroundUsageLedger {
     this.byModel = {}
     this.byDate = {}
     this.recentRecords = []
+    this.appliedRecordIds.clear()
+    this.mergedPendingBatchIds = []
     this.dailyUsage = {
       date: formatLocalCalendarDate(Date.now()),
       totalTokens: 0,
       foregroundTokens: 0,
     }
+  }
+
+  reset(): void {
+    this.resetInMemoryAggregates()
+    this.pendingUnflushedRecords.length = 0
+    this.storageHealth = 'ok'
+    this.storageError = undefined
+    this.corruptBackupPath = undefined
     this.updatedAt = Date.now()
     this.revision += 1
-    this.saveToDiskBestEffort()
+    const filePath = this.options.storageFilePath
+    if (filePath) {
+      this.cleanupMergedSidecars(listPendingSidecarFiles(filePath))
+    }
+    this.persistFullStateBestEffort(true)
     this.options.onChange?.()
   }
 
@@ -1295,6 +1811,10 @@ export class BackgroundUsageLedger {
       todayForegroundTokens,
       ...(dailyTokenBudget !== undefined ? { dailyTokenBudget } : {}),
       ...(dailyForegroundTokenBudget !== undefined ? { dailyForegroundTokenBudget } : {}),
+      storageHealth: this.storageHealth,
+      ...(this.storageHealth !== 'ok' ? { budgetUnknown: true } : { budgetUnknown: false }),
+      ...(this.storageError !== undefined ? { storageError: this.storageError } : {}),
+      ...(this.corruptBackupPath !== undefined ? { corruptBackupPath: this.corruptBackupPath } : {}),
       updatedAt: this.updatedAt,
     }
   }
@@ -1310,109 +1830,503 @@ export class BackgroundUsageLedger {
     }
   }
 
-  private loadFromDisk(): void {
-    const filePath = this.options.storageFilePath
-    if (!filePath || !existsSync(filePath)) return
+  private readDiskLedger(
+    filePath: string,
+    options: { readonly noRetry?: boolean } = {},
+  ): DiskLedgerReadResult {
+    let rawText: string
     try {
-      const parsed = JSON.parse(readUtf8SyncWithRetry(filePath)) as PersistedUsageLedgerFile
-      if (parsed.totals && typeof parsed.totals === 'object') {
-        this.totals = { ...emptyBucket(), ...parsed.totals }
+      rawText = readUtf8SyncWithRetry(filePath, {
+        ...(this.options.readFileImpl ? { readImpl: this.options.readFileImpl } : {}),
+        ...(options.noRetry ? { backoffScheduleMs: [] } : {}),
+      })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        return { kind: 'missing' }
       }
-      if (parsed.byCategory && typeof parsed.byCategory === 'object') {
-        this.byCategory = { ...parsed.byCategory }
+      return { kind: 'unreadable', error: err }
+    }
+
+    try {
+      const parsedRaw = JSON.parse(rawText) as unknown
+      if (!isPlainObject(parsedRaw)) {
+        throw new Error('Usage ledger JSON root must be an object')
       }
-      if (parsed.byBudgetClass && typeof parsed.byBudgetClass === 'object') {
-        this.byBudgetClass = {
-          background: { ...emptyBucket(), ...(parsed.byBudgetClass.background ?? {}) },
-          foreground: { ...emptyBucket(), ...(parsed.byBudgetClass.foreground ?? {}) },
+
+      const parsed = parsedRaw as Record<string, unknown>
+      if (parsed.writerId !== undefined && typeof parsed.writerId !== 'string') {
+        throw new Error('Malformed usage ledger field: writerId')
+      }
+      if (parsed.writeSeq !== undefined && !isFiniteNonNegNumber(parsed.writeSeq)) {
+        throw new Error('Malformed usage ledger field: writeSeq')
+      }
+      if (parsed.updatedAt !== undefined && !isFiniteNonNegNumber(parsed.updatedAt)) {
+        throw new Error('Malformed usage ledger field: updatedAt')
+      }
+
+      const mergedPendingBatchIds: string[] = []
+      if (parsed.mergedPendingBatchIds !== undefined) {
+        if (!Array.isArray(parsed.mergedPendingBatchIds)) {
+          throw new Error('Malformed usage ledger field: mergedPendingBatchIds')
+        }
+        for (let i = 0; i < parsed.mergedPendingBatchIds.length; i += 1) {
+          const item = parsed.mergedPendingBatchIds[i]
+          if (typeof item !== 'string' || item.trim().length === 0) {
+            throw new Error(`Malformed mergedPendingBatchIds[${String(i)}]`)
+          }
+          mergedPendingBatchIds.push(item)
+        }
+      }
+
+      const totals =
+        parsed.totals !== undefined ? validateUsageBucket(parsed.totals, 'totals') : emptyBucket()
+
+      const byCategory: Record<string, UsageBucket> = {}
+      if (parsed.byCategory !== undefined) {
+        if (!isPlainObject(parsed.byCategory)) {
+          throw new Error('Malformed usage ledger field: byCategory')
+        }
+        for (const [cat, bucket] of Object.entries(parsed.byCategory)) {
+          byCategory[cat] = validateUsageBucket(bucket, `byCategory[${cat}]`)
+        }
+      }
+
+      let byBudgetClass: { background: UsageBucket; foreground: UsageBucket }
+      if (parsed.byBudgetClass !== undefined) {
+        if (!isPlainObject(parsed.byBudgetClass)) {
+          throw new Error('Malformed usage ledger field: byBudgetClass')
+        }
+        byBudgetClass = {
+          background:
+            parsed.byBudgetClass.background !== undefined
+              ? validateUsageBucket(parsed.byBudgetClass.background, 'byBudgetClass.background')
+              : emptyBucket(),
+          foreground:
+            parsed.byBudgetClass.foreground !== undefined
+              ? validateUsageBucket(parsed.byBudgetClass.foreground, 'byBudgetClass.foreground')
+              : emptyBucket(),
         }
       } else {
-        // Backfill budgetClass breakdown from legacy `byCategory` buckets
         let bg = emptyBucket()
         let fg = emptyBucket()
-        for (const [cat, bucket] of Object.entries(this.byCategory)) {
-          const merged = { ...emptyBucket(), ...bucket }
+        for (const [cat, bucket] of Object.entries(byCategory)) {
           if (inferUsageBudgetClass(cat) === 'foreground') {
-            fg = mergeBuckets(fg, merged)
+            fg = mergeBuckets(fg, bucket)
           } else {
-            bg = mergeBuckets(bg, merged)
+            bg = mergeBuckets(bg, bucket)
           }
         }
-        this.byBudgetClass = { background: bg, foreground: fg }
+        byBudgetClass = { background: bg, foreground: fg }
       }
-      if (parsed.byModel && typeof parsed.byModel === 'object') {
-        this.byModel = { ...parsed.byModel }
+
+      const byModel: Record<string, UsageBucket> = {}
+      if (parsed.byModel !== undefined) {
+        if (!isPlainObject(parsed.byModel)) {
+          throw new Error('Malformed usage ledger field: byModel')
+        }
+        for (const [modelKey, bucket] of Object.entries(parsed.byModel)) {
+          byModel[modelKey] = validateUsageBucket(bucket, `byModel[${modelKey}]`)
+        }
       }
-      if (Array.isArray(parsed.recentRecords)) {
-        this.recentRecords = parsed.recentRecords.slice(0, this.maxRecent)
+
+      const validatedRecords: UsageRecord[] = []
+      if (parsed.recentRecords !== undefined) {
+        if (!Array.isArray(parsed.recentRecords)) {
+          throw new Error('Malformed usage ledger field: recentRecords')
+        }
+        for (let i = 0; i < parsed.recentRecords.length; i += 1) {
+          validatedRecords.push(validateUsageRecord(parsed.recentRecords[i], `recentRecords[${String(i)}]`))
+        }
       }
-      if (parsed.byDate && typeof parsed.byDate === 'object') {
+      const recentRecords = validatedRecords.slice(0, this.maxRecent)
+
+      let byDate: Record<string, UsageDailyActivity> = {}
+      if (parsed.byDate !== undefined) {
+        if (!isPlainObject(parsed.byDate)) {
+          throw new Error('Malformed usage ledger field: byDate')
+        }
         const loadedByDate: Record<string, UsageDailyActivity> = {}
         for (const [dateKey, entry] of Object.entries(parsed.byDate)) {
-          if (/^\d{4}-\d{2}-\d{2}$/.test(dateKey) && entry && typeof entry === 'object') {
-            loadedByDate[dateKey] = normalizeDailyActivity(dateKey, entry)
-          }
+          loadedByDate[dateKey] = validateDailyActivityEntry(dateKey, entry)
         }
         pruneOldDailyActivity(loadedByDate, Date.now())
-        this.byDate = loadedByDate
-      } else if (this.recentRecords.length > 0) {
+        byDate = loadedByDate
+      } else if (recentRecords.length > 0) {
         const backfilled: Record<string, UsageDailyActivity> = {}
-        for (const rec of this.recentRecords) {
+        for (const rec of recentRecords) {
           addRecordToDailyActivity(backfilled, rec)
         }
         pruneOldDailyActivity(backfilled, Date.now())
-        this.byDate = backfilled
+        byDate = backfilled
       }
-      if (
-        parsed.dailyUsage &&
-        typeof parsed.dailyUsage === 'object' &&
-        typeof parsed.dailyUsage.date === 'string' &&
-        typeof parsed.dailyUsage.totalTokens === 'number'
-      ) {
-        const hasExplicitFg = typeof parsed.dailyUsage.foregroundTokens === 'number'
-        if (hasExplicitFg) {
-          this.dailyUsage = {
-            date: parsed.dailyUsage.date,
-            totalTokens: Math.max(0, Math.floor(parsed.dailyUsage.totalTokens)),
-            foregroundTokens: Math.max(0, Math.floor(parsed.dailyUsage.foregroundTokens!)),
+
+      let dailyUsage: PersistedDailyUsageCounter = {
+        date: formatLocalCalendarDate(Date.now()),
+        totalTokens: 0,
+        foregroundTokens: 0,
+      }
+      if (parsed.dailyUsage !== undefined) {
+        if (!isPlainObject(parsed.dailyUsage)) {
+          throw new Error('Malformed usage ledger field: dailyUsage')
+        }
+        const rawDate = parsed.dailyUsage.date
+        const rawTotal = parsed.dailyUsage.totalTokens
+        const rawFg = parsed.dailyUsage.foregroundTokens
+        if (typeof rawDate !== 'string' || !CALENDAR_DATE_RE.test(rawDate)) {
+          throw new Error('Malformed usage ledger field: dailyUsage.date')
+        }
+        if (!isFiniteNonNegNumber(rawTotal)) {
+          throw new Error('Malformed usage ledger field: dailyUsage.totalTokens')
+        }
+        if (rawFg !== undefined && !isFiniteNonNegNumber(rawFg)) {
+          throw new Error('Malformed usage ledger field: dailyUsage.foregroundTokens')
+        }
+        if (rawFg !== undefined) {
+          dailyUsage = {
+            date: rawDate,
+            totalTokens: Math.max(0, Math.floor(rawTotal)),
+            foregroundTokens: Math.max(0, Math.floor(rawFg)),
           }
         } else {
-          // Legacy ledger combined background + foreground in `totalTokens`; separate any same-day recent foreground records cleanly
           let recentFg = 0
-          for (const rec of this.recentRecords) {
+          for (const rec of recentRecords) {
             if (
-              formatLocalCalendarDate(rec.timestamp) === parsed.dailyUsage.date &&
+              formatLocalCalendarDate(rec.timestamp) === rawDate &&
               resolveRecordBudgetClass(rec) === 'foreground'
             ) {
               recentFg += computeRecordTotalTokens(rec)
             }
           }
-          const rawTotal = Math.max(0, Math.floor(parsed.dailyUsage.totalTokens))
-          this.dailyUsage = {
-            date: parsed.dailyUsage.date,
-            totalTokens: Math.max(0, rawTotal - recentFg),
+          const safeTotal = Math.max(0, Math.floor(rawTotal))
+          dailyUsage = {
+            date: rawDate,
+            totalTokens: Math.max(0, safeTotal - recentFg),
             foregroundTokens: recentFg,
           }
         }
       }
-      if (typeof parsed.updatedAt === 'number') {
-        this.updatedAt = parsed.updatedAt
+
+      const updatedAt =
+        typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now()
+      const writeSeq =
+        typeof parsed.writeSeq === 'number' ? Math.max(0, Math.floor(parsed.writeSeq)) : 0
+
+      return {
+        kind: 'ok',
+        state: {
+          totals,
+          byBudgetClass,
+          byCategory,
+          byModel,
+          byDate,
+          recentRecords,
+          dailyUsage,
+          mergedPendingBatchIds: mergedPendingBatchIds.slice(-MAX_MERGED_PENDING_BATCH_IDS),
+          updatedAt,
+          ...(typeof parsed.writerId === 'string' ? { writerId: parsed.writerId } : {}),
+          writeSeq,
+        },
       }
-      // Run unified reconciliation directly against unmodified loaded records so both complete
-      // and truncated ledgers apply exact cost/count deltas across totals, byBudgetClass,
-      // byCategory, byModel, and byDate (and tag legacy records with pricingSource for later upgrades).
-      if (this.reconcileUnpricedRecords()) {
-        this.saveToDiskBestEffort()
-      }
-    } catch {
-      // Corrupted ledger falls back cleanly to empty state
+    } catch (err) {
+      return { kind: 'corrupt', error: err }
     }
   }
 
-  private saveToDiskBestEffort(): void {
+  private adoptParsedState(state: ParsedLedgerState): void {
+    this.totals = state.totals
+    this.byBudgetClass = state.byBudgetClass
+    this.byCategory = state.byCategory
+    this.byModel = state.byModel
+    this.byDate = state.byDate
+    this.recentRecords = [...state.recentRecords]
+    this.dailyUsage = { ...state.dailyUsage }
+    this.mergedPendingBatchIds = [...state.mergedPendingBatchIds]
+    this.updatedAt = state.updatedAt
+    this.lastPersistedWriterId = state.writerId
+    this.lastPersistedWriteSeq = state.writeSeq
+    this.writeSeq = Math.max(this.writeSeq, state.writeSeq)
+    this.appliedRecordIds.clear()
+    for (const rec of this.recentRecords) {
+      if (typeof rec?.id === 'string' && rec.id) {
+        this.appliedRecordIds.add(rec.id)
+      }
+    }
+  }
+
+  private recordMergedBatchId(batchId: string): void {
+    if (this.mergedPendingBatchIds.includes(batchId)) return
+    this.mergedPendingBatchIds.push(batchId)
+    if (this.mergedPendingBatchIds.length > MAX_MERGED_PENDING_BATCH_IDS) {
+      this.mergedPendingBatchIds.splice(
+        0,
+        this.mergedPendingBatchIds.length - MAX_MERGED_PENDING_BATCH_IDS,
+      )
+    }
+  }
+
+  private persistPendingSidecar(): boolean {
+    const filePath = this.options.storageFilePath
+    if (!filePath || this.pendingUnflushedRecords.length === 0) return false
+    const batchId = `${String(Date.now())}_${randomUUID().slice(0, 12)}`
+    const sidecarPath = join(dirname(filePath), `${basename(filePath)}.pending.${batchId}.json`)
+    const payload: PersistedPendingSidecarFile = {
+      version: 1,
+      batchId,
+      writerId: this.writerId,
+      createdAt: Date.now(),
+      records: [...this.pendingUnflushedRecords],
+    }
+    try {
+      writeJsonAtomicSync(sidecarPath, payload)
+      this.pendingUnflushedRecords.length = 0
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private absorbPendingSidecarsIntoMemory(filePath: string): {
+    readonly mergedPaths: string[]
+    readonly appliedRecords: number
+  } {
+    const mergedPaths: string[] = []
+    let appliedRecords = 0
+    const sidecarPaths = listPendingSidecarFiles(filePath)
+    for (const sidecarPath of sidecarPaths) {
+      let rawText: string
+      try {
+        rawText = readUtf8SyncWithRetry(sidecarPath)
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+          continue
+        }
+        // Leave transiently locked sidecar untouched for the next recovery pass
+        continue
+      }
+
+      try {
+        const parsed = JSON.parse(rawText) as unknown
+        if (
+          !isPlainObject(parsed) ||
+          typeof parsed.batchId !== 'string' ||
+          parsed.batchId.trim().length === 0 ||
+          !Array.isArray(parsed.records)
+        ) {
+          throw new Error('Malformed pending sidecar envelope')
+        }
+        const validated = parsed.records.map((item, idx) =>
+          validateUsageRecord(item, `pendingSidecar.records[${String(idx)}]`),
+        )
+        const batchId = parsed.batchId.trim()
+        if (!this.mergedPendingBatchIds.includes(batchId)) {
+          for (const rec of validated) {
+            if (this.applySingleRecordInMemory(rec)) {
+              appliedRecords += 1
+            }
+          }
+          this.recordMergedBatchId(batchId)
+        }
+        mergedPaths.push(sidecarPath)
+      } catch {
+        // Quarantine corrupt sidecar without crashing or blocking valid sidecars
+        try {
+          renameSync(sidecarPath, `${sidecarPath}.corrupt.${String(Date.now())}.json`)
+        } catch {
+          // Ignore quarantine failure
+        }
+      }
+    }
+    return { mergedPaths, appliedRecords }
+  }
+
+  private cleanupMergedSidecars(paths: readonly string[]): void {
+    for (const p of paths) {
+      try {
+        rmSync(p, { force: true })
+      } catch {
+        // Best-effort cleanup; `mergedPendingBatchIds` keeps re-read idempotent
+      }
+    }
+  }
+
+  private enterUnreadableState(err: unknown): void {
+    this.storageHealth = 'unreadable'
+    this.storageError = err instanceof Error ? err.message : String(err)
+    this.options.onStorageError?.('unreadable', err)
+  }
+
+  private enterCorruptState(filePath: string, err: unknown): void {
+    this.storageHealth = 'corrupt'
+    this.storageError = err instanceof Error ? err.message : String(err)
+    if (!this.corruptBackupPath) {
+      const backupCandidate = `${filePath}.corrupt.${String(Date.now())}.json`
+      try {
+        copyFileSync(filePath, backupCandidate)
+        this.corruptBackupPath = backupCandidate
+      } catch {
+        // Keep original file untouched even if creating an additional backup fails
+      }
+    }
+    this.options.onStorageError?.('corrupt', err, this.corruptBackupPath)
+  }
+
+  private trySilentRecoverFromUnreadable(): void {
+    const filePath = this.options.storageFilePath
+    if (!filePath || this.storageHealth !== 'unreadable') return
+    const readRes = this.readDiskLedger(filePath, { noRetry: true })
+    if (readRes.kind === 'unreadable') return
+    if (readRes.kind === 'corrupt') {
+      this.enterCorruptState(filePath, readRes.error)
+      return
+    }
+    const pending = [...this.pendingUnflushedRecords]
+    try {
+      if (readRes.kind === 'ok') {
+        this.adoptParsedState(readRes.state)
+        this.reconcileUnpricedRecords()
+      }
+    } catch (err) {
+      this.resetInMemoryAggregates()
+      this.enterCorruptState(filePath, err)
+      return
+    }
+    this.storageHealth = 'ok'
+    this.storageError = undefined
+    const sidecarMerge = this.absorbPendingSidecarsIntoMemory(filePath)
+    for (const rec of pending) {
+      this.applySingleRecordInMemory(rec)
+    }
+    if (pending.length > 0 || sidecarMerge.mergedPaths.length > 0) {
+      const persistedOk = this.persistFullStateBestEffort(true)
+      if (persistedOk && sidecarMerge.mergedPaths.length > 0) {
+        this.cleanupMergedSidecars(sidecarMerge.mergedPaths)
+      }
+    }
+  }
+
+  private loadFromDisk(): void {
     const filePath = this.options.storageFilePath
     if (!filePath) return
+    const readRes = this.readDiskLedger(filePath)
+    if (readRes.kind === 'missing') {
+      this.storageHealth = 'ok'
+      const sidecarMerge = this.absorbPendingSidecarsIntoMemory(filePath)
+      if (sidecarMerge.mergedPaths.length > 0) {
+        const persistedOk = this.persistFullStateBestEffort(true)
+        if (persistedOk) {
+          this.cleanupMergedSidecars(sidecarMerge.mergedPaths)
+        }
+      }
+      return
+    }
+    if (readRes.kind === 'unreadable') {
+      this.enterUnreadableState(readRes.error)
+      return
+    }
+    if (readRes.kind === 'corrupt') {
+      this.enterCorruptState(filePath, readRes.error)
+      return
+    }
+
+    let reconciled = false
+    try {
+      this.adoptParsedState(readRes.state)
+      this.storageHealth = 'ok'
+      this.storageError = undefined
+
+      // Run unified reconciliation directly against unmodified loaded records so both complete
+      // and truncated ledgers apply exact cost/count deltas across totals, byBudgetClass,
+      // byCategory, byModel, and byDate (and tag legacy records with pricingSource for later upgrades).
+      reconciled = this.reconcileUnpricedRecords()
+    } catch (err) {
+      this.resetInMemoryAggregates()
+      this.enterCorruptState(filePath, err)
+      return
+    }
+
+    const sidecarMerge = this.absorbPendingSidecarsIntoMemory(filePath)
+    if (sidecarMerge.mergedPaths.length > 0) {
+      const persistedOk = this.persistFullStateBestEffort(true)
+      if (persistedOk) {
+        this.cleanupMergedSidecars(sidecarMerge.mergedPaths)
+      }
+    } else if (reconciled) {
+      this.persistFullStateBestEffort(false)
+    }
+  }
+
+  private persistWithDiskMerge(): void {
+    const filePath = this.options.storageFilePath
+    if (!filePath) {
+      this.pendingUnflushedRecords.length = 0
+      return
+    }
+    // Never overwrite a corrupted original ledger file (`C02`).
+    if (this.storageHealth === 'corrupt') {
+      return
+    }
+
+    const disk = this.readDiskLedger(filePath, { noRetry: this.storageHealth === 'unreadable' })
+    if (disk.kind === 'unreadable') {
+      this.enterUnreadableState(disk.error)
+      return
+    }
+    if (disk.kind === 'corrupt') {
+      this.enterCorruptState(filePath, disk.error)
+      return
+    }
+
+    let mergedSidecarPaths: string[] = []
+    if (disk.kind === 'ok') {
+      const externalChanged =
+        this.storageHealth === 'unreadable' ||
+        this.disposed ||
+        disk.state.writerId !== this.writerId ||
+        disk.state.writeSeq !== this.lastPersistedWriteSeq
+
+      if (externalChanged) {
+        const pending = [...this.pendingUnflushedRecords]
+        try {
+          this.adoptParsedState(disk.state)
+        } catch (err) {
+          this.resetInMemoryAggregates()
+          this.enterCorruptState(filePath, err)
+          return
+        }
+        this.storageHealth = 'ok'
+        this.storageError = undefined
+        mergedSidecarPaths = this.absorbPendingSidecarsIntoMemory(filePath).mergedPaths
+        for (const rec of pending) {
+          this.applySingleRecordInMemory(rec)
+        }
+      } else {
+        this.storageHealth = 'ok'
+        this.storageError = undefined
+        mergedSidecarPaths = this.absorbPendingSidecarsIntoMemory(filePath).mergedPaths
+      }
+    } else {
+      // `missing` (ENOENT): fresh file creation
+      this.storageHealth = 'ok'
+      this.storageError = undefined
+      mergedSidecarPaths = this.absorbPendingSidecarsIntoMemory(filePath).mergedPaths
+    }
+
+    const persistedOk = this.persistFullStateBestEffort(true)
+    if (persistedOk && mergedSidecarPaths.length > 0) {
+      this.cleanupMergedSidecars(mergedSidecarPaths)
+    }
+  }
+
+  private persistFullStateBestEffort(clearPendingOnSuccess: boolean): boolean {
+    const filePath = this.options.storageFilePath
+    if (!filePath || this.storageHealth === 'corrupt') return false
+    const nextSeq = Math.max(this.writeSeq, this.lastPersistedWriteSeq) + 1
     const persisted: PersistedUsageLedgerFile = {
+      writerId: this.writerId,
+      writeSeq: nextSeq,
+      ...(this.mergedPendingBatchIds.length > 0
+        ? { mergedPendingBatchIds: [...this.mergedPendingBatchIds] }
+        : {}),
       totals: this.totals,
       byBudgetClass: this.byBudgetClass,
       byCategory: this.byCategory,
@@ -1423,9 +2337,22 @@ export class BackgroundUsageLedger {
       updatedAt: this.updatedAt,
     }
     try {
-      writeJsonAtomicSync(filePath, persisted)
-    } catch {
-      // Best-effort persistence
+      if (this.options.writeJsonImpl) {
+        this.options.writeJsonImpl(filePath, persisted)
+      } else {
+        writeJsonAtomicSync(filePath, persisted)
+      }
+      this.writeSeq = nextSeq
+      this.lastPersistedWriterId = this.writerId
+      this.lastPersistedWriteSeq = nextSeq
+      if (clearPendingOnSuccess) {
+        this.pendingUnflushedRecords.length = 0
+      }
+      return true
+    } catch (err) {
+      // Do not silently lose pending records on transient write lock failures
+      this.enterUnreadableState(err)
+      return false
     }
   }
 }

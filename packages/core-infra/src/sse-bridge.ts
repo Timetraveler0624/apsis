@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import {
@@ -35,18 +36,32 @@ export interface ApsisStreamHub {
 }
 
 export interface CoreInfraWebBridgeHandle extends ApsisStreamHub {
+  readonly instanceId: string
   dispose(): void
 }
 
 interface RegisteredTopic {
+  readonly producerId: string
   revision: number
   getSnapshot: () => unknown
+}
+
+interface PendingTopicRemoval {
+  readonly producerId: string
 }
 
 interface ActiveSseSubscriber {
   readonly res: ServerResponse
   readonly cleanup: () => void
+  readonly pendingTopics: Map<string, string>
+  draining: boolean
+  drainTimer?: ReturnType<typeof setTimeout>
+  readonly onDrain: () => void
 }
+
+const DEFAULT_SSE_DRAIN_TIMEOUT_MS = 30_000
+const DEFAULT_SSE_MAX_PENDING_BYTES = 4 * 1024 * 1024
+const KEEPALIVE_PAYLOAD = ': keepalive\n\n'
 
 export interface MountCoreInfraWebRoutesOptions {
   readonly webServer: WebServer
@@ -60,6 +75,12 @@ export interface MountCoreInfraWebRoutesOptions {
   readonly throttleMs?: number
   /** Optional shared high-water revision map so revisions stay monotonic across topic or bridge re-registrations. */
   readonly topicRevisions?: Map<string, number>
+  /** Stable identifier for this bridge/host instance so browsers reset revision watermarks on host restart (`C05`). */
+  readonly instanceId?: string
+  /** Maximum time a backpressured subscriber may remain stalled before disconnect (`C01`). @default 30000 */
+  readonly drainTimeoutMs?: number
+  /** Maximum buffered pending bytes per backpressured subscriber before disconnect (`C01`). @default 4194304 */
+  readonly maxPendingBytes?: number
 }
 
 /**
@@ -80,10 +101,14 @@ export function mountCoreInfraWebRoutes(
     rejectUnauthorized,
   } = options
   const throttleMs = Math.max(20, options.throttleMs ?? 150)
+  const instanceId = options.instanceId?.trim() || `ci_${randomUUID()}`
+  const drainTimeoutMs = Math.max(50, options.drainTimeoutMs ?? DEFAULT_SSE_DRAIN_TIMEOUT_MS)
+  const maxPendingBytes = Math.max(1024, options.maxPendingBytes ?? DEFAULT_SSE_MAX_PENDING_BYTES)
 
   const topics = new Map<string, RegisteredTopic>()
   const topicRevisionHighWater = options.topicRevisions ?? new Map<string, number>()
   const dirtyTopics = new Set<string>()
+  const pendingRemovals = new Map<string, PendingTopicRemoval>()
   const subscribers = new Set<ActiveSseSubscriber>()
   let throttleTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
@@ -114,16 +139,87 @@ export function mountCoreInfraWebRoutes(
     }
   }
 
-  const writeSseFrame = (sub: ActiveSseSubscriber, frame: ApsisMultiplexSseFrame): void => {
+  const serializeSseFrame = (frame: ApsisMultiplexSseFrame): string =>
+    `data: ${JSON.stringify(frame)}\n\n`
+
+  const computePendingBytes = (sub: ActiveSseSubscriber): number => {
+    let total = 0
+    for (const chunk of sub.pendingTopics.values()) {
+      total += Buffer.byteLength(chunk, 'utf8')
+    }
+    return total
+  }
+
+  const armDrainWatcher = (sub: ActiveSseSubscriber): void => {
+    sub.draining = true
+    if (sub.drainTimer !== undefined) {
+      clearTimeout(sub.drainTimer)
+    }
+    sub.drainTimer = setTimeout(() => {
+      sub.drainTimer = undefined
+      sub.cleanup()
+      endResponseSafe(sub.res)
+    }, drainTimeoutMs)
+    sub.drainTimer.unref?.()
+    sub.res.once?.('drain', sub.onDrain)
+  }
+
+  const flushSubscriberPending = (sub: ActiveSseSubscriber): void => {
     if (sub.res.writableEnded || sub.res.destroyed) {
       sub.cleanup()
       return
     }
+    while (sub.pendingTopics.size > 0) {
+      const firstEntry = sub.pendingTopics.entries().next().value as [string, string] | undefined
+      if (!firstEntry) break
+      const [topicKey, payload] = firstEntry
+      sub.pendingTopics.delete(topicKey)
+      let ok: boolean | undefined
+      try {
+        ok = sub.res.write(payload)
+      } catch {
+        sub.cleanup()
+        endResponseSafe(sub.res)
+        return
+      }
+      if (ok === false) {
+        armDrainWatcher(sub)
+        return
+      }
+    }
+  }
+
+  const writeSerializedPayload = (
+    sub: ActiveSseSubscriber,
+    topicKey: string,
+    payload: string,
+    options?: { readonly dropIfBackpressured?: boolean },
+  ): void => {
+    if (sub.res.writableEnded || sub.res.destroyed) {
+      sub.cleanup()
+      return
+    }
+    if (sub.draining) {
+      if (options?.dropIfBackpressured) return
+      // Keep only the latest serialized snapshot per topic while backpressured (`C01`).
+      sub.pendingTopics.delete(topicKey)
+      sub.pendingTopics.set(topicKey, payload)
+      if (computePendingBytes(sub) > maxPendingBytes) {
+        sub.cleanup()
+        endResponseSafe(sub.res)
+      }
+      return
+    }
+    let ok: boolean | undefined
     try {
-      sub.res.write(`data: ${JSON.stringify(frame)}\n\n`)
+      ok = sub.res.write(payload)
     } catch {
       sub.cleanup()
       endResponseSafe(sub.res)
+      return
+    }
+    if (ok === false) {
+      armDrainWatcher(sub)
     }
   }
 
@@ -143,39 +239,83 @@ export function mountCoreInfraWebRoutes(
   const buildTopicEnvelope = (entry: RegisteredTopic): MultiplexTopicEnvelope => {
     const read = safeReadTopic(entry)
     return read.ok
-      ? { revision: entry.revision, data: read.data }
-      : { revision: entry.revision, error: read.error }
+      ? { revision: entry.revision, producerId: entry.producerId, data: read.data }
+      : { revision: entry.revision, producerId: entry.producerId, error: read.error }
   }
 
   const flushDirtyTopics = (): void => {
     throttleTimer = undefined
-    if (disposed || subscribers.size === 0 || dirtyTopics.size === 0) {
+    if (disposed || subscribers.size === 0 || (dirtyTopics.size === 0 && pendingRemovals.size === 0)) {
       dirtyTopics.clear()
+      pendingRemovals.clear()
       return
     }
 
-    const pending = [...dirtyTopics]
+    const pendingDirty = [...dirtyTopics]
     dirtyTopics.clear()
+    const removals = [...pendingRemovals.entries()]
+    pendingRemovals.clear()
 
-    for (const topic of pending) {
+    for (const [topic, removal] of removals) {
+      // Skip if the topic was re-registered before flush ran
+      if (topics.has(topic)) continue
+      const removalRevision = (topicRevisionHighWater.get(topic) ?? 0) + 1
+      topicRevisionHighWater.set(topic, removalRevision)
+      const frame: ApsisMultiplexSseFrame = {
+        type: 'topic-removed',
+        instanceId,
+        producerId: removal.producerId,
+        topic,
+        revision: removalRevision,
+      }
+      let serialized: string
+      try {
+        serialized = serializeSseFrame(frame)
+      } catch {
+        continue
+      }
+      for (const sub of [...subscribers]) {
+        writeSerializedPayload(sub, topic, serialized)
+      }
+    }
+
+    for (const topic of pendingDirty) {
       const entry = topics.get(topic)
       if (!entry) continue
       const read = safeReadTopic(entry)
       const frame: ApsisMultiplexSseFrame = read.ok
         ? {
             type: 'topic',
+            instanceId,
+            producerId: entry.producerId,
             topic,
             revision: entry.revision,
             data: read.data,
           }
         : {
             type: 'topic',
+            instanceId,
+            producerId: entry.producerId,
             topic,
             revision: entry.revision,
             error: read.error,
           }
+      let serialized: string
+      try {
+        serialized = serializeSseFrame(frame)
+      } catch (err) {
+        // Fallback error frame if snapshot contains an unserializable value (e.g. BigInt)
+        serialized = serializeSseFrame({
+          type: 'topic',
+          instanceId,
+          producerId: entry.producerId,
+          topic,
+          revision: entry.revision,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
       for (const sub of [...subscribers]) {
-        writeSseFrame(sub, frame)
+        writeSerializedPayload(sub, topic, serialized)
       }
     }
   }
@@ -188,16 +328,27 @@ export function mountCoreInfraWebRoutes(
   }
 
   const registerTopic = <T>(topic: string, getSnapshot: () => T): (() => void) => {
+    pendingRemovals.delete(topic)
     const nextRevision = (topicRevisionHighWater.get(topic) ?? 0) + 1
     topicRevisionHighWater.set(topic, nextRevision)
-    topics.set(topic, { revision: nextRevision, getSnapshot })
+    const entry: RegisteredTopic = {
+      producerId: `tp_${randomUUID().slice(0, 12)}`,
+      revision: nextRevision,
+      getSnapshot,
+    }
+    topics.set(topic, entry)
     if (!disposed && subscribers.size > 0) {
       dirtyTopics.add(topic)
       scheduleFlush()
     }
     return () => {
+      if (topics.get(topic) !== entry) return
       topics.delete(topic)
       dirtyTopics.delete(topic)
+      if (!disposed && subscribers.size > 0) {
+        pendingRemovals.set(topic, { producerId: entry.producerId })
+        scheduleFlush()
+      }
     }
   }
 
@@ -217,16 +368,9 @@ export function mountCoreInfraWebRoutes(
 
   const heartbeatInterval = setInterval(() => {
     for (const sub of [...subscribers]) {
-      if (sub.res.writableEnded || sub.res.destroyed) {
-        sub.cleanup()
-        continue
-      }
-      try {
-        sub.res.write(': keepalive\n\n')
-      } catch {
-        sub.cleanup()
-        endResponseSafe(sub.res)
-      }
+      writeSerializedPayload(sub, '__keepalive__', KEEPALIVE_PAYLOAD, {
+        dropIfBackpressured: true,
+      })
     }
   }, 20_000)
   heartbeatInterval.unref?.()
@@ -267,8 +411,15 @@ export function mountCoreInfraWebRoutes(
         if (cleaned) return
         cleaned = true
         subscribers.delete(subscriber)
+        if (subscriber.drainTimer !== undefined) {
+          clearTimeout(subscriber.drainTimer)
+          subscriber.drainTimer = undefined
+        }
+        subscriber.draining = false
+        subscriber.pendingTopics.clear()
         req.removeListener?.('close', cleanup)
         res.removeListener?.('close', cleanup)
+        res.removeListener?.('drain', onDrain)
         peerSignal?.removeEventListener?.('abort', onPeerAbort)
       }
 
@@ -277,7 +428,23 @@ export function mountCoreInfraWebRoutes(
         endResponseSafe(res)
       }
 
-      const subscriber: ActiveSseSubscriber = { res, cleanup }
+      const onDrain = (): void => {
+        if (cleaned) return
+        if (subscriber.drainTimer !== undefined) {
+          clearTimeout(subscriber.drainTimer)
+          subscriber.drainTimer = undefined
+        }
+        subscriber.draining = false
+        flushSubscriberPending(subscriber)
+      }
+
+      const subscriber: ActiveSseSubscriber = {
+        res,
+        cleanup,
+        pendingTopics: new Map<string, string>(),
+        draining: false,
+        onDrain,
+      }
       subscribers.add(subscriber)
       req.once('close', cleanup)
       res.once('close', cleanup)
@@ -300,10 +467,20 @@ export function mountCoreInfraWebRoutes(
         return
       }
 
-      writeSseFrame(subscriber, {
-        type: 'welcome',
-        topics: baselineTopics,
-      })
+      let welcomeSerialized: string
+      try {
+        welcomeSerialized = serializeSseFrame({
+          type: 'welcome',
+          instanceId,
+          topics: baselineTopics,
+        })
+      } catch {
+        cleanup()
+        endResponseSafe(res)
+        return
+      }
+
+      writeSerializedPayload(subscriber, '__welcome__', welcomeSerialized)
     },
   })
 
@@ -318,11 +495,11 @@ export function mountCoreInfraWebRoutes(
       if (singleTopic) {
         const entry = topics.get(singleTopic)
         if (!entry) {
-          sendJson(res, 404, { error: `Unknown Apsis stream topic "${singleTopic}"` })
+          sendJson(res, 404, { instanceId, error: `Unknown Apsis stream topic "${singleTopic}"` })
           return
         }
         const env = buildTopicEnvelope(entry)
-        sendJson(res, env.error !== undefined ? 500 : 200, env)
+        sendJson(res, env.error !== undefined ? 500 : 200, { ...env, instanceId })
         return
       }
 
@@ -330,7 +507,7 @@ export function mountCoreInfraWebRoutes(
       for (const [topicName, entry] of topics.entries()) {
         out[topicName] = buildTopicEnvelope(entry)
       }
-      sendJson(res, 200, { topics: out })
+      sendJson(res, 200, { instanceId, topics: out })
     },
   })
 
@@ -401,6 +578,7 @@ export function mountCoreInfraWebRoutes(
   })
 
   return {
+    instanceId,
     registerTopic,
     publishTopic,
     dispose(): void {
@@ -418,6 +596,7 @@ export function mountCoreInfraWebRoutes(
       subscribers.clear()
       topics.clear()
       dirtyTopics.clear()
+      pendingRemovals.clear()
       unregisterMultiplexStream()
       unregisterMultiplexSnapshot()
       unregisterCoreSnapshot()

@@ -29,8 +29,9 @@ import {
   createSessionMemoryHook,
   extractSkillsFromProjection,
   resolveSessionEventSource,
-  useChangedFiles,
+  useChangedFilesState,
   useSessionEvents,
+  useSessionList,
   type PanelRuntime,
 } from './session-panel-data.js'
 import {
@@ -147,13 +148,21 @@ export function registerSessionPanelSections(
   }
 
   function Files({ runtime, reportCount, list }: SectionProps) {
-    const items = useChangedFiles(ctx, options, runtime)
+    const { files: items, failedCount, retryFailed } = useChangedFilesState(ctx, options, runtime)
     usePanelCount(reportCount, items.length)
-    if (!items.length) return null
-    return <FileRows {...list} items={items} onOpen={item => {
-      navigation.openFile(runtime.sessionId, item.path, item)
-      runtime.dismissOverlay?.()
-    }} />
+    if (!items.length && failedCount === 0) return null
+    return (
+      <FileRows
+        {...list}
+        items={items}
+        failedCount={failedCount}
+        onRetryFailed={retryFailed}
+        onOpen={item => {
+          navigation.openFile(runtime.sessionId, item.path, item)
+          runtime.dismissOverlay?.()
+        }}
+      />
+    )
   }
 
   function Btw({ runtime, reportCount, list }: SectionProps) {
@@ -184,17 +193,27 @@ export function registerSessionPanelSections(
 
   function Skills({ runtime, reportCount, list }: SectionProps) {
     const events = useSessionEvents(ctx, options, runtime)
+    const sessions = useSessionList(options, runtime)
     const projection = runtime.useProjection?.('skills', extractSkillsFromProjection)
     const clients = readApsisClients(ctx)
     const agentsSnapshot = useApsisStore(clients.agentProfile?.store)
     const memorySnapshot = useApsisStore(clients.memory?.store)
-    const { agentId } = resolveSessionAgentView({ sessionId: runtime.sessionId, agentsSnapshot, memorySnapshot })
+    const sessionRecord = sessions.find(
+      item => normalizeApsisSessionId(item.id ?? item.sessionId) === normalizeApsisSessionId(runtime.sessionId),
+    )
+    const { agentId, modeKind } = resolveSessionAgentView({
+      sessionId: runtime.sessionId,
+      presetProjection: sessionRecord?.projectionValues?.agentPreset ?? null,
+      agentsSnapshot,
+      memorySnapshot,
+    })
     const profile = agentsSnapshot?.profiles?.find(item => item.agentId === agentId)
     const items = useMemo(() => aggregateActiveSkills({
       events,
       profile,
+      modeKind,
       sessionSkills: [...(options.getSessionSkills?.(runtime.sessionId) ?? []), ...(projection ?? [])],
-    }), [events, profile, projection, runtime.sessionId])
+    }), [events, profile, modeKind, projection, runtime.sessionId])
     usePanelCount(reportCount, items.length)
     return items.length ? <SkillRows {...list} items={items} /> : null
   }

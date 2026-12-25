@@ -16,6 +16,9 @@
  *      literals inside React `style={{ ... }}` / `CSSProperties`), except the explicitly
  *      documented entries in `TOKEN_PX_WHITELIST`.
  *   3. Hardcoded durations (`ms` / `s`) outside `var(--apsis-dur-*)`, except `0ms` / `0s`.
+ *   4. Undefined `var(--apsis-*)` references in CSS files not declared in `src/styles/tokens.css`,
+ *      local CSS custom property declarations (`--apsis-*:`, `@property --apsis-*`), or runtime
+ *      TS/TSX style injections (`style={{ '--apsis-*': ... }}` / `style.setProperty('--apsis-*', ...)`).
  *
  * Intentional per-line exceptions require an explicit auditable directive with a non-empty
  * reason: `/* apsis-token-allow: <reason> *\/` (CSS/TS/TSX) or `// apsis-token-allow: <reason>`
@@ -249,6 +252,9 @@ const NAMED_WORD_RE = /(?<![A-Za-z0-9_-])([A-Za-z]+)(?![A-Za-z0-9_-]|\s*\()/g;
 const PX_VALUE_RE = /(?<![A-Za-z0-9_$.])(\d+(?:\.\d+)?|\.\d+)px(?![A-Za-z0-9_-])/gi;
 const DURATION_VALUE_RE = /(?<![A-Za-z0-9_$.])(\d+(?:\.\d+)?|\.\d+)(ms|s)(?![A-Za-z0-9_-])/gi;
 const CUSTOM_PROP_NAME_RE = /--[A-Za-z0-9_-]+/g;
+const APSIS_DECL_RE = /(--apsis-[A-Za-z0-9_-]+)\s*:/g;
+const APSIS_AT_PROPERTY_RE = /@property\s+(--apsis-[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g;
+const APSIS_VAR_REF_RE = /var\(\s*(--apsis-[A-Za-z0-9_-]+)(?![A-Za-z0-9_-])/g;
 const CSS_DURATION_HINT_RE = /\b(?:transition|animation|ease|ease-in|ease-out|ease-in-out|cubic-bezier|linear|steps)\b/i;
 
 function toPosixPath(value) {
@@ -800,13 +806,38 @@ function findTopLevelColon(segment) {
 /**
  * Audits a CSS / CSS Module file.
  */
-function auditCssSource(file, source) {
+function auditCssSource(file, source, options = {}) {
+  const { declaredApsisTokens = null } = options;
   const lineStarts = computeLineStarts(source);
   const violations = [];
   const allowances = [];
 
   const { comments, blanked } = stripCssComments(source, lineStarts);
   const allowByLine = buildAllowMap(file, source, lineStarts, comments, violations);
+
+  if (declaredApsisTokens instanceof Set) {
+    APSIS_VAR_REF_RE.lastIndex = 0;
+    let varMatch;
+    while ((varMatch = APSIS_VAR_REF_RE.exec(blanked)) !== null) {
+      const tokenName = varMatch[1];
+      if (declaredApsisTokens.has(tokenName)) continue;
+      const tokenOffset = varMatch.index + varMatch[0].lastIndexOf(tokenName);
+      const { line, column } = offsetToLineCol(lineStarts, tokenOffset);
+      const allowInfo = allowByLine.get(line);
+      recordFinding({
+        file,
+        line,
+        column,
+        kind: 'undefined-token',
+        value: tokenName,
+        propertyName: 'var()',
+        message: `Undefined CSS custom property "${tokenName}" not declared in tokens.css or runtime style injections`,
+        allowInfo,
+        violations,
+        allowances,
+      });
+    }
+  }
 
   let i = 0;
   let parenDepth = 0;
@@ -1400,15 +1431,69 @@ function auditTsSource(file, source) {
 /**
  * Audits a single file's source text based on its relative path (`*.css` or `*.ts`/`*.tsx`).
  */
-export function auditSourceFile(relativePosixPath, source) {
+export function auditSourceFile(relativePosixPath, source, options = {}) {
   const lower = relativePosixPath.toLowerCase();
   if (lower.endsWith('.css')) {
-    return auditCssSource(relativePosixPath, source);
+    return auditCssSource(relativePosixPath, source, options);
   }
   if (lower.endsWith('.ts') || lower.endsWith('.tsx')) {
     return auditTsSource(relativePosixPath, source);
   }
   return { violations: [], allowances: [] };
+}
+
+function collectCssDeclaredApsisTokens(cssSource, outSet) {
+  const lineStarts = computeLineStarts(cssSource);
+  const { blanked } = stripCssComments(cssSource, lineStarts);
+  APSIS_DECL_RE.lastIndex = 0;
+  let m;
+  while ((m = APSIS_DECL_RE.exec(blanked)) !== null) {
+    outSet.add(m[1]);
+  }
+  APSIS_AT_PROPERTY_RE.lastIndex = 0;
+  while ((m = APSIS_AT_PROPERTY_RE.exec(blanked)) !== null) {
+    outSet.add(m[1]);
+  }
+}
+
+function collectTsInjectedApsisTokens(file, source, outSet) {
+  if (!source.includes('--apsis-')) return;
+  const isJsx = file.endsWith('.tsx');
+  const sourceFile = ts.createSourceFile(
+    file,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    isJsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+  function visit(node) {
+    if (ts.isTypeNode(node)) return;
+    if (ts.isPropertyAssignment(node)) {
+      const key = getStaticPropName(node.name);
+      if (key && key.startsWith('--apsis-')) {
+        outSet.add(key);
+      }
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isElementAccessExpression(node.left) &&
+      ts.isStringLiteral(node.left.argumentExpression) &&
+      node.left.argumentExpression.text.startsWith('--apsis-')
+    ) {
+      outSet.add(node.left.argumentExpression.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === 'setProperty' &&
+      node.arguments.length >= 2 &&
+      ts.isStringLiteral(node.arguments[0]) &&
+      node.arguments[0].text.startsWith('--apsis-')
+    ) {
+      outSet.add(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sourceFile);
 }
 
 function shouldAuditFile(relativePosixPath) {
@@ -1460,12 +1545,31 @@ export function auditUiShellTokens(rootDir = DEFAULT_PACKAGE_ROOT) {
   const files = [];
   collectSourceFiles(resolvedRoot, srcDir, files);
 
+  const fileContents = files.map((entry) => ({
+    ...entry,
+    source: readFileSync(entry.fullPath, 'utf8'),
+  }));
+
+  let declaredApsisTokens = null;
+  const tokensCssPath = join(srcDir, 'styles', 'tokens.css');
+  if (existsSync(tokensCssPath) && statSync(tokensCssPath).isFile()) {
+    declaredApsisTokens = new Set();
+    collectCssDeclaredApsisTokens(readFileSync(tokensCssPath, 'utf8'), declaredApsisTokens);
+    for (const { rel, source } of fileContents) {
+      const lower = rel.toLowerCase();
+      if (lower.endsWith('.css')) {
+        collectCssDeclaredApsisTokens(source, declaredApsisTokens);
+      } else if (lower.endsWith('.ts') || lower.endsWith('.tsx')) {
+        collectTsInjectedApsisTokens(rel, source, declaredApsisTokens);
+      }
+    }
+  }
+
   const violations = [];
   const allowances = [];
 
-  for (const { fullPath, rel } of files) {
-    const source = readFileSync(fullPath, 'utf8');
-    const result = auditSourceFile(rel, source);
+  for (const { rel, source } of fileContents) {
+    const result = auditSourceFile(rel, source, { declaredApsisTokens });
     violations.push(...result.violations);
     allowances.push(...result.allowances);
   }

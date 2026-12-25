@@ -44,7 +44,7 @@ describe('Plaintext Contracts: Canonical Idempotent Parsers, Code-Fence/Heading 
       '',
       '> User-editable plain Markdown ledger.',
       '',
-      '- 团子习惯凌晨一两点还在改东西。 <!-- id:m_8f3a2c01ab src:s_42#t8-12,s_51#t3 proof:3 since:2026-11-16 tier:0 -->',
+      '- 阿澈习惯凌晨一两点还在改东西。 <!-- id:m_8f3a2c01ab src:s_42#t8-12,s_51#t3 proof:3 since:2026-11-16 tier:0 -->',
       '- 主力开发环境 Node 已升级至 v24.21.0。 <!-- id:m_91b04ef201 src:s_55#t2 since:2026-11-18 supersedes:m_10c4a1 -->',
       '- [已失效] 本机 Node 版本为 v24.7.0。 <!-- id:m_10c4a1 src:s_12#t4 since:2026-11-15 invalid_at:2026-11-18 -->',
       '',
@@ -186,7 +186,7 @@ describe('Plaintext Contracts: Canonical Idempotent Parsers, Code-Fence/Heading 
       { memoryRootDir: memDir, externalIndexRootDir: idxDir },
       (p, c) => cas.write(p, c, null),
     )
-    const paths = topology.ensureAgentScaffold('liora')
+    const paths = topology.ensureAgentScaffold('lyra')
 
     // Notepad UTF-8 BOM (`\uFEFF`) on first line must be stripped so first bullet parses as atomic/bullet, never raw!
     writeFileSync(paths.itemFiles.facts_and_prefs, '\uFEFF- 记事本保存的首行带 BOM 条目\n', 'utf8')

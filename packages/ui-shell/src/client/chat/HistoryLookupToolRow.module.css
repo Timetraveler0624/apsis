@@ -16,7 +16,7 @@
     padding: 0 var(--apsis-space-1);
     width: 100%;
     min-width: 0;
-    min-height: var(--apsis-process-row-h);
+    min-height: var(--apsis-disclosure-header-h);
     display: flex;
     align-items: center;
     gap: var(--apsis-chip-gap);

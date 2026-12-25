@@ -60,11 +60,17 @@ export {
 } from './workshop-panels.js'
 export {
   APSIS_DRAFTS_STORAGE_KEY,
+  APSIS_HOME_DRAFT_STORAGE_PREFIX,
+  APSIS_LOUNGE_DRAFT_STORAGE_PREFIX,
   buildHomeDraftKey,
+  buildHomeDraftStorageKey,
+  buildLoungeDraftStorageKey,
+  clampDraftText,
   createApsisDraftStore,
   DSH_CONVERSATION_STORAGE_PREFIX,
   extractDshStoredDraft,
   getSharedApsisDraftStore,
+  MAX_DRAFT_CHARS,
   normalizeDraftWorkspaceKey,
   readDshConversationDraft,
   removeDshConversationDraft,

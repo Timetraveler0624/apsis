@@ -845,10 +845,6 @@ export class GroupSessionAgent implements Agent {
   /** Clear queued inputs and unstarted relay hops while allowing the active stream to finish. */
   cancelQueuedOnly(): void {
     this.inboxImpl.clear()
-    if (this.activeTurnAbort && !this.activeTurnAbort.signal.aborted) {
-      // Only abort if we haven't even opened a turn yet (e.g., waiting for writer);
-      // if orchestrator is already streaming, `cancelRelay({ abortActiveStream: false })` preserves stream.
-    }
     this.callbacks.cancelRelay({
       abortActiveStream: false,
       cancelPendingQueue: true,

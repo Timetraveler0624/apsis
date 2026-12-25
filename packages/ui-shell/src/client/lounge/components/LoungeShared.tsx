@@ -19,6 +19,7 @@ import {
 import type { ApsisDraftStore } from '../../navigation/draft-store.js'
 import { normalizeHexColor } from '../../memory-page/avatar-utils.js'
 import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
+import { isSafeLocalAvatarSrc } from '../../shared/avatar-utils.js'
 import { SettingsButton, SettingsToggle } from '../../settings/components/SettingsControls.js'
 import {
   isGroupBusyError,
@@ -311,13 +312,10 @@ export function persistHideHumanNoticeDismissed(): void {
 // Single-Character Avatar Initials & LoungeAvatarBadge
 // ---------------------------------------------------------------------------
 
-const SAFE_AVATAR_SRC_RE = /^(?:\/|https?:\/\/|data:image\/)/i
 const LOUNGE_AVATAR_STACK_MAX_VISIBLE = 3
 
 function isRenderableAvatarSrc(raw: string | undefined): raw is string {
-  if (typeof raw !== 'string') return false
-  const trimmed = raw.trim()
-  return trimmed.length > 0 && SAFE_AVATAR_SRC_RE.test(trimmed)
+  return isSafeLocalAvatarSrc(raw)
 }
 
 /**

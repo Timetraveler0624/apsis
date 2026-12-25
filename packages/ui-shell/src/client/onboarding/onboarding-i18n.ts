@@ -1,6 +1,5 @@
 export const ONBOARDING_ZH = {
   // Left-rail collapsed setup badge & model picker trigger
-  'onboarding.rail.label': '接入模型',
   'onboarding.rail.tooltip': '接入第一个模型',
   'onboarding.picker.setup': '配置模型',
   'onboarding.picker.setupTitle': '尚未配置可用模型，点击接入',
@@ -8,7 +7,6 @@ export const ONBOARDING_ZH = {
   // Card header & collapse
   'onboarding.title': '接入第一个模型',
   'onboarding.subtitle': '选一种方式，即可开始对话',
-  'onboarding.collapse': '收起',
   'onboarding.collapseTitle': '收起至左侧栏',
 
   // DeepSeek official one-click sign-in row
@@ -57,14 +55,12 @@ export const ONBOARDING_ZH = {
 } as const
 
 export const ONBOARDING_EN: Record<keyof typeof ONBOARDING_ZH, string> = {
-  'onboarding.rail.label': 'Set up model',
   'onboarding.rail.tooltip': 'Connect your first model',
   'onboarding.picker.setup': 'Set up model',
   'onboarding.picker.setupTitle': 'No usable model configured yet — click to set up',
 
   'onboarding.title': 'Connect your first model',
   'onboarding.subtitle': 'Choose a method to start chatting',
-  'onboarding.collapse': 'Minimize',
   'onboarding.collapseTitle': 'Minimize to left rail',
 
   'onboarding.deepseek.title': 'DeepSeek Account',

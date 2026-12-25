@@ -204,7 +204,7 @@ describe('@apsis-ai/triggers 0-token script probe with state.json & timeout guar
       const { rule } = svc.createRule({
         name: 'GitHub PR Probe',
         kind: 'script_probe',
-        agentId: 'liora',
+        agentId: 'lyra',
         prompt: 'Summarize new PRs concisely.',
         channels: ['session', 'home-away', 'desktop-os'],
         scriptProbe: { runtime: 'node', intervalMs: 60_000, timeoutMs: 5_000 },
@@ -539,7 +539,7 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
       const { rule } = svc.createRule({
         name: 'Partner Heartbeat',
         kind: 'heartbeat',
-        agentId: 'liora',
+        agentId: 'lyra',
         contextMode: 'stateless',
         statelessRecentSummaryCount: 2,
         prompt: 'Check in quietly.',
@@ -788,9 +788,13 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
         }),
       ).toBe('allowed-once')
 
-      // `api-session/removed` unlinks deleted dedicated sessionId AND purges stale awayDeliveries/desktop notifications
+      // Y03: transient `api-session/removed` (detach/cold) MUST NOT unlink rules or purge unread deliveries;
+      // only authoritative permanent deletion (`apsis-session/deleted`) unlinks & purges them.
       expect(svc.getSnapshot().awayDeliveries.some(d => d.sessionId === 'session-pol-1')).toBe(true)
       ;(ctx as unknown as { emit(ev: string, sid: string): void }).emit('api-session/removed', 'session-pol-1')
+      expect(svc.getSnapshot().rules.find(r => r.id === rule.id)?.sessionId).toBe('session-pol-1')
+      expect(svc.getSnapshot().awayDeliveries.some(d => d.sessionId === 'session-pol-1')).toBe(true)
+      ;(ctx as unknown as { emit(ev: string, sid: string): void }).emit('apsis-session/deleted', 'session-pol-1')
       expect(svc.getSnapshot().rules.find(r => r.id === rule.id)?.sessionId).toBeUndefined()
       expect(svc.getSnapshot().awayDeliveries.some(d => d.sessionId === 'session-pol-1')).toBe(false)
       expect(svc.getSnapshot().recentDesktopNotifications.some(n => n.sessionId === 'session-pol-1')).toBe(false)
@@ -873,6 +877,13 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
         }
       },
     } as never)
+    const toolApprovalCalls: string[] = []
+    ctx.provide('approval' as never, {
+      request: async (req: { toolName: string }) => {
+        toolApprovalCalls.push(req.toolName)
+        return 'allowed-once'
+      },
+    } as never)
 
     let turnCounter = 0
     const svc = createApsisTriggersService({
@@ -918,20 +929,22 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
         expect(registeredTools.has(expectedName)).toBe(true)
       }
 
+      const humanExec = { agent: { id: 'human-chat-session' } }
       const createTool = registeredTools.get('trigger_create')!
       const created = (await createTool.execute(
         {
-          name: 'Liora Solo Heartbeat',
+          name: 'Lyra Solo Heartbeat',
           kind: 'heartbeat',
           prompt: 'Reflect quietly.',
           minIntervalMs: 60_000,
           maxIntervalMs: 180_000,
           policyJson: JSON.stringify({ mode: 'convenient', denyTools: ['bash'] }),
         },
-        {},
+        humanExec,
       )) as { ok: boolean; rule: { id: string; policyMode: string } }
       expect(created.ok).toBe(true)
       expect(created.rule.policyMode).toBe('convenient')
+      expect(toolApprovalCalls).toContain('trigger_create')
 
       // Run 1 binds `session-hb-tool`; Run 2 exercises `trigger_control` during active execution
       const run1 = await svc.runNow(created.rule.id)
@@ -953,10 +966,11 @@ describe('@apsis-ai/triggers loopback webhook, HTTP auth, guardrails, stateless 
       expect(logs.count).toBe(2)
 
       const deleteTool = registeredTools.get('trigger_delete')!
-      expect((await deleteTool.execute({ ruleId: created.rule.id }, {})) as { deleted: boolean }).toEqual({
+      expect((await deleteTool.execute({ ruleId: created.rule.id }, humanExec)) as { deleted: boolean }).toEqual({
         ok: true,
         deleted: true,
       })
+      expect(toolApprovalCalls).toContain('trigger_delete')
     } finally {
       svc.dispose()
       await ctx.fiber.dispose()
@@ -1340,7 +1354,8 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
       }),
     ).toBe('rejected')
 
-    // 5. Privileged trigger mutation tools are NEVER auto-approved in `convenient` mode unless explicitly allowed
+    // 5. Privileged trigger mutation tools are NEVER permitted or auto-approved in background trigger runs
+    // across ALL modes (including `convenient`), even if `allowTools` attempts to allow them (`B-P0-02`).
     expect(
       evaluateTriggerApprovalPolicy({
         policy: { mode: 'convenient' },
@@ -1349,10 +1364,16 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
     ).toBe('rejected')
     expect(
       evaluateTriggerApprovalPolicy({
-        policy: { mode: 'convenient', allowTools: ['trigger_write_probe'] },
+        policy: { mode: 'convenient', allowTools: ['trigger_write_probe', 'trigger_update', '*'] },
         toolName: 'trigger_write_probe',
       }),
-    ).toBe('allowed-once')
+    ).toBe('rejected')
+    expect(
+      evaluateTriggerPreExecutePolicy({
+        policy: { mode: 'convenient', allowTools: ['trigger_update', 'trigger_write_probe', '*'] },
+        toolName: 'trigger_update',
+      }).denied,
+    ).toBe(true)
     // Non-FS control tool remains allowed even when allowReadPaths is configured
     expect(
       evaluateTriggerPreExecutePolicy({
@@ -1570,6 +1591,18 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
       },
     } as never)
 
+    const liveMemoryModes = new Map<string, 'write' | 'readonly' | 'incognito'>()
+    ctx.provide('apsisMemory' as never, {
+      setSessionMode(sessionOrId: Session | string, mode: 'write' | 'readonly' | 'incognito') {
+        const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+        liveMemoryModes.set(sid, mode)
+      },
+      getSessionMode(sessionOrId: Session | string) {
+        const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+        return liveMemoryModes.get(sid) ?? 'write'
+      },
+    } as never)
+
     const registeredTools = new Map<
       string,
       { execute(args: Record<string, unknown>, exec: Record<string, unknown>): Promise<unknown> }
@@ -1774,9 +1807,8 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
       const { rule } = svc.createRule({
         name: 'Self Rule',
         kind: 'heartbeat',
-        agentId: 'liora',
+        agentId: 'lyra',
         prompt: 'Check.',
-        cooldownMs: 300_000,
         heartbeat: { minIntervalMs: 60_000, maxIntervalMs: 120_000, avoidRecentChatMs: 600_000 },
       })
 
@@ -1809,7 +1841,7 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
       const persistedState = JSON.parse(readFileSync(join(storageDir, 'state.json'), 'utf8')) as {
         lastHumanChatAtByAgent?: Record<string, number>
       }
-      expect(persistedState.lastHumanChatAtByAgent?.liora).toBe(clock)
+      expect(persistedState.lastHumanChatAtByAgent?.lyra).toBe(clock)
     } finally {
       svc.dispose()
       await ctx.fiber.dispose()
@@ -1831,7 +1863,7 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
     try {
       const ruleId = svc2.getSnapshot().rules[0]!.id
       // Manual runNow bypasses avoidRecentChatMs, while state was loaded cleanly on startup
-      expect(svc2.getSnapshot().rules[0]?.agentId).toBe('liora')
+      expect(svc2.getSnapshot().rules[0]?.agentId).toBe('lyra')
       // Update rule nextRunAt into the past via store/tick or verify cooldown nextRunAt advancement on webhook/automatic run
       const { rule: cooledRule } = svc2.createRule({
         name: 'Cooldown Hook',
@@ -1963,9 +1995,9 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
         name: 'Cron Atomic Rule',
         description: 'Initial desc',
         kind: 'schedule',
-        agentId: 'liora',
+        agentId: 'lyra',
         mode: 'chat',
-        memoryMode: 'companion',
+        memoryMode: 'write',
         prompt: 'Check.',
         cooldownMs: 60_000,
         quietHours: { enabled: true, start: '23:00', end: '07:00' },
@@ -2004,9 +2036,9 @@ describe('@apsis-ai/triggers Step 5B hardening regressions', () => {
       // Bind `sessionId`, then attempt mutating immutable session fields -> 409 SESSION_IMMUTABLE_FIELD!
       await svc.runNow(rule.id)
       for (const badPatch of [
-        { agentId: 'clair' },
+        { agentId: 'celia' },
         { mode: 'task' as const },
-        { memoryMode: 'isolated' as const },
+        { memoryMode: 'incognito' as const },
         { cwd: root },
       ]) {
         let caught: unknown

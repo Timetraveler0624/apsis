@@ -122,7 +122,7 @@ async function bootHost(root: string, opts?: { readonly memoryEnabled?: boolean;
     memoryRootDir: join(root, 'memory'),
     externalIndexRootDir: join(root, 'cache', 'memory-index'),
     externalModelsCacheDir: join(root, 'cache', 'models'),
-    defaultAgentId: opts?.defaultAgentId ?? 'liora',
+    defaultAgentId: opts?.defaultAgentId ?? 'lyra',
     embedding: { mode: 'disabled' },
     autoDreamOnIdle: false,
   })
@@ -144,7 +144,7 @@ function appendSyntheticGroupTurn(session: any, userText: string, assistantText:
       turn,
       step: 1,
       message: createAssistantMessage({
-        source: { kind: 'model', provider: 'mock', model: 'clair-m' },
+        source: { kind: 'model', provider: 'mock', model: 'celia-m' },
         content: [{ type: 'text', text: assistantText }],
       }),
       stream: [],
@@ -165,7 +165,7 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
       appendPluginRecord(session, 'plugin:apsis-group-chat/session' as any, {
         groupId: 'grp_1',
         title: 'Living Room',
-        memberAgentIds: ['clair', 'liora'],
+        memberAgentIds: ['celia', 'lyra'],
         maxRelayHops: 2,
         routingMode: 'mention_only',
       } as any)
@@ -181,10 +181,10 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
 
       // Attempting to switch group to write or bind it to a single agent must fail
       expect(() => ctx.apsisMemory.setSessionMode(session, 'write')).toThrow(SessionMemoryPermissionError)
-      expect(() => ctx.apsisMemory.bindSessionToAgent(session, 'liora')).toThrow(/Group chat sessions/)
+      expect(() => ctx.apsisMemory.bindSessionToAgent(session, 'lyra')).toThrow(/Group chat sessions/)
 
       // Simulate group conversation + compaction summary
-      appendSyntheticGroupTurn(session, '@澄澄 你觉得怎样？', 'CLAIR_GROUP_UTTERANCE_9Z 我觉得很好。', 1)
+      appendSyntheticGroupTurn(session, '@栖桐 你觉得怎样？', 'CELIA_GROUP_UTTERANCE_9Z 我觉得很好。', 1)
       const lastSeq = Number(session.seq)
       session.append('compaction/summary', {
         compactionId: 'cmp_group_1' as any,
@@ -201,10 +201,10 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
       const lineage = loadSessionLineageLedger(ctx.apsisMemory.topology.sessionLineageFile)
       expect(lineage.sessions[String(session.id)]).toBeUndefined()
 
-      // 2. HANDOFF.md for default agent (`liora`) contains zero group content
-      const handoffPath = ctx.apsisMemory.topology.ensureAgentScaffold('liora').handoffFile
+      // 2. HANDOFF.md for default agent (`lyra`) contains zero group content
+      const handoffPath = ctx.apsisMemory.topology.ensureAgentScaffold('lyra').handoffFile
       const handoffText = existsSync(handoffPath) ? readFileSync(handoffPath, 'utf8') : ''
-      expect(handoffText).not.toContain('CLAIR_GROUP_UTTERANCE_9Z')
+      expect(handoffText).not.toContain('CELIA_GROUP_UTTERANCE_9Z')
       expect(handoffText).not.toContain('GROUP_COMPACT_SECRET_8Y')
 
       // 3. Direct rememberItem & addQuickNote are blocked on group sessions
@@ -215,16 +215,16 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
       expect(remRes.saved).toBe(false)
       expect(remRes.blockedByMode).toBe('group_readonly')
       await expect(
-        ctx.apsisMemory.addQuickNote('Blocked note', 'liora', String(session.id)),
+        ctx.apsisMemory.addQuickNote('Blocked note', 'lyra', String(session.id)),
       ).rejects.toThrow(SessionMemoryPermissionError)
 
       // 4. Live Dreaming AND explicit sessions Dreaming both exclude the group session
-      const dreamRes = await ctx.apsisMemory.runDreaming({ agentId: 'liora' })
+      const dreamRes = await ctx.apsisMemory.runDreaming({ agentId: 'lyra' })
       expect(dreamRes.processedSessions).toBe(0)
       expect(organizerCalls).toHaveLength(0)
 
       const explicitRes = await ctx.apsisMemory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
             sessionId: String(session.id),
@@ -258,11 +258,11 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
         appendPluginRecord(session, 'plugin:apsis-group-chat/session' as any, {
           groupId: 'grp_cold',
           title: 'Cold Group',
-          memberAgentIds: ['clair', 'liora'],
+          memberAgentIds: ['celia', 'lyra'],
           maxRelayHops: 2,
           routingMode: 'mention_only',
         } as any)
-        appendSyntheticGroupTurn(session, '@澄澄 冷归档测试', 'COLD_CLAIR_UTTERANCE_4X', 1)
+        appendSyntheticGroupTurn(session, '@栖桐 冷归档测试', 'COLD_CELIA_UTTERANCE_4X', 1)
         await sleep(60)
       } finally {
         await ctx.fiber.dispose()
@@ -274,19 +274,19 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
     {
       const { ctx, organizerCalls } = await bootHost(root, { memoryEnabled: true })
       try {
-        const preview = await ctx.apsisMemory.previewHistoricalSessions('liora')
+        const preview = await ctx.apsisMemory.previewHistoricalSessions('lyra')
         expect(preview.sessionIds).not.toContain(groupSid)
 
         // Simulate a legacy/pre-fix polluted `.session-lineage.json` that mistakenly recorded the group as writable
         upsertSessionLineageEntry(ctx.apsisMemory.topology.sessionLineageFile, groupSid, {
           origin: 'foreground',
-          agentId: 'liora',
+          agentId: 'lyra',
           mode: 'write',
           lastKnownSeq: 10,
         })
 
         // Cold Dreaming must inspect, detect group record, quarantine it to readonly/group, and NEVER send it to organizer
-        const dreamRes = await ctx.apsisMemory.runDreaming({ agentId: 'liora' })
+        const dreamRes = await ctx.apsisMemory.runDreaming({ agentId: 'lyra' })
         expect(dreamRes.processedSessions).toBe(0)
         expect(organizerCalls).toHaveLength(0)
 
@@ -303,7 +303,7 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
 
         // Corrupt `.session-lineage.json` to trigger full quarantined rebuild -> rebuilt entry stays readonly/group!
         writeFileSync(ctx.apsisMemory.topology.sessionLineageFile, '{corrupt json', 'utf8')
-        const dreamAfterCorrupt = await ctx.apsisMemory.runDreaming({ agentId: 'liora' })
+        const dreamAfterCorrupt = await ctx.apsisMemory.runDreaming({ agentId: 'lyra' })
         expect(dreamAfterCorrupt.processedSessions).toBe(0)
         expect(organizerCalls).toHaveLength(0)
 
@@ -366,7 +366,7 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
       const ok = await invoke(MEMORY_ACTIONS_PATH, {
         method: 'POST',
         headers: auth,
-        body: JSON.stringify({ action: 'run_dreaming', agentId: 'liora' }),
+        body: JSON.stringify({ action: 'run_dreaming', agentId: 'lyra' }),
       })
       expect(ok.status).toBe(200)
       expect(ok.body).toEqual({ ok: true, result: { received: 'run_dreaming' } })
@@ -404,7 +404,7 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
       appendPluginRecord(session, 'plugin:apsis-group-chat/session' as any, {
         groupId: 'grp_late',
         title: 'Late Group',
-        memberAgentIds: ['clair', 'liora'],
+        memberAgentIds: ['celia', 'lyra'],
         maxRelayHops: 2,
         routingMode: 'mention_only',
       } as any)
@@ -413,7 +413,7 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
 
       // Explicit runDreaming omitting `events` still skips known group sessionId
       const explicitRes = await ctx.apsisMemory.runDreaming({
-        agentId: 'liora',
+        agentId: 'lyra',
         sessions: [
           {
             sessionId: String(session.id),

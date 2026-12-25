@@ -557,7 +557,7 @@ function makeSession(
   return {
     id,
     title: `Session ${id}`,
-    agentId: 'liora',
+    agentId: 'nova',
     modeKind: 'chat',
     workspaceId: 'ws-apsis',
     workspaceTitle: 'Apsis',
@@ -647,8 +647,8 @@ describe('UX-6 Phase A — UX-5 Data Adapter & Preview Hygiene', () => {
         }),
       ],
       characters: [
-        makeCharacter('liora', '洛洛', '#88c0d0'),
-        makeCharacter('clair', '澄澄', '#d2c5ac'),
+        makeCharacter('nova', '星辰', '#88c0d0'),
+        makeCharacter('atlas', '流云', '#d2c5ac'),
       ],
       workspaces: [{ workspaceId: 'ws-apsis', title: 'Apsis', path: '/workspace/apsis' }],
       groupChatSnapshot: {
@@ -657,11 +657,11 @@ describe('UX-6 Phase A — UX-5 Data Adapter & Preview Hygiene', () => {
           {
             sessionId: 'grp-lounge-1',
             title: '周末桌游客厅',
-            topic: '**我的一票：先玩大肥鱼...`code` [参考](https://example.com)',
-            memberAgentIds: ['liora', 'clair'],
+            topic: '**我的一票：先玩桌面演示...`code` [参考](https://example.com)',
+            memberAgentIds: ['nova', 'atlas'],
             members: [
-              { agentId: 'liora', displayName: '洛洛' },
-              { agentId: 'clair', displayName: '澄澄' },
+              { agentId: 'nova', displayName: '星辰' },
+              { agentId: 'atlas', displayName: '流云' },
             ],
             updatedAt: new Date().toISOString(),
           },
@@ -688,19 +688,19 @@ describe('UX-6 Phase A — UX-5 Data Adapter & Preview Hygiene', () => {
     expect(dailySessions.map(s => s.id)).toEqual(['s-daily'])
 
     // Preview strips raw Markdown (including unclosed `**`) and links/backticks
-    expect(loungeRoom?.preview).toBe('我的一票：先玩大肥鱼...code 参考')
+    expect(loungeRoom?.preview).toBe('我的一票：先玩桌面演示...code 参考')
 
     // Search matches Lounge room by member display names AND agent IDs
-    expect(matchesAtlasSearch(loungeRoom!, '洛洛')).toBe(true)
-    expect(matchesAtlasSearch(loungeRoom!, '澄澄')).toBe(true)
-    expect(matchesAtlasSearch(loungeRoom!, 'clair')).toBe(true)
+    expect(matchesAtlasSearch(loungeRoom!, '星辰')).toBe(true)
+    expect(matchesAtlasSearch(loungeRoom!, '流云')).toBe(true)
+    expect(matchesAtlasSearch(loungeRoom!, 'atlas')).toBe(true)
   })
 
   it('omits empty Lounge star when all Lounge rooms are archived and checks full UX-5 busy/presence state', () => {
     // 1) All Lounge rooms archived -> no empty Lounge star in either lens, archived room stays in Black Hole
     const allArchived = buildAtlasUniverseModel({
       sessions: [makeSession('s-1')],
-      characters: [makeCharacter('liora', '洛洛', '#88c0d0')],
+      characters: [makeCharacter('nova', '星辰', '#88c0d0')],
       archivedSessionIds: new Set(['grp-archived-1']),
       groupChatSnapshot: {
         indexReady: true,
@@ -708,7 +708,7 @@ describe('UX-6 Phase A — UX-5 Data Adapter & Preview Hygiene', () => {
           {
             sessionId: 'grp-archived-1',
             title: '旧客厅',
-            relay: { phase: 'speaking', thinkingAgentId: 'liora' },
+            relay: { phase: 'speaking', thinkingAgentId: 'nova' },
           },
         ],
       },
@@ -723,7 +723,7 @@ describe('UX-6 Phase A — UX-5 Data Adapter & Preview Hygiene', () => {
     // Archived IDLE Lounge room reports streaming: false.
     const allArchivedIdle = buildAtlasUniverseModel({
       sessions: [],
-      characters: [makeCharacter('liora', '洛洛', '#88c0d0')],
+      characters: [makeCharacter('nova', '星辰', '#88c0d0')],
       archivedSessionIds: new Set(['grp-archived-idle']),
       groupChatSnapshot: {
         indexReady: true,
@@ -744,12 +744,12 @@ describe('UX-6 Phase A — UX-5 Data Adapter & Preview Hygiene', () => {
       { phase: 'recalling' as const },
       { phase: 'compacting' as const },
       { phase: 'routing' as const },
-      { phase: 'idle' as const, queuedAgentIds: ['clair'] },
+      { phase: 'idle' as const, queuedAgentIds: ['atlas'] },
       { phase: 'idle' as const, pendingUserQueueSize: 2 },
     ]) {
       const u = buildAtlasUniverseModel({
         sessions: [],
-        characters: [makeCharacter('liora', '洛洛', '#88c0d0')],
+        characters: [makeCharacter('nova', '星辰', '#88c0d0')],
         groupChatSnapshot: {
           indexReady: true,
           groups: [{ sessionId: 'grp-busy', title: '忙客厅', relay }],
@@ -764,7 +764,7 @@ describe('UX-6 Phase A — UX-5 Data Adapter & Preview Hygiene', () => {
     // 3) Archived busy room does NOT pollute active Lounge star presence
     const mixed = buildAtlasUniverseModel({
       sessions: [],
-      characters: [makeCharacter('liora', '洛洛', '#88c0d0')],
+      characters: [makeCharacter('nova', '星辰', '#88c0d0')],
       archivedSessionIds: new Set(['grp-arch-busy']),
       groupChatSnapshot: {
         indexReady: true,
@@ -890,15 +890,15 @@ describe('UX-6 Phase A — 2D Canvas Theme, Search Visibility, Typography & 2D F
   it('keeps search-matched inner planets visible in Galaxy overview (P0) and searches archived sessions', () => {
     const universe = buildAtlasUniverseModel({
       sessions: [
-        makeSession('s-active-match', { title: 'Nebula Shader Fix', agentId: 'liora' }),
-        makeSession('s-active-other', { title: 'Unrelated Note', agentId: 'liora' }),
+        makeSession('s-active-match', { title: 'Nebula Shader Fix', agentId: 'nova' }),
+        makeSession('s-active-other', { title: 'Unrelated Note', agentId: 'nova' }),
         makeSession('s-archived-match', {
           title: 'Nebula Legacy Archive',
-          agentId: 'liora',
+          agentId: 'nova',
           archived: true,
         }),
       ],
-      characters: [makeCharacter('liora', '洛洛', '#88c0d0')],
+      characters: [makeCharacter('nova', '星辰', '#88c0d0')],
       labels: makeTestLabels(),
     })
 
@@ -948,7 +948,7 @@ describe('UX-6 Phase A — 2D Canvas Theme, Search Visibility, Typography & 2D F
   it('shows Lounge name (never Daily Chat) for Workspace-lens Black Hole escape restore hint even when all Lounge rooms are archived', () => {
     const universe = buildAtlasUniverseModel({
       sessions: [makeSession('s-daily', { workspaceId: null, workspaceTitle: null, cwd: null })],
-      characters: [makeCharacter('liora', '洛洛', '#88c0d0')],
+      characters: [makeCharacter('nova', '星辰', '#88c0d0')],
       archivedSessionIds: new Set(['grp-arch-only']),
       groupChatSnapshot: {
         indexReady: true,
@@ -1036,9 +1036,9 @@ describe('UX-6 Phase A — 2D Canvas Theme, Search Visibility, Typography & 2D F
     // 3) Render 2D HUD: verify min 12px font, `--apsis-font-sans`, leftSafePx >= 72, and moon vs planet title vertical clearance
     const universe = buildAtlasUniverseModel({
       sessions: [
-        makeSession('s-p', { title: 'Focused Planet', agentId: 'liora' }),
+        makeSession('s-p', { title: 'Focused Planet', agentId: 'nova' }),
       ],
-      characters: [makeCharacter('liora', '洛洛', '#88c0d0')],
+      characters: [makeCharacter('nova', '星辰', '#88c0d0')],
       moonsBySessionId: new Map([
         [
           's-p',
@@ -1072,12 +1072,12 @@ describe('UX-6 Phase A — 2D Canvas Theme, Search Visibility, Typography & 2D F
       hitTargets: [],
       sysProjMap: new Map([
         [
-          'liora',
+          'nova',
           { visible: true, onScreen: true, x: 18, y: 200, ndcX: -0.97, ndcY: 0.5, vz: 200, pxPerUnit: 1 },
         ],
       ]),
-      sysPxRadiusMap: new Map([['liora', 36]]),
-      sysSessionCounts: new Map([['liora', 1]]),
+      sysPxRadiusMap: new Map([['nova', 36]]),
+      sysSessionCounts: new Map([['nova', 1]]),
       sysMatchCounts: new Map<string, number>(),
       draggedPlanetAnchor: null,
       activePlanetsProj: [
@@ -1149,7 +1149,7 @@ describe('UX-6 Phase A — 2D Canvas Theme, Search Visibility, Typography & 2D F
       cam,
       camBasis,
       tier: 'planet',
-      activeSystemId: 'liora',
+      activeSystemId: 'nova',
       activePlanetId: 's-p',
       hovered: null,
       draggingPlanet: null,
@@ -1349,7 +1349,7 @@ describe('UX-6 Phase A — Bridge Alignment, Lounge Delete Modal & FLIP Precisio
       isTrigger: false,
       hasUnreadTrigger: false,
       preview: '',
-      participants: ['liora', 'clair'],
+      participants: ['nova', 'atlas'],
       moons: [],
     }
 
@@ -1651,7 +1651,7 @@ describe('UX-6 Phase A — Bridge Alignment, Lounge Delete Modal & FLIP Precisio
       persistenceConnected: false,
       groups: [
         { sessionId: 'grp-busy-phase', title: 'Speaking Room', relay: { phase: 'speaking' } },
-        { sessionId: 'grp-busy-queue', title: 'Queued Room', relay: { phase: 'idle', queuedAgentIds: ['clair'] } },
+        { sessionId: 'grp-busy-queue', title: 'Queued Room', relay: { phase: 'idle', queuedAgentIds: ['atlas'] } },
         { sessionId: 'grp-busy-pending', title: 'Pending User Queue', relay: { phase: 'idle', pendingUserQueueSize: 1 } },
         { sessionId: 'grp-host-running', title: 'Host Running Room', relay: { phase: 'idle' } },
         { sessionId: 'grp-clean-delete', title: 'Idle Room', relay: { phase: 'idle' } },

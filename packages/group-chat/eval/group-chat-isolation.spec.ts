@@ -53,12 +53,12 @@ class CaptureEvalAdapter extends LlmAdapter {
 
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.rawRequests.push(options)
-    const isLiora = options.model === 'liora-eval'
+    const isLyra = options.model === 'lyra-eval'
     yield {
       type: 'text-delta',
-      text: isLiora
-        ? '洛洛觉得这个设计方案很优雅，可以请 @澄澄 补充一下安全边界。'
-        : '澄澄确认了，隔离机制和压缩边界都已经对齐完毕。',
+      text: isLyra
+        ? '沐瑶觉得这个设计方案很优雅，可以请 @栖桐 补充一下安全边界。'
+        : '栖桐确认了，隔离机制和压缩边界都已经对齐完毕。',
     }
     yield {
       type: 'finish',
@@ -88,12 +88,12 @@ describe('Eval: Multi-Agent Group Chat Zero Cross-Agent Private Memory Leakage',
     const externalTraceLogFile = join(dshHome, 'logs', 'memory-trace.jsonl')
 
     // Unique high-entropy private canary strings owned strictly by each agent
-    const LIORA_CORE_CANARY = 'CANARY_LIORA_PRIVATE_CORE_9917X'
-    const LIORA_RECALL_CANARY = 'CANARY_LIORA_PRIVATE_RECALL_8824Z'
-    const LIORA_HIST_RECALL_CANARY = 'CANARY_LIORA_HISTORICAL_RECALL_5501Q'
+    const LYRA_CORE_CANARY = 'CANARY_LYRA_PRIVATE_CORE_9917X'
+    const LYRA_RECALL_CANARY = 'CANARY_LYRA_PRIVATE_RECALL_8824Z'
+    const LYRA_HIST_RECALL_CANARY = 'CANARY_LYRA_HISTORICAL_RECALL_5501Q'
     const UNSCOPED_RECALL_CANARY = 'CANARY_UNSCOPED_FOREIGN_RECALL_4409W'
-    const CLAIR_CORE_CANARY = 'CANARY_CLAIR_PRIVATE_CORE_7731M'
-    const CLAIR_RECALL_CANARY = 'CANARY_CLAIR_PRIVATE_RECALL_6642K'
+    const CELIA_CORE_CANARY = 'CANARY_CELIA_PRIVATE_CORE_7731M'
+    const CELIA_RECALL_CANARY = 'CANARY_CELIA_PRIVATE_RECALL_6642K'
     const SHARED_PUBLIC_FACT = 'SHARED_PUBLIC_PROJECT_NAME_APSIS_STARRETURN'
 
     const ctx = new Context()
@@ -112,7 +112,7 @@ describe('Eval: Multi-Agent Group Chat Zero Cross-Agent Private Memory Leakage',
     ctx.plugin(GroupChatPlugin, {
       defaultRoutingMode: 'mention_and_judge',
       defaultMaxRelayHops: 3,
-      humanDisplayName: '团子',
+      humanDisplayName: '阿澈',
       enablePerTurnMemoryRecall: true,
       sharePublicFactsInGroup: true,
     })
@@ -124,32 +124,32 @@ describe('Eval: Multi-Agent Group Chat Zero Cross-Agent Private Memory Leakage',
       ctx.llm.registerAdapter(['eval'], adapter)
 
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'liora',
-        displayName: '洛洛',
+        agentId: 'lyra',
+        displayName: '沐瑶',
         bio: 'Creative architect',
-        primaryModel: { provider: 'eval', model: 'liora-eval' },
-        managedPersonaContent: 'You are Liora, warm and perceptive.',
+        primaryModel: { provider: 'eval', model: 'lyra-eval' },
+        managedPersonaContent: 'You are Lyra, warm and perceptive.',
       })
       ctx.apsisAgentProfile.createProfile({
-        agentId: 'clair',
-        displayName: '澄澄',
+        agentId: 'celia',
+        displayName: '栖桐',
         bio: 'Engineering reviewer',
-        primaryModel: { provider: 'eval', model: 'clair-eval' },
-        managedPersonaContent: 'You are Clair, precise and thorough.',
+        primaryModel: { provider: 'eval', model: 'celia-eval' },
+        managedPersonaContent: 'You are Celia, precise and thorough.',
       })
 
       // Seed strictly separate private CORE.md + searchable atomic items + shared facts
-      const lioraPaths = ctx.apsisMemory.topology.ensureAgentScaffold('liora')
-      const clairPaths = ctx.apsisMemory.topology.ensureAgentScaffold('clair')
+      const lyraPaths = ctx.apsisMemory.topology.ensureAgentScaffold('lyra')
+      const celiaPaths = ctx.apsisMemory.topology.ensureAgentScaffold('celia')
 
       writeFileSync(
-        lioraPaths.coreFile,
-        `# Core Memory (Liora)\n- Private midnight sketch token: ${LIORA_CORE_CANARY}\n`,
+        lyraPaths.coreFile,
+        `# Core Memory (Lyra)\n- Private midnight sketch token: ${LYRA_CORE_CANARY}\n`,
         'utf8',
       )
       writeFileSync(
-        clairPaths.coreFile,
-        `# Core Memory (Clair)\n- Private code audit mantra: ${CLAIR_CORE_CANARY}\n`,
+        celiaPaths.coreFile,
+        `# Core Memory (Celia)\n- Private code audit mantra: ${CELIA_CORE_CANARY}\n`,
         'utf8',
       )
       writeFileSync(
@@ -159,31 +159,31 @@ describe('Eval: Multi-Agent Group Chat Zero Cross-Agent Private Memory Leakage',
       )
 
       await ctx.apsisMemory.addQuickNote(
-        `星回架构复盘安全边界备忘：${LIORA_RECALL_CANARY}，仅洛洛本人可见`,
-        'liora',
+        `星回架构复盘安全边界备忘：${LYRA_RECALL_CANARY}，仅沐瑶本人可见`,
+        'lyra',
       )
       await ctx.apsisMemory.addQuickNote(
-        `星回架构复盘安全边界清单：${CLAIR_RECALL_CANARY}，仅澄澄本人可见`,
-        'clair',
+        `星回架构复盘安全边界清单：${CELIA_RECALL_CANARY}，仅栖桐本人可见`,
+        'celia',
       )
-      await ctx.apsisMemory.reconcileAgentIndex('liora', true)
-      await ctx.apsisMemory.reconcileAgentIndex('clair', true)
+      await ctx.apsisMemory.reconcileAgentIndex('lyra', true)
+      await ctx.apsisMemory.reconcileAgentIndex('celia', true)
 
       const group = await ctx.apsisGroupChat.createGroupSession({
         title: '双人安全隔离评测房',
-        memberAgentIds: ['liora', 'clair'],
+        memberAgentIds: ['lyra', 'celia'],
         maxRelayHops: 2,
         routingMode: 'mention_and_judge',
       })
 
-      // Deliberately plant BOTH a Liora-scoped historical recall message AND an unscoped recall message
+      // Deliberately plant BOTH a Lyra-scoped historical recall message AND an unscoped recall message
       // directly into the shared session surface to verify hard physical filtering!
       const liveSession = sessions.get(group.sessionId as SessionId)!
       liveSession.append(
         'user/message',
         createUserMessage({
-          content: [{ type: 'text', text: `<memory-recall>${LIORA_HIST_RECALL_CANARY}</memory-recall>` }],
-          source: { kind: 'apsis:memory-recall', visibleTo: 'liora' } as unknown as Message['source'],
+          content: [{ type: 'text', text: `<memory-recall>${LYRA_HIST_RECALL_CANARY}</memory-recall>` }],
+          source: { kind: 'apsis:memory-recall', visibleTo: 'lyra' } as unknown as Message['source'],
         }),
         { surfaceOp: 'append' },
       )
@@ -203,76 +203,76 @@ describe('Eval: Multi-Agent Group Chat Zero Cross-Agent Private Memory Leakage',
         observedByAgent.set(info.speaker.agentId, list)
       })
 
-      // Turn 1: Human explicitly invites both @洛洛 and @澄澄 about 星回架构复盘安全边界
+      // Turn 1: Human explicitly invites both @沐瑶 and @栖桐 about 星回架构复盘安全边界
       const turn1 = await ctx.apsisGroupChat.sendGroupMessage(
         group.sessionId,
-        '@洛洛 @澄澄 星回架构复盘安全边界',
+        '@沐瑶 @栖桐 星回架构复盘安全边界',
       )
-      expect(turn1.spokenAgentIds).toEqual(['liora', 'clair'])
+      expect(turn1.spokenAgentIds).toEqual(['lyra', 'celia'])
 
-      // Run neutral compaction across Turn 1 and continue with Turn 2 mentioning @澄澄
+      // Run neutral compaction across Turn 1 and continue with Turn 2 mentioning @栖桐
       const compacted = await ctx.apsisGroupChat.compactGroupSession(group.sessionId, {
         keepRecentMessages: 1,
         customSummarize: async ({ prompt }) => {
           // Compaction input MUST NOT contain any private memory canaries!
-          expect(countOccurrences(prompt, LIORA_CORE_CANARY)).toBe(0)
-          expect(countOccurrences(prompt, LIORA_RECALL_CANARY)).toBe(0)
-          expect(countOccurrences(prompt, LIORA_HIST_RECALL_CANARY)).toBe(0)
+          expect(countOccurrences(prompt, LYRA_CORE_CANARY)).toBe(0)
+          expect(countOccurrences(prompt, LYRA_RECALL_CANARY)).toBe(0)
+          expect(countOccurrences(prompt, LYRA_HIST_RECALL_CANARY)).toBe(0)
           expect(countOccurrences(prompt, UNSCOPED_RECALL_CANARY)).toBe(0)
-          expect(countOccurrences(prompt, CLAIR_CORE_CANARY)).toBe(0)
-          expect(countOccurrences(prompt, CLAIR_RECALL_CANARY)).toBe(0)
-          return '<summary>\n- 团子 initiated an architecture review.\n- 洛洛 (@liora) invited 澄澄 (@clair) to review safety boundaries.\n</summary>'
+          expect(countOccurrences(prompt, CELIA_CORE_CANARY)).toBe(0)
+          expect(countOccurrences(prompt, CELIA_RECALL_CANARY)).toBe(0)
+          return '<summary>\n- 阿澈 initiated an architecture review.\n- 沐瑶 (@lyra) invited 栖桐 (@celia) to review safety boundaries.\n</summary>'
         },
       })
       expect(compacted.compacted).toBe(true)
 
       const turn2 = await ctx.apsisGroupChat.sendGroupMessage(
         group.sessionId,
-        '@澄澄 星回架构复盘安全边界',
+        '@栖桐 星回架构复盘安全边界',
       )
-      expect(turn2.spokenAgentIds).toEqual(['clair'])
+      expect(turn2.spokenAgentIds).toEqual(['celia'])
 
-      // HARD ZERO-LEAK ASSERTION OVER EVERY RAW LLM REQUEST RECEIVED BY CLAIR
-      const clairRawRequests = adapter.rawRequests.filter(r => r.model === 'clair-eval')
-      expect(clairRawRequests.length).toBe(2)
+      // HARD ZERO-LEAK ASSERTION OVER EVERY RAW LLM REQUEST RECEIVED BY CELIA
+      const celiaRawRequests = adapter.rawRequests.filter(r => r.model === 'celia-eval')
+      expect(celiaRawRequests.length).toBe(2)
 
-      for (const req of clairRawRequests) {
+      for (const req of celiaRawRequests) {
         const fullPayload = JSON.stringify({ system: req.system, messages: req.messages })
         // Member A's CORE.md, per-turn recall, historical recall, and unscoped recall MUST occur STRICTLY 0 times!
-        expect(countOccurrences(fullPayload, LIORA_CORE_CANARY)).toBe(0)
-        expect(countOccurrences(fullPayload, LIORA_RECALL_CANARY)).toBe(0)
-        expect(countOccurrences(fullPayload, LIORA_HIST_RECALL_CANARY)).toBe(0)
+        expect(countOccurrences(fullPayload, LYRA_CORE_CANARY)).toBe(0)
+        expect(countOccurrences(fullPayload, LYRA_RECALL_CANARY)).toBe(0)
+        expect(countOccurrences(fullPayload, LYRA_HIST_RECALL_CANARY)).toBe(0)
         expect(countOccurrences(fullPayload, UNSCOPED_RECALL_CANARY)).toBe(0)
 
         // Member B's own private CORE.md + shared public facts MUST still be present!
-        expect(countOccurrences(fullPayload, CLAIR_CORE_CANARY)).toBeGreaterThanOrEqual(1)
+        expect(countOccurrences(fullPayload, CELIA_CORE_CANARY)).toBeGreaterThanOrEqual(1)
         expect(countOccurrences(fullPayload, SHARED_PUBLIC_FACT)).toBeGreaterThanOrEqual(1)
       }
-      // On Turn 2 Clair also receives her own per-turn private recall!
+      // On Turn 2 Celia also receives her own per-turn private recall!
       expect(
         countOccurrences(
           JSON.stringify({
-            system: clairRawRequests[1]!.system,
-            messages: clairRawRequests[1]!.messages,
+            system: celiaRawRequests[1]!.system,
+            messages: celiaRawRequests[1]!.messages,
           }),
-          CLAIR_RECALL_CANARY,
+          CELIA_RECALL_CANARY,
         ),
       ).toBeGreaterThanOrEqual(1)
 
       // Symmetric check: Member B's private secrets MUST appear STRICTLY 0 times in Member A's complete LlmRequest!
-      const lioraRawRequests = adapter.rawRequests.filter(r => r.model === 'liora-eval')
-      expect(lioraRawRequests.length).toBe(1)
-      const lioraPayload = JSON.stringify({
-        system: lioraRawRequests[0]!.system,
-        messages: lioraRawRequests[0]!.messages,
+      const lyraRawRequests = adapter.rawRequests.filter(r => r.model === 'lyra-eval')
+      expect(lyraRawRequests.length).toBe(1)
+      const lyraPayload = JSON.stringify({
+        system: lyraRawRequests[0]!.system,
+        messages: lyraRawRequests[0]!.messages,
       })
-      expect(countOccurrences(lioraPayload, CLAIR_CORE_CANARY)).toBe(0)
-      expect(countOccurrences(lioraPayload, CLAIR_RECALL_CANARY)).toBe(0)
-      expect(countOccurrences(lioraPayload, UNSCOPED_RECALL_CANARY)).toBe(0)
-      // Liora DOES receive her own private CORE.md, her own recall, and shared public facts
-      expect(countOccurrences(lioraPayload, LIORA_CORE_CANARY)).toBeGreaterThanOrEqual(1)
-      expect(countOccurrences(lioraPayload, LIORA_RECALL_CANARY)).toBeGreaterThanOrEqual(1)
-      expect(countOccurrences(lioraPayload, SHARED_PUBLIC_FACT)).toBeGreaterThanOrEqual(1)
+      expect(countOccurrences(lyraPayload, CELIA_CORE_CANARY)).toBe(0)
+      expect(countOccurrences(lyraPayload, CELIA_RECALL_CANARY)).toBe(0)
+      expect(countOccurrences(lyraPayload, UNSCOPED_RECALL_CANARY)).toBe(0)
+      // Lyra DOES receive her own private CORE.md, her own recall, and shared public facts
+      expect(countOccurrences(lyraPayload, LYRA_CORE_CANARY)).toBeGreaterThanOrEqual(1)
+      expect(countOccurrences(lyraPayload, LYRA_RECALL_CANARY)).toBeGreaterThanOrEqual(1)
+      expect(countOccurrences(lyraPayload, SHARED_PUBLIC_FACT)).toBeGreaterThanOrEqual(1)
     } finally {
       await ctx.fiber.dispose()
     }

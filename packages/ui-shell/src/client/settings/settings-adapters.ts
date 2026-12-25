@@ -779,8 +779,8 @@ interface RemoteLike {
       request: SettingsModelDiscoveryRequest,
     ): Promise<RemoteResultLike<readonly SettingsDiscoveredModel[]>>
   }
-  readonly session?: {
-    modelCatalog(): Promise<
+  readonly models?: {
+    catalog(): Promise<
       RemoteResultLike<{
         readonly default?: SettingsDefaultModelSelection
         readonly groups: readonly SettingsModelCatalogGroup[]
@@ -1047,8 +1047,8 @@ function createSafeRemoteFacade(
     get llm() {
       return readSub('llm')
     },
-    get session() {
-      return readSub('session')
+    get models() {
+      return readSub('models')
     },
     get account() {
       return readSub('account')
@@ -1791,7 +1791,7 @@ export function createLiveSettingsAdapter(
   let modelsLoadInFlight = false
   let pendingModelsReload = false
   let hasLoadedModelsFromRemote = false
-  let hasLoadedCatalogFromSession = false
+  let hasLoadedCatalogFromModels = false
 
   const loadModels = async (): Promise<void> => {
     if (disposed) return
@@ -1821,8 +1821,8 @@ export function createLiveSettingsAdapter(
         remote.llm.listProviders(),
         remote.llm.listConfigurableProviders(),
         remote.settings.describe(),
-        remote.session?.modelCatalog
-          ? remote.session.modelCatalog().catch(() => null)
+        remote.models?.catalog
+          ? remote.models.catalog().catch(() => null)
           : Promise.resolve(null),
       ])
       if (disposed || generation !== modelsLoadGeneration || loadEpoch !== connectionGenEpoch) {
@@ -2071,7 +2071,7 @@ export function createLiveSettingsAdapter(
 
       hasLoadedModelsFromRemote = true
       if (catalogRes && catalogRes.ok) {
-        hasLoadedCatalogFromSession = true
+        hasLoadedCatalogFromModels = true
       }
       const rawServiceAccountSnap = getAccountUiService()?.getSnapshot?.()
       const suppressStaleAccountSnap =
@@ -2092,7 +2092,7 @@ export function createLiveSettingsAdapter(
         credentialError,
         providers,
         catalogGroups,
-        catalogLoaded: hasLoadedCatalogFromSession,
+        catalogLoaded: hasLoadedCatalogFromModels,
         lastMutatedRevisions: Object.fromEntries(lastMutatedRevisions),
         connectionGeneration: loadEpoch,
         defaultModel: readDefaultModelSelection(),
@@ -2966,10 +2966,10 @@ export function createLiveSettingsAdapter(
       }
     }
     const needsInitialRemoteLoad = !hasLoadedModelsFromRemote && Boolean(remote?.llm && remote?.settings)
-    const needsSessionCatalogLoad =
-      !hasLoadedCatalogFromSession &&
-      Boolean(remote?.llm && remote?.settings && typeof remote?.session?.modelCatalog === 'function')
-    if (modelsLoadRequested && (needsInitialRemoteLoad || needsSessionCatalogLoad)) {
+    const needsModelsCatalogLoad =
+      !hasLoadedCatalogFromModels &&
+      Boolean(remote?.llm && remote?.settings && typeof remote?.models?.catalog === 'function')
+    if (modelsLoadRequested && (needsInitialRemoteLoad || needsModelsCatalogLoad)) {
       if (modelsLoadInFlight) {
         pendingModelsReload = true
       } else {

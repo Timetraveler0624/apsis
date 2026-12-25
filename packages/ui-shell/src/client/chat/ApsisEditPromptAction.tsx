@@ -381,7 +381,7 @@ export interface ApsisEditPromptViewProps {
   readonly isSeededFork?: boolean
   readonly submitting: boolean
   readonly errorText: string | null
-  readonly textareaRef?: React.RefObject<HTMLTextAreaElement>
+  readonly textareaRef?: React.RefObject<HTMLTextAreaElement | null>
   readonly onDraftChange: (value: string) => void
   readonly onSubmit: () => void
   readonly onCancel: () => void

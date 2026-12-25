@@ -306,6 +306,8 @@ function createMinimalDom() {
       getPropertyValue(k: string): string
     }
     private _value = ''
+    private _valueDirty = false
+    private _defaultValue = ''
     private readonly ieListeners = new Map<
       string,
       Set<(e: FakeEvent & { propertyName?: string }) => void>
@@ -384,6 +386,20 @@ function createMinimalDom() {
     }
     set value(v: string) {
       this._value = String(v)
+      this._valueDirty = true
+    }
+    get defaultValue(): string {
+      return this._defaultValue
+    }
+    set defaultValue(v: string) {
+      const next = String(v)
+      this._defaultValue = next
+      if (this.tagName === 'TEXTAREA') {
+        this.textContent = next
+        if (!this._valueDirty) {
+          this._value = next
+        }
+      }
     }
     get className(): string {
       return this.attributes.get('class') ?? ''

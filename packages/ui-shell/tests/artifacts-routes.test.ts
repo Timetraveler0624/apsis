@@ -133,7 +133,7 @@ describe('Step 5C offline artifact runtimes & /apsis-artifact-runtimes route', (
     rmSync(tempRoot, { recursive: true, force: true })
   })
 
-  it('prepares all 4 offline runtimes in lib/artifact-runtimes and exposes ApsisSucrase.transform in browser VM', () => {
+  it('prepares all 4 offline runtimes in lib/artifact-runtimes, exposes React 19 + single-instance ReactDOM + ApsisSucrase in browser VM', () => {
     expect(existsSync(join(libRuntimesDir, 'manifest.json'))).toBe(true)
     const manifest = JSON.parse(readFileSync(join(libRuntimesDir, 'manifest.json'), 'utf8')) as {
       routePrefix: string
@@ -149,11 +149,61 @@ describe('Step 5C offline artifact runtimes & /apsis-artifact-runtimes route', (
       expect(readFileSync(fullPath).byteLength).toBeGreaterThan(100)
     }
 
+    const reactCode = readFileSync(join(libRuntimesDir, 'react.production.min.js'), 'utf8')
+    const reactDomCode = readFileSync(join(libRuntimesDir, 'react-dom.production.min.js'), 'utf8')
     const sucraseCode = readFileSync(join(libRuntimesDir, 'sucrase.min.js'), 'utf8')
+
+    // ReactDOM bundle MUST externalize `react` to global `React` (zero duplicate React instance!)
+    const missingReactSandbox: Record<string, unknown> = {}
+    missingReactSandbox.globalThis = missingReactSandbox
+    missingReactSandbox.window = missingReactSandbox
+    expect(() => vm.runInNewContext(reactDomCode, missingReactSandbox)).toThrow(/window\.React/)
+
     const browserSandbox: Record<string, unknown> = {}
     browserSandbox.globalThis = browserSandbox
     browserSandbox.window = browserSandbox
+    browserSandbox.self = browserSandbox
+    vm.runInNewContext(reactCode, browserSandbox)
+    vm.runInNewContext(reactDomCode, browserSandbox)
     vm.runInNewContext(sucraseCode, browserSandbox)
+
+    const ReactGlobal = browserSandbox.React as {
+      version: string
+      createElement: unknown
+      useState: unknown
+      Fragment: unknown
+      Component: unknown
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { T: unknown }
+    }
+    const ReactDomGlobal = browserSandbox.ReactDOM as {
+      version: string
+      createRoot: unknown
+      hydrateRoot: unknown
+      createPortal: unknown
+      flushSync: (fn: () => void) => void
+    }
+    expect(ReactGlobal.version).toMatch(/^19\./)
+    expect(typeof ReactGlobal.createElement).toBe('function')
+    expect(typeof ReactGlobal.useState).toBe('function')
+    expect(typeof ReactGlobal.Component).toBe('function')
+    expect(ReactGlobal.Fragment).toBeDefined()
+    expect(ReactDomGlobal.version).toMatch(/^19\./)
+    expect(typeof ReactDomGlobal.createRoot).toBe('function')
+    expect(typeof ReactDomGlobal.hydrateRoot).toBe('function')
+    expect(typeof ReactDomGlobal.createPortal).toBe('function')
+    expect(typeof ReactDomGlobal.flushSync).toBe('function')
+
+    // Prove ReactDOM directly operates on window.React's shared client internals (single React invariant)
+    const internals = ReactGlobal.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
+    expect(internals).toBeDefined()
+    const sentinel = { marker: 'single-react' }
+    internals!.T = sentinel
+    let insideFlush: unknown = 'unread'
+    ReactDomGlobal.flushSync(() => {
+      insideFlush = internals!.T
+    })
+    expect(insideFlush).toBeNull()
+    expect(internals!.T).toBe(sentinel)
 
     const apsisSucrase = browserSandbox.ApsisSucrase as {
       transform: (code: string, opts: Record<string, unknown>) => { code: string }

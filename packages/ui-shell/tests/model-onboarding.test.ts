@@ -352,7 +352,7 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
       modelsAdapter: fake.adapter,
       isDesktopShell: () => true,
       getRemoteAccount: () => ({ startSignIn, cancelSignIn }),
-      getRemoteSession: () => ({ initializeDefaultModel }),
+      getRemoteModels: () => ({ initializeDefaultModel }),
       subscribeAccountChange: fn => {
         accountListener = fn
         return () => {
@@ -464,7 +464,7 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
     controller.dispose()
   })
 
-  it('never flashes onboarding when live directory reports usable models or remote.session is not ready yet', () => {
+  it('never flashes onboarding when live directory reports usable models or remote.models is not ready yet', () => {
     const { adapter } = createFakeModelsAdapter(
       makeModelsState({
         status: 'ready',
@@ -473,18 +473,18 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
         catalogGroups: [],
       }),
     )
-    let sessionReady = false
+    let modelsReady = false
     const controller = createApsisOnboardingController({
       modelsAdapter: adapter,
-      getRemoteSession: () =>
-        sessionReady
+      getRemoteModels: () =>
+        modelsReady
           ? {
-              modelCatalog: async () => ({ ok: true, value: { groups: [] } }),
+              catalog: async () => ({ ok: true, value: { groups: [] } }),
             }
           : undefined,
     })
 
-    // While remote.session is not injected yet and directory has not reported, stay loading (no false card)
+    // While remote.models is not injected yet and directory has not reported, stay loading (no false card)
     expect(controller.store.getSnapshot().status).toBe('loading')
     expect(controller.store.getSnapshot().needsModel).toBe(false)
 
@@ -495,7 +495,7 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
     expect(controller.store.getSnapshot().needsModel).toBe(false)
 
     // If all models are later removed (directory reports false and catalog is empty), reopen automatically
-    sessionReady = true
+    modelsReady = true
     controller.reportDirectoryModels?.(false)
     expect(controller.store.getSnapshot().hasUsableModel).toBe(false)
     expect(controller.store.getSnapshot().needsModel).toBe(true)
@@ -689,8 +689,8 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
               }
             }),
           },
-          session: {
-            modelCatalog: vi.fn(async () => ({
+          models: {
+            catalog: vi.fn(async () => ({
               ok: true as const,
               value: { default: null, groups: computeCatalogGroups() },
             })),

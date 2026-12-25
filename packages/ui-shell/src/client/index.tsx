@@ -1,6 +1,6 @@
 import '../styles/tokens.css?prepend'
 import '../../lib/fonts/fonts.css'
-import './theme/host-overrides.css'
+import './theme/host-overrides.css?tail'
 import { mountApsisStyles } from 'virtual:apsis-styles'
 import {
   useCallback,
@@ -110,7 +110,7 @@ import {
   type OnboardingAccountSnapshotLike,
   type OnboardingAccountUiServiceLike,
   type OnboardingRemoteAccountLike,
-  type OnboardingRemoteSessionLike,
+  type OnboardingRemoteModelsLike,
 } from './onboarding/index.js'
 import { registerBatch2PrismSlots, type PrismModelDirectoryLike } from './prism/index.js'
 import { createArtifactsController, type ArtifactsControllerHandle } from './artifacts/index.js'
@@ -1930,8 +1930,8 @@ export function apply(ctx: ClientContextLike): void {
       getAccountUi: () => safeGetService<OnboardingAccountUiServiceLike>('accountUi'),
       getRemoteAccount: () =>
         (safeRemote as unknown as { readonly account?: OnboardingRemoteAccountLike }).account,
-      getRemoteSession: () =>
-        (safeRemote as unknown as { readonly session?: OnboardingRemoteSessionLike }).session,
+      getRemoteModels: () =>
+        (safeRemote as unknown as { readonly models?: OnboardingRemoteModelsLike }).models,
       getLocale: () => {
         try {
           return settingsAdapter.appearance.locale.getSnapshot().active || 'zh'

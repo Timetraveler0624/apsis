@@ -751,7 +751,7 @@ describe('createLiveMemoryPageAdapter', () => {
               setLocale: setLocaleSpy,
             }
           }
-          if (name === 'remote.session') return { modelCatalog: modelCatalogSpy }
+          if (name === 'remote.models') return { catalog: modelCatalogSpy }
           return undefined
         },
         on(event: string, listener: (...args: unknown[]) => void) {
@@ -1446,11 +1446,11 @@ describe('createMockMemoryPageAdapter', () => {
     adapter.dispose()
   })
 
-  it('[P2-07 & P2-08] handles late-registered remote.session/configForms rebind and unwraps live listProfiles envelope', async () => {
+  it('[P2-07 & P2-08] handles late-registered remote.models/configForms rebind and unwraps live listProfiles envelope', async () => {
     const serviceListeners = new Set<(serviceName?: unknown) => void>()
-    let remoteSession:
+    let remoteModels:
       | {
-          modelCatalog: () => Promise<{
+          catalog: () => Promise<{
             ok: true
             value: {
               groups: readonly {
@@ -1499,7 +1499,7 @@ describe('createMockMemoryPageAdapter', () => {
     const adapter = createLiveMemoryPageAdapter({
       get(name: string) {
         if (name === 'apsisAgentProfileClient') return agentClient
-        if (name === 'remote.session') return remoteSession
+        if (name === 'remote.models') return remoteModels
         if (name === 'configForms') return configForms
         return undefined
       },
@@ -1515,13 +1515,13 @@ describe('createMockMemoryPageAdapter', () => {
       },
     })
 
-    // Before remote.session is registered, loadModelCatalog does NOT lock status as 'ready'
+    // Before remote.models is registered, loadModelCatalog does NOT lock status as 'ready'
     const initialGroups = await adapter.loadModelCatalog()
     expect(initialGroups).toEqual([])
     expect(adapter.state.getSnapshot().modelCatalogStatus).toBe('idle')
     expect(adapter.state.getSnapshot().memoryEnabledWritable).toBe(false)
 
-    // Register remote.session & configForms AFTER initial load and trigger Cordis internal/service
+    // Register remote.models & configForms AFTER initial load and trigger Cordis internal/service
     const modelCatalogSpy = vi.fn(async () => ({
       ok: true as const,
       value: {
@@ -1534,7 +1534,7 @@ describe('createMockMemoryPageAdapter', () => {
         ],
       },
     }))
-    remoteSession = { modelCatalog: modelCatalogSpy }
+    remoteModels = { catalog: modelCatalogSpy }
     const memFormObs = createTestObservable({
       status: 'ready' as const,
       value: { enabled: true } as Record<string, unknown>,
@@ -1548,7 +1548,7 @@ describe('createMockMemoryPageAdapter', () => {
       }),
     }
 
-    for (const fn of serviceListeners) fn('remote.session')
+    for (const fn of serviceListeners) fn('remote.models')
     for (const fn of serviceListeners) fn('configForms')
 
     const reloadedGroups = await adapter.loadModelCatalog()
@@ -1557,9 +1557,9 @@ describe('createMockMemoryPageAdapter', () => {
     expect(adapter.state.getSnapshot().modelCatalogStatus).toBe('ready')
     expect(adapter.state.getSnapshot().memoryEnabledWritable).toBe(true)
 
-    // Removing remote.session invalidates cached catalog cleanly
-    remoteSession = undefined
-    for (const fn of serviceListeners) fn('remote.session')
+    // Removing remote.models invalidates cached catalog cleanly
+    remoteModels = undefined
+    for (const fn of serviceListeners) fn('remote.models')
     expect(adapter.state.getSnapshot().modelCatalogGroups).toEqual([])
     expect(adapter.state.getSnapshot().modelCatalogStatus).toBe('idle')
 
@@ -1747,7 +1747,7 @@ describe('createMockMemoryPageAdapter', () => {
     adapter.dispose()
   })
 
-  it('UX-7.9: live adapter captures modelCatalog().default and refreshes on all 5 remote.$on events with clean disposal', async () => {
+  it('UX-7.9: live adapter captures remote.models.catalog().default and refreshes on all 5 remote.$on events with clean disposal', async () => {
     vi.useFakeTimers()
     try {
       const listeners = new Map<string, Set<() => void>>()
@@ -1766,8 +1766,8 @@ describe('createMockMemoryPageAdapter', () => {
             unsubCalls.push(eventName)
           }
         },
-        session: {
-          modelCatalog: vi.fn(async () => {
+        models: {
+          catalog: vi.fn(async () => {
             catalogCallCount += 1
             if (catalogCallCount === 1) {
               return {
@@ -1827,11 +1827,11 @@ describe('createMockMemoryPageAdapter', () => {
 
       // Emit all 5 remote.$on events -> each triggers debounced reload and updates defaultModel live
       for (const evt of expectedEvents) {
-        const beforeCalls = remote.session.modelCatalog.mock.calls.length
+        const beforeCalls = remote.models.catalog.mock.calls.length
         for (const fn of listeners.get(evt) ?? []) fn()
         await vi.advanceTimersByTimeAsync(200)
         await Promise.resolve()
-        expect(remote.session.modelCatalog.mock.calls.length).toBeGreaterThan(beforeCalls)
+        expect(remote.models.catalog.mock.calls.length).toBeGreaterThan(beforeCalls)
       }
       expect(adapter.state.getSnapshot().defaultModel).toEqual({
         provider: 'anthropic',

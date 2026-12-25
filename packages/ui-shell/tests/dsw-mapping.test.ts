@@ -53,8 +53,8 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
   const hostDswTokens = collectHostDswTokens()
   const apsisTokens = collectApsisDefinedTokens()
 
-  it('scans all 450 --dsw-* declarations from installed @deepseek-ai/dsh-client-ui-theme', () => {
-    expect(hostDswTokens.size).toBe(450)
+  it('scans all 453 --dsw-* declarations from installed @deepseek-ai/dsh-client-ui-theme', () => {
+    expect(hostDswTokens.size).toBe(453)
   })
 
   it('accounts for 100% of host --dsw-* tokens with zero missing and zero overlap across mappings, scoped overrides, and whitelist', () => {
@@ -163,6 +163,10 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
     expect(DSW_TOKEN_MAPPINGS['--dsw-alias-border-selected']).not.toBe(
       DSW_TOKEN_MAPPINGS['--dsw-alias-border-l4'],
     )
+    // DSH 0.3.0-rc.5 new tokens (450 -> 453)
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-appearance-selected-fill']).toBe('var(--apsis-selected)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-appearance-selected-border']).toBe('var(--apsis-text-dim)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-bg-presentation-stage']).toBe('var(--apsis-canvas)')
     expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-ghost-active-fill']).toBe('var(--apsis-selected)')
     expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-ghost-active-hover']).toBe('var(--apsis-selected-hover)')
     expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-tool-bar-fill']).toBe('var(--apsis-fill-2)')

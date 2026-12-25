@@ -3338,9 +3338,9 @@ describe('Codex Round 3 regressions (P1-02, P2-01 .. P2-05)', () => {
     expect(adapter.state.getSnapshot().busyCredentialRefs).toContain('REF_A')
 
     // Unmount view1 and remount a brand new view2 while write + requery is STILL in flight!
-    act(() => {
-      view1.unmount()
-    })
+    // `view1.unmount()` runs `act(() => root.unmount())` and then restores `globalThis.window`,
+    // so it must not be nested inside an outer `act()` whose passive flush runs after cleanup.
+    view1.unmount()
     const view2 = mountSection(
       createElement(McpServersSection, {
         adapter: { mcp: adapter },

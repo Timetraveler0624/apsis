@@ -14,10 +14,6 @@ import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
 import { DESKTOP_CHROME_SYNC_EVENT } from '../theme/theme-presenter.js'
 import {
-  createUpstreamUniversalHasGuard,
-  type UpstreamUniversalHasGuard,
-} from '../theme/upstream-has-guard.js'
-import {
   computeAtlasFlipTransform,
   formatAtlasFlipCssTransform,
   type AtlasSpatialTransitionState,
@@ -546,23 +542,6 @@ export function ApsisShellView({
       }
     }
   }, [])
-
-  const upstreamHasGuardRef = useRef<UpstreamUniversalHasGuard | null>(null)
-  useIsomorphicLayoutEffect(() => {
-    if (typeof document === 'undefined') return
-    const guard = createUpstreamUniversalHasGuard(document)
-    upstreamHasGuardRef.current = guard
-    return () => {
-      guard.dispose()
-      if (upstreamHasGuardRef.current === guard) {
-        upstreamHasGuardRef.current = null
-      }
-    }
-  }, [])
-
-  useEffect(() => {
-    upstreamHasGuardRef.current?.sync()
-  }, [rightbarMode])
 
   const effectivePosture: ShellPosture = posture ?? geometry.posture ?? 'focus'
   const isSpatialRail = railContent !== undefined || sessionDrawerContent !== undefined
@@ -1368,8 +1347,8 @@ export function ApsisShellView({
         ? (rightbarContent ?? activeExit.content)
         : rightbarContent
 
-  const inertProp = (active: boolean): Record<string, string | undefined> =>
-    active ? { inert: '' } : {}
+  const inertProp = (active: boolean): { readonly inert?: boolean } =>
+    active ? { inert: true } : {}
 
   const sessionDrawerVisible = effectiveDrawerPinnedInFlow || effectiveFloatingDrawerOpen
   const sessionDrawerHidden = isSpatialRail && !sessionDrawerVisible

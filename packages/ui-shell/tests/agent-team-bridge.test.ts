@@ -1,6 +1,6 @@
 import { act, createElement, memo, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
+import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots/src/client/index.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createApsisStoreHooks,
@@ -542,6 +542,8 @@ function createTestDom() {
       this.dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
       this.dispatchEvent(createFakeEvent('focus', { bubbles: false }))
     }
+    attachEvent(_type: string, _fn: (...args: unknown[]) => void) {}
+    detachEvent(_type: string, _fn: (...args: unknown[]) => void) {}
     getBoundingClientRect() {
       return { left: 100, top: 400, width: 180, height: 30, right: 280, bottom: 430 }
     }
@@ -553,6 +555,7 @@ function createTestDom() {
     body: FakeElement
     head: FakeElement
     activeElement: FakeElement | null = null
+    oninput: unknown = null
 
     constructor() {
       super(9, null)

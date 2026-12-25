@@ -61,10 +61,104 @@
   }
 
   .sep {
+    position: relative;
     flex: 1 1 auto;
     height: var(--apsis-line-width);
     background: var(--apsis-line-1);
     min-width: var(--apsis-space-3);
+    overflow: hidden;
+  }
+
+  .sep[data-shimmer='true']::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--apsis-live-shimmer-grad);
+    background-size: 200% 100%;
+    animation: apsis-compaction-shimmer var(--apsis-live-shimmer-dur) var(--apsis-ease-in-out) infinite;
+  }
+
+  @keyframes apsis-compaction-shimmer {
+    0% {
+      background-position: 100% 0;
+    }
+    100% {
+      background-position: -100% 0;
+    }
+  }
+
+  .progressRow {
+    margin: 0;
+    margin-inline: var(--apsis-disclosure-header-offset);
+    padding: var(--apsis-disclosure-header-pad);
+    min-height: var(--apsis-disclosure-header-h);
+    border-radius: var(--apsis-radius-sm);
+    color: var(--apsis-text-muted);
+    font-family: inherit;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    width: calc(100% - 2 * var(--apsis-disclosure-header-offset));
+  }
+
+  .summary[data-error='true'] {
+    color: var(--apsis-banner-danger-text);
+  }
+
+  .bodyToolbar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+  }
+
+  .sidebarActionBtn {
+    appearance: none;
+    border: var(--apsis-line-width) solid var(--apsis-line-1);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    color: var(--apsis-text-muted);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    padding: var(--apsis-chip-pad);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      border-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .sidebarActionBtn:hover {
+    background: var(--apsis-hover);
+    border-color: var(--apsis-line-2);
+    color: var(--apsis-text);
+  }
+
+  .sidebarActionBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .loadingNote {
+    margin: 0;
+    color: var(--apsis-text-faint);
+    font-size: var(--apsis-type-xs);
+  }
+
+  .errorNote {
+    margin: 0;
+    color: var(--apsis-banner-danger-text);
+    font-size: var(--apsis-type-xs);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sep[data-shimmer='true']::after {
+      animation: none;
+      background: var(--apsis-line-2);
+    }
   }
 
   .summary {

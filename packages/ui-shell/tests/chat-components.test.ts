@@ -14,7 +14,7 @@ vi.mock('virtual:apsis-styles', () => ({
 }))
 vi.mock('../src/styles/tokens.css?prepend', () => ({}))
 vi.mock('../lib/fonts/fonts.css', () => ({}))
-vi.mock('../src/client/theme/host-overrides.css', () => ({}))
+vi.mock('../src/client/theme/host-overrides.css?tail', () => ({}))
 
 import { APSIS_SHELL_LOCALE_NS, createShellTranslator } from '../src/client/i18n.js'
 import {

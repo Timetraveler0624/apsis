@@ -137,19 +137,19 @@ export interface OnboardingRemoteAccountLike {
   >
 }
 
-export interface OnboardingRemoteSessionLike {
-  modelCatalog?(): Promise<
+export interface OnboardingRemoteModelsLike {
+  catalog?(): Promise<
     | {
         readonly ok: true
         readonly value: {
           readonly groups: readonly SettingsModelCatalogGroup[]
         }
       }
-    | { readonly ok: false }
+    | { readonly ok: false; readonly error?: { readonly code?: string; readonly message?: string } }
   >
   initializeDefaultModel?(): Promise<
     | { readonly ok: true }
-    | { readonly ok: false; readonly error?: { readonly message?: string } }
+    | { readonly ok: false; readonly error?: { readonly code?: string; readonly message?: string } }
   >
 }
 
@@ -159,7 +159,7 @@ export interface ApsisOnboardingControllerDeps {
   readonly getModelDirectory?: (sessionId: string) => PrismModelDirectoryLike | null | undefined
   readonly getAccountUi?: () => OnboardingAccountUiServiceLike | undefined
   readonly getRemoteAccount?: () => OnboardingRemoteAccountLike | undefined
-  readonly getRemoteSession?: () => OnboardingRemoteSessionLike | undefined
+  readonly getRemoteModels?: () => OnboardingRemoteModelsLike | undefined
   readonly getLocale?: () => string
   readonly getColorScheme?: () => 'light' | 'dark'
   readonly subscribeAccountChange?: (
@@ -415,11 +415,11 @@ export function createApsisOnboardingController(
       return
     }
 
-    // If `remote.session.modelCatalog` is expected in this host runtime but not yet injected
+    // If `remote.models.catalog` is expected in this host runtime but not yet injected
     // or has not succeeded yet, wait for it (or a live directory snapshot) before claiming zero models.
     if (
-      deps.getRemoteSession &&
-      (typeof deps.getRemoteSession()?.modelCatalog !== 'function' || snap.catalogLoaded === false) &&
+      deps.getRemoteModels &&
+      (typeof deps.getRemoteModels()?.catalog !== 'function' || snap.catalogLoaded === false) &&
       reportedDirectoryHasModels === null
     ) {
       if (state.accountAvailable !== accountAvailable) {
@@ -477,7 +477,7 @@ export function createApsisOnboardingController(
       if (wasOnboardingSignIn) {
         void (async () => {
           try {
-            await deps.getRemoteSession?.()?.initializeDefaultModel?.()
+            await deps.getRemoteModels?.()?.initializeDefaultModel?.()
           } catch {
             // Best-effort; activatePreferredModel also handles active session fallback
           }

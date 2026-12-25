@@ -16,7 +16,7 @@ export {
   type OnboardingAccountViewLike,
   type OnboardingPresentation,
   type OnboardingRemoteAccountLike,
-  type OnboardingRemoteSessionLike,
+  type OnboardingRemoteModelsLike,
   type QuickModelProviderId,
   type QuickModelProviderSpec,
 } from './onboarding-store.js'

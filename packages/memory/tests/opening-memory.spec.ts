@@ -3336,4 +3336,142 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       await host.dispose()
     }
   })
+
+  it('R2-P1-07: snapshots active hooks at async invocation start so in-flight create and createFromData still register AgentHandle.dispose into root registry when memory unloads mid-flight', async () => {
+    const root = makeSandbox('r2-p107-inflight-unload')
+    const host = await bootMemoryHost(root, { withoutMemory: true })
+    const memConfig = {
+      memoryRootDir: join(root, 'memory'),
+      externalIndexRootDir: join(root, 'cache', 'memory-index'),
+      externalModelsCacheDir: join(root, 'cache', 'models'),
+      externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' as const },
+      autoDreamOnIdle: false,
+    }
+    try {
+      const rawAgents = (
+        (host.ctx.agents as unknown as Record<PropertyKey, unknown>)[Symbol.for('cordis.original')] ??
+        host.ctx.agents
+      ) as Record<PropertyKey, unknown>
+      const origCreate = rawAgents['create'] as (...args: unknown[]) => Promise<unknown>
+      const origCreateFromData = rawAgents['createFromData'] as (
+        ...args: unknown[]
+      ) => Promise<unknown>
+
+      let pauseCreate = false
+      let hitCreate!: () => void
+      let releaseCreate!: () => void
+      const createPaused = new Promise<void>(r => {
+        hitCreate = r
+      })
+      const createGate = new Promise<void>(r => {
+        releaseCreate = r
+      })
+
+      let pauseCreateFromData = false
+      let hitCreateFromData!: () => void
+      let releaseCreateFromData!: () => void
+      const createFromDataPaused = new Promise<void>(r => {
+        hitCreateFromData = r
+      })
+      const createFromDataGate = new Promise<void>(r => {
+        releaseCreateFromData = r
+      })
+
+      rawAgents['create'] = async function (this: unknown, ...args: unknown[]) {
+        if (pauseCreate) {
+          hitCreate()
+          await createGate
+        }
+        return await Reflect.apply(origCreate, this, args)
+      }
+      rawAgents['createFromData'] = async function (this: unknown, ...args: unknown[]) {
+        if (pauseCreateFromData) {
+          hitCreateFromData()
+          await createFromDataGate
+        }
+        return await Reflect.apply(origCreateFromData, this, args)
+      }
+
+      try {
+        // Mount ApsisMemory so it wraps our gated `create` & `createFromData`
+        const memFork1 = host.ctx.plugin(ApsisMemory, memConfig)
+        await memFork1
+
+        const sidCreate = 's_r2_p107_inflight_create' as SessionId
+        const sidFromData = 's_r2_p107_inflight_from_data' as SessionId
+        const sidAfterUnload = 's_r2_p107_after_unload' as SessionId
+
+        const seededData = await host.ctx.sessionData.create(sidFromData, { cwd: root })
+
+        pauseCreate = true
+        pauseCreateFromData = true
+        const createPromise = host.ctx.agents.create({
+          sessionId: sidCreate,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        const createFromDataPromise = host.ctx.agents.createFromData(seededData, {
+          mode: 'create',
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+
+        // Wait until BOTH calls entered the wrapped method while ApsisMemory was mounted
+        await Promise.all([createPaused, createFromDataPaused])
+
+        // Hot-unload ApsisMemory BEFORE either call settles!
+        await memFork1.dispose()
+
+        // Now allow both in-flight calls to complete
+        releaseCreate()
+        releaseCreateFromData()
+        const [createdHandle, fromDataHandle] = await Promise.all([
+          createPromise,
+          createFromDataPromise,
+        ])
+        expect(host.ctx.agents.get(sidCreate)).toBe(createdHandle.agent)
+        expect(host.ctx.agents.get(sidFromData)).toBe(fromDataHandle.agent)
+
+        // Root lifecycle registry MUST retain both real `AgentHandle.dispose` handles!
+        const rootReg = (host.ctx[Context.root] as unknown as Record<symbol, unknown>)[
+          Symbol.for('apsis.memory.liveSessionRegistry.v1')
+        ] as
+          | {
+              disposers: Map<string, () => Promise<void> | void>
+              inFlight: Set<string>
+            }
+          | undefined
+        expect(rootReg?.disposers.has(sidCreate)).toBe(true)
+        expect(rootReg?.disposers.has(sidFromData)).toBe(true)
+        expect(rootReg?.inFlight.has(sidCreate)).toBe(false)
+        expect(rootReg?.inFlight.has(sidFromData)).toBe(false)
+
+        // New call starting AFTER memory unloaded must NOT be tracked by the detached hook
+        pauseCreate = false
+        pauseCreateFromData = false
+        const afterUnloadHandle = await host.ctx.agents.create({
+          sessionId: sidAfterUnload,
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        expect(rootReg?.disposers.has(sidAfterUnload)).toBe(false)
+        await afterUnloadHandle.dispose()
+
+        // Reload ApsisMemory and verify `deleteSessionCascade` cleanly tears down both live agents
+        const memFork2 = host.ctx.plugin(ApsisMemory, memConfig)
+        await memFork2
+        await host.ctx.apsisMemory.deleteSessionCascade(sidCreate)
+        await host.ctx.apsisMemory.deleteSessionCascade(sidFromData)
+        expect(host.ctx.agents.get(sidCreate)).toBeUndefined()
+        expect(host.ctx.sessions.get(sidCreate)).toBeUndefined()
+        expect(host.ctx.agents.get(sidFromData)).toBeUndefined()
+        expect(host.ctx.sessions.get(sidFromData)).toBeUndefined()
+        await memFork2.dispose()
+      } finally {
+        rawAgents['create'] = origCreate
+        rawAgents['createFromData'] = origCreateFromData
+      }
+    } finally {
+      await host.dispose()
+    }
+  })
 })

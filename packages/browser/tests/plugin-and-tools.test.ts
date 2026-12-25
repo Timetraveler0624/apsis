@@ -643,4 +643,56 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
       await ctx.fiber.dispose()
     }
   })
+
+  it('[R2-P2-06] unsubscribes enabled listener immediately when initial tool registration throws (no leaked listener on duplicate tool conflict)', async () => {
+    const ctx = new Context()
+    let registerAttempts = 0
+    const enabledListeners = new Set<(enabled: boolean) => void>()
+    let subscribeCalls = 0
+    let unsubscribeCalls = 0
+    let browserEnabled = true
+
+    let capturedError: unknown
+    const origRegisterError = new Error('duplicate tool browser')
+    ctx.provide('tools' as never, {
+      register() {
+        registerAttempts += 1
+        capturedError = origRegisterError
+        throw origRegisterError
+      },
+    } as never)
+
+    const fakeService = {
+      getSnapshot: () => ({ enabled: browserEnabled }),
+      subscribeEnabled: (listener: (enabled: boolean) => void) => {
+        subscribeCalls += 1
+        enabledListeners.add(listener)
+        return () => {
+          unsubscribeCalls += 1
+          enabledListeners.delete(listener)
+        }
+      },
+    } as unknown as BrowserServiceApi
+    ctx.provide('apsisBrowser' as never, fakeService as never)
+
+    const toolsFork = ctx.plugin(BrowserToolsPlugin)
+    try {
+      await new Promise(r => setTimeout(r, 25))
+      expect(capturedError).toBe(origRegisterError)
+      expect(registerAttempts).toBe(1)
+      expect(subscribeCalls).toBe(1)
+      expect(unsubscribeCalls).toBe(1)
+      expect(enabledListeners.size).toBe(0)
+
+      // Subsequent enabled state toggles MUST NOT invoke any leaked listener or re-attempt registration
+      browserEnabled = false
+      for (const listener of [...enabledListeners]) listener(false)
+      browserEnabled = true
+      for (const listener of [...enabledListeners]) listener(true)
+      expect(registerAttempts).toBe(1)
+    } finally {
+      await toolsFork.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
 })

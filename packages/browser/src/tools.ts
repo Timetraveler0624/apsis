@@ -368,7 +368,19 @@ export function apply(ctx: Context): void {
         typeof service.subscribeEnabled === 'function'
           ? service.subscribeEnabled(enabled => sync(enabled))
           : undefined
-      sync()
+      try {
+        sync()
+      } catch (err) {
+        active = false
+        if (typeof offEnabled === 'function') {
+          try {
+            offEnabled()
+          } catch {
+            // Ignore unsubscribe failures while rolling back failed initial registration
+          }
+        }
+        throw err
+      }
       return () => {
         active = false
         if (typeof offEnabled === 'function') offEnabled()

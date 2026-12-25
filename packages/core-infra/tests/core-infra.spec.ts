@@ -2527,4 +2527,105 @@ describe('UX-7.4: Unified auxiliaryModel, Cross-Fiber agent-default-model Sync &
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('[R2-P2-05] synchronously ends SSE response on serialization or write error so no zombie HTTP response remains open', async () => {
+    const handlers = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const webServer = {
+      register: (route: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
+        handlers.set(route.path, route.handler)
+        return () => handlers.delete(route.path)
+      },
+    } as never
+
+    const bridge = mountCoreInfraWebRoutes({
+      webServer,
+      getCoreSnapshot: () => ({ ok: true }) as never,
+      getUsageRecordsPage: () => ({ offset: 0, limit: 20, total: 0, records: [] }),
+      rejectUnauthorized: () => undefined,
+      throttleMs: 20,
+    })
+
+    const openMockSseClient = (opts?: {
+      readonly throwWriteOnCall?: number
+      readonly throwOnEnd?: boolean
+    }) => {
+      const chunks: string[] = []
+      let writeCalls = 0
+      let endCalls = 0
+      const req = Readable.from([]) as unknown as IncomingMessage
+      req.method = 'GET'
+      req.url = APSIS_MULTIPLEX_STREAM_PATH
+      req.headers = {}
+      const res = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead: () => res,
+        flushHeaders: () => {},
+        write(chunk: string) {
+          writeCalls += 1
+          if (opts?.throwWriteOnCall === writeCalls) {
+            throw new Error('simulated synchronous write failure')
+          }
+          chunks.push(String(chunk))
+          return true
+        },
+        once: () => {},
+        removeListener: () => {},
+        end() {
+          endCalls += 1
+          res.writableEnded = true
+          if (opts?.throwOnEnd) {
+            throw new Error('simulated end failure')
+          }
+        },
+      } as unknown as ServerResponse
+      handlers.get(APSIS_MULTIPLEX_STREAM_PATH)?.(req, res)
+      return { chunks, res, getWriteCalls: () => writeCalls, getEndCalls: () => endCalls }
+    }
+
+    try {
+      // 1. Synchronous `write()` throw on throttled push MUST invoke `res.end()` immediately,
+      //    tolerate throwing `res.end()`, and leave healthy sibling subscribers unaffected.
+      let payload: Record<string, unknown> = { seq: 1 }
+      const unregTopic = bridge.registerTopic('write-err-topic', () => payload)
+
+      const failingWriteClient = openMockSseClient({ throwWriteOnCall: 2 })
+      const failingWriteAndEndClient = openMockSseClient({ throwWriteOnCall: 2, throwOnEnd: true })
+      const healthyClient = openMockSseClient()
+
+      expect(failingWriteClient.res.writableEnded).toBe(false)
+      expect(failingWriteAndEndClient.res.writableEnded).toBe(false)
+      expect(healthyClient.res.writableEnded).toBe(false)
+
+      payload = { seq: 2 }
+      bridge.publishTopic('write-err-topic')
+      await sleep(50)
+
+      expect(failingWriteClient.getEndCalls()).toBe(1)
+      expect(failingWriteClient.res.writableEnded).toBe(true)
+      expect(failingWriteAndEndClient.getEndCalls()).toBe(1)
+      expect(failingWriteAndEndClient.res.writableEnded).toBe(true)
+      expect(healthyClient.res.writableEnded).toBe(false)
+      expect(healthyClient.chunks.join('')).toContain('"seq":2')
+
+      // Subsequent updates must not touch ended clients while healthy client keeps receiving frames
+      const failedCallsAfterCleanup = failingWriteClient.getWriteCalls()
+      payload = { seq: 3 }
+      bridge.publishTopic('write-err-topic')
+      await sleep(50)
+      expect(failingWriteClient.getWriteCalls()).toBe(failedCallsAfterCleanup)
+      expect(healthyClient.chunks.join('')).toContain('"seq":3')
+
+      // 2. Serialization failure (BigInt in JSON.stringify) during welcome frame MUST also end `res` synchronously!
+      payload = { unserializable: BigInt(42) }
+      const badWelcomeClient = openMockSseClient()
+      expect(badWelcomeClient.getEndCalls()).toBe(1)
+      expect(badWelcomeClient.res.writableEnded).toBe(true)
+      expect(badWelcomeClient.chunks).toHaveLength(0)
+
+      unregTopic()
+    } finally {
+      bridge.dispose()
+    }
+  })
 })

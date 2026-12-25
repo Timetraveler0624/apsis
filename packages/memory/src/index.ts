@@ -2053,8 +2053,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       const hooks = new Set<SharedLifecycleMethodHookEntry>()
       const wrapper = isAsync
         ? async function (this: unknown, ...args: unknown[]) {
+            const invokedHooks = [...hooks]
             const cleanups: Array<() => void> = []
-            for (const h of [...hooks]) {
+            for (const h of invokedHooks) {
               try {
                 const cleanup = h.before?.(args)
                 if (typeof cleanup === 'function') cleanups.push(cleanup)
@@ -2064,7 +2065,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             try {
               const result = await Reflect.apply(origFn, this, args)
-              for (const h of [...hooks]) {
+              for (const h of invokedHooks) {
                 try {
                   h.after?.(result, args)
                 } catch {
@@ -2083,8 +2084,9 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
           }
         : function (this: unknown, ...args: unknown[]) {
+            const invokedHooks = [...hooks]
             const cleanups: Array<() => void> = []
-            for (const h of [...hooks]) {
+            for (const h of invokedHooks) {
               try {
                 const cleanup = h.before?.(args)
                 if (typeof cleanup === 'function') cleanups.push(cleanup)
@@ -2094,7 +2096,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             try {
               const result = Reflect.apply(origFn, this, args)
-              for (const h of [...hooks]) {
+              for (const h of invokedHooks) {
                 try {
                   h.after?.(result, args)
                 } catch {
@@ -2150,8 +2152,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       let hookActive = true
       const detachFns: Array<() => void> = []
 
+      // R2-P1-07: Do NOT gate `captureHandleDispose` on `hookActive`: `detach()` removes this hook
+      // from `activeSlot.hooks` synchronously on unload so new calls never invoke it, while any
+      // already in-flight `create`/`resume`/`createFromData` snapshotted at call start MUST still
+      // record `AgentHandle.dispose` into the root `lifecycleRegistry` when it resolves.
       const captureHandleDispose = (result: unknown): void => {
-        if (!hookActive) return
         const handle = result as { agent?: { id?: unknown }; dispose?: () => Promise<void> } | undefined
         if (handle?.agent?.id && typeof handle.dispose === 'function') {
           registeredSessionDisposers.set(String(handle.agent.id), () => handle.dispose!())

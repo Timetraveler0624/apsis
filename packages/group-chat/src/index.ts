@@ -1228,8 +1228,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       const hooks = new Set<SharedLifecycleMethodHookEntry>()
       const wrapper = isAsync
         ? async function (this: unknown, ...args: unknown[]) {
+            const invokedHooks = [...hooks]
             const cleanups: Array<() => void> = []
-            for (const h of [...hooks]) {
+            for (const h of invokedHooks) {
               try {
                 const cleanup = h.before?.(args)
                 if (typeof cleanup === 'function') cleanups.push(cleanup)
@@ -1239,7 +1240,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             try {
               const result = await Reflect.apply(origFn, this, args)
-              for (const h of [...hooks]) {
+              for (const h of invokedHooks) {
                 try {
                   h.after?.(result, args)
                 } catch {
@@ -1258,8 +1259,9 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
           }
         : function (this: unknown, ...args: unknown[]) {
+            const invokedHooks = [...hooks]
             const cleanups: Array<() => void> = []
-            for (const h of [...hooks]) {
+            for (const h of invokedHooks) {
               try {
                 const cleanup = h.before?.(args)
                 if (typeof cleanup === 'function') cleanups.push(cleanup)
@@ -1269,7 +1271,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             try {
               const result = Reflect.apply(origFn, this, args)
-              for (const h of [...hooks]) {
+              for (const h of invokedHooks) {
                 try {
                   h.after?.(result, args)
                 } catch {
@@ -1491,8 +1493,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     webBridge?.emitRoomEvent(sid, event)
   }
 
-  const getSessionsSvc = (): SessionStore =>
-    (ctx as unknown as { get(k: 'sessions'): SessionStore }).get('sessions')
+  const getSessionsSvc = (): SessionStore | undefined =>
+    (ctx as unknown as { get(k: 'sessions'): SessionStore | undefined }).get('sessions')
 
   const getLlmSvc = (): LlmRuntime =>
     (ctx as unknown as { get(k: 'llm'): LlmRuntime }).get('llm')
@@ -1727,7 +1729,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (rec.indexedFromPrimary === true || rec.persistedVerifiedAtGeneration !== undefined) {
           continue
         }
-        if (getSessionsSvc().get(sid as SessionId)) continue
+        if (getSessionsSvc()?.get(sid as SessionId)) continue
         groupsBySessionId.delete(sid)
         persistedScannedRevisions.delete(sid)
         nonGroupSessionIds.delete(sid)
@@ -1752,13 +1754,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       primaryVerifiedNonGroupRevisions.clear()
       for (const [sid, rec] of [...groupsBySessionId.entries()]) {
         if (rec.state !== 'indexed') continue
-        if (getSessionsSvc().get(sid as SessionId)) continue
+        if (getSessionsSvc()?.get(sid as SessionId)) continue
         groupsBySessionId.delete(sid)
         nonGroupSessionIds.delete(sid)
         bumpRoomRecordVersion(sid)
       }
       for (const sid of [...nonGroupSessionIds]) {
-        if (!getSessionsSvc().get(sid as SessionId)) {
+        if (!getSessionsSvc()?.get(sid as SessionId)) {
           nonGroupSessionIds.delete(sid)
         }
       }
@@ -1802,10 +1804,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const lookupLiveSession = (sessionOrId: Session | string): Session | undefined => {
+    const sessions = getSessionsSvc()
+    if (!sessions || typeof sessions.get !== 'function') return undefined
     if (typeof sessionOrId !== 'string') {
       const live =
-        getSessionsSvc().get(sessionOrId.id) ??
-        getSessionsSvc().get(normalizeSessionId(sessionOrId) as SessionId)
+        sessions.get(sessionOrId.id) ??
+        sessions.get(normalizeSessionId(sessionOrId) as SessionId)
       // R5-A-P2-01: Verify a passed `Session` handle is still the exact live instance registered
       // in `SessionStore` (never treat detached/deleted stale `Session` objects as live).
       return live === sessionOrId ? live : undefined
@@ -1813,7 +1817,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const trimmed = sessionOrId.trim()
     if (!trimmed) return undefined
     const clean = trimmed.replace(/^s_/, '')
-    return getSessionsSvc().get(clean as SessionId) ?? getSessionsSvc().get(trimmed as SessionId)
+    return sessions.get(clean as SessionId) ?? sessions.get(trimmed as SessionId)
   }
 
   const lookupLiveAgent = (sessionId: string): Agent | undefined => {
@@ -2163,6 +2167,22 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const normalizePersistedMemberAgentIds = (raw: unknown): string[] | undefined => {
+    if (!Array.isArray(raw)) return undefined
+    const cleaned: string[] = []
+    const seen = new Set<string>()
+    for (const item of raw) {
+      if (typeof item !== 'string') return undefined
+      const id = item.trim()
+      if (!id) return undefined
+      if (!seen.has(id)) {
+        seen.add(id)
+        cleaned.push(id)
+      }
+    }
+    return cleaned.length > 0 ? cleaned : undefined
+  }
+
   const buildGroupRecordFromEvents = (
     sid: string,
     headerCreatedAt: number,
@@ -2205,9 +2225,19 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       const rec = pluginRecordOf(ev)
       if (!rec) continue
-      if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
+      if (
+        rec.type === 'plugin:apsis-group-chat/session' &&
+        rec.data &&
+        typeof rec.data === 'object' &&
+        !Array.isArray(rec.data)
+      ) {
         base = rec.data as GroupSessionEnvelope
-      } else if (rec.type === 'plugin:apsis-group-chat/roster-updated' && rec.data) {
+      } else if (
+        rec.type === 'plugin:apsis-group-chat/roster-updated' &&
+        rec.data &&
+        typeof rec.data === 'object' &&
+        !Array.isArray(rec.data)
+      ) {
         const upd = rec.data as GroupRosterUpdatedEnvelope
         latestRoster = upd
         latestRosterSeq = Number(ev.seq)
@@ -2248,18 +2278,34 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
+    // R2-P1-05: Require a non-empty `groupId` string and a valid non-empty member list so
+    // malformed or incomplete plugin envelopes are never treated as valid group records.
     if (!base) return undefined
+    const groupId = typeof base.groupId === 'string' ? base.groupId.trim() : ''
+    if (!groupId) return undefined
+    const baseMembers = normalizePersistedMemberAgentIds(base.memberAgentIds)
+    if (!baseMembers) return undefined
+    const rosterMembers =
+      latestRoster?.memberAgentIds !== undefined
+        ? normalizePersistedMemberAgentIds(latestRoster.memberAgentIds)
+        : undefined
+    const activeMembers = rosterMembers ?? baseMembers
 
-    const activeMembers = latestRoster?.memberAgentIds ?? base.memberAgentIds
     let activeTitle =
-      latestRoster?.title !== undefined
+      typeof latestRoster?.title === 'string'
         ? latestRoster.title
-        : (base.title ?? `Group (${activeMembers.join(', ')})`)
+        : typeof base.title === 'string'
+          ? base.title
+          : `Group (${activeMembers.join(', ')})`
     if (latestSessionTitle !== undefined && latestSessionTitleSeq > latestRosterSeq) {
       activeTitle = latestSessionTitle
     }
     const activeTopic =
-      latestRoster?.topic !== undefined ? latestRoster.topic : (base.topic ?? '')
+      typeof latestRoster?.topic === 'string'
+        ? latestRoster.topic
+        : typeof base.topic === 'string'
+          ? base.topic
+          : ''
     const rawHops = latestRoster?.maxRelayHops ?? base.maxRelayHops ?? getDefaultMaxRelayHops()
     const safeHops =
       typeof rawHops === 'number' && Number.isFinite(rawHops)
@@ -2284,14 +2330,20 @@ export function apply(ctx: Context, config: Config = {}): void {
     const activeUserPersonaId = hasRosterUserPersonaId
       ? latestRosterUserPersonaId
       : baseUserPersonaId
-    const createdAt = base.createdAt ?? new Date(headerCreatedAt || Date.now()).toISOString()
+    const createdAt =
+      typeof base.createdAt === 'string' && base.createdAt.trim().length > 0
+        ? base.createdAt
+        : new Date(headerCreatedAt || Date.now()).toISOString()
     const updatedAt =
-      latestRoster?.updatedAt ??
-      (lastEventTs !== undefined ? new Date(lastEventTs).toISOString() : createdAt)
+      typeof latestRoster?.updatedAt === 'string' && latestRoster.updatedAt.trim().length > 0
+        ? latestRoster.updatedAt
+        : lastEventTs !== undefined
+          ? new Date(lastEventTs).toISOString()
+          : createdAt
 
     return {
       sessionId: sid,
-      groupId: base.groupId,
+      groupId,
       state,
       persisted,
       title: activeTitle,
@@ -2533,6 +2585,10 @@ export function apply(ctx: Context, config: Config = {}): void {
               seenPersistedIds.add(sid)
               continue
             }
+            // R2-P2-01: Never index uncommitted rooms currently inside `createGroupSession`.
+            if (creatingSessionIds.has(sid)) {
+              continue
+            }
             seenPersistedIds.add(sid)
             if (isExcludedNonGroupOrigin(snap.header.origin)) {
               const w = ensureScanWatcher(sid)
@@ -2547,7 +2603,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               })
               stagedPrimaryNonGroupClears.delete(sid)
               const existingSub = groupsBySessionId.get(sid)
-              if (existingSub?.state === 'indexed' && !getSessionsSvc().get(snap.header.id)) {
+              if (existingSub?.state === 'indexed' && !getSessionsSvc()?.get(snap.header.id)) {
                 stagedIndexedDeletes.set(sid, proof)
                 stagedIndexedUpserts.delete(sid)
                 stagedRevisionDeletes.add(sid)
@@ -2557,7 +2613,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
 
             const revKey = snap.revision === undefined ? '' : String(snap.revision)
-            const live = getSessionsSvc().get(snap.header.id)
+            const live = getSessionsSvc()?.get(snap.header.id)
             if (live) {
               // R3-P0-01 & R5-P1-02: Live session is authoritative! If it's a non-group single chat, evict any
               // stale cold group record immediately; if it's a live group, invalidate its previous
@@ -2680,14 +2736,18 @@ export function apply(ctx: Context, config: Config = {}): void {
               stagedRevisionDeletes.add(sid)
               stagedRevisionSets.delete(sid)
               const curRec = groupsBySessionId.get(sid)
-              if (curRec?.state === 'indexed' && !getSessionsSvc().get(snap.header.id)) {
+              if (curRec?.state === 'indexed' && !getSessionsSvc()?.get(snap.header.id)) {
                 stagedIndexedDeletes.set(sid, proof)
                 stagedIndexedUpserts.delete(sid)
               }
               continue
             }
-            if (readSource === 'none' || isDeletedOrDeleting(sid, genBefore, scanGen)) {
-              if (readSource === 'none' && !isDeletedOrDeleting(sid, genBefore, scanGen)) {
+            if (readSource === 'none' || isDeletedOrDeleting(sid, genBefore, scanGen) || creatingSessionIds.has(sid)) {
+              if (
+                readSource === 'none' &&
+                !isDeletedOrDeleting(sid, genBefore, scanGen) &&
+                !creatingSessionIds.has(sid)
+              ) {
                 stagedRevisionDeletes.add(sid)
                 stagedRevisionSets.delete(sid)
                 const curRec = groupsBySessionId.get(sid)
@@ -2710,7 +2770,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
 
             // R2-P1-01 & R3-P0-01: Re-check live session AFTER async open/read/close completes!
-            const liveAfter = getSessionsSvc().get(snap.header.id)
+            const liveAfter = getSessionsSvc()?.get(snap.header.id)
             if (liveAfter) {
               const hadCached = groupsBySessionId.has(sid)
               const liveRec = ensureGroupRecord(liveAfter)
@@ -2793,6 +2853,9 @@ export function apply(ctx: Context, config: Config = {}): void {
               seenPersistedIds.add(sid)
               continue
             }
+            if (creatingSessionIds.has(sid)) {
+              continue
+            }
             seenPersistedIds.add(sid)
             if (isExcludedNonGroupOrigin(item.header.origin)) {
               const w = ensureScanWatcher(sid)
@@ -2802,13 +2865,13 @@ export function apply(ctx: Context, config: Config = {}): void {
                 recordVerBefore: w.getRecordVersion(),
               }
               const existingSub = groupsBySessionId.get(sid)
-              if (existingSub?.state === 'indexed' && !getSessionsSvc().get(rawSessionId)) {
+              if (existingSub?.state === 'indexed' && !getSessionsSvc()?.get(rawSessionId)) {
                 stagedIndexedDeletes.set(sid, proof)
                 stagedIndexedUpserts.delete(sid)
               }
               continue
             }
-            const liveBefore = getSessionsSvc().get(rawSessionId)
+            const liveBefore = getSessionsSvc()?.get(rawSessionId)
             if (liveBefore) {
               const hadCached = groupsBySessionId.has(sid)
               const liveRec = ensureGroupRecord(liveBefore)
@@ -2845,19 +2908,23 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (obsSubagent) {
               nonGroupSessionIds.add(sid)
               const curRec = groupsBySessionId.get(sid)
-              if (curRec?.state === 'indexed' && !getSessionsSvc().get(rawSessionId)) {
+              if (curRec?.state === 'indexed' && !getSessionsSvc()?.get(rawSessionId)) {
                 stagedIndexedDeletes.set(sid, proof)
                 stagedIndexedUpserts.delete(sid)
               }
               continue
             }
-            if (obsEvents === null || isDeletedOrDeleting(sid, genBefore, scanGen)) {
-              if (obsEvents === null && !isDeletedOrDeleting(sid, genBefore, scanGen)) {
+            if (obsEvents === null || isDeletedOrDeleting(sid, genBefore, scanGen) || creatingSessionIds.has(sid)) {
+              if (
+                obsEvents === null &&
+                !isDeletedOrDeleting(sid, genBefore, scanGen) &&
+                !creatingSessionIds.has(sid)
+              ) {
                 markUnverifiedReadFailure()
               }
               continue
             }
-            const live = getSessionsSvc().get(rawSessionId)
+            const live = getSessionsSvc()?.get(rawSessionId)
             if (live) {
               const hadCached = groupsBySessionId.has(sid)
               const liveRec = ensureGroupRecord(live)
@@ -2887,7 +2954,11 @@ export function apply(ctx: Context, config: Config = {}): void {
             persistedScannedRevisions.delete(sid)
           }
           for (const [sid, item] of stagedPrimaryNonGroupRevs) {
-            if (!isDeletingInActiveSource(sid, scanGen) && isProofUnchanged(sid, item.proof)) {
+            if (
+              !isDeletingInActiveSource(sid, scanGen) &&
+              !creatingSessionIds.has(sid) &&
+              isProofUnchanged(sid, item.proof)
+            ) {
               primaryVerifiedNonGroupRevisions.set(sid, item.rev)
             }
           }
@@ -2895,8 +2966,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             primaryVerifiedNonGroupRevisions.delete(sid)
           }
           for (const [sid, item] of stagedIndexedUpserts) {
-            if (isDeletingInActiveSource(sid, scanGen)) continue
-            if (getSessionsSvc().get(sid as SessionId)) {
+            if (isDeletingInActiveSource(sid, scanGen) || creatingSessionIds.has(sid)) continue
+            if (getSessionsSvc()?.get(sid as SessionId)) {
               persistedScannedRevisions.delete(sid)
               continue
             }
@@ -2917,8 +2988,8 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           for (const [sid, item] of stagedRevisionSets) {
             if (stagedIndexedUpserts.has(sid)) continue
-            if (isDeletingInActiveSource(sid, scanGen)) continue
-            if (getSessionsSvc().get(sid as SessionId)) {
+            if (isDeletingInActiveSource(sid, scanGen) || creatingSessionIds.has(sid)) continue
+            if (getSessionsSvc()?.get(sid as SessionId)) {
               persistedScannedRevisions.delete(sid)
               continue
             }
@@ -2930,8 +3001,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             persistedScannedRevisions.set(sid, item.rev)
           }
           for (const [sid, proof] of stagedIndexedDeletes) {
-            if (isDeletingInActiveSource(sid, scanGen)) continue
-            if (getSessionsSvc().get(sid as SessionId)) continue
+            if (isDeletingInActiveSource(sid, scanGen) || creatingSessionIds.has(sid)) continue
+            if (getSessionsSvc()?.get(sid as SessionId)) continue
             if (!isProofUnchanged(sid, proof)) {
               persistedScannedRevisions.delete(sid)
               needsFollowupRescan = true
@@ -2947,9 +3018,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           for (const [sid, rec] of [...groupsBySessionId.entries()]) {
             if (rec.state !== 'indexed') continue
-            if (isDeletingInActiveSource(sid, scanGen)) continue
+            if (isDeletingInActiveSource(sid, scanGen) || creatingSessionIds.has(sid)) continue
             if (seenPersistedIds.has(sid) && rec.indexedSourceGeneration === scanGen) continue
-            if (getSessionsSvc().get(sid as SessionId)) continue
+            if (getSessionsSvc()?.get(sid as SessionId)) continue
             groupsBySessionId.delete(sid)
             persistedScannedRevisions.delete(sid)
             nonGroupSessionIds.delete(sid)
@@ -3545,7 +3616,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly queryIdentity?: unknown
     readonly queryGeneration?: number
   } | null> => {
-    if (disposed || isDeletingInActiveSource(sid)) return null
+    if (disposed || isDeletingInActiveSource(sid) || creatingSessionIds.has(sid)) return null
     const live = lookupLiveSession(sid)
     if (live) {
       if (isExcludedNonGroupOrigin(live.header.origin)) {
@@ -3614,6 +3685,20 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (isSubagent) {
           nonGroupSessionIds.add(sid)
           primaryVerifiedNonGroupRevisions.set(sid, revBefore ?? '')
+          if (!lookupLiveSession(sid)) {
+            const existingRec = groupsBySessionId.get(sid)
+            if (
+              existingRec &&
+              existingRec.state === 'indexed' &&
+              (existingRec.indexedSourceGeneration === undefined ||
+                existingRec.indexedSourceGeneration === sourceGenBefore)
+            ) {
+              groupsBySessionId.delete(sid)
+              persistedScannedRevisions.delete(sid)
+              bumpRoomRecordVersion(sid)
+              emitChange()
+            }
+          }
           return null
         }
         if (notFound) return null
@@ -3660,7 +3745,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
           if (
             shouldCache &&
-            !getSessionsSvc().get(sid as SessionId) &&
+            !getSessionsSvc()?.get(sid as SessionId) &&
             isSourceUnchanged() &&
             !isDeletedOrDeleting(sid, genBefore, sourceGenBefore)
           ) {
@@ -3730,6 +3815,20 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (isSubagent) {
           if (!persistence) {
             nonGroupSessionIds.add(sid)
+            if (!lookupLiveSession(sid)) {
+              const existingRec = groupsBySessionId.get(sid)
+              if (
+                existingRec &&
+                existingRec.state === 'indexed' &&
+                (existingRec.indexedSourceGeneration === undefined ||
+                  existingRec.indexedSourceGeneration === sourceGenBefore)
+              ) {
+                groupsBySessionId.delete(sid)
+                persistedScannedRevisions.delete(sid)
+                bumpRoomRecordVersion(sid)
+                emitChange()
+              }
+            }
           }
           return null
         }
@@ -3759,7 +3858,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             !persistence &&
             shouldCache &&
             !existingRec &&
-            !getSessionsSvc().get(sid as SessionId) &&
+            !getSessionsSvc()?.get(sid as SessionId) &&
             isQuerySourceUnchanged() &&
             !isDeletedOrDeleting(sid, genBefore, sourceGenBefore)
           ) {
@@ -4694,7 +4793,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sourceSync = syncPersistenceSourceState()
     // Only inspect live sessions that are neither known groups nor in the O(1) negative cache (`G-P2-03`),
     // AND validate any live session shadowing an unverified cached group entry (`R3-P0-01`).
-    for (const session of getSessionsSvc().list()) {
+    for (const session of getSessionsSvc()?.list() ?? []) {
       const sid = normalizeSessionId(session)
       if (creatingSessionIds.has(sid)) continue
       if (groupsBySessionId.has(sid)) {
@@ -5442,11 +5541,16 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     // v1 Discipline: Group sessions strictly mark `agentPreset: 'apsis-chat'`
     // and NEVER set `header.origin = 'group-chat'` (DSH `validateSessionHeader` only admits `'subagent'`).
-    const sessionsStore = getSessionsSvc() as SessionStore & {
-      prepare: SessionStore['prepare']
-      enter: SessionStore['enter']
-      announce: SessionStore['announce']
-      flush?: (s: Session) => Promise<boolean>
+    const sessionsStore = getSessionsSvc() as
+      | (SessionStore & {
+          prepare: SessionStore['prepare']
+          enter: SessionStore['enter']
+          announce: SessionStore['announce']
+          flush?: (s: Session) => Promise<boolean>
+        })
+      | undefined
+    if (!sessionsStore) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
     }
 
     const sessionId = brandString<SessionId>(randomUUID())
@@ -5454,6 +5558,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const createDeleteGen = getDeleteGeneration(sid)
     let acquiredData: SessionData | undefined
     let createdPersistentData = false
+    let creationCommitted = false
     let session: Session | undefined
     let detachSession: (() => void) | undefined
     let disposeLifecycle: ((options?: { readonly skipFlush?: boolean }) => Promise<void>) | undefined
@@ -5522,7 +5627,10 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const cleanupUncommittedPersistedArtifact = async (): Promise<void> => {
       if (!createdPersistentData || !createPersistence) return
-      if (lookupLiveSession(sid) !== undefined || ownedSessionData.has(sid)) return
+      const liveSessions = getSessionsSvc()
+      if ((liveSessions !== undefined && lookupLiveSession(sid) !== undefined) || ownedSessionData.has(sid)) {
+        return
+      }
       try {
         if (typeof createPersistence.delete === 'function') {
           await createPersistence.delete(sessionId).catch(() => {})
@@ -5686,6 +5794,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       bumpRoomRecordVersion(sid)
 
       ownedAgent = registerOwnedGroupAgent(session, rec)
+      creationCommitted = true
       creatingSessionIds.delete(sid)
       probeGroupVisionModels(rec, ownedAgent)
       emitChange()
@@ -5713,7 +5822,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       if (rec && groupsBySessionId.get(sid) === rec) {
         groupsBySessionId.delete(sid)
-        bumpRoomRecordVersion(sid)
       }
       if (session) {
         verifiedGroupSessionObjects.delete(session)
@@ -5721,6 +5829,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       await cleanupUncommittedPersistedArtifact()
       throw err
     } finally {
+      // R2-P2-01: Bump per-session generation & record version on rollback BEFORE releasing
+      // `creatingSessionIds` so no concurrent cold index scan can resurrect a rolled-back room.
+      if (!creationCommitted) {
+        bumpDeleteGeneration(sid)
+        bumpRoomRecordVersion(sid)
+      }
       creatingSessionIds.delete(sid)
     }
   }
@@ -5881,10 +5995,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       const sessionQuery = getSessionQuerySvc()
       const queryIdentityAtStart = sessionQuery ? unwrapServiceIdentity(sessionQuery) : undefined
       const queryGenAtStart = openSourceSync.queryGeneration
-      const sessionsStore = getSessionsSvc() as SessionStore & {
-        prepare: SessionStore['prepare']
-        enter: SessionStore['enter']
-        announce: SessionStore['announce']
+      const sessionsStore = getSessionsSvc() as
+        | (SessionStore & {
+            prepare: SessionStore['prepare']
+            enter: SessionStore['enter']
+            announce: SessionStore['announce']
+          })
+        | undefined
+      if (!sessionsStore) {
+        throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
       }
       let openSessionDataIdentity: unknown = undefined
 
@@ -5960,6 +6079,26 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
+      // R2-P2-04: When an open path discovers the persisted SID is actually a `side` or `subagent`
+      // child session, populate negative cache AND evict any stale cold room index + notify UI.
+      const markExcludedNonGroupOnOpen = (): void => {
+        if (!isOpenSourceStillActive()) return
+        nonGroupSessionIds.add(sid)
+        if (lookupLiveSession(sid)) return
+        const existingRec = groupsBySessionId.get(sid)
+        if (
+          existingRec &&
+          existingRec.state === 'indexed' &&
+          (existingRec.indexedSourceGeneration === undefined ||
+            existingRec.indexedSourceGeneration === openSourceGen)
+        ) {
+          groupsBySessionId.delete(sid)
+          persistedScannedRevisions.delete(sid)
+          bumpRoomRecordVersion(sid)
+          emitChange()
+        }
+      }
+
       try {
         if (persistence && unwrapServiceIdentity(persistence) === openSource) {
           if (!sessionData) {
@@ -6032,9 +6171,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             try {
               assertOpenStillValid()
               if (isExcludedNonGroupOrigin(preHandle.header.origin)) {
-                if (isOpenSourceStillActive()) {
-                  nonGroupSessionIds.add(sid)
-                }
+                markExcludedNonGroupOnOpen()
                 throw new GroupChatError(
                   `Group chat session "${sid}" was not found.`,
                   'APSIS_GROUP_NOT_FOUND',
@@ -6081,9 +6218,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               )
               assertOpenStillValid()
               if (isExcludedNonGroupOrigin(readData.header.origin)) {
-                if (isOpenSourceStillActive()) {
-                  nonGroupSessionIds.add(sid)
-                }
+                markExcludedNonGroupOnOpen()
                 throw new GroupChatError(
                   `Group chat session "${sid}" was not found.`,
                   'APSIS_GROUP_NOT_FOUND',
@@ -6176,9 +6311,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             try {
               assertOpenStillValid()
               if (isExcludedNonGroupOrigin(writeHandle.header.origin)) {
-                if (isOpenSourceStillActive()) {
-                  nonGroupSessionIds.add(sid)
-                }
+                markExcludedNonGroupOnOpen()
                 throw new GroupChatError(
                   `Group chat session "${sid}" was not found.`,
                   'APSIS_GROUP_NOT_FOUND',
@@ -6302,9 +6435,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             // Re-verify on the write-locked `SessionData` to eliminate TOCTOU; on ANY mismatch,
             // immediately `await openedData.close()` to release the write lock!
             if (isExcludedNonGroupOrigin(openedData.header.origin)) {
-              if (isOpenSourceStillActive()) {
-                nonGroupSessionIds.add(sid)
-              }
+              markExcludedNonGroupOnOpen()
               await openedData.close().catch(() => {})
               openedData = undefined
               throw new GroupChatError(
@@ -6427,7 +6558,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                 unwrapServiceIdentity(getSessionQuerySvc()) === queryIdentityAtStart
               ) {
                 if (obsSubagent) {
-                  nonGroupSessionIds.add(sid)
+                  markExcludedNonGroupOnOpen()
                   existsAsGroup = false
                 } else {
                   existsAsGroup = obsIsGroup
@@ -6772,8 +6903,13 @@ export function apply(ctx: Context, config: Config = {}): void {
             409,
           )
         }
-        // Other open errors (e.g., corrupted JSONL) should not block physical deletion
-        return
+        // R2-P1-01: Fail closed on any unknown write-probe error (e.g., EIO, EACCES) instead of
+        // assuming no active writer owns the session and proceeding with physical deletion.
+        throw new GroupChatError(
+          `Cannot delete group chat session "${sid}": unable to verify active persistence writers.`,
+          'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          503,
+        )
       }
     }
   }
@@ -7423,10 +7559,13 @@ export function apply(ctx: Context, config: Config = {}): void {
                   // Ignore
                 }
               }
-              const sessionsSvc = getSessionsSvc() as SessionStore & {
-                detach?(id: SessionId): boolean
-              }
+              const sessionsSvc = getSessionsSvc() as
+                | (SessionStore & {
+                    detach?(id: SessionId): boolean
+                  })
+                | undefined
               if (
+                sessionsSvc &&
                 typeof sessionsSvc.detach === 'function' &&
                 lookupLiveSession(sid) === teardownTargetSession
               ) {
@@ -7445,7 +7584,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           // P1-01 & R4-P0-02: Verify BOTH `agents` and `sessions` registries are empty of the room BEFORE any file deletion.
           if (
             lookupLiveAgent(sid) !== undefined ||
-            getSessionsSvc().get(sid as SessionId) !== undefined
+            getSessionsSvc()?.get(sid as SessionId) !== undefined
           ) {
             const remainingLive = lookupLiveSession(sid)
             if (remainingLive && remainingLive !== teardownTargetSession) {
@@ -9292,7 +9431,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   // Hydrate existing live sessions on startup (seeding both positive map and O(1) negative cache)
-  for (const session of getSessionsSvc().list()) {
+  for (const session of getSessionsSvc()?.list() ?? []) {
     hydrateGroupFromSession(session)
   }
 
@@ -9536,14 +9675,25 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     const rec = pluginRecordOf(event)
     if (!rec) return
-    if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
+    if (
+      rec.type === 'plugin:apsis-group-chat/session' &&
+      rec.data &&
+      typeof rec.data === 'object' &&
+      !Array.isArray(rec.data)
+    ) {
       if (creatingSessionIds.has(sid)) return
+      const env = rec.data as GroupSessionEnvelope
+      const envGroupId = typeof env.groupId === 'string' ? env.groupId.trim() : ''
+      const envMembers = normalizePersistedMemberAgentIds(env.memberAgentIds)
+      if (!envGroupId || !envMembers) return
       nonGroupSessionIds.delete(sid)
       verifiedNonGroupSessionObjects.delete(session)
-      const env = rec.data as GroupSessionEnvelope
-      verifiedGroupSessionObjects.set(session, env.groupId)
+      verifiedGroupSessionObjects.set(session, envGroupId)
       if (!groupsBySessionId.has(sid) && !isDeletingInActiveSource(sid)) {
-        const createdAt = env.createdAt ?? new Date(session.header.createdAt).toISOString()
+        const createdAt =
+          typeof env.createdAt === 'string' && env.createdAt.trim().length > 0
+            ? env.createdAt
+            : new Date(session.header.createdAt).toISOString()
         const rawHops = env.maxRelayHops ?? getDefaultMaxRelayHops()
         const safeHops =
           typeof rawHops === 'number' && Number.isFinite(rawHops)
@@ -9551,7 +9701,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             : getDefaultMaxRelayHops()
         groupsBySessionId.set(sid, {
           sessionId: sid,
-          groupId: env.groupId,
+          groupId: envGroupId,
           state: 'loaded',
           persisted:
             ownedSessionData.get(sid)?.session === session &&
@@ -9559,9 +9709,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           indexedFromPrimary:
             ownedSessionData.get(sid)?.session === session &&
             getSessionPersistenceSvc() !== undefined,
-          title: env.title ?? `Group (${env.memberAgentIds.join(', ')})`,
-          topic: env.topic ?? '',
-          memberAgentIds: [...env.memberAgentIds],
+          title: typeof env.title === 'string' ? env.title : `Group (${envMembers.join(', ')})`,
+          topic: typeof env.topic === 'string' ? env.topic : '',
+          memberAgentIds: [...envMembers],
           maxRelayHops: safeHops,
           routingMode: VALID_ROUTING_MODES.has(env.routingMode)
             ? env.routingMode
@@ -9584,7 +9734,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         bumpRoomRecordVersion(sid)
         emitChange()
       }
-    } else if (rec.type === 'plugin:apsis-group-chat/roster-updated' && rec.data) {
+    } else if (
+      rec.type === 'plugin:apsis-group-chat/roster-updated' &&
+      rec.data &&
+      typeof rec.data === 'object' &&
+      !Array.isArray(rec.data)
+    ) {
       const existing = groupsBySessionId.get(sid)
       if (existing && verifiedGroupSessionObjects.get(session) === existing.groupId) {
         const upd = rec.data as GroupRosterUpdatedEnvelope
@@ -9592,7 +9747,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         const prevBio = existing.humanBio
         const prevPersona = existing.userPersonaId
         const prevMembers = existing.memberAgentIds
-        if (Array.isArray(upd.memberAgentIds)) existing.memberAgentIds = [...upd.memberAgentIds]
+        const updMembers =
+          upd.memberAgentIds !== undefined
+            ? normalizePersistedMemberAgentIds(upd.memberAgentIds)
+            : undefined
+        if (updMembers) existing.memberAgentIds = [...updMembers]
         if (typeof upd.title === 'string') existing.title = upd.title.trim()
         if (typeof upd.topic === 'string') existing.topic = upd.topic.trim()
         if (typeof upd.maxRelayHops === 'number' && Number.isFinite(upd.maxRelayHops)) {

@@ -104,6 +104,16 @@ export function mountCoreInfraWebRoutes(
     sendApsisJson(res, status, payload)
   }
 
+  const endResponseSafe = (res: ServerResponse): void => {
+    try {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end()
+      }
+    } catch {
+      // Ignore already-closed sockets
+    }
+  }
+
   const writeSseFrame = (sub: ActiveSseSubscriber, frame: ApsisMultiplexSseFrame): void => {
     if (sub.res.writableEnded || sub.res.destroyed) {
       sub.cleanup()
@@ -113,6 +123,7 @@ export function mountCoreInfraWebRoutes(
       sub.res.write(`data: ${JSON.stringify(frame)}\n\n`)
     } catch {
       sub.cleanup()
+      endResponseSafe(sub.res)
     }
   }
 
@@ -214,6 +225,7 @@ export function mountCoreInfraWebRoutes(
         sub.res.write(': keepalive\n\n')
       } catch {
         sub.cleanup()
+        endResponseSafe(sub.res)
       }
     }
   }, 20_000)
@@ -262,11 +274,7 @@ export function mountCoreInfraWebRoutes(
 
       const onPeerAbort = (): void => {
         cleanup()
-        try {
-          if (!res.writableEnded && !res.destroyed) res.end()
-        } catch {
-          // Ignore already-closed sockets
-        }
+        endResponseSafe(res)
       }
 
       const subscriber: ActiveSseSubscriber = { res, cleanup }
@@ -405,11 +413,7 @@ export function mountCoreInfraWebRoutes(
       clearInterval(heartbeatInterval)
       for (const sub of [...subscribers]) {
         sub.cleanup()
-        try {
-          if (!sub.res.writableEnded && !sub.res.destroyed) sub.res.end()
-        } catch {
-          // Ignore already-closed sockets
-        }
+        endResponseSafe(sub.res)
       }
       subscribers.clear()
       topics.clear()

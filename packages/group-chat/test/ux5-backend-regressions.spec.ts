@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -9044,6 +9044,518 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       } finally {
         await ctx.fiber.dispose()
       }
+    }
+  })
+
+  it('R2-P1-01: ensureNoActivePersistenceWriter fails closed with 503 on EIO/EACCES write-probe errors and still allows ENOENT deletion', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-group-r2-p101-'))
+    const dshHome = join(root, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+    const ZERO_OFFSET = 0 as unknown as import('@deepseek-ai/dsh-agent-loop').SessionLogOffset
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(PersistedSessionDataService)
+
+    const sid = 'r2-p101-eio-room' as SessionId
+    const fakeFilePath = join(root, 'r2-p101-room.jsonl')
+    writeFileSync(fakeFilePath, '{"seed":true}\n', 'utf8')
+
+    const seed = createTestSession(sid, undefined, { agentPreset: 'apsis-chat' })
+    appendPluginRecord(seed, 'plugin:apsis-group-chat/session', {
+      groupId: 'grp_r2_p101',
+      title: 'R2-P1-01 Room',
+      memberAgentIds: ['alpha', 'beta'],
+      maxRelayHops: 2,
+      routingMode: 'mention_only',
+    })
+    const roomEvents = seed.snapshotEvents()
+
+    let writeProbeMode: 'eio' | 'eacces' | 'enoent' = 'eio'
+    ctx.provide('sessionPersistence' as never, {
+      async list() {
+        return [{ header: makeMockSessionHeader(sid), revision: 'r1' }]
+      },
+      async stat(id: SessionId) {
+        return {
+          header: makeMockSessionHeader(id),
+          location: { kind: 'file', path: fakeFilePath },
+        }
+      },
+      async open(id: SessionId, access: 'read' | 'write') {
+        if (access === 'write') {
+          if (writeProbeMode === 'eio') {
+            throw Object.assign(new Error('disk read/write failure'), { code: 'EIO' })
+          }
+          if (writeProbeMode === 'eacces') {
+            throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+          }
+          throw Object.assign(new Error('no such file'), { code: 'ENOENT' })
+        }
+        return {
+          id,
+          header: makeMockSessionHeader(id),
+          inheritedEventCount: ZERO_OFFSET,
+          async read() {
+            return { events: roomEvents }
+          },
+          async append() {},
+          async flush() {},
+          async close() {},
+        }
+      },
+    })
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'r2-p101') })
+    await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(50)
+    try {
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.getGroup(sid)?.groupId).toBe('grp_r2_p101')
+
+      writeProbeMode = 'eio'
+      await expect(ctx.apsisGroupChat.deleteGroupSession(sid)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      expect(existsSync(fakeFilePath)).toBe(true)
+
+      writeProbeMode = 'eacces'
+      await expect(ctx.apsisGroupChat.deleteGroupSession(sid)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        statusCode: 503,
+      })
+      expect(existsSync(fakeFilePath)).toBe(true)
+
+      // ENOENT on write probe is still treated as absent writer and allows physical cleanup
+      writeProbeMode = 'enoent'
+      const delRes = await ctx.apsisGroupChat.deleteGroupSession(sid)
+      expect(delRes.deleted).toBe(true)
+      expect(existsSync(fakeFilePath)).toBe(false)
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('R2-P1-04: unloading SessionStore mid-createGroupSession does not throw TypeError during cleanupUncommittedPersistedArtifact', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-group-r2-p104-'))
+    const dshHome = join(root, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+    const ZERO_OFFSET = 0 as unknown as import('@deepseek-ai/dsh-agent-loop').SessionLogOffset
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const sessionsFork = ctx.plugin(SessionStore)
+    await sessionsFork
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(PersistedSessionDataService)
+
+    let hitCreate!: () => void
+    let releaseCreate!: () => void
+    const createPaused = new Promise<void>(r => {
+      hitCreate = r
+    })
+    const createGate = new Promise<void>(r => {
+      releaseCreate = r
+    })
+    const deletedIds: string[] = []
+
+    ctx.provide('sessionPersistence' as never, {
+      async list() {
+        return []
+      },
+      async create(header: { id: SessionId }) {
+        hitCreate()
+        await createGate
+        return {
+          id: header.id,
+          header,
+          inheritedEventCount: ZERO_OFFSET,
+          async read() {
+            return { events: [] }
+          },
+          async append() {},
+          async flush() {},
+          async close() {},
+        }
+      },
+      async delete(id: SessionId) {
+        deletedIds.push(String(id))
+      },
+      async open() {
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' })
+      },
+    })
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'r2-p104') })
+    await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(50)
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+
+      const createP = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['alpha', 'beta'],
+        title: 'SessionStore Unload Mid-Create',
+      })
+      await createPaused
+      // Unload `SessionStore` before `sessionData.create` returns!
+      await sessionsFork.dispose()
+      releaseCreate()
+
+      let caught: unknown
+      try {
+        await createP
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).not.toBeInstanceOf(TypeError)
+      expect(caught).toMatchObject({
+        code: 'APSIS_GROUP_DISPOSED',
+        statusCode: 503,
+      })
+      expect(deletedIds).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('R2-P1-05: buildGroupRecordFromEvents rejects malformed envelopes lacking non-empty groupId or valid memberAgentIds', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-group-r2-p105-'))
+    const dshHome = join(root, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+    const ZERO_OFFSET = 0 as unknown as import('@deepseek-ai/dsh-agent-loop').SessionLogOffset
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(PersistedSessionDataService)
+
+    const missingGroupIdSid = 'r2-p105-missing-gid' as SessionId
+    const blankGroupIdSid = 'r2-p105-blank-gid' as SessionId
+    const badMembersSid = 'r2-p105-bad-members' as SessionId
+    const emptyMembersSid = 'r2-p105-empty-members' as SessionId
+
+    const makeMalformedEvents = (sid: SessionId, data: unknown) => {
+      const s = createTestSession(sid, undefined, { agentPreset: 'apsis-chat' })
+      appendPluginRecord(s, 'plugin:apsis-group-chat/session', data as Record<string, unknown>)
+      return s.snapshotEvents()
+    }
+    const eventsBySid = new Map<string, readonly import('@deepseek-ai/dsh-agent-loop').SessionEvent[]>([
+      [missingGroupIdSid, makeMalformedEvents(missingGroupIdSid, { title: 'No Gid', memberAgentIds: ['alpha', 'beta'] })],
+      [blankGroupIdSid, makeMalformedEvents(blankGroupIdSid, { groupId: '   ', title: 'Blank Gid', memberAgentIds: ['alpha', 'beta'] })],
+      [badMembersSid, makeMalformedEvents(badMembersSid, { groupId: 'grp_bad_m', title: 'Bad Members', memberAgentIds: 'alpha,beta' })],
+      [emptyMembersSid, makeMalformedEvents(emptyMembersSid, { groupId: 'grp_empty_m', title: 'Empty Members', memberAgentIds: [] })],
+    ])
+
+    ctx.provide('sessionPersistence' as never, {
+      async list() {
+        return [...eventsBySid.keys()].map(id => ({
+          header: makeMockSessionHeader(id as SessionId),
+          revision: 'r1',
+        }))
+      },
+      async open(id: SessionId) {
+        const evs = eventsBySid.get(String(id))
+        if (!evs) throw Object.assign(new Error('not found'), { code: 'ENOENT' })
+        return {
+          id,
+          header: makeMockSessionHeader(id),
+          inheritedEventCount: ZERO_OFFSET,
+          async read() {
+            return { events: evs }
+          },
+          async append() {},
+          async flush() {},
+          async close() {},
+        }
+      },
+    })
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'r2-p105') })
+    await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(50)
+    try {
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.listGroups()).toHaveLength(0)
+
+      for (const badSid of eventsBySid.keys()) {
+        expect(ctx.apsisGroupChat.getGroup(badSid)).toBeUndefined()
+        await expect(ctx.apsisGroupChat.openGroupSession(badSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+      }
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('R2-P2-01: concurrent cold index scan skips creatingSessionIds and creation rollback prevents room resurrection', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-group-r2-p201-'))
+    const dshHome = join(root, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+    const ZERO_OFFSET = 0 as unknown as import('@deepseek-ai/dsh-agent-loop').SessionLogOffset
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(PersistedSessionDataService)
+
+    const storedSessions = new Map<
+      string,
+      {
+        header: ReturnType<typeof makeMockSessionHeader>
+        events: import('@deepseek-ai/dsh-agent-loop').SessionEvent[]
+        revision: number
+      }
+    >()
+    let failFlushOnce = true
+    let hitDelete!: () => void
+    let releaseDelete!: () => void
+    const deletePaused = new Promise<void>(r => {
+      hitDelete = r
+    })
+    const deleteGate = new Promise<void>(r => {
+      releaseDelete = r
+    })
+
+    ctx.provide('sessionPersistence' as never, {
+      async list() {
+        return [...storedSessions.values()].map(s => ({
+          header: s.header,
+          revision: `r${s.revision}`,
+        }))
+      },
+      async create(header: ReturnType<typeof makeMockSessionHeader>) {
+        const sid = String(header.id)
+        const entry = { header, events: [] as import('@deepseek-ai/dsh-agent-loop').SessionEvent[], revision: 1 }
+        storedSessions.set(sid, entry)
+        return {
+          id: header.id,
+          header,
+          inheritedEventCount: ZERO_OFFSET,
+          async read() {
+            return { events: [...entry.events] }
+          },
+          async append(evs: readonly import('@deepseek-ai/dsh-agent-loop').SessionEvent[]) {
+            entry.events.push(...evs)
+            entry.revision += 1
+          },
+          async flush() {},
+          async close() {},
+        }
+      },
+      async open(id: SessionId) {
+        const entry = storedSessions.get(String(id))
+        if (!entry) throw Object.assign(new Error('not found'), { code: 'ENOENT' })
+        return {
+          id,
+          header: entry.header,
+          inheritedEventCount: ZERO_OFFSET,
+          async read() {
+            return { events: [...entry.events] }
+          },
+          async append() {},
+          async flush() {},
+          async close() {},
+        }
+      },
+      async delete(id: SessionId) {
+        hitDelete()
+        await deleteGate
+        storedSessions.delete(String(id))
+      },
+    })
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'r2-p201') })
+    await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(50)
+    // Mirror `JsonlPersistence`'s live `session/event` sink so appended events land in `storedSessions`
+    const unsubPersistSink = ctx.on('session/event', (session, ev) => {
+      const entry = storedSessions.get(String(session.id))
+      if (entry) {
+        entry.events.push(ev)
+        entry.revision += 1
+      }
+    })
+    const unsubFlushFault = ctx.on('session/flush', async () => {
+      const hasEnvelopeOnDisk = [...storedSessions.values()].some(entry =>
+        entry.events.some(ev => pluginRecordOf(ev)?.type === 'plugin:apsis-group-chat/session'),
+      )
+      // Fail the durability flush right AFTER the group envelope has been appended to storage
+      // so the uncommitted envelope is visible on disk while rollback runs!
+      if (failFlushOnce && hasEnvelopeOnDisk) {
+        failFlushOnce = false
+        throw Object.assign(new Error('simulated flush failure'), { code: 'EIO' })
+      }
+    })
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        primaryModel: { provider: 'mock', model: 'm1' },
+      })
+
+      const createP = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['alpha', 'beta'],
+        title: 'Rollback Race Room',
+      })
+
+      // Pause right inside `cleanupUncommittedPersistedArtifact` -> live session is already detached,
+      // uncommitted JSONL with group envelope is STILL in `storedSessions`!
+      await deletePaused
+      expect(storedSessions.size).toBe(1)
+
+      // Run a concurrent cold index scan during rollback!
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      // Scan MUST skip the `creatingSessionIds` room and NOT index it!
+      expect(ctx.apsisGroupChat.listGroups()).toHaveLength(0)
+
+      // Finish rollback cleanup
+      releaseDelete()
+      await expect(createP).rejects.toThrow(/simulated flush failure/)
+      expect(storedSessions.size).toBe(0)
+      expect(ctx.apsisGroupChat.listGroups()).toHaveLength(0)
+    } finally {
+      unsubFlushFault()
+      unsubPersistSink()
+      await ctx.fiber.dispose()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('R2-P2-04: openGroupSession evicts stale cached room index and notifies subscribers when SID is side or subagent', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'apsis-group-r2-p204-'))
+    const dshHome = join(root, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+    const ZERO_OFFSET = 0 as unknown as import('@deepseek-ai/dsh-agent-loop').SessionLogOffset
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(PersistedSessionDataService)
+
+    const sideSid = 'r2-p204-side-sid' as SessionId
+    const subagentWriteSid = 'r2-p204-subagent-write-sid' as SessionId
+
+    const makeGroupEvents = (sid: SessionId, groupId: string) => {
+      const s = createTestSession(sid, undefined, { agentPreset: 'apsis-chat' })
+      appendPluginRecord(s, 'plugin:apsis-group-chat/session', {
+        groupId,
+        title: `Room ${groupId}`,
+        memberAgentIds: ['alpha', 'beta'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
+      })
+      return s.snapshotEvents()
+    }
+
+    const sideEvents = makeGroupEvents(sideSid, 'grp_r2_p204_side')
+    const subEvents = makeGroupEvents(subagentWriteSid, 'grp_r2_p204_sub')
+    let sideOriginOnDisk: 'foreground' | 'side' = 'foreground'
+    let subWriteOriginOnDisk: 'foreground' | 'subagent' = 'foreground'
+
+    ctx.provide('sessionPersistence' as never, {
+      async list() {
+        return [
+          { header: makeMockSessionHeader(sideSid), revision: 'r1' },
+          { header: makeMockSessionHeader(subagentWriteSid), revision: 'r1' },
+        ]
+      },
+      async open(id: SessionId, access: 'read' | 'write') {
+        const sidStr = String(id)
+        if (sidStr === sideSid) {
+          const header = {
+            ...makeMockSessionHeader(id),
+            ...(sideOriginOnDisk === 'side' ? { origin: 'side' as const } : {}),
+          }
+          return {
+            id,
+            header,
+            inheritedEventCount: ZERO_OFFSET,
+            async read() {
+              return { events: sideEvents }
+            },
+            async append() {},
+            async flush() {},
+            async close() {},
+          }
+        }
+        if (sidStr === subagentWriteSid) {
+          // Simulate origin flipping to `subagent` right between preflight read and write-lock open!
+          const useSubagent = access === 'write' && subWriteOriginOnDisk === 'subagent'
+          const header = {
+            ...makeMockSessionHeader(id),
+            ...(useSubagent ? { origin: 'subagent' as const } : {}),
+          }
+          return {
+            id,
+            header,
+            inheritedEventCount: ZERO_OFFSET,
+            async read() {
+              return { events: subEvents }
+            },
+            async append() {},
+            async flush() {},
+            async close() {},
+          }
+        }
+        throw Object.assign(new Error('not found'), { code: 'ENOENT' })
+      },
+    })
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(dshHome, 'r2-p204') })
+    await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+    await sleep(50)
+    try {
+      await ctx.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx.apsisGroupChat.listGroups().map(g => g.sessionId).sort()).toEqual([
+        sideSid,
+        subagentWriteSid,
+      ])
+
+      let changeCount = 0
+      const unsub = ctx.apsisGroupChat.subscribe(() => {
+        changeCount += 1
+      })
+
+      // 5a) Preflight read discovers `origin: 'side'` -> 404, stale index evicted, change emitted
+      sideOriginOnDisk = 'side'
+      await expect(ctx.apsisGroupChat.openGroupSession(sideSid)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      expect(ctx.apsisGroupChat.getGroup(sideSid)).toBeUndefined()
+      expect(ctx.apsisGroupChat.listGroups().map(g => g.sessionId)).toEqual([subagentWriteSid])
+      expect(changeCount).toBeGreaterThanOrEqual(1)
+
+      // 5b) Write-lock open discovers `origin: 'subagent'` -> 404, stale index evicted, change emitted
+      const changesBeforeSub = changeCount
+      subWriteOriginOnDisk = 'subagent'
+      await expect(ctx.apsisGroupChat.openGroupSession(subagentWriteSid)).rejects.toMatchObject({
+        code: 'APSIS_GROUP_NOT_FOUND',
+        statusCode: 404,
+      })
+      expect(ctx.apsisGroupChat.getGroup(subagentWriteSid)).toBeUndefined()
+      expect(ctx.apsisGroupChat.listGroups()).toHaveLength(0)
+      expect(changeCount).toBeGreaterThan(changesBeforeSub)
+
+      unsub()
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })

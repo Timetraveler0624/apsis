@@ -37,7 +37,6 @@ export {
   type ParsedOpeningHandoffEntry,
   type WingArtifactItem,
   type WingBackgroundTaskItem,
-  type WingCardMode,
   type WingChangedFileInput,
   type WingChangedFileItem,
   type WingChangedFileSourceKind,
@@ -74,32 +73,17 @@ export {
 } from './wing-model.js'
 
 export {
-  ApsisConversationWing,
-  type ApsisConversationWingProps,
-} from './ApsisConversationWing.js'
-
-export {
-  APSIS_CONTEXT_TAB_ID,
-  APSIS_CONTEXT_TAB_KIND,
   buildSessionFileAddress,
   createRightWingController,
-  DEFAULT_WING_AUTO_OPEN_BREAKPOINT,
-  DSH_SIDEBAR_GUIDE_KIND,
   DSH_SIDEBAR_RIGHT_STORAGE_PREFIX,
-  hasPersistedSidebarRightLayout,
   registerRightWing,
-  resolveWingCardMode,
   selectHostSession,
-  shouldAutoOpenApsisContext,
-  type ApsisContextTabSlotRuntimeProps,
   type RegisterRightWingOptions,
-  type ResolveWingCardModeInput,
   type ResolveWingTranslate,
   type RightWingContextLike,
   type RightWingControllerHandle,
   type RightWingSlotRegisterOptions,
   type RightWingSlotRegistryLike,
-  type ShouldAutoOpenApsisContextInput,
   type SidebarRightGuideEntryLike,
   type SidebarRightOpenTabEntryLike,
   type SidebarRightServiceLike,
@@ -156,7 +140,6 @@ export {
 export {
   ApsisArtifactIcon,
   ApsisBtwIcon,
-  ApsisContextIcon,
   ApsisToolFallbackIcon,
   type ApsisGuideIconProps,
 } from './ApsisRightbarIcons.js'

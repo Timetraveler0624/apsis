@@ -26,8 +26,6 @@ import {
 
 export type WingSectionId = 'memory' | 'artifacts' | 'files' | 'subagents' | 'media' | 'skills'
 
-export type WingCardMode = 'floating-card' | 'docked-wing'
-
 export const WING_SECTION_ORDER: readonly WingSectionId[] = Object.freeze([
   'memory',
   'artifacts',
@@ -297,6 +295,8 @@ export interface WingMediaAttachmentItem {
   readonly mimeType?: string
   readonly sizeBytes?: number
   readonly thumbnailUrl?: string
+  /** Original durable ImageBlock reference. Its URL belongs to DSH's session cache. */
+  readonly imageRef?: Readonly<Record<string, unknown>>
   readonly path?: string
   readonly language?: string
 }
@@ -412,13 +412,12 @@ export function parseOpeningHandoffEntry(raw: string): ParsedOpeningHandoffEntry
   if (bracketMatch) {
     const headerRaw = bracketMatch[1]?.trim() ?? ''
     rest = bracketMatch[2]?.trim() ?? ''
-    const sepParts = headerRaw
-      .split(/\s*[·|—–-]{1,2}\s+/)
-      .map(part => part.trim())
-      .filter(Boolean)
-    if (sepParts.length >= 2 && /^\d{4}-\d{2}-\d{2}/.test(sepParts[0]!)) {
-      timestamp = sepParts[0]
-      title = sepParts.slice(1).join(' · ')
+    // Split only the timestamp delimiter. Punctuation inside the title must
+    // survive an exact match against the session catalog.
+    const dated = /^(\d{4}-\d{2}-\d{2}.*?)\s*[·|—–-]{1,2}\s+(.+)$/u.exec(headerRaw)
+    if (dated) {
+      timestamp = dated[1]!.trim()
+      title = dated[2]!.trim()
     } else if (/^\d{4}-\d{2}-\d{2}/.test(headerRaw)) {
       timestamp = headerRaw
     } else if (headerRaw) {
@@ -878,6 +877,9 @@ export function normalizeChangedFiles(
     if (!rawPath) continue
 
     const normalizedKey = rawPath.replace(/\\/g, '/')
+    // A projection can enrich a presented/produced path, but must never lose
+    // a host diff's original turn, seq and fileIndex.
+    if (byKey.get(normalizedKey)?.sourceKind === 'changes' && raw.sourceKind !== 'changes') continue
     const parts = splitFilePath(rawPath)
     const basename = nonEmptyString(raw.basename) ?? parts.basename
     const added = asNonNegativeInt(raw.added)
@@ -1661,6 +1663,7 @@ export function formatByteSize(bytes: number | undefined | null): string {
 export interface ContextMediaAggregationResult {
   readonly items: readonly WingMediaAttachmentItem[]
   readonly collapsedToolScreenshotCount: number
+  readonly toolScreenshots: readonly WingMediaAttachmentItem[]
 }
 
 function isToolResultEvent(rawEvent: WingSessionEventLike | null | undefined): boolean {
@@ -1736,7 +1739,7 @@ export function aggregateContextMediaWithMeta(
   const eventScopedPathKeys = new Map<string, string[]>()
   const eventScopedNameKeys = new Map<string, string[]>()
   const order: string[] = []
-  let collapsedToolScreenshotCount = 0
+  const toolScreenshots: WingMediaAttachmentItem[] = []
 
   const normalizeMediaPathKey = (rawPath: string | undefined): string | undefined =>
     rawPath ? rawPath.replace(/\\/g, '/') : undefined
@@ -1792,6 +1795,7 @@ export function aggregateContextMediaWithMeta(
       : incoming.thumbnailUrl
         ? { thumbnailUrl: incoming.thumbnailUrl }
         : {}),
+    ...(!existing.imageRef && incoming.imageRef ? { imageRef: incoming.imageRef } : {}),
     ...(existing.path ? {} : incoming.path ? { path: incoming.path } : {}),
     ...(existing.language ? {} : incoming.language ? { language: incoming.language } : {}),
   })
@@ -2005,6 +2009,8 @@ export function aggregateContextMediaWithMeta(
       nonEmptyString(rec.attachmentId) ??
       nonEmptyString(rec.id)
 
+    const imageRef = isImageBlock && nonEmptyString(attachmentRec?.attachmentId) ? attachmentRec : null
+
     // Collapse ONLY anonymous tool-result screenshot floods (e.g. headless browser/Playwright
     // tool outputs without a filename or path). Real user-uploaded `ImageBlock` attachments
     // (which carry DSH `block.attachment` refs without a top-level URL) are ALWAYS preserved (`UX4-P2-15`).
@@ -2021,7 +2027,15 @@ export function aggregateContextMediaWithMeta(
         if (seenCollapsedToolKeys.has(effectiveCollapsedKey)) return
         seenCollapsedToolKeys.add(effectiveCollapsedKey)
       }
-      collapsedToolScreenshotCount += 1
+      toolScreenshots.push({
+        id: effectiveCollapsedKey ?? `shot:${toolScreenshots.length}`,
+        name: '',
+        mediaKind: 'image',
+        mimeType,
+        thumbnailUrl,
+        ...(imageRef ? { imageRef } : {}),
+        sizeBytes: asNonNegativeInt(attachmentRec?.bytes ?? rec.sizeBytes) || undefined,
+      })
       return
     }
 
@@ -2059,6 +2073,7 @@ export function aggregateContextMediaWithMeta(
         mediaKind,
         ...(mimeType ? { mimeType } : {}),
         ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        ...(imageRef ? { imageRef } : {}),
         ...(mediaKind === 'image' && thumbnailUrl ? { thumbnailUrl } : {}),
         ...(path ? { path } : {}),
         ...(language ? { language } : {}),
@@ -2104,7 +2119,8 @@ export function aggregateContextMediaWithMeta(
 
   return {
     items: order.map(key => byKey.get(key)!).filter(Boolean),
-    collapsedToolScreenshotCount,
+    collapsedToolScreenshotCount: toolScreenshots.length,
+    toolScreenshots,
   }
 }
 

@@ -5,11 +5,11 @@
  * Output directory: `D:\workspace\agy_workspace\Apsis\collab\design\snaps\batch-2\`
  * - Target A (Dev-only Vite Showcase, zero backend):
  *     * 12 dpr-1 PNGs across 2560x1440 & 1360x860 covering unified Window-Sill Home,
- *       52px floating rail, fit-content & pinned drawer, right-wing floating card & docked
- *       5-section accordion, context vial breakdown, magnetic hysteresis effort slider,
+ *       52px floating rail, fit-content & pinned drawer, floating
+ *       six-section session panel, context vial breakdown, magnetic hysteresis effort slider,
  *       streaming FX, boundary states, and reserved Atlas posture.
  *     * 2 motion .webm recordings at 1360x860 (spatial shell transitions + Prism micro-widgets).
- *     * Programmatic assertions: zero console/page errors, zero-reflow 1360 floating rightbar,
+ *     * Programmatic assertions: zero console/page errors, zero-reflow 1360 floating session panel,
  *       idle 0fps vial bubbles gating, chat vs task permission shield gating, >=48-line code fold.
  * - Target B (Isolated temporary DSH_HOME Live Apsis Host — NEVER touches ~/.dsh):
  *     * Boots live host with apsis-ui-shell enabled, captures 2560x1440 & 1360x860 live screenshots,
@@ -220,20 +220,20 @@ async function runTargetAShowcase(executablePath) {
     })
     assertPage.on('pageerror', err => assertErrs.push(`pageerror: ${err.message}`))
 
-    // 1. 1360px float rightbar zero-reflow + idle 0fps vial bubbles + chat hides permission shield
+    // 1. 1360px session panel zero-reflow + idle 0fps vial bubbles + chat hides permission shield
     await assertPage.goto(`${baseUrl}?mode=batch2&state=b2-chat&hud=0`, { waitUntil: 'networkidle' })
     await waitStable(assertPage, 320)
-    await assertPage.evaluate(() => window.__batch2Controls?.setRightbarShown?.(false))
+    await assertPage.evaluate(() => window.__batch2Controls?.setPanelShown?.(false))
     await waitStable(assertPage, 240)
     const rectClosed = await assertPage.locator('[data-chat-flow]').first().boundingBox()
-    await assertPage.evaluate(() => window.__batch2Controls?.setRightbarShown?.(true))
+    await assertPage.evaluate(() => window.__batch2Controls?.setPanelShown?.(true))
     await waitStable(assertPage, 320)
     const rectFloat = await assertPage.locator('[data-chat-flow]').first().boundingBox()
     const chatAudit = await assertPage.evaluate(() => ({
       vialBubblesCount: document.querySelectorAll('[data-apsis-vial-bubbles="true"]').length,
       permissionShieldCount: document.querySelectorAll('[data-apsis-permission-shield="true"]').length,
-      wingSections: Array.from(document.querySelectorAll('[data-wing-section]')).map(el =>
-        el.getAttribute('data-wing-section'),
+      panelSections: Array.from(document.querySelectorAll('[data-session-panel-section]')).map(el =>
+        el.getAttribute('data-session-panel-section'),
       ),
     }))
     report.assertions.floatZeroReflow1360 = {
@@ -249,26 +249,26 @@ async function runTargetAShowcase(executablePath) {
     const streamingBubbles = await assertPage.locator('[data-apsis-vial-bubbles="true"]').count()
     report.assertions.streamingBubblesCount = streamingBubbles
 
-    // 3. Task mode: permission shield shown with amber high-trust, 5 wing sections present, >=48-line code fold works
+    // 3. Task mode: permission shield shown with amber high-trust, 6 session panel sections present, >=48-line code fold works
     await assertPage.evaluate(() => {
       window.__batch2Controls?.setState?.('b2-task')
-      window.__batch2Controls?.setRightbarShown?.(true)
+      window.__batch2Controls?.setPanelShown?.(true)
     })
     await waitStable(assertPage, 360)
     const taskAudit = await assertPage.evaluate(() => {
       const shield = document.querySelector('[data-apsis-permission-shield="true"]')
       const foldBtn = document.querySelector('[data-apsis-code-fold-toggle="true"]')
-      const sections = Array.from(document.querySelectorAll('[data-wing-section]')).map(el =>
-        el.getAttribute('data-wing-section'),
+      const sections = Array.from(document.querySelectorAll('[data-session-panel-section]')).map(el =>
+        el.getAttribute('data-session-panel-section'),
       )
       return {
         permissionShieldPresent: Boolean(shield),
         highTrustAttr: shield?.getAttribute('data-high-trust') ?? null,
-        wingSections: sections,
+        panelSections: sections,
         codeFoldButtonPresent: Boolean(foldBtn),
       }
     })
-    await assertPage.evaluate(() => window.__batch2Controls?.setRightbarShown?.(false))
+    await assertPage.evaluate(() => window.__batch2Controls?.setPanelShown?.(false))
     await waitStable(assertPage, 220)
     const foldBtnLoc = assertPage.locator('[data-apsis-code-fold-toggle="true"]').first()
     let foldToggled = false
@@ -283,7 +283,7 @@ async function runTargetAShowcase(executablePath) {
     if (assertErrs.length > 0) report.errors.push({ file: 'assertions', assertErrs })
     await assertCtx.close()
 
-    // Motion recording 1: Spatial shell, rail FLIP, floating & pinned drawer, wing float <-> dock
+    // Motion recording 1: Spatial shell, rail FLIP, floating & pinned drawer, floating session panel
     const tmpVidDir = mkdtempSync(join(tmpdir(), 'apsis-b2-vid-'))
     try {
       const ctx1 = await browser.newContext({
@@ -303,8 +303,7 @@ async function runTargetAShowcase(executablePath) {
       await p1.evaluate(() => window.__batch2Controls?.setDrawerPinned?.(true))
       await waitStable(p1, 550)
       await p1.evaluate(() => {
-        window.__batch2Controls?.setRightbarShown?.(true)
-        window.__batch2Controls?.setRightbarCardMode?.('docked-wing')
+        window.__batch2Controls?.setPanelShown?.(true)
       })
       await waitStable(p1, 550)
       const vid1 = p1.video()
@@ -607,7 +606,7 @@ async function main() {
     !targetA.assertions.taskModeAndFold.permissionShieldPresent ||
     !targetA.assertions.taskModeAndFold.codeFoldButtonPresent ||
     !targetA.assertions.taskModeAndFold.foldToggled ||
-    targetA.assertions.taskModeAndFold.wingSections.length !== 5 ||
+    targetA.assertions.taskModeAndFold.panelSections.length !== 6 ||
     targetB.assertions['13_live_host_home_1360x860.png']?.indicatorInsideRail !== true ||
     targetB.assertions['13_live_host_home_1360x860.png']?.nativePresetHidden !== true ||
     targetB.assertions['14_live_host_home_2560x1440.png']?.indicatorInsideRail !== true ||

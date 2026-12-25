@@ -26,7 +26,6 @@ import {
   readShellMetrics,
   resolveShellGeometry,
   type ApsisLayoutState,
-  type RightbarCardMode,
   type ShellMetrics,
   type ShellPosture,
 } from '../src/client/shell/layout-store.ts'
@@ -42,10 +41,9 @@ import {
   ApsisWindowSillHome,
   type WindowSillMode,
 } from '../src/client/home/index.ts'
-import {
-  ApsisConversationWing,
-  buildWingConversationData,
-} from '../src/client/wing/index.ts'
+import { ApsisBtwBranchBadge, buildWingConversationData } from '../src/client/wing/index.ts'
+import { SessionMemory } from '../src/client/wing/SessionMemory.tsx'
+import { ArtifactRows, FileRows, MediaRows, SkillRows } from '../src/client/wing/SessionPanelRows.tsx'
 import {
   ApsisAmbientAura,
   ApsisContextVial,
@@ -85,8 +83,7 @@ interface Batch2Preset {
   readonly modeKind: WindowSillMode
   readonly drawerPinned: boolean
   readonly floatingDrawerOpen: boolean
-  readonly rightbarShown: boolean
-  readonly rightbarCardMode: RightbarCardMode
+  readonly panelShown: boolean
   readonly streaming: boolean
   readonly vialRatio: number
   readonly auraState: AmbientAuraState
@@ -102,13 +99,12 @@ interface Batch2Preset {
 const BATCH2_PRESETS: readonly Batch2Preset[] = [
   {
     id: 'b2-home',
+    panelShown: false,
     label: '统一首屏',
     posture: 'home',
     modeKind: 'chat',
     drawerPinned: false,
     floatingDrawerOpen: false,
-    rightbarShown: false,
-    rightbarCardMode: 'floating-card',
     streaming: false,
     vialRatio: 0,
     auraState: 'idle',
@@ -116,13 +112,12 @@ const BATCH2_PRESETS: readonly Batch2Preset[] = [
   },
   {
     id: 'b2-chat',
+    panelShown: false,
     label: '沉浸对话',
     posture: 'focus',
     modeKind: 'chat',
     drawerPinned: false,
     floatingDrawerOpen: false,
-    rightbarShown: true,
-    rightbarCardMode: 'floating-card',
     streaming: false,
     vialRatio: 0.24,
     auraState: 'idle',
@@ -131,13 +126,12 @@ const BATCH2_PRESETS: readonly Batch2Preset[] = [
   },
   {
     id: 'b2-task',
+    panelShown: true,
     label: '任务工程',
     posture: 'focus',
     modeKind: 'task',
     drawerPinned: true,
     floatingDrawerOpen: false,
-    rightbarShown: true,
-    rightbarCardMode: 'docked-wing',
     streaming: false,
     vialRatio: 0.62,
     auraState: 'warn',
@@ -145,13 +139,12 @@ const BATCH2_PRESETS: readonly Batch2Preset[] = [
   },
   {
     id: 'b2-drawer',
+    panelShown: false,
     label: '悬浮抽屉',
     posture: 'focus',
     modeKind: 'chat',
     drawerPinned: false,
     floatingDrawerOpen: true,
-    rightbarShown: true,
-    rightbarCardMode: 'floating-card',
     streaming: false,
     vialRatio: 0.34,
     auraState: 'idle',
@@ -159,13 +152,12 @@ const BATCH2_PRESETS: readonly Batch2Preset[] = [
   },
   {
     id: 'b2-prism-popovers',
+    panelShown: false,
     label: '试管与滑块',
     posture: 'focus',
     modeKind: 'task',
     drawerPinned: false,
     floatingDrawerOpen: false,
-    rightbarShown: true,
-    rightbarCardMode: 'floating-card',
     streaming: false,
     vialRatio: 0.78,
     auraState: 'done',
@@ -176,13 +168,12 @@ const BATCH2_PRESETS: readonly Batch2Preset[] = [
   },
   {
     id: 'b2-streaming',
+    panelShown: false,
     label: '流式微光',
     posture: 'focus',
     modeKind: 'chat',
     drawerPinned: false,
     floatingDrawerOpen: false,
-    rightbarShown: true,
-    rightbarCardMode: 'floating-card',
     streaming: true,
     vialRatio: 0.41,
     auraState: 'idle',
@@ -190,13 +181,12 @@ const BATCH2_PRESETS: readonly Batch2Preset[] = [
   },
   {
     id: 'b2-states',
+    panelShown: true,
     label: '边界态',
     posture: 'focus',
     modeKind: 'task',
     drawerPinned: false,
     floatingDrawerOpen: false,
-    rightbarShown: true,
-    rightbarCardMode: 'floating-card',
     streaming: false,
     vialRatio: 0.92,
     auraState: 'danger',
@@ -206,13 +196,12 @@ const BATCH2_PRESETS: readonly Batch2Preset[] = [
   },
   {
     id: 'b2-atlas',
+    panelShown: false,
     label: '星图预留',
     posture: 'atlas',
     modeKind: 'chat',
     drawerPinned: false,
     floatingDrawerOpen: false,
-    rightbarShown: false,
-    rightbarCardMode: 'floating-card',
     streaming: false,
     vialRatio: 0.24,
     auraState: 'idle',
@@ -364,7 +353,7 @@ const LONG_CODE_SAMPLE = Array.from(
 
 const OUTLINE_TURNS: readonly EdgeOutlineTurnItem[] = [
   { turn: 1, anchorKey: 'turn-1', prompt: '如何收掉通高三栏，改成贯通窗景和悬浮玻璃岛？' },
-  { turn: 2, anchorKey: 'turn-2', prompt: '右翼「这段对话」除了记忆，还能按需收纳哪些会话信息？' },
+  { turn: 2, anchorKey: 'turn-2', prompt: '会话面板里除了记忆，还能看到哪些信息？' },
   { turn: 3, anchorKey: 'turn-3', prompt: '输入栏上下文试管和磁吸迟滞推理滑块的交互细节怎么落地？' },
   { turn: 4, anchorKey: 'turn-4', prompt: '给我一段 58 行的阻尼振子采样脚本，验证长代码块吸顶折叠与滚动补偿。' },
 ]
@@ -401,28 +390,7 @@ export function Batch2Showcase({
   const [activeSessionId, setActiveSessionId] = useState('s_demo_1')
   const [drawerPinned, setDrawerPinned] = useState(activePreset.drawerPinned)
   const [floatingDrawerOpen, setFloatingDrawerOpen] = useState(activePreset.floatingDrawerOpen)
-  const resolvePresetRightbarShown = useCallback(
-    (preset: Batch2Preset, width: number): boolean => {
-      if (!preset.rightbarShown) return false
-      if (width >= 1600) return true
-      // Below 1600px the rightbar is a floating overlay drawer; keep it collapsed by default
-      // on chat/task/streaming scenes so the reading column & composer stay unobstructed,
-      // while still allowing boundary-state inspection to show the full-height overlay wing.
-      return preset.id === 'b2-states'
-    },
-    [],
-  )
-  const [rightbarShown, setRightbarShown] = useState(() =>
-    resolvePresetRightbarShown(
-      activePreset,
-      typeof window !== 'undefined' ? window.innerWidth : 1360,
-    ),
-  )
-  const [rightbarCardMode, setRightbarCardMode] = useState<RightbarCardMode>(
-    activePreset.rightbarCardMode,
-  )
-  const [rightbarWidth, setRightbarWidth] = useState<number | null>(null)
-  const [dragging, setDragging] = useState(false)
+  const [panelShown, setPanelShown] = useState(activePreset.panelShown)
   const [animateLayout, setAnimateLayout] = useState(false)
   const [memoryMode, setMemoryMode] = useState<ApsisSessionMemoryMode>('write')
   const [draft, setDraft] = useState('继续打磨 2560×1440 与 1360×860 双视口下的悬浮玻璃边缘层次')
@@ -439,7 +407,7 @@ export function Batch2Showcase({
   const [savedItems, setSavedItems] = useState([
     {
       itemId: 'm_new_1',
-      text: '默认采用贯通夜窗 + 52px 左悬浮角色轨 + 贴合内容高度的悬浮右卡，不再使用满高隔断墙。',
+      text: '会话面板由右上角的按钮开关。阅读列保持原宽，终端和文件仍在右侧栏打开。',
       category: 'facts_and_prefs',
       src: ['s_demo_1'],
       sinceDate: '2026-12-01',
@@ -465,15 +433,13 @@ export function Batch2Showcase({
       setModeKind(preset.modeKind)
       setDrawerPinned(preset.drawerPinned)
       setFloatingDrawerOpen(preset.floatingDrawerOpen)
-      setRightbarShown(resolvePresetRightbarShown(preset, appWidth))
-      setRightbarCardMode(preset.rightbarCardMode)
+      setPanelShown(preset.panelShown)
       setVialRatio(preset.vialRatio)
       setAuraState(preset.auraState)
       setPermissionPreset(preset.permissionPreset)
-      setRightbarWidth(null)
       setVersionIndex(1)
     },
-    [appWidth, resolvePresetRightbarShown],
+    [],
   )
 
   useEffect(() => {
@@ -508,8 +474,7 @@ export function Batch2Showcase({
       setReducedMotion,
       setDrawerPinned,
       setFloatingDrawerOpen,
-      setRightbarShown,
-      setRightbarCardMode,
+      setPanelShown,
       setVialRatio,
       setAuraState,
       setModeKind,
@@ -520,8 +485,7 @@ export function Batch2Showcase({
         modeKind,
         drawerPinned,
         floatingDrawerOpen,
-        rightbarShown,
-        rightbarCardMode,
+        panelShown,
         appWidth,
         vialRatio,
         auraState,
@@ -540,8 +504,7 @@ export function Batch2Showcase({
     modeKind,
     drawerPinned,
     floatingDrawerOpen,
-    rightbarShown,
-    rightbarCardMode,
+    panelShown,
     appWidth,
     vialRatio,
     auraState,
@@ -555,24 +518,23 @@ export function Batch2Showcase({
       appWidth,
       sidebarCollapsed: false,
       drawerOpen: false,
-      rightbarShown,
+      rightbarShown: false,
       rightbarFullscreen: false,
-      rightbarWidth,
+      rightbarWidth: null,
       pendingCollapseRightbar: false,
       posture,
       spatialRailEnabled: true,
       drawerPinned,
+      drawerPinnedRestoreOnToggle: false,
+      drawerSearchFocusSeq: 0,
       floatingDrawerOpen,
-      rightbarCardMode,
+      rightbarCardMode: 'docked-wing',
     }),
     [
       appWidth,
-      rightbarShown,
-      rightbarWidth,
       posture,
       drawerPinned,
       floatingDrawerOpen,
-      rightbarCardMode,
     ],
   )
 
@@ -580,7 +542,6 @@ export function Batch2Showcase({
     () => resolveShellGeometry(layoutState, metrics),
     [layoutState, metrics],
   )
-  const dragOriginW = useRef(geometry.rightbarVisibleW)
 
   const activeRailId: LeftRailActiveId =
     posture === 'atlas'
@@ -656,36 +617,22 @@ export function Batch2Showcase({
           : []),
       ],
       savedMemories: savedItems,
+      agentId: activeAgentId,
+      artifacts: isTask ? [{ id: 'a1', title: '工作区结构图', kind: 'mermaid' }] : [],
       changedFiles: isTask
         ? [
             { path: 'packages/ui-shell/src/client/shell/ApsisShellFrame.tsx', added: 142, deleted: 28, status: 'modified' },
             { path: 'packages/ui-shell/src/client/prism/ApsisContextVial.tsx', added: 318, deleted: 0, status: 'added' },
-            { path: 'packages/ui-shell/src/client/wing/ApsisConversationWing.tsx', added: 410, deleted: 0, status: 'added' },
+            { path: 'packages/ui-shell/src/client/wing/SessionMemory.tsx', added: 410, deleted: 0, status: 'added' },
           ]
         : [],
-      sessions: isTask
-        ? [
-            { id: 'sub_1', parentId: activeSessionId, origin: 'subagent', title: '双视口截图自检', running: true },
-            { id: 'sub_2', parentId: activeSessionId, origin: 'subagent', title: '令牌零违规核查', running: false },
-          ]
-        : [],
-      coreInfraSnapshot: isTask
-        ? {
-            scheduler: {
-              foregroundBusy: false,
-              yieldCooldownActive: false,
-              runningTasks: [{ id: 't1', kind: 'dreaming', label: '整理近 3 轮记忆索引' }],
-              queuedTasks: [],
-            },
-          }
-        : null,
       extraMedia: isTask
         ? [
-            { id: 'att_1', name: 'master-2560x1440.png', kind: 'image', sizeBytes: 248_900 },
-            { id: 'att_2', name: 'tokens.css', kind: 'code', sizeBytes: 18_420 },
+            { id: 'att_1', name: 'master-2560x1440.png', mediaKind: 'image' as const, sizeBytes: 248_900 },
+            { id: 'att_2', name: 'tokens.css', mediaKind: 'code' as const, sizeBytes: 18_420 },
           ]
         : [],
-      sessionSkills: isTask ? ['design-tokens', 'playwright-capture', 'vitest-runner'] : [],
+      sessionSkills: isTask ? ['design-tokens', 'playwright-capture', 'vitest-runner', 'lint', 'typecheck', 'build'] : [],
       untitledFallback: t('drawer.untitled'),
     })
   }, [activePreset.emptyWing, activeSessionId, modeKind, activeAgentId, savedItems, t])
@@ -842,36 +789,61 @@ export function Batch2Showcase({
     />
   )
 
-  const rightbarContent =
-    geometry.rightbarMode !== 'collapsed' ? (
-      <div data-apsis-rightbar-content="true" style={{ height: '100%' }}>
-        <ApsisConversationWing
-          data={wingData}
-          sessionId={activeSessionId}
-          presentationMode={
-            geometry.rightbarMode === 'docked' ? rightbarCardMode : 'docked-wing'
-          }
-          onTogglePresentationMode={() => {
-            setAnimateLayout(true)
-            setRightbarCardMode(prev => (prev === 'floating-card' ? 'docked-wing' : 'floating-card'))
-          }}
-          onClose={() => {
-            setAnimateLayout(true)
-            setRightbarShown(false)
-          }}
-          onOpenTools={() => {
-            setRightbarCardMode('docked-wing')
-          }}
-          onForgetMemory={async id => {
-            setSavedItems(prev => prev.filter(item => item.itemId !== id))
-          }}
+  // The standalone showcase has no DSH slot host. Preview the production rows in the
+  // chat aside, outside shell geometry, leaving native tool tabs to the real host.
+  const sessionPanel = panelShown && (
+    <aside className={styles.sessionPanel} data-session-panel="docked" aria-label={t('wing.title')}>
+      <details open data-session-panel-section="apsis-memory">
+        <summary>{t('wing.section.memory')}</summary>
+        <SessionMemory
+          key={activeSessionId}
+          data={wingData.memory}
+          handoff={wingData.skills.handoff}
+          onJumpToHandoffSource={setActiveSessionId}
+          onForgetMemory={async id => setSavedItems(prev => prev.filter(item => item.itemId !== id))}
           memoryLoading={Boolean(activePreset.memoryLoading)}
-          memoryError={activePreset.memoryError ?? null}
+          memoryError={activePreset.memoryError}
           onRetryLoadMemory={() => applyPreset('b2-chat')}
           t={t}
         />
-      </div>
-    ) : null
+      </details>
+      {wingData.artifacts?.length ? (
+        <details open data-session-panel-section="apsis-artifacts">
+          <summary>{t('wing.section.artifacts')}</summary>
+          <ArtifactRows items={wingData.artifacts} t={t} />
+        </details>
+      ) : null}
+      {wingData.files.length > 0 && (
+        <details open data-session-panel-section="apsis-files">
+          <summary>{t('wing.section.files')}</summary>
+          <FileRows items={wingData.files} t={t} />
+        </details>
+      )}
+      {modeKind === 'task' && (
+        <details open data-session-panel-section="apsis-btw">
+          <summary>{t('btw.wing.sectionTitle')}</summary>
+          <ApsisBtwBranchBadge t={t} parentSessionId={activeSessionId} onOpenBranch={setActiveSessionId}
+            branches={[{
+              sessionId: 's_demo_2', parentSessionId: activeSessionId, title: '窄屏下会挡住输入框吗？',
+              firstQuestion: '', memoryMode: 'readonly', promoted: false, running: false, messageCount: 2,
+              streamRevision: 1, createdAt: 1, updatedAt: 2, inheritedEventCount: 0, forkedAtSeq: 0,
+            }]} />
+        </details>
+      )}
+      {wingData.media.length > 0 && (
+        <details open data-session-panel-section="apsis-media">
+          <summary>{t('wing.section.media')}</summary>
+          <MediaRows items={wingData.media} screenshots={[]} t={t} />
+        </details>
+      )}
+      {wingData.skills.skills.length > 0 && (
+        <details open data-session-panel-section="apsis-skills">
+          <summary>{t('wing.section.skills')}</summary>
+          <SkillRows items={wingData.skills.skills} t={t} />
+        </details>
+      )}
+    </aside>
+  )
 
   const mainContent =
     posture === 'atlas' ? (
@@ -965,18 +937,18 @@ export function Batch2Showcase({
             />
             <button
               type="button"
-              className={`${styles.iconBtn} ${rightbarShown ? styles.iconBtnActive : ''}`}
+              className={`${styles.iconBtn} ${panelShown ? styles.iconBtnActive : ''}`}
               aria-label={t('wing.title')}
               title={t('wing.title')}
-              onClick={() => {
-                setAnimateLayout(true)
-                setRightbarShown(prev => !prev)
-              }}
+              data-session-panel-toggle=""
+              aria-expanded={panelShown}
+              onClick={() => setPanelShown(prev => !prev)}
             >
-              ◫
+              ≡
             </button>
           </div>
         </header>
+        {sessionPanel}
 
         <div ref={scrollRef} className={styles.scrollArea} data-conversation-scroll="">
           <div className={styles.readCol} data-chat-flow="">
@@ -1011,7 +983,7 @@ export function Batch2Showcase({
             <div className={styles.assistantTurn}>
               <div className={styles.assistantProse}>
                 <p>
-                  宽屏下右侧「这段对话」升级为<strong>按需折叠手风琴悬浮晶面卡</strong>：依次收纳记忆、工作区变更文件、子智能体与后台任务、上下文媒体、已启用技能与来源锚点；并严格遵守零空区隐藏原则，纯闲聊时干干净净。
+                  点右上角的 <strong>≡</strong>，可以查看对话产物、变更文件、旁路追问、附件和已启用技能。面板浮在对话上方，开合时正文留在原处。
                 </p>
               </div>
             </div>
@@ -1023,12 +995,10 @@ export function Batch2Showcase({
             </div>
             <div className={styles.assistantTurn}>
               <ApsisTurnProcessView
-                phase="settled"
-                steps={[
-                  { id: 's1', kind: 'thinking', title: '核对上下文投影与磁吸迟滞区间', status: 'done', durationMs: 640 },
-                  { id: 's2', kind: 'tool', title: '校验 1× DPR 弯月面与微泡 0fps 静止约束', status: 'done', durationMs: 420 },
-                ]}
-                totalDurationMs={1060}
+                status="settled"
+                stepCount={2}
+                toolCallCount={1}
+                durationMs={1060}
                 t={t}
               />
               <div className={styles.assistantProse}>
@@ -1046,7 +1016,7 @@ export function Batch2Showcase({
             <div className={styles.assistantTurn}>
               {activePreset.streaming ? (
                 <div className={styles.liveOrbRow} data-apsis-live-orb="true">
-                  <ApsisThinkingOrb mode="working" palette="warm-white" size={22} reducedMotion={reducedMotion} />
+                  <ApsisThinkingOrb state="working" palette="warm-white" size={22} reducedMotion={reducedMotion} />
                   <span>正在流式组织回复并同步更新上下文液位…</span>
                 </div>
               ) : (
@@ -1123,26 +1093,15 @@ export function Batch2Showcase({
         theme={theme}
         posture={posture}
         drawerOpen={false}
-        dragging={dragging}
+        dragging={false}
         animateLayout={animateLayout}
-        onRightbarResizeStart={() => {
-          dragOriginW.current = geometry.rightbarVisibleW
-          setDragging(true)
-        }}
-        onRightbarResizeDelta={dx => {
-          const next = Math.max(300, Math.min(geometry.rightbarMaxW, Math.round(dragOriginW.current - dx)))
-          setRightbarWidth(next)
-          setRightbarCardMode('docked-wing')
-        }}
-        onRightbarResizeEnd={() => setDragging(false)}
         railContent={railContent}
         sessionDrawerContent={sessionDrawerContent}
         drawerPinned={drawerPinned}
         floatingDrawerOpen={floatingDrawerOpen}
         onCloseFloatingDrawer={() => setFloatingDrawerOpen(false)}
-        rightbarCardMode={rightbarCardMode}
+        rightbarCardMode="docked-wing"
         mainContent={mainContent}
-        rightbarContent={rightbarContent}
         bottomAuraContent={
           <ApsisAmbientAura
             state={auraState}

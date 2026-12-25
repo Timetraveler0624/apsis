@@ -1298,7 +1298,7 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('sidebar.brand.mark')
       expect(registeredNames).toContain('sidebar.brand.name')
 
-      // Batch 2: unified hero frame, right-wing pane tab, & 4 Prism composer/reading slots (6 registrations)
+      // Batch 2: hero frame, 4 Prism composer/reading slots and 6 native session panel pairs.
       expect(registeredNames).toContain('conversation.hero.frame')
       expect(registeredNames).toContain('sidebar.right.pane.tab')
       expect(registeredNames).toContain('conversation.input.model')
@@ -1320,7 +1320,13 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       // UX-3: compaction (2) + turn status/retry (3) + inline prompt edit chain (1) + 17 localized tool views (23 registrations)
       // UX-4B: `sidebar.right.tab.guide` crystal-glass rightbar guide replacement (1 registration)
       // UX-4C: `apsis-btw-tab` docked rightbar tab body + title slots (2 registrations)
-      // UX-4 R2: `apsis-context-tab` tab.title (1) + `apsis.btw.conversation` (1) + `apsis.atlas.conversation` (1) (3 registrations)
+      // Embedded conversations remain independent of the session panel.
+      for (const suffix of ['memory', 'artifacts', 'files', 'btw', 'media', 'skills']) {
+        expect(activeRegistrations.has(`conversation.session.panel.section:apsis-${suffix}`)).toBe(true)
+        expect(activeRegistrations.has(`conversation.session.panel.section.actions:apsis-${suffix}`)).toBe(true)
+      }
+      expect(activeRegistrations.has('sidebar.right.pane.tab:apsis-context-tab')).toBe(false)
+      expect(activeRegistrations.has('sidebar.right.pane.tab.title:apsis-context-tab')).toBe(false)
       expect(registeredNames).toContain('main')
       expect(registeredNames).toContain('conversation.chat.markdown.fence')
       expect(registeredNames).toContain('sidebar.right.pane.tab.title')
@@ -1334,7 +1340,7 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('apsis.btw.conversation')
       expect(registeredNames).toContain('apsis.atlas.conversation')
       expect(activeRegistrations.size).toBe(
-        7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23 + 1 + 2 + 3 + 1,
+        7 + 11 + 5 + 12 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1 + 23 + 1 + 2 + 2 + 1,
       )
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed

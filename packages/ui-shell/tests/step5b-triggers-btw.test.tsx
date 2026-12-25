@@ -63,12 +63,10 @@ import {
   APSIS_BTW_TAB_KIND,
   ApsisBtwBranchBadge,
   ApsisBtwFloatingOverlay,
-  ApsisConversationWing,
   ApsisEmbeddedConversation,
   ApsisEmbeddedConversationSlotPanel,
   ConnectedWingBtwBranchBadge,
   createBtwTabController,
-  EMPTY_WING_CONVERSATION_DATA,
   markInheritedBtwFlowNodes,
   type EmbeddedSessionReferenceLike,
 } from '../src/client/wing/index.js'
@@ -1975,20 +1973,11 @@ describe('Step 5B /btw Input Trigger & Floating Glass Card', () => {
     )
     expect(headerHtml).toContain('data-apsis-btw-header-pill="true"')
 
-    // Right Wing slot renders ConnectedWingBtwBranchBadge inside ApsisConversationWing
+    // The session panel supplies the section title and count in separate outlets.
     const wingHtml = renderToStaticMarkup(
-      createElement(ApsisConversationWing, {
-        sessionId: 'sess-parent',
-        data: EMPTY_WING_CONVERSATION_DATA,
-        sideQuestionSlot: createElement(ConnectedWingBtwBranchBadge, {
-          parentSessionId: 'sess-parent',
-          btwClient,
-          t: tZh,
-        }),
-        t: tZh,
-      }),
+      createElement(ConnectedWingBtwBranchBadge, { parentSessionId: 'sess-parent', btwClient, t: tZh }),
     )
-    expect(wingHtml).toContain('data-apsis-wing-btw-slot="true"')
+    expect(wingHtml).not.toContain(tZh('btw.wing.sectionTitle'))
     expect(wingHtml).toContain('data-apsis-btw-wing-entry="true"')
     expect(wingHtml).toContain('First side question')
 

@@ -98,7 +98,6 @@ import {
   ApsisEmbeddedConversation,
   ApsisEmbeddedConversationSlotPanel,
   buildSessionFileAddress,
-  ConnectedWingBtwBranchBadge,
   createBtwTabController,
   createRightWingController,
   type EmbeddedSessionProviderComponent,
@@ -2585,7 +2584,7 @@ export function apply(ctx: ClientContextLike): void {
       window.addEventListener('dsh:spotlight:open', onSpotlightOpenCapture, true)
     }
 
-    // Batch 2/3 (v0.3): Unified Window-Sill Hero HOC, Right Wing Accordion & Prism Composer/Reading Slots
+    // Batch 2/3 (v0.3): Unified Window-Sill Hero HOC, Session Panel & Prism Composer/Reading Slots
     const getBatch2Clients = () => readApsisClients(ctx)
     const batch2Hooks = createApsisStoreHooks(getBatch2Clients)
     const openHomeMemoryPanel = (target?: AwayMemoryPanelTarget): boolean =>
@@ -2651,37 +2650,22 @@ export function apply(ctx: ClientContextLike): void {
       artifactsController.dispose()
     }
 
-    const renderWingSideQuestionSlot = (sessionId: string, wingT?: ShellTranslate): ReactNode => (
-      <ConnectedWingBtwBranchBadge
-        parentSessionId={sessionId}
-        btwClient={readApsisClients(ctx).btw}
-        t={wingT ?? defaultTranslate}
-      />
-    )
+    const panelOptions = {
+      resolveT,
+      artifactStore: artifactsController.store,
+      onOpenPartnerMemory: (agentId?: string) => {
+        openMemoryPagePanel({ agentId, tab: 'memories' })
+      },
+    }
 
     let disposeRightWing: () => void
     let disposeBtwTab: () => void
     if (typeof ctx.inject === 'function') {
       const scope = ctx.inject(['sidebarRightTabs', 'sidebarRight'], child => {
         child.effect(() => {
-          const ctrl = createRightWingController(child, {
-            resolveT,
-            layoutStore,
-            getViewportWidth: () => layoutStore.getState().appWidth,
-            onCardModeChange: mode => {
-              layoutStore.setRightbarCardMode(mode)
-            },
-            onOpenPartnerMemory: agentId => {
-              openMemoryPagePanel({
-                ...(agentId ? { agentId } : {}),
-                tab: 'memories',
-              })
-            },
-            artifactStore: artifactsController.store,
-            renderSideQuestionSlot: renderWingSideQuestionSlot,
-          })
+          const ctrl = createRightWingController(child, panelOptions)
           return () => ctrl.dispose()
-        }, 'apsis-ui-shell: right wing apsis-context tab')
+        }, 'apsis-ui-shell: session panel and rightbar guide')
         child.effect(() => {
           const btwCtrl = createBtwTabController(child, {
             resolveT,
@@ -2699,22 +2683,7 @@ export function apply(ctx: ClientContextLike): void {
       }
       disposeBtwTab = () => {}
     } else {
-      const rightWingController = createRightWingController(ctx, {
-        resolveT,
-        layoutStore,
-        getViewportWidth: () => layoutStore.getState().appWidth,
-        onCardModeChange: mode => {
-          layoutStore.setRightbarCardMode(mode)
-        },
-        onOpenPartnerMemory: agentId => {
-          openMemoryPagePanel({
-            ...(agentId ? { agentId } : {}),
-            tab: 'memories',
-          })
-        },
-        artifactStore: artifactsController.store,
-        renderSideQuestionSlot: renderWingSideQuestionSlot,
-      })
+      const rightWingController = createRightWingController(ctx, panelOptions)
       const btwTabController = createBtwTabController(ctx, {
         resolveT,
         onOpenPromotedSession: sessionId => openHomeSession(sessionId),

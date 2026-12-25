@@ -400,3 +400,77 @@
   height: 14px;
   background: var(--apsis-line-2);
 }
+
+/* Standalone showcase equivalent of the host's floating aside and compact row layout. */
+.sessionPanel {
+  position: absolute;
+  z-index: var(--apsis-z-panel-float);
+  inset: var(--apsis-head-h) var(--apsis-space-3) auto auto;
+  width: min(calc(100% - var(--apsis-space-6)), calc(var(--apsis-panel-w) - var(--apsis-space-3)));
+  max-height: var(--apsis-wing-float-max-h);
+  padding: var(--apsis-space-2);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--apsis-radius-popover);
+  background: var(--apsis-lounge-overlay-fill);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  box-shadow: var(--apsis-shadow-float);
+  color: var(--apsis-text);
+  font-size: var(--apsis-type-sm);
+}
+
+.sessionPanel details:not(:has(> :not(summary))) {
+  display: none;
+}
+
+.sessionPanel details + details {
+  border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  margin-top: var(--apsis-space-1);
+}
+
+.sessionPanel summary {
+  cursor: pointer;
+  font-weight: var(--apsis-weight-medium);
+  padding: var(--apsis-space-2);
+}
+
+.sessionPanel [data-row-part='body'] {
+  display: flex;
+  gap: var(--apsis-space-2);
+  align-items: center;
+  width: 100%;
+  min-height: var(--apsis-wing-tab-h);
+  padding: var(--apsis-space-1) var(--apsis-space-2);
+  border: none;
+  border-radius: var(--apsis-radius-sm);
+  background: transparent;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+}
+
+.sessionPanel button[data-row-part='body']:hover {
+  background: var(--apsis-hover);
+  cursor: pointer;
+}
+
+.sessionPanel [data-row-part='icon'],
+.sessionPanel [data-row-part='icon'] svg {
+  display: grid;
+  place-items: center;
+  width: var(--apsis-icon);
+  height: var(--apsis-icon);
+}
+
+.sessionPanel :is([data-row-part='lines'], [data-row-part='content'], [data-row-part='detail']) {
+  flex: 1;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessionPanel [data-row-part='detail'] {
+  font-size: var(--apsis-type-xs);
+  color: var(--apsis-text-muted);
+}

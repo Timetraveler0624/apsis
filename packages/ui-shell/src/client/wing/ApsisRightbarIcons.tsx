@@ -10,39 +10,6 @@ function resolveIconSize(size?: number | string): number | string {
   return size ?? 16
 }
 
-/** Crisp linear conversation-context emblem for the "这段对话" rightbar tab & guide entry. */
-export function ApsisContextIcon({ size, className, style }: ApsisGuideIconProps): ReactElement {
-  const dim = resolveIconSize(size)
-  return (
-    <svg
-      width={dim}
-      height={dim}
-      viewBox="0 0 20 20"
-      fill="none"
-      className={className}
-      style={style}
-      aria-hidden="true"
-    >
-      <rect
-        x="2.75"
-        y="3.25"
-        width="14.5"
-        height="13.5"
-        rx="3"
-        stroke="currentColor"
-        strokeWidth="1.45"
-      />
-      <path
-        d="M6.25 7.5H13.75M6.25 10.5H11.5M6.25 13.25H9.5"
-        stroke="currentColor"
-        strokeWidth="1.45"
-        strokeLinecap="round"
-      />
-      <circle cx="13.75" cy="12.75" r="1.25" fill="currentColor" />
-    </svg>
-  )
-}
-
 /** Crisp linear preview-canvas emblem for the "产物画布" rightbar tab & guide entry. */
 export function ApsisArtifactIcon({ size, className, style }: ApsisGuideIconProps): ReactElement {
   const dim = resolveIconSize(size)
@@ -201,7 +168,6 @@ export function ApsisToolFallbackIcon({ size, className, style }: ApsisGuideIcon
 }
 
 const BUILTIN_RIGHTBAR_ICONS: Readonly<Record<string, ComponentType<ApsisGuideIconProps>>> = {
-  'apsis-context': ApsisContextIcon,
   'apsis-btw': ApsisBtwIcon,
   files: ApsisFilesIcon,
   terminal: ApsisTerminalIcon,

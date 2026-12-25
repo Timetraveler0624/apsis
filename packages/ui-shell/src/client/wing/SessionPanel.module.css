@@ -1,0 +1,197 @@
+@layer apsis-base {
+  .count,
+  .meta {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .count {
+    min-width: var(--apsis-wing-badge-min-w);
+    height: var(--apsis-wing-badge-h);
+    padding: 0 var(--apsis-space-1);
+    justify-content: center;
+    background: var(--apsis-fill-2);
+    border-radius: var(--apsis-radius-full);
+  }
+
+  .modified,
+  .quiet {
+    color: var(--apsis-text-muted);
+  }
+
+  .added {
+    color: var(--apsis-diff-added-text);
+  }
+
+  .deleted {
+    color: var(--apsis-diff-deleted-text);
+  }
+
+  .thumb {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: var(--apsis-radius-xs);
+  }
+
+  .running,
+  .dot {
+    width: var(--apsis-step-dot);
+    height: var(--apsis-step-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-presence-solo);
+  }
+
+  .running {
+    background: var(--apsis-presence-busy);
+    box-shadow: 0 0 var(--apsis-space-1) var(--apsis-presence-busy);
+  }
+
+  .memory,
+  .opening {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: var(--apsis-space-1);
+    color: var(--apsis-text-dim);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    overflow-wrap: anywhere;
+  }
+
+  .memory :is(h4, h5) {
+    margin: var(--apsis-space-1) 0;
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .memory :is(h4, [role='status']),
+  .memory > .quiet {
+    padding: 0 var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+  }
+
+  .opening {
+    margin: 0 var(--apsis-space-2);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-left: var(--apsis-line-width) solid var(--apsis-line-2);
+    font-size: var(--apsis-type-xs);
+  }
+
+  .opening :is(ul, ol) {
+    padding-left: var(--apsis-space-4);
+    margin: 0;
+  }
+
+  .opening :is(h1, h2, h3, h4) {
+    font-size: var(--apsis-type-sm);
+    margin: var(--apsis-space-1) 0;
+  }
+
+  .opening :is(pre, table) {
+    max-width: 100%;
+    overflow: auto;
+  }
+
+  .opening img {
+    max-width: 100%;
+  }
+
+  .clampedCore {
+    max-height: calc(var(--apsis-space-8) * 5);
+    overflow: hidden;
+    mask-image: linear-gradient(to bottom, var(--apsis-canvas) 65%, transparent);
+  }
+
+  .memoryRow {
+    min-width: 0;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+  }
+
+  .memoryRow:hover,
+  .memoryRow:focus-within {
+    background: var(--apsis-fill-1);
+  }
+
+  .memory p {
+    margin: 0;
+    white-space: pre-wrap;
+  }
+
+  .expand,
+  .action,
+  .confirm {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+    border-radius: var(--apsis-radius-xs);
+  }
+
+  .expand {
+    width: 100%;
+    text-align: start;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .clampedText {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+  }
+
+  .footer,
+  .memory [role='alert'] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-1);
+    font-size: var(--apsis-type-xs);
+  }
+
+  .byline {
+    flex: 1;
+    color: var(--apsis-text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .action,
+  .confirm {
+    padding: var(--apsis-chip-pad);
+    flex: none;
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-xs);
+  }
+
+  .action:hover,
+  .action:focus-visible {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .confirm {
+    background: var(--apsis-danger-fill);
+    color: var(--apsis-danger);
+  }
+
+  .memory button:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+}

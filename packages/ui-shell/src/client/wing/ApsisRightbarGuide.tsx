@@ -70,7 +70,6 @@ function getDefaultShortcutHints(): Readonly<Record<string, string>> {
 }
 
 const SINGLETON_GUIDE_KINDS = new Set<string>([
-  'apsis-context',
   'apsis-btw',
   'files',
   'apsis-artifact',
@@ -81,7 +80,7 @@ function readGuideSnapshot(registry?: RightbarGuideRegistryView): readonly Right
   if (!registry || typeof registry.guide !== 'function') return EMPTY_GUIDE_ITEMS
   try {
     const list = registry.guide()
-    return Array.isArray(list) ? list : EMPTY_GUIDE_ITEMS
+    return Array.isArray(list) ? list.filter(entry => entry.kind !== 'apsis-context') : EMPTY_GUIDE_ITEMS
   } catch {
     return EMPTY_GUIDE_ITEMS
   }

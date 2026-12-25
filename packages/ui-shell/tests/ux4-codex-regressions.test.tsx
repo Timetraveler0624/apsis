@@ -49,11 +49,10 @@ import {
   markInheritedBtwFlowNodes,
 } from '../src/client/wing/ApsisEmbeddedConversation.js'
 import { ApsisBtwCard, ApsisBtwFloatingOverlay } from '../src/client/wing/ApsisBtwCard.js'
-import { ApsisConversationWing } from '../src/client/wing/ApsisConversationWing.js'
+import { SessionMemory } from '../src/client/wing/SessionMemory.js'
 import { ApsisRightbarGuide } from '../src/client/wing/ApsisRightbarGuide.js'
 import { createBtwTabController, APSIS_BTW_TAB_ID } from '../src/client/wing/register-btw-tab.js'
 import {
-  APSIS_CONTEXT_TAB_ID,
   buildSessionFileAddress,
   createRightWingController,
   type RightWingContextLike,
@@ -683,12 +682,12 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
       listSessionItems: vi.fn(async () => []),
     }
 
-    let registeredTabComponent: ((props: Record<string, unknown>) => unknown) | null = null
+    let memorySection: ((props: Record<string, unknown>) => unknown) | null = null
     const ctx: RightWingContextLike = {
       slots: {
         register(opts, comp) {
-          if (opts.name === 'sidebar.right.pane.tab' && opts.key === APSIS_CONTEXT_TAB_ID) {
-            registeredTabComponent = comp as unknown as (props: Record<string, unknown>) => unknown
+          if (opts.name === 'conversation.session.panel.section' && opts.id === 'apsis-memory') {
+            memorySection = comp as unknown as (props: Record<string, unknown>) => unknown
           }
           return () => {}
         },
@@ -705,23 +704,18 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     }
 
     const ctrl = createRightWingController(ctx, { storage: null })
-    expect(registeredTabComponent).not.toBeNull()
+    expect(memorySection).not.toBeNull()
 
     try {
       await withDom(async ({ container, root }) => {
         await act(async () => {
           root.render(
-            createElement(registeredTabComponent! as never, {
+            createElement(memorySection! as never, {
               sessionId: 's_live',
               t: tZh,
             }),
           )
           await flushMicrotasks()
-        })
-
-        // Expand memory section first (all accordion sections start collapsed in UX-4 R2)
-        act(() => {
-          container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
         })
 
         // Expand opening disclosure -> shows preview body
@@ -794,6 +788,7 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
             agentId: 'liora',
             status: 'committed' as const,
             mode: 'write' as const,
+            sharePublicFacts: true,
             coreMarkdown: '- 保持可见的核心记忆',
             coreLineCount: 1,
             sharedFacts: [],
@@ -818,10 +813,8 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
 
       act(() => {
         root.render(
-          createElement(ApsisConversationWing, {
-            sessionId: 's_forget',
-            data,
-            expandedSections: { memory: true },
+          createElement(SessionMemory, {
+            data: data.memory,
             t: tZh,
           }),
         )
@@ -946,7 +939,6 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     }
 
     const ctrl = createRightWingController(ctx, {
-      getViewportWidth: () => 1360,
       storage: createMemoryStorage(),
     })
 
@@ -1066,7 +1058,7 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     }
   })
 
-  it('UX4-P2-12 & UX4-P2-13: excludes normal forks & /btw from subagents, defaults missing mode to unknown, and renders external subagents non-clickable', async () => {
+  it('UX4-P2-12 & UX4-P2-13: excludes normal forks & /btw from subagents, defaults missing mode to unknown, and leaves subagent rendering to DSH', () => {
     const items = aggregateSubagentsAndTasks({
       sessionId: 's_main',
       subagentCatalog: [
@@ -1088,36 +1080,16 @@ describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
     const extSub = items.find(i => i.kind === 'subagent' && i.sessionId === 's_ext_1')
     expect(extSub?.kind === 'subagent' && extSub.canOpen).toBe(false)
 
-    // External subagent renders static non-clickable row inside Wing
-    const openSubSpy = vi.fn()
-    await withDom(async ({ container, root }) => {
-      act(() => {
-        root.render(
-          createElement(ApsisConversationWing, {
-            sessionId: 's_main',
-            data: {
-              ...EMPTY_WING_CONVERSATION_DATA,
-              subagents: items,
-            },
-            expandedSections: { subagents: true },
-            onOpenSubagent: openSubSpy,
-            t: tZh,
-          }),
-        )
-      })
-
-      const extRow = container.querySelector('[data-wing-subagent-id="s_ext_1"]')
-      expect(extRow).not.toBeNull()
-      expect(extRow?.querySelector('button')).toBeNull()
-      const realBtn = container
-        .querySelector('[data-wing-subagent-id="s_real_sub"]')
-        ?.querySelector('button') as HTMLButtonElement | null
-      expect(realBtn).not.toBeNull()
-      act(() => {
-        realBtn?.click()
-      })
-      expect(openSubSpy).toHaveBeenCalledWith('s_real_sub', 'unknown')
+    // DSH owns the rows now. No duplicate activity or custom section is registered.
+    const registrations: string[] = []
+    const ctrl = createRightWingController({
+      slots: { register(opts) {
+        registrations.push(opts.id ?? opts.key ?? '')
+        return () => {}
+      } },
     })
+    expect(registrations.some(id => /subagent|teamTasks|shared-tasks|background-jobs/.test(id))).toBe(false)
+    ctrl.dispose()
   })
 
   it('UX4-P2-14: keeps Right-Wing and Artifact Canvas version numbering identical after turn-version restore (0:0 recovery event)', async () => {
@@ -1692,7 +1664,7 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
       store: memoryStore,
       refresh: vi.fn(async () => {}),
       setSessionMode: vi.fn(async () => {}),
-      listSessionItems: vi.fn(async () => ({ items: [] })),
+      listSessionItems: vi.fn(async () => []),
       getSessionOpeningMemory: vi.fn(async () => {
         fetchCount += 1
         return {
@@ -1700,6 +1672,7 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
           agentId: 'liora',
           status: fetchCount === 1 ? ('preview' as const) : ('committed' as const),
           mode: 'readonly' as const,
+          sharePublicFacts: true,
           coreMarkdown: fetchCount === 1 ? '- 预览态' : `- 已冻结第${String(fetchCount)}版`,
           coreLineCount: 1,
           sharedFacts: [],
@@ -1713,7 +1686,7 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
     const ctx: RightWingContextLike & ApsisServiceLookupLike = {
       slots: {
         register(opts, comp) {
-          if (opts.name === 'sidebar.right.pane.tab' && opts.key === APSIS_CONTEXT_TAB_ID) {
+          if (opts.name === 'conversation.session.panel.section' && opts.id === 'apsis-memory') {
             slotComp = comp as unknown as (props: Record<string, unknown>) => unknown
           }
           return () => {}
@@ -1770,9 +1743,6 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
           await flushMicrotasks()
         })
         expect(fetchCount).toBe(3)
-        act(() => {
-          container.querySelector('[data-wing-section="memory"]')?.querySelector('button')?.click()
-        })
         expect(container.textContent).toContain('开场带入')
       })
     } finally {
@@ -2028,13 +1998,12 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
       },
       { storage },
     )
-    expect(() => ctrl.dispose()).not.toThrow()
     expect(backing['dsh.sidebar-right.v1.s_valid']).toBeUndefined()
+    expect(() => ctrl.dispose()).not.toThrow()
     expect(unregisterSpy).toHaveBeenCalled()
 
-    // 2. UX4-R2-P2-10: unpersisted session retires initial auto-open permanently after seeing Terminal -> Guide -> remount at 1700px
-    let viewportWidth = 1360
-    const mountedStore = createMutableStore<string | null>('s_remount')
+    // 2. UX4-R2-P2-10: Terminal -> Guide -> remount never replaces the user's selected tab.
+    const mountedStore = createMutableStore<string | undefined>('s_remount')
     const openTabsStore = createMutableStore<
       readonly { readonly sessionId: string; readonly tabId: string; readonly kind: string }[]
     >([])
@@ -2052,7 +2021,7 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
     }
     const ctrl2 = createRightWingController(
       { slots: { register: () => () => {} }, sidebarRight: sr },
-      { storage: null, getViewportWidth: () => viewportWidth },
+      { storage: null },
     )
     try {
       // User opens terminal, then opens Guide, then closes terminal
@@ -2062,9 +2031,8 @@ describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
         { sessionId: 's_remount', tabId: 'g1', kind: 'guide' },
       ])
       openTabsStore.set([{ sessionId: 's_remount', tabId: 'g1', kind: 'guide' }])
-      // Switch away, widen viewport to 1700, remount `s_remount` -> Guide MUST NOT be replaced!
+      // Switch away, remount `s_remount` -> Guide MUST NOT be replaced!
       mountedStore.set('s_other')
-      viewportWidth = 1700
       openTabSpy.mockClear()
       mountedStore.set('s_remount')
       expect(openTabSpy).not.toHaveBeenCalled()
@@ -2574,9 +2542,8 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
     await withDom(async ({ container, root }) => {
       await act(async () => {
         root.render(
-          createElement(ApsisConversationWing, {
-            data: EMPTY_WING_CONVERSATION_DATA,
-            sessionId: 's_err',
+          createElement(SessionMemory, {
+            data: EMPTY_WING_CONVERSATION_DATA.memory,
             openingError: 'Network error',
             onRetryOpeningMemory: retryOpening,
             t: tZh,
@@ -2905,16 +2872,12 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
     }
 
     await withDom(async ({ container, root }) => {
-      // R2-10: Opening loading displays even when media section exists without memory section,
+      // R2-10: Opening loading displays even before any memory rows have arrived,
       // AND simultaneous memoryError + openingError both surface in zero-section state!
       await act(async () => {
         root.render(
-          createElement(ApsisConversationWing, {
-            data: {
-              ...EMPTY_WING_CONVERSATION_DATA,
-              media: [{ id: 'm1', name: 'pic.png', mediaKind: 'image' }],
-            },
-            sessionId: 's_r210',
+          createElement(SessionMemory, {
+            data: EMPTY_WING_CONVERSATION_DATA.memory,
             openingLoading: true,
             t: tZh,
           }),
@@ -2924,9 +2887,8 @@ describe('UX-4 Round 2 Codex Review Regressions (P1-02..P3-04)', () => {
 
       await act(async () => {
         root.render(
-          createElement(ApsisConversationWing, {
-            data: EMPTY_WING_CONVERSATION_DATA,
-            sessionId: 's_r210b',
+          createElement(SessionMemory, {
+            data: EMPTY_WING_CONVERSATION_DATA.memory,
             memoryError: 'Saved failed',
             openingError: 'Opening failed',
             t: tZh,

@@ -601,9 +601,13 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     expect(heroOverlayMenu['max-height']).toContain('--apsis-composer-below-h')
     expect(heroOverlayMenu['max-height']).toContain('--apsis-composer-overlay-hero-max-h')
     expect(getDeclMap('[data-apsis-root-shell] [data-composer-overlay] [data-menu-material]')).toMatchObject({
-      '--dsw-menu-surface-fill': 'var(--apsis-lounge-overlay-fill)',
-      '--dsw-specific-menu': 'var(--apsis-lounge-overlay-fill)',
-      '--dsw-menu-backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      isolation: 'auto',
+      background: 'var(--apsis-atlas-popover-fill-solid)',
+      '-webkit-backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      '--dsw-menu-surface-fill': 'transparent',
+      '--dsw-specific-menu': 'var(--apsis-atlas-popover-fill-solid)',
+      '--dsw-menu-backdrop-filter': 'none',
     })
     // U24: Inline composer menu degrades to solid surface when backdrop-filter is unsupported
     const inlineMenuFallbackRule = rules.find(
@@ -615,7 +619,8 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     expect(
       Object.fromEntries(parseDeclarations(inlineMenuFallbackRule!.body).map(d => [d.property, d.value])),
     ).toMatchObject({
-      '--dsw-menu-surface-fill': 'var(--apsis-surface-2)',
+      background: 'var(--apsis-surface-2)',
+      '--dsw-menu-surface-fill': 'transparent',
       '--dsw-specific-menu': 'var(--apsis-surface-2)',
     })
 

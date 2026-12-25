@@ -1,3 +1,4 @@
+import { createElement, type ReactElement } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
   ShortcutBinding,
@@ -661,6 +662,25 @@ export function registerRootTransitionBridge(ctx: Context): void {
  * (`ctx.shortcuts`), and the transient `'root'` transition bridge (`ctx.modules` + `ctx.slots`)
  * so `@apsis-ai/core-infra` never blocks when optional UI plugins are disabled.
  */
+function UiModeCommandIcon({ size = 14 }: { readonly size?: number }): ReactElement {
+  return createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.45,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+    createElement('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+    createElement('path', { d: 'M6.5 2.5v11' }),
+  )
+}
+
 export function registerUiModeClientEntries(options: RegisterUiModeClientEntriesOptions): void {
   const { ctx, t, bridge } = options
 
@@ -675,6 +695,7 @@ export function registerUiModeClientEntries(options: RegisterUiModeClientEntries
       label: () => (bridge.getCurrentMode() === 'apsis' ? t('uiMode.switchToNative') : t('uiMode.switchToApsis')),
       description: () =>
         bridge.getCurrentMode() === 'apsis' ? t('uiMode.switchToNativeDesc') : t('uiMode.switchToApsisDesc'),
+      icon: UiModeCommandIcon,
       available: () => true,
       ui: {
         kind: 'action',

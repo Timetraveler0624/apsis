@@ -115,6 +115,7 @@ import { registerBatch2PrismSlots, type PrismModelDirectoryLike } from './prism/
 import { createArtifactsController, type ArtifactsControllerHandle } from './artifacts/index.js'
 import { FeedbackProvider } from './feedback/FeedbackProvider.js'
 import { createFeedbackBridge } from './feedback/entries.js'
+import { installApsisLegacyCommandMenuFilter } from './chat/register-btw-trigger.js'
 import {
   AppearanceProvider,
   ApsisSettingsPage,
@@ -1982,6 +1983,7 @@ export function apply(ctx: ClientContextLike): void {
     }
 
     const feedbackBridge = createFeedbackBridge(ctx, getMainSessionId, defaultTranslate)
+    const disposeLegacyCommandMenuFilter = installApsisLegacyCommandMenuFilter(ctx)
     const onboardingController = createApsisOnboardingController({
       modelsAdapter: settingsAdapter.models,
       getActiveSessionId: getMainSessionId,
@@ -2823,6 +2825,7 @@ export function apply(ctx: ClientContextLike): void {
       liveMemoryPageAdapter.dispose()
       memoryDeepLink.clear()
       feedbackBridge.dispose()
+      disposeLegacyCommandMenuFilter()
       settingsAdapter.dispose()
       settingsDeepLink.clear()
       automationDeepLink.clear()

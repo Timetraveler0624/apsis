@@ -1,4 +1,4 @@
-import { createContext } from 'react'
+import { createContext, createElement, type ReactElement } from 'react'
 import {
   cleanDraft, redactFeedback, type AssistantDraft, type FeedbackDiagnostics,
   type FeedbackDraft, type FeedbackReport,
@@ -73,6 +73,25 @@ export function parseFeedbackCommand(line: string): string | undefined {
   return match ? (match[1] ?? '').trim() : undefined
 }
 
+export function ApsisFeedbackCommandIcon({ size = 14 }: { readonly size?: number }): ReactElement {
+  return createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.45,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+    createElement('path', { d: 'M14 2 7 9' }),
+    createElement('path', { d: 'M14 2 9.5 14 7 9 2 6.5 14 2Z' }),
+  )
+}
+
 export function registerFeedbackTrigger(ctx: BtwInputTriggerContextLike, open: OpenFeedback, t: ShellTranslate): () => void {
   let active = true
   const excluded = (session: InputTriggerSessionProjectionLike & { origin?: string }) =>
@@ -87,13 +106,19 @@ export function registerFeedbackTrigger(ctx: BtwInputTriggerContextLike, open: O
   })
   const matches = (token: string) => token.trim().toLowerCase() === '/feedback'
   const unregister = registerShellInputSource(ctx, {
-    trigger: '/', name: 'apsis-feedback', order: -4, showGroupTitle: false,
+    trigger: '/', name: 'apsis-feedback', order: 1, showGroupTitle: false,
     async candidates(session, req) {
       if (req.position !== 'leading' || excluded(session)) return []
       const label = t('feedback.group')
       const query = req.query.trim().toLowerCase()
       if (!'feedback'.includes(query) && !label.toLowerCase().includes(query)) return []
-      return [{ name: 'feedback', label, description: t('feedback.command'), hint: t('feedback.hint') }]
+      return [{
+        name: 'feedback',
+        label,
+        description: t('feedback.command'),
+        hint: t('feedback.hint'),
+        icon: ApsisFeedbackCommandIcon,
+      }]
     },
     onPick({ candidate, session }) {
       if (candidate.name !== 'feedback' || excluded(session)) return

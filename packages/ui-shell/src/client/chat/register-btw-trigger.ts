@@ -1,3 +1,4 @@
+import { createElement, type ComponentType, type ReactElement } from 'react'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
   captureBtwHostFocusToken,
@@ -22,11 +23,36 @@ export interface InputTriggerSessionProjectionLike {
   readonly running?: boolean
 }
 
+export interface InputTriggerIconPropsLike {
+  readonly size?: number
+}
+
 export interface InputTriggerCandidateLike {
   readonly name: string
   readonly label?: string
   readonly description?: string
   readonly hint?: string
+  readonly icon?: string | ComponentType<InputTriggerIconPropsLike>
+  readonly section?: string
+}
+
+export function ApsisBtwCommandIcon({ size = 14 }: InputTriggerIconPropsLike): ReactElement {
+  return createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.45,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': true,
+    },
+    createElement('path', { d: 'M4 3v5a3 3 0 0 0 3 3h6' }),
+    createElement('path', { d: 'M10.5 8.5 13 11l-2.5 2.5' }),
+  )
 }
 
 export interface InputTriggerCandidateRequestLike {
@@ -414,7 +440,7 @@ export function createBtwInputTriggerSource(
   return {
     trigger: '/',
     name: 'apsis-btw',
-    order: -5,
+    order: 0.5,
     showGroupTitle: false,
 
     async candidates(session, req) {
@@ -431,6 +457,7 @@ export function createBtwInputTriggerSource(
           label,
           description: t('btw.command.desc'),
           hint: t('btw.command.hint'),
+          icon: ApsisBtwCommandIcon,
         },
       ]
     },
@@ -564,4 +591,125 @@ export function registerShellInputSource(
   }
 
   return bindOn(ctx)
+}
+
+/**
+ * Legacy Phase 2/3 CLI slash commands whose functionality is fully covered by Apsis's
+ * graphical shell (Partners & Memory page, Home/Header mode & memory controls, Lounge).
+ * Hidden from the `/` dropdown menu while Apsis UI is active so the menu stays crisp and
+ * concise, while direct typed execution (e.g. `/memory dream`, `/mode task`) and Native
+ * DSH UI mode remain 100% intact.
+ */
+export const APSIS_HIDDEN_LEGACY_CLI_COMMANDS: ReadonlySet<string> = new Set([
+  'agent',
+  'group',
+  'memory',
+  'mode',
+])
+
+interface CommandUiMenuLike {
+  candidates?(
+    session: InputTriggerSessionProjectionLike,
+    req: InputTriggerCandidateRequestLike,
+  ): Promise<readonly InputTriggerCandidateLike[]> | readonly InputTriggerCandidateLike[]
+}
+
+export function filterHiddenLegacyCliCandidates(
+  items: readonly InputTriggerCandidateLike[],
+  hidden: ReadonlySet<string> = APSIS_HIDDEN_LEGACY_CLI_COMMANDS,
+): readonly InputTriggerCandidateLike[] {
+  let pendingSection: string | undefined
+  const out: InputTriggerCandidateLike[] = []
+  for (const item of items) {
+    if (item.section !== undefined) {
+      pendingSection = item.section
+    }
+    if (hidden.has(item.name)) continue
+    if (item.section === undefined && pendingSection !== undefined) {
+      out.push({ ...item, section: pendingSection })
+      pendingSection = undefined
+    } else {
+      out.push(item)
+      if (item.section !== undefined) pendingSection = undefined
+    }
+  }
+  return out
+}
+
+/**
+ * Temporarily hides legacy CLI slash commands (`agent`, `group`, `memory`, `mode`) from
+ * `ctx.commandUi.candidates` while `@apsis-ai/ui-shell` is active, without touching
+ * `commandUi.directory` or Enter/Space command dispatch. Restores the exact original
+ * property descriptor on teardown / hot-switch back to Native DSH UI.
+ */
+export function installApsisLegacyCommandMenuFilter(
+  ctx: BtwInputTriggerContextLike,
+): () => void {
+  const patchOn = (targetCtx: BtwInputTriggerContextLike): (() => void) => {
+    try {
+      const commandUi =
+        (targetCtx.get?.('commandUi') as CommandUiMenuLike | undefined) ??
+        ((targetCtx as { readonly commandUi?: CommandUiMenuLike }).commandUi)
+      if (!commandUi || typeof commandUi.candidates !== 'function') return () => {}
+      const hadOwn = Object.prototype.hasOwnProperty.call(commandUi, 'candidates')
+      const originalDescriptor = hadOwn
+        ? Object.getOwnPropertyDescriptor(commandUi, 'candidates')
+        : undefined
+      const original = commandUi.candidates
+      const wrapped: NonNullable<CommandUiMenuLike['candidates']> = async function (
+        this: CommandUiMenuLike,
+        session,
+        req,
+      ) {
+        const result = await original.call(this, session, req)
+        if (!Array.isArray(result) || result.length === 0) return result
+        return filterHiddenLegacyCliCandidates(result)
+      }
+      commandUi.candidates = wrapped
+      let restored = false
+      return () => {
+        if (restored) return
+        restored = true
+        if (commandUi.candidates !== wrapped) return
+        if (hadOwn && originalDescriptor) {
+          Object.defineProperty(commandUi, 'candidates', originalDescriptor)
+        } else {
+          delete commandUi.candidates
+        }
+      }
+    } catch {
+      return () => {}
+    }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    let activeCleanup: (() => void) | null = null
+    const scope = ctx.inject(['commandUi'], child => {
+      if (typeof child.effect === 'function') {
+        child.effect(() => {
+          activeCleanup = patchOn(child)
+          return () => {
+            activeCleanup?.()
+            activeCleanup = null
+          }
+        }, 'apsis-ui-shell: legacy cli command menu filter')
+      } else {
+        activeCleanup = patchOn(child)
+      }
+    })
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      activeCleanup?.()
+      activeCleanup = null
+      if (typeof scope === 'function') {
+        scope()
+      } else if (scope && typeof scope.dispose === 'function') {
+        scope.dispose()
+      }
+    }
+  }
+
+  return patchOn(ctx)
 }

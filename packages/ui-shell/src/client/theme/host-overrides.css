@@ -1232,15 +1232,28 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-composer-overlay] [data-menu-material] {
-  --dsw-menu-surface-fill: var(--apsis-lounge-overlay-fill);
-  --dsw-specific-menu: var(--apsis-lounge-overlay-fill);
-  --dsw-menu-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  isolation: auto;
+  background: var(--apsis-atlas-popover-fill-solid);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  --dsw-menu-surface-fill: transparent;
+  --dsw-specific-menu: var(--apsis-atlas-popover-fill-solid);
+  --dsw-menu-backdrop-filter: none;
   box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+}
+
+[data-apsis-root-shell] [data-composer-overlay] [data-trigger-menu] [role='option'] {
+  --dsw-alias-label-tertiary: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-composer-overlay] [data-trigger-menu] [role='option'][aria-selected='true'] {
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
 }
 
 @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
   [data-apsis-root-shell] [data-composer-overlay] [data-menu-material] {
-    --dsw-menu-surface-fill: var(--apsis-surface-2);
+    background: var(--apsis-surface-2);
+    --dsw-menu-surface-fill: transparent;
     --dsw-specific-menu: var(--apsis-surface-2);
   }
 }

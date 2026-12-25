@@ -708,8 +708,9 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
       args: innerArgs,
     })
 
-    // `runProfile` already parsed overlay patches synchronously into `profileContext.overlays`.
-    removeOverlayStagingDir()
+    // Keep the staged overlay files alive for the whole Host lifetime: DSH >= 0.2.2-rc.3 exposes
+    // `profileContext.overlayPaths` and re-reads them from disk on every `readProfilePatches()`
+    // (HMR reconcile, ui-mode switch, Plugin Manager writes). `cleanupBootResources()` removes them.
 
     bootedCtx = booted.ctx
 

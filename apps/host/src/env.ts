@@ -115,14 +115,14 @@ export function resolveDefaultPreferredPort(mode: ApsisHostMode): number {
 
 /**
  * Resolve DeepSeek account's `desktopPlatform` identity value for the given shell/OS pair.
- * Matches `@deepseek-ai/dsh-deepseek-account` schema (`'darwin' | 'win32' | null`, rejecting `'linux'`).
+ * Matches `@deepseek-ai/dsh-deepseek-account` schema (`'darwin' | 'win32' | 'linux' | null`, DSH >= 0.3.0).
  */
 export function resolveDeepSeekDesktopPlatform(
   desktopShell: boolean,
   platform: NodeJS.Platform = process.platform,
-): 'darwin' | 'win32' | null {
+): 'darwin' | 'win32' | 'linux' | null {
   if (!desktopShell) return null
-  return platform === 'darwin' || platform === 'win32' ? platform : null
+  return platform === 'darwin' || platform === 'win32' || platform === 'linux' ? platform : null
 }
 
 export interface IsolatedEnvOptions {

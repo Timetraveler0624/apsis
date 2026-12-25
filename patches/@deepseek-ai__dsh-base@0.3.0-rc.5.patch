@@ -2,7 +2,7 @@ diff --git a/cordis.patch.yml b/cordis.patch.yml
 index 0000000..0000000 100644
 --- a/cordis.patch.yml
 +++ b/cordis.patch.yml
-@@ -133,7 +133,7 @@
+@@ -137,7 +137,7 @@
      # adapters exist is composition; which providers run is the user's settings
      # document.
      - id: llm-pi-ai

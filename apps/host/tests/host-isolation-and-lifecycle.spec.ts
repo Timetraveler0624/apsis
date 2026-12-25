@@ -187,7 +187,8 @@ describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', ()
       // DeepSeek desktopPlatform resolution matches DSH schema across OS platforms
       expect(resolveDeepSeekDesktopPlatform(true, 'win32')).toBe('win32')
       expect(resolveDeepSeekDesktopPlatform(true, 'darwin')).toBe('darwin')
-      expect(resolveDeepSeekDesktopPlatform(true, 'linux')).toBeNull()
+      expect(resolveDeepSeekDesktopPlatform(true, 'linux')).toBe('linux')
+      expect(resolveDeepSeekDesktopPlatform(true, 'freebsd')).toBeNull()
       expect(resolveDeepSeekDesktopPlatform(false, 'win32')).toBeNull()
       expect(resolveDeepSeekDesktopPlatform(false, 'darwin')).toBeNull()
     } finally {

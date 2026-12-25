@@ -12,6 +12,9 @@ peerDependencyRules:
   allowedVersions:
     typescript: '>=5 <7'
     '@deepseek-ai/*': '*'
+    # dsh-testkit@0.4.4 (latest, devDependency only) still declares `<0.2.0` DSH peers.
+    # Prerelease versions only satisfy ranges sharing their [major, minor, patch] tuple.
+    'dsh-testkit>@deepseek-ai/dsh-tools': '>=0.3.0-rc.0'
     '@opentelemetry/api': '*'
 
 allowBuilds:
@@ -29,101 +32,117 @@ allowBuilds:
 
 overrides:
   '@earendil-works/pi-ai': '^1.10.0'
-  '@deepseek-ai/cordis': '4.1.0'
-  '@deepseek-ai/cosmokit': '1.9.0'
-  '@deepseek-ai/schemastery': '3.19.0'
-  '@deepseek-ai/cordis-plugin-group': '1.1.0'
-  '@deepseek-ai/cordis-plugin-hmr': '1.1.0'
-  '@deepseek-ai/cordis-plugin-include': '1.1.0'
-  '@deepseek-ai/cordis-plugin-loader': '1.1.0'
-  '@deepseek-ai/cordis-plugin-logger-console': '1.1.0'
-  '@deepseek-ai/cordis-plugin-timer': '1.2.0'
+  '@deepseek-ai/cordis': '4.2.1'
+  '@deepseek-ai/cosmokit': '1.10.1'
+  '@deepseek-ai/schemastery': '3.20.1'
+  '@deepseek-ai/cordis-plugin-group': '1.2.1'
+  '@deepseek-ai/cordis-plugin-hmr': '1.2.1'
+  '@deepseek-ai/cordis-plugin-include': '1.2.1'
+  '@deepseek-ai/cordis-plugin-loader': '1.2.1'
+  '@deepseek-ai/cordis-plugin-logger-console': '1.2.1'
+  '@deepseek-ai/cordis-plugin-timer': '1.3.1'
+  # Keep every installed undici major on a security release aligned with DSH 0.3.0-rc.5
+  # (8.12.4 / 6.29.1 match upstream). 7.x floats to 7.30.5 because dshmarket@1.88.11
+  # requires `undici@^7.30.4`, above the upstream 7.30.2 pin.
+  'undici@^6': '6.29.1'
+  'undici@^7': '7.30.5'
+  'undici@^8': '8.12.4'
 
 patchedDependencies:
-  '@deepseek-ai/dsh-base@0.2.2-rc.3': patches/@deepseek-ai__dsh-base@0.2.2-rc.3.patch
+  '@deepseek-ai/dsh-base@0.3.0-rc.5': patches/@deepseek-ai__dsh-base@0.3.0-rc.5.patch
   metal-fx@2.0.10: patches/metal-fx@2.0.10.patch
   node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
 
 catalog:
-  # DeepSeek Harness vendor microkernel (exact pins aligned with v0.2.2-rc.3)
-  '@deepseek-ai/cordis': 4.1.0
-  '@deepseek-ai/cosmokit': 1.9.0
-  '@deepseek-ai/schemastery': 3.19.0
-  '@deepseek-ai/cordis-plugin-group': 1.1.0
-  '@deepseek-ai/cordis-plugin-hmr': 1.1.0
-  '@deepseek-ai/cordis-plugin-include': 1.1.0
-  '@deepseek-ai/cordis-plugin-loader': 1.1.0
-  '@deepseek-ai/cordis-plugin-logger-console': 1.1.0
-  '@deepseek-ai/cordis-plugin-timer': 1.2.0
+  # DeepSeek Harness vendor microkernel (exact pins aligned with dsh-v0.3.0-rc.5)
+  '@deepseek-ai/cordis': 4.2.1
+  '@deepseek-ai/cosmokit': 1.10.1
+  '@deepseek-ai/schemastery': 3.20.1
+  '@deepseek-ai/cordis-plugin-group': 1.2.1
+  '@deepseek-ai/cordis-plugin-hmr': 1.2.1
+  '@deepseek-ai/cordis-plugin-include': 1.2.1
+  '@deepseek-ai/cordis-plugin-loader': 1.2.1
+  '@deepseek-ai/cordis-plugin-logger-console': 1.2.1
+  '@deepseek-ai/cordis-plugin-timer': 1.3.1
 
-  # DeepSeek Harness v0.2.2-rc.3 public packages
-  '@deepseek-ai/dsh': 0.2.2-rc.3
-  '@deepseek-ai/dsh-app-boot': 0.2.2-rc.3
-  '@deepseek-ai/dsh-base': 0.2.2-rc.3
-  '@deepseek-ai/dsh-web-app': 0.2.2-rc.3
-  '@deepseek-ai/dsh-web-frontend': 0.2.2-rc.3
-  '@deepseek-ai/dsh-agent': 0.2.2-rc.3
-  '@deepseek-ai/dsh-agent-default-model': 0.2.2-rc.3
-  '@deepseek-ai/dsh-agent-preset': 0.2.2-rc.3
-  '@deepseek-ai/dsh-agent-preset-registry': 0.2.2-rc.3
-  '@deepseek-ai/dsh-api-remotes': 0.2.2-rc.3
-  '@deepseek-ai/dsh-api-session-controller': 0.2.2-rc.3
-  '@deepseek-ai/dsh-attachment': 0.2.2-rc.3
-  '@deepseek-ai/dsh-authorization': 0.2.2-rc.3
-  '@deepseek-ai/dsh-brand': 0.2.2-rc.3
-  '@deepseek-ai/dsh-commands': 0.2.2-rc.3
-  '@deepseek-ai/dsh-compaction': 0.2.2-rc.3
-  '@deepseek-ai/dsh-compaction-basic': 0.2.2-rc.3
-  '@deepseek-ai/dsh-compaction-tool-result-pruner': 0.2.2-rc.3
-  '@deepseek-ai/dsh-credentials': 0.2.2-rc.3
-  '@deepseek-ai/dsh-fs': 0.2.2-rc.3
-  '@deepseek-ai/dsh-home-paths': 0.2.2-rc.3
-  '@deepseek-ai/dsh-host-webserver': 0.2.2-rc.3
-  '@deepseek-ai/dsh-host-authentication-token': 0.2.2-rc.3
-  '@deepseek-ai/dsh-launch-environment': 0.2.2-rc.3
-  '@deepseek-ai/dsh-llm': 0.2.2-rc.3
-  '@deepseek-ai/dsh-lsp': 0.2.2-rc.3
-  '@deepseek-ai/dsh-lsp-stdio': 0.2.2-rc.3
-  '@deepseek-ai/dsh-plan-mode': 0.2.2-rc.3
-  '@deepseek-ai/dsh-scope': 0.2.2-rc.3
-  '@deepseek-ai/dsh-session': 0.2.2-rc.3
-  '@deepseek-ai/dsh-session-projection': 0.2.2-rc.3
-  '@deepseek-ai/dsh-session-query': 0.2.2-rc.3
-  '@deepseek-ai/dsh-session-title': 0.2.2-rc.3
-  '@deepseek-ai/dsh-session-title-llm': 0.2.2-rc.3
-  '@deepseek-ai/dsh-settings': 0.2.2-rc.3
-  '@deepseek-ai/dsh-skill': 0.2.2-rc.3
-  '@deepseek-ai/dsh-skill-filesystem': 0.2.2-rc.3
-  '@deepseek-ai/dsh-subagent': 0.2.2-rc.3
-  '@deepseek-ai/dsh-subagent-acp': 0.2.2-rc.3
-  '@deepseek-ai/dsh-subprocess': 0.2.2-rc.3
-  '@deepseek-ai/dsh-system-prompt': 0.2.2-rc.3
-  '@deepseek-ai/dsh-timeout': 0.2.2-rc.3
-  '@deepseek-ai/dsh-token-meter': 0.2.2-rc.3
-  '@deepseek-ai/dsh-tool-cordis': 0.2.2-rc.3
-  '@deepseek-ai/dsh-tool-lsp': 0.2.2-rc.3
-  '@deepseek-ai/dsh-tools': 0.2.2-rc.3
-  '@deepseek-ai/dsh-util-values': 0.2.2-rc.3
-  '@deepseek-ai/dsh-web': 0.2.2-rc.3
-  '@deepseek-ai/dsh-working-directory': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-connection': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-locale': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-modules': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-shortcuts': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-store': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-ui-commands': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-ui-renderer': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-ui-settings': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-ui-slots': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-ui-theme': 0.2.2-rc.3
-  '@deepseek-ai/dsh-client-web': 0.2.2-rc.3
-  '@deepseek-ai/node-addon-system': 0.2.2-rc.3
+  # DeepSeek Harness v0.3.0-rc.5 public packages
+  '@deepseek-ai/dsh': 0.3.0-rc.5
+  '@deepseek-ai/dsh-app-boot': 0.3.0-rc.5
+  '@deepseek-ai/dsh-base': 0.3.0-rc.5
+  '@deepseek-ai/dsh-web-app': 0.3.0-rc.5
+  '@deepseek-ai/dsh-agent-loop-testkit': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session-store': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session-data': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session-data-persisted': 0.3.0-rc.5
+  '@deepseek-ai/dsh-tool-document': 0.3.0-rc.5
+  '@deepseek-ai/dsh-tool-registry-native': 0.3.0-rc.5
+  '@deepseek-ai/dsh-working-directory-context': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-config': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-ui-primitives': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-ui-dockkit': 0.3.0-rc.5
+  '@deepseek-ai/dsh-web-frontend': 0.3.0-rc.5
+  '@deepseek-ai/dsh-agent': 0.3.0-rc.5
+  '@deepseek-ai/dsh-agent-default-model': 0.3.0-rc.5
+  '@deepseek-ai/dsh-agent-preset': 0.3.0-rc.5
+  '@deepseek-ai/dsh-agent-preset-registry': 0.3.0-rc.5
+  '@deepseek-ai/dsh-api-remotes': 0.3.0-rc.5
+  '@deepseek-ai/dsh-api-session-controller': 0.3.0-rc.5
+  '@deepseek-ai/dsh-attachment': 0.3.0-rc.5
+  '@deepseek-ai/dsh-authorization': 0.3.0-rc.5
+  '@deepseek-ai/dsh-brand': 0.3.0-rc.5
+  '@deepseek-ai/dsh-commands': 0.3.0-rc.5
+  '@deepseek-ai/dsh-compaction': 0.3.0-rc.5
+  '@deepseek-ai/dsh-compaction-basic': 0.3.0-rc.5
+  '@deepseek-ai/dsh-compaction-tool-result-pruner': 0.3.0-rc.5
+  '@deepseek-ai/dsh-credentials': 0.3.0-rc.5
+  '@deepseek-ai/dsh-fs': 0.3.0-rc.5
+  '@deepseek-ai/dsh-home-paths': 0.3.0-rc.5
+  '@deepseek-ai/dsh-host-webserver': 0.3.0-rc.5
+  '@deepseek-ai/dsh-host-authentication-token': 0.3.0-rc.5
+  '@deepseek-ai/dsh-launch-environment': 0.3.0-rc.5
+  '@deepseek-ai/dsh-llm': 0.3.0-rc.5
+  '@deepseek-ai/dsh-lsp': 0.3.0-rc.5
+  '@deepseek-ai/dsh-lsp-stdio': 0.3.0-rc.5
+  '@deepseek-ai/dsh-plan-mode': 0.3.0-rc.5
+  '@deepseek-ai/dsh-scope': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session-projection': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session-query': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session-title': 0.3.0-rc.5
+  '@deepseek-ai/dsh-session-title-llm': 0.3.0-rc.5
+  '@deepseek-ai/dsh-settings': 0.3.0-rc.5
+  '@deepseek-ai/dsh-skill': 0.3.0-rc.5
+  '@deepseek-ai/dsh-skill-filesystem': 0.3.0-rc.5
+  '@deepseek-ai/dsh-subagent': 0.3.0-rc.5
+  '@deepseek-ai/dsh-subagent-acp': 0.3.0-rc.5
+  '@deepseek-ai/dsh-subprocess': 0.3.0-rc.5
+  '@deepseek-ai/dsh-system-prompt': 0.3.0-rc.5
+  '@deepseek-ai/dsh-timeout': 0.3.0-rc.5
+  '@deepseek-ai/dsh-token-meter': 0.3.0-rc.5
+  '@deepseek-ai/dsh-tool-cordis': 0.3.0-rc.5
+  '@deepseek-ai/dsh-tool-lsp': 0.3.0-rc.5
+  '@deepseek-ai/dsh-tools': 0.3.0-rc.5
+  '@deepseek-ai/dsh-util-values': 0.3.0-rc.5
+  '@deepseek-ai/dsh-web': 0.3.0-rc.5
+  '@deepseek-ai/dsh-working-directory': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-connection': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-locale': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-modules': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-shortcuts': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-store': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-ui-commands': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-ui-renderer': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-ui-settings': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-ui-slots': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-ui-theme': 0.3.0-rc.5
+  '@deepseek-ai/dsh-client-web': 0.3.0-rc.5
+  '@deepseek-ai/node-addon-system': 0.1.2
 
   # Multi-provider LLM engine consumed by @apsis-ai/llm-pi (MIT, zero runtime patches)
   '@earendil-works/pi-ai': ^1.10.0
 
   # vetted MIT community plugins & test utilities
-  dshmarket: 1.73.20
+  dshmarket: 1.88.11
   dsh-testkit: 0.4.4
 
   # Offline UI fonts (SIL OFL 1.1)
@@ -147,13 +166,13 @@ catalog:
   sucrase: 3.35.1
 
   # Shared runtime & toolchain
-  electron: 44.7.0
+  electron: 44.11.5
   lightningcss: 1.33.0
   playwright-core: 1.63.0
-  react: ~18.3.1
-  react-dom: ~18.3.1
-  '@types/react': ~18.3.1
-  '@types/react-dom': ~18.3.0
+  react: ^19.3.1
+  react-dom: ^19.3.1
+  '@types/react': ~19.3.2
+  '@types/react-dom': ~19.3.0
   '@types/node': ^24.19.2
   vite: 8.3.8
   js-yaml: 4.3.2

@@ -49,8 +49,11 @@
     "@deepseek-ai/dsh-lsp-stdio": "catalog:",
     "@deepseek-ai/dsh-subagent-acp": "catalog:",
     "@deepseek-ai/dsh-tool-cordis": "catalog:",
+    "@deepseek-ai/dsh-tool-document": "catalog:",
     "@deepseek-ai/dsh-tool-lsp": "catalog:",
+    "@deepseek-ai/dsh-tool-registry-native": "catalog:",
     "@deepseek-ai/dsh-web-app": "catalog:",
+    "@deepseek-ai/dsh-working-directory-context": "catalog:",
     "dshmarket": "catalog:"
   },
   "devDependencies": {

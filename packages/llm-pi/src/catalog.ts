@@ -136,6 +136,19 @@ const CACHE_CONTROL_FORMAT_GATE: Record<PiAiCacheControlFormat, true> = {
 
 export const CACHE_CONTROL_FORMATS = Object.keys(CACHE_CONTROL_FORMAT_GATE) as readonly PiAiCacheControlFormat[]
 
+/** The conditions under which pi-ai sends `prompt_cache_key`. */
+export type PiAiPromptCacheKeyMode = NonNullable<OpenAICompletionsCompat['promptCacheKeyMode']>
+
+/** Drift gate over {@link PiAiPromptCacheKeyMode}; a new upstream mode fails compilation until named. */
+const PROMPT_CACHE_KEY_MODE_GATE: Record<PiAiPromptCacheKeyMode, true> = {
+  auto: true,
+  enabled: true,
+  disabled: true,
+}
+
+/** The `prompt_cache_key` modes a profile may name. */
+export const PROMPT_CACHE_KEY_MODES = Object.keys(PROMPT_CACHE_KEY_MODE_GATE) as readonly PiAiPromptCacheKeyMode[]
+
 /** The request-state placeholders a `chat_template_kwargs` value may name. */
 export type PiAiChatTemplateVar = Extract<ChatTemplateKwargValue, { $var: string }>['$var']
 
@@ -408,7 +421,7 @@ const COMPLETIONS_COMPAT_GATE = {
   supportsMidConvoSystemMessages: 'withhold',
   supportsMidConvoToolAdditions: 'withhold',
   sessionAffinityFormat: 'withhold',
-  promptCacheKeyMode: 'withhold',
+  promptCacheKeyMode: 'offer',
 } as const satisfies Record<keyof OpenAICompletionsCompat, CompatDisposition>
 
 /** Drift gate over every `OpenAIResponsesCompat` field (`@earendil-works/pi-ai@^1.10.0`). */
@@ -418,7 +431,7 @@ const RESPONSES_COMPAT_GATE = {
   supportsStrictMode: 'offer',
   supportsLongCacheRetention: 'offer',
   sessionAffinityFormat: 'withhold',
-  promptCacheKeyMode: 'withhold',
+  promptCacheKeyMode: 'offer',
   supportsOpenAIGrammarTools: 'withhold',
   supportsAdditionalTools: 'withhold',
   supportsToolSearch: 'withhold',
@@ -436,12 +449,12 @@ const ANTHROPIC_COMPAT_GATE = {
   forceAdaptiveThinking: 'offer',
   allowEmptySignature: 'offer',
   supportsStrictTools: 'offer',
+  supportsMessageThreads: 'offer',
+  supportsMidConvoSystemMessages: 'offer',
+  supportsMidConvoToolChanges: 'offer',
   sendSessionAffinityHeaders: 'withhold',
   sessionAffinityFormat: 'withhold',
-  supportsMidConvoSystemMessages: 'withhold',
-  supportsMidConvoToolChanges: 'withhold',
   supportsMidConvoEffort: 'withhold',
-  supportsMessageThreads: 'withhold',
   allowedFallbackModels: 'withhold',
 } as const satisfies Record<keyof AnthropicMessagesCompat, CompatDisposition>
 
@@ -542,6 +555,12 @@ export interface PiAiCompatProfile {
   supportsStrictMode?: boolean
   /** Prompt-cache marker convention; `openai-completions`. */
   cacheControlFormat?: NonNullable<OpenAICompletionsCompat['cacheControlFormat']>
+  /**
+   * When the request carries `prompt_cache_key`: `enabled` sends it whenever caching is active, `disabled` never
+   * sends it, and `auto` keeps the protocol's default (on `openai-completions` only `api.openai.com` or long cache
+   * retention). `openai-completions`, `openai-responses`, `azure-openai-responses`; Codex always sends the key.
+   */
+  promptCacheKeyMode?: PiAiPromptCacheKeyMode
   /** Whether the endpoint accepts long prompt-cache retention; completions, Responses, Anthropic. */
   supportsLongCacheRetention?: boolean
   /** Whether the endpoint accepts per-tool `eager_input_streaming`; `anthropic-messages`. */
@@ -556,6 +575,23 @@ export interface PiAiCompatProfile {
   allowEmptySignature?: boolean
   /** Whether the endpoint accepts Anthropic strict tool schemas; `anthropic-messages`. */
   supportsStrictTools?: boolean
+  /**
+   * Whether the endpoint continues Anthropic message threads (a request carrying a Session id sends only the
+   * messages after the previous reply). Unset, pi-ai uses threads only for `api.anthropic.com`; `anthropic-messages`.
+   */
+  supportsMessageThreads?: boolean
+  /**
+   * Whether the endpoint reads a `system` message placed after the first user message. `true` sends later system
+   * prompts as `system` messages in history order; `false` wraps each in a `<system-reminder>` user message. Unset
+   * keeps the installed catalog entry's value (`false` for unlisted models). `anthropic-messages`.
+   */
+  supportsMidConvoSystemMessages?: boolean
+  /**
+   * Whether the endpoint accepts `tool_addition` / `tool_removal` blocks (requires the `inline-tools-2026-09-15`
+   * beta and `supportsMidConvoSystemMessages: true`). `false` resends the current tools on every request. Unset
+   * keeps the installed catalog entry's value (`false` for unlisted models). `anthropic-messages`.
+   */
+  supportsMidConvoToolChanges?: boolean
 }
 
 type AssertNever<T extends never> = T

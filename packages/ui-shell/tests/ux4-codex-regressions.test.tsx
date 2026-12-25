@@ -580,8 +580,9 @@ async function withDom(
       changeInputValue: env.changeInputValue,
     })
   } finally {
-    act(() => {
+    await act(async () => {
       root.unmount()
+      await new Promise<void>(resolve => setImmediate(resolve))
     })
     g.window = prevWin
     g.document = prevDoc

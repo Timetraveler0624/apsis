@@ -411,9 +411,25 @@ describe('Track 1 & Track 2 End-to-End Subprocess Integration (Auto-Detect PATH 
           requireFromBase,
           '@deepseek-ai/dsh-subprocess-local',
         )
+        const sessionPersistenceMod = await importResolved<Plugin<unknown>>(
+          requireFromBase,
+          '@deepseek-ai/dsh-session-persistence-jsonl',
+        )
+        const sessionDataPersistedMod = await importResolved<{ default: Plugin<unknown> }>(
+          requireFromBase,
+          '@deepseek-ai/dsh-session-data-persisted',
+        )
+        const projectionMod = await importResolved<{ default: Plugin<unknown> }>(
+          requireFromBase,
+          '@deepseek-ai/dsh-session-projection',
+        )
         const toolsMod = await importResolved<{ default: Plugin<unknown> }>(
           requireFromBase,
           '@deepseek-ai/dsh-tools',
+        )
+        const nativeToolRegistryMod = await importResolved<Plugin<unknown>>(
+          requireFromBase,
+          '@deepseek-ai/dsh-tool-registry-native',
         )
         const systemPromptMod = await importResolved<{ default: Plugin<unknown> }>(
           requireFromBase,
@@ -434,8 +450,12 @@ describe('Track 1 & Track 2 End-to-End Subprocess Integration (Auto-Detect PATH 
 
         await ctx.plugin(fsLocalMod.default)
         await ctx.plugin(subprocessLocalMod.default)
-        await ctx.plugin(toolsMod.default)
+        await ctx.plugin(sessionPersistenceMod, { root: join(sandbox, 'lsp-sessions') })
+        await ctx.plugin(sessionDataPersistedMod.default)
+        await ctx.plugin(projectionMod.default)
         await ctx.plugin(systemPromptMod.default)
+        await ctx.plugin(toolsMod.default)
+        await ctx.plugin(nativeToolRegistryMod)
         ctx.provide('workingDirectory', {
           async ensure() {
             return workspaceDir
@@ -622,9 +642,19 @@ describe('Track 1 & Track 2 End-to-End Subprocess Integration (Auto-Detect PATH 
         '@deepseek-ai/dsh-subprocess-local',
       )
       const sessionMod = await importResolved<{
-        SessionStore: Plugin<unknown>
         SessionId: (id: string) => string
       }>(requireFromBase, '@deepseek-ai/dsh-session')
+      const sessionStoreMod = await importResolved<{
+        SessionStore: Plugin<unknown>
+      }>(requireFromBase, '@deepseek-ai/dsh-session-store')
+      const sessionPersistenceMod = await importResolved<Plugin<unknown>>(
+        requireFromBase,
+        '@deepseek-ai/dsh-session-persistence-jsonl',
+      )
+      const sessionDataPersistedMod = await importResolved<{ default: Plugin<unknown> }>(
+        requireFromBase,
+        '@deepseek-ai/dsh-session-data-persisted',
+      )
       const projectionMod = await importResolved<{ default: Plugin<unknown> }>(
         requireFromBase,
         '@deepseek-ai/dsh-session-projection',
@@ -632,6 +662,10 @@ describe('Track 1 & Track 2 End-to-End Subprocess Integration (Auto-Detect PATH 
       const toolsMod = await importResolved<{ default: Plugin<unknown> }>(
         requireFromBase,
         '@deepseek-ai/dsh-tools',
+      )
+      const nativeToolRegistryMod = await importResolved<Plugin<unknown>>(
+        requireFromBase,
+        '@deepseek-ai/dsh-tool-registry-native',
       )
       const systemPromptMod = await importResolved<{ default: Plugin<unknown> }>(
         requireFromBase,
@@ -652,30 +686,46 @@ describe('Track 1 & Track 2 End-to-End Subprocess Integration (Auto-Detect PATH 
 
       const runScenario = async (permission: 'reject' | 'allow') => {
         const lifecycleLogPath = join(sandbox, `acp-${permission}.jsonl`)
+        const sessionsRoot = join(sandbox, `sessions-${permission}`)
         const mockAcpScript = join(sandbox, `mock-acp-${permission}.mjs`)
         writeFileSync(mockAcpScript, createMockAcpServerSource(lifecycleLogPath), 'utf8')
 
         const ctx = new Context()
+        let detachParentSession: (() => void) | undefined
+        let parentData: { close(): Promise<void> } | undefined
         try {
           await ctx.plugin(subprocessLocalMod.default)
-          await ctx.plugin(sessionMod.SessionStore)
+          await ctx.plugin(sessionPersistenceMod, { root: sessionsRoot })
+          await ctx.plugin(sessionDataPersistedMod.default)
+          await ctx.plugin(sessionStoreMod.SessionStore)
           await ctx.plugin(projectionMod.default)
-          await ctx.plugin(toolsMod.default)
           await ctx.plugin(systemPromptMod.default)
+          await ctx.plugin(toolsMod.default)
+          await ctx.plugin(nativeToolRegistryMod)
 
+          const sessionDataSvc = (ctx as unknown as {
+            sessionData: {
+              create(id: string, meta?: { cwd?: string }): Promise<{ close(): Promise<void> }>
+            }
+          }).sessionData
           const sessionsSvc = (ctx as unknown as {
             sessions: {
-              create(id: string, meta?: { cwd?: string }): {
+              prepare(data: unknown, opts: { mode: 'create' | 'restore' }): {
                 id: string
                 header: { id: string; origin?: string }
                 isOwnSeq(seq: number): boolean
               }
+              enter(session: unknown): () => void
+              announce(session: unknown): void
             }
           }).sessions
-          const parentSession = sessionsSvc.create(
+          parentData = await sessionDataSvc.create(
             sessionMod.SessionId(`acp-parent-${permission}`),
             { cwd: workspaceDir },
           )
+          const parentSession = sessionsSvc.prepare(parentData, { mode: 'create' })
+          detachParentSession = sessionsSvc.enter(parentSession)
+          sessionsSvc.announce(parentSession)
 
           const deliveredMessages: Array<{ channel: string; message: unknown }> = []
           const fakeParentAgent = {
@@ -683,6 +733,9 @@ describe('Track 1 & Track 2 End-to-End Subprocess Integration (Auto-Detect PATH 
             session: parentSession,
             options: {},
             status: 'idle' as const,
+            model: {
+              current: () => ({}),
+            },
             ctx,
             steer(message: unknown) {
               deliveredMessages.push({ channel: 'steer', message })
@@ -833,6 +886,8 @@ describe('Track 1 & Track 2 End-to-End Subprocess Integration (Auto-Detect PATH 
           }).subagents
           expect(subagentsSvc.getProvider('acp')).toBeUndefined()
         } finally {
+          detachParentSession?.()
+          await parentData?.close().catch(() => {})
           await ctx.fiber.dispose()
         }
       }

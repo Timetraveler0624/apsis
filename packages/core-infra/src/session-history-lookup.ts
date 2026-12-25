@@ -6,7 +6,7 @@
  * - Zero disk scanning across sessions; zero cross-session reads;
  * - Safe with no workspace (`header.cwd === undefined`) and in `incognito` mode;
  * - Excludes fork-inherited parent history (`isOwnSeq` / `inheritedEventCount` + pruner provenance);
- * - Excludes group-chat sessions via both `tools.register(..., { when })` and `execute()` defense-in-depth;
+ * - Excludes group-chat sessions via both per-agent `tools.include(...)` (`AgentToolRegistry` semantics) and `execute()` defense-in-depth;
  * - Inspects only earlier turns occluded by live-reachable `compact-checkpoint` `surfaceOp: { op: 'replace' }`
  *   chains in exact logical surface order;
  * - Auto-denoises internal hidden injections, cross-block/nested XML tags, `reasoning`/thinking blocks,
@@ -26,10 +26,10 @@ import {
   SessionSeq,
   isReplacementSurfaceEvent,
   isSurfaceEvent,
-  pluginRecordOf,
   type Session,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import z from '@deepseek-ai/schemastery'
 
 export const name = 'apsis-session-history-lookup'
@@ -211,15 +211,58 @@ export interface SessionHistoryLookupToolDefinition extends ToolSchema {
   presentCall(args: unknown): GenericCallViewLike | undefined
 }
 
-interface ToolRegistrationOptionsLike {
-  readonly when?: (context: { readonly agent: Agent }) => boolean | Promise<boolean>
+interface ToolSourceLike {
+  get(name: string, scope?: object): SessionHistoryLookupToolDefinition | undefined
+  getAll(scope?: object): readonly SessionHistoryLookupToolDefinition[]
 }
 
 interface ToolsServiceLike {
-  register(
-    definition: SessionHistoryLookupToolDefinition,
-    options?: ToolRegistrationOptionsLike,
-  ): () => void
+  include(registry: ToolSourceLike): () => void
+}
+
+interface AgentsServiceLike {
+  list?(): readonly Agent[]
+  get?(sessionId: Session['id']): Agent | undefined
+}
+
+/**
+ * Per-agent tool registry matching `@deepseek-ai/dsh-tools`'s `AgentToolRegistry` contract:
+ * - Unscoped queries (`scope === undefined`) expose the registered definition for conflict checks & catalogs.
+ * - Agent-scoped queries (`scope !== undefined`) expose the tool only after `set(agent, [name])` admits it.
+ */
+export class SessionHistoryAgentToolRegistry implements ToolSourceLike {
+  private readonly definitions: ReadonlyMap<string, SessionHistoryLookupToolDefinition>
+  private readonly added = new WeakMap<object, ReadonlySet<string>>()
+
+  constructor(definitions: readonly SessionHistoryLookupToolDefinition[]) {
+    this.definitions = new Map(definitions.map(def => [def.name, def]))
+  }
+
+  get(toolName: string, scope?: object): SessionHistoryLookupToolDefinition | undefined {
+    if (scope !== undefined && this.added.get(scope)?.has(toolName) !== true) return undefined
+    return this.definitions.get(toolName)
+  }
+
+  getAll(scope?: object): readonly SessionHistoryLookupToolDefinition[] {
+    if (scope === undefined) return [...this.definitions.values()]
+    const names = this.added.get(scope)
+    if (names === undefined || names.size === 0) return []
+    const out: SessionHistoryLookupToolDefinition[] = []
+    for (const def of this.definitions.values()) {
+      if (names.has(def.name)) out.push(def)
+    }
+    return out
+  }
+
+  set(agent: Agent, names: readonly string[]): void {
+    const unknown = names.filter(toolName => !this.definitions.has(toolName))
+    if (unknown.length > 0) {
+      throw new Error(
+        `cannot add unregistered tool${unknown.length > 1 ? 's' : ''} ${unknown.map(toolName => `"${toolName}"`).join(', ')} to an Agent`,
+      )
+    }
+    this.added.set(agent, new Set(names))
+  }
 }
 
 export interface AsyncLookupExecutionOptions {
@@ -3759,12 +3802,71 @@ export function createSessionHistoryLookupTool(
 
 export function apply(ctx: Context, config: SessionHistoryLookupConfig = {}): void {
   const tools = (ctx as unknown as { readonly tools?: ToolsServiceLike }).tools
-  if (!tools || typeof tools.register !== 'function') {
+  if (!tools || typeof tools.include !== 'function') {
     throw new Error(`${name}: missing required "tools" service`)
   }
-  tools.register(createSessionHistoryLookupTool(config), {
-    when: ({ agent }) => !isGroupChatSession(agent.session),
-  })
+  const tool = createSessionHistoryLookupTool(config)
+  const registry = new SessionHistoryAgentToolRegistry([tool])
+
+  const getAgents = (): AgentsServiceLike | undefined => {
+    const bag = ctx as unknown as {
+      get?(key: 'agents'): AgentsServiceLike | undefined
+      readonly agents?: AgentsServiceLike
+    }
+    return typeof bag.get === 'function' ? bag.get('agents') : bag.agents
+  }
+
+  const syncAgent = (agent: Agent | undefined): void => {
+    if (!agent?.session) return
+    registry.set(agent, isGroupChatSession(agent.session) ? [] : [tool.name])
+  }
+
+  const syncAll = (): void => {
+    const agents = getAgents()
+    if (!agents || typeof agents.list !== 'function') return
+    for (const agent of agents.list()) syncAgent(agent)
+  }
+
+  tools.include(registry)
+  syncAll()
+
+  const events = ctx as unknown as {
+    on?(event: string, listener: (...args: unknown[]) => void, options?: { global?: boolean }): () => void
+  }
+  if (typeof events.on === 'function') {
+    events.on('agent/created', (payload: unknown) => {
+      const agent = (payload as { readonly agent?: Agent } | undefined)?.agent
+      syncAgent(agent)
+    })
+    events.on(
+      'agent-preset/selected',
+      (sessionId: unknown) => {
+        const agents = getAgents()
+        if (agents && typeof agents.get === 'function' && sessionId !== undefined) {
+          syncAgent(agents.get(sessionId as Session['id']))
+        } else {
+          syncAll()
+        }
+      },
+      { global: true },
+    )
+    events.on(
+      'session/event',
+      (session: unknown, event: unknown) => {
+        if (!session || !event || typeof event !== 'object') return
+        const rec = pluginRecordOf(event as SessionEvent) as { readonly type?: string } | undefined
+        if (rec?.type !== 'plugin:apsis-group-chat/session') return
+        const sid = (session as Session).id
+        const agents = getAgents()
+        if (agents && typeof agents.get === 'function') {
+          syncAgent(agents.get(sid))
+        } else {
+          syncAll()
+        }
+      },
+      { global: true },
+    )
+  }
 }
 
 export default {

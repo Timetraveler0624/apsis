@@ -363,7 +363,7 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
     }
   })
 
-  it('keeps @apsis-ai/browser/tools loosely coupled, hides tool via `when` when disabled, forwards workspace/session context, and attaches native screenshot image without Base64 text bloat', async () => {
+  it('keeps @apsis-ai/browser/tools loosely coupled, unregisters the tool on volatile disable and re-registers on enable, forwards workspace/session context, and attaches native screenshot image without Base64 text bloat', async () => {
     const tempDir = makeTempDir('apsis-browser-tools-')
     const shotFile = join(tempDir, 'shot-1.jpg')
     const shotBytes = Buffer.from('fake-jpeg-binary')
@@ -375,16 +375,15 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
       string,
       {
         readonly def: ReturnType<typeof createBrowserToolDefinition>
-        readonly when?: () => boolean
       }
     >()
+    const registerArgCounts: number[] = []
 
     ctx.provide('tools' as never, {
-      register(
-        tool: ReturnType<typeof createBrowserToolDefinition>,
-        opts?: { when?: () => boolean },
-      ) {
-        registeredTools.set(tool.name, { def: tool, ...(opts?.when ? { when: opts.when } : {}) })
+      register(tool: ReturnType<typeof createBrowserToolDefinition>, ...rest: unknown[]) {
+        registerArgCounts.push(1 + rest.length)
+        if (registeredTools.has(tool.name)) throw new Error(`duplicate tool ${tool.name}`)
+        registeredTools.set(tool.name, { def: tool })
         return () => registeredTools.delete(tool.name)
       },
     } as never)
@@ -421,7 +420,7 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
     await new Promise(r => setTimeout(r, 20))
     expect(registeredTools.size).toBe(0)
 
-    // 2. Provide apsisBrowser dynamically -> `browser` tool registers immediately with conditional `when`!
+    // 2. Provide apsisBrowser dynamically -> `browser` tool registers immediately (no `when` option in DSH 0.3.0)
     const capturedExecContexts: Array<BrowserToolExecutionContext | undefined> = []
     const executeSpy = vi.fn(async (input, _signal, execContext?: BrowserToolExecutionContext) => {
       capturedExecContexts.push(execContext)
@@ -449,8 +448,18 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
         summary: `Executed ${input.action}`,
       }
     })
+    const enabledListeners = new Set<(enabled: boolean) => void>()
+    const setBrowserEnabled = (next: boolean): void => {
+      if (browserEnabled === next) return
+      browserEnabled = next
+      for (const listener of enabledListeners) listener(next)
+    }
     const fakeService = {
       getSnapshot: () => ({ enabled: browserEnabled }),
+      subscribeEnabled: (listener: (enabled: boolean) => void) => {
+        enabledListeners.add(listener)
+        return () => enabledListeners.delete(listener)
+      },
       executeToolAction: executeSpy,
     } as unknown as BrowserServiceApi
 
@@ -461,14 +470,18 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
     try {
       await new Promise(r => setTimeout(r, 20))
       expect(registeredTools.size).toBe(1)
-      const entry = registeredTools.get('browser')!
-      expect(entry.when?.()).toBe(true)
+      expect(registerArgCounts.every(n => n === 1)).toBe(true)
 
-      // When browser is disabled, `when()` hides tool completely!
-      browserEnabled = false
-      expect(entry.when?.()).toBe(false)
-      browserEnabled = true
-      expect(entry.when?.()).toBe(true)
+      // Volatile disable unregisters the tool completely; re-enable registers it again exactly once.
+      setBrowserEnabled(false)
+      expect(registeredTools.size).toBe(0)
+      setBrowserEnabled(false)
+      expect(registeredTools.size).toBe(0)
+      setBrowserEnabled(true)
+      expect(registeredTools.size).toBe(1)
+      setBrowserEnabled(true)
+      expect(registeredTools.size).toBe(1)
+      const entry = registeredTools.get('browser')!
 
       // Verify compact schema character budget (description + compiled parameters JSON <= 550 chars!)
       const def = createBrowserToolDefinition(fakeService, ctx)
@@ -528,6 +541,155 @@ describe('@apsis-ai/browser Cordis plugin, fail-closed routes & compact preset t
       await browserFork.dispose()
       await new Promise(r => setTimeout(r, 20))
       expect(registeredTools.size).toBe(0)
+    } finally {
+      await toolsFork.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('[P2-02] hot-toggles browser tool via apsisBrowser.subscribeEnabled when loader/volatile-update fires ONLY on the browser plugin fiber (zero global emit, zero subscribeStream screencast)', async () => {
+    const homeDir = makeTempDir('apsis-browser-fiber-toggle-')
+    const ctx = new Context()
+    let enabledFlag = true
+    let viewportWidthFlag = 1280
+    let registerCalls = 0
+    const registeredTools = new Map<string, ReturnType<typeof createBrowserToolDefinition>>()
+
+    ctx.provide('tools' as never, {
+      register(tool: ReturnType<typeof createBrowserToolDefinition>) {
+        registerCalls += 1
+        if (registeredTools.has(tool.name)) throw new Error(`duplicate tool ${tool.name}`)
+        registeredTools.set(tool.name, tool)
+        return () => registeredTools.delete(tool.name)
+      },
+    } as never)
+
+    // Mount real BrowserPlugin and real BrowserToolsPlugin on two separate sibling fibers
+    const browserFork = ctx.plugin(child => {
+      BrowserPlugin.apply(child, {
+        dshHome: homeDir,
+        enabled: { get: () => enabledFlag } as never,
+        viewportWidth: { get: () => viewportWidthFlag } as never,
+      })
+    })
+    const toolsFork = ctx.plugin(BrowserToolsPlugin)
+
+    // Replicate exact `@deepseek-ai/cordis-plugin-loader` fiber-scoped volatile-update dispatch
+    const browserFiber = browserFork.ctx.fiber
+    const emitBrowserFiberVolatileUpdate = (paths: readonly (readonly string[])[]): void => {
+      const self = Object.create(browserFiber.ctx) as Record<symbol, unknown>
+      self[Context.filter] = (owner: Context) => owner.fiber === browserFiber
+      ;(browserFiber.ctx as unknown as { emit(thisArg: unknown, event: string, p: unknown): void }).emit(
+        self,
+        'loader/volatile-update',
+        paths,
+      )
+    }
+
+    let toolsFiberVolatileHits = 0
+    const offToolsProbe = toolsFork.ctx.on('loader/volatile-update' as never, () => {
+      toolsFiberVolatileHits += 1
+    })
+
+    try {
+      await new Promise(r => setTimeout(r, 25))
+      expect(ctx.apsisBrowser).toBeDefined()
+      expect(registeredTools.size).toBe(1)
+      expect(registerCalls).toBe(1)
+
+      const subscribeStreamSpy = vi.spyOn(ctx.apsisBrowser, 'subscribeStream')
+      const enabledTransitions: boolean[] = []
+      const offEnabledObserver = ctx.apsisBrowser.subscribeEnabled(next => {
+        enabledTransitions.push(next)
+      })
+
+      try {
+        // 1. Non-enabled volatile update on browser fiber does NOT fire enabled listeners or re-register tool
+        viewportWidthFlag = 1440
+        emitBrowserFiberVolatileUpdate([['viewportWidth']])
+        expect(enabledTransitions).toEqual([])
+        expect(registeredTools.size).toBe(1)
+        expect(registerCalls).toBe(1)
+
+        // 2. Flip `enabled` -> false and emit ONLY on browserFork fiber (NOT root ctx, NOT toolsFork!)
+        enabledFlag = false
+        emitBrowserFiberVolatileUpdate([['enabled']])
+        expect(registeredTools.size).toBe(0)
+        expect(enabledTransitions).toEqual([false])
+
+        // 3. Repeated false emit is idempotent
+        emitBrowserFiberVolatileUpdate([['enabled']])
+        expect(registeredTools.size).toBe(0)
+        expect(enabledTransitions).toEqual([false])
+
+        // 4. Flip `enabled` -> true and emit ONLY on browserFork fiber -> tool re-registers immediately
+        enabledFlag = true
+        emitBrowserFiberVolatileUpdate([['enabled']])
+        expect(registeredTools.size).toBe(1)
+        expect(registerCalls).toBe(2)
+        expect(enabledTransitions).toEqual([false, true])
+
+        // 5. Confirm zero leak to sibling tools fiber & zero screencast stream subscription
+        expect(toolsFiberVolatileHits).toBe(0)
+        expect(subscribeStreamSpy).not.toHaveBeenCalled()
+      } finally {
+        offEnabledObserver()
+        subscribeStreamSpy.mockRestore()
+      }
+    } finally {
+      offToolsProbe()
+      await toolsFork.dispose()
+      await browserFork.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('[R2-P2-06] unsubscribes enabled listener immediately when initial tool registration throws (no leaked listener on duplicate tool conflict)', async () => {
+    const ctx = new Context()
+    let registerAttempts = 0
+    const enabledListeners = new Set<(enabled: boolean) => void>()
+    let subscribeCalls = 0
+    let unsubscribeCalls = 0
+    let browserEnabled = true
+
+    let capturedError: unknown
+    const origRegisterError = new Error('duplicate tool browser')
+    ctx.provide('tools' as never, {
+      register() {
+        registerAttempts += 1
+        capturedError = origRegisterError
+        throw origRegisterError
+      },
+    } as never)
+
+    const fakeService = {
+      getSnapshot: () => ({ enabled: browserEnabled }),
+      subscribeEnabled: (listener: (enabled: boolean) => void) => {
+        subscribeCalls += 1
+        enabledListeners.add(listener)
+        return () => {
+          unsubscribeCalls += 1
+          enabledListeners.delete(listener)
+        }
+      },
+    } as unknown as BrowserServiceApi
+    ctx.provide('apsisBrowser' as never, fakeService as never)
+
+    const toolsFork = ctx.plugin(BrowserToolsPlugin)
+    try {
+      await new Promise(r => setTimeout(r, 25))
+      expect(capturedError).toBe(origRegisterError)
+      expect(registerAttempts).toBe(1)
+      expect(subscribeCalls).toBe(1)
+      expect(unsubscribeCalls).toBe(1)
+      expect(enabledListeners.size).toBe(0)
+
+      // Subsequent enabled state toggles MUST NOT invoke any leaked listener or re-attempt registration
+      browserEnabled = false
+      for (const listener of [...enabledListeners]) listener(false)
+      browserEnabled = true
+      for (const listener of [...enabledListeners]) listener(true)
+      expect(registerAttempts).toBe(1)
     } finally {
       await toolsFork.dispose()
       await ctx.fiber.dispose()

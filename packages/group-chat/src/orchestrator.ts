@@ -23,12 +23,12 @@ import {
   type TokenUsage,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
-import {
-  appendPluginRecord,
-  type Session,
-  type SessionId,
-  type SessionSeq,
+import type {
+  Session,
+  SessionId,
+  SessionSeq,
 } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { estimateProjectedRequestTokens } from './compaction.js'
 import {
   projectMessagesForSpeaker,

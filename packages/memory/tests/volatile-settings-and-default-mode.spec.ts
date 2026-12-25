@@ -4,12 +4,12 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
-  pluginRecordOf,
-  Session,
   SESSION_FORMAT_VERSION,
+  type Session,
   type SessionEvent,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
+import { createTestSession, pluginRecordOf } from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   normalizeEmbeddingConfig,
@@ -244,7 +244,7 @@ describe('@apsis-ai/memory Batch 4 volatile settings, defaultSessionMemoryMode &
 
     const persistedLogs = new Map<string, SessionEvent[]>()
 
-    const makeRealSession = (id: string): Session => Session.create(id as SessionId)
+    const makeRealSession = (id: string): Session => createTestSession(id as SessionId)
 
     let defaultMode: SessionMemoryMode = 'incognito'
     const ctx1 = new Context()

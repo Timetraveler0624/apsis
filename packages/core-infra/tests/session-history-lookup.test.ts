@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { CompactionId, compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import {
   HarnessError,
@@ -17,14 +18,16 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import {
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   SessionLogOffset,
   SessionSeq,
-  appendPluginRecord,
   buildForkSeed,
+  checkSessionLog,
   type SessionEvent,
+  type SessionHeader,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, appendInheritedSeedMarker } from '@deepseek-ai/dsh-session-data'
+import { Session, appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { describe, expect, it } from 'vitest'
 import SessionHistoryLookupPlugin, {
   HARD_READ_MAX_CHARS,
@@ -43,9 +46,25 @@ import SessionHistoryLookupPlugin, {
   type SessionHistoryLookupToolDefinition,
 } from '../src/session-history-lookup.js'
 
+const testSessionDataCtx = new Context()
+const testSessionData = new MemorySessionDataService(testSessionDataCtx)
+
+function createDetachedTestSession(
+  id: SessionId,
+  seed: readonly SessionEvent[] | undefined,
+  header: SessionHeader,
+  inheritedEventCount?: SessionLogOffset,
+): Session {
+  const checked = checkSessionLog(id, header, seed, inheritedEventCount, 'create')
+  if (header.isSeeded) {
+    appendInheritedSeedMarker(checked)
+  }
+  return Session.fromData(new ArraySessionData(checked, testSessionData), { mode: 'create' })
+}
+
 function createTestSession(id: string, opts: { readonly cwd?: string } = {}): Session {
   const sid = SessionId(id)
-  return Session.create(sid, undefined, {
+  return createDetachedTestSession(sid, undefined, {
     version: SESSION_FORMAT_VERSION,
     id: sid,
     createdAt: 1_765_000_000_000,
@@ -807,20 +826,28 @@ describe('session_history_lookup', () => {
 
   it('registers cleanly as a Cordis plugin subpath with read-only metadata, group-chat gating, DSH-safe JSON schema, and clear scope description', async () => {
     const ctx = new Context()
-    const registered: Array<{
-      readonly def: SessionHistoryLookupToolDefinition
-      readonly when?: (context: { readonly agent: Agent }) => boolean | Promise<boolean>
+    const included: Array<{
+      get(name: string, scope?: object): SessionHistoryLookupToolDefinition | undefined
+      getAll(scope?: object): readonly SessionHistoryLookupToolDefinition[]
     }> = []
+    const liveAgents = new Map<string, Agent>()
+    const preExistingSingleSess = createTestSession('sess-preexisting-single')
+    const preExistingSingleAgent = mockAgent(preExistingSingleSess)
+    liveAgents.set(String(preExistingSingleSess.id), preExistingSingleAgent)
+
+    ctx.provide('agents' as never, {
+      list: () => [...liveAgents.values()],
+      get: (sid: Session['id']) => liveAgents.get(String(sid)),
+    } as never)
     ctx.provide('tools' as never, {
-      register(
-        def: SessionHistoryLookupToolDefinition,
-        options?: { readonly when?: (context: { readonly agent: Agent }) => boolean | Promise<boolean> },
-      ) {
-        const entry = { def, ...(options?.when ? { when: options.when } : {}) }
-        registered.push(entry)
+      include(registry: {
+        get(name: string, scope?: object): SessionHistoryLookupToolDefinition | undefined
+        getAll(scope?: object): readonly SessionHistoryLookupToolDefinition[]
+      }) {
+        included.push(registry)
         return () => {
-          const idx = registered.indexOf(entry)
-          if (idx >= 0) registered.splice(idx, 1)
+          const idx = included.indexOf(registry)
+          if (idx >= 0) included.splice(idx, 1)
         }
       },
     } as never)
@@ -828,8 +855,11 @@ describe('session_history_lookup', () => {
     const fork = ctx.plugin(SessionHistoryLookupPlugin)
     await new Promise(resolve => setTimeout(resolve, 20))
 
-    expect(registered).toHaveLength(1)
-    const { def: tool, when } = registered[0]!
+    expect(included).toHaveLength(1)
+    const registry = included[0]!
+    const unscoped = registry.getAll()
+    expect(unscoped).toHaveLength(1)
+    const tool = unscoped[0]!
     expect(tool.name).toBe(SESSION_HISTORY_LOOKUP_TOOL_NAME)
     expect(tool.description).toContain('CURRENT session')
     expect(tool.description).toContain('compaction')
@@ -837,8 +867,11 @@ describe('session_history_lookup', () => {
     expect(tool.description).toContain('still visible')
     expect(tool.description).toContain('char_offset')
 
-    // Group-chat gating via `when` AND `execute` defense-in-depth (P1-06)
-    expect(typeof when).toBe('function')
+    // Pre-existing non-group agent in ctx.agents.list() is admitted immediately at plugin load
+    expect(registry.get(SESSION_HISTORY_LOOKUP_TOOL_NAME, preExistingSingleAgent)).toBe(tool)
+    expect(registry.getAll(preExistingSingleAgent)).toEqual([tool])
+
+    // Group-chat gating via AgentToolRegistry (`tools.include`) AND `execute` defense-in-depth (P1-06)
     const singleSess = createTestSession('sess-single-when')
     const groupSess = createTestSession('sess-group-when')
     appendPluginRecord(
@@ -848,8 +881,32 @@ describe('session_history_lookup', () => {
     )
     expect(isGroupChatSession(singleSess)).toBe(false)
     expect(isGroupChatSession(groupSess)).toBe(true)
-    expect(await when!({ agent: mockAgent(singleSess) })).toBe(true)
-    expect(await when!({ agent: mockAgent(groupSess) })).toBe(false)
+
+    const singleAgent = mockAgent(singleSess)
+    const groupAgent = mockAgent(groupSess)
+    // Untracked agent is hidden by default until synced
+    expect(registry.get(SESSION_HISTORY_LOOKUP_TOOL_NAME, singleAgent)).toBeUndefined()
+    expect(registry.get(SESSION_HISTORY_LOOKUP_TOOL_NAME, groupAgent)).toBeUndefined()
+
+    liveAgents.set(String(singleSess.id), singleAgent)
+    liveAgents.set(String(groupSess.id), groupAgent)
+    ctx.emit('agent/created' as never, { agent: singleAgent } as never)
+    ctx.emit('agent/created' as never, { agent: groupAgent } as never)
+    expect(registry.get(SESSION_HISTORY_LOOKUP_TOOL_NAME, singleAgent)).toBe(tool)
+    expect(registry.getAll(singleAgent)).toEqual([tool])
+    expect(registry.get(SESSION_HISTORY_LOOKUP_TOOL_NAME, groupAgent)).toBeUndefined()
+    expect(registry.getAll(groupAgent)).toEqual([])
+
+    // If a session later receives a group-chat marker via session/event, visibility drops immediately
+    appendPluginRecord(
+      singleSess,
+      'plugin:apsis-group-chat/session' as never,
+      { groupId: 'grp-late' } as never,
+    )
+    const lateGroupEvent = singleSess.snapshotEvents().at(-1)!
+    ctx.emit('session/event' as never, singleSess as never, lateGroupEvent as never)
+    expect(registry.get(SESSION_HISTORY_LOOKUP_TOOL_NAME, singleAgent)).toBeUndefined()
+    expect(registry.getAll(singleAgent)).toEqual([])
 
     await expect(
       tool.execute(
@@ -932,7 +989,7 @@ describe('session_history_lookup', () => {
     const forkSeed = buildForkSeed(parent.snapshotEvents(), boundary)
     const inheritedCount = SessionLogOffset(Number(boundary) + 1)
     const childId = SessionId('sess-child-fork')
-    const child = Session.create(
+    const child = createDetachedTestSession(
       childId,
       forkSeed,
       {
@@ -1455,7 +1512,7 @@ describe('session_history_lookup', () => {
     const forkSeed = buildForkSeed(parent.snapshotEvents(), boundary)
     const inheritedCount = SessionLogOffset(Number(boundary) + 1)
     const childId = SessionId('sess-child-regen')
-    const child = Session.create(
+    const child = createDetachedTestSession(
       childId,
       forkSeed,
       {
@@ -1514,7 +1571,7 @@ describe('session_history_lookup', () => {
 
     // 3. Separate fork where user genuinely EDITS the inherited prompt text -> MUST remain local & searchable!
     const childEditId = SessionId('sess-child-edit')
-    const childEdit = Session.create(
+    const childEdit = createDetachedTestSession(
       childEditId,
       buildForkSeed(parent.snapshotEvents(), boundary),
       {

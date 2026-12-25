@@ -468,6 +468,8 @@ export class ApsisBrowserManager implements BrowserServiceApi {
   private disposed = false
 
   private readonly streamListeners = new Set<(event: StreamEvent) => void>()
+  private readonly enabledListeners = new Set<(enabled: boolean) => void>()
+  private lastKnownEnabled: boolean
   private queueTail: Promise<void> = Promise.resolve()
 
   constructor(options: ApsisBrowserManagerOptions) {
@@ -478,6 +480,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     this.getBlockedLocalPorts = options.getBlockedLocalPorts ?? (() => [])
     this.onStateChange = options.onStateChange
     this.now = options.deps?.now ?? (() => Date.now())
+    this.lastKnownEnabled = Boolean(this.getConfig().enabled)
     this.deps = {
       now: this.now,
       discoverExecutable: options.deps?.discoverExecutable ?? discoverBrowserExecutable,
@@ -506,13 +509,27 @@ export class ApsisBrowserManager implements BrowserServiceApi {
   notifyConfigChanged(): void {
     if (this.disposed) return
     const cfg = this.getConfig()
-    if (!cfg.enabled) {
+    const enabled = Boolean(cfg.enabled)
+    this.notifyEnabledListeners(enabled)
+    if (!enabled) {
       this.launchGeneration += 1
       this.launchAbortController?.abort()
       void this.closeBrowser('disabled')
       return
     }
     this.emitSnapshot()
+  }
+
+  private notifyEnabledListeners(enabled: boolean): void {
+    if (this.lastKnownEnabled === enabled) return
+    this.lastKnownEnabled = enabled
+    for (const listener of [...this.enabledListeners]) {
+      try {
+        listener(enabled)
+      } catch {
+        // Ignore broken enabled listener
+      }
+    }
   }
 
   getSnapshot(): BrowserPublicSnapshot {
@@ -575,6 +592,19 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     }
   }
 
+  subscribeEnabled(listener: (enabled: boolean) => void): () => void {
+    if (this.disposed) {
+      return () => {}
+    }
+    if (this.enabledListeners.size === 0) {
+      this.lastKnownEnabled = Boolean(this.getConfig().enabled)
+    }
+    this.enabledListeners.add(listener)
+    return () => {
+      this.enabledListeners.delete(listener)
+    }
+  }
+
   async testRemoteCdp(cdpUrl?: string): Promise<{
     readonly ok: boolean
     readonly browser?: string
@@ -603,6 +633,7 @@ export class ApsisBrowserManager implements BrowserServiceApi {
     this.launchAbortController = null
     this.clearIdleTimer()
     this.streamListeners.clear()
+    this.enabledListeners.clear()
     await this.teardownBrowserInternal('plugin_disposed')
   }
 

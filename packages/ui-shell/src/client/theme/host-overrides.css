@@ -912,8 +912,7 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   display: none;
 }
 
-[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true'],
-[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-host='true'] {
+[data-apsis-root-shell] [data-slot='conversation.input.left'] [data-apsis-attach-menu='true'] {
   order: -1;
 }
 
@@ -1177,7 +1176,7 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 /* 22. Hide redundant native ContextMeter ring when ApsisContextVial is mounted in `[data-composer-dock]`
  *     while strictly preserving native `[data-composer-stat]` Usage/Activity pills
  *     (`InputBar.tsx:596-601`, `ContextMeter.tsx:101-120`, `StatsPills.tsx:208-218`). */
-[data-apsis-root-shell] [data-composer-dock]:has([data-apsis-context-vial='true']) > :not([data-composer-stat]):not([data-apsis-context-vial='true']) button[aria-haspopup='dialog']:has(svg[viewBox='0 0 14 14']),
+[data-apsis-root-shell] [data-composer-dock]:has([data-apsis-context-vial='true']) > :not([data-slot='conversation.composer.dock']):not([data-composer-stat]):not([data-apsis-context-vial='true']) button[aria-haspopup='dialog']:has(svg[viewBox='0 0 14 14']),
 [data-apsis-root-shell] [data-composer-dock]:has([data-apsis-context-vial='true']) > button[aria-haspopup='dialog']:not([data-apsis-context-vial='true']):has(svg[viewBox='0 0 14 14']) {
   display: none;
 }
@@ -1419,16 +1418,9 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab] {
   color: var(--apsis-text-muted);
   border-radius: var(--apsis-radius-sm);
-  padding-right: var(--apsis-space-6);
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     color var(--apsis-dur-fast) var(--apsis-ease-out);
-}
-
-/* Close button sits cleanly inside the reserved 24px right inset, so unclipped labels never fade out mid-word. */
-[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab] > :first-child:not([data-dockkit-tab-clipped]) {
-  -webkit-mask-image: none;
-  mask-image: none;
 }
 
 [data-apsis-root-shell] [data-apsis-slot='rightbar'] :is([data-dockkit-tab], [data-dockkit-float-title]) svg {
@@ -1795,11 +1787,12 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   border-radius: var(--apsis-radius-xs);
 }
 
-/* 33. Native DSH subagent catalog & Agent Team surfaces (`ui-subagent` + `ui-agent-team` + native Modal):
+/* 33. Native DSH subagent lineage & Agent Team surfaces (`ui-subagent` + `ui-agent-team` + native Modal):
  *     aligns header trigger, body-portaled `[data-subagent-panel]` frosted glass & thin scrollbars,
- *     nested tree connector hairlines (0.5px -> `--apsis-line-width`), `[data-team-panel]` task rows,
- *     chat-flow `[data-team-command]` code block border, body-portaled `TeamDisableConfirmation` modal,
- *     and unlayered harmonization for bridged `[data-apsis-model-options]` / `[data-apsis-model-detail-pane]`
+ *     nested tree connector hairlines (0.5px -> `--apsis-line-width`), `[data-team-task-details/owner]`
+ *     copy inside Session Panel, chat-flow `[data-team-command]` code block border, body-portaled
+ *     `TeamDisableConfirmation` modal (both direct and `[data-document-portal]` descendant), and
+ *     unlayered harmonization for bridged `[data-apsis-model-options]` / `[data-apsis-model-detail-pane]`
  *     (`ui-subagent/src/client/SubagentHeaderLineage.tsx`, `SubagentHeaderLineage.module.css`,
  *     `ui-agent-team/src/client/TeamBoard.tsx`, `TeamCommandRow.tsx`, `TeamModeToggle.tsx`,
  *     `TeamDisableConfirmation.tsx`, `ui-primitives/src/Modal.tsx`). */
@@ -1922,47 +1915,6 @@ body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='g
   border-top: var(--apsis-line-width) solid var(--apsis-line-2);
 }
 
-body[data-apsis-root-active='true'] > :not(#root) [data-team-panel],
-[data-apsis-root-shell] [data-team-panel] {
-  color: var(--apsis-text);
-  font-family: var(--apsis-font-sans);
-}
-
-body[data-apsis-root-active='true'] > :not(#root) [data-team-panel][data-with-members='true'],
-[data-apsis-root-shell] [data-team-panel][data-with-members='true'] {
-  border-top: var(--apsis-line-width) solid var(--apsis-line-1);
-  padding-top: var(--apsis-space-2);
-}
-
-body[data-apsis-root-active='true'] > :not(#root) [data-team-panel] h3,
-[data-apsis-root-shell] [data-team-panel] h3 {
-  color: var(--apsis-text-strong);
-  font-weight: var(--apsis-weight-medium);
-}
-
-body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button,
-[data-apsis-root-shell] [data-team-task] button {
-  border-radius: var(--apsis-radius-sm);
-  color: var(--apsis-text);
-  transition:
-    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-    color var(--apsis-dur-fast) var(--apsis-ease-out);
-}
-
-body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button:hover,
-[data-apsis-root-shell] [data-team-task] button:hover {
-  background: var(--apsis-hover);
-  color: var(--apsis-text-strong);
-}
-
-body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button:focus-visible,
-[data-apsis-root-shell] [data-team-task] button:focus-visible {
-  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
-  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
-  background: var(--apsis-hover);
-  color: var(--apsis-text-strong);
-}
-
 body[data-apsis-root-active='true'] > :not(#root) [data-team-task-details],
 [data-apsis-root-shell] [data-team-task-details] {
   color: var(--apsis-text-dim);
@@ -1975,8 +1927,6 @@ body[data-apsis-root-active='true'] > :not(#root) [data-team-task-owner],
   color: var(--apsis-text-muted);
 }
 
-body[data-apsis-root-active='true'] > :not(#root) [data-team-panel] [role='alert'],
-[data-apsis-root-shell] [data-team-panel] [role='alert'],
 body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='alert'],
 body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='alert'],
 [data-apsis-root-shell] [data-subagent-panel] [role='alert'] {
@@ -2011,7 +1961,8 @@ body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='a
   color: var(--apsis-banner-danger-text);
 }
 
-body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] {
+body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'],
+body[data-apsis-root-active='true'] > :not(#root) [role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] {
   background: var(--apsis-lounge-overlay-fill);
   -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
   backdrop-filter: var(--apsis-lounge-overlay-filter);
@@ -2023,12 +1974,14 @@ body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='
 }
 
 @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
-  body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] {
+  body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'],
+  body[data-apsis-root-active='true'] > :not(#root) [role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] {
     background: var(--apsis-surface-2);
   }
 }
 
-body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] [role='alert'] {
+body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] [role='alert'],
+body[data-apsis-root-active='true'] > :not(#root) [role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] [role='alert'] {
   background: var(--apsis-danger-fill);
   box-shadow: var(--apsis-danger-ring);
   border-radius: var(--apsis-radius-sm);
@@ -2036,7 +1989,8 @@ body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='
   padding: var(--apsis-space-2);
 }
 
-body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] button:focus-visible {
+body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] button:focus-visible,
+body[data-apsis-root-active='true'] > :not(#root) [role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] button:focus-visible {
   outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
   outline-offset: var(--apsis-focus-ring-offset);
 }
@@ -2162,7 +2116,7 @@ body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane]
 }
 
 [data-apsis-root-shell] [data-plan-card],
-[data-apsis-root-shell] [data-schedule-turn-card] {
+[data-apsis-root-shell] [data-tool='schedule_create'] {
   background: var(--apsis-fill-1);
   border: var(--apsis-line-width) solid var(--apsis-line-2);
   border-radius: var(--apsis-radius-lg);
@@ -2260,21 +2214,31 @@ body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane]
   --dsw-alias-button-floating-hover: var(--apsis-fill-3);
 }
 
-/* Harmonize DSH body-portaled file DropOverlay (`ui-attachment/src/DropOverlay.tsx`) into Apsis crystal glass */
-body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(1) {
+/* Harmonize DSH body-portaled file DropOverlay (`ui-attachment/src/DropOverlay.tsx` via `useDocumentPortal`) into Apsis crystal glass */
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(1),
+body[data-apsis-root-active='true'] > :not(#root)[data-document-portal] [role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(1),
+body[data-apsis-root-active='true'] > :not(#root) [role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(1) {
   fill: var(--apsis-fill-3);
 }
 
-body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(2) {
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(2),
+body[data-apsis-root-active='true'] > :not(#root)[data-document-portal] [role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(2),
+body[data-apsis-root-active='true'] > :not(#root) [role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(2) {
   fill: var(--apsis-surface-2);
 }
 
-body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(3) {
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(3),
+body[data-apsis-root-active='true'] > :not(#root)[data-document-portal] [role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(3),
+body[data-apsis-root-active='true'] > :not(#root) [role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(3) {
   fill: var(--apsis-warm);
 }
 
 body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] path,
-body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] circle {
+body[data-apsis-root-active='true'] > :not(#root)[role='status'] svg[viewBox='0 0 115 84'] circle,
+body[data-apsis-root-active='true'] > :not(#root)[data-document-portal] [role='status'] svg[viewBox='0 0 115 84'] path,
+body[data-apsis-root-active='true'] > :not(#root)[data-document-portal] [role='status'] svg[viewBox='0 0 115 84'] circle,
+body[data-apsis-root-active='true'] > :not(#root) [role='status'] svg[viewBox='0 0 115 84'] path,
+body[data-apsis-root-active='true'] > :not(#root) [role='status'] svg[viewBox='0 0 115 84'] circle {
   stroke: var(--apsis-text-strong);
 }
 
@@ -2458,4 +2422,165 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip']:not([data-apsi
   background: var(--apsis-fill-1);
   border: var(--apsis-line-width) solid var(--apsis-line-1);
   border-radius: var(--apsis-radius-md);
+}
+
+/* 38. DSH 0.3.0 `ui-session-panel` Option A (crystal-glass explicit-toggle floating panel with
+ *     zero left-push of the centered 704px reading column & no click-outside auto-dismissal),
+ *     native `message-quotes` floating pill & quote preview, and kept `ui-action-cards`
+ *     crystal-glass surface (`ui-session-panel/SessionPanel.module.css`,
+ *     `SessionPanelToggle.module.css`, `message-quotes/QuoteSelection.module.css`,
+ *     `ui-primitives/QuotePreview.module.css`, `ui-action-cards/Card.module.css`). */
+[data-apsis-root-shell] [data-conversation-content] {
+  --dsh-chat-end-reserve: var(--apsis-space-0) !important;
+}
+
+/* Keep main-conversation dock probe at 1px so `ui-session-panel` stays in docked presentation
+ * (no click-outside / Escape auto-dismissal; only explicit clicks on `[data-session-panel-toggle]`
+ * open/hide the panel) while `--dsh-chat-end-reserve: 0px` above prevents pushing the 704px column. */
+[data-apsis-root-shell] [data-conversation-content]:not([data-conversation-variant='embedded']) [data-session-panel-probe] {
+  width: var(--apsis-line-width) !important;
+  max-width: var(--apsis-line-width) !important;
+  --dsh-session-panel-reserve-room: var(--apsis-line-width) !important;
+}
+
+[data-apsis-root-shell] [data-conversation-content][data-conversation-variant='embedded'] [data-session-panel-probe] {
+  width: 0 !important;
+  max-width: 0 !important;
+  --dsh-session-panel-reserve-room: var(--apsis-space-0) !important;
+}
+
+[data-apsis-root-shell] [data-session-panel-toggle] {
+  --dsh-hairline-width: var(--apsis-line-width);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-muted);
+  font-family: var(--apsis-font-sans);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-session-panel-toggle]:hover:not([aria-disabled='true']),
+[data-apsis-root-shell] [data-session-panel-toggle][aria-expanded='true'] {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-session-panel-toggle][aria-expanded='true']:hover:not([aria-disabled='true']) {
+  background: var(--apsis-selected);
+}
+
+[data-apsis-root-shell] [data-session-panel-toggle]:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
+}
+
+[data-apsis-root-shell] [data-session-panel] {
+  --dsh-hairline-width: var(--apsis-line-width);
+  max-width: calc(100% - var(--apsis-space-4));
+  background: var(--apsis-lounge-overlay-fill);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  border: 0;
+  border-radius: var(--apsis-radius-popover);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-session-panel] {
+    background: var(--apsis-surface-2);
+  }
+}
+
+[data-apsis-root-shell] [data-session-panel] [data-session-panel-section] {
+  border-top-width: var(--apsis-line-width);
+  border-top-color: var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-session-panel] [data-activity-badge='total'] {
+  background: var(--apsis-fill-2);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-session-panel] [data-session-panel-row] {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-session-panel] [role='alert'] {
+  background: var(--apsis-danger-fill);
+  box-shadow: var(--apsis-danger-ring);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-banner-danger-text);
+  padding: var(--apsis-space-2);
+}
+
+[data-apsis-root-shell] [data-selection-action-bar],
+body[data-apsis-root-active='true'] > :not(#root) [data-selection-action-bar],
+body[data-apsis-root-active='true'] > :not(#root)[data-selection-action-bar] {
+  background: var(--apsis-lounge-overlay-fill);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  border: 0;
+  border-radius: var(--apsis-radius-full);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-selection-action-bar],
+  body[data-apsis-root-active='true'] > :not(#root) [data-selection-action-bar],
+  body[data-apsis-root-active='true'] > :not(#root)[data-selection-action-bar] {
+    background: var(--apsis-surface-2);
+  }
+}
+
+[data-apsis-root-shell] [data-selection-action-bar] button,
+body[data-apsis-root-active='true'] > :not(#root) [data-selection-action-bar] button,
+body[data-apsis-root-active='true'] > :not(#root)[data-selection-action-bar] button {
+  color: var(--apsis-text);
+  transition: background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-selection-action-bar] button:hover,
+[data-apsis-root-shell] [data-selection-action-bar] button:focus-visible,
+body[data-apsis-root-active='true'] > :not(#root) [data-selection-action-bar] button:hover,
+body[data-apsis-root-active='true'] > :not(#root) [data-selection-action-bar] button:focus-visible,
+body[data-apsis-root-active='true'] > :not(#root)[data-selection-action-bar] button:hover,
+body[data-apsis-root-active='true'] > :not(#root)[data-selection-action-bar] button:focus-visible {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-quote-preview] {
+  padding-inline: var(--apsis-space-1);
+  border-radius: var(--apsis-radius-xs);
+  background: var(--apsis-fill-2);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-quote-popover],
+body[data-apsis-root-active='true'] > :not(#root) [data-quote-popover] {
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+[data-apsis-root-shell] [data-action-card] {
+  background: var(--apsis-glass-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-lg);
+  box-shadow: var(--apsis-glass-elevation);
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-action-card] {
+    background: var(--apsis-surface-1);
+  }
 }

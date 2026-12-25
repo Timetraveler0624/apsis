@@ -2,9 +2,10 @@
 /**
  * Build & wrap a `dsh.client` browser bundle into `window.__ModuleLoader__.load({ id, factory })`.
  * Supports lightningcss-compiled CSS Modules (`*.module.css`), global CSS (`*.css`),
- * prepend-ordered stylesheets (`*.css?prepend`, e.g. `@layer` declarations), inline CSS
- * text (`*.css?inline`), and lifecycle-managed DOM injection via `virtual:apsis-styles`
- * (zero top-level DOM side effects for zero-residue hot disable on DSH 0.2.2-rc.3).
+ * prepend-ordered stylesheets (`*.css?prepend`, e.g. `@layer` declarations), tail-anchored
+ * stylesheets (`*.css?tail`, e.g. `host-overrides.css` pinned after DSH 0.3.0 `DocumentStyles`),
+ * inline CSS text (`*.css?inline`), and lifecycle-managed DOM injection via `virtual:apsis-styles`
+ * (zero top-level DOM side effects for zero-residue hot disable on DSH 0.3.0-rc.5).
  *
  * Usage: node scripts/normalize-client-banner.mjs [--pkg-dir <dir>] [--entry <relPath>] [--out <relPath>]
  */
@@ -36,22 +37,141 @@ const VIRTUAL_STYLES_ID = '\0apsis-styles-runtime.mjs'
 const CSS_MODULE_PREFIX = '\0apsis-css-module:'
 const CSS_GLOBAL_PREFIX = '\0apsis-css-global:'
 const CSS_PREPEND_PREFIX = '\0apsis-css-prepend:'
+const CSS_TAIL_PREFIX = '\0apsis-css-tail:'
 const CSS_INLINE_PREFIX = '\0apsis-css-inline:'
 const CSS_VIRTUAL_SUFFIX = '.mjs'
 
 const APSIS_STYLES_RUNTIME_SOURCE = `
 export const apsisStyles = [];
 const byId = new Map();
+const TAIL_COORDINATOR_KEY = Symbol.for('apsis.styles.tailCoordinator');
+
+function getOrCreateTailCoordinator(targetDoc) {
+  const head = targetDoc.head;
+  let coordinator = targetDoc[TAIL_COORDINATOR_KEY];
+  if (coordinator && coordinator.head === head) {
+    return coordinator;
+  }
+  if (coordinator && typeof coordinator.disposeAll === 'function') {
+    coordinator.disposeAll();
+  }
+  const groups = [];
+  let syncing = false;
+  let observer = null;
+
+  const collectOrderedTailElements = () => {
+    const ordered = [];
+    for (const group of groups) {
+      for (const el of group) {
+        if (el.isConnected || el.parentNode === head) {
+          ordered.push(el);
+        }
+      }
+    }
+    return ordered;
+  };
+
+  const ensureTailOrder = () => {
+    if (syncing) return;
+    const ordered = collectOrderedTailElements();
+    if (ordered.length === 0) return;
+    // Check whether all active tail elements (in group registration order) are already
+    // the final contiguous element children of head.
+    let node = head.lastElementChild;
+    let alreadyAtTail = true;
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      if (node !== ordered[i]) {
+        alreadyAtTail = false;
+        break;
+      }
+      node = node ? node.previousElementSibling : null;
+    }
+    if (alreadyAtTail) return;
+    syncing = true;
+    try {
+      for (const el of ordered) {
+        if (el.isConnected || el.parentNode === head) {
+          head.appendChild(el);
+        }
+      }
+    } finally {
+      if (observer && typeof observer.takeRecords === 'function') {
+        observer.takeRecords();
+      }
+      syncing = false;
+    }
+  };
+
+  const ensureObserver = () => {
+    if (observer || groups.length === 0) return;
+    const ObserverCtor =
+      targetDoc.defaultView && typeof targetDoc.defaultView.MutationObserver === 'function'
+        ? targetDoc.defaultView.MutationObserver
+        : typeof MutationObserver === 'function'
+          ? MutationObserver
+          : null;
+    if (!ObserverCtor) return;
+    observer = new ObserverCtor(() => {
+      ensureTailOrder();
+    });
+    observer.observe(head, { childList: true });
+  };
+
+  const teardownIfEmpty = () => {
+    if (groups.length > 0) return;
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    if (targetDoc[TAIL_COORDINATOR_KEY] === coordinator) {
+      delete targetDoc[TAIL_COORDINATOR_KEY];
+    }
+  };
+
+  coordinator = {
+    head,
+    register(tailElements) {
+      if (!tailElements || tailElements.length === 0) {
+        return () => {};
+      }
+      const group = tailElements.slice();
+      groups.push(group);
+      ensureObserver();
+      ensureTailOrder();
+      let unregistered = false;
+      return () => {
+        if (unregistered) return;
+        unregistered = true;
+        const idx = groups.indexOf(group);
+        if (idx !== -1) groups.splice(idx, 1);
+        if (groups.length === 0) {
+          teardownIfEmpty();
+        } else {
+          ensureTailOrder();
+        }
+      };
+    },
+    disposeAll() {
+      groups.length = 0;
+      teardownIfEmpty();
+    },
+  };
+
+  targetDoc[TAIL_COORDINATOR_KEY] = coordinator;
+  return coordinator;
+}
 
 export function registerStyle(id, css, options) {
   const prepend = Boolean(options && options.prepend);
+  const tail = !prepend && Boolean(options && options.tail);
   const existing = byId.get(id);
   if (existing !== undefined) {
     existing.css = css;
     existing.prepend = prepend;
+    existing.tail = tail;
     return;
   }
-  const entry = { id, css, prepend };
+  const entry = { id, css, prepend, tail };
   byId.set(id, entry);
   apsisStyles.push(entry);
 }
@@ -63,8 +183,10 @@ export function mountApsisStyles(doc) {
   }
   const head = targetDoc.head;
   const mounted = [];
+  const tailMounted = [];
   const prependEntries = apsisStyles.filter(entry => entry.prepend);
-  const appendEntries = apsisStyles.filter(entry => !entry.prepend);
+  const appendEntries = apsisStyles.filter(entry => !entry.prepend && !entry.tail);
+  const tailEntries = apsisStyles.filter(entry => entry.tail);
 
   const prependAnchor = head.firstChild;
   for (const entry of prependEntries) {
@@ -84,14 +206,31 @@ export function mountApsisStyles(doc) {
     mounted.push(el);
   }
 
+  for (const entry of tailEntries) {
+    const el = targetDoc.createElement('style');
+    el.setAttribute('data-apsis-style', entry.id);
+    el.setAttribute('data-apsis-style-placement', 'tail');
+    el.textContent = entry.css;
+    head.appendChild(el);
+    mounted.push(el);
+    tailMounted.push(el);
+  }
+
   let disposed = false;
+  const unregisterTail =
+    tailMounted.length > 0
+      ? getOrCreateTailCoordinator(targetDoc).register(tailMounted)
+      : () => {};
+
   return () => {
     if (disposed) return;
     disposed = true;
+    unregisterTail();
     for (const el of mounted) {
       el.remove();
     }
     mounted.length = 0;
+    tailMounted.length = 0;
   };
 }
 `
@@ -135,6 +274,10 @@ function createApsisCssPlugin(pkgName, pkgDir) {
         if (source.endsWith('.css?prepend')) {
           const abs = resolveCssPath(pkgDir, source.slice(0, -'?prepend'.length), importer)
           return `${CSS_PREPEND_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+        }
+        if (source.endsWith('.css?tail')) {
+          const abs = resolveCssPath(pkgDir, source.slice(0, -'?tail'.length), importer)
+          return `${CSS_TAIL_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
         }
         if (source.endsWith('.module.css')) {
           const abs = resolveCssPath(pkgDir, source, importer)
@@ -188,9 +331,14 @@ function createApsisCssPlugin(pkgName, pkgDir) {
         }
       }
 
-      if (id.startsWith(CSS_PREPEND_PREFIX) || id.startsWith(CSS_GLOBAL_PREFIX)) {
+      if (
+        id.startsWith(CSS_PREPEND_PREFIX)
+        || id.startsWith(CSS_TAIL_PREFIX)
+        || id.startsWith(CSS_GLOBAL_PREFIX)
+      ) {
         const prepend = id.startsWith(CSS_PREPEND_PREFIX)
-        const prefix = prepend ? CSS_PREPEND_PREFIX : CSS_GLOBAL_PREFIX
+        const tail = id.startsWith(CSS_TAIL_PREFIX)
+        const prefix = prepend ? CSS_PREPEND_PREFIX : tail ? CSS_TAIL_PREFIX : CSS_GLOBAL_PREFIX
         const fileId = id.slice(prefix.length, -CSS_VIRTUAL_SUFFIX.length)
         const styleId = deterministicStyleId(pkgName, pkgDir, fileId)
         const source = readFileSync(fileId)
@@ -202,7 +350,7 @@ function createApsisCssPlugin(pkgName, pkgDir) {
         return {
           code:
             `import { registerStyle } from ${JSON.stringify(VIRTUAL_STYLES_SPECIFIER)};\n` +
-            `registerStyle(${JSON.stringify(styleId)}, ${JSON.stringify(code.toString())}, { prepend: ${String(prepend)} });\n` +
+            `registerStyle(${JSON.stringify(styleId)}, ${JSON.stringify(code.toString())}, { prepend: ${String(prepend)}, tail: ${String(tail)} });\n` +
             `export {};\n`,
           moduleSideEffects: 'no-treeshake',
         }
@@ -235,7 +383,10 @@ export async function buildClientBundle(options = {}) {
   }
 
   const extraExternals = Array.isArray(manifest.dsh?.client?.external) ? manifest.dsh.client.external : []
-  const externals = [...new Set([...PLATFORM_MODULES, ...extraExternals])]
+  const platformClientSubpaths = PLATFORM_MODULES
+    .filter(mod => mod.startsWith('@deepseek-ai/'))
+    .map(mod => `${mod}/client`)
+  const externals = [...new Set([...PLATFORM_MODULES, ...platformClientSubpaths, ...extraExternals])]
 
   const tempOutDir = mkdtempSync(join(tmpdir(), 'apsis-client-staging-'))
 
@@ -250,6 +401,9 @@ export async function buildClientBundle(options = {}) {
       dts: false,
       sourcemap: false,
       clean: true,
+      define: {
+        'process.env.NODE_ENV': JSON.stringify('production'),
+      },
       plugins: [createApsisCssPlugin(manifest.name, pkgDir)],
       outputOptions: {
         exports: 'named',

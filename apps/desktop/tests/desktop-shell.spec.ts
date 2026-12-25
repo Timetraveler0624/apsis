@@ -50,7 +50,7 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           mode?: string
           appUserModelId?: string
           defaultHotkey?: string | null
-          deepSeekDesktopPlatform?: 'darwin' | 'win32' | null
+          deepSeekDesktopPlatform?: 'darwin' | 'win32' | 'linux' | null
           hostPid: number
           port: number
           homeDir: string
@@ -153,7 +153,9 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         })
 
         const expectedDesktopPlatform =
-          process.platform === 'win32' || process.platform === 'darwin' ? process.platform : null
+          process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
+            ? process.platform
+            : null
 
         expect(result.mode).toBe('clean')
         expect(result.appUserModelId).toBe('com.apsis.desktop.clean')
@@ -296,7 +298,7 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         mode: string
         appUserModelId: string
         defaultHotkey: string
-        deepSeekDesktopPlatform: 'darwin' | 'win32' | null
+        deepSeekDesktopPlatform: 'darwin' | 'win32' | 'linux' | null
         hostPid: number
         port: number
         homeDir: string
@@ -374,7 +376,9 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         ])
 
         const expectedDesktopPlatform =
-          process.platform === 'win32' || process.platform === 'darwin' ? process.platform : null
+          process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
+            ? process.platform
+            : null
 
         expect(prodRes.mode).toBe('prod')
         expect(prodRes.appUserModelId).toBe('com.apsis.desktop')

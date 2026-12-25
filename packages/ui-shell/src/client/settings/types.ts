@@ -393,7 +393,7 @@ export interface SettingsModelsState {
   readonly credentialError: string | null
   readonly providers: readonly SettingsProviderRow[]
   readonly catalogGroups: readonly SettingsModelCatalogGroup[]
-  /** True once `remote.session.modelCatalog()` has returned a live response (false while session RPC is absent/failed). */
+  /** True once `remote.models.catalog()` has returned a live response (false while models RPC is absent/failed). */
   readonly catalogLoaded?: boolean
   /** Last namespace revision directly returned by this adapter's `remote.settings.mutate(...)` response. */
   readonly lastMutatedRevisions?: Readonly<Record<string, number>>

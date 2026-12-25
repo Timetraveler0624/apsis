@@ -8,7 +8,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord, type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  createStoreSession,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-client-store', () => ({
@@ -52,13 +58,12 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const NativeToolRegistryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistenceMod = await imp(
   baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
@@ -105,15 +110,16 @@ async function bootMemoryHost(root: string) {
 
   const ctx = new Context()
   await ctx.plugin(LlmMod.default)
-  await ctx.plugin(SessionModule.default)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(Projections)
   await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
   await ctx.plugin(SqliteQuery, { path: join(root, 'session-query.sqlite') })
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
 
   class MockAdapter extends LlmAdapter {
     resolveModel(provider: string, model: string) {
@@ -219,7 +225,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
       await sleep(15)
 
       // 3. Dreaming item for the same session
-      const dreamSession = host.ctx.sessions.create(sid as SessionId, { cwd: root })
+      const dreamSession = await createStoreSession(host.ctx, sid as SessionId, { cwd: root })
       dreamSession.append('turn/start', { turn: 1 })
       dreamSession.append(
         'user/message',
@@ -544,7 +550,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
         expect(unarchiveCalls).toContain('cold-delete-me')
 
         // 5. Legacy call without `forbidLive` still deletes a resident session cleanly
-        const legacyLive = host.ctx.sessions.create('legacy-live-ok' as SessionId, { cwd: root })
+        const legacyLive = await createStoreSession(host.ctx, 'legacy-live-ok' as SessionId, { cwd: root })
         const legacyDel = await mem.deleteSessionCascade(String(legacyLive.id))
         expect(legacyDel.sessionId).toBe('legacy-live-ok')
         expect(host.ctx.sessions.get(legacyLive.id)).toBeUndefined()
@@ -686,8 +692,8 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
         expect(existsSync(encodedDir)).toBe(false)
         expect(existsSync(legacySibling)).toBe(false)
 
-        // 12. Codex #13: Symbol.for host-root registry survives and holds live map on ctx.root
-        const symReg = (host.ctx.root as unknown as Record<symbol, unknown>)[
+        // 12. Codex #13: Symbol.for host-root registry survives and holds live map on ctx[Context.root]
+        const symReg = (host.ctx[Context.root] as unknown as Record<symbol, unknown>)[
           Symbol.for('apsis.memory.liveSessionRegistry.v1')
         ]
         expect(symReg).toBeDefined()
@@ -849,7 +855,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
     try {
       const mem = host.ctx.apsisMemory
       const sid = 'sess-regen-dream-1'
-      const session = host.ctx.sessions.create(sid as SessionId, { cwd: root })
+      const session = await createStoreSession(host.ctx, sid as SessionId, { cwd: root })
 
       // Turn 1 (normal, kept!)
       session.append('turn/start', { turn: 1 })
@@ -998,7 +1004,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
     try {
       const mem = host.ctx.apsisMemory
       const sid = 'sess-readonly-rb'
-      const session = host.ctx.sessions.create(sid as SessionId, { cwd: root })
+      const session = await createStoreSession(host.ctx, sid as SessionId, { cwd: root })
 
       // Set session to `readonly` BEFORE starting, with a pre-existing persisted memory item citing `s_sess-readonly-rb#t1`
       // (e.g. a session that later became readonly or forked/reopened readonly with existing turn provenance).
@@ -1249,7 +1255,7 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
     try {
       const mem = host.ctx.apsisMemory
       const sid = 'sess-reactivate-v1'
-      const sess = host.ctx.sessions.create(sid as SessionId, { meta: { cwd: root } })
+      const sess = await createStoreSession(host.ctx, sid as SessionId, { meta: { cwd: root } })
       mem.bindSessionToAgent(sess, 'liora')
 
       // Turn 1 (v1)

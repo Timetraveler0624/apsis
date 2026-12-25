@@ -336,12 +336,59 @@ export function apply(ctx: Context): void {
   ctx.inject(['apsisBrowser' as never], child => {
     const service = (child as unknown as { apsisBrowser?: BrowserServiceApi }).apsisBrowser
     if (!service) return
+    // DSH 0.3.0 removed `tools.register(def, { when })`. `apsisBrowser.enabled` is a global
+    // (not per-agent) switch whose `loader/volatile-update` event fires only on the `apsis-browser`
+    // plugin fiber, so we subscribe directly to the service's lightweight enabled-state channel
+    // (without triggering `subscribeStream` screencast capture) to dynamically register/dispose.
+    const readEnabled = (): boolean => {
+      if (typeof service.getSnapshot !== 'function') return true
+      try {
+        return Boolean(service.getSnapshot().enabled)
+      } catch {
+        return false
+      }
+    }
     child.effect(() => {
-      const dispose = child.tools.register(createBrowserToolDefinition(service, child), {
-        when: () => (typeof service.getSnapshot === 'function' ? service.getSnapshot().enabled : true),
-      })
+      let dispose: (() => void) | undefined
+      let active = true
+      const sync = (enabled: boolean = readEnabled()): void => {
+        if (!active) return
+        if (enabled) {
+          if (!dispose) {
+            const handle = child.tools.register(createBrowserToolDefinition(service, child))
+            dispose = typeof handle === 'function' ? handle : () => {}
+          }
+        } else if (dispose) {
+          const current = dispose
+          dispose = undefined
+          current()
+        }
+      }
+      const offEnabled =
+        typeof service.subscribeEnabled === 'function'
+          ? service.subscribeEnabled(enabled => sync(enabled))
+          : undefined
+      try {
+        sync()
+      } catch (err) {
+        active = false
+        if (typeof offEnabled === 'function') {
+          try {
+            offEnabled()
+          } catch {
+            // Ignore unsubscribe failures while rolling back failed initial registration
+          }
+        }
+        throw err
+      }
       return () => {
-        if (typeof dispose === 'function') dispose()
+        active = false
+        if (typeof offEnabled === 'function') offEnabled()
+        if (dispose) {
+          const current = dispose
+          dispose = undefined
+          current()
+        }
       }
     })
   })

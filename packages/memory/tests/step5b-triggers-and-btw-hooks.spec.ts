@@ -8,15 +8,20 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createAssistantMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import {
-  appendPluginRecord,
   buildForkSeed,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   SessionLogOffset,
+  type Session,
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  createTestSession,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisMemory, {
   buildDeterministicSessionHandoff,
@@ -69,7 +74,7 @@ function makeSession(options: {
     isSeeded: options.isSeeded ?? false,
     ...(options.parentSession ? { parentSession: SessionId(options.parentSession) } : {}),
   }
-  return Session.create(
+  return createTestSession(
     sid,
     options.seed,
     header,
@@ -828,26 +833,26 @@ describe('Step 5B Memory Hooks (Triggers Dreaming/Governance + /btw Monotonic & 
   it('preserves parent byte-identical frozen system prefix on seeded /btw readonly fork for Prefix KV Cache hits while blocking memory_remember', async () => {
     const sandbox = makeSandbox()
     const LlmMod = await loadMod(pkgReq.resolve('@deepseek-ai/dsh-llm'))
-    const SessionModule = await loadMod(pkgReq.resolve('@deepseek-ai/dsh-session'))
     const AgentRegistry = (await loadMod(pkgReq.resolve('@deepseek-ai/dsh-agent'))).default
     const SystemPrompt = (await loadMod(pkgReq.resolve('@deepseek-ai/dsh-system-prompt'))).default
     const ToolRuntime = (await loadMod(pkgReq.resolve('@deepseek-ai/dsh-tools'))).default
     const AgentLoop = (await loadMod(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-    const NativeToolExecutorMod = await loadMod(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-    const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+    const NativeToolRegistryMod = await loadMod(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+    const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
     const Projections = (await loadMod(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 
     const ctx = new Context()
     const capturedRequests: any[] = []
 
     await ctx.plugin(LlmMod.default)
-    await ctx.plugin(SessionModule.default)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     class CaptureAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {

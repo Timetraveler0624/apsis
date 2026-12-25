@@ -225,6 +225,8 @@ export interface BrowserServiceApi {
   ): Promise<BrowserToolResult>
   executeUiAction(req: BrowserUiActionRequest): Promise<BrowserUiActionResponse>
   subscribeStream(listener: (event: { readonly type: 'snapshot'; readonly data: BrowserPublicSnapshot } | { readonly type: 'frame'; readonly data: BrowserFrameEvent }) => void): () => void
+  /** Subscribe to lightweight `enabled` config changes without starting screencast capture. */
+  subscribeEnabled(listener: (enabled: boolean) => void): () => void
   testRemoteCdp(cdpUrl?: string): Promise<{ readonly ok: boolean; readonly browser?: string; readonly protocolVersion?: string; readonly targetsCount?: number; readonly error?: string }>
   closeBrowser(reason?: string): Promise<void>
 }

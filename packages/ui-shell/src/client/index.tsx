@@ -1,6 +1,6 @@
 import '../styles/tokens.css?prepend'
 import '../../lib/fonts/fonts.css'
-import './theme/host-overrides.css'
+import './theme/host-overrides.css?tail'
 import { mountApsisStyles } from 'virtual:apsis-styles'
 import {
   useCallback,
@@ -110,7 +110,7 @@ import {
   type OnboardingAccountSnapshotLike,
   type OnboardingAccountUiServiceLike,
   type OnboardingRemoteAccountLike,
-  type OnboardingRemoteSessionLike,
+  type OnboardingRemoteModelsLike,
 } from './onboarding/index.js'
 import { registerBatch2PrismSlots, type PrismModelDirectoryLike } from './prism/index.js'
 import { createArtifactsController, type ArtifactsControllerHandle } from './artifacts/index.js'
@@ -598,16 +598,6 @@ function ConnectedApsisShellBody({
     () => (onboardingController ? onboardingController.store.getSnapshot() : null),
     () => (onboardingController ? onboardingController.store.getSnapshot() : null),
   )
-  const onboardingSuppressed =
-    layoutState.posture === 'page' || layoutState.posture === 'atlas'
-  const onboardingCardOpen = Boolean(
-    onboardingSnapshot &&
-      onboardingSnapshot.status === 'ready' &&
-      onboardingSnapshot.needsModel &&
-      onboardingSnapshot.presentation === 'open' &&
-      !onboardingSuppressed,
-  )
-
   const shellRef = useRef<HTMLDivElement>(null)
   const rightbarRef = useRef<HTMLElement>(null)
   const [metrics, setMetrics] = useState<ShellMetrics>(DEFAULT_SHELL_METRICS)
@@ -665,6 +655,15 @@ function ConnectedApsisShellBody({
     : layoutState.panelInfo.activePanelId
   const activePanelId = normalizeWorkshopPanelId(rawActivePanelId)
   const isLoungeActive = isLoungePanelId(activePanelId)
+  const onboardingSuppressed =
+    layoutState.posture === 'page' || layoutState.posture === 'atlas' || isLoungeActive
+  const onboardingCardOpen = Boolean(
+    onboardingSnapshot &&
+      onboardingSnapshot.status === 'ready' &&
+      onboardingSnapshot.needsModel &&
+      onboardingSnapshot.presentation === 'open' &&
+      !onboardingSuppressed,
+  )
 
   const loungeRightbarState = useSyncExternalStore(
     useCallback(
@@ -1409,6 +1408,76 @@ export const name = 'apsis-ui-shell-client'
 export const inject = ['slots', 'theme', 'locale', 'shortcuts']
 
 export function apply(ctx: ClientContextLike): void {
+  // 0. Default DSH 0.3.0 `ui-session-panel` to collapsed on first launch when no user preference
+  //    has been saved yet (docked mode keeps explicit-toggle-only behavior with zero click-outside
+  //    auto-dismissal). If `ui-session-panel` already instantiated its store before `ui-shell`
+  //    applied, perform one silent initial collapse so first boot stays uncluttered.
+  const SESSION_PANEL_PINNED_KEY = 'dsh.sessionPanel.pinned'
+  let shouldSyncInitialSessionPanelCollapse = false
+  try {
+    if (
+      typeof localStorage !== 'undefined' &&
+      localStorage.getItem(SESSION_PANEL_PINNED_KEY) === null
+    ) {
+      localStorage.setItem(SESSION_PANEL_PINNED_KEY, 'false')
+      shouldSyncInitialSessionPanelCollapse = true
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+  if (shouldSyncInitialSessionPanelCollapse && typeof document !== 'undefined') {
+    ctx.effect(() => {
+      const hasSessionPanelAlready = (() => {
+        try {
+          return ctx.get?.('sessionPanelActivities') !== undefined
+        } catch {
+          return false
+        }
+      })()
+      if (!hasSessionPanelAlready) return () => {}
+      let settled = false
+      let observer: MutationObserver | null = null
+      const stop = (): void => {
+        if (settled) return
+        settled = true
+        observer?.disconnect()
+        observer = null
+      }
+      const tryCollapseOnce = (): boolean => {
+        if (settled) return true
+        try {
+          if (localStorage.getItem(SESSION_PANEL_PINNED_KEY) !== 'false') {
+            stop()
+            return true
+          }
+        } catch {
+          // Proceed with DOM check
+        }
+        const toggle = document.querySelector<HTMLButtonElement>(
+          "[data-apsis-root-shell] [data-session-panel-toggle][aria-expanded='true']:not([aria-disabled='true'])",
+        )
+        if (!toggle) return false
+        const panel = document.querySelector("[data-apsis-root-shell] [data-session-panel='docked']")
+        if (!panel) return false
+        stop()
+        toggle.click()
+        return true
+      }
+      if (!tryCollapseOnce() && typeof MutationObserver !== 'undefined') {
+        observer = new MutationObserver(() => {
+          tryCollapseOnce()
+        })
+        observer.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['aria-expanded', 'aria-disabled', 'data-session-panel'],
+        })
+      }
+      return stop
+    }, 'apsis-ui-shell: default session panel collapsed on first launch')
+  }
+
   // 1. Register Apsis shell i18n dictionary (falls back to 'common' automatically in ui-locale).
   ctx.effect(
     () => ctx.locale.register(APSIS_SHELL_LOCALE_NS, APSIS_SHELL_LOCALES),
@@ -1421,41 +1490,74 @@ export function apply(ctx: ClientContextLike): void {
 
   ctx.effect(() => {
     const disposeStyles = mountApsisStyles()
-    const disposeFavicons = mountApsisBrandFavicons()
-    let disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
-    let refreshingOverrides = false
+    let disposeFavicons: (() => void) | null = null
+    let disposeOverrides: (() => void) | null = null
+    let presenter: ApsisThemePresenter | null = null
+    let offTheme: (() => void) | null = null
 
-    const refreshOverrides = (): void => {
-      if (refreshingOverrides) return
-      refreshingOverrides = true
+    const cleanup = (): void => {
+      refreshThemeOverrides = null
       try {
-        // Atomic replacement keeps the override layer continuously mounted (no intermediate native flash)
-        // while bumping `ThemeRuntime.revision` so xterm `TerminalScreen` repaints its palette immediately.
-        disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+        offTheme?.()
       } finally {
-        refreshingOverrides = false
+        offTheme = null
+        try {
+          presenter?.dispose()
+        } finally {
+          presenter = null
+          try {
+            disposeOverrides?.()
+          } finally {
+            disposeOverrides = null
+            try {
+              disposeFavicons?.()
+            } finally {
+              disposeFavicons = null
+              disposeStyles()
+            }
+          }
+        }
       }
     }
-    refreshThemeOverrides = refreshOverrides
 
-    const presenter = new ApsisThemePresenter({
-      onApsisThemeChange: refreshOverrides,
-    })
-    presenter.start()
-    presenter.apply(ctx.theme.getTheme())
+    try {
+      disposeFavicons = mountApsisBrandFavicons()
+      disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+      let refreshingOverrides = false
 
-    const offTheme = ctx.on('theme/change', (snapshot) => {
-      presenter.apply(snapshot)
-    })
+      const refreshOverrides = (): void => {
+        if (refreshingOverrides) return
+        refreshingOverrides = true
+        try {
+          // Atomic replacement keeps the override layer continuously mounted (no intermediate native flash)
+          // while bumping `ThemeRuntime.revision` so xterm `TerminalScreen` repaints its palette immediately.
+          disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+        } finally {
+          refreshingOverrides = false
+        }
+      }
+      refreshThemeOverrides = refreshOverrides
 
-    return () => {
-      refreshThemeOverrides = null
-      offTheme()
-      presenter.dispose()
-      disposeOverrides()
-      disposeFavicons()
-      disposeStyles()
+      const activePresenter = new ApsisThemePresenter({
+        onApsisThemeChange: refreshOverrides,
+      })
+      presenter = activePresenter
+      activePresenter.start()
+      activePresenter.apply(ctx.theme.getTheme())
+
+      offTheme = ctx.on('theme/change', (snapshot) => {
+        activePresenter.apply(snapshot)
+      })
+    } catch (err) {
+      try {
+        cleanup()
+      } catch {
+        // Preserve original theme-init error while rolling back mounted styles and observers
+      }
+      throw err
     }
+
+    return cleanup
   }, 'apsis-ui-shell: styles and theme takeover')
 
   // 3. Layout service, 6-passthrough-slot indirection for per-slot ErrorBoundary reload, & shortcuts.
@@ -1930,8 +2032,8 @@ export function apply(ctx: ClientContextLike): void {
       getAccountUi: () => safeGetService<OnboardingAccountUiServiceLike>('accountUi'),
       getRemoteAccount: () =>
         (safeRemote as unknown as { readonly account?: OnboardingRemoteAccountLike }).account,
-      getRemoteSession: () =>
-        (safeRemote as unknown as { readonly session?: OnboardingRemoteSessionLike }).session,
+      getRemoteModels: () =>
+        (safeRemote as unknown as { readonly models?: OnboardingRemoteModelsLike }).models,
       getLocale: () => {
         try {
           return settingsAdapter.appearance.locale.getSnapshot().active || 'zh'

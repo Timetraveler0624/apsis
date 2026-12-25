@@ -20,10 +20,10 @@ import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-settings'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, normalizeApiKey, type ApiKeyRejection } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import {
-  assertUsableApiKey,
+  INVALID_CREDENTIAL_CODE,
   LlmError,
   resolveImageAttachmentAccess,
   type AdapterRegistrationHandle,
@@ -159,6 +159,15 @@ declare module '@deepseek-ai/cordis' {
 }
 
 interface HostConnectionGate {
+  admit?(req: IncomingMessage):
+    | {
+        readonly peer?: {
+          readonly principal?: { readonly kind?: string }
+          readonly signal?: { readonly aborted?: boolean }
+        }
+        readonly rejection?: number
+      }
+    | undefined
   requestRejection?(req: IncomingMessage): number | undefined
 }
 
@@ -389,7 +398,18 @@ export function apply(ctx: Context, config: Config): void {
     const hit = credentials !== undefined
       ? (await credentials.resolve(ref))?.value
       : launchEnvironmentOf(ctx).get(ref)?.value
-    if (hit !== undefined && hit.length > 0) return assertUsableApiKey(hit, 'llm-pi-ai', ref)
+    if (hit !== undefined && hit.length > 0) {
+      // A stored key picks up surrounding whitespace, which is trimmed. Any other defect fails here, where the
+      // reference to fix can be named, instead of inside `fetch`. The key never enters the text.
+      const checked = normalizeApiKey(hit)
+      if (checked.ok) return checked.value
+      const defect: Record<ApiKeyRejection, string> = {
+        empty: `is blank; set ${ref} to the raw key (the web Models page writes it) or export it in the launching environment`,
+        illegalCharacters: 'contains characters no HTTP header can carry;'
+          + ` set ${ref} to the raw key alone (the web Models page writes it)`,
+      }
+      throw new LlmError(`llm-pi-ai: the API key resolved from ${ref} ${defect[checked.reason]}`, INVALID_CREDENTIAL_CODE)
+    }
     throw new LlmError(
       `llm-pi-ai: no credential for provider route "${provider}"; its profile resolves ${ref}, which is not`
         + ` set — store ${ref} through the credentials service (the web Models page writes it) or export it,`
@@ -674,8 +694,24 @@ export function apply(ctx: Context, config: Config): void {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
         const conn = (ctx as unknown as { get?(k: 'connection'): HostConnectionGate | undefined }).get?.('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') return 503
-        return conn.requestRejection(req)
+        if (!conn) return 503
+        const target =
+          (conn as unknown as Record<symbol, HostConnectionGate | undefined>)[Symbol.for('cordis.original')] ??
+          conn
+        if (typeof target.admit === 'function') {
+          const admission = target.admit(req)
+          if (!admission || typeof admission !== 'object') return 403
+          if (typeof admission.rejection === 'number') return admission.rejection
+          const peer = admission.peer
+          if (!peer || peer.signal?.aborted) return 401
+          const kind = peer.principal?.kind
+          if (kind !== undefined && kind !== 'owner') return 403
+          return undefined
+        }
+        if (typeof target.requestRejection === 'function') {
+          return target.requestRejection(req)
+        }
+        return 503
       }
       webBridge = mountLlmPiWebRoutes(child.webServer, service, rejectUnauthorized, (where, err) => {
         ctx.logger.warn('llm-pi-ai: HTTP route error (%s): %s', where, String(err))

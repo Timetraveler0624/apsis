@@ -33,7 +33,10 @@ import {
   createApsisHistoryLookupToolViewSlot,
   SESSION_HISTORY_LOOKUP_TOOL_NAME,
 } from './HistoryLookupToolRow.js'
-import { createApsisCompactionNodeSlot } from './ApsisCompactionNode.js'
+import {
+  createApsisCompactionNodeSlot,
+  extractCompactionSummaryText,
+} from './ApsisCompactionNode.js'
 import {
   createApsisModelRetryNodeSlot,
   createApsisTurnErrorNodeSlot,
@@ -747,7 +750,148 @@ export function registerUx3ChatSlots(
     await retrySessionTurn(recovery)
   }
 
-  const ApsisCompactionSlot = createApsisCompactionNodeSlot(resolveT)
+  const resolveCompactionAddress = (
+    sessionId: string,
+  ):
+    | { readonly kind: 'session'; readonly sessionId: string }
+    | {
+        readonly kind: 'subagent'
+        readonly parentSessionId: string
+        readonly childSessionId: string
+        readonly mode: string
+      } => {
+    try {
+      const sessionsCarrier = ctx as unknown as {
+        get?(
+          key: string,
+        ): {
+          subagentAddress?(
+            sid: string,
+          ):
+            | {
+                readonly parentSessionId: string
+                readonly childSessionId: string
+                readonly mode: string
+              }
+            | undefined
+        } | undefined
+      }
+      const child = sessionsCarrier.get?.('sessions')?.subagentAddress?.(sessionId)
+      if (child) {
+        return { kind: 'subagent', ...child }
+      }
+    } catch {
+      // Fall back to regular session address.
+    }
+    return { kind: 'session', sessionId }
+  }
+
+  const readRemoteSessionEvents = ():
+    | {
+        events?(
+          req: {
+            readonly address: unknown
+            readonly throughSeq: number
+            readonly maxMessages: number
+          },
+          signal?: AbortSignal,
+        ): Promise<
+          | {
+              readonly ok: true
+              readonly value: {
+                readonly records: readonly {
+                  readonly event: {
+                    readonly seq?: number
+                    readonly type?: unknown
+                    readonly data?: unknown
+                  }
+                }[]
+              }
+            }
+          | { readonly ok: false; readonly error?: { readonly message?: string } }
+        >
+      }
+    | undefined => {
+    try {
+      const dotted = ctx.get?.('remote.session') as
+        | { events?: unknown }
+        | undefined
+      if (dotted && typeof dotted.events === 'function') {
+        return dotted as ReturnType<typeof readRemoteSessionEvents>
+      }
+    } catch {
+      // Ignore missing dotted Cordis subservice.
+    }
+    try {
+      const remote = ctx.get?.('remote') as
+        | { readonly session?: { events?: unknown } }
+        | undefined
+      if (remote?.session && typeof remote.session.events === 'function') {
+        return remote.session as ReturnType<typeof readRemoteSessionEvents>
+      }
+    } catch {
+      // Ignore Cordis 4 uninjected proxy errors.
+    }
+    return undefined
+  }
+
+  const readSidebarRightOpener = ():
+    | {
+        openContent?(
+          kind: string,
+          payload: Record<string, unknown>,
+          opts?: { readonly key?: string },
+        ): void
+      }
+    | undefined => {
+    try {
+      const hasPreviews = Boolean(ctx.get?.('documentPreviews'))
+      if (!hasPreviews) return undefined
+      const sidebarRight = ctx.get?.('sidebarRight') as
+        | { openContent?: unknown }
+        | undefined
+      if (sidebarRight && typeof sidebarRight.openContent === 'function') {
+        return sidebarRight as ReturnType<typeof readSidebarRightOpener>
+      }
+    } catch {
+      // Ignore missing sidebarRight / documentPreviews services.
+    }
+    return undefined
+  }
+
+  const ApsisCompactionSlot = createApsisCompactionNodeSlot(resolveT, {
+    loadSummary: async (sessionId, summaryEventSeq, signal) => {
+      if (signal.aborted) return null
+      const remoteSession = readRemoteSessionEvents()
+      if (!remoteSession?.events) return null
+      const address = resolveCompactionAddress(sessionId)
+      const res = await remoteSession.events(
+        { address, throughSeq: summaryEventSeq, maxMessages: 1 },
+        signal,
+      )
+      if (signal.aborted) return null
+      if (!res.ok) {
+        throw new Error(res.error?.message || resolveT()('chat.compaction.loadFailed'))
+      }
+      const matched = res.value?.records?.find(entry => entry.event?.seq === summaryEventSeq)?.event
+      return extractCompactionSummaryText(matched)
+    },
+    canOpenSidebarPreview: () => Boolean(readSidebarRightOpener()),
+    openSidebarPreview: (sessionId, summaryEventSeq, summaryMarkdown) => {
+      const sidebarRight = readSidebarRightOpener()
+      if (!sidebarRight?.openContent) return
+      const address = resolveCompactionAddress(sessionId)
+      const identity =
+        address.kind === 'session'
+          ? [address.sessionId]
+          : [address.parentSessionId, address.childSessionId, address.mode]
+      sidebarRight.openContent(
+        'compaction-summary',
+        { summaryMarkdown },
+        { key: JSON.stringify([...identity, summaryEventSeq]) },
+      )
+    },
+  })
   const turnStatusDeps = {
     resolveT,
     onRetryTurn: retrySessionTurn,

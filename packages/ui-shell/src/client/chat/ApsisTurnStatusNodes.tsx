@@ -170,6 +170,7 @@ export function classifyTurnError(
     upperCode === 'AUTH' ||
     upperCode === 'UNAUTHORIZED' ||
     upperCode === 'INVALID_API_KEY' ||
+    upperCode === 'MODELS/PROVIDER-CREDENTIALS-UNAVAILABLE' ||
     /\b(401|403|unauthorized|invalid api key|authentication|forbidden)\b/i.test(lowerMsg)
   ) {
     return {
@@ -271,6 +272,7 @@ export function classifyTurnError(
   if (
     upperCode === 'MODEL_UNAVAILABLE' ||
     upperCode === 'MODEL_NOT_FOUND' ||
+    upperCode === 'MODELS/PROVIDER-MODELS-UNAVAILABLE' ||
     /model .*not found|no provider\/model|model unavailable/i.test(lowerMsg)
   ) {
     return {

@@ -3,7 +3,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, rmdirSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { dirname, resolve } from 'node:path'
-import { isUncNetworkPath, type ApsisFieldUiMeta, type ApsisLastError } from '@apsis-ai/core-infra'
+import {
+  isUncNetworkPath,
+  resolveConnectionRequestRejection,
+  type ApsisFieldUiMeta,
+  type ApsisLastError,
+  type HostConnectionAuthLike,
+} from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
@@ -23,17 +29,19 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import {
-  Session,
   SessionSeq,
-  appendPluginRecord,
   deriveEventMessage,
-  foldSurface,
   isReplacementSurfaceEvent,
-  pluginRecordOf,
+  type Session,
   type SessionEvent,
   type SessionId,
   type SessionLogOffset,
 } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  foldSurface,
+  pluginRecordOf,
+} from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
 import type { SkillCatalogSnapshot, SkillDefinition, SkillSummary, SkillViewOptions } from '@deepseek-ai/dsh-skill'
@@ -543,10 +551,6 @@ interface LooseMemoryService {
     readonly replacedTurnNumbers: readonly number[]
     readonly rewindDreamSeqTo?: number
   }): Promise<unknown>
-}
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
 }
 
 interface LooseSkillsRegistry {
@@ -1770,34 +1774,22 @@ export function apply(ctx: Context, config: Config = {}): void {
               isGroup = true
             }
           }
-          // `P3R2-P2-02`: Reconstruct the exact effective model-visible transcript via DSH Session surface
+          // `P3R2-P2-02`: Reconstruct the exact effective model-visible transcript via DSH `foldSurface`
           // so assistant replies, retractions, replacements, and compactions match live sessions 1-to-1.
           const projections = getSessionsSvc()?.messageProjections
-          const inheritedCount = (obs as { inheritedEventCount?: SessionLogOffset }).inheritedEventCount
-          let collected: Message[] = []
+          const collected: Message[] = []
           try {
-            const detached = Session.create(
-              obs.header?.id ?? brandString<SessionId>(cleanSid),
-              obs.events,
-              obs.header,
-              inheritedCount,
-              projections,
-            )
-            collected = detached.deriveMessages()
+            const folded = foldSurface(obs.events, projections)
+            for (const seq of folded.nodes) {
+              const ev = obs.events[seq]
+              if (!ev) continue
+              const msg = deriveEventMessage(ev, folded.projectedMessages)
+              if (msg) collected.push(msg)
+            }
           } catch {
-            try {
-              const folded = foldSurface(obs.events, projections)
-              for (const seq of folded.nodes) {
-                const ev = obs.events[seq]
-                if (!ev) continue
-                const msg = deriveEventMessage(ev, folded.projectedMessages)
-                if (msg) collected.push(msg)
-              }
-            } catch {
-              for (const ev of obs.events) {
-                const msg = deriveEventMessage(ev)
-                if (msg) collected.push(msg)
-              }
+            for (const ev of obs.events) {
+              const msg = deriveEventMessage(ev)
+              if (msg) collected.push(msg)
             }
           }
           const inferred = inferMemoryModeFromEvents(obs.events)
@@ -1926,7 +1918,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       try {
         await presetsSvc.resolve('apsis-task')
       } catch {
-        targetPresetId = presetsSvc.defaultId
+        targetPresetId = presetsSvc.defaultId ?? 'apsis-task'
       }
     }
 
@@ -5000,7 +4992,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         const assembleCtx = context as {
           agent?: Agent
           scope?: Parameters<Context['tools']['get']>[1]
-          toolSet?: Parameters<Context['tools']['get']>[2]
+          toolStep?: {
+            readonly agent?: unknown
+            readonly declarations?: readonly { readonly name: string }[]
+            declares?(entry: unknown): boolean
+          }
         }
         const agent = assembleCtx.agent
         const presetId = agent?.session ? resolvePresetForSession(agent.session, agent) : null
@@ -5011,11 +5007,23 @@ export function apply(ctx: Context, config: Config = {}): void {
           ctx as unknown as { get(k: 'tools'): Context['tools'] | undefined }
         ).get('tools')
         const toolScope = assembleCtx.scope ?? agent
+        const isToolVisible = (toolName: string): boolean => {
+          const step = assembleCtx.toolStep
+          if (step && (step.agent === undefined || step.agent === toolScope)) {
+            if (Array.isArray(step.declarations)) {
+              return step.declarations.some(entry => entry.name === toolName)
+            }
+          }
+          if (!toolsSvc || toolScope === undefined) return false
+          const entry = toolsSvc.get(toolName, toolScope)
+          if (entry === undefined) return false
+          return step?.declares ? step.declares(entry) : true
+        }
         let hasReadTool = true
         let hasPresentTool = true
-        if (toolsSvc && toolScope !== undefined) {
-          hasReadTool = toolsSvc.get('read', toolScope, assembleCtx.toolSet) !== undefined
-          hasPresentTool = toolsSvc.get('present', toolScope, assembleCtx.toolSet) !== undefined
+        if ((toolsSvc && toolScope !== undefined) || assembleCtx.toolStep !== undefined) {
+          hasReadTool = isToolVisible('read')
+          hasPresentTool = isToolVisible('present')
         } else if (isForegroundChat) {
           hasReadTool = false
           hasPresentTool = false
@@ -5977,10 +5985,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         buildSnapshot,
         req => {
           const conn = (
-            child as unknown as { get(k: 'connection'): HostConnectionGate | undefined }
+            child as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }
           ).get('connection')
-          if (!conn || typeof conn.requestRejection !== 'function') return 503
-          return conn.requestRejection(req)
+          return resolveConnectionRequestRejection(conn, req, 503)
         },
         dispatchClientAction,
         {

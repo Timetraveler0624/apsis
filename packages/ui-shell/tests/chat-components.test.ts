@@ -9,12 +9,16 @@ import { describe, expect, it, vi } from 'vitest'
 // @ts-expect-error ESM script helper without .d.ts
 import { buildClientBundle, PLATFORM_MODULES } from '../../../scripts/normalize-client-banner.mjs'
 
+const { mockMountApsisStyles } = vi.hoisted(() => ({
+  mockMountApsisStyles: vi.fn(() => () => {}),
+}))
+
 vi.mock('virtual:apsis-styles', () => ({
-  mountApsisStyles: () => () => {},
+  mountApsisStyles: mockMountApsisStyles,
 }))
 vi.mock('../src/styles/tokens.css?prepend', () => ({}))
 vi.mock('../lib/fonts/fonts.css', () => ({}))
-vi.mock('../src/client/theme/host-overrides.css', () => ({}))
+vi.mock('../src/client/theme/host-overrides.css?tail', () => ({}))
 
 import { APSIS_SHELL_LOCALE_NS, createShellTranslator } from '../src/client/i18n.js'
 import {
@@ -1348,6 +1352,51 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
         value: prevDocument,
       })
     }
+  })
+
+  it('rolls back mounted styles, favicons, and theme overrides when theme initialization throws during apply() (P2-05)', () => {
+    const disposeStylesSpy = vi.fn()
+    const disposeOverridesSpy = vi.fn()
+    mockMountApsisStyles.mockImplementationOnce(() => disposeStylesSpy)
+
+    const mockCtx = {
+      slots: {
+        provideRoot: () => () => {},
+        register: () => () => {},
+        inject: () => () => {},
+        entries: () => [],
+        entriesOfSlot: () => [],
+        subscribe: () => () => {},
+        onEntryError: () => () => {},
+      },
+      theme: {
+        getTheme: () => {
+          throw new Error('Simulated theme init boom')
+        },
+        overrideTokens: () => disposeOverridesSpy,
+      },
+      locale: {
+        register: () => () => {},
+        bind: () => tZh,
+      },
+      shortcuts: {
+        register: () => () => {},
+      },
+      reflect: {
+        provide: () => () => {},
+      },
+      get: () => undefined,
+      effect: (fn: () => (() => void) | void) => {
+        fn()
+      },
+      on: () => () => {},
+    }
+
+    expect(() =>
+      applyUiShellClient(mockCtx as unknown as Parameters<typeof applyUiShellClient>[0]),
+    ).toThrow('Simulated theme init boom')
+    expect(disposeOverridesSpy).toHaveBeenCalledTimes(1)
+    expect(disposeStylesSpy).toHaveBeenCalledTimes(1)
   })
 })
 

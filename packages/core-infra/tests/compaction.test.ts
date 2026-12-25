@@ -413,11 +413,14 @@ describe('ApsisCompactionEngine Live Threshold Hot-Update & Preset Compatibility
     await ctx.fiber.dispose()
   })
 
-  it('mounts standalone with only llm, tokenMeter, and sessions (no sessionProjections required) (#16)', async () => {
+  it('mounts standalone with its required DSH 0.3.0 injects (llm, tokenMeter, sessions, sessionProjections) without apsisCoreInfra (#16)', async () => {
     const ctx = new Context()
     ctx.provide('llm', {} as never)
     ctx.provide('tokenMeter', {} as never)
     ctx.provide('sessions', {} as never)
+    ctx.provide('sessionProjections', {
+      register: async () => ({ stateOf: () => null }),
+    } as never)
 
     await ctx.plugin(ApsisCompactionEngine, {})
     expect(ctx.get('compaction')).toBeInstanceOf(ApsisCompactionEngine)
@@ -454,6 +457,9 @@ describe('ApsisCompactionEngine Live Threshold Hot-Update & Preset Compatibility
     } as never)
     ctx.provide('tokenMeter', {} as never)
     ctx.provide('sessions', {} as never)
+    ctx.provide('sessionProjections', {
+      register: async () => ({ stateOf: () => null }),
+    } as never)
 
     // (a) Per-model retainRatio=0.4 without thresholdRatio must NOT reject plugin load
     // (b) Explicit empty summarizationProvider/Model must clear global 1M summary target and cap for 32k session model
@@ -528,6 +534,9 @@ describe('ApsisCompactionEngine Live Threshold Hot-Update & Preset Compatibility
       }),
     } as never)
     ctx.provide('sessions', {} as never)
+    ctx.provide('sessionProjections', {
+      register: async () => ({ stateOf: () => null }),
+    } as never)
     ctx.provide('apsisCoreInfra', {
       getAutoCompactionThresholdRatio: () => 0.3,
     } as never)
@@ -562,25 +571,30 @@ describe('ApsisCompactionEngine Live Threshold Hot-Update & Preset Compatibility
     }))
     expect(outboundSameModel.maxTokens).toBe(16_384)
 
-    // #11: Switch to 128k target (reserved 8,192 -> 30% threshold = 38,400, usable pressureBudget = 101,837)
+    // #11: Model-switch compaction runs on `agent/pre-step` in DSH 0.3.0-rc.5:
+    // Switch to 128k target (reserved 8,192 -> 30% threshold = 38,400, usable pressureBudget = 101,837)
     // Single 40k uncompactable user message exceeds 30% auto-threshold but fits usable capacity -> MUST succeed!
     targetWindow = 128_000
     targetDefaultMax = 8_192
     measuredTokens = 40_000
-    const switchedOk = await (
+    const preStepSwitchOk = await (
       ctx as unknown as {
         waterfall(
           name: string,
-          payload: { agent: Agent; signal: AbortSignal },
-          fallback: () => Promise<{ provider: string; model: string; maxTokens?: number }>,
-        ): Promise<{ provider: string; model: string; maxTokens?: number }>
+          payload: {
+            agent: Agent
+            signal: AbortSignal
+            modelSelection: { provider: string; model: string }
+          },
+          fallback: () => Promise<{ kind: 'continue' }>,
+        ): Promise<{ kind: 'continue' }>
       }
-    ).waterfall('agent/request', { agent, signal }, async () => ({
-      provider: 'prov-128k',
-      model: 'target-128k',
-    }))
-    expect(switchedOk.model).toBe('target-128k')
-    expect(switchedOk.maxTokens).toBeUndefined()
+    ).waterfall(
+      'agent/pre-step',
+      { agent, signal, modelSelection: { provider: 'prov-128k', model: 'target-128k' } },
+      async () => ({ kind: 'continue' as const }),
+    )
+    expect(preStepSwitchOk).toEqual({ kind: 'continue' })
 
     // #11: Single 110k uncompactable message exceeds 128k usable pressureBudget (101,837) -> MUST reject switch!
     measuredTokens = 110_000
@@ -589,14 +603,19 @@ describe('ApsisCompactionEngine Live Threshold Hot-Update & Preset Compatibility
         ctx as unknown as {
           waterfall(
             name: string,
-            payload: { agent: Agent; signal: AbortSignal },
-            fallback: () => Promise<{ provider: string; model: string; maxTokens?: number }>,
-          ): Promise<{ provider: string; model: string; maxTokens?: number }>
+            payload: {
+              agent: Agent
+              signal: AbortSignal
+              modelSelection: { provider: string; model: string }
+            },
+            fallback: () => Promise<{ kind: 'continue' }>,
+          ): Promise<{ kind: 'continue' }>
         }
-      ).waterfall('agent/request', { agent, signal }, async () => ({
-        provider: 'prov-128k',
-        model: 'target-128k',
-      })),
+      ).waterfall(
+        'agent/pre-step',
+        { agent, signal, modelSelection: { provider: 'prov-128k', model: 'target-128k' } },
+        async () => ({ kind: 'continue' as const }),
+      ),
     ).rejects.toThrow(/Cannot switch to prov-128k\/target-128k/)
 
     await ctx.fiber.dispose()
@@ -747,6 +766,9 @@ describe('Live Compaction Telemetry & Clear-Error Route (UX-3)', () => {
       }),
     } as never)
     ctx.provide('sessions', {} as never)
+    ctx.provide('sessionProjections', {
+      register: async () => ({ stateOf: () => null }),
+    } as never)
     ctx.provide('apsisCoreInfra', {
       getAutoCompactionThresholdRatio: () => 0.3,
       reportCompactionStart: reportStart,

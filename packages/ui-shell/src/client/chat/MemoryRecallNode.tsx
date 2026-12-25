@@ -36,8 +36,8 @@ const MAX_FALLBACK_TEXT_CHARS = 20_000
 const MAX_CATALOG_ENTRIES = 200
 const DISCLOSURE_UNMOUNT_MS = 280
 
-function inertProp(active: boolean): Record<string, string | undefined> {
-  return active ? { inert: '' } : {}
+function inertProp(active: boolean): { readonly inert?: boolean } {
+  return active ? { inert: true } : {}
 }
 
 function isMotionReducedNow(motionOff: boolean): boolean {

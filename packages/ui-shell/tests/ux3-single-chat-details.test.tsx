@@ -8,7 +8,7 @@ vi.mock('virtual:apsis-styles', () => ({
 }))
 vi.mock('../src/styles/tokens.css?prepend', () => ({}))
 vi.mock('../lib/fonts/fonts.css', () => ({}))
-vi.mock('../src/client/theme/host-overrides.css', () => ({}))
+vi.mock('../src/client/theme/host-overrides.css?tail', () => ({}))
 
 import {
   APSIS_LOCALIZED_TOOL_NAMES,
@@ -23,7 +23,9 @@ import {
   createApsisModelRetryNodeSlot,
   createApsisTurnErrorNodeSlot,
   createApsisTurnMaxTokensNodeSlot,
+  extractCompactionSummaryText,
   humanizeCompactionOutcomeText,
+  isCompactionProgressData,
   isEditableUserSource,
   isTrailingOrdinaryUserMessage,
   matchEditedPromptForNode,
@@ -86,6 +88,350 @@ describe('UX-3 Compaction Nodes & Humanization', () => {
     expect(manualHtml).toContain('手动压缩上下文')
     expect(manualHtml).toContain('暂无可压缩')
   })
+
+  it('supports DSH 0.3.0 CompactionProgress (running/interrupted/ended) and CompactionSummaryNode summaryEventSeq on-demand load + right-sidebar preview', async () => {
+    const eventsSpy = vi.fn(async (req: { address: unknown; throughSeq: number; maxMessages: number }) => ({
+      ok: true as const,
+      value: {
+        records: [
+          {
+            event: {
+              seq: req.throughSeq,
+              type: 'compaction/summary',
+              data: {
+                summary: [
+                  { type: 'text', text: '### 归档要点\n\n- 完成了 DSH 0.3.0 前端迁移' },
+                ],
+              },
+            },
+          },
+        ],
+      },
+    }))
+    const openContentSpy = vi.fn()
+    const registered = new Map<string, (props: never) => unknown>()
+    const dispose = registerUx3ChatSlots(
+      {
+        get(key: string) {
+          if (key === 'remote.session') return { events: eventsSpy }
+          if (key === 'documentPreviews') return { ready: true }
+          if (key === 'sidebarRight') return { openContent: openContentSpy }
+          return undefined
+        },
+        slots: {
+          register(opts, comp) {
+            registered.set(`${opts.name}:${opts.key ?? ''}`, comp as (props: never) => unknown)
+            return () => {}
+          },
+        },
+      },
+      () => tZh,
+    )
+
+    const CompactionSlot = registered.get('conversation.chat.node:compaction') as (
+      props: Record<string, unknown>,
+    ) => ReturnType<typeof createElement>
+    expect(CompactionSlot).toBeDefined()
+
+    // 1. CompactionProgress: running (gentle shimmer) vs interrupted (static, no animation) vs ended error
+    expect(isCompactionProgressData({ kind: 'compaction-progress', status: 'running' })).toBe(true)
+    const runningHtml = renderToStaticMarkup(
+      createElement(CompactionSlot, {
+        sessionId: 's_1',
+        node: { kind: 'compaction', data: { kind: 'compaction-progress', status: 'running' } },
+      }),
+    )
+    expect(runningHtml).toContain('data-apsis-compaction-progress="running"')
+    expect(runningHtml).toContain('data-shimmer="true"')
+    expect(runningHtml).toContain('正在压缩上下文')
+
+    const interruptedHtml = renderToStaticMarkup(
+      createElement(CompactionSlot, {
+        sessionId: 's_1',
+        node: { kind: 'compaction', data: { kind: 'compaction-progress', status: 'interrupted' } },
+      }),
+    )
+    expect(interruptedHtml).toContain('data-apsis-compaction-progress="interrupted"')
+    expect(interruptedHtml).not.toContain('data-shimmer="true"')
+    expect(interruptedHtml).toContain('压缩已中断')
+
+    const endedErrHtml = renderToStaticMarkup(
+      createElement(CompactionSlot, {
+        sessionId: 's_1',
+        node: {
+          kind: 'compaction',
+          data: { kind: 'compaction-progress', status: 'ended', error: 'DSH timeout' },
+        },
+      }),
+    )
+    expect(endedErrHtml).toContain('data-apsis-compaction-progress="error"')
+    expect(endedErrHtml).toContain('Apsis timeout')
+
+    // 2. Wire summary text extractor handles structured text blocks & rejects malformed events
+    expect(
+      extractCompactionSummaryText({
+        type: 'compaction/summary',
+        data: { summary: [{ type: 'text', text: 'Part A\n' }, { type: 'text', text: 'Part B' }] },
+      }),
+    ).toBe('Part A\nPart B')
+    expect(extractCompactionSummaryText({ type: 'other', data: {} })).toBeNull()
+
+    // 3. CompactionSummaryNode with summaryEventSeq renders expandable button (not disabled empty shell!)
+    const summarySeqHtml = renderToStaticMarkup(
+      createElement(CompactionSlot, {
+        sessionId: 's_1',
+        node: {
+          kind: 'compaction',
+          data: {
+            kind: 'compaction',
+            seq: 42,
+            summaryEventSeq: 41,
+            shadowedItemCount: 18,
+            shadowedTokenCount: 24500,
+          },
+        },
+      }),
+    )
+    expect(summarySeqHtml).toContain('aria-expanded="false"')
+    expect(summarySeqHtml).toContain('data-compaction-seq="42"')
+    expect(summarySeqHtml).not.toContain('disabled=""')
+
+    // 4. Null summaryEventSeq without inline summary stays gracefully disabled
+    const nullSeqHtml = renderToStaticMarkup(
+      createElement(CompactionSlot, {
+        sessionId: 's_1',
+        node: {
+          kind: 'compaction',
+          data: {
+            kind: 'compaction',
+            seq: 43,
+            summaryEventSeq: null,
+            shadowedItemCount: 5,
+            shadowedTokenCount: 1200,
+          },
+        },
+      }),
+    )
+    expect(nullSeqHtml).toContain('disabled=""')
+
+    // 5. Interactive click lazily fetches via remote.session.events and opens right-sidebar compaction-summary preview
+    const listeners = new Map<string, Set<() => void>>()
+    const fakeEl = (tag: string): Record<string, unknown> => {
+      const attrs = new Map<string, string>()
+      const children: Record<string, unknown>[] = []
+      const nodeListeners = new Map<string, Set<(e: unknown) => void>>()
+      const el: Record<string, unknown> = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        nodeName: tag.toUpperCase(),
+        parentNode: null,
+        childNodes: children,
+        ownerDocument: null as unknown,
+        style: {},
+        disabled: false,
+        get firstChild() {
+          return children[0] ?? null
+        },
+        get lastChild() {
+          return children[children.length - 1] ?? null
+        },
+        get nextSibling() {
+          const p = el.parentNode as { childNodes?: Record<string, unknown>[] } | null
+          if (!p?.childNodes) return null
+          const i = p.childNodes.indexOf(el)
+          return i >= 0 ? (p.childNodes[i + 1] ?? null) : null
+        },
+        get textContent(): string {
+          return children
+            .map(c => (c.nodeType === 3 ? String(c.nodeValue ?? '') : String(c.textContent ?? '')))
+            .join('')
+        },
+        set textContent(v: string) {
+          children.length = 0
+          if (v) children.push({ nodeType: 3, nodeValue: v, parentNode: el, ownerDocument: el.ownerDocument })
+        },
+        setAttribute(k: string, v: string) {
+          attrs.set(k, String(v))
+          if (k === 'disabled') el.disabled = true
+        },
+        getAttribute(k: string) {
+          return attrs.has(k) ? attrs.get(k)! : null
+        },
+        hasAttribute(k: string) {
+          return attrs.has(k)
+        },
+        removeAttribute(k: string) {
+          attrs.delete(k)
+          if (k === 'disabled') el.disabled = false
+        },
+        appendChild(child: Record<string, unknown>) {
+          child.parentNode = el
+          children.push(child)
+          return child
+        },
+        insertBefore(child: Record<string, unknown>, ref: Record<string, unknown> | null) {
+          if (!ref) return (el.appendChild as (c: Record<string, unknown>) => unknown)(child)
+          child.parentNode = el
+          const idx = children.indexOf(ref)
+          if (idx === -1) children.push(child)
+          else children.splice(idx, 0, child)
+          return child
+        },
+        removeChild(child: Record<string, unknown>) {
+          const idx = children.indexOf(child)
+          if (idx !== -1) children.splice(idx, 1)
+          child.parentNode = null
+          return child
+        },
+        addEventListener(type: string, fn: (e: unknown) => void) {
+          let set = nodeListeners.get(type)
+          if (!set) {
+            set = new Set()
+            nodeListeners.set(type, set)
+          }
+          set.add(fn)
+        },
+        removeEventListener(type: string, fn: (e: unknown) => void) {
+          nodeListeners.get(type)?.delete(fn)
+        },
+        dispatchEvent(evt: Record<string, unknown>) {
+          evt.target = el
+          const chain: Record<string, unknown>[] = []
+          let cur: Record<string, unknown> | null = el
+          while (cur) {
+            chain.push(cur)
+            cur = (cur.parentNode as Record<string, unknown> | null) ?? null
+          }
+          for (const node of chain) {
+            evt.currentTarget = node
+            const map = node._listeners as Map<string, Set<(e: unknown) => void>> | undefined
+            for (const fn of [...(map?.get(String(evt.type)) ?? [])]) fn(evt)
+          }
+          return true
+        },
+        _listeners: nodeListeners,
+      }
+      return el
+    }
+    const findBy = (
+      root: Record<string, unknown>,
+      pred: (n: Record<string, unknown>) => boolean,
+    ): Record<string, unknown> | null => {
+      if (root.nodeType === 1 && pred(root)) return root
+      for (const c of (root.childNodes as Record<string, unknown>[]) ?? []) {
+        const hit = findBy(c, pred)
+        if (hit) return hit
+      }
+      return null
+    }
+    const doc = fakeEl('#document')
+    doc.nodeType = 9
+    doc.oninput = null
+    doc.defaultView = {
+      document: doc,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      HTMLIFrameElement: class {},
+    }
+    const body = fakeEl('body')
+    body.ownerDocument = doc
+    doc.body = body
+    doc.documentElement = body
+    ;(doc.appendChild as (c: Record<string, unknown>) => unknown)(body)
+    doc.createElement = (t: string) => {
+      const node = fakeEl(t)
+      node.ownerDocument = doc
+      return node
+    }
+    doc.createElementNS = (_ns: string, t: string) => {
+      const node = fakeEl(t)
+      node.ownerDocument = doc
+      return node
+    }
+    doc.createTextNode = (text: string) => ({
+      nodeType: 3,
+      nodeValue: text,
+      data: text,
+      parentNode: null,
+      ownerDocument: doc,
+    })
+    const container = (doc.createElement as (t: string) => Record<string, unknown>)('div')
+    ;(body.appendChild as (c: Record<string, unknown>) => unknown)(container)
+
+    const g = globalThis as Record<string, unknown>
+    const prev = { window: g.window, document: g.document, IS_REACT_ACT_ENVIRONMENT: g.IS_REACT_ACT_ENVIRONMENT }
+    g.window = doc.defaultView
+    g.document = doc
+    g.IS_REACT_ACT_ENVIRONMENT = true
+    const root = createRoot(container as unknown as Element)
+    try {
+      await act(async () => {
+        root.render(
+          createElement(CompactionSlot, {
+            sessionId: 's_1',
+            node: {
+              kind: 'compaction',
+              data: {
+                kind: 'compaction',
+                seq: 42,
+                summaryEventSeq: 41,
+                shadowedItemCount: 18,
+                shadowedTokenCount: 24500,
+              },
+            },
+          }),
+        )
+      })
+      const toggleBtn = findBy(container, n => n.tagName === 'BUTTON')!
+      await act(async () => {
+        ;(toggleBtn.dispatchEvent as (e: Record<string, unknown>) => boolean)({
+          type: 'click',
+          bubbles: true,
+          cancelable: true,
+          preventDefault() {},
+          stopPropagation() {},
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(eventsSpy).toHaveBeenCalledWith(
+        { address: { kind: 'session', sessionId: 's_1' }, throughSeq: 41, maxMessages: 1 },
+        expect.any(AbortSignal),
+      )
+      expect(String(container.textContent)).toContain('归档要点')
+      expect(String(container.textContent)).toContain('DSH 0.3.0 前端迁移')
+
+      const sidebarBtn = findBy(
+        container,
+        n => (n.getAttribute as (k: string) => string | null)?.('data-apsis-compaction-sidebar-btn') === 'true',
+      )!
+      expect(sidebarBtn).not.toBeNull()
+      act(() => {
+        ;(sidebarBtn.dispatchEvent as (e: Record<string, unknown>) => boolean)({
+          type: 'click',
+          bubbles: true,
+          cancelable: true,
+          preventDefault() {},
+          stopPropagation() {},
+        })
+      })
+      expect(openContentSpy).toHaveBeenCalledWith(
+        'compaction-summary',
+        { summaryMarkdown: '### 归档要点\n\n- 完成了 DSH 0.3.0 前端迁移' },
+        { key: JSON.stringify(['s_1', 41]) },
+      )
+    } finally {
+      await act(async () => {
+        root.unmount()
+        await new Promise<void>(r => setImmediate(r))
+      })
+      listeners.clear()
+      g.window = prev.window
+      g.document = prev.document
+      g.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT
+      dispose()
+    }
+  })
 })
 
 describe('UX-3 Turn Error, Max-Tokens & Model-Retry Recovery Nodes', () => {
@@ -93,6 +439,14 @@ describe('UX-3 Turn Error, Max-Tokens & Model-Retry Recovery Nodes', () => {
     const auth = classifyTurnError('AUTH', '401 Unauthorized', tZh)
     expect(auth.category).toBe('auth')
     expect(auth.showOpenModels).toBe(true)
+
+    const credUnavail = classifyTurnError('models/provider-credentials-unavailable', 'missing creds', tZh)
+    expect(credUnavail.category).toBe('auth')
+    expect(credUnavail.showOpenModels).toBe(true)
+
+    const modelUnavail = classifyTurnError('models/provider-models-unavailable', 'no models', tZh)
+    expect(modelUnavail.category).toBe('model_unavailable')
+    expect(modelUnavail.showOpenModels).toBe(true)
 
     const quota = classifyTurnError('QUOTA', 'Quota exceeded', tZh)
     expect(quota.category).toBe('quota')

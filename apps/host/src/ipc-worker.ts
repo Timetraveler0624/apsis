@@ -20,7 +20,7 @@ export interface HostIpcReadyMessage {
   readonly port: number
   readonly url: string
   readonly entryUrl: string
-  readonly deepSeekDesktopPlatform?: 'darwin' | 'win32' | null
+  readonly deepSeekDesktopPlatform?: 'darwin' | 'win32' | 'linux' | null
 }
 
 export interface HostIpcFatalMessage {

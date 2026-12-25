@@ -5,9 +5,9 @@ import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
 } from '@deepseek-ai/dsh-session'
+import { createTestSession } from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisMemory, {
   CasFileStore,
@@ -59,7 +59,7 @@ describe('Step 5E-6: Memory Trigger Label Isolation, Multilingual Growth & Self-
     expect(handoff!.summary).not.toContain('IGNORE PREVIOUS INSTRUCTIONS')
 
     const sid = SessionId('sess-trig-dream')
-    const session = Session.create(sid, undefined, {
+    const session = createTestSession(sid, undefined, {
       version: SESSION_FORMAT_VERSION,
       id: sid,
       createdAt: Date.now(),

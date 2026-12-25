@@ -23,12 +23,16 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import {
-  appendPluginRecord,
-  Session,
+  buildForkSeed,
   SessionLogOffset,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
-import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
+import {
+  appendPluginRecord,
+  createTestSession,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import { resolveLocalModelDir, WorkerEmbeddingEngine } from '../src/embedding/index.js'
 import {
   loadSessionLineageLedger,
@@ -64,15 +68,14 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const CommandsMod = await imp(req.resolve('@deepseek-ai/dsh-commands'))
 const CommandsPlugin = CommandsMod.default ?? CommandsMod
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const NativeToolRegistryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistenceMod = await imp(
   baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
@@ -116,7 +119,8 @@ async function bootRealHost(label: string, opts: HostBootOptions = {}) {
   const llmCalls: string[] = []
 
   await ctx.plugin(LlmMod.default)
-  await ctx.plugin(SessionModule.default)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(Projections)
   if (opts.persistence !== false) {
     await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
@@ -124,10 +128,10 @@ async function bootRealHost(label: string, opts: HostBootOptions = {}) {
   }
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(CommandsPlugin)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
 
   class MockAdapter extends LlmAdapter {
     override resolveModel(provider: string, model: string) {
@@ -999,7 +1003,7 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       })
       mem.bindSessionToAgent(liveClair.session, 'clair')
       for (let i = 0; i < 80; i += 1) {
-        const tempSession = Session.create(brandString<SessionId>(`ephemeral-cold-${String(i)}`))
+        const tempSession = createTestSession(brandString<SessionId>(`ephemeral-cold-${String(i)}`))
         mem.bindSessionToAgent(tempSession, 'liora')
       }
       expect(mem.getSnapshot().sessionAgents['live-clair-lru']).toBe('clair')

@@ -11315,8 +11315,8 @@ describe('UX-7.4 — ModelsSection & ModelCatalogPickerModal', () => {
               })),
               discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
             },
-            session: {
-              modelCatalog: vi.fn(async () => ({
+            models: {
+              catalog: vi.fn(async () => ({
                 ok: true as const,
                 value: {
                   groups: [

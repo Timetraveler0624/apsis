@@ -20,13 +20,13 @@ import {
 import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import {
-  pluginRecordOf,
-  type Session,
-  type SessionEvent,
-  type SessionHeader,
-  type SessionId,
+import type {
+  Session,
+  SessionEvent,
+  SessionHeader,
+  SessionId,
 } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import z from '@deepseek-ai/schemastery'
 import {
   buildAssistantPreview,
@@ -275,7 +275,9 @@ export class BtwServiceImpl implements ApsisBtwService {
     decision: Extract<PreStepDecision, { kind: 'enter' }>,
   ): Extract<PreStepDecision, { kind: 'enter' }> {
     const session = agent?.session
-    if (!session || session.header?.origin === 'subagent') return decision
+    if (!session || session.header?.origin === 'subagent' || session.header?.origin === 'side') {
+      return decision
+    }
 
     // Only inject on a genuine human prompt step (never consumed by retries, regenerations,
     // tool continuations, or system trigger wakes).
@@ -884,7 +886,7 @@ export class BtwServiceImpl implements ApsisBtwService {
     // 2. Discover or reconcile `/btw` branches from persisted headers carrying `parentSession`
     if (persistedHeaders && sessionQuerySvc?.observeSession) {
       for (const header of persistedHeaders) {
-        if (header.origin === 'subagent') continue
+        if (header.origin === 'subagent' || header.origin === 'side') continue
         const sid = String(header.id)
         const normId = normalizeBtwSessionId(sid)
         const existing = this.store.get(normId)

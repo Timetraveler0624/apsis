@@ -1,3 +1,4 @@
+import { Context } from '@deepseek-ai/cordis'
 import {
   useCallback,
   useEffect,
@@ -1662,12 +1663,31 @@ function readHostSessionsSnapshotFromCtx(
   }
 }
 
+function readRootContext(ctx: unknown): unknown {
+  if (!ctx || typeof ctx !== 'object') return undefined
+  try {
+    const symRoot = (ctx as Record<symbol, unknown>)[Context.root]
+    if (symRoot !== undefined) return symRoot
+  } catch {
+    // Ignore proxy lookup errors.
+  }
+  // Cordis 4.2.1 removed `ctx.root` and treats `.root` on a Context proxy as an uninjected service lookup.
+  if (!(ctx instanceof Context)) {
+    try {
+      return (ctx as { readonly root?: unknown }).root
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 function resolveOptionalCtxService(
   ctx: ApsisServiceLookupLike | undefined,
   name: string,
 ): unknown {
   if (!ctx) return undefined
-  const rootCtx = (ctx as { readonly root?: ApsisServiceLookupLike }).root
+  const rootCtx = readRootContext(ctx) as ApsisServiceLookupLike | undefined
   for (const candidate of [ctx, rootCtx]) {
     if (!candidate || typeof candidate.get !== 'function') continue
     try {
@@ -1793,8 +1813,11 @@ export function createApsisHeroFrameSlot(
           const d = ctxWithEvents.on('internal/service', bump)
           if (typeof d === 'function') disposers.push(d)
         }
-        if (typeof ctxWithEvents?.root?.on === 'function' && ctxWithEvents.root !== ctxWithEvents) {
-          const d = ctxWithEvents.root.on('internal/service', bump)
+        const rootWithEvents = readRootContext(ctxWithEvents) as
+          | { readonly on?: (event: string, listener: () => void) => () => void }
+          | undefined
+        if (typeof rootWithEvents?.on === 'function' && rootWithEvents !== ctxWithEvents) {
+          const d = rootWithEvents.on('internal/service', bump)
           if (typeof d === 'function') disposers.push(d)
         }
         // Close any render -> effect race if workspaces registered before listeners attached.

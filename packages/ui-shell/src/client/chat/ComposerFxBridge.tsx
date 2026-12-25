@@ -344,13 +344,6 @@ export function createApsisInputAttachSlot(
       if (!cardEl) return
 
       cardEl.setAttribute('data-apsis-attach-active', 'true')
-      const attachSlotHostEl =
-        anchorRef.current?.parentElement &&
-        anchorRef.current.parentElement.parentElement?.getAttribute?.('data-slot') ===
-          'conversation.input.left'
-          ? anchorRef.current.parentElement
-          : null
-      attachSlotHostEl?.setAttribute('data-apsis-attach-host', 'true')
       syncAvailability(cardEl)
 
       let belowRafId: number | null = null
@@ -490,7 +483,6 @@ export function createApsisInputAttachSlot(
         }
         activeAcceptOverrideRef.current?.restore()
         cardEl.removeAttribute('data-apsis-attach-active')
-        attachSlotHostEl?.removeAttribute('data-apsis-attach-host')
         if (cardEl.style && typeof cardEl.style.removeProperty === 'function') {
           cardEl.style.removeProperty(COMPOSER_BELOW_CSS_VAR)
         }

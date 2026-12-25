@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomicSync, type ModelRouteConfig } from '@apsis-ai/core-infra'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
-import { pluginRecordOf, type SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import { readFileWithShaReadOnly, type CasFileStore } from './cas-fs.js'
 import {
   archiveExpiredInvalidatedItemsSync,

@@ -663,6 +663,8 @@ describe('Step 5C i18n, scanner, versioning & sandbox security', () => {
     expect(reactDoc).toContain('new Blob([wrapped], { type: "text/javascript" })')
     expect(reactDoc).toContain('URL.createObjectURL(blob)')
     expect(reactDoc).toContain('window.__APSIS_MODULE_ENV__')
+    expect(reactDoc).toContain('ReactDOM.createRoot')
+    expect(reactDoc).not.toContain('ReactDOM.render(')
     expect(reactDoc).not.toContain('new Function')
     expect(reactDoc).not.toContain('unsafe-eval')
     expect(reactDoc).not.toContain('{"</script>')

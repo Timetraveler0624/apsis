@@ -11,17 +11,20 @@ import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import {
-  appendPluginRecord,
-  pluginRecordOf,
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { appendPluginRecord, pluginRecordOf, Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import ToolsService, { type ToolExecution } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisChatSkills from '../src/chat-skills.js'
+import { mountSystemPromptDeps } from './_dsh-test-setup.js'
 import ApsisAgentProfile, {
   AgentProfileStore,
   AgentSessionLockedError,
@@ -29,6 +32,7 @@ import ApsisAgentProfile, {
 } from '../src/index.js'
 
 const tempDirs: string[] = []
+const sharedTestSessionData = new MemorySessionDataService(new Context())
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -65,16 +69,28 @@ function createMockSessionAndAgent(options: {
   const initialPreset = options.presetId ?? 'apsis-task'
   let selectedModel: { provider: string; model: string } | null = null
 
-  const session = Session.create(sid, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    cwd: options.cwd,
-    createdAt: Date.now(),
-    isSeeded: false,
-    agentPreset: initialPreset,
-    ...(options.origin ? { origin: options.origin as 'subagent' } : {}),
-    ...(options.parentSession ? { parentSession: SessionId(options.parentSession) } : {}),
-  })
+  const session = Session.fromData(
+    new ArraySessionData(
+      checkSessionLog(
+        sid,
+        {
+          version: SESSION_FORMAT_VERSION,
+          id: sid,
+          cwd: options.cwd,
+          createdAt: Date.now(),
+          isSeeded: false,
+          agentPreset: initialPreset,
+          ...(options.origin ? { origin: options.origin as 'subagent' } : {}),
+          ...(options.parentSession ? { parentSession: SessionId(options.parentSession) } : {}),
+        },
+        undefined,
+        undefined,
+        'snapshot',
+      ),
+      sharedTestSessionData,
+    ),
+    { mode: 'create' },
+  )
 
   const extraMessages: Message[] = []
   const origDerive = session.deriveMessages.bind(session)
@@ -284,6 +300,7 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     writeFileSync(extMd, '我是澄澄 (Clair)。保留字面模板 {{unknown_var}} 不报错。', 'utf8')
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     ctx.plugin(SystemPrompt, {
       includeHarnessIdentity: false,
       personaPrefix: 'You are a helpful AI assistant powered by the {{model}} model.',
@@ -417,6 +434,7 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     }
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
     ctx.plugin(ToolsService)
     ctx.plugin(ApsisAgentProfile, {
@@ -424,16 +442,7 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
       userHomeDir: join(root, 'user'),
     })
     await new Promise(r => setTimeout(r, 30))
-    ctx.tools.setExecutor({
-      describe: defs => ({
-        schemas: defs.map(d => ({
-          name: d.name,
-          description: d.description,
-          parameters: d.parameters as never,
-        })),
-      }),
-      execute: async () => ({ results: [] }) as never,
-    })
+    ctx.tools.setRoot(new NativeToolRegistry())
 
     // Create a scoped preset layer simulating `apsis-chat`
     const presetKey = {}
@@ -479,9 +488,17 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
       [String(pure.bundle.session.id), pure.bundle.session],
       [String(story.bundle.session.id), story.bundle.session],
     ])
+    const agentsMap = new Map<string, Agent>([
+      [String(pure.bundle.session.id), pure.bundle.agent],
+      [String(story.bundle.session.id), story.bundle.agent],
+    ])
     ctx.provide('sessions', {
       get: (id: string) => sessionsMap.get(id),
       list: () => [...sessionsMap.values()],
+    } as never)
+    ctx.provide('agents', {
+      get: (id: string) => agentsMap.get(String(id)),
+      list: () => [...agentsMap.values()],
     } as never)
 
     await ctx.apsisAgentProfile.bindSessionToAgent(pure.bundle.session, 'pure-chat', {
@@ -493,23 +510,12 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
 
     const ac = new AbortController()
 
-    // 1. `pure-chat` has empty `chatAllowedSkills` -> `skill` tool is NOT admitted (`when === false`)!
-    const pureToolSet = await ctx.tools.resolve({
-      agent: pure.bundle.agent,
-      modelSelection: { provider: 'gemini', model: 'gemini-2.5-flash' },
-      signal: ac.signal,
-    })
-    expect(ctx.tools.schemas(pure.bundle.agent, pureToolSet).map(t => t.name)).not.toContain('skill')
-    pureToolSet.dispose()
+    // 1. `pure-chat` has empty `chatAllowedSkills` -> `skill` tool is NOT admitted via `AgentToolRegistry`!
+    expect(ctx.tools.getAll(pure.bundle.agent).map(t => t.name)).not.toContain('skill')
 
     // 2. `story-agent` allowlists `story-companion` -> `skill` tool IS admitted, `heavy-refactor` & `blocked-skill` are rejected!
-    const storyToolSet = await ctx.tools.resolve({
-      agent: story.bundle.agent,
-      modelSelection: { provider: 'gemini', model: 'gemini-2.5-flash' },
-      signal: ac.signal,
-    })
-    expect(ctx.tools.schemas(story.bundle.agent, storyToolSet).map(t => t.name)).toContain('skill')
-    const skillDef = ctx.tools.executable('skill', story.bundle.agent, storyToolSet)!
+    expect(ctx.tools.getAll(story.bundle.agent).map(t => t.name)).toContain('skill')
+    const skillDef = ctx.tools.get('skill', story.bundle.agent)!
     const loaded = (await skillDef.execute(
       { name: 'story-companion' },
       { agent: story.bundle.agent, signal: ac.signal } as never,
@@ -540,7 +546,6 @@ describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze
     } as unknown as ToolExecution)
     expect(guardDenial?.reason).toContain('blocked')
 
-    storyToolSet.dispose()
     await pure.dispose()
     await story.dispose()
     await chatPresetScope.dispose()

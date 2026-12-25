@@ -2,11 +2,13 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import {
   ApsisHttpError,
-  enforceApsisAuth,
+  enforceApsisAdmission,
   enforceApsisJsonContentType,
   enforceApsisMethod,
   readBoundedJsonBody,
   sendApsisJson,
+  type ApsisAuthEnforcementResult,
+  type ConnectionRequestAdmission,
 } from './http-action.js'
 import type {
   ApsisCoreInfraSnapshot,
@@ -41,13 +43,19 @@ interface RegisteredTopic {
   getSnapshot: () => unknown
 }
 
+interface ActiveSseSubscriber {
+  readonly res: ServerResponse
+  readonly cleanup: () => void
+}
+
 export interface MountCoreInfraWebRoutesOptions {
   readonly webServer: WebServer
   readonly getCoreSnapshot: () => ApsisCoreInfraSnapshot
   readonly getUsageRecordsPage: (offset: number, limit: number) => UsageRecordsPage
   readonly clearCompactionError?: (sessionId: string) => boolean | void
   readonly getLspAutoSnapshot?: () => unknown | null
-  readonly rejectUnauthorized: (req: IncomingMessage) => number | undefined
+  readonly admitRequest?: (req: IncomingMessage) => ConnectionRequestAdmission
+  readonly rejectUnauthorized?: (req: IncomingMessage) => number | undefined
   /** Stream push coalesce window in milliseconds. @default 150 */
   readonly throttleMs?: number
   /** Optional shared high-water revision map so revisions stay monotonic across topic or bridge re-registrations. */
@@ -56,7 +64,8 @@ export interface MountCoreInfraWebRoutesOptions {
 
 /**
  * Mount the single multiplexed `/api/apsis/stream` SSE hub + JSON snapshot & paginated ledger routes.
- * Every request is gated through the Host `connection.requestRejection(req)` fence (fail-closed).
+ * Every request is gated through the Host `connection.admit(req)` fence (fail-closed) and active
+ * SSE streams bind their lifecycle to the admitted `peer.signal`.
  */
 export function mountCoreInfraWebRoutes(
   options: MountCoreInfraWebRoutesOptions,
@@ -67,6 +76,7 @@ export function mountCoreInfraWebRoutes(
     getUsageRecordsPage,
     clearCompactionError,
     getLspAutoSnapshot,
+    admitRequest,
     rejectUnauthorized,
   } = options
   const throttleMs = Math.max(20, options.throttleMs ?? 150)
@@ -74,23 +84,47 @@ export function mountCoreInfraWebRoutes(
   const topics = new Map<string, RegisteredTopic>()
   const topicRevisionHighWater = options.topicRevisions ?? new Map<string, number>()
   const dirtyTopics = new Set<string>()
-  const subscribers = new Set<ServerResponse>()
+  const subscribers = new Set<ActiveSseSubscriber>()
   let throttleTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
 
-  const enforceAuth = (req: IncomingMessage, res: ServerResponse): boolean =>
-    enforceApsisAuth(req, res, rejectUnauthorized)
+  const resolvedAdmitRequest = (req: IncomingMessage): ConnectionRequestAdmission => {
+    if (admitRequest) return admitRequest(req)
+    if (rejectUnauthorized) {
+      const status = rejectUnauthorized(req)
+      return status === undefined ? { ok: true } : { ok: false, status }
+    }
+    return { ok: false, status: 503 }
+  }
+
+  const enforceAuth = (req: IncomingMessage, res: ServerResponse): ApsisAuthEnforcementResult =>
+    enforceApsisAdmission(req, res, resolvedAdmitRequest)
 
   const sendJson = (res: ServerResponse, status: number, payload: unknown): void => {
     sendApsisJson(res, status, payload)
   }
 
-  const writeSseFrame = (res: ServerResponse, frame: ApsisMultiplexSseFrame): void => {
-    if (res.writableEnded || res.destroyed) {
-      subscribers.delete(res)
+  const endResponseSafe = (res: ServerResponse): void => {
+    try {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end()
+      }
+    } catch {
+      // Ignore already-closed sockets
+    }
+  }
+
+  const writeSseFrame = (sub: ActiveSseSubscriber, frame: ApsisMultiplexSseFrame): void => {
+    if (sub.res.writableEnded || sub.res.destroyed) {
+      sub.cleanup()
       return
     }
-    res.write(`data: ${JSON.stringify(frame)}\n\n`)
+    try {
+      sub.res.write(`data: ${JSON.stringify(frame)}\n\n`)
+    } catch {
+      sub.cleanup()
+      endResponseSafe(sub.res)
+    }
   }
 
   const safeReadTopic = (
@@ -140,8 +174,8 @@ export function mountCoreInfraWebRoutes(
             revision: entry.revision,
             error: read.error,
           }
-      for (const res of subscribers) {
-        writeSseFrame(res, frame)
+      for (const sub of [...subscribers]) {
+        writeSseFrame(sub, frame)
       }
     }
   }
@@ -182,12 +216,17 @@ export function mountCoreInfraWebRoutes(
   registerTopic('core-infra', getCoreSnapshot)
 
   const heartbeatInterval = setInterval(() => {
-    for (const res of subscribers) {
-      if (res.writableEnded || res.destroyed) {
-        subscribers.delete(res)
+    for (const sub of [...subscribers]) {
+      if (sub.res.writableEnded || sub.res.destroyed) {
+        sub.cleanup()
         continue
       }
-      res.write(': keepalive\n\n')
+      try {
+        sub.res.write(': keepalive\n\n')
+      } catch {
+        sub.cleanup()
+        endResponseSafe(sub.res)
+      }
     }
   }, 20_000)
   heartbeatInterval.unref?.()
@@ -205,8 +244,16 @@ export function mountCoreInfraWebRoutes(
     kind: 'exact',
     path: APSIS_MULTIPLEX_STREAM_PATH,
     handler(req, res) {
-      if (!enforceAuth(req, res)) return
+      const auth = enforceAuth(req, res)
+      if (!auth.ok) return
       if (!enforceApsisMethod(req, res, 'GET')) return
+
+      const peerSignal = auth.peer?.signal
+      if (peerSignal?.aborted) {
+        sendJson(res, 401, { ok: false, error: 'Authentication required' })
+        return
+      }
+
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-store, no-transform',
@@ -215,22 +262,48 @@ export function mountCoreInfraWebRoutes(
       })
       res.flushHeaders?.()
 
+      let cleaned = false
+      const cleanup = (): void => {
+        if (cleaned) return
+        cleaned = true
+        subscribers.delete(subscriber)
+        req.removeListener?.('close', cleanup)
+        res.removeListener?.('close', cleanup)
+        peerSignal?.removeEventListener?.('abort', onPeerAbort)
+      }
+
+      const onPeerAbort = (): void => {
+        cleanup()
+        endResponseSafe(res)
+      }
+
+      const subscriber: ActiveSseSubscriber = { res, cleanup }
+      subscribers.add(subscriber)
+      req.once('close', cleanup)
+      res.once('close', cleanup)
+
+      if (peerSignal) {
+        if (peerSignal.aborted) {
+          onPeerAbort()
+          return
+        }
+        peerSignal.addEventListener?.('abort', onPeerAbort, { once: true })
+      }
+
       const baselineTopics: Record<string, MultiplexTopicEnvelope> = {}
       for (const [topicName, entry] of topics.entries()) {
         baselineTopics[topicName] = buildTopicEnvelope(entry)
       }
 
-      subscribers.add(res)
-      writeSseFrame(res, {
+      if (cleaned || peerSignal?.aborted) {
+        onPeerAbort()
+        return
+      }
+
+      writeSseFrame(subscriber, {
         type: 'welcome',
         topics: baselineTopics,
       })
-
-      const cleanup = (): void => {
-        subscribers.delete(res)
-      }
-      req.once('close', cleanup)
-      res.once('close', cleanup)
     },
   })
 
@@ -238,7 +311,7 @@ export function mountCoreInfraWebRoutes(
     kind: 'exact',
     path: APSIS_MULTIPLEX_SNAPSHOT_PATH,
     handler(req, res) {
-      if (!enforceAuth(req, res)) return
+      if (!enforceAuth(req, res).ok) return
       if (!enforceApsisMethod(req, res, 'GET')) return
       const params = parseQueryParams(req)
       const singleTopic = params.get('topic')?.trim()
@@ -265,7 +338,7 @@ export function mountCoreInfraWebRoutes(
     kind: 'exact',
     path: CORE_INFRA_SNAPSHOT_PATH,
     handler(req, res) {
-      if (!enforceAuth(req, res)) return
+      if (!enforceAuth(req, res).ok) return
       if (!enforceApsisMethod(req, res, 'GET')) return
       sendJson(res, 200, getCoreSnapshot())
     },
@@ -275,7 +348,7 @@ export function mountCoreInfraWebRoutes(
     kind: 'exact',
     path: CORE_INFRA_USAGE_RECORDS_PATH,
     handler(req, res) {
-      if (!enforceAuth(req, res)) return
+      if (!enforceAuth(req, res).ok) return
       if (!enforceApsisMethod(req, res, 'GET')) return
       const params = parseQueryParams(req)
       const offset = Number(params.get('offset') ?? '0') || 0
@@ -288,7 +361,7 @@ export function mountCoreInfraWebRoutes(
     kind: 'exact',
     path: CORE_INFRA_LSP_AUTO_SNAPSHOT_PATH,
     handler(req, res) {
-      if (!enforceAuth(req, res)) return
+      if (!enforceAuth(req, res).ok) return
       if (!enforceApsisMethod(req, res, 'GET')) return
       const snapshot = getLspAutoSnapshot?.() ?? null
       sendJson(res, 200, { available: snapshot !== null, snapshot })
@@ -300,7 +373,7 @@ export function mountCoreInfraWebRoutes(
     path: CORE_INFRA_COMPACTION_CLEAR_ERROR_PATH,
     handler(req, res) {
       void (async () => {
-        if (!enforceAuth(req, res)) return
+        if (!enforceAuth(req, res).ok) return
         if (!enforceApsisMethod(req, res, 'POST')) return
         if (!enforceApsisJsonContentType(req, res)) return
         try {
@@ -338,12 +411,9 @@ export function mountCoreInfraWebRoutes(
         throttleTimer = undefined
       }
       clearInterval(heartbeatInterval)
-      for (const res of subscribers) {
-        try {
-          res.end()
-        } catch {
-          // Ignore already-closed sockets
-        }
+      for (const sub of [...subscribers]) {
+        sub.cleanup()
+        endResponseSafe(sub.res)
       }
       subscribers.clear()
       topics.clear()

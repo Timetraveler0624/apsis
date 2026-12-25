@@ -15,8 +15,9 @@
 
 ## Requirements / 运行环境
 
-- **Node.js**: `>= 24.9.0` (recommended: `24.21.0` LTS)
-- **Package Manager**: `pnpm@11.9.0` (`pnpm >= 11.9`)
+- **Node.js**: `^24.22.3 || >=26.13.1`
+- **Package Manager**: `pnpm@11.28.5`
+- **Upstream Runtime**: DeepSeek Harness (`DSH`) `0.3.0-rc.5` (Cordis `4.2.1`, React `19.3`, Electron `44.11.5`)
 
 ## Quick Start / 常用命令
 

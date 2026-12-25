@@ -471,13 +471,13 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
           )
           expect(leakedGroupRow).toBe(false)
 
-          // Navigate to Lounge via left rail 'lounge' button & verify unpinned floating drawer auto-dismisses (V6)
+          // Navigate to Lounge via left rail 'lounge' button & verify UX-5 Focus-stage Lounge + drawer dismiss (V6)
           await page.locator('[data-apsis-rail-id="lounge"]').first().click()
           await page.waitForFunction(
             () =>
               document
                 .querySelector('[data-apsis-root-shell="active"]')
-                ?.getAttribute('data-apsis-posture') === 'page' &&
+                ?.getAttribute('data-apsis-posture') === 'focus' &&
               document.querySelector('[data-apsis-lounge-page="true"]') !== null &&
               document
                 .querySelector('[data-apsis-slot="session-drawer"]')
@@ -486,34 +486,46 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             { timeout: 12_000 },
           )
 
-          // Verify room filter input width > 120 (guards against dsh-spotlight trap) & rail clearance
-          await page.locator('[data-testid="lounge-room-filter"]').waitFor({
-            state: 'visible',
-            timeout: 12_000,
-          })
+          // Click active Lounge rail button to toggle unified Session Drawer open in lounge scope; verify search width > 120 & rail clearance
+          await page.locator('[data-apsis-rail-id="lounge"]').first().click()
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('[data-apsis-slot="session-drawer"]')
+                ?.getAttribute('data-open') === 'true' &&
+              document
+                .querySelector('[data-apsis-session-drawer="true"]')
+                ?.getAttribute('data-scope') === 'lounge',
+            undefined,
+            { timeout: 12_000 },
+          )
+          // Pin the drawer briefly (or hover inside) so hover-leave never dismisses mid-click
+          await page.locator('[data-apsis-session-drawer="true"]').hover()
           const liveLayout = await page.evaluate(() => {
             const filterRect = document
-              .querySelector('[data-testid="lounge-room-filter"]')
+              .querySelector('[data-apsis-drawer-search="true"]')
               ?.getBoundingClientRect()
             const railRect = document
               .querySelector('[data-apsis-left-rail="true"]')
               ?.getBoundingClientRect()
-            const shellRect = document
-              .querySelector('[data-apsis-page-shell="true"]')
+            const loungeRect = document
+              .querySelector('[data-apsis-lounge-page="true"]')
               ?.getBoundingClientRect()
             return {
               filterWidth: filterRect?.width ?? 0,
               railRight: railRect?.right ?? null,
-              shellLeft: shellRect?.left ?? null,
+              loungeLeft: loungeRect?.left ?? null,
             }
           })
           expect(liveLayout.filterWidth).toBeGreaterThan(120)
           expect(liveLayout.railRight).not.toBeNull()
-          expect(liveLayout.shellLeft).not.toBeNull()
-          expect(liveLayout.shellLeft!).toBeGreaterThanOrEqual(liveLayout.railRight!)
+          expect(liveLayout.loungeLeft).not.toBeNull()
+          expect(liveLayout.loungeLeft!).toBeGreaterThanOrEqual(liveLayout.railRight!)
 
-          // Verify updated room appears, renders incognito badge, and shows 3 members in room drawer
-          const roomItem = page.locator(`[data-testid="lounge-room-item-${roomSessionId}"]`)
+          // Verify updated room appears in unified Session Drawer, opens cleanly, and renders incognito badge
+          const roomItem = page
+            .locator(`[data-apsis-session-row="${roomSessionId}"] button[data-apsis-row-trigger="true"]`)
+            .first()
           await roomItem.waitFor({ state: 'visible', timeout: 12_000 })
           await roomItem.click()
           await page.waitForFunction(
@@ -534,7 +546,7 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             'base64',
           )
           await page
-            .locator('[data-apsis-lounge-composer="true"] input[type="file"]')
+            .locator('[data-testid="lounge-composer-image-input"]')
             .setInputFiles({
               name: '测试架构图.png',
               mimeType: 'image/png',
@@ -610,7 +622,7 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             abortActiveStream: true,
           })
 
-          await page.locator('[data-testid="lounge-header-members-btn"]').click()
+          await page.locator('[data-testid="lounge-header-settings-btn"]').click()
           await page.locator('[data-testid="lounge-room-drawer"]').waitFor({
             state: 'visible',
             timeout: 10_000,
@@ -628,8 +640,38 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             { timeout: 8_000 },
           )
 
-          // Create a Lounge room via UI with User Persona selected
-          await page.locator('[data-testid="lounge-new-room-btn"]').click()
+          // Create a Lounge room via unified Session Drawer '+' button with User Persona selected
+          // Hover moves the pointer from the right-side close button onto the Lounge rail icon,
+          // opening the floating Session Drawer; fall back to clicking if it stayed closed.
+          await page.locator('[data-apsis-rail-id="lounge"]').first().hover()
+          const drawerAlreadyOpen = await page
+            .waitForFunction(
+              () =>
+                document
+                  .querySelector('[data-apsis-slot="session-drawer"]')
+                  ?.getAttribute('data-open') === 'true',
+              undefined,
+              { timeout: 1_500 },
+            )
+            .then(() => true)
+            .catch(() => false)
+          if (!drawerAlreadyOpen) {
+            await page.locator('[data-apsis-rail-id="lounge"]').first().click()
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector('[data-apsis-slot="session-drawer"]')
+                  ?.getAttribute('data-open') === 'true',
+              undefined,
+              { timeout: 10_000 },
+            )
+          }
+          await page.locator('[data-apsis-session-drawer="true"]').hover()
+          await page.locator('[data-apsis-drawer-new="true"]').waitFor({
+            state: 'visible',
+            timeout: 10_000,
+          })
+          await page.locator('[data-apsis-drawer-new="true"]').click()
           await page.locator('[data-testid="lounge-create-view"]').waitFor({
             state: 'visible',
             timeout: 10_000,
@@ -651,29 +693,29 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             { timeout: 12_000 },
           )
 
-          // Verify single-line LoungeHeader + rightmost top-right `lounge-page-close` at 1360x860
+          // Verify single-line LoungeHeader + aligned settings & minimize-to-atlas buttons at 1360x860
           const headerMetrics = await page.evaluate(() => {
             const header = document.querySelector('[data-apsis-lounge-header="true"]')
-            const settingsBtn = header?.querySelector('[data-testid="lounge-header-members-btn"]')
-            const closeBtn = header?.querySelector('[data-testid="lounge-page-close"]')
-            if (!header || !settingsBtn || !closeBtn) return null
+            const settingsBtn = header?.querySelector('[data-testid="lounge-header-settings-btn"]')
+            const atlasBtn = header?.querySelector('[data-testid="lounge-minimize-to-atlas-btn"]')
+            if (!header || !settingsBtn || !atlasBtn) return null
             const hr = header.getBoundingClientRect()
             const sr = settingsBtn.getBoundingClientRect()
-            const cr = closeBtn.getBoundingClientRect()
+            const ar = atlasBtn.getBoundingClientRect()
             return {
               headerHeight: hr.height,
-              closeLeft: cr.left,
-              settingsRight: sr.right,
-              verticalDelta: Math.abs((cr.top + cr.bottom) / 2 - (sr.top + sr.bottom) / 2),
+              settingsLeft: sr.left,
+              atlasRight: ar.right,
+              verticalDelta: Math.abs((sr.top + sr.bottom) / 2 - (ar.top + ar.bottom) / 2),
             }
           })
           expect(headerMetrics).not.toBeNull()
           expect(headerMetrics!.headerHeight).toBeLessThanOrEqual(72)
-          expect(headerMetrics!.closeLeft).toBeGreaterThanOrEqual(headerMetrics!.settingsRight - 1)
+          expect(headerMetrics!.settingsLeft).toBeGreaterThanOrEqual(headerMetrics!.atlasRight - 1)
           expect(headerMetrics!.verticalDelta).toBeLessThanOrEqual(4)
 
           // Verify room drawer preserves selected User Persona
-          await page.locator('[data-testid="lounge-header-members-btn"]').click()
+          await page.locator('[data-testid="lounge-header-settings-btn"]').click()
           await page.locator('[data-testid="lounge-room-drawer"]').waitFor({
             state: 'visible',
             timeout: 10_000,
@@ -688,14 +730,10 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             { timeout: 8_000 },
           )
 
-          // Verify top-right `lounge-page-close` exits Lounge cleanly back to chat, then re-open for hot-disable check
-          await page.locator('[data-testid="lounge-page-close"]').click()
+          // Verify leaving Lounge via left rail Home exits Lounge cleanly, then re-open for hot-disable check
+          await page.locator('[data-apsis-rail-id="home"]').first().click()
           await page.waitForFunction(
-            () =>
-              document.querySelector('[data-apsis-lounge-page="true"]') === null &&
-              document
-                .querySelector('[data-apsis-root-shell="active"]')
-                ?.getAttribute('data-apsis-posture') !== 'page',
+            () => document.querySelector('[data-apsis-lounge-page="true"]') === null,
             undefined,
             { timeout: 12_000 },
           )

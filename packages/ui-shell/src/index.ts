@@ -120,6 +120,15 @@ const DEFAULT_BRAND_DIR = join(MODULE_DIR, 'brand')
 const DEFAULT_ARTIFACT_RUNTIMES_DIR = join(MODULE_DIR, 'artifact-runtimes')
 
 interface HostConnectionGate {
+  admit?(req: IncomingMessage):
+    | {
+        readonly peer?: {
+          readonly principal?: { readonly kind?: string }
+          readonly signal?: { readonly aborted?: boolean }
+        }
+        readonly rejection?: number
+      }
+    | undefined
   requestRejection?(req: IncomingMessage): number | undefined
 }
 
@@ -273,6 +282,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         kind: 'prefix',
         path: APSIS_FONTS_ROUTE_PREFIX,
         resource: createApsisFontsResource(DEFAULT_FONTS_DIR),
+        auth: 'anonymous',
       })
     }, 'apsis-ui-shell: fonts route')
 
@@ -281,6 +291,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         kind: 'prefix',
         path: APSIS_BACKDROPS_ROUTE_PREFIX,
         resource: createApsisBackdropsResource(DEFAULT_BACKDROPS_DIR),
+        auth: 'anonymous',
       })
     }, 'apsis-ui-shell: backdrops route')
 
@@ -290,6 +301,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         kind: 'prefix',
         path: APSIS_BRAND_ROUTE_PREFIX,
         resource: brandResource,
+        auth: 'anonymous',
       })
     }, 'apsis-ui-shell: brand assets route')
 
@@ -298,6 +310,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         kind: 'exact',
         path: APSIS_FAVICON_ICO_PATH,
         resource: brandResource,
+        auth: 'anonymous',
       })
     }, 'apsis-ui-shell: root favicon route')
 
@@ -306,15 +319,30 @@ export function apply(ctx: Context, config: Config = {}): void {
         kind: 'prefix',
         path: APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX,
         resource: createApsisArtifactRuntimesResource(DEFAULT_ARTIFACT_RUNTIMES_DIR),
+        auth: 'anonymous',
       })
     }, 'apsis-ui-shell: artifact runtimes route')
 
     const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
       const conn = ctxAny.get('connection') as HostConnectionGate | undefined
-      if (!conn || typeof conn.requestRejection !== 'function') {
-        return 503
+      if (!conn) return 503
+      const target =
+        (conn as unknown as Record<symbol, HostConnectionGate | undefined>)[Symbol.for('cordis.original')] ??
+        conn
+      if (typeof target.admit === 'function') {
+        const admission = target.admit(req)
+        if (!admission || typeof admission !== 'object') return 403
+        if (typeof admission.rejection === 'number') return admission.rejection
+        const peer = admission.peer
+        if (!peer || peer.signal?.aborted) return 401
+        const kind = peer.principal?.kind
+        if (kind !== undefined && kind !== 'owner') return 403
+        return undefined
       }
-      return conn.requestRejection(req)
+      if (typeof target.requestRejection === 'function') {
+        return target.requestRejection(req)
+      }
+      return 503
     }
 
     child.effect(() => {

@@ -17,13 +17,20 @@ import LlmRuntime, {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import SessionStore, {
+import {
+  buildForkSeed,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionLogOffset,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
-import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
+import {
+  createStoreSession,
+  createTestSession,
+  MemorySessionDataService,
+  PersistedSessionDataService,
+  restoreTestSession,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import ApsisMemory, {
@@ -88,20 +95,21 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     const { default: SqliteSessionQuery } = await importDshBaseModule(
       '@deepseek-ai/dsh-session-query-sqlite',
     )
-    const NativeToolExecutor = await importDshBaseModule('@deepseek-ai/dsh-tool-executor-native')
+    const NativeToolRegistry = await importDshBaseModule('@deepseek-ai/dsh-tool-registry-native')
 
     const ctx = new Context()
     try {
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(JsonlPersistence, { root: join(sandbox, 'sessions-jsonl') })
       await ctx.plugin(SqliteSessionQuery, { path: join(sandbox, 'session-query.sqlite') })
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
 
       const capturedRequests: GenerateOptions[] = []
       class TestLoopAdapter extends LlmAdapter {
@@ -384,7 +392,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     const modRoot = join(sandbox, 'cache', 'models')
 
     // Build an offline historical parent session log
-    const parent = Session.create(brandString<SessionId>('cold-parent-01'))
+    const parent = createTestSession(brandString<SessionId>('cold-parent-01'))
     parent.append('turn/start', { turn: 1 })
     parent.append(
       'user/message',
@@ -400,6 +408,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
 
     const ctx1 = new Context()
     await ctx1.plugin(SessionStore)
+    await ctx1.plugin(MemorySessionDataService)
     ctx1.plugin(ApsisCoreInfra, { storageDir: join(sandbox, 'infra'), yieldCooldownMs: 0 })
     ctx1.plugin(ApsisMemory, {
       memoryRootDir: memRoot,
@@ -413,7 +422,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
 
     try {
       // Cold session bound to `clair`, then disposed from RAM (`C-P1-06`)
-      const clairSess = Session.create(brandString<SessionId>('cold-clair-sess'))
+      const clairSess = createTestSession(brandString<SessionId>('cold-clair-sess'))
       ctx1.apsisMemory.bindSessionToAgent(clairSess, 'clair')
       const clairPaths = ctx1.apsisMemory.topology.forAgent('clair')
       ctx1.apsisMemory.cas.write(
@@ -441,7 +450,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       expect(delClair.deletedItemIds).toContain('m_clair_only')
 
       // Create forked child while `parent` was never loaded in `ctx1` (`C-P1-07`)
-      const child = ctx1.sessions.create(brandString<SessionId>('cold-child-fork'), {
+      const child = await createStoreSession(ctx1, brandString<SessionId>('cold-child-fork'), {
         seed: forkSeed,
         inheritedEventCount: SessionLogOffset(parentEvents.length),
         meta: { isSeeded: true },
@@ -465,7 +474,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     await new Promise(resolve => setTimeout(resolve, 60))
 
     try {
-      const restoredParent = Session.fromRestore(
+      const restoredParent = restoreTestSession(
         parent.id,
         parentEvents,
         {
@@ -475,6 +484,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
           isSeeded: false,
         },
         SessionLogOffset(0),
+        undefined,
         'shared-frozen',
       )
       // Option ②: Restored parent stays in `'write'` mode while retaining delete-cascade edge to `cold-child-fork`!
@@ -503,7 +513,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     const paths = topology.ensureAgentScaffold('liora')
 
     // C-P1-08: Authentic event-log turn numbering does NOT drift after `compact-checkpoint` replacement
-    const session = Session.create(brandString<SessionId>('compacted-turn-align'))
+    const session = createTestSession(brandString<SessionId>('compacted-turn-align'))
     session.append('turn/start', { turn: 1 })
     const u1 = session.append(
       'user/message',

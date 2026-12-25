@@ -20,18 +20,24 @@ import type {
   Models,
   ModelThinkingLevel,
   MutableModels,
+  ProviderResponse,
   SimpleStreamOptions,
   ThinkingLevel,
 } from '@earendil-works/pi-ai'
+import { estimateTextAndImageContentTokens } from '@earendil-works/pi-ai/utils/estimate'
 import {
   attributionHeaders,
   contentHasImage,
   LlmAdapter,
   LlmError,
+  offloadedImageText,
+  requestImageHandleText,
+  textOnlyImageText,
 } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   ImageAttachmentAccess,
+  LlmImageRequestPricing,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
@@ -46,6 +52,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.js'
 import { requestImageTarget, toPiContext } from './context.js'
+import { resolveImageRequestBudget } from './image-policy.js'
 import {
   collectGeminiReplaySignatures,
   createGeminiThoughtSignatureTracker,
@@ -187,12 +194,19 @@ function profileOptions(
 
 function describableReasoningLevel(
   model: Model<Api>,
-  effort: ReasoningEffortIdType | ModelThinkingLevel | undefined,
+  effort: ReasoningEffortIdType | ModelThinkingLevel,
 ): ModelThinkingLevel | undefined {
-  if (effort === undefined) return undefined
   return getSupportedThinkingLevels(model).some(level => level === effort)
     ? (effort as ModelThinkingLevel)
     : undefined
+}
+
+/**
+ * The level a request that names no effort runs at, when the profile configures none.
+ * pi-ai treats a request without an effort as `off`; a model without `off` has no default to report.
+ */
+function impliedReasoningLevel(model: Model<Api>): ModelThinkingLevel | undefined {
+  return getSupportedThinkingLevels(model).find(level => level === 'off')
 }
 
 function resolveReasoningLevel(
@@ -270,14 +284,34 @@ export class PiAiAdapter extends LlmAdapter {
     super()
   }
 
+  override imageRequestPricing(provider: string, model: string): LlmImageRequestPricing | undefined {
+    const snapshot = this.current()
+    const selected = snapshot.models.getModel(provider, model)
+    if (selected === undefined) return undefined
+    if (!selected.input.includes('image')) {
+      return { priceImages: images => images.map(({ attachment }) => ({ visualTokens: 0, text: textOnlyImageText(attachment) })) }
+    }
+    const budget = resolveImageRequestBudget(selected, this.profileOf(snapshot, provider))
+    // pi-ai counts image occurrences independently of their encoded bytes.
+    const visualTokens = estimateTextAndImageContentTokens([{ type: 'image', mimeType: 'image/png', data: '' }])
+    return {
+      priceImages: (images) => {
+        const attachments = this.config.resolveAttachments?.()
+        return images.map(({ attachment, offloaded }) => {
+          const access = attachments === undefined ? undefined : this.config.resolveImageAccess?.(attachments, attachment)
+          if (offloaded) return { visualTokens: 0, text: offloadedImageText(attachment, access) }
+          const target = requestImageTarget(attachment, budget)
+          return { visualTokens, text: requestImageHandleText(attachment, target, access) }
+        })
+      },
+    }
+  }
+
   override imageRequestTarget(provider: string, model: string, image: ImageAttachmentRef) {
     const snapshot = this.current()
-    this.modelOf(snapshot, provider, model)
+    const selected = this.modelOf(snapshot, provider, model)
     const profile = this.profileOf(snapshot, provider)
-    return requestImageTarget(image, {
-      maxPixels: profile.requestImagePixelBudget,
-      maxBytes: profile.requestImageMaxBytes,
-    })
+    return requestImageTarget(image, resolveImageRequestBudget(selected, profile))
   }
 
   private current(): PiAiSnapshot {
@@ -373,7 +407,11 @@ export class PiAiAdapter extends LlmAdapter {
     const profile = this.profileOf(snapshot, provider)
     this.config.assertRouteAuthorized?.(provider, profile)
     const resolvedModel = this.modelOf(snapshot, provider, model)
-    const defaultLevel = describableReasoningLevel(resolvedModel, profile.reasoning)
+    // A configured level this model cannot take describes as no default, so
+    // the request path still refuses it instead of running at `off`.
+    const defaultLevel = profile.reasoning === undefined
+      ? impliedReasoningLevel(resolvedModel)
+      : describableReasoningLevel(resolvedModel, profile.reasoning)
     const configuredMaxTokens = profile.configuredMaxTokens.get(model)
     return {
       provider,
@@ -468,10 +506,7 @@ export class PiAiAdapter extends LlmAdapter {
               maxRequestImageBytes: profile.maxRequestImageBytes,
               maxRequestImages: profile.maxRequestImages,
               imageOffloadCountQuantum: profile.imageOffloadCountQuantum,
-              requestImagePolicy: {
-                maxPixels: profile.requestImagePixelBudget,
-                maxBytes: profile.requestImageMaxBytes,
-              },
+              requestImagePolicy: resolveImageRequestBudget(model, profile),
             },
             onReplayDegrade,
             updates.systemPromptUpdate === 'in-history',
@@ -500,8 +535,12 @@ export class PiAiAdapter extends LlmAdapter {
         : undefined
 
       const effectiveApiKey = isExplicitKeylessRelay ? UNAUTHENTICATED_SENTINEL : apiKey
+      // The last response decides: pi-ai reports each one, and a call it
+      // resends ends on the response to the request it sent last.
+      let lastResponse: ProviderResponse | undefined
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, effectiveApiKey),
+        onResponse: (response) => { lastResponse = response },
         ...(isExplicitKeylessRelay ? { fetch: createUnauthenticatedFetch(UNAUTHENTICATED_SENTINEL) } : {}),
         ...(options.temperature === undefined ? {} : { temperature: options.temperature }),
         ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
@@ -528,6 +567,7 @@ export class PiAiAdapter extends LlmAdapter {
         model.id,
         digest,
         geminiTracker === undefined ? undefined : finalMessage => geminiTracker.applyToMessage(finalMessage),
+        () => lastResponse,
       )[Symbol.asyncIterator]()
       let exhausted = false
       try {

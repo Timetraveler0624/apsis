@@ -2,11 +2,11 @@ import type { ContentBlock, UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   isReplacementSurfaceEvent,
   isSurfaceEvent,
-  pluginRecordOf,
   type SessionEvent,
   type SessionHeader,
   type SessionLogOffset,
 } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type {
   EditedPromptEntry,
   TurnVersionRecord,

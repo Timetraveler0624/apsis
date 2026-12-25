@@ -12,9 +12,7 @@ import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, type ContentBlock, type ReasoningEffortId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import {
-  appendPluginRecord,
   buildForkSeed,
-  pluginRecordOf,
   SessionId,
   SessionLogOffset,
   SessionSeq,
@@ -22,6 +20,7 @@ import {
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import {
   BTW_CONTEXT_SOURCE_KIND,
   BTW_META_RECORD_TYPE,
@@ -183,6 +182,13 @@ export interface ForkParentSnapshot {
   readonly liveSession?: Session
   readonly header?: SessionHeader
   readonly events: readonly SessionEvent[]
+  /**
+   * Cold observations only (or read-only data views): number of parent events
+   * durably stored before any in-memory interrupted-turn closers. Caps
+   * `parentSource.endSeq` so SQLite prefix-sharing never rejects with
+   * `SESSION_FORK_PREFIX_NOT_PERSISTED`.
+   */
+  readonly persistedEventCount?: number
 }
 
 export interface CreatedBtwForkResult {
@@ -799,12 +805,20 @@ export async function snapshotParentForBtw(
   if (live.session) {
     const events =
       typeof live.session.snapshotEvents === 'function' ? live.session.snapshotEvents() : []
+    const livePersistedCount = (
+      live.session as unknown as {
+        readonlyView?(): { readonly persistedEventCount?: SessionLogOffset }
+      }
+    ).readonlyView?.()?.persistedEventCount
     return {
       parentSessionId: live.hostId,
       ...(live.agent ? { liveAgent: live.agent } : {}),
       liveSession: live.session,
       header: live.session.header,
       events,
+      ...(livePersistedCount !== undefined
+        ? { persistedEventCount: Number(livePersistedCount) }
+        : {}),
     }
   }
 
@@ -814,6 +828,8 @@ export async function snapshotParentForBtw(
     ): Promise<{
       readonly header: SessionHeader
       readonly events: readonly SessionEvent[]
+      readonly persistedEventCount?: SessionLogOffset
+      readonly data?: { readonly persistedEventCount?: SessionLogOffset }
       [Symbol.dispose]?: () => void
     }>
   }>(ctx, 'sessionQuery')
@@ -827,10 +843,14 @@ export async function snapshotParentForBtw(
       try {
         const obs = await sessionQuerySvc.observeSession(candidate as SessionId)
         try {
+          const persistedCount = obs.persistedEventCount ?? obs.data?.persistedEventCount
           return {
             parentSessionId: String(obs.header?.id ?? candidate),
             header: obs.header,
             events: [...obs.events],
+            ...(persistedCount !== undefined
+              ? { persistedEventCount: Number(persistedCount) }
+              : {}),
           }
         } finally {
           obs[Symbol.dispose]?.()
@@ -987,6 +1007,13 @@ export async function createBtwForkSession(
       'Cannot start a /btw side question from a subagent session.',
     )
   }
+  if (parent.header?.origin === 'side') {
+    throw new BtwError(
+      400,
+      'APSIS_BTW_INVALID_PARENT',
+      'Cannot start a /btw side question from a side conversation.',
+    )
+  }
   if (isSharedGroupParentSnapshot(parent)) {
     throw new BtwError(
       400,
@@ -1068,10 +1095,29 @@ export async function createBtwForkSession(
   const parentMemoryMode = strictestMemoryMode(logMemoryMode, svcMemoryMode)
   const childMemoryMode = computeChildBtwMemoryMode(parentMemoryMode)
 
+  const parentSourceEndSeq =
+    seed.length > 0
+      ? SessionLogOffset(
+          Math.min(
+            Number(inheritedEventCount),
+            parent.persistedEventCount ?? Number(inheritedEventCount),
+          ),
+        )
+      : undefined
+
   const createCall = () =>
     agentsSvc.create({
       sessionId: childId,
-      ...(seed.length > 0 ? { seed, inheritedEventCount } : {}),
+      ...(seed.length > 0
+        ? {
+            seed,
+            inheritedEventCount,
+            parentSource: {
+              sessionId: SessionId(parent.parentSessionId),
+              endSeq: parentSourceEndSeq!,
+            },
+          }
+        : {}),
       // IMPORTANT: NEVER set `origin: 'subagent'` so the branch stays a first-class session
       // capable of live streaming, multi-turn followups, and zero-migration promotion!
       meta: {

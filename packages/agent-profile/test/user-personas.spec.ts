@@ -24,13 +24,14 @@ import {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import {
-  appendPluginRecord,
-  pluginRecordOf,
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   SessionLogOffset,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { appendPluginRecord, pluginRecordOf, Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -55,6 +56,7 @@ vi.mock('@deepseek-ai/dsh-client-store', () => ({
 }))
 
 import ApsisAgentProfileClient from '../src/client/index.js'
+import { mountSystemPromptDeps } from './_dsh-test-setup.js'
 import ApsisAgentProfile, {
   AGENT_PROFILE_USER_AVATARS_PATH,
   AgentProfileError,
@@ -71,6 +73,7 @@ import ApsisAgentProfile, {
 } from '../src/index.js'
 
 const tempDirs: string[] = []
+const sharedTestSessionData = new MemorySessionDataService(new Context())
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -111,16 +114,28 @@ function createMockSessionAndAgent(options: {
   readonly presetId?: string
 }) {
   const sid = SessionId(options.id)
-  const session = Session.create(sid, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    cwd: options.cwd,
-    createdAt: Date.now(),
-    isSeeded: false,
-    agentPreset: options.presetId ?? 'apsis-chat',
-    ...(options.origin ? { origin: options.origin as 'subagent' } : {}),
-    ...(options.parentSession ? { parentSession: SessionId(options.parentSession) } : {}),
-  })
+  const session = Session.fromData(
+    new ArraySessionData(
+      checkSessionLog(
+        sid,
+        {
+          version: SESSION_FORMAT_VERSION,
+          id: sid,
+          cwd: options.cwd,
+          createdAt: Date.now(),
+          isSeeded: false,
+          agentPreset: options.presetId ?? 'apsis-chat',
+          ...(options.origin ? { origin: options.origin as 'subagent' } : {}),
+          ...(options.parentSession ? { parentSession: SessionId(options.parentSession) } : {}),
+        },
+        undefined,
+        undefined,
+        'snapshot',
+      ),
+      sharedTestSessionData,
+    ),
+    { mode: 'create' },
+  )
   const agent = {
     id: sid,
     session,
@@ -732,6 +747,7 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
     const userHome = join(root, 'home')
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
     ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: userHome })
     await new Promise(r => setTimeout(r, 40))
@@ -917,6 +933,7 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
     const userHome = join(root, 'home')
 
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
     ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: userHome })
     await new Promise(r => setTimeout(r, 40))
@@ -1057,6 +1074,7 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
 
     const ctx = new Context()
     ctx.plugin(LlmRuntime)
+    await mountSystemPromptDeps(ctx)
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
     ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: userHome })
     await new Promise(r => setTimeout(r, 40))
@@ -1091,20 +1109,27 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
     // Forked subagent is seeded with parent's completedTurnPrefix (matching subagent-fork-in-process)
     const subSid = SessionId('sess-forked-sub')
     const seedEvents = structuredClone(parent.session.snapshotEvents())
-    const subSession = Session.create(
-      subSid,
-      seedEvents,
-      {
-        version: SESSION_FORMAT_VERSION,
-        id: subSid,
-        cwd: root,
-        createdAt: Date.now(),
-        isSeeded: true,
-        origin: 'subagent',
-        parentSession: parent.session.id,
-        agentPreset: 'apsis-task',
-      },
-      SessionLogOffset(seedEvents.length),
+    const subSession = Session.fromData(
+      new ArraySessionData(
+        checkSessionLog(
+          subSid,
+          {
+            version: SESSION_FORMAT_VERSION,
+            id: subSid,
+            cwd: root,
+            createdAt: Date.now(),
+            isSeeded: true,
+            origin: 'subagent',
+            parentSession: parent.session.id,
+            agentPreset: 'apsis-task',
+          },
+          seedEvents,
+          SessionLogOffset(seedEvents.length),
+          'snapshot',
+        ),
+        sharedTestSessionData,
+      ),
+      { mode: 'create' },
     )
     const subAgent = {
       id: subSid,

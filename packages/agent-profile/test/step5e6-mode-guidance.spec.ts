@@ -4,13 +4,14 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { createSystemMessage, createUserMessage, type GenerateOptions } from '@deepseek-ai/dsh-llm'
 import {
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
-  appendPluginRecord,
-  pluginRecordOf,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { appendPluginRecord, pluginRecordOf, Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   PERSONA_PREFIX_SECTION,
   SystemPrompt,
@@ -19,6 +20,7 @@ import {
 } from '@deepseek-ai/dsh-system-prompt'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as AgentProfilePlugin from '../src/index.js'
+import { mountSystemPromptDeps } from './_dsh-test-setup.js'
 import {
   APSIS_CHAT_ALLOWED_TOOL_NAMES,
   MODE_GUIDANCE_VERSION,
@@ -28,6 +30,7 @@ import {
 } from '../src/index.js'
 
 const tempDirs: string[] = []
+const sharedTestSessionData = new MemorySessionDataService(new Context())
 
 function makeTempDir(prefix = 'apsis-5e6-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -50,16 +53,28 @@ function createMockSessionAndAgent(options: {
   readonly presetId?: string
 }) {
   const sid = SessionId(options.id)
-  const session = Session.create(sid, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    cwd: options.cwd,
-    createdAt: Date.now(),
-    isSeeded: false,
-    ...(options.presetId ? { agentPreset: options.presetId } : {}),
-    ...(options.origin ? { origin: options.origin as 'subagent' } : {}),
-    ...(options.parentSession ? { parentSession: SessionId(options.parentSession) } : {}),
-  })
+  const session = Session.fromData(
+    new ArraySessionData(
+      checkSessionLog(
+        sid,
+        {
+          version: SESSION_FORMAT_VERSION,
+          id: sid,
+          cwd: options.cwd,
+          createdAt: Date.now(),
+          isSeeded: false,
+          ...(options.presetId ? { agentPreset: options.presetId } : {}),
+          ...(options.origin ? { origin: options.origin as 'subagent' } : {}),
+          ...(options.parentSession ? { parentSession: SessionId(options.parentSession) } : {}),
+        },
+        undefined,
+        undefined,
+        'snapshot',
+      ),
+      sharedTestSessionData,
+    ),
+    { mode: 'create' },
+  )
 
   const agent = {
     id: session.id,
@@ -124,6 +139,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
     const root = makeTempDir()
     const dshHome = join(root, 'dsh')
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
 
     ctx.plugin(SystemPrompt, {
       includeHarnessIdentity: false,
@@ -283,6 +299,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
 
     // Custom deployment personaPrefix is NEVER stripped even when SOUL.md is active
     const customPrefixCtx = new Context()
+    await mountSystemPromptDeps(customPrefixCtx)
     customPrefixCtx.plugin(SystemPrompt, {
       includeHarnessIdentity: false,
       personaPrefix: 'Custom deployment header for {{model}}.',
@@ -340,6 +357,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
     const root = makeTempDir()
     const dshHome = join(root, 'dsh')
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
 
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, personaPrefix: '' })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshHome, userHomeDir: root })
@@ -449,6 +467,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
     const root = makeTempDir()
     const dshHome = join(root, 'dsh')
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
 
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, personaPrefix: '' })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshHome, userHomeDir: root })
@@ -517,8 +536,8 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
       [taskFullAgent.agent, new Set(['read', 'present', 'grep'])],
     ])
     ctx.provide('tools', {
-      get: (name: string, scope?: unknown, toolSet?: { allowed?: ReadonlySet<string> }) => {
-        const set = toolSet?.allowed ?? visibleToolsByScope.get(scope)
+      get: (name: string, scope?: unknown) => {
+        const set = visibleToolsByScope.get(scope)
         return set?.has(name) ? { name } : undefined
       },
     } as never)
@@ -557,7 +576,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
       expect.arrayContaining(['sandbox:policy', 'approval:policy']),
     )
 
-    // 4. Task with `read` + `present` (and verifying `toolSet` override is honored):
+    // 4. Task with `read` + `present` (and verifying `toolStep` override is honored):
     const fullAssembly = await ctx.systemPrompt.assemble({
       agent: taskFullAgent.agent,
       scope: taskFullAgent.agent,
@@ -569,7 +588,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
     const restrictedStepAssembly = await ctx.systemPrompt.assemble({
       agent: taskFullAgent.agent,
       scope: taskFullAgent.agent,
-      toolSet: { allowed: new Set(['read']) },
+      toolStep: { agent: taskFullAgent.agent, declarations: [{ name: 'read' }] },
     } as never)
     const restrictedDeliv = restrictedStepAssembly.sections.find(
       s => s.name === 'ui:deliverable-file-references',
@@ -584,6 +603,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
     const root = makeTempDir()
     const dshHome = join(root, 'dsh')
     const ctx = new Context()
+    await mountSystemPromptDeps(ctx)
 
     ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, personaPrefix: '' })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshHome, userHomeDir: root })

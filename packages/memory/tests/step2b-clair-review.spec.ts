@@ -10,12 +10,17 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createAssistantMessage, createUserMessage, LlmAdapter, type Message } from '@deepseek-ai/dsh-llm'
 import {
-  appendPluginRecord,
-  Session,
+  buildForkSeed,
   SessionLogOffset,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
-import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
+import {
+  appendPluginRecord,
+  createStoreSession,
+  createTestSession,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import ApsisMemory, {
   appendAtomicItems,
   CasFileStore,
@@ -49,15 +54,14 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const CommandsMod = await imp(req.resolve('@deepseek-ai/dsh-commands'))
 const CommandsPlugin = CommandsMod.default ?? CommandsMod
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const NativeToolRegistryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistenceMod = await imp(
   baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
@@ -90,7 +94,8 @@ async function createRealDshHost(
   const root = makeSandbox(label)
   const ctx = new Context()
   await ctx.plugin(LlmMod.default)
-  await ctx.plugin(SessionModule.default)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(Projections)
   if (options?.persistence) {
     await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
@@ -99,9 +104,9 @@ async function createRealDshHost(
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(CommandsPlugin)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
 
   class MockAdapter extends LlmAdapter {
     providerInfo() {
@@ -159,7 +164,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       const prefix = parent.session.snapshotEvents()
       const lastEnd = prefix.findLast((e: any) => e.type === 'turn/end')!
       const seed = prefix.slice(0, Number(lastEnd.seq) + 1)
-      const forkSubagent = ctx.sessions.create(brandString<SessionId>('subagent-fork-child'), {
+      const forkSubagent = await createStoreSession(ctx, brandString<SessionId>('subagent-fork-child'), {
         seed,
         inheritedEventCount: SessionLogOffset(seed.length),
         meta: { isSeeded: true, origin: 'subagent', parentSession: parent.session.id },
@@ -169,7 +174,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       expect(mem.resolveAgentIdForSession(forkSubagent)).toBe('clair')
 
       // Fresh subagent also inherits `'clair'` upward via `parentSession`
-      const freshSubagent = ctx.sessions.create(brandString<SessionId>('subagent-fresh-child'), {
+      const freshSubagent = await createStoreSession(ctx, brandString<SessionId>('subagent-fresh-child'), {
         meta: { origin: 'subagent', parentSession: parent.session.id },
       })
       expect(mem.resolveAgentIdForSession(freshSubagent)).toBe('clair')
@@ -230,7 +235,7 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
         mode: 'readonly',
         modeReason: 'fork_readonly',
       })
-      const healedSession = Session.create(brandString<SessionId>('legacy-mislocked-main'))
+      const healedSession = createTestSession(brandString<SessionId>('legacy-mislocked-main'))
       expect(mem.getSessionMode(healedSession)).toBe('write')
     } finally {
       await ctx.fiber.dispose()

@@ -2,11 +2,6 @@ import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import {
-  createUpstreamUniversalHasGuard,
-  isFilesNavigatorRowActive,
-  stripFilesNavigatorUniversalHas,
-} from '../src/client/theme/upstream-has-guard.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const pkgRoot = resolve(__dirname, '..')
@@ -240,8 +235,9 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
   })
 
   it('contains ZERO CSS Module hash class names and only uses verified stable hooks', () => {
-    // Reject any hashed identifier like `_a1B2c3` or `.card_9f8a2b` in rules or selectors.
-    expect(strippedCss).not.toMatch(/_[A-Za-z0-9]{5,}/u)
+    // Reject any hashed identifier like `_a1B2c3` or `.card_9f8a2b` in rules or selectors
+    // (mask quoted attribute literals like `[data-tool='schedule_create']` first).
+    expect(strippedCss.replace(/'[^']*'|"[^"]*"/gu, '""')).not.toMatch(/_[A-Za-z0-9]{5,}/u)
 
     // Any class selector `.foo` in host-overrides.css must be an explicitly verified global class.
     // `md-code-block` & `md-table-wide`: DSH markdown global wrappers; `xterm` / `xterm-viewport`: `@xterm/xterm` globals.
@@ -384,8 +380,13 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       ),
     ).toMatchObject({ display: 'none' })
     expect(
-      getDeclMap("[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true']"),
+      getDeclMap("[data-apsis-root-shell] [data-slot='conversation.input.left'] [data-apsis-attach-menu='true']"),
     ).toMatchObject({ order: '-1' })
+    expect(strippedCss).not.toContain('data-apsis-attach-host')
+    expect(strippedCss).not.toContain('data-dockkit-tab-clipped')
+    expect(strippedCss).not.toContain('data-schedule-turn-card')
+    expect(strippedCss).not.toContain('data-team-panel')
+    expect(strippedCss).not.toContain('data-with-members')
 
     // Right-positioned, left-aligned-text zero-decoration frameless user & steering messages (W-30)
     for (const kind of ['user', 'steering'] as const) {
@@ -464,7 +465,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     const inventoryRows = parseInventoryTable(docMarkdown)
     const docIds = inventoryRows.map(row => row.id)
 
-    expect(inventoryRows.length).toBe(40)
+    expect(inventoryRows.length).toBe(41)
     expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
     expect(docIds.length).toBe(new Set(docIds).size)
 
@@ -1027,16 +1028,11 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
       'border-radius': 'var(--apsis-radius-popover)',
     })
-    expect(
-      getDeclMap("body[data-apsis-root-active='true'] > :not(#root) [data-team-panel][data-with-members='true']"),
-    ).toMatchObject({
-      'border-top': 'var(--apsis-line-width) solid var(--apsis-line-1)',
+    expect(getDeclMap('[data-apsis-root-shell] [data-team-task-details]')).toMatchObject({
+      color: 'var(--apsis-text-dim)',
     })
-    expect(
-      getDeclMap("body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button"),
-    ).toMatchObject({
-      'border-radius': 'var(--apsis-radius-sm)',
-      color: 'var(--apsis-text)',
+    expect(getDeclMap('[data-apsis-root-shell] [data-team-task-owner]')).toMatchObject({
+      color: 'var(--apsis-text-muted)',
     })
     expect(getDeclMap('[data-apsis-root-shell] [data-team-command] pre')).toMatchObject({
       border: 'var(--apsis-line-width) solid var(--apsis-line-1)',
@@ -1045,6 +1041,15 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     expect(
       getDeclMap(
         "body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true']",
+      ),
+    ).toMatchObject({
+      background: 'var(--apsis-lounge-overlay-fill)',
+      'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      'border-radius': 'var(--apsis-radius-lg)',
+    })
+    expect(
+      getDeclMap(
+        "body[data-apsis-root-active='true'] > :not(#root) [role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true']",
       ),
     ).toMatchObject({
       background: 'var(--apsis-lounge-overlay-fill)',
@@ -1082,895 +1087,65 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'border-radius': 'var(--apsis-radius-sm)',
       color: 'var(--apsis-text-dim)',
     })
-  })
-})
 
-describe('upstream-has-guard (DSH ui-sidebar-files UniversalBucket :has() mitigation)', () => {
-  const sampleUpstreamCss =
-    '.k-1LKG_page{display:flex}[data-files-navigator-row]:has(>.k-1LKG_navigator.k-1LKG_fill)>:not(.k-1LKG_navigator){visibility:hidden}@media (width<768px){[data-files-navigator-row]:has(>.k-1LKG_navigator:not(.k-1LKG_wholePage))>:not(.k-1LKG_navigator){visibility:hidden}.k-1LKG_separator{display:none}}'
-
-  it('parks universal-subject [data-files-navigator-row]:has(...) rules while absent, restores when mounted, and leaves zero residue on dispose', () => {
-    const stripped = stripFilesNavigatorUniversalHas(sampleUpstreamCss)
-    expect(stripped).toContain('.k-1LKG_page{display:flex}')
-    expect(stripped).toContain('.k-1LKG_separator{display:none}')
-    expect(stripped).not.toContain('[data-files-navigator-row]:has(')
-
-    let navPresent = false
-    const styleEl = {
-      nodeName: 'STYLE',
-      textContent: sampleUpstreamCss,
-      hasAttribute: () => false,
-    } as unknown as HTMLStyleElement
-    const fakeDoc = {
-      head: {
-        querySelectorAll: () => [styleEl],
-      },
-      querySelector: (sel: string) =>
-        sel === '[data-files-navigator-row]' && navPresent ? ({} as Element) : null,
-    } as unknown as Document
-
-    const guard = createUpstreamUniversalHasGuard(fakeDoc)
-    expect(styleEl.textContent).toBe(stripped)
-
-    // Mounting [data-files-navigator-row] restores the exact original CSS byte-for-byte
-    navPresent = true
-    guard.sync()
-    expect(styleEl.textContent).toBe(sampleUpstreamCss)
-
-    // Unmounting parks it again
-    navPresent = false
-    guard.sync()
-    expect(styleEl.textContent).toBe(stripped)
-
-    // dispose() unconditionally restores byte-for-byte (zero residue on hot-disable)
-    guard.dispose()
-    expect(styleEl.textContent).toBe(sampleUpstreamCss)
-  })
-
-  it('automatically restores on Files open, re-stashes on close/collapse/tab-hide, handles initially-open Files, and keeps floating panes active', () => {
-    const stripped = stripFilesNavigatorUniversalHas(sampleUpstreamCss)
-
-    type ObserverEntry = {
-      target: MiniEl
-      options: MutationObserverInit
-      callback: MutationCallback
-    }
-    const activeObservers = new Set<ObserverEntry>()
-    const prevMO = globalThis.MutationObserver
-
-    class MiniEl {
-      readonly nodeName: string
-      readonly attrs = new Map<string, string>()
-      readonly children: MiniEl[] = []
-      parent: MiniEl | null = null
-      textContent = ''
-      private readonly rootRef: { readonly root: MiniEl }
-
-      constructor(tag: string, rootRef: { readonly root: MiniEl }) {
-        this.nodeName = tag.toUpperCase()
-        this.rootRef = rootRef
-      }
-
-      get isConnected(): boolean {
-        let cur: MiniEl | null = this
-        while (cur) {
-          if (cur === this.rootRef.root) return true
-          cur = cur.parent
-        }
-        return false
-      }
-
-      private notify(record: Partial<MutationRecord>): void {
-        for (const obs of [...activeObservers]) {
-          let ancestor: MiniEl | null = this
-          let matched = false
-          while (ancestor) {
-            if (ancestor === obs.target) {
-              matched = true
-              break
-            }
-            if (!obs.options.subtree) break
-            ancestor = ancestor.parent
-          }
-          if (!matched) continue
-          if (record.type === 'attributes') {
-            if (!obs.options.attributes) continue
-            if (
-              obs.options.attributeFilter &&
-              record.attributeName &&
-              !obs.options.attributeFilter.includes(record.attributeName)
-            ) {
-              continue
-            }
-          }
-          obs.callback([record as MutationRecord], {} as MutationObserver)
-        }
-      }
-
-      setAttribute(name: string, value: string): void {
-        this.attrs.set(name, value)
-        this.notify({ type: 'attributes', attributeName: name, target: this as unknown as Node })
-      }
-
-      removeAttribute(name: string): void {
-        this.attrs.delete(name)
-        this.notify({ type: 'attributes', attributeName: name, target: this as unknown as Node })
-      }
-
-      hasAttribute(name: string): boolean {
-        return this.attrs.has(name)
-      }
-
-      appendChild(child: MiniEl): MiniEl {
-        child.parent = this
-        this.children.push(child)
-        this.notify({
-          type: 'childList',
-          addedNodes: [child] as unknown as NodeList,
-          removedNodes: [] as unknown as NodeList,
-        })
-        return child
-      }
-
-      remove(): void {
-        const p = this.parent
-        if (!p) return
-        const idx = p.children.indexOf(this)
-        if (idx >= 0) p.children.splice(idx, 1)
-        this.parent = null
-        p.notify({
-          type: 'childList',
-          addedNodes: [] as unknown as NodeList,
-          removedNodes: [this] as unknown as NodeList,
-        })
-      }
-
-      matches(selector: string): boolean {
-        const attrVal = /^\[([a-z0-9-]+)=['"]([^'"]+)['"]\]$/iu.exec(selector)
-        if (attrVal) return this.attrs.get(attrVal[1]!) === attrVal[2]
-        const attrOnly = /^\[([a-z0-9-]+)\]$/iu.exec(selector)
-        if (attrOnly) return this.attrs.has(attrOnly[1]!)
-        return this.nodeName === selector.toUpperCase()
-      }
-
-      closest(selector: string): MiniEl | null {
-        let cur: MiniEl | null = this
-        while (cur) {
-          if (cur.matches(selector)) return cur
-          cur = cur.parent
-        }
-        return null
-      }
-
-      querySelectorAll(selector: string): MiniEl[] {
-        const out: MiniEl[] = []
-        const walk = (node: MiniEl): void => {
-          for (const child of node.children) {
-            if (child.matches(selector)) out.push(child)
-            walk(child)
-          }
-        }
-        walk(this)
-        return out
-      }
-
-      querySelector(selector: string): MiniEl | null {
-        return this.querySelectorAll(selector)[0] ?? null
-      }
-    }
-
-    class FakeMutationObserver {
-      private entry: ObserverEntry | null = null
-      constructor(private readonly callback: MutationCallback) {}
-      observe(target: Node, options: MutationObserverInit = {}): void {
-        this.disconnect()
-        this.entry = { target: target as unknown as MiniEl, options, callback: this.callback }
-        activeObservers.add(this.entry)
-      }
-      disconnect(): void {
-        if (this.entry) {
-          activeObservers.delete(this.entry)
-          this.entry = null
-        }
-      }
-      takeRecords(): MutationRecord[] {
-        return []
-      }
-    }
-
-    Object.defineProperty(globalThis, 'MutationObserver', {
-      configurable: true,
-      writable: true,
-      value: FakeMutationObserver,
+    // Rule 22 tightened exclusion for conversation.composer.dock + Rule 35 schedule_create & DropOverlay portal
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-composer-dock]:has([data-apsis-context-vial='true']) > :not([data-slot='conversation.composer.dock']):not([data-composer-stat]):not([data-apsis-context-vial='true']) button[aria-haspopup='dialog']:has(svg[viewBox='0 0 14 14'])",
+      ),
+    ).toMatchObject({ display: 'none' })
+    expect(getDeclMap("[data-apsis-root-shell] [data-tool='schedule_create']")).toMatchObject({
+      background: 'var(--apsis-fill-1)',
+      border: 'var(--apsis-line-width) solid var(--apsis-line-2)',
     })
+    expect(
+      getDeclMap(
+        "body[data-apsis-root-active='true'] > :not(#root)[data-document-portal] [role='status'] svg[viewBox='0 0 115 84'] g > rect:nth-of-type(3)",
+      ),
+    ).toMatchObject({ fill: 'var(--apsis-warm)' })
 
-    const rootRef: { root: MiniEl } = { root: null as unknown as MiniEl }
-    const docRoot = new MiniEl('html', rootRef)
-    rootRef.root = docRoot
-    const head = docRoot.appendChild(new MiniEl('head', rootRef))
-    const body = docRoot.appendChild(new MiniEl('body', rootRef))
-
-    const fakeDoc = {
-      head,
-      body,
-      querySelector: (sel: string) => docRoot.querySelector(sel),
-      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
-    } as unknown as Document
-
-    const styleEl = new MiniEl('style', rootRef)
-    styleEl.textContent = sampleUpstreamCss
-    head.appendChild(styleEl)
-
-    const rightbar = new MiniEl('aside', rootRef)
-    rightbar.setAttribute('data-apsis-slot', 'rightbar')
-    rightbar.setAttribute('data-apsis-rightbar-surface', 'docked')
-
-    const panel = new MiniEl('div', rootRef)
-    panel.setAttribute('data-sidebar-right-panel', 'push')
-    panel.setAttribute('data-sidebar-right-open', 'true')
-
-    const tabHost = new MiniEl('div', rootRef)
-    tabHost.setAttribute('data-dockkit-host', 'dock')
-
-    const navRow = new MiniEl('div', rootRef)
-    navRow.setAttribute('data-files-navigator-row', '')
-
-    tabHost.appendChild(navRow)
-    panel.appendChild(tabHost)
-    rightbar.appendChild(panel)
-    body.appendChild(rightbar)
-
-    // 1. Regression check: guard initializes while Files tab is ALREADY open -> stays restored,
-    //    AND rightbarObserver MUST still attach so closing/hiding it later re-stashes automatically!
-    const guard = createUpstreamUniversalHasGuard(fakeDoc)
-    try {
-      expect(isFilesNavigatorRowActive(fakeDoc)).toBe(true)
-      expect(styleEl.textContent).toBe(sampleUpstreamCss)
-
-      // 2. Switching away to another tab sets `[hidden]` on dockkit tab host -> auto re-stash!
-      tabHost.setAttribute('hidden', '')
-      expect(isFilesNavigatorRowActive(fakeDoc)).toBe(false)
-      expect(styleEl.textContent).toBe(stripped)
-
-      // 3. Switching back removes `[hidden]` -> auto restore byte-for-byte!
-      tabHost.removeAttribute('hidden')
-      expect(isFilesNavigatorRowActive(fakeDoc)).toBe(true)
-      expect(styleEl.textContent).toBe(sampleUpstreamCss)
-
-      // 4. Collapsing rightbar drops `data-sidebar-right-open` -> auto re-stash!
-      panel.removeAttribute('data-sidebar-right-open')
-      rightbar.setAttribute('data-apsis-rightbar-surface', 'collapsed')
-      expect(isFilesNavigatorRowActive(fakeDoc)).toBe(false)
-      expect(styleEl.textContent).toBe(stripped)
-
-      // 5. Detached `[data-dockkit-float]` window remains active even while docked column is collapsed!
-      const floatHost = new MiniEl('section', rootRef)
-      floatHost.setAttribute('data-dockkit-float', 'pane-float')
-      const floatNavRow = new MiniEl('div', rootRef)
-      floatNavRow.setAttribute('data-files-navigator-row', '')
-      floatHost.appendChild(floatNavRow)
-      panel.appendChild(floatHost)
-      expect(isFilesNavigatorRowActive(fakeDoc)).toBe(true)
-      expect(styleEl.textContent).toBe(sampleUpstreamCss)
-
-      // 6. Closing the floating pane re-stashes immediately (docked column is still collapsed)
-      floatHost.remove()
-      expect(isFilesNavigatorRowActive(fakeDoc)).toBe(false)
-      expect(styleEl.textContent).toBe(stripped)
-
-      // 7. Re-opening docked panel restores; closing Files tab node unmounts & re-stashes cleanly
-      rightbar.setAttribute('data-apsis-rightbar-surface', 'docked')
-      panel.setAttribute('data-sidebar-right-open', 'true')
-      expect(styleEl.textContent).toBe(sampleUpstreamCss)
-
-      navRow.remove()
-      expect(styleEl.textContent).toBe(stripped)
-
-      // 8. Dynamically injected stylesheet while closed is stripped; removed stylesheet prunes cleanly
-      const dynamicStyle = new MiniEl('style', rootRef)
-      dynamicStyle.textContent = sampleUpstreamCss
-      head.appendChild(dynamicStyle)
-      expect(dynamicStyle.textContent).toBe(stripped)
-
-      dynamicStyle.remove()
-      guard.dispose()
-      expect(styleEl.textContent).toBe(sampleUpstreamCss)
-      expect(activeObservers.size).toBe(0)
-    } finally {
-      guard.dispose()
-      Object.defineProperty(globalThis, 'MutationObserver', {
-        configurable: true,
-        writable: true,
-        value: prevMO,
-      })
-    }
-  })
-
-  it('preserves original CSS across <style> removal/reinsertion, respects external live <style> edits, and syncs body-portaled detached floats (P2-10)', () => {
-    const stripped = stripFilesNavigatorUniversalHas(sampleUpstreamCss)
-    const updatedWithHas =
-      '.k-1LKG_page{display:grid}[data-files-navigator-row]:has(>.k-1LKG_navigator.k-1LKG_fill)>:not(.k-1LKG_navigator){visibility:hidden}'
-    const strippedUpdated = stripFilesNavigatorUniversalHas(updatedWithHas)
-    const externalReplacedNoHas = '.k-1LKG_page{display:block}'
-
-    type ObserverEntry = {
-      target: MiniEl
-      options: MutationObserverInit
-      callback: MutationCallback
-    }
-    const activeObservers = new Set<ObserverEntry>()
-    const prevMO = globalThis.MutationObserver
-
-    class MiniEl {
-      readonly nodeName: string
-      readonly attrs = new Map<string, string>()
-      readonly childNodes: MiniEl[] = []
-      parentNode: MiniEl | null = null
-      id = ''
-      private _text = ''
-      private readonly rootRef: { readonly root: MiniEl }
-
-      constructor(tag: string, rootRef: { readonly root: MiniEl }) {
-        this.nodeName = tag.toUpperCase()
-        this.rootRef = rootRef
-      }
-
-      get textContent(): string {
-        return this._text
-      }
-
-      set textContent(value: string) {
-        this._text = value
-        this.notify({ type: 'characterData', target: this as unknown as Node })
-      }
-
-      get isConnected(): boolean {
-        let cur: MiniEl | null = this
-        while (cur) {
-          if (cur === this.rootRef.root) return true
-          cur = cur.parentNode
-        }
-        return false
-      }
-
-      contains(other: unknown): boolean {
-        let cur = other as MiniEl | null
-        while (cur) {
-          if (cur === this) return true
-          cur = cur.parentNode
-        }
-        return false
-      }
-
-      private notify(record: Partial<MutationRecord>): void {
-        for (const obs of [...activeObservers]) {
-          let ancestor: MiniEl | null = this
-          let matched = false
-          while (ancestor) {
-            if (ancestor === obs.target) {
-              matched = true
-              break
-            }
-            if (!obs.options.subtree) break
-            ancestor = ancestor.parentNode
-          }
-          if (!matched) continue
-          if (record.type === 'characterData' && !obs.options.characterData) continue
-          if (record.type === 'attributes') {
-            if (!obs.options.attributes) continue
-            if (
-              obs.options.attributeFilter &&
-              record.attributeName &&
-              !obs.options.attributeFilter.includes(record.attributeName)
-            ) {
-              continue
-            }
-          }
-          obs.callback([record as MutationRecord], {} as MutationObserver)
-        }
-      }
-
-      setAttribute(name: string, value: string): void {
-        this.attrs.set(name, value)
-        if (name === 'id') this.id = value
-        this.notify({ type: 'attributes', attributeName: name, target: this as unknown as Node })
-      }
-
-      removeAttribute(name: string): void {
-        this.attrs.delete(name)
-        this.notify({ type: 'attributes', attributeName: name, target: this as unknown as Node })
-      }
-
-      hasAttribute(name: string): boolean {
-        return this.attrs.has(name)
-      }
-
-      appendChild(child: MiniEl): MiniEl {
-        child.parentNode = this
-        this.childNodes.push(child)
-        this.notify({
-          type: 'childList',
-          addedNodes: [child] as unknown as NodeList,
-          removedNodes: [] as unknown as NodeList,
-        })
-        return child
-      }
-
-      remove(): void {
-        const p = this.parentNode
-        if (!p) return
-        const idx = p.childNodes.indexOf(this)
-        if (idx >= 0) p.childNodes.splice(idx, 1)
-        this.parentNode = null
-        p.notify({
-          type: 'childList',
-          addedNodes: [] as unknown as NodeList,
-          removedNodes: [this] as unknown as NodeList,
-        })
-      }
-
-      matches(selector: string): boolean {
-        for (const part of selector.split(',').map(s => s.trim())) {
-          const attrVal = /^\[([a-z0-9-]+)=['"]([^'"]+)['"]\]$/iu.exec(part)
-          if (attrVal && this.attrs.get(attrVal[1]!) === attrVal[2]) return true
-          const attrOnly = /^\[([a-z0-9-]+)\]$/iu.exec(part)
-          if (attrOnly && this.attrs.has(attrOnly[1]!)) return true
-          if (this.nodeName === part.toUpperCase()) return true
-        }
-        return false
-      }
-
-      closest(selector: string): MiniEl | null {
-        let cur: MiniEl | null = this
-        while (cur) {
-          if (cur.matches(selector)) return cur
-          cur = cur.parentNode
-        }
-        return null
-      }
-
-      querySelectorAll(selector: string): MiniEl[] {
-        const out: MiniEl[] = []
-        const walk = (node: MiniEl): void => {
-          for (const child of node.childNodes) {
-            if (child.matches(selector)) out.push(child)
-            walk(child)
-          }
-        }
-        walk(this)
-        return out
-      }
-
-      querySelector(selector: string): MiniEl | null {
-        return this.querySelectorAll(selector)[0] ?? null
-      }
-    }
-
-    class FakeMutationObserver {
-      private entry: ObserverEntry | null = null
-      constructor(private readonly callback: MutationCallback) {}
-      observe(target: Node, options: MutationObserverInit = {}): void {
-        this.disconnect()
-        this.entry = { target: target as unknown as MiniEl, options, callback: this.callback }
-        activeObservers.add(this.entry)
-      }
-      disconnect(): void {
-        if (this.entry) {
-          activeObservers.delete(this.entry)
-          this.entry = null
-        }
-      }
-      takeRecords(): MutationRecord[] {
-        return []
-      }
-    }
-
-    Object.defineProperty(globalThis, 'MutationObserver', {
-      configurable: true,
-      writable: true,
-      value: FakeMutationObserver,
+    // Rule 38 (DSH 0.3.0 Option A): ui-session-panel explicit-toggle docked crystal glass (zero left-push),
+    // message-quotes, and ui-action-cards
+    expect(getDeclMap('[data-apsis-root-shell] [data-conversation-content]')).toMatchObject({
+      '--dsh-chat-end-reserve': 'var(--apsis-space-0) !important',
     })
-
-    const rootRef: { root: MiniEl } = { root: null as unknown as MiniEl }
-    const docRoot = new MiniEl('html', rootRef)
-    rootRef.root = docRoot
-    const head = docRoot.appendChild(new MiniEl('head', rootRef))
-    const body = docRoot.appendChild(new MiniEl('body', rootRef))
-    const appRoot = new MiniEl('div', rootRef)
-    appRoot.setAttribute('id', 'root')
-    const rightbar = new MiniEl('aside', rootRef)
-    rightbar.setAttribute('data-apsis-slot', 'rightbar')
-    appRoot.appendChild(rightbar)
-    body.appendChild(appRoot)
-
-    const fakeDoc = {
-      head,
-      body,
-      querySelector: (sel: string) => docRoot.querySelector(sel),
-      querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
-    } as unknown as Document
-
-    const styleEl = new MiniEl('style', rootRef)
-    styleEl.textContent = sampleUpstreamCss
-    head.appendChild(styleEl)
-
-    const guard = createUpstreamUniversalHasGuard(fakeDoc)
-    try {
-      expect(styleEl.textContent).toBe(stripped)
-
-      // 1. Removing a parked <style> restores its original rules BEFORE untracking,
-      //    so reinserting that same node starts clean with zero permanent loss!
-      styleEl.remove()
-      expect(styleEl.textContent).toBe(sampleUpstreamCss)
-
-      head.appendChild(styleEl)
-      expect(styleEl.textContent).toBe(stripped)
-
-      // 2. External live edit containing new CSS + :has() refreshes the baseline (no stale clobber on restore)
-      styleEl.textContent = updatedWithHas
-      expect(styleEl.textContent).toBe(strippedUpdated)
-
-      // 3. Body-portaled detached [data-dockkit-float] outside rightbar triggers restore on open & re-stash on close
-      const portaledFloat = new MiniEl('section', rootRef)
-      portaledFloat.setAttribute('data-dockkit-float', 'float-portal-1')
-      const floatRow = new MiniEl('div', rootRef)
-      floatRow.setAttribute('data-files-navigator-row', '')
-      portaledFloat.appendChild(floatRow)
-      body.appendChild(portaledFloat)
-      expect(styleEl.textContent).toBe(updatedWithHas)
-
-      // Closing the navigator row inside the body-portaled float re-stashes immediately
-      floatRow.remove()
-      expect(styleEl.textContent).toBe(strippedUpdated)
-
-      // Removing the float cleans up its observer
-      portaledFloat.remove()
-
-      // 4. External script replaces parked <style> with CSS that has no :has() -> guard untracks & never clobbers on dispose
-      styleEl.textContent = externalReplacedNoHas
-      expect(styleEl.textContent).toBe(externalReplacedNoHas)
-      guard.dispose()
-      expect(styleEl.textContent).toBe(externalReplacedNoHas)
-      expect(activeObservers.size).toBe(0)
-    } finally {
-      guard.dispose()
-      Object.defineProperty(globalThis, 'MutationObserver', {
-        configurable: true,
-        writable: true,
-        value: prevMO,
-      })
-    }
-  })
-
-  it('never resurrects an externally deleted :has() rule even when textContent matches entry.stripped (P2-10 sync & async MO)', async () => {
-    const stripped = stripFilesNavigatorUniversalHas(sampleUpstreamCss)
-    const updatedWithHas =
-      '.k-1LKG_page{display:grid}[data-files-navigator-row]:has(>.k-1LKG_navigator.k-1LKG_fill)>:not(.k-1LKG_navigator){visibility:hidden}'
-    const strippedUpdated = stripFilesNavigatorUniversalHas(updatedWithHas)
-
-    // Realistic async-microtask MutationObserver with real `takeRecords()` queue draining
-    type AsyncObserverEntry = {
-      target: AsyncMiniEl
-      options: MutationObserverInit
-      callback: MutationCallback
-      queue: MutationRecord[]
-      scheduled: boolean
-      observer: AsyncFakeMutationObserver
-    }
-    const activeObservers = new Set<AsyncObserverEntry>()
-    const prevMO = globalThis.MutationObserver
-
-    class AsyncMiniEl {
-      readonly nodeName: string
-      readonly attrs = new Map<string, string>()
-      readonly childNodes: AsyncMiniEl[] = []
-      parentNode: AsyncMiniEl | null = null
-      id = ''
-      private _text = ''
-      private readonly rootRef: { readonly root: AsyncMiniEl }
-
-      constructor(tag: string, rootRef: { readonly root: AsyncMiniEl }) {
-        this.nodeName = tag.toUpperCase()
-        this.rootRef = rootRef
-      }
-
-      get textContent(): string {
-        return this._text
-      }
-
-      set textContent(value: string) {
-        this._text = value
-        // Real DOM `textContent = ...` always replaces the child Text node and queues a childList record,
-        // even when the new string happens to match the previous text value.
-        this.enqueue({ type: 'childList', target: this as unknown as Node })
-      }
-
-      get isConnected(): boolean {
-        let cur: AsyncMiniEl | null = this
-        while (cur) {
-          if (cur === this.rootRef.root) return true
-          cur = cur.parentNode
-        }
-        return false
-      }
-
-      contains(other: unknown): boolean {
-        let cur = other as AsyncMiniEl | null
-        while (cur) {
-          if (cur === this) return true
-          cur = cur.parentNode
-        }
-        return false
-      }
-
-      private enqueue(record: Partial<MutationRecord>): void {
-        for (const obs of [...activeObservers]) {
-          let ancestor: AsyncMiniEl | null = this
-          let matched = false
-          while (ancestor) {
-            if (ancestor === obs.target) {
-              matched = true
-              break
-            }
-            if (!obs.options.subtree) break
-            ancestor = ancestor.parentNode
-          }
-          if (!matched) continue
-          if (record.type === 'childList' && !obs.options.childList) continue
-          obs.queue.push(record as MutationRecord)
-          if (!obs.scheduled) {
-            obs.scheduled = true
-            queueMicrotask(() => {
-              obs.scheduled = false
-              if (!activeObservers.has(obs) || obs.queue.length === 0) return
-              const batch = obs.queue.splice(0)
-              obs.callback(batch, obs.observer as unknown as MutationObserver)
-            })
-          }
-        }
-      }
-
-      hasAttribute(name: string): boolean {
-        return this.attrs.has(name)
-      }
-
-      setAttribute(name: string, value: string): void {
-        this.attrs.set(name, value)
-        if (name === 'id') this.id = value
-      }
-
-      appendChild(child: AsyncMiniEl): AsyncMiniEl {
-        child.parentNode = this
-        this.childNodes.push(child)
-        this.enqueue({
-          type: 'childList',
-          addedNodes: [child] as unknown as NodeList,
-          removedNodes: [] as unknown as NodeList,
-        })
-        return child
-      }
-
-      remove(): void {
-        const p = this.parentNode
-        if (!p) return
-        const idx = p.childNodes.indexOf(this)
-        if (idx >= 0) p.childNodes.splice(idx, 1)
-        this.parentNode = null
-        p.enqueue({
-          type: 'childList',
-          addedNodes: [] as unknown as NodeList,
-          removedNodes: [this] as unknown as NodeList,
-        })
-      }
-
-      matches(selector: string): boolean {
-        for (const part of selector.split(',').map(s => s.trim())) {
-          const attrVal = /^\[([a-z0-9-]+)=['"]([^'"]+)['"]\]$/iu.exec(part)
-          if (attrVal && this.attrs.get(attrVal[1]!) === attrVal[2]) return true
-          const attrOnly = /^\[([a-z0-9-]+)\]$/iu.exec(part)
-          if (attrOnly && this.attrs.has(attrOnly[1]!)) return true
-          if (this.nodeName === part.toUpperCase()) return true
-        }
-        return false
-      }
-
-      closest(selector: string): AsyncMiniEl | null {
-        let cur: AsyncMiniEl | null = this
-        while (cur) {
-          if (cur.matches(selector)) return cur
-          cur = cur.parentNode
-        }
-        return null
-      }
-
-      querySelectorAll(selector: string): AsyncMiniEl[] {
-        const out: AsyncMiniEl[] = []
-        const walk = (node: AsyncMiniEl): void => {
-          for (const child of node.childNodes) {
-            if (child.matches(selector)) out.push(child)
-            walk(child)
-          }
-        }
-        walk(this)
-        return out
-      }
-
-      querySelector(selector: string): AsyncMiniEl | null {
-        return this.querySelectorAll(selector)[0] ?? null
-      }
-    }
-
-    class AsyncFakeMutationObserver {
-      private entry: AsyncObserverEntry | null = null
-      constructor(private readonly callback: MutationCallback) {}
-      observe(target: Node, options: MutationObserverInit = {}): void {
-        this.disconnect()
-        this.entry = {
-          target: target as unknown as AsyncMiniEl,
-          options,
-          callback: this.callback,
-          queue: [],
-          scheduled: false,
-          observer: this,
-        }
-        activeObservers.add(this.entry)
-      }
-      disconnect(): void {
-        if (this.entry) {
-          this.entry.queue.length = 0
-          activeObservers.delete(this.entry)
-          this.entry = null
-        }
-      }
-      takeRecords(): MutationRecord[] {
-        if (!this.entry) return []
-        return this.entry.queue.splice(0)
-      }
-    }
-
-    Object.defineProperty(globalThis, 'MutationObserver', {
-      configurable: true,
-      writable: true,
-      value: AsyncFakeMutationObserver,
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-conversation-content]:not([data-conversation-variant='embedded']) [data-session-panel-probe]",
+      ),
+    ).toMatchObject({
+      width: 'var(--apsis-line-width) !important',
+      'max-width': 'var(--apsis-line-width) !important',
+      '--dsh-session-panel-reserve-room': 'var(--apsis-line-width) !important',
     })
-
-    const flushMicrotasks = async (): Promise<void> => {
-      await Promise.resolve()
-      await Promise.resolve()
-    }
-
-    const makeHarness = (initialCss: string) => {
-      const rootRef: { root: AsyncMiniEl } = { root: null as unknown as AsyncMiniEl }
-      const docRoot = new AsyncMiniEl('html', rootRef)
-      rootRef.root = docRoot
-      const head = docRoot.appendChild(new AsyncMiniEl('head', rootRef))
-      const body = docRoot.appendChild(new AsyncMiniEl('body', rootRef))
-      const styleEl = new AsyncMiniEl('style', rootRef)
-      styleEl.textContent = initialCss
-      head.appendChild(styleEl)
-      const doc = {
-        head,
-        body,
-        querySelector: (sel: string) => docRoot.querySelector(sel),
-        querySelectorAll: (sel: string) => docRoot.querySelectorAll(sel),
-      } as unknown as Document
-      return { rootRef, head, styleEl, doc }
-    }
-
-    try {
-      // Case A: Untouched parked <style> + self-write re-strip after external HMR edit STILL restores on dispose
-      const h1 = makeHarness(sampleUpstreamCss)
-      const g1 = createUpstreamUniversalHasGuard(h1.doc)
-      await flushMicrotasks()
-      expect(h1.styleEl.textContent).toBe(stripped)
-
-      // External HMR updates CSS (still contains :has()) -> guard re-strips & drains its own record via takeRecords()
-      h1.styleEl.textContent = updatedWithHas
-      await flushMicrotasks()
-      expect(h1.styleEl.textContent).toBe(strippedUpdated)
-
-      // Because the re-strip was a self-write (not external), dispose() MUST restore `updatedWithHas`!
-      g1.dispose()
-      expect(h1.styleEl.textContent).toBe(updatedWithHas)
-
-      // Case B: External HMR deletes *exactly* the parked :has() rule so textContent === entry.stripped ->
-      // after microtask delivery, guard untracks it and dispose() MUST NOT resurrect the deleted :has() rule!
-      const h2 = makeHarness(sampleUpstreamCss)
-      const g2 = createUpstreamUniversalHasGuard(h2.doc)
-      await flushMicrotasks()
-      expect(h2.styleEl.textContent).toBe(stripped)
-
-      h2.styleEl.textContent = stripped
-      await flushMicrotasks()
-      g2.dispose()
-      expect(h2.styleEl.textContent).toBe(stripped)
-
-      // Case C: Same-tick race — external HMR deletes *exactly* the :has() rule (`textContent = stripped`)
-      // and dispose() runs synchronously BEFORE microtasks flush -> pending takeRecords() detects the external edit!
-      const h3 = makeHarness(sampleUpstreamCss)
-      const g3 = createUpstreamUniversalHasGuard(h3.doc)
-      await flushMicrotasks()
-      expect(h3.styleEl.textContent).toBe(stripped)
-
-      h3.styleEl.textContent = stripped
-      g3.dispose()
-      expect(h3.styleEl.textContent).toBe(stripped)
-
-      // Case D: Same-tick sync() while Files stays closed also detects pending external deletion & untracks cleanly
-      const h4 = makeHarness(sampleUpstreamCss)
-      const g4 = createUpstreamUniversalHasGuard(h4.doc)
-      await flushMicrotasks()
-      expect(h4.styleEl.textContent).toBe(stripped)
-
-      h4.styleEl.textContent = stripped
-      g4.sync()
-      await flushMicrotasks()
-      g4.dispose()
-      expect(h4.styleEl.textContent).toBe(stripped)
-
-      // Case E (Codex Round 3 repro): Same-tick external delete (`textContent = stripped`) + `remove()`
-      // on an initial `<style>` where `styleObserver` fires before `headObserver` -> detached node
-      // MUST NOT resurrect `sampleUpstreamCss`, nor after reinsertion and `dispose()`!
-      const h5 = makeHarness(sampleUpstreamCss)
-      const g5 = createUpstreamUniversalHasGuard(h5.doc)
-      await flushMicrotasks()
-      expect(h5.styleEl.textContent).toBe(stripped)
-
-      h5.styleEl.textContent = stripped
-      h5.styleEl.remove()
-      await flushMicrotasks()
-      expect(h5.styleEl.textContent).toBe(stripped)
-
-      h5.head.appendChild(h5.styleEl)
-      await flushMicrotasks()
-      expect(h5.styleEl.textContent).toBe(stripped)
-      g5.dispose()
-      expect(h5.styleEl.textContent).toBe(stripped)
-
-      // Case F: Reverse observer delivery order (dynamically appended `<style>`, so `headObserver`
-      // fires before `styleObserver`): same-tick external delete + `remove()` + reinsert + `dispose()`
-      const h6 = makeHarness('.other{color:inherit}')
-      const g6 = createUpstreamUniversalHasGuard(h6.doc)
-      await flushMicrotasks()
-      const dynStyle = new AsyncMiniEl('style', h6.rootRef)
-      dynStyle.textContent = sampleUpstreamCss
-      h6.head.appendChild(dynStyle)
-      await flushMicrotasks()
-      expect(dynStyle.textContent).toBe(stripped)
-
-      dynStyle.textContent = stripped
-      dynStyle.remove()
-      await flushMicrotasks()
-      expect(dynStyle.textContent).toBe(stripped)
-
-      h6.head.appendChild(dynStyle)
-      await flushMicrotasks()
-      g6.dispose()
-      expect(dynStyle.textContent).toBe(stripped)
-
-      // Case G: Pure removal WITHOUT external edit under async MO still restores `sampleUpstreamCss`,
-      // so reinserting the untouched `<style>` cleanly re-parks and later restores on `dispose()`.
-      const h7 = makeHarness(sampleUpstreamCss)
-      const g7 = createUpstreamUniversalHasGuard(h7.doc)
-      await flushMicrotasks()
-      expect(h7.styleEl.textContent).toBe(stripped)
-
-      h7.styleEl.remove()
-      await flushMicrotasks()
-      expect(h7.styleEl.textContent).toBe(sampleUpstreamCss)
-
-      h7.head.appendChild(h7.styleEl)
-      await flushMicrotasks()
-      expect(h7.styleEl.textContent).toBe(stripped)
-      g7.dispose()
-      expect(h7.styleEl.textContent).toBe(sampleUpstreamCss)
-      expect(activeObservers.size).toBe(0)
-    } finally {
-      Object.defineProperty(globalThis, 'MutationObserver', {
-        configurable: true,
-        writable: true,
-        value: prevMO,
-      })
-    }
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-conversation-content][data-conversation-variant='embedded'] [data-session-panel-probe]",
+      ),
+    ).toMatchObject({
+      width: '0 !important',
+      'max-width': '0 !important',
+      '--dsh-session-panel-reserve-room': 'var(--apsis-space-0) !important',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-session-panel]')).toMatchObject({
+      'max-width': 'calc(100% - var(--apsis-space-4))',
+      background: 'var(--apsis-lounge-overlay-fill)',
+      'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      'border-radius': 'var(--apsis-radius-popover)',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-selection-action-bar]')).toMatchObject({
+      background: 'var(--apsis-lounge-overlay-fill)',
+      'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      'border-radius': 'var(--apsis-radius-full)',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-quote-preview]')).toMatchObject({
+      background: 'var(--apsis-fill-2)',
+      color: 'var(--apsis-text-dim)',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-action-card]')).toMatchObject({
+      background: 'var(--apsis-glass-fill)',
+      'backdrop-filter': 'var(--apsis-glass-filter)',
+      border: 'var(--apsis-line-width) solid var(--apsis-line-2)',
+    })
   })
 })

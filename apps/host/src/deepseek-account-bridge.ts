@@ -31,7 +31,7 @@ export interface DeepSeekAccountUpdateLike {
 }
 
 export interface DeepSeekAccountServiceLike {
-  readonly platform?: 'darwin' | 'win32' | null
+  readonly platform?: 'darwin' | 'win32' | 'linux' | null
   watch?(signal: AbortSignal): AsyncIterable<DeepSeekAccountUpdateLike>
 }
 

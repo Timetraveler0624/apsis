@@ -29,7 +29,7 @@ export type PrefixDigests = Map<AssistantMessage, string>
 const PREFIX_BOUND_API = 'anthropic-messages'
 
 /** Seed of every digest chain; kept identical to upstream for durable session replay compatibility. */
-const DIGEST_SEED = 'dsh-llm-pi-ai/prefix-binding/v1'
+const DIGEST_SEED = 'dsh-llm-pi-ai/prefix-binding/v2'
 
 function chain(previous: string, value: unknown): string {
   return createHash('sha256').update(previous).update('\0').update(JSON.stringify(value)).digest('hex')

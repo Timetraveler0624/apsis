@@ -78,6 +78,7 @@ import {
   type DesktopIconBundle,
   type DesktopSystemAppearance,
 } from './icon.js'
+import { isSupportedNodeVersion, REQUIRED_NODE_RANGE } from './node-runtime.js'
 
 export {
   DEFAULT_DESKTOP_DEV_HOTKEY,
@@ -115,7 +116,7 @@ interface HostReadyPayload {
   readonly port: number
   readonly url: string
   readonly entryUrl: string
-  readonly deepSeekDesktopPlatform?: 'darwin' | 'win32' | null
+  readonly deepSeekDesktopPlatform?: 'darwin' | 'win32' | 'linux' | null
 }
 
 export const DEFAULT_DESKTOP_DEV_PORT = 3180
@@ -227,16 +228,14 @@ function verifyNodeRuntimeVersion(nodeBin: string): void {
   if (probe.error || probe.status !== 0) {
     throw new Error(
       `[apsis-desktop] Could not execute system Node.js binary "${nodeBin}". ` +
-        `Please install Node.js >= 24.9.0 or set APSIS_NODE_BINARY.`,
+        `Please install Node.js ${REQUIRED_NODE_RANGE} or set APSIS_NODE_BINARY.`,
     )
   }
   const versionText = probe.stdout.trim().replace(/^v/, '')
-  const [majorStr = '0', minorStr = '0'] = versionText.split('.')
-  const major = Number.parseInt(majorStr, 10)
-  const minor = Number.parseInt(minorStr, 10)
-  if (Number.isNaN(major) || major < 24 || (major === 24 && minor < 9)) {
+  if (!isSupportedNodeVersion(versionText)) {
     throw new Error(
-      `[apsis-desktop] System Node.js "${nodeBin}" is v${versionText}, which is older than required >= 24.9.0.`,
+      `[apsis-desktop] System Node.js "${nodeBin}" is v${versionText}, which does not satisfy the required ` +
+        `${REQUIRED_NODE_RANGE} (pre-release builds, Node 25.x, and releases below 24.22.3 / 26.13.1 are unsupported).`,
     )
   }
 }

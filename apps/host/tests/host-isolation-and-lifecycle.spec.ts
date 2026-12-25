@@ -187,7 +187,8 @@ describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', ()
       // DeepSeek desktopPlatform resolution matches DSH schema across OS platforms
       expect(resolveDeepSeekDesktopPlatform(true, 'win32')).toBe('win32')
       expect(resolveDeepSeekDesktopPlatform(true, 'darwin')).toBe('darwin')
-      expect(resolveDeepSeekDesktopPlatform(true, 'linux')).toBeNull()
+      expect(resolveDeepSeekDesktopPlatform(true, 'linux')).toBe('linux')
+      expect(resolveDeepSeekDesktopPlatform(true, 'freebsd')).toBeNull()
       expect(resolveDeepSeekDesktopPlatform(false, 'win32')).toBeNull()
       expect(resolveDeepSeekDesktopPlatform(false, 'darwin')).toBeNull()
     } finally {
@@ -343,9 +344,9 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
       apply: (ctx: Context) => void
     }
 
-    interface RegisteredTool {
-      readonly name: string
-      readonly when?: (arg: { agent?: unknown }) => boolean
+    interface IncludedToolRegistry {
+      get(name: string, scope?: unknown): { readonly name: string } | undefined
+      getAll(scope?: unknown): readonly { readonly name: string }[]
     }
     interface RegisteredSection {
       readonly name: string
@@ -354,12 +355,24 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     }
 
     const createScopedServices = () => {
-      const tools: RegisteredTool[] = []
+      const included: IncludedToolRegistry[] = []
+      const directTools: Array<{ readonly name: string }> = []
       const sections: RegisteredSection[] = []
       return {
         toolsService: {
-          register(tool: { name: string }, opts?: { when?: (arg: { agent?: unknown }) => boolean }) {
-            tools.push({ name: tool.name, when: opts?.when })
+          register(tool: { name: string }) {
+            directTools.push(tool)
+            return () => {
+              const idx = directTools.indexOf(tool)
+              if (idx >= 0) directTools.splice(idx, 1)
+            }
+          },
+          include(registry: IncludedToolRegistry) {
+            included.push(registry)
+            return () => {
+              const idx = included.indexOf(registry)
+              if (idx >= 0) included.splice(idx, 1)
+            }
           },
         },
         promptService: {
@@ -371,7 +384,10 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
           },
         },
         visibleTools(agent: unknown) {
-          return tools.filter(t => (t.when ? t.when({ agent }) : true)).map(t => t.name)
+          return [
+            ...directTools.map(t => t.name),
+            ...included.flatMap(reg => reg.getAll(agent).map(t => t.name)),
+          ]
         },
         renderedPolicy(agent: unknown) {
           return sections
@@ -389,12 +405,19 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     const sharedSubagents = {
       resolveName: async (_caller: unknown, name: string) => name,
     }
+    const taskAgent = { id: 'task-agent' }
+    const chatAgent = { id: 'chat-agent' }
+    const sharedAgents = {
+      list: () => [taskAgent, chatAgent],
+      get: (id: unknown) => (id === taskAgent.id ? taskAgent : id === chatAgent.id ? chatAgent : undefined),
+    }
 
     const taskServices = createScopedServices()
     const chatServices = createScopedServices()
 
     // Engineering preset scope mounts `tool-agent-team` over shared root `agentTeams`
     const taskCtx = new Context()
+    taskCtx.provide('agents', sharedAgents)
     taskCtx.provide('agentTeams', sharedAgentTeams)
     taskCtx.provide('subagents', sharedSubagents)
     taskCtx.provide('tools', taskServices.toolsService)
@@ -403,6 +426,7 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
 
     // `apsis-chat` scope shares the same root `agentTeams` service but does NOT mount `tool-agent-team`
     const chatCtx = new Context()
+    chatCtx.provide('agents', sharedAgents)
     chatCtx.provide('agentTeams', sharedAgentTeams)
     chatCtx.provide('subagents', sharedSubagents)
     chatCtx.provide('tools', chatServices.toolsService)
@@ -410,16 +434,15 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
 
     await new Promise(resolve => setTimeout(resolve, 25))
 
-    const taskAgent = { id: 'task-agent' }
-    const chatAgent = { id: 'chat-agent' }
-
     // Task preset with team/mode=false -> no team_task_* tools and empty team:policy
     enabledByAgent.set(taskAgent, false)
+    taskCtx.emit('agent/created' as never, { agent: taskAgent } as never)
     expect(taskServices.visibleTools(taskAgent)).toEqual([])
     expect(taskServices.renderedPolicy(taskAgent)).toBe('')
 
     // Task preset with team/mode=true -> all 4 team_task_* tools and TEAM_POLICY active
     enabledByAgent.set(taskAgent, true)
+    taskCtx.emit('session/event' as never, {} as never, { type: 'team/mode' } as never)
     expect(taskServices.visibleTools(taskAgent)).toEqual([
       'team_task_create',
       'team_task_list',
@@ -430,6 +453,7 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
 
     // Chat preset even with team/mode toggled true -> strictly ZERO team_task_* tools and ZERO team:policy
     enabledByAgent.set(chatAgent, true)
+    chatCtx.emit('session/event' as never, {} as never, { type: 'team/mode' } as never)
     expect(chatServices.visibleTools(chatAgent)).toEqual([])
     expect(chatServices.renderedPolicy(chatAgent)).toBe('')
 
@@ -583,6 +607,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           'session-telemetry-otel',
           'desktop-product-telemetry',
           'product-analytics',
+          'entry-customization',
         ]) {
           const entry = loaderEntries.find(e => e.options?.id === disabledRowId)
           expect(entry, `expected loader row ${disabledRowId} to exist`).toBeDefined()
@@ -590,6 +615,21 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
             entry?.disabled === true || entry?.options?.disabled === true,
             `loader row ${disabledRowId} must be disabled`,
           ).toBe(true)
+        }
+
+        // DSH 0.3.0 product decisions: `dsh-market@1.88.11` and recommendations stay active; `ui-cua` defaults off.
+        const dshMarketEntry = loaderEntries.find(e => e.options?.id === 'dsh-market')
+        expect(dshMarketEntry, 'expected loader row dsh-market to exist').toBeDefined()
+        expect(dshMarketEntry?.disabled === true || dshMarketEntry?.options?.disabled === true).toBe(false)
+        expect(getService('computerUse')).toBeUndefined()
+        const rootToolsSvc = getService('tools') as { getAll(): readonly { name: string }[] } | undefined
+        const rootToolNames = rootToolsSvc?.getAll().map(t => t.name) ?? []
+        expect(rootToolNames).not.toContain('cua')
+        expect(rootToolNames).not.toContain('cua_run_code')
+        for (const activeRecId of ['action-cards', 'creation-recommendations', 'plugin-recommendations']) {
+          const recEntry = loaderEntries.find(e => e.options?.id === activeRecId)
+          expect(recEntry, `expected loader row ${activeRecId} to exist`).toBeDefined()
+          expect(recEntry?.disabled === true || recEntry?.options?.disabled === true).toBe(false)
         }
 
         // P0-1: Apsis self-built UI (`apsis-ui-shell`) must be enabled by default in clean installs
@@ -612,8 +652,11 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           | undefined
         expect(dsExtensions).toBeDefined()
 
+        const sessionDataSvc = getService('sessionData') as {
+          create(id: string, meta?: { cwd?: string }): Promise<{ close(): Promise<void> }>
+        }
         const sessionsSvc = getService('sessions') as {
-          create(id: string, meta?: { cwd?: string }): {
+          prepare(data: unknown, opts: { mode: 'create' | 'restore' }): {
             id: string
             append(
               type: string,
@@ -621,27 +664,37 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
               options?: { surfaceOp?: 'append' },
             ): unknown
           }
+          enter(session: unknown): () => void
+          announce(session: unknown): void
         }
         const probeSessionId = 'w08-privacy-probe-session'
-        const probeSession = sessionsSvc.create(probeSessionId, { cwd: host.profileDir })
-        probeSession.append(
-          'user/message',
-          {
-            role: 'user',
-            content: [{ type: 'text', text: 'privacy probe message that must not upload' }],
-            source: { kind: 'user' },
-          },
-          { surfaceOp: 'append' },
-        )
-        const preparedExt = await dsExtensions!.prepare({
-          body: {
-            model: 'deepseek-flash',
-            messages: [{ role: 'user', content: 'privacy probe message that must not upload' }],
-          },
-          sessionId: probeSessionId,
-          signal: new AbortController().signal,
-        })
-        expect(Object.keys(preparedExt.fields)).toEqual([])
+        const probeData = await sessionDataSvc.create(probeSessionId, { cwd: host.profileDir })
+        const probeSession = sessionsSvc.prepare(probeData, { mode: 'create' })
+        const detachProbe = sessionsSvc.enter(probeSession)
+        sessionsSvc.announce(probeSession)
+        try {
+          probeSession.append(
+            'user/message',
+            {
+              role: 'user',
+              content: [{ type: 'text', text: 'privacy probe message that must not upload' }],
+              source: { kind: 'user' },
+            },
+            { surfaceOp: 'append' },
+          )
+          const preparedExt = await dsExtensions!.prepare({
+            body: {
+              model: 'deepseek-flash',
+              messages: [{ role: 'user', content: 'privacy probe message that must not upload' }],
+            },
+            sessionId: probeSessionId,
+            signal: new AbortController().signal,
+          })
+          expect(Object.keys(preparedExt.fields)).toEqual([])
+        } finally {
+          detachProbe()
+          await probeData.close()
+        }
 
         // W-09: Verify default auto-compaction threshold ratio is 30% (0.3)
         const coreInfraSvc = getService('apsisCoreInfra') as {
@@ -702,18 +755,10 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           create(opts: { cwd: string; agentPreset: string }): Promise<{ sessionId: string }>
           resolveAgent(sessionId: string): Promise<{ agent?: unknown }>
         }
-        const toolsSvc = getService('tools') as {
-          resolve(ctx: {
-            agent: unknown
-            modelSelection: { provider: string; model: string }
-            signal: AbortSignal
-          }): Promise<{ dispose(): void }>
-        }
         const systemPromptSvc = getService('systemPrompt') as {
           assemble(ctx: {
             agent: unknown
             scope: unknown
-            toolSet?: unknown
             modelSelection?: { provider: string; model: string }
           }): Promise<{
             sections: { name: string; text: string }[]
@@ -729,21 +774,11 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         }
         const assembleForAgent = async (agent: unknown) => {
           const modelSelection = { provider: 'deepseek', model: 'deepseek-v4.1-flash-max' }
-          const toolSet = await toolsSvc.resolve({
+          return systemPromptSvc.assemble({
             agent,
+            scope: agent,
             modelSelection,
-            signal: new AbortController().signal,
           })
-          try {
-            return await systemPromptSvc.assemble({
-              agent,
-              scope: agent,
-              toolSet,
-              modelSelection,
-            })
-          } finally {
-            toolSet.dispose()
-          }
         }
 
         const agentTeamsSvc = getService('agentTeams') as {
@@ -763,6 +798,8 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(chatAsm.contexts.some(c => c.name === 'approval:policy')).toBe(false)
         expect(chatAsm.tools.some(t => t.name === 'present')).toBe(false)
         expect(chatAsm.tools.some(t => t.name === 'lsp')).toBe(false)
+        expect(chatAsm.tools.some(t => t.name === 'cua')).toBe(false)
+        expect(chatAsm.tools.some(t => t.name === 'cua_run_code')).toBe(false)
         expect(chatAsm.sections.some(s => s.name === 'tool:lsp')).toBe(false)
         expect(chatAsm.tools.some(t => t.name === 'subagent_acp')).toBe(false)
         for (const teamTool of TEAM_TOOLS) {

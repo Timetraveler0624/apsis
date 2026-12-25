@@ -233,9 +233,13 @@ export {
 export {
   ApsisCompactionRow,
   createApsisCompactionNodeSlot,
+  extractCompactionSummaryText,
   humanizeCompactionOutcomeText,
+  isCompactionProgressData,
+  type ApsisCompactionNodeSlotDeps,
   type ApsisCompactionNodeSlotProps,
   type ApsisCompactionRowProps,
+  type CompactionProgressDataLike,
   type CompactionSummaryNodeDataLike,
   type ManualCompactionNodeDataLike,
 } from './ApsisCompactionNode.js'

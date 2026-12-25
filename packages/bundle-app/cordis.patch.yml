@@ -23,10 +23,10 @@
 
 # Fix DeepSeek official account client identity for the `'apsis'` profile: upstream `dsh-base` gates
 # `desktopPlatform` on `ctx.get('profileContext')?.name === 'desktop'`, which is always false under Apsis.
-# Emit `'win32'` / `'darwin'` when launched inside `@apsis-ai/desktop`, and `null` (`web`) otherwise.
+# Emit `'win32'` / `'darwin'` / `'linux'` when launched inside `@apsis-ai/desktop`, and `null` (`web`) otherwise.
 - id: deepseek-account
   config:
-    desktopPlatform: !!js "(process.env.APSIS_DESKTOP_SHELL === '1' || ctx.get('profileContext')?.name === 'desktop') && ['darwin', 'win32'].includes(process.platform) ? process.platform : null"
+    desktopPlatform: !!js "(process.env.APSIS_DESKTOP_SHELL === '1' || ctx.get('profileContext')?.name === 'desktop') && ['darwin', 'win32', 'linux'].includes(process.platform) ? process.platform : null"
 
 # Fix Office managed runtime gating for the `'apsis'` profile: upstream `dsh-web-app` gates
 # `workspace-dependencies` and `skill-office.pythonEnvironment` on `ctx.get('profileContext')?.name === 'desktop'`,
@@ -115,6 +115,24 @@
 
 - id: product-analytics
   disabled: true
+
+# DSH 0.3.0 product decisions (2026-12-25):
+# - Keep upstream personalized recommendations (`action-cards`, `creation-recommendations`,
+#   `plugin-recommendations` and their `client-ui-*` rows) at their upstream defaults; users can
+#   turn them off with the action-cards Settings switch.
+# - Disable `entry-customization`: its "create plugin" More-menu items start sessions with the
+#   hard-coded `agentPreset: 'cordis'`, bypassing Apsis's `apsis-creator` preset.
+- id: entry-customization
+  disabled: true
+
+# Computer Use (`ui-cua`, inserted by `dsh-web-app/cua.patch.yml`) defaults `enabled: true` on
+# macOS/Windows since DSH 0.3.0-rc.2. Keep it mounted but switched off by default, exactly as the
+# upstream `cua-default-enabled` guide prescribes, so no `cua` / `cua_run_code` tools, native
+# helpers, or window previews load. Users can re-enable it under Plugins -> Built-in plugin
+# settings, which records `enabled: true` in their profile patch (overriding this bundle default).
+- id: ui-cua
+  config:
+    enabled: false
 
 # UX-4 Round 2: Explicitly disable upstream `ui-sidebar-browser` so desktop-profile launches
 # never render a duplicate Browser card alongside `@apsis-ai/browser`.

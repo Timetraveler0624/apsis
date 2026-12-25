@@ -20,7 +20,7 @@
  *   read-only `ApsisLspAuto` provider on `ctx.cordisInspect` when available.
  */
 
-import type { Context, Fiber } from '@deepseek-ai/cordis'
+import { Context, type Fiber } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-fs'
 import { LspError } from '@deepseek-ai/dsh-lsp'
 import type {} from '@deepseek-ai/dsh-lsp'
@@ -520,7 +520,7 @@ export function collectManualLspReservations(ctx: Context): ManualLspReservation
     providerIds: new Map<string, string>(),
   }
   const loader = (
-    ctx.root as unknown as {
+    ctx[Context.root] as unknown as {
       get?(key: string, strict?: boolean): LoaderLike | undefined
     }
   ).get?.('loader', false)
@@ -1148,7 +1148,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (isDisposing()) return
 
     const loader = (
-      ctx.root as unknown as {
+      ctx[Context.root] as unknown as {
         get?(key: string, strict?: boolean): LoaderLike | undefined
       }
     ).get?.('loader', false)

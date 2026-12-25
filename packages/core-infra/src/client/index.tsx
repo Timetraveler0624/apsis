@@ -5,7 +5,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client'
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   clampAutoCompactionThresholdRatio,
   DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
@@ -67,7 +67,7 @@ const CORE_SNAPSHOT_ENDPOINT = '/api/apsis/core-infra/snapshot'
 const COMPACTION_CLEAR_ERROR_ENDPOINT = '/api/apsis/core-infra/compaction/clear-error'
 const SETTINGS_FORM_ID = 'apsis-core-infra'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     'apsis.coreInfra': CoreInfraLocaleKey
   }
@@ -288,18 +288,18 @@ export function apply(ctx: Context): () => void {
       let active = true
       const loadCatalog = async (): Promise<void> => {
         try {
-          const remoteSession = (
+          const remoteModels = (
             ctx.remote as unknown as {
-              session?: {
-                modelCatalog(): Promise<
+              models?: {
+                catalog(): Promise<
                   | { ok: true; value: { groups: readonly CatalogProviderGroup[] } }
                   | { ok: false }
                 >
               }
             }
-          ).session
-          if (!remoteSession) return
-          const res = await remoteSession.modelCatalog()
+          ).models
+          if (!remoteModels) return
+          const res = await remoteModels.catalog()
           if (active && res.ok && Array.isArray(res.value.groups)) {
             setCatalogGroups(res.value.groups)
           }

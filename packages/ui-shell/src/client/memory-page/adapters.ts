@@ -172,8 +172,8 @@ interface LocaleServiceLike {
   subscribe?(listener: () => void): () => void
 }
 
-interface RemoteSessionLike {
-  modelCatalog?(): Promise<
+interface RemoteModelsLike {
+  catalog?(): Promise<
     RemoteResultLike<{
       readonly groups: readonly MemoryPageModelCatalogGroup[]
       readonly default?: { readonly provider?: unknown; readonly model?: unknown } | null
@@ -202,7 +202,7 @@ interface RemoteSettingsLike {
 }
 
 interface RemoteLike {
-  readonly session?: RemoteSessionLike
+  readonly models?: RemoteModelsLike
   readonly settings?: RemoteSettingsLike
   $on?(event: string, listener: (...args: unknown[]) => void): () => void
 }
@@ -322,7 +322,7 @@ function attachLocaleMirror(
 
 /**
  * Creates a resilient live adapter wired to `@apsis-ai/memory`, `@apsis-ai/agent-profile`,
- * `dsh-settings` (`configForms` / `remote.settings`), `remote.session.modelCatalog()`,
+ * `dsh-settings` (`configForms` / `remote.settings`), `remote.models.catalog()`,
  * and DSH locale via `softService` + Cordis `internal/service` dynamic rebinding.
  */
 export function createLiveMemoryPageAdapter(
@@ -461,9 +461,9 @@ export function createLiveMemoryPageAdapter(
     if (disposed) return catalogGroups
     catalogRequested = true
     clearCatalogReloadTimer()
-    const remoteSession = readRemoteSub(ctx, 'session')
-    if (!remoteSession || typeof remoteSession.modelCatalog !== 'function') {
-      // Do not permanently lock as `ready` with `[]` before `remote.session` is registered;
+    const remoteModels = readRemoteSub(ctx, 'models')
+    if (!remoteModels || typeof remoteModels.catalog !== 'function') {
+      // Do not permanently lock as `ready` with `[]` before `remote.models` is registered;
       // keep `idle` so late Cordis registration via `internal/service` reloads cleanly.
       activeCatalogPromise = null
       pendingCatalogReload = false
@@ -485,7 +485,7 @@ export function createLiveMemoryPageAdapter(
 
     const run = (async (): Promise<readonly MemoryPageModelCatalogGroup[]> => {
       try {
-        const res = await remoteSession.modelCatalog!()
+        const res = await remoteModels.catalog!()
         if (disposed || generation !== catalogLoadGeneration) return catalogGroups
         if (!res.ok) {
           throw new Error(res.error.message)
@@ -559,8 +559,8 @@ export function createLiveMemoryPageAdapter(
   }
 
   let lastRemoteRef: unknown = softService(ctx, 'remote')
-  let lastRemoteSessionRef = readRemoteSub(ctx, 'session')
-  let lastRemoteSessionCatalogFn = lastRemoteSessionRef?.modelCatalog
+  let lastRemoteModelsRef = readRemoteSub(ctx, 'models')
+  let lastRemoteModelsCatalogFn = lastRemoteModelsRef?.catalog
   let lastRemoteSettingsRef = readRemoteSub(ctx, 'settings')
   let lastRemoteSettingsMutateFn = lastRemoteSettingsRef?.mutate
   let lastRemoteSettingsDescribeFn = lastRemoteSettingsRef?.describe
@@ -627,8 +627,8 @@ export function createLiveMemoryPageAdapter(
 
     const nextRemoteRef = softService<RemoteLike>(ctx, 'remote')
     const nextRemoteOnFn = readRemoteOnFn(nextRemoteRef)
-    const nextRemoteSessionRef = readRemoteSub(ctx, 'session')
-    const nextRemoteSessionCatalogFn = nextRemoteSessionRef?.modelCatalog
+    const nextRemoteModelsRef = readRemoteSub(ctx, 'models')
+    const nextRemoteModelsCatalogFn = nextRemoteModelsRef?.catalog
     const nextRemoteSettingsRef = readRemoteSub(ctx, 'settings')
     const nextRemoteSettingsMutateFn = nextRemoteSettingsRef?.mutate
     const nextRemoteSettingsDescribeFn = nextRemoteSettingsRef?.describe
@@ -659,10 +659,10 @@ export function createLiveMemoryPageAdapter(
     }
 
     const remoteChanged = Boolean(hints?.forceRemoteReset) || nextRemoteRef !== lastRemoteRef
-    const remoteSessionChanged =
+    const remoteModelsChanged =
       Boolean(hints?.forceRemoteReset) ||
-      Boolean(nextRemoteSessionRef) !== Boolean(lastRemoteSessionRef) ||
-      nextRemoteSessionCatalogFn !== lastRemoteSessionCatalogFn
+      Boolean(nextRemoteModelsRef) !== Boolean(lastRemoteModelsRef) ||
+      nextRemoteModelsCatalogFn !== lastRemoteModelsCatalogFn
     const remoteSettingsChanged =
       Boolean(hints?.forceSettingsReset) ||
       Boolean(nextRemoteSettingsRef) !== Boolean(lastRemoteSettingsRef) ||
@@ -672,14 +672,14 @@ export function createLiveMemoryPageAdapter(
       Boolean(hints?.forceSettingsReset) || nextConfigFormsRef !== lastConfigFormsRef
 
     lastRemoteRef = nextRemoteRef
-    lastRemoteSessionRef = nextRemoteSessionRef
-    lastRemoteSessionCatalogFn = nextRemoteSessionCatalogFn
+    lastRemoteModelsRef = nextRemoteModelsRef
+    lastRemoteModelsCatalogFn = nextRemoteModelsCatalogFn
     lastRemoteSettingsRef = nextRemoteSettingsRef
     lastRemoteSettingsMutateFn = nextRemoteSettingsMutateFn
     lastRemoteSettingsDescribeFn = nextRemoteSettingsDescribeFn
     lastConfigFormsRef = nextConfigFormsRef
 
-    if (remoteChanged || remoteSessionChanged) {
+    if (remoteChanged || remoteModelsChanged) {
       catalogLoadGeneration += 1
       activeCatalogPromise = null
       pendingCatalogReload = false
@@ -692,14 +692,14 @@ export function createLiveMemoryPageAdapter(
     if (remoteChanged || remoteSettingsChanged || configFormsChanged) {
       remoteSettingsWritableHint = null
     }
-    if (remoteChanged || remoteSessionChanged || remoteSettingsChanged || configFormsChanged) {
+    if (remoteChanged || remoteModelsChanged || remoteSettingsChanged || configFormsChanged) {
       syncState()
     }
     if (
-      (remoteChanged || remoteSessionChanged) &&
+      (remoteChanged || remoteModelsChanged) &&
       catalogRequested &&
-      nextRemoteSessionRef &&
-      typeof nextRemoteSessionRef.modelCatalog === 'function'
+      nextRemoteModelsRef &&
+      typeof nextRemoteModelsRef.catalog === 'function'
     ) {
       void loadModelCatalog().catch(() => {})
     }
@@ -722,7 +722,7 @@ export function createLiveMemoryPageAdapter(
       const disposeServiceEvent = onFn.call(ctx, 'internal/service', (serviceName?: unknown) => {
         const name = typeof serviceName === 'string' ? serviceName : ''
         rebindServices({
-          forceRemoteReset: name === 'remote' || name === 'remote.session',
+          forceRemoteReset: name === 'remote' || name === 'remote.models',
           forceSettingsReset: name === 'remote' || name === 'remote.settings' || name === 'configForms',
         })
       })

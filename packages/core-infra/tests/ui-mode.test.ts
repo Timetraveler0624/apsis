@@ -12,6 +12,7 @@ import CoreInfraPlugin, {
   ApsisFileLockTimeoutError,
   createUiModeController,
   detectCliPatchOverride,
+  detectCliPatchOverrideFromPaths,
   mountUiModeWebRoute,
   NATIVE_UI_PLUGIN_ID,
   NATIVE_UI_PLUGIN_NAME,
@@ -166,6 +167,57 @@ describe('UI Mode YAML Patch Manipulation', () => {
         { insert: [{ id: APSIS_UI_PLUGIN_ID, name: APSIS_UI_PLUGIN_NAME, disabled: false }] },
       ]),
     ).toBe(true)
+  })
+
+  it('detects CLI --patch overlay overrides from DSH 0.3.0 overlayPaths YAML files on disk', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-ui-mode-overlay-'))
+    try {
+      const neutralPath = join(dir, 'neutral.patch.yml')
+      const overridePath = join(dir, 'override.patch.yml')
+      const nestedInsertPath = join(dir, 'nested.patch.yml')
+      writeFileSync(
+        neutralPath,
+        [
+          '- id: system-prompt',
+          '  config:',
+          '    personaPrefix: !!js "process.env.TEST_PERSONA ?? \'ok\'"',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      writeFileSync(
+        overridePath,
+        [
+          `- id: ${NATIVE_UI_PLUGIN_ID}`,
+          '  disabled: false',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      writeFileSync(
+        nestedInsertPath,
+        [
+          '- insert:',
+          '    - id: custom-group',
+          '      group: true',
+          '      config:',
+          `        - id: ${APSIS_UI_PLUGIN_ID}`,
+          `          name: '${APSIS_UI_PLUGIN_NAME}'`,
+          '          disabled: true',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+
+      expect(await detectCliPatchOverrideFromPaths(undefined)).toBe(false)
+      expect(await detectCliPatchOverrideFromPaths([])).toBe(false)
+      expect(await detectCliPatchOverrideFromPaths([join(dir, 'missing.patch.yml')])).toBe(false)
+      expect(await detectCliPatchOverrideFromPaths([neutralPath])).toBe(false)
+      expect(await detectCliPatchOverrideFromPaths([neutralPath, overridePath])).toBe(true)
+      expect(await detectCliPatchOverrideFromPaths([nestedInsertPath])).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 
@@ -762,14 +814,23 @@ describe('/api/apsis/ui-mode Atomic Switch, Persistence, Rollback & Auth', () =>
       },
     }
 
+    const overlayPath = join(dir, 'cli-ui-mode.patch.yml')
+    writeFileSync(
+      overlayPath,
+      [
+        `- id: ${NATIVE_UI_PLUGIN_ID}`,
+        '  disabled: true',
+        `- id: ${APSIS_UI_PLUGIN_ID}`,
+        '  disabled: false',
+        '',
+      ].join('\n'),
+      'utf8',
+    )
     const srv = await startRouteServer({
       profile: {
         dir,
         patchPath,
-        overlays: [
-          { id: NATIVE_UI_PLUGIN_ID, disabled: true },
-          { id: APSIS_UI_PLUGIN_ID, disabled: false },
-        ],
+        overlayPaths: [overlayPath],
       },
       hmr,
       loader,
@@ -822,7 +883,7 @@ describe('/api/apsis/ui-mode Atomic Switch, Persistence, Rollback & Auth', () =>
         name: 'apsis',
         dir,
         patchPath,
-        overlays: [],
+        overlayPaths: [],
       })
       ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('loader', createMockLoader(shellState))
       ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('hmr', {

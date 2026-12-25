@@ -881,8 +881,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
           })),
           discoverModels: vi.fn(async () => ({ ok: true as const, value: [{ id: 'deepseek-chat' }] })),
         },
-        session: {
-          modelCatalog: vi.fn(async () => ({
+        models: {
+          catalog: vi.fn(async () => ({
             ok: true as const,
             value: { groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }] },
           })),
@@ -1604,8 +1604,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
             })),
             discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
           },
-          session: {
-            modelCatalog: vi.fn(async () => ({
+          models: {
+            catalog: vi.fn(async () => ({
               ok: true as const,
               value: {
                 groups: [
@@ -1775,8 +1775,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
             })),
             discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
           },
-          session: {
-            modelCatalog: modelCatalogSpy,
+          models: {
+            catalog: modelCatalogSpy,
           },
           credentials: {
             describe: vi.fn(async () => ({
@@ -2284,9 +2284,9 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
       expect(adapter.models.state.getSnapshot().providers).toHaveLength(1)
     })
 
-    // Stage 2: remote.session arrives slightly later -> automatically refreshes catalogGroups
-    services.set('remote.session', {
-      modelCatalog: vi.fn(async () => ({
+    // Stage 2: remote.models arrives slightly later -> automatically refreshes catalogGroups
+    services.set('remote.models', {
+      catalog: vi.fn(async () => ({
         ok: true as const,
         value: {
           groups: [
@@ -2309,7 +2309,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     adapter.dispose()
   })
 
-  it('queues a follow-up reload when remote.session registers mid-flight during initial loadModels (#5)', async () => {
+  it('queues a follow-up reload when remote.models registers mid-flight during initial loadModels (#5)', async () => {
     const services = new Map<string, unknown>()
     const serviceListeners = new Set<() => void>()
     let resolveDescribe!: (val: { ok: true; value: { writable: true; namespaces: [] } }) => void
@@ -2359,7 +2359,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
         groups: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-5', name: 'GPT-5' }] }],
       },
     }))
-    services.set('remote.session', { modelCatalog: modelCatalogSpy })
+    services.set('remote.models', { catalog: modelCatalogSpy })
     for (const fn of serviceListeners) fn()
 
     // Finish first load -> queued reload must immediately fire and fetch modelCatalog!
@@ -2484,8 +2484,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
           })),
           discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
         },
-        session: {
-          modelCatalog: vi.fn(async () => ({
+        models: {
+          catalog: vi.fn(async () => ({
             ok: true as const,
             value: {
               default: { provider: 'openai', model: 'gpt-4.1' },
@@ -2806,8 +2806,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
           })),
           discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
         },
-        session: {
-          modelCatalog: vi.fn(async () => ({
+        models: {
+          catalog: vi.fn(async () => ({
             ok: true as const,
             value: { default: null, groups: [] },
           })),
@@ -3114,8 +3114,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
           })),
           discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
         },
-        session: {
-          modelCatalog: vi.fn(async () => ({ ok: true as const, value: { default: null, groups: [] } })),
+        models: {
+          catalog: vi.fn(async () => ({ ok: true as const, value: { default: null, groups: [] } })),
         },
         credentials: {
           describe: vi.fn(async refs => {
@@ -3273,8 +3273,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
           })),
           discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
         },
-        session: {
-          modelCatalog: vi.fn(async () => ({ ok: true as const, value: { default: null, groups: [] } })),
+        models: {
+          catalog: vi.fn(async () => ({ ok: true as const, value: { default: null, groups: [] } })),
         },
         credentials: {
           describe: vi.fn(async () => ({
@@ -3487,8 +3487,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
             })),
             discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
           },
-          session: {
-            modelCatalog: vi.fn(async () => ({
+          models: {
+            catalog: vi.fn(async () => ({
               ok: true as const,
               value: {
                 groups: Object.prototype.hasOwnProperty.call(deepSeekUser, 'models')
@@ -3658,7 +3658,7 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     adapter.dispose()
   })
 
-  it('UX-7.4a P2-02: clears deepseek-account catalog cache on sign-out even when subsequent modelCatalog() refresh fails', async () => {
+  it('UX-7.4a P2-02: clears deepseek-account catalog cache on sign-out even when subsequent remote.models.catalog() refresh fails', async () => {
     let signedIn = true
     let failCatalog = false
     const adapter = createLiveSettingsAdapter({
@@ -3704,8 +3704,8 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
             })),
             discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
           },
-          session: {
-            modelCatalog: vi.fn(async () => {
+          models: {
+            catalog: vi.fn(async () => {
               if (failCatalog) {
                 return { ok: false as const, error: { message: 'catalog offline' } }
               }

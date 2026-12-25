@@ -10,11 +10,14 @@ import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createAssistantMessage, createUserMessage, LlmAdapter, type Message } from '@deepseek-ai/dsh-llm'
 import {
-  pluginRecordOf,
+  checkSessionLog,
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
 } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, type SessionDataService } from '@deepseek-ai/dsh-session-data'
+import SessionStore, { pluginRecordOf, Session } from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import * as NativeToolRegistryPlugin from '@deepseek-ai/dsh-tool-registry-native'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-client-store', () => ({
@@ -57,17 +60,15 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 const tempDirs: string[] = []
+const sharedTestSessionData = new MemorySessionDataService(new Context())
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -87,16 +88,28 @@ afterEach(() => {
   }
 })
 
-function makeBlankSession(id: string, cwd: string, agentPreset?: string): Session {
+function makeBlankSession(
+  id: string,
+  cwd: string,
+  agentPreset?: string,
+  dataSvc: SessionDataService = sharedTestSessionData,
+): Session {
   const sid = SessionId(id)
-  return Session.create(sid, undefined, {
-    version: SESSION_FORMAT_VERSION,
-    id: sid,
-    cwd,
-    createdAt: Date.now(),
-    isSeeded: false,
-    ...(agentPreset === undefined ? {} : { agentPreset }),
-  })
+  const log = checkSessionLog(
+    sid,
+    {
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      cwd,
+      createdAt: Date.now(),
+      isSeeded: false,
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+    },
+    undefined,
+    undefined,
+    'snapshot',
+  )
+  return Session.fromData(new ArraySessionData(log, dataSvc), { mode: 'create' })
 }
 
 function readLatestPresetFromSession(session: Session): string | null {
@@ -443,13 +456,14 @@ describe('Phase 4 Batch 2 · Path-A regenerate_last_turn + list_turn_versions + 
 
     const ctx = new Context()
     await ctx.plugin(LlmMod.default)
-    await ctx.plugin(SessionModule.default)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, personaPrefix: '' })
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistryPlugin)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     class ScriptedAdapter extends LlmAdapter {
       resolveModel(provider: string, model: string) {
@@ -990,9 +1004,13 @@ describe('Phase 4 Batch 2 · Path-A regenerate_last_turn + list_turn_versions + 
       },
     } as never)
 
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(Projections)
     ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: userHome })
     await sleep(40)
+    const testSessionData = (
+      ctx as unknown as { get(k: 'sessionData'): SessionDataService }
+    ).get('sessionData')
 
     const projSvc = (
       ctx as unknown as {
@@ -1021,7 +1039,7 @@ describe('Phase 4 Batch 2 · Path-A regenerate_last_turn + list_turn_versions + 
 
     try {
       // 1. H7: Trailing turn with tool execution -> `lastTurnHasTools === true` and 409 `APSIS_REGENERATE_TOOL_TURN_FORBIDDEN`!
-      const sTool = makeBlankSession('sess-tool-turn', root, 'apsis-task')
+      const sTool = makeBlankSession('sess-tool-turn', root, 'apsis-task', testSessionData)
       sTool.append('turn/start', { turn: 1 })
       sTool.append(
         'user/message',

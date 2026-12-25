@@ -5,7 +5,7 @@
  * - Applied through `ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())`
  *   with identical Apsis dark values in both `light` and `dark` slots, leaving native
  *   `preference`, `themes`, `AppearanceRow`, and persisted Host settings untouched.
- * - Every `--dsw-*` declared in `@deepseek-ai/dsh-client-ui-theme/src/styles/*.css` (450 tokens)
+ * - Every `--dsw-*` declared in `@deepseek-ai/dsh-client-ui-theme/src/styles/*.css` (453 tokens)
  *   belongs to exactly one of:
  *   1. `DSW_TOKEN_MAPPINGS` (inline overrides on `document.body.style` via `overrideTokens`),
  *   2. `DSW_SCOPED_CSS_OVERRIDES` (4 `body, body *` elevation tokens overridden in `host-overrides.css`),
@@ -107,6 +107,7 @@ export const DSW_TOKEN_MAPPINGS: Readonly<Record<string, string>> = Object.freez
   // ── Backgrounds & Surfaces ───────────────────────────────────────────────
   '--dsw-alias-bg-base': 'var(--apsis-canvas)',
   '--dsw-alias-bg-document-preview': 'var(--apsis-canvas)',
+  '--dsw-alias-bg-presentation-stage': 'var(--apsis-canvas)',
   '--dsw-alias-bg-layer-1': 'var(--apsis-surface-1)',
   '--dsw-alias-bg-layer-2': 'var(--apsis-surface-2)',
   '--dsw-alias-bg-layer-3': 'var(--apsis-surface-3)',
@@ -114,6 +115,8 @@ export const DSW_TOKEN_MAPPINGS: Readonly<Record<string, string>> = Object.freez
   '--dsw-alias-bg-multi-select': 'var(--apsis-surface-2)',
   '--dsw-alias-bg-overlay': 'var(--apsis-popover-fill)',
   '--dsw-alias-bg-skeleton': 'var(--apsis-fill-2)',
+  '--dsw-alias-appearance-selected-fill': 'var(--apsis-selected)',
+  '--dsw-alias-appearance-selected-border': 'var(--apsis-text-dim)',
   '--dsw-alias-card-fill': 'var(--apsis-card-fill)',
   '--dsw-alias-card-fill-hover': 'var(--apsis-hover)',
   '--dsw-alias-card-tile-fill': 'var(--apsis-fill-2)',

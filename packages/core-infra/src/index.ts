@@ -16,6 +16,11 @@ import {
   MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
 } from './compaction-policy.js'
 import {
+  resolveConnectionRequestAdmission,
+  type ConnectionRequestAdmission,
+  type HostConnectionAuthLike,
+} from './http-action.js'
+import {
   AuxiliaryModelGateway,
   type AuxiliaryModelCallResult,
   type AuxiliaryModelPromptInput,
@@ -276,10 +281,6 @@ export interface Config {
 }
 
 export const name = 'apsis-core-infra'
-
-interface HostConnectionGate {
-  requestRejection?(req: IncomingMessage): number | undefined
-}
 
 export function apply(ctx: Context, config: Config = {}): void {
   const profileCtx = (ctx as unknown as { get(key: string): { name?: string } | undefined }).get('profileContext')
@@ -703,13 +704,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   // Mount authenticated multiplexed SSE, JSON snapshot, and atomic UI-mode endpoints when `webServer` is active
   ctx.inject(['webServer'], child => {
     child.effect(() => {
+      const admitRequest = (req: IncomingMessage): ConnectionRequestAdmission => {
+        const conn = (ctx as unknown as { get(k: 'connection'): HostConnectionAuthLike | undefined }).get('connection')
+        return resolveConnectionRequestAdmission(conn, req, 503)
+      }
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
-        const conn = (ctx as unknown as { get(k: 'connection'): HostConnectionGate | undefined }).get('connection')
-        if (!conn || typeof conn.requestRejection !== 'function') {
-          // Fail closed when Host authentication gate is not ready
-          return 503
-        }
-        return conn.requestRejection(req)
+        const decision = admitRequest(req)
+        return decision.ok ? undefined : decision.status
       }
 
       sseBridge = mountCoreInfraWebRoutes({
@@ -723,6 +724,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           ).get('apsisLspAuto')
           return typeof svc?.getSnapshot === 'function' ? svc.getSnapshot() : null
         },
+        admitRequest,
         rejectUnauthorized,
         topicRevisions: topicRevisionHighWater,
       })

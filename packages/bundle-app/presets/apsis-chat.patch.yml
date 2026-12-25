@@ -12,6 +12,29 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: You are a capable, honest AI assistant in Apsis, powered by the {{model}} model.
+          # Mirror upstream `preset-chat` (DSH 0.3.0-rc.2 `chat-tools`): omit the routine
+          # `Current working directory` runtime line in pure conversational sessions.
+          - id: optional-working-directory-context
+            name: '@deepseek-ai/dsh-working-directory-context'
+            config:
+              required: false
+          # Preset-scoped native root: declarations and calls are limited to the exact Chat Mode
+          # allowlist (`APSIS_CHAT_ALLOWED_TOOL_NAMES` in `@apsis-ai/agent-profile/chat-skills`), so
+          # global tools such as Computer Use (`cua` / `cua_run_code`), IM, MCP, recommendations,
+          # or workspace tools never leak into `apsis-chat`. Unlisted names fail with `UNKNOWN_TOOL`.
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow:
+                - memory_search
+                - memory_remember
+                - memory_read_origin
+                - web_search
+                - web_fetch
+                - ask_user_question
+                - session_history_lookup
+                - skill
+                - trigger_control
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: compaction

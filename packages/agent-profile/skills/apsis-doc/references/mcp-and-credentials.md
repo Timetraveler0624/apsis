@@ -87,11 +87,11 @@ Each key under `servers` is the server's local namespace (`serverName`). Its exp
 
 ---
 
-## 4. Remote OAuth 2.1 MCP Servers (`mcp-remote` Bridge & Native Migration Path)
+## 4. Remote OAuth 2.1 MCP Servers (Native `streamable-http` & `mcp-remote` Fallback)
 
-`dsh-mcp-client@0.2.2-rc.3` `streamable-http` transport sends **static headers only** — it does **not** yet implement a native OAuth 2.1 browser authorization flow, `needs-auth` status, or interactive token refresh.
+Starting in DSH `0.3.0-rc.5`, `dsh-mcp-client` and `dsh-mcp-manager` natively support **OAuth 2.1 browser authorization** on `streamable-http` servers (managed alongside `dsh-mcp-account` in Settings / Connectors, with authorization attempts, token refresh, sign-out, and retry handled on the Host). Native OAuth cannot be combined with a static `Authorization` header on the same server entry.
 
-When connecting to a remote MCP endpoint that requires OAuth 2.1 browser login:
+When a remote MCP endpoint requires a custom `mcp-remote` CLI bridge or cannot use the built-in OAuth flow directly, the `stdio` `mcp-remote` bridge remains available as a fallback:
 
 1. Configure it as a **`stdio` server** backed by `mcp-remote` with a generous startup timeout (`--startup-timeout-ms 60000` is recommended because first-run `npx` cold start plus interactive browser sign-in frequently exceeds the default `30000` ms):
    - `command: npx`
@@ -100,7 +100,7 @@ When connecting to a remote MCP endpoint that requires OAuth 2.1 browser login:
    - (Alternatively, resolve a local `node` executable + pre-installed `mcp-remote` CLI entrypoint path to eliminate `npx` cold-start overhead.)
 2. On first connection, `mcp-remote` opens the browser for OAuth 2.1 authorization and stores refresh tokens under `~/.mcp-auth`, handling token refresh transparently across restarts.
 3. Use `scripts/apsis-config-helper.mjs mcp upsert-oauth-bridge --startup-timeout-ms 60000` (example below) to write this entry cleanly.
-4. **Future Native OAuth 2.1 Migration (v1.x)**: Once upstream `dsh-mcp-client` adds native OAuth 2.1 support on `streamable-http`, migrate in place by keeping the exact same `serverName` and running `mcp upsert --replace --transport streamable-http --url <https-url> ...` so every exposed tool keeps its `mcp__<serverName>__*` prefix without breaking existing prompts or workflows.
+4. **Switching from `mcp-remote` to Native OAuth**: Keep the exact same `serverName` and replace the entry with a `streamable-http` configuration (`mcp upsert --replace --transport streamable-http --url <https-url> ...`, without a static `Authorization` header) so every exposed tool retains its `mcp__<serverName>__*` prefix without breaking existing prompts or workflows.
 
 ---
 

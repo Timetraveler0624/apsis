@@ -2424,16 +2424,26 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip']:not([data-apsi
   border-radius: var(--apsis-radius-md);
 }
 
-/* 38. DSH 0.3.0 `ui-session-panel` Option A (crystal-glass on-demand overlay with zero left-push of the
- *     centered 704px reading column), native `message-quotes` floating pill & quote preview, and
- *     kept `ui-action-cards` crystal-glass surface (`ui-session-panel/SessionPanel.module.css`,
+/* 38. DSH 0.3.0 `ui-session-panel` Option A (crystal-glass explicit-toggle floating panel with
+ *     zero left-push of the centered 704px reading column & no click-outside auto-dismissal),
+ *     native `message-quotes` floating pill & quote preview, and kept `ui-action-cards`
+ *     crystal-glass surface (`ui-session-panel/SessionPanel.module.css`,
  *     `SessionPanelToggle.module.css`, `message-quotes/QuoteSelection.module.css`,
  *     `ui-primitives/QuotePreview.module.css`, `ui-action-cards/Card.module.css`). */
 [data-apsis-root-shell] [data-conversation-content] {
   --dsh-chat-end-reserve: var(--apsis-space-0) !important;
 }
 
-[data-apsis-root-shell] [data-session-panel-probe] {
+/* Keep main-conversation dock probe at 1px so `ui-session-panel` stays in docked presentation
+ * (no click-outside / Escape auto-dismissal; only explicit clicks on `[data-session-panel-toggle]`
+ * open/hide the panel) while `--dsh-chat-end-reserve: 0px` above prevents pushing the 704px column. */
+[data-apsis-root-shell] [data-conversation-content]:not([data-conversation-variant='embedded']) [data-session-panel-probe] {
+  width: var(--apsis-line-width) !important;
+  max-width: var(--apsis-line-width) !important;
+  --dsh-session-panel-reserve-room: var(--apsis-line-width) !important;
+}
+
+[data-apsis-root-shell] [data-conversation-content][data-conversation-variant='embedded'] [data-session-panel-probe] {
   width: 0 !important;
   max-width: 0 !important;
   --dsh-session-panel-reserve-room: var(--apsis-space-0) !important;
@@ -2466,6 +2476,7 @@ body[data-apsis-root-active='true'] > :not(#root)[role='tooltip']:not([data-apsi
 
 [data-apsis-root-shell] [data-session-panel] {
   --dsh-hairline-width: var(--apsis-line-width);
+  max-width: calc(100% - var(--apsis-space-4));
   background: var(--apsis-lounge-overlay-fill);
   -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
   backdrop-filter: var(--apsis-lounge-overlay-filter);

@@ -838,6 +838,50 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   // Track the tightest optional Cordis scope so per-room composite lifecycle effects
   // unwind BEFORE `sessionData`, `sessionPersistence`, and `agents` tear down (`P3R3-P1-02`, `A-P2-01`).
+  // Also mirror DSH 0.3.0 `AgentLoop.inject` (`tools`, `systemPrompt`, `sessionProjections`) on
+  // `agents`-bearing leaves so plugins listening to `agent/created` (e.g. `@deepseek-ai/dsh-cua`
+  // calling `createScope(agent.ctx, agent)` -> `scope.ctx.tools` / `scope.ctx.systemPrompt`) satisfy
+  // Cordis 4.2.1 strict inject checks while minimal unit tests without those services still pass.
+  const AGENT_OPTIONAL_CORE_DEPS = ['tools', 'systemPrompt', 'sessionProjections'] as const
+  const attachAgentCoreDepTracker = (baseCtx: Context): (() => Context) => {
+    let bestCtx: Context = baseCtx
+    let bestRank = 0
+    const activeScopes = new Map<Context, number>()
+    activeScopes.set(baseCtx, 0)
+    const recomputeBest = (): void => {
+      let nextCtx = baseCtx
+      let nextRank = 0
+      for (const [candidate, rank] of activeScopes) {
+        if (rank >= nextRank && isContextFiberActive(candidate)) {
+          nextCtx = candidate
+          nextRank = rank
+        }
+      }
+      bestCtx = nextCtx
+      bestRank = nextRank
+    }
+    const registerSubset = (parentCtx: Context, startIdx: number, depth: number): void => {
+      for (let i = startIdx; i < AGENT_OPTIONAL_CORE_DEPS.length; i += 1) {
+        const dep = AGENT_OPTIONAL_CORE_DEPS[i]!
+        const nextRank = depth + 1
+        parentCtx.inject([dep], child => {
+          activeScopes.set(child, nextRank)
+          if (nextRank >= bestRank) {
+            bestCtx = child
+            bestRank = nextRank
+          }
+          child.effect(() => () => {
+            activeScopes.delete(child)
+            recomputeBest()
+          })
+          registerSubset(child, i + 1, nextRank)
+        })
+      }
+    }
+    registerSubset(baseCtx, 0, 0)
+    return () => (isContextFiberActive(bestCtx) ? bestCtx : baseCtx)
+  }
+
   let agentsScopeCtx: Context | undefined
   let sessionDataScopeCtx: Context | undefined
   let persistenceScopeCtx: Context | undefined
@@ -845,11 +889,20 @@ export function apply(ctx: Context, config: Config = {}): void {
   let dataAndAgentsScopeCtx: Context | undefined
   let persistenceAndAgentsScopeCtx: Context | undefined
   let allDepsScopeCtx: Context | undefined
+  let agentsOwnerResolver: (() => Context) | undefined
+  let dataAndAgentsOwnerResolver: (() => Context) | undefined
+  let persistenceAndAgentsOwnerResolver: (() => Context) | undefined
+  let allDepsOwnerResolver: (() => Context) | undefined
   ctx.inject(['agents'], child => {
     agentsScopeCtx = child
+    const resolver = attachAgentCoreDepTracker(child)
+    agentsOwnerResolver = resolver
     child.effect(() => () => {
       if (agentsScopeCtx === child) {
         agentsScopeCtx = undefined
+      }
+      if (agentsOwnerResolver === resolver) {
+        agentsOwnerResolver = undefined
       }
     })
   })
@@ -862,9 +915,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
     child.inject(['agents'], grand => {
       dataAndAgentsScopeCtx = grand
+      const resolver = attachAgentCoreDepTracker(grand)
+      dataAndAgentsOwnerResolver = resolver
       grand.effect(() => () => {
         if (dataAndAgentsScopeCtx === grand) {
           dataAndAgentsScopeCtx = undefined
+        }
+        if (dataAndAgentsOwnerResolver === resolver) {
+          dataAndAgentsOwnerResolver = undefined
         }
       })
     })
@@ -877,9 +935,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
       grand.inject(['agents'], great => {
         allDepsScopeCtx = great
+        const resolver = attachAgentCoreDepTracker(great)
+        allDepsOwnerResolver = resolver
         great.effect(() => () => {
           if (allDepsScopeCtx === great) {
             allDepsScopeCtx = undefined
+          }
+          if (allDepsOwnerResolver === resolver) {
+            allDepsOwnerResolver = undefined
           }
         })
       })
@@ -894,9 +957,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
     child.inject(['agents'], grand => {
       persistenceAndAgentsScopeCtx = grand
+      const resolver = attachAgentCoreDepTracker(grand)
+      persistenceAndAgentsOwnerResolver = resolver
       grand.effect(() => () => {
         if (persistenceAndAgentsScopeCtx === grand) {
           persistenceAndAgentsScopeCtx = undefined
+        }
+        if (persistenceAndAgentsOwnerResolver === resolver) {
+          persistenceAndAgentsOwnerResolver = undefined
         }
       })
     })
@@ -910,6 +978,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionDataScopeCtx ??
     agentsScopeCtx ??
     ctx
+  const getAgentOwnerCtx = (): Context =>
+    allDepsOwnerResolver?.() ??
+    persistenceAndAgentsOwnerResolver?.() ??
+    dataAndAgentsOwnerResolver?.() ??
+    agentsOwnerResolver?.() ??
+    getRoomOwnerCtx()
 
   const groupsBySessionId = new Map<string, InternalGroupRecord>()
   /** Negative cache for live non-group sessions so pre-step / inbox / snapshots stay O(1) (`G-P2-03`). */
@@ -5158,7 +5232,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (lookupLiveSession(session) !== session) return undefined
     if (ownedGroupAgents.has(sid) || agents.get(session.id)) return undefined
 
-    const ownerCtx = getRoomOwnerCtx()
+    const ownerCtx = getAgentOwnerCtx()
     let groupAgent!: GroupSessionAgent
     let detachAgent: (() => void) | undefined
     let unfollowScope: (() => Promise<void> | void) | undefined

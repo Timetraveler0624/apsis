@@ -1408,6 +1408,76 @@ export const name = 'apsis-ui-shell-client'
 export const inject = ['slots', 'theme', 'locale', 'shortcuts']
 
 export function apply(ctx: ClientContextLike): void {
+  // 0. Default DSH 0.3.0 `ui-session-panel` to collapsed on first launch when no user preference
+  //    has been saved yet (docked mode keeps explicit-toggle-only behavior with zero click-outside
+  //    auto-dismissal). If `ui-session-panel` already instantiated its store before `ui-shell`
+  //    applied, perform one silent initial collapse so first boot stays uncluttered.
+  const SESSION_PANEL_PINNED_KEY = 'dsh.sessionPanel.pinned'
+  let shouldSyncInitialSessionPanelCollapse = false
+  try {
+    if (
+      typeof localStorage !== 'undefined' &&
+      localStorage.getItem(SESSION_PANEL_PINNED_KEY) === null
+    ) {
+      localStorage.setItem(SESSION_PANEL_PINNED_KEY, 'false')
+      shouldSyncInitialSessionPanelCollapse = true
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+  if (shouldSyncInitialSessionPanelCollapse && typeof document !== 'undefined') {
+    ctx.effect(() => {
+      const hasSessionPanelAlready = (() => {
+        try {
+          return ctx.get?.('sessionPanelActivities') !== undefined
+        } catch {
+          return false
+        }
+      })()
+      if (!hasSessionPanelAlready) return () => {}
+      let settled = false
+      let observer: MutationObserver | null = null
+      const stop = (): void => {
+        if (settled) return
+        settled = true
+        observer?.disconnect()
+        observer = null
+      }
+      const tryCollapseOnce = (): boolean => {
+        if (settled) return true
+        try {
+          if (localStorage.getItem(SESSION_PANEL_PINNED_KEY) !== 'false') {
+            stop()
+            return true
+          }
+        } catch {
+          // Proceed with DOM check
+        }
+        const toggle = document.querySelector<HTMLButtonElement>(
+          "[data-apsis-root-shell] [data-session-panel-toggle][aria-expanded='true']:not([aria-disabled='true'])",
+        )
+        if (!toggle) return false
+        const panel = document.querySelector("[data-apsis-root-shell] [data-session-panel='docked']")
+        if (!panel) return false
+        stop()
+        toggle.click()
+        return true
+      }
+      if (!tryCollapseOnce() && typeof MutationObserver !== 'undefined') {
+        observer = new MutationObserver(() => {
+          tryCollapseOnce()
+        })
+        observer.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['aria-expanded', 'aria-disabled', 'data-session-panel'],
+        })
+      }
+      return stop
+    }, 'apsis-ui-shell: default session panel collapsed on first launch')
+  }
+
   // 1. Register Apsis shell i18n dictionary (falls back to 'common' automatically in ui-locale).
   ctx.effect(
     () => ctx.locale.register(APSIS_SHELL_LOCALE_NS, APSIS_SHELL_LOCALES),

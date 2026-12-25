@@ -1104,16 +1104,31 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       ),
     ).toMatchObject({ fill: 'var(--apsis-warm)' })
 
-    // Rule 38 (DSH 0.3.0 Option A): ui-session-panel overlay lock + crystal glass, message-quotes, and ui-action-cards
+    // Rule 38 (DSH 0.3.0 Option A): ui-session-panel explicit-toggle docked crystal glass (zero left-push),
+    // message-quotes, and ui-action-cards
     expect(getDeclMap('[data-apsis-root-shell] [data-conversation-content]')).toMatchObject({
       '--dsh-chat-end-reserve': 'var(--apsis-space-0) !important',
     })
-    expect(getDeclMap('[data-apsis-root-shell] [data-session-panel-probe]')).toMatchObject({
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-conversation-content]:not([data-conversation-variant='embedded']) [data-session-panel-probe]",
+      ),
+    ).toMatchObject({
+      width: 'var(--apsis-line-width) !important',
+      'max-width': 'var(--apsis-line-width) !important',
+      '--dsh-session-panel-reserve-room': 'var(--apsis-line-width) !important',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-conversation-content][data-conversation-variant='embedded'] [data-session-panel-probe]",
+      ),
+    ).toMatchObject({
       width: '0 !important',
       'max-width': '0 !important',
       '--dsh-session-panel-reserve-room': 'var(--apsis-space-0) !important',
     })
     expect(getDeclMap('[data-apsis-root-shell] [data-session-panel]')).toMatchObject({
+      'max-width': 'calc(100% - var(--apsis-space-4))',
       background: 'var(--apsis-lounge-overlay-fill)',
       'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
       'border-radius': 'var(--apsis-radius-popover)',

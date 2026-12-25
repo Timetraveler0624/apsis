@@ -9558,4 +9558,128 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it('DSH 0.3.0 CUA compatibility: GroupSessionAgent.ctx exposes optional tools & systemPrompt to agent/created listeners on create and cold open', async () => {
+    const { createScope } = await import('@deepseek-ai/dsh-scope')
+    const root = mkdtempSync(join(tmpdir(), 'apsis-group-cua-compat-'))
+    const dshHome = join(root, 'dsh-home')
+    mkdirSync(dshHome, { recursive: true })
+    const sessionsDir = join(root, 'sessions')
+    mkdirSync(sessionsDir, { recursive: true })
+
+    const bootStack = async () => {
+      const ctx = new Context()
+      await ctx.plugin(FsLocal)
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(JsonlPersistence, { root: sessionsDir, compression: 'none' })
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(Projections)
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(NativeToolRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(AgentLoop, {})
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshHome })
+
+      // Mirror `@deepseek-ai/dsh-cua`'s `agent/created` listener: create a child scope under
+      // `agent.ctx` and touch `scope.ctx.tools` & `scope.ctx.systemPrompt` directly (Cordis 4.2.1
+      // throws `cannot get property "tools" without inject` if `agent.ctx` omits them).
+      let listenerMounted = false
+      let registeredCount = 0
+      let cleanedCount = 0
+      const listenerErrors: unknown[] = []
+      await ctx.inject(['tools', 'agents', 'systemPrompt'], base => {
+        listenerMounted = true
+        base.on('agent/created', ({ agent }) => {
+          try {
+            const scope = createScope(agent.ctx, agent)
+            const removeTool = scope.ctx.tools.register({
+              name: 'mock_cua_compat_probe',
+              description: 'Simulated CUA tool registration on agent/created',
+              parameters: { type: 'object', properties: {} },
+              output: {
+                schema: { type: 'object', properties: {} },
+                render: () => 'ok',
+              },
+              async execute() {
+                return {}
+              },
+            })
+            const removePrompt = scope.ctx.systemPrompt.section({
+              name: 'mock_cua_compat_prompt',
+              order: 500,
+              text: () => 'mock cua guidance',
+            })
+            registeredCount += 1
+            scope.ctx.effect(() => () => {
+              removePrompt()
+              removeTool()
+              cleanedCount += 1
+            })
+          } catch (err) {
+            listenerErrors.push(err)
+            throw err
+          }
+        })
+      })
+
+      await ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(50)
+      expect(listenerMounted).toBe(true)
+      return {
+        ctx,
+        getCounts: () => ({ registeredCount, cleanedCount, listenerErrors }),
+      }
+    }
+
+    // 1. Fresh room creation with CUA-like `agent/created` listener active
+    const first = await bootStack()
+    let createdSid: string
+    try {
+      first.ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        bio: 'Member A',
+        initialPersonaContent: 'Test persona A',
+      })
+      first.ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        bio: 'Member B',
+        initialPersonaContent: 'Test persona B',
+      })
+      const created = await first.ctx.apsisGroupChat.createGroupSession({
+        title: 'CUA Compat Group',
+        memberAgentIds: ['alpha', 'beta'],
+      })
+      createdSid = created.sessionId
+      expect(created.state).toBe('loaded')
+      await waitUntil(
+        () => first.getCounts().registeredCount === 1 || first.getCounts().listenerErrors.length > 0,
+        'createGroupSession agent/created registration',
+      )
+      expect(first.getCounts().listenerErrors).toEqual([])
+      expect(first.getCounts().registeredCount).toBe(1)
+    } finally {
+      await first.ctx.fiber.dispose()
+    }
+    expect(first.getCounts().cleanedCount).toBe(1)
+
+    // 2. Cold restart & reopen persisted room with the same CUA-like listener active
+    const second = await bootStack()
+    try {
+      await second.ctx.apsisGroupChat.refreshPersistedGroups()
+      const reopened = await second.ctx.apsisGroupChat.openGroupSession(createdSid!)
+      expect(reopened.sessionId).toBe(createdSid!)
+      expect(reopened.title).toBe('CUA Compat Group')
+      expect(reopened.state).toBe('loaded')
+      expect(second.getCounts().listenerErrors).toEqual([])
+      expect(second.getCounts().registeredCount).toBe(1)
+    } finally {
+      await second.ctx.fiber.dispose()
+      rmSync(root, { recursive: true, force: true })
+    }
+    expect(second.getCounts().cleanedCount).toBe(1)
+  })
 })

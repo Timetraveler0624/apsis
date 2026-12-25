@@ -22,9 +22,17 @@ import {
   LlmError,
   QUOTA_EXCEEDED_CODE,
 } from '@deepseek-ai/dsh-llm'
-import type { BuiltinLlmFailureCode, FinishReason, StreamChunk, TokenUsage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type {
+  BuiltinLlmFailureCode,
+  FinishReason,
+  LlmFailure,
+  ProviderRequestId,
+  StreamChunk,
+  TokenUsage,
+  ToolCallId,
+} from '@deepseek-ai/dsh-llm'
 import { isContextOverflow } from '@earendil-works/pi-ai/utils/overflow'
-import type { AssistantMessage, AssistantMessageEvent, Usage as PiUsage } from '@earendil-works/pi-ai'
+import type { AssistantMessage, AssistantMessageEvent, ProviderResponse, Usage as PiUsage } from '@earendil-works/pi-ai'
 import { toPiReplayState } from './replay.js'
 
 /**
@@ -43,19 +51,7 @@ export function mapUsage(usage: PiUsage): TokenUsage {
 
 const LEADING_HTTP_STATUS = /^[45]\d\d\b/
 
-function classifyPiAiError(message: string): BuiltinLlmFailureCode {
-  const statusSource = LEADING_HTTP_STATUS.exec(message)?.[0] ?? message
-  if (/\b(?:401|403)\b/.test(statusSource)) return 'AUTH'
-  if (isQuotaExceededError(message)) return QUOTA_EXCEEDED_CODE
-  if (/\b429\b/.test(statusSource) || /rate.?limit/i.test(message)) return 'RATE_LIMIT'
-  if (
-    /\b413\b/.test(statusSource)
-    || /failed to buffer the request body:\s*length limit exceeded|payload too large|request body too large/i.test(message)
-  ) {
-    return 'INVALID_REQUEST'
-  }
-  if (/\b400\b/.test(statusSource) || /invalid.?request/i.test(message)) return 'INVALID_REQUEST'
-  if (/\b5\d\d\b/.test(statusSource)) return 'SERVER'
+function transportCode(message: string): Extract<BuiltinLlmFailureCode, 'TIMEOUT' | 'TRANSPORT'> | undefined {
   if (/\btime(?:d)?\s*out\b|timeout/i.test(message)) return 'TIMEOUT'
   if (/stream ended (?:before|without)\b/i.test(message)) return 'TRANSPORT'
   if (
@@ -65,11 +61,87 @@ function classifyPiAiError(message: string): BuiltinLlmFailureCode {
   ) {
     return 'TRANSPORT'
   }
-  return 'PI_AI_ERROR'
+  return undefined
+}
+
+function classifyPiAiError(message: string, status?: number, rawStopReason?: string): BuiltinLlmFailureCode {
+  // Not every protocol leads its text with the status: `openai-responses`
+  // renders `<provider> API error (<status>): <body>` and Gemini renders the
+  // JSON body alone, so a reported status replaces the scan of quoted bodies.
+  const statusSource = status === undefined ? LEADING_HTTP_STATUS.exec(message)?.[0] ?? message : String(status)
+  if (/\b(?:401|403)\b/.test(statusSource)) return 'AUTH'
+  if (isQuotaExceededError(message)) return QUOTA_EXCEEDED_CODE
+  if (/\b429\b/.test(statusSource) || /rate.?limit/i.test(message)) return 'RATE_LIMIT'
+  // A rejected request body (gateway or provider size cap): resending the
+  // same request cannot succeed, so it is invalid, not transient.
+  if (
+    /\b413\b/.test(statusSource)
+    || /failed to buffer the request body:\s*length limit exceeded|payload too large|request body too large/i.test(message)
+  ) {
+    return 'INVALID_REQUEST'
+  }
+  if (/\b400\b/.test(statusSource) || /invalid.?request/i.test(message)) return 'INVALID_REQUEST'
+  if (/\b5\d\d\b/.test(statusSource)) return 'SERVER'
+  // pi-ai renders this gateway wording with or without its error code, depending on the stream event that carried it.
+  if (status === undefined && /upstream.?sse.?stream.?failed/i.test(message)) return 'TRANSPORT'
+  // Gemini ends a generation with this stop for a transient failure on its side, which pi-ai
+  // retries. `MALFORMED_FUNCTION_CALL` reports invalid model output and keeps `PI_AI_ERROR`.
+  if (status === undefined && rawStopReason === 'MALFORMED_RESPONSE') return 'SERVER'
+  // pi-ai gives the same Gemini stop this wording when OpenRouter relays it as a completed turn without visible output.
+  if (status === undefined && /returned an empty response/i.test(message)) return EMPTY_RESPONSE_CODE
+  if (status === undefined && /^Throttling error:/i.test(message)) return 'RATE_LIMIT'
+  return transportCode(message) ?? 'PI_AI_ERROR'
+}
+
+/**
+ * The error response that failed the call, when the last reported response is one.
+ * A resend that fails without any response leaves an earlier status as the last one
+ * reported, so a transport/timeout wording that does not name that status wins.
+ */
+function failedResponse(message: string, response: ProviderResponse | undefined): ProviderResponse | undefined {
+  if (response === undefined || !(response.status >= 400)) return undefined
+  if (transportCode(message) !== undefined && !new RegExp(`\\b${String(response.status)}\\b`).test(message)) return undefined
+  return response
+}
+
+/**
+ * Read the provider-requested retry delay: `retry-after-ms` in ms, then `retry-after` in seconds or HTTP date.
+ */
+function retryAfterMs(headers: Readonly<Record<string, string>>): number | undefined {
+  const milliseconds = Number.parseFloat(headers['retry-after-ms'] ?? '')
+  if (Number.isFinite(milliseconds)) return milliseconds > 0 ? milliseconds : undefined
+  const retryAfter = headers['retry-after']
+  if (retryAfter === undefined) return undefined
+  const seconds = Number.parseFloat(retryAfter)
+  const delay = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000
+  return Number.isFinite(delay) && delay > 0 ? delay : undefined
+}
+
+function responseFacts(
+  message: string,
+  response: ProviderResponse | undefined,
+): Pick<LlmFailure, 'status' | 'providerRetryAfterMs' | 'requestId'> {
+  if (response === undefined) return {}
+  const failed = failedResponse(message, response)
+  // An error response the text contradicts belongs to an earlier request of this call.
+  if (failed === undefined && response.status >= 400) return {}
+  const headers = Object.fromEntries(Object.entries(response.headers).map(([name, value]) => [name.toLowerCase(), value]))
+  // Anthropic names the request `request-id`, OpenAI-compatible endpoints `x-request-id`, Bedrock `x-amzn-requestid`.
+  const requestId = headers['request-id'] ?? headers['x-request-id'] ?? headers['x-amzn-requestid']
+  const delay = failed === undefined ? undefined : retryAfterMs(headers)
+  return {
+    ...(failed === undefined ? {} : { status: failed.status }),
+    ...(delay === undefined ? {} : { providerRetryAfterMs: delay }),
+    ...(requestId === undefined || requestId.length === 0 ? {} : { requestId: brandString<ProviderRequestId>(requestId) }),
+  }
 }
 
 /** Map a terminal pi-ai event to the harness finish reason. */
-export function mapStopReason(message: AssistantMessage, contextWindow?: number): FinishReason {
+export function mapStopReason(
+  message: AssistantMessage,
+  contextWindow?: number,
+  response?: ProviderResponse,
+): FinishReason {
   const piAiOverflow = isContextOverflow(message, contextWindow)
   const harnessOverflow = message.stopReason === 'error'
     && message.errorMessage !== undefined
@@ -80,6 +152,7 @@ export function mapStopReason(message: AssistantMessage, contextWindow?: number)
       failure: {
         message: message.errorMessage ?? `pi-ai detected context overflow for model "${message.model}"`,
         code: CONTEXT_WINDOW_EXCEEDED_CODE,
+        ...(message.errorMessage === undefined ? {} : responseFacts(message.errorMessage, response)),
       },
     }
   }
@@ -126,7 +199,14 @@ export function mapStopReason(message: AssistantMessage, contextWindow?: number)
       }
     case 'error': {
       const text = message.errorMessage ?? 'pi-ai stream error'
-      return { kind: 'error', failure: { message: text, code: classifyPiAiError(text) } }
+      return {
+        kind: 'error',
+        failure: {
+          message: text,
+          code: classifyPiAiError(text, failedResponse(text, response)?.status, message.rawStopReason),
+          ...responseFacts(text, response),
+        },
+      }
     }
   }
 }
@@ -141,6 +221,7 @@ export async function* toStreamChunks(
   requestedModel?: string,
   prefixDigest?: string,
   enrichFinalMessage?: (message: AssistantMessage) => AssistantMessage,
+  lastResponse?: () => ProviderResponse | undefined,
 ): AsyncGenerator<StreamChunk> {
   const toolIds = new Map<number, { id: string; name: string }>()
   let argumentsError: string | undefined
@@ -212,7 +293,7 @@ export async function* toStreamChunks(
         const finalMessage = enrichFinalMessage ? enrichFinalMessage(event.message) : event.message
         yield { type: 'usage', usage: mapUsage(finalMessage.usage) }
         if (argumentsError !== undefined && finalMessage.stopReason !== 'length') {
-          throw new LlmError(argumentsError, 'MALFORMED_RESPONSE')
+          throw new LlmError(argumentsError, 'INVALID_TOOL_ARGUMENTS')
         }
         yield {
           type: 'finish',
@@ -228,6 +309,7 @@ export async function* toStreamChunks(
           reason: mapStopReason(
             callerSignal?.aborted ? { ...event.error, stopReason: 'aborted' } : event.error,
             contextWindow,
+            lastResponse?.(),
           ),
         }
         return

@@ -1,18 +1,15 @@
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { MemorySessionDataService, createDetachedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 import {
   createSystemMessage,
   createUserMessage,
   type GenerateOptions,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import {
-  SESSION_FORMAT_VERSION,
-  Session,
-  SessionId,
-  appendPluginRecord,
-} from '@deepseek-ai/dsh-session'
-import { describe, expect, it } from 'vitest'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionStore, appendPluginRecord, type Session } from '@deepseek-ai/dsh-session-store'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import ApsisCompactionEngine, {
   APSIS_CHAT_COMPACTION_INSTRUCTION,
   APSIS_TASK_COMPACTION_INSTRUCTION,
@@ -20,17 +17,26 @@ import ApsisCompactionEngine, {
   selectCompactionInstructionForSession,
 } from '../src/compaction.js'
 
-function makeSession(
+let testSessionDataCtx: Context
+
+beforeAll(async () => {
+  testSessionDataCtx = new Context()
+  await testSessionDataCtx.plugin(MemorySessionDataService)
+  await testSessionDataCtx.plugin(SessionStore)
+})
+
+afterAll(async () => {
+  await testSessionDataCtx.fiber.dispose()
+})
+
+async function makeSession(
   id: string,
   opts?: { readonly agentPreset?: string; readonly selectedPreset?: string; readonly group?: boolean },
-): Session {
+): Promise<Session> {
   const sid = SessionId(id)
-  const session = Session.create(sid, undefined, {
-    version: SESSION_FORMAT_VERSION,
+  const session = await createDetachedSession(testSessionDataCtx, {
     id: sid,
-    createdAt: Date.now(),
-    isSeeded: false,
-    ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+    ...(opts?.agentPreset ? { meta: { agentPreset: opts.agentPreset } } : {}),
   })
   if (opts?.group) {
     appendPluginRecord(
@@ -50,11 +56,11 @@ async function* streamChunks(chunks: readonly StreamChunk[]): AsyncGenerator<Str
 }
 
 describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
-  it('resolves session compaction mode strictly from durable session facts (group -> selected -> header -> task fallback)', () => {
-    const groupSess = makeSession('s-group', { agentPreset: 'apsis-chat', group: true })
+  it('resolves session compaction mode strictly from durable session facts (group -> selected -> header -> task fallback)', async () => {
+    const groupSess = await makeSession('s-group', { agentPreset: 'apsis-chat', group: true })
     expect(resolveCompactionSessionMode(groupSess)).toBe('group')
 
-    const switchedToChat = makeSession('s-switch-chat', {
+    const switchedToChat = await makeSession('s-switch-chat', {
       agentPreset: 'apsis-task',
       selectedPreset: 'apsis-chat',
     })
@@ -63,7 +69,7 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
       APSIS_CHAT_COMPACTION_INSTRUCTION,
     )
 
-    const switchedToTask = makeSession('s-switch-task', {
+    const switchedToTask = await makeSession('s-switch-task', {
       agentPreset: 'apsis-chat',
       selectedPreset: 'apsis-task',
     })
@@ -72,10 +78,10 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
       APSIS_TASK_COMPACTION_INSTRUCTION,
     )
 
-    const headerChat = makeSession('s-header-chat', { agentPreset: 'apsis-chat' })
+    const headerChat = await makeSession('s-header-chat', { agentPreset: 'apsis-chat' })
     expect(resolveCompactionSessionMode(headerChat)).toBe('chat')
 
-    const unsetFallback = makeSession('s-fallback')
+    const unsetFallback = await makeSession('s-fallback')
     expect(resolveCompactionSessionMode(unsetFallback)).toBe('task')
 
     // Both instructions retain the canonical upstream-compatible recognition phrase & language neutrality
@@ -99,6 +105,9 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
     let nextStreamMode: 'ok' | 'max-tokens' | 'image' | 'tool-calls' | 'tool-call-block' = 'ok'
 
     ctx.provide('sessions', { get: () => undefined, list: () => [] } as never)
+    ctx.provide('sessionProjections', {
+      register: async () => ({ stateOf: () => null }),
+    } as never)
     ctx.provide('tokenMeter', { measure: () => ({ totalTokens: 0, nodes: [] }) } as never)
     ctx.provide('llm', {
       resolveModelInfo: async (_p: string, model: string) => ({
@@ -261,7 +270,7 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
       ).summarize(input, agent, signal)
 
     // 1. Chat session with small-32k policy clearing global summarization target ("") & capping maxTokens
-    const chatSession = makeSession('sess-chat-sum', { agentPreset: 'apsis-chat' })
+    const chatSession = await makeSession('sess-chat-sum', { agentPreset: 'apsis-chat' })
     const chatAgent = {
       id: chatSession.id,
       session: chatSession,
@@ -295,7 +304,7 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
     )
 
     // 2. Task session with undefined tools preserves absence of `tools` and uses Task instruction + global summary target
-    const taskSession = makeSession('sess-task-sum', { agentPreset: 'apsis-task' })
+    const taskSession = await makeSession('sess-task-sum', { agentPreset: 'apsis-task' })
     const taskAgent = {
       id: taskSession.id,
       session: taskSession,

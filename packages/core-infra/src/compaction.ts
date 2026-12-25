@@ -17,7 +17,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import {
   ManualCompactionError,
   toolPairingBalancedBefore,
@@ -38,15 +38,16 @@ import {
   type ContentBlock,
   type FinishReason,
   type GenerateOptions,
+  type LlmCallConfig,
   type RequestMessage,
 } from '@deepseek-ai/dsh-llm'
 import {
   SessionSeq,
-  pluginRecordOf,
   type EpochHeader,
   type Session,
   type SessionEvent,
 } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
 import {
   AdaptivePressureConfigError,
@@ -258,6 +259,31 @@ function routedTarget(session: Session): SummaryRoute | undefined {
   return completeRoute(session.requestHeader()?.config)
 }
 
+/**
+ * The header a step on a newly selected route will request under, or undefined
+ * when the selection keeps the latest durable route. Mirrors upstream
+ * `@deepseek-ai/dsh-compaction-basic` (`0.3.0-rc.5`): previous reasoning effort
+ * never carries over, and adapter-defaulted `maxTokens` is cleared so the
+ * destination adapter materializes its own defaults.
+ */
+function switchedHeader(
+  previous: EpochHeader | undefined,
+  selection: Readonly<ModelSelection> | undefined,
+): EpochHeader | undefined {
+  if (selection === undefined || previous === undefined || completeRoute(previous.config) === undefined) {
+    return undefined
+  }
+  if (previous.config.provider === selection.provider && previous.config.model === selection.model) {
+    return undefined
+  }
+  const config: LlmCallConfig = { ...previous.config, ...selection }
+  if (selection.reasoningEffort === undefined) delete config.reasoningEffort
+  if (previous.adapterDefaults?.maxTokens === true) delete config.maxTokens
+  const header: EpochHeader = { ...previous, config }
+  delete header.adapterDefaults
+  return header
+}
+
 function reservedCompletionTokens(
   header: EpochHeader,
   defaultMaxTokens: number | undefined,
@@ -455,7 +481,7 @@ export const name = 'apsis-compaction'
  * Adaptive compaction engine mounted inside Apsis agent presets as `- id: compaction-basic`.
  */
 export class ApsisCompactionEngine extends BasicCompactionEngine {
-  static override inject = ['llm', 'tokenMeter', 'sessions']
+  static override inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections']
   static override Config = BasicCompactionEngine.Config
 
   private readonly rawConfig: BasicCompactionConfig
@@ -697,19 +723,37 @@ export class ApsisCompactionEngine extends BasicCompactionEngine {
       )
     }
 
-    ctx.on('agent/pre-step', async ({ agent, signal }, next): Promise<PreStepDecision> => {
-      if (!signal.aborted) {
+    ctx.on('agent/pre-step', async ({ agent, signal, modelSelection }, next): Promise<PreStepDecision> => {
+      if (signal.aborted) return next()
+      const switched = switchedHeader(agent.session.requestHeader(), modelSelection)
+      if (switched !== undefined) {
+        // The step's route is fixed here and the claimed input is still recoverable:
+        // a failure returns it to the queue instead of losing it behind `step/start`.
         try {
-          const result = await this.compactIfNeeded(agent, 'pressure', signal)
-          if (result !== null) logResult(result, 'step pressure')
+          const result = await this.compactPressureAdaptive(agent, switched, signal, true)
+          if (result !== null) logResult(result, 'model switch')
         } catch (error: unknown) {
-          if (error instanceof AdaptivePressureConfigError) {
-            if (this.adaptiveWarnedTargets.has(error.targetKey)) return next()
-            this.adaptiveWarnedTargets.add(error.targetKey)
-          }
+          signal.throwIfAborted()
           const message = error instanceof Error ? error.message : String(error)
-          ctx.logger.warn(`step compaction failed: ${message}; continuing the turn`)
+          throw new LlmError(
+            `Cannot switch to ${modelSelection!.provider}/${modelSelection!.model}: context compaction failed: ${message}. ` +
+              'The previous request model is preserved; retry or select a model with a larger context window.',
+            'MODEL_SWITCH_COMPACTION_FAILED',
+            { cause: error },
+          )
         }
+        return next()
+      }
+      try {
+        const result = await this.compactIfNeeded(agent, 'pressure', signal)
+        if (result !== null) logResult(result, 'step pressure')
+      } catch (error: unknown) {
+        if (error instanceof AdaptivePressureConfigError) {
+          if (this.adaptiveWarnedTargets.has(error.targetKey)) return next()
+          this.adaptiveWarnedTargets.add(error.targetKey)
+        }
+        const message = error instanceof Error ? error.message : String(error)
+        ctx.logger.warn(`step compaction failed: ${message}; continuing the turn`)
       }
       return next()
     })
@@ -720,7 +764,7 @@ export class ApsisCompactionEngine extends BasicCompactionEngine {
 
     ctx.on(
       'agent/request',
-      async ({ agent, signal }, next) => {
+      async ({ signal }, next) => {
         let config = await next()
         if (signal.aborted || config.provider === '' || config.model === '') {
           return config
@@ -750,28 +794,6 @@ export class ApsisCompactionEngine extends BasicCompactionEngine {
           // Ignore unregistered adapter / metadata lookup errors; let downstream call resolution decide.
         }
 
-        const previous = agent.session.requestHeader()
-        if (
-          signal.aborted ||
-          previous === undefined ||
-          (previous.config.provider === config.provider && previous.config.model === config.model)
-        ) {
-          return config
-        }
-        try {
-          const header = { ...previous, config }
-          const result = await this.compactPressureAdaptive(agent, header, signal, true)
-          if (result !== null) logResult(result, 'model switch')
-        } catch (error: unknown) {
-          signal.throwIfAborted()
-          const message = error instanceof Error ? error.message : String(error)
-          throw new LlmError(
-            `Cannot switch to ${config.provider}/${config.model}: context compaction failed: ${message}. ` +
-              'The previous request model is preserved; retry or select a model with a larger context window.',
-            'MODEL_SWITCH_COMPACTION_FAILED',
-            { cause: error },
-          )
-        }
         return config
       },
       { prepend: true },

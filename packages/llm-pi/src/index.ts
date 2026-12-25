@@ -20,10 +20,10 @@ import type {} from '@deepseek-ai/dsh-fs'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-settings'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
-import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import { credentialRef, normalizeApiKey, type ApiKeyRejection } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import {
-  assertUsableApiKey,
+  INVALID_CREDENTIAL_CODE,
   LlmError,
   resolveImageAttachmentAccess,
   type AdapterRegistrationHandle,
@@ -389,7 +389,18 @@ export function apply(ctx: Context, config: Config): void {
     const hit = credentials !== undefined
       ? (await credentials.resolve(ref))?.value
       : launchEnvironmentOf(ctx).get(ref)?.value
-    if (hit !== undefined && hit.length > 0) return assertUsableApiKey(hit, 'llm-pi-ai', ref)
+    if (hit !== undefined && hit.length > 0) {
+      // A stored key picks up surrounding whitespace, which is trimmed. Any other defect fails here, where the
+      // reference to fix can be named, instead of inside `fetch`. The key never enters the text.
+      const checked = normalizeApiKey(hit)
+      if (checked.ok) return checked.value
+      const defect: Record<ApiKeyRejection, string> = {
+        empty: `is blank; set ${ref} to the raw key (the web Models page writes it) or export it in the launching environment`,
+        illegalCharacters: 'contains characters no HTTP header can carry;'
+          + ` set ${ref} to the raw key alone (the web Models page writes it)`,
+      }
+      throw new LlmError(`llm-pi-ai: the API key resolved from ${ref} ${defect[checked.reason]}`, INVALID_CREDENTIAL_CODE)
+    }
     throw new LlmError(
       `llm-pi-ai: no credential for provider route "${provider}"; its profile resolves ${ref}, which is not`
         + ` set — store ${ref} through the credentials service (the web Models page writes it) or export it,`

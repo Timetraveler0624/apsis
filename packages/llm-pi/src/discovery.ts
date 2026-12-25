@@ -3,11 +3,11 @@
  * surface's "fetch available models" action.
  */
 
+import { normalizeApiKey } from '@deepseek-ai/dsh-credentials'
 import {
   attributionHeaders,
   INVALID_CREDENTIAL_CODE,
   LlmError,
-  normalizeApiKey,
   type LlmDiscoveredModel,
   type LlmModelDiscoveryOperation,
 } from '@deepseek-ai/dsh-llm'

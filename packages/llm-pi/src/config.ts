@@ -34,6 +34,7 @@ import {
   MAX_TOKENS_FIELDS,
   MODALITIES,
   PiAiCatalogError,
+  PROMPT_CACHE_KEY_MODES,
   resolveRouteModels,
   SUPPORTED_THINKING_FORMATS,
   THINKING_LEVELS,
@@ -59,10 +60,17 @@ import { assertValidGoogleAiUltraConfig, type GoogleAiUltraConfig } from './goog
 import { buildProvider, supportedProtocols } from './provider.js'
 
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
+/**
+ * Default cap on aggregate base64 image payload, excluding text, tools, and JSON overhead. Per-image catalog
+ * targets do not raise this cap; deployments keep it below the gateway's complete request-size limit.
+ */
 export const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
 export const DEFAULT_MAX_REQUEST_IMAGES = 50
 export const DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM = 10
+/** Number of equal image allocations used to derive the default hard per-image byte limit. */
+export const DEFAULT_REQUEST_IMAGE_BUDGET_COUNT = 20
 export const DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET = 2048 * 2048
+/** Fallback hard per-image byte cap when the catalog declares none, before sharing the aggregate budget. */
 export const DEFAULT_REQUEST_IMAGE_MAX_BYTES = 1024 * 1024
 export const DEFAULT_CONTEXT_WINDOW = 1_000_000
 export const DEFAULT_MAX_TOKENS = 128_000
@@ -110,13 +118,22 @@ export interface PiAiProviderProfile {
   maxRequestImageBytes?: number
   maxRequestImages?: number
   imageOffloadCountQuantum?: number
+  /** Fixed divisor of maxRequestImageBytes when allocating hard per-image budgets; independent of current image count. Default: 20. */
+  requestImageBudgetCount?: number
   requestImagePixelBudget?: number
+  /** Maximum width and height for each request image; omission uses the selected pi-ai model's resize limits. */
+  requestImageMaxDimension?: number
+  /**
+   * Hard per-image encoded-byte cap overriding the selected model's base64 budget. The effective cap is the smaller
+   * of this value and the route's equal share of maxRequestImageBytes. Omission uses the catalog budget converted
+   * to raw bytes, or 1 MiB without catalog metadata.
+   */
   requestImageMaxBytes?: number
   retryPolicy?: RetryPolicyConfig
 }
 
 export interface ResolvedPiAiProviderProfile
-  extends Omit<PiAiProviderProfile, 'apiKeyEnv' | 'retryPolicy' | 'models' | 'displayName'> {
+  extends Omit<PiAiProviderProfile, 'apiKeyEnv' | 'retryPolicy' | 'models' | 'displayName' | 'requestImageMaxBytes'> {
   provider: string
   displayName: string
   apiKeyEnv?: CredentialRef
@@ -124,8 +141,11 @@ export interface ResolvedPiAiProviderProfile
   maxRequestImageBytes: number
   maxRequestImages: number
   imageOffloadCountQuantum: number
+  /** Positive fixed divisor of the aggregate image-byte budget after defaulting. */
+  requestImageBudgetCount: number
   requestImagePixelBudget: number
-  requestImageMaxBytes: number
+  /** Configured hard per-image cap in raw encoded bytes, before the request budget is shared. */
+  maxImageBytes?: number
   retryPolicy: ResolvedRetryPolicy
   /** True when a built-in catalog route overrides `baseURL` to a non-official origin. */
   usesCustomNonOfficialOrigin: boolean
@@ -199,6 +219,10 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
   forceAdaptiveThinking: z.boolean(),
   allowEmptySignature: z.boolean(),
   supportsStrictTools: z.boolean(),
+  supportsMessageThreads: z.boolean(),
+  supportsMidConvoSystemMessages: z.boolean(),
+  supportsMidConvoToolChanges: z.boolean(),
+  promptCacheKeyMode: z.union(PROMPT_CACHE_KEY_MODES),
 })
 
 const reasoningEfforts = z.dict(
@@ -246,8 +270,10 @@ const profile = z.object({
   maxRequestImageBytes: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGE_BYTES),
   maxRequestImages: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGES),
   imageOffloadCountQuantum: z.number().step(1).min(1),
+  requestImageBudgetCount: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_REQUEST_IMAGE_BUDGET_COUNT),
   requestImagePixelBudget: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
-  requestImageMaxBytes: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_MAX_BYTES),
+  requestImageMaxDimension: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
+  requestImageMaxBytes: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
   retryPolicy: RetryPolicySchema,
 })
 
@@ -379,6 +405,12 @@ export function resolveProfiles(
   const resolved = new Map<string, ResolvedPiAiProviderProfile>()
   for (const [provider, source] of entries) {
     rejectRemovedFields(provider, source)
+    if ('imageTargetBytes' in source) {
+      throw new Error('llm-pi-ai: imageTargetBytes is not configurable; pi uses the effective per-image cap as the target')
+    }
+    if ('maxImageBytes' in source) {
+      throw new Error(`llm-pi-ai: provider "${provider}" must use requestImageMaxBytes to set the per-image cap; maxImageBytes is internal`)
+    }
     if (provider.length === 0) throw new Error('llm-pi-ai: provider names must be non-empty')
     if (source.baseURL !== undefined && source.baseURL.length === 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" has an empty baseURL`)
@@ -394,8 +426,15 @@ export function resolveProfiles(
       )
     }
     const maxRequestImageBytes = source.maxRequestImageBytes ?? DEFAULT_MAX_REQUEST_IMAGE_BYTES
-    if (!Number.isInteger(maxRequestImageBytes) || maxRequestImageBytes <= 0) {
+    if (!Number.isSafeInteger(maxRequestImageBytes) || maxRequestImageBytes <= 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" maxRequestImageBytes must be a positive integer`)
+    }
+    const requestImageBudgetCount = source.requestImageBudgetCount ?? DEFAULT_REQUEST_IMAGE_BUDGET_COUNT
+    if (!Number.isSafeInteger(requestImageBudgetCount) || requestImageBudgetCount <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" requestImageBudgetCount must be a positive safe integer`)
+    }
+    if (requestImageBudgetCount > Math.floor(maxRequestImageBytes / 4)) {
+      throw new Error(`llm-pi-ai: provider "${provider}" maxRequestImageBytes must allow four base64 bytes per requestImageBudgetCount`)
     }
     const maxRequestImages = source.maxRequestImages ?? DEFAULT_MAX_REQUEST_IMAGES
     if (!Number.isSafeInteger(maxRequestImages) || maxRequestImages <= 0) {
@@ -416,9 +455,11 @@ export function resolveProfiles(
     if (!Number.isSafeInteger(requestImagePixelBudget) || requestImagePixelBudget <= 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" requestImagePixelBudget must be a positive safe integer`)
     }
-    const requestImageMaxBytes = source.requestImageMaxBytes ?? DEFAULT_REQUEST_IMAGE_MAX_BYTES
-    if (!Number.isSafeInteger(requestImageMaxBytes) || requestImageMaxBytes <= 0) {
-      throw new Error(`llm-pi-ai: provider "${provider}" requestImageMaxBytes must be a positive safe integer`)
+    for (const field of ['requestImageMaxDimension', 'requestImageMaxBytes'] as const) {
+      const value = source[field]
+      if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
+        throw new Error(`llm-pi-ai: provider "${provider}" ${field} must be a positive safe integer`)
+      }
     }
     const defaultInput = [...(source.defaultInput ?? DEFAULT_INPUT)]
     if (defaultInput.length === 0) {
@@ -467,9 +508,10 @@ export function resolveProfiles(
     const usesCustomNonOfficialOrigin = isBuiltInCatalog
       && source.baseURL !== undefined
       && !isOfficialCatalogOrigin(provider, source.baseURL, registry)
-    const { apiKeyEnv, retryPolicy, models: _models, displayName: _displayName, ...rest } = source
+    const { apiKeyEnv, retryPolicy, models: _models, displayName: _displayName, requestImageMaxBytes, ...rest } = source
     resolved.set(provider, {
       ...rest,
+      ...(requestImageMaxBytes === undefined ? {} : { maxImageBytes: requestImageMaxBytes }),
       provider,
       displayName,
       ...(apiKeyEnv === undefined ? {} : { apiKeyEnv: credentialRef(apiKeyEnv) }),
@@ -478,7 +520,7 @@ export function resolveProfiles(
       maxRequestImages,
       imageOffloadCountQuantum,
       requestImagePixelBudget,
-      requestImageMaxBytes,
+      requestImageBudgetCount,
       retryPolicy: resolveRetryPolicy(retryPolicy, `llm-pi-ai: provider "${provider}" retryPolicy`),
       usesCustomNonOfficialOrigin,
       isCustomProvider: !isBuiltInCatalog,

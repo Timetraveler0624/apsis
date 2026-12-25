@@ -40,12 +40,15 @@ export class UiModeError extends Error {
   }
 }
 
-/** Structural slice of DSH `profileContext` service (`@deepseek-ai/dsh-app-boot@0.2.2-rc.3`). */
+/** Structural slice of DSH `profileContext` service (`@deepseek-ai/dsh-app-boot@0.3.0-rc.5`). */
 export interface ProfileContextLike {
   readonly name?: string
   readonly dir: string
   readonly patchPath: string
   readonly home?: string
+  /** DSH >= 0.2.2-rc.3: command-line `--patch` overlay file paths on disk, re-read on every composition. */
+  readonly overlayPaths?: readonly string[]
+  /** Legacy pre-0.2.2-rc.3 parsed overlays (retained only as optional fallback for callers/tests). */
   readonly overlays?: readonly Record<string, unknown>[]
 }
 
@@ -263,7 +266,7 @@ function overlayInsertTouchesUiMode(rows: unknown): boolean {
 }
 
 /**
- * Check whether command-line `--patch` overlays (`profileContext.overlays`) explicitly override
+ * Check whether parsed command-line `--patch` overlay entries explicitly override
  * `ui-layout` or `apsis-ui-shell` enablement.
  */
 export function detectCliPatchOverride(overlays: readonly Record<string, unknown>[] | undefined): boolean {
@@ -282,6 +285,41 @@ export function detectCliPatchOverride(overlays: readonly Record<string, unknown
     }
   }
   return false
+}
+
+/**
+ * Check whether any command-line `--patch` overlay file on disk (`profileContext.overlayPaths`)
+ * explicitly overrides `ui-layout` or `apsis-ui-shell` enablement.
+ */
+export async function detectCliPatchOverrideFromPaths(
+  overlayPaths: readonly string[] | undefined,
+): Promise<boolean> {
+  if (!Array.isArray(overlayPaths) || overlayPaths.length === 0) return false
+  for (const overlayPath of overlayPaths) {
+    if (typeof overlayPath !== 'string' || overlayPath.length === 0) continue
+    try {
+      const text = await readFile(overlayPath, 'utf8')
+      const doc = parseDocument(text, { customTags: [DSH_JS_YAML_TAG] })
+      if (doc.errors.length > 0) continue
+      const parsed: unknown = doc.toJS()
+      if (Array.isArray(parsed) && detectCliPatchOverride(parsed as readonly Record<string, unknown>[])) {
+        return true
+      }
+    } catch {
+      // Ignore missing or unreadable overlay files when computing advisory status
+    }
+  }
+  return false
+}
+
+async function detectCliPatchOverrideFromProfile(
+  profile: ProfileContextLike | undefined,
+): Promise<boolean> {
+  if (!profile) return false
+  if (await detectCliPatchOverrideFromPaths(profile.overlayPaths)) {
+    return true
+  }
+  return detectCliPatchOverride(profile.overlays)
 }
 
 interface LiveUiModeInspection {
@@ -397,7 +435,7 @@ export function createUiModeController(options: CreateUiModeControllerOptions): 
     const loader = getLoader()
 
     const hotSwitchAvailable = hasUsableProfileContext(profile) && hasUsableHmr(hmr)
-    const overriddenByCliPatch = detectCliPatchOverride(profile?.overlays)
+    const overriddenByCliPatch = await detectCliPatchOverrideFromProfile(profile)
 
     const live = inspectLiveUiMode(loader)
     let mode: ApsisUiMode | null = live.mode
@@ -447,7 +485,7 @@ export function createUiModeController(options: CreateUiModeControllerOptions): 
           const loader = getLoader()
           const liveBefore = inspectLiveUiMode(loader)
           const liveMatchesBefore = isLiveStateExactMatch(liveBefore, mode)
-          const overriddenByCliPatch = detectCliPatchOverride(profile.overlays)
+          const overriddenByCliPatch = await detectCliPatchOverrideFromProfile(profile)
 
           const { existed: existedBefore, content: previousContent } = await readOptionalUtf8(profile.patchPath)
           const patched = patchUiModeYaml(existedBefore ? previousContent : '[]\n', mode)

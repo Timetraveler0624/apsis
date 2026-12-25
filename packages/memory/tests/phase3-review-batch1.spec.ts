@@ -17,7 +17,13 @@ import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { createAssistantMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord, type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  createStoreSession,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import {
   loadSessionLineageLedger,
   upsertSessionLineageEntry,
@@ -40,13 +46,12 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const NativeToolRegistryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistenceMod = await imp(
   baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
@@ -78,15 +83,16 @@ async function bootHost(root: string, opts?: { readonly memoryEnabled?: boolean;
   const ctx = new Context()
   const organizerCalls: string[] = []
   await ctx.plugin(LlmMod.default)
-  await ctx.plugin(SessionModule.default)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(Projections)
   await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
   await ctx.plugin(SqliteQuery, { path: join(root, 'session-query.sqlite') })
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
 
   class MockAdapter extends LlmAdapter {
     resolveModel(provider: string, model: string) {
@@ -154,7 +160,7 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
     const root = makeSandbox('live-group')
     const { ctx, organizerCalls } = await bootHost(root)
     try {
-      const session = ctx.sessions.create('grp-live-1' as SessionId, { cwd: root })
+      const session = await createStoreSession(ctx, 'grp-live-1' as SessionId, { cwd: root })
       // Tag session as group AFTER session/created (exact createGroupSession sequence)
       appendPluginRecord(session, 'plugin:apsis-group-chat/session' as any, {
         groupId: 'grp_1',
@@ -373,7 +379,7 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
     const root = makeSandbox('solo-neg-cache')
     const { ctx, organizerCalls } = await bootHost(root, { memoryEnabled: true })
     try {
-      const session = ctx.sessions.create('ordinary-solo' as SessionId, { meta: { cwd: root } })
+      const session = await createStoreSession(ctx, 'ordinary-solo' as SessionId, { meta: { cwd: root } })
       expect(ctx.apsisMemory.getSessionMode(session)).toBe('write')
 
       const origSnapshot = session.snapshotEvents.bind(session)

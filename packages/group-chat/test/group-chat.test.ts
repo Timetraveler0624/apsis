@@ -15,7 +15,14 @@ import {
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { Session, SessionStore, pluginRecordOf, type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import {
+  createStoreSession,
+  createTestSession,
+  PersistedSessionDataService,
+  pluginRecordOf,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import AgentProfilePlugin from '@apsis-ai/agent-profile'
 import { GroupOrchestrator } from '../src/orchestrator.js'
@@ -438,10 +445,10 @@ describe('Neutral Third-Party Group Compaction', () => {
   it('strips all private recalls & reasoning blocks, labels speakers neutrally, and rewrites compaction stream side-channel', async () => {
     const ctx = new Context()
     ctx.plugin(SessionStore)
+    ctx.plugin(PersistedSessionDataService)
     await new Promise(resolve => setTimeout(resolve, 40))
     try {
-    const store = ctx.sessions
-    const session = store.create(brandString<SessionId>('grp-compact-1'), {
+    const session = await createStoreSession(ctx, brandString<SessionId>('grp-compact-1'), {
       meta: { agentPreset: 'apsis-chat' },
     })
 
@@ -544,6 +551,7 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
 
     const ctx = new Context()
     ctx.plugin(SessionStore)
+    ctx.plugin(PersistedSessionDataService)
     ctx.plugin(LlmRuntime)
     ctx.plugin(CoreInfraPlugin, {
       storageDir,
@@ -628,7 +636,7 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
       ctx.llm.registerAdapter(['mock'], adapter)
 
       // 1) Create group session and verify envelope + v1 pure-conversation preset lock + no invalid origin
-      const group = ctx.apsisGroupChat.createGroupSession({
+      const group = await ctx.apsisGroupChat.createGroupSession({
         title: '客厅茶话会',
         memberAgentIds: ['liora', 'clair'],
         maxRelayHops: 3,
@@ -782,7 +790,7 @@ describe('GroupChatPlugin Live Orchestration: Contextual Single-Shot Routing, In
           onError: () => {},
         })
 
-        const sess = Session.create(brandString<SessionId>(`grp-r5-${mode}`))
+        const sess = createTestSession(brandString<SessionId>(`grp-r5-${mode}`))
         await orchestrator.runHumanTurn(
           {
             session: sess,

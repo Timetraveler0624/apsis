@@ -13,13 +13,18 @@ import {
   type Message,
 } from '@deepseek-ai/dsh-llm'
 import {
-  appendPluginRecord,
-  Session,
   SessionSeq,
   type PluginRecordMap,
+  type Session,
   type SessionEvent,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  createTestSession,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisMemory, {
   appendAtomicItems,
@@ -55,13 +60,12 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const NativeToolRegistryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistenceMod = await imp(
   baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
@@ -545,7 +549,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
       userText: string,
       frozenPersonaText?: string,
     ): { events: readonly SessionEvent[]; currentSeq: number } => {
-      const s = Session.create(brandString<SessionId>(sessionId))
+      const s = createTestSession(brandString<SessionId>(sessionId))
       if (frozenPersonaText !== undefined) {
         appendPluginRecord(
           s,
@@ -1104,15 +1108,16 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
     const root = makeSandbox()
     const ctx = new Context()
     await ctx.plugin(LlmMod.default)
-    await ctx.plugin(SessionModule.default)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
     await ctx.plugin(SqliteQuery, { path: join(root, 'session-query.sqlite') })
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     class MockAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {
@@ -2157,7 +2162,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
       }
       try {
         // P1-03: Disable memory globally while cold hydration is suspended -> pre-step MUST NOT inject!
-        const sessDisable = Session.create(brandString<SessionId>('sess-r3-disable'))
+        const sessDisable = createTestSession(brandString<SessionId>('sess-r3-disable'))
         hMem.bindSessionToAgent(sessDisable, 'linyu_r3_disable')
         const baseDecision = {
           kind: 'enter' as const,
@@ -3650,7 +3655,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
       expect(watcherInspect.changed).toBe(true)
 
       // P1-03 (R4): Session-bound `searchMemory` + `buildFrozenMemoryForAgent` honor global `sharePublicFacts: false` and `enabled: false`!
-      const sessBound = Session.create(brandString<SessionId>('sess-r4-bound'))
+      const sessBound = createTestSession(brandString<SessionId>('sess-r4-bound'))
       mem.bindSessionToAgent(sessBound, 'guzhou')
       memCfg.sharePublicFacts = false
       ;(hCtx as unknown as { emit(name: string): void }).emit('loader/volatile-update')
@@ -3772,7 +3777,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
           return origReconcile2.call(this, opts)
         }
         // Probe 1: `agent/pre-step` MUST NOT inject deleted fact from SQLite when hydration fails!
-        const staleSess = Session.create(brandString<SessionId>('sess-stale-prestep'))
+        const staleSess = createTestSession(brandString<SessionId>('sess-stale-prestep'))
         mem.bindSessionToAgent(staleSess, 'stale_hydrate_agent')
         const preStepBase = {
           kind: 'enter' as const,
@@ -3816,7 +3821,7 @@ describe('M1 Empirical Dogfooding Regression Fixes', () => {
       }
 
       // R4-P1-04 (Probe 1): Queued `rememberItem` MUST revalidate session mode INSIDE synchronous commit!
-      const qSess = Session.create(brandString<SessionId>('sess-r4-queued-rem'))
+      const qSess = createTestSession(brandString<SessionId>('sess-r4-queued-rem'))
       mem.bindSessionToAgent(qSess, 'guzhou')
       let releaseBlocker1!: () => void
       const blocker1StartedP = new Promise<void>(resolveStart => {

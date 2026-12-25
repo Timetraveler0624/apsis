@@ -4,7 +4,13 @@ import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
-import { appendPluginRecord, SessionLogOffset, SessionStore, type SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type SessionId } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  createStoreSession,
+  MemorySessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import { upsertSessionLineageEntry } from '../src/governance.js'
 import ApsisMemory, { createMemoryTopology } from '../src/index.js'
 
@@ -170,6 +176,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
     {
       const ctx = new Context()
       await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
       ctx.plugin(ApsisCoreInfra, {
         storageDir: join(root, 'infra'),
         yieldCooldownMs: 0,
@@ -186,7 +193,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
       await new Promise<void>(resolve => setTimeout(resolve, 40))
 
       try {
-        const groupSession = ctx.sessions.create(groupSid as SessionId, { meta: { cwd: root } })
+        const groupSession = await createStoreSession(ctx, groupSid as SessionId, { meta: { cwd: root } })
         appendPluginRecord(groupSession, 'plugin:apsis-group-chat/session' as any, {
           groupId: 'grp_incog_1',
           title: 'Secret Salon',
@@ -197,7 +204,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
         } as any)
         ctx.apsisMemory.setSessionMode(groupSession, 'incognito')
 
-        const soloSession = ctx.sessions.create(soloSid as SessionId, { meta: { cwd: root } })
+        const soloSession = await createStoreSession(ctx, soloSid as SessionId, { meta: { cwd: root } })
         ctx.apsisMemory.setSessionMode(soloSession, 'incognito')
 
         const liveSnap = ctx.apsisMemory.getSnapshot()
@@ -227,6 +234,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
     const root = makeSandbox('live-fork-broadcast')
     const ctx = new Context()
     await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     ctx.plugin(ApsisCoreInfra, {
       storageDir: join(root, 'infra'),
       yieldCooldownMs: 0,
@@ -251,7 +259,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
       })
 
       try {
-        const normalParent = ctx.sessions.create('normal-parent-1' as SessionId, {
+        const normalParent = await createStoreSession(ctx, 'normal-parent-1' as SessionId, {
           meta: { cwd: root },
         })
         appendPluginRecord(normalParent, 'plugin:apsis-memory/agent-binding' as any, {
@@ -260,7 +268,7 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
         const normalSeed = normalParent.snapshotEvents()
 
         const revBeforeNormal = receivedRevisions.length
-        const normalFork = ctx.sessions.create('fork-from-drawer-1' as SessionId, {
+        const normalFork = await createStoreSession(ctx, 'fork-from-drawer-1' as SessionId, {
           seed: normalSeed,
           inheritedEventCount: SessionLogOffset(normalSeed.length),
           meta: { cwd: root, isSeeded: true },
@@ -273,14 +281,14 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
         expect(latestSnap.forkSessionIds).not.toContain('normal-parent-1')
 
         // Incognito parent seeded fork: stays incognito AND still appears in forkSessionIds
-        const incogParent = ctx.sessions.create('incog-parent-1' as SessionId, {
+        const incogParent = await createStoreSession(ctx, 'incog-parent-1' as SessionId, {
           meta: { cwd: root },
         })
         ctx.apsisMemory.setSessionMode(incogParent, 'incognito')
         const incogSeed = incogParent.snapshotEvents()
 
         const revBeforeIncog = receivedRevisions.length
-        const incogFork = ctx.sessions.create('fork-from-incog-1' as SessionId, {
+        const incogFork = await createStoreSession(ctx, 'fork-from-incog-1' as SessionId, {
           seed: incogSeed,
           inheritedEventCount: SessionLogOffset(incogSeed.length),
           meta: {

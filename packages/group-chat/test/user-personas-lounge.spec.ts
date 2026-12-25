@@ -11,7 +11,13 @@ import {
   type GenerateOptions,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { pluginRecordOf, Session, SessionId, SESSION_FORMAT_VERSION, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import {
+  createTestSession,
+  PersistedSessionDataService,
+  pluginRecordOf,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import AgentProfilePlugin, { AGENT_PROFILE_USER_AVATARS_PATH } from '@apsis-ai/agent-profile'
 import GroupChatPlugin, {
@@ -110,6 +116,7 @@ async function createGroupHarness(options?: {
 
   const ctx = new Context()
   ctx.plugin(SessionStore)
+  ctx.plugin(PersistedSessionDataService)
   ctx.plugin(LlmRuntime)
   ctx.provide('connection', {
     requestRejection(req: IncomingMessage) {
@@ -224,7 +231,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
     const h = await createGroupHarness({ humanDisplayName: 'FallbackUser' })
     try {
       // Create room with NO userPersonaId override and NO global active persona
-      const room = h.ctx.apsisGroupChat.createGroupSession({
+      const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Design Lounge',
         memberAgentIds: ['liora', 'clair'],
         routingMode: 'mention_and_judge',
@@ -388,7 +395,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
         bio: 'Temporary identity',
       })
 
-      const room = h.ctx.apsisGroupChat.createGroupSession({
+      const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Fallback Room',
         memberAgentIds: ['liora', 'clair'],
         routingMode: 'mention_only',
@@ -452,7 +459,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
         bio: '',
       })
 
-      const hiddenWithBioRoom = h.ctx.apsisGroupChat.createGroupSession({
+      const hiddenWithBioRoom = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Symmetric Bio Room',
         memberAgentIds: ['liora', 'clair'],
         routingMode: 'mention_only',
@@ -494,7 +501,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       })
       h.ctx.apsisAgentProfile.setActiveUserPersona('captain')
 
-      const room = h.ctx.apsisGroupChat.createGroupSession({
+      const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Bridge Compaction',
         memberAgentIds: ['liora', 'clair'],
         routingMode: 'mention_only',
@@ -581,7 +588,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       })
       h.ctx.apsisAgentProfile.setActiveUserPersona('persona-a')
 
-      const room = h.ctx.apsisGroupChat.createGroupSession({
+      const room = await h.ctx.apsisGroupChat.createGroupSession({
         title: 'Persona Switch Lounge',
         memberAgentIds: ['liora', 'clair'],
         routingMode: 'mention_and_judge',
@@ -694,7 +701,7 @@ describe('Multi-Set User Personas Lounge Integration (@apsis-ai/group-chat)', ()
       // 6) Cold reload rehydration from persisted events preserves per-message humanSpeakerByMessageId
       const snapshotEvents = structuredClone(liveSession.snapshotEvents())
       const reloadedSid = SessionId('reloaded-persona-room')
-      const reloadedSession = Session.create(reloadedSid, snapshotEvents, {
+      const reloadedSession = createTestSession(reloadedSid, snapshotEvents, {
         version: SESSION_FORMAT_VERSION,
         id: reloadedSid,
         cwd: h.root,

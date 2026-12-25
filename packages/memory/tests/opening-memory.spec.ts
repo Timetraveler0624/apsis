@@ -7,7 +7,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import { createSystemMessage, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord, foldSurface, SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  createStoreSession,
+  foldSurface,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisMemory, {
   buildFrozenMemoryPromptSection,
@@ -30,13 +37,12 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const NativeToolRegistryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistenceMod = await imp(
   baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
@@ -119,15 +125,16 @@ async function bootMemoryHost(
 
   const ctx = new Context()
   await ctx.plugin(LlmMod.default)
-  await ctx.plugin(SessionModule.default)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(Projections)
   await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
   await ctx.plugin(SqliteQuery, { path: join(root, 'session-query.sqlite') })
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
 
   class MockAdapter extends LlmAdapter {
     resolveModel(provider: string, model: string) {
@@ -330,7 +337,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       expect(existsSync(mem.topology.forAgent('ghost').agentDir)).toBe(false)
 
       // 2. Incognito session -> zero leak
-      const incognitoSession = await host.ctx.sessions.create('s_incognito_1' as never)
+      const incognitoSession = await createStoreSession(host.ctx, 's_incognito_1' as SessionId)
       mem.setSessionMode(incognitoSession, 'incognito')
       const incognitoSnap = await mem.getSessionOpeningMemory(String(incognitoSession.id))
       expect(incognitoSnap.status).toBe('incognito')
@@ -341,7 +348,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       expect(incognitoSnap.soloAwaySummary).toBeNull()
 
       // 3. Group session -> group_ephemeral zero leak
-      const groupSession = await host.ctx.sessions.create('s_group_1' as never)
+      const groupSession = await createStoreSession(host.ctx, 's_group_1' as SessionId)
       appendPluginRecord(groupSession, 'plugin:apsis-group-chat/session', {
         members: ['liora', 'clair'],
       })
@@ -351,7 +358,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       expect(groupSnap.sharedFacts).toEqual([])
 
       // 4. Subagent session -> committed empty (never leaks foreground preview)
-      const subagentSession = await host.ctx.sessions.create('s_subagent_1' as never, {
+      const subagentSession = await createStoreSession(host.ctx, 's_subagent_1' as SessionId, {
         meta: { origin: 'subagent' },
       })
       const subagentSnap = await mem.getSessionOpeningMemory(String(subagentSession.id))
@@ -421,10 +428,10 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         'utf8',
       )
 
-      const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+      const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
       let inspectCalls = 0
-      ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-        async (...args) => {
+      ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+        async (..._args) => {
           inspectCalls += 1
           throw new Error('EIO: simulated cold read failure')
         }
@@ -456,7 +463,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- 澄澄的专属核心记忆\n', 'utf8')
 
       // Case 1: Blank session explicitly bound to `liora`, caller passes conflicting `agentId: 'clair'`
-      const boundBlank = await host.ctx.sessions.create('s_bound_liora' as never)
+      const boundBlank = await createStoreSession(host.ctx, 's_bound_liora' as SessionId)
       mem.bindSessionToAgent(boundBlank, 'liora')
       const boundSnap = await mem.getSessionOpeningMemory(String(boundBlank.id), {
         agentId: 'clair',
@@ -491,7 +498,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       const lioraPaths = mem.topology.ensureAgentScaffold('liora')
       writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- 关闭后不可泄漏\n', 'utf8')
 
-      const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+      const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
       let releaseRead!: () => void
       const readGate = new Promise<void>(resolveGate => {
         releaseRead = resolveGate
@@ -500,8 +507,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       const inspectEntered = new Promise<void>(resolveEntered => {
         startedInspect = resolveEntered
       })
-      ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-        async (id, read) => {
+      ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+        async () => {
           startedInspect()
           await readGate
           const events = [
@@ -521,13 +528,12 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
               },
             },
           ]
-          return read({
-            id,
+          return {
             header: { origin: 'foreground' },
-            snapshotEvents: () => events,
-            surface: { nodes: [0] },
+            events,
             inheritedEventCount: 0,
-          } as never)
+            [Symbol.dispose]: () => {},
+          } as never
         }
 
       const pendingSnap = mem.getSessionOpeningMemory('s_race_disable')
@@ -587,44 +593,52 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         '<apsis-memory-snapshot>\n### Core Memory\n- 有效尾部非空快照\n</apsis-memory-snapshot>'
       const eventsWithClearedTail = [
         {
-          seq: 1,
+          seq: SessionSeq(0),
+          time: Date.now(),
           type: 'system/message',
+          surfaceOp: 'append' as const,
           data: { message: { role: 'system', content: [{ type: 'text', text: 'stale' }] } },
         },
         {
-          seq: 2,
+          seq: SessionSeq(1),
+          time: Date.now(),
           type: 'system/message',
-          data: { message: { role: 'system', content: [] } },
+          surfaceOp: { op: 'replace' as const, startSeq: SessionSeq(0), endSeq: SessionSeq(0) },
+          sourceEventSeqs: [SessionSeq(0)],
+          data: { message: { role: 'system', content: [{ type: 'text', text: snapText }] } },
         },
         {
-          seq: 3,
+          seq: SessionSeq(2),
+          time: Date.now(),
           type: 'system/message',
-          data: { message: { role: 'system', content: [{ type: 'text', text: snapText }] } },
+          surfaceOp: 'append' as const,
+          data: { message: { role: 'system', content: [] } },
         },
       ]
       const eventsWithNonEmptyOverride = [
         ...eventsWithClearedTail,
         {
-          seq: 4,
+          seq: SessionSeq(3),
+          time: Date.now(),
           type: 'system/message',
+          surfaceOp: 'append' as const,
           data: {
             message: { role: 'system', content: [{ type: 'text', text: 'Plain override prompt' }] },
           },
         },
       ]
 
-      const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
-      ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-        async (id, read) => {
+      const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
+      ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+        async id => {
           const isOverride = String(id).includes('override')
           const evs = isOverride ? eventsWithNonEmptyOverride : eventsWithClearedTail
-          return read({
-            id,
+          return {
             header: { origin: 'foreground' },
-            snapshotEvents: () => evs,
-            surface: { nodes: isOverride ? [3, 4] : [3, 2] },
+            events: evs,
             inheritedEventCount: 0,
-          } as never)
+            [Symbol.dispose]: () => {},
+          } as never
         }
 
       // Cold session with surface [3, 2] where tail node 2 is cleared -> picks node 3 CORE
@@ -660,8 +674,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       })
 
       let firstInspectIntercepted = false
-      ;(host.ctx.sessionQuery as unknown as { inspectSession: (...args: unknown[]) => unknown }).inspectSession =
-        async (id: string, read: (session: unknown) => unknown) => {
+      ;(host.ctx.sessionQuery as unknown as { observeSession: (...args: unknown[]) => unknown }).observeSession =
+        async () => {
           if (!firstInspectIntercepted) {
             firstInspectIntercepted = true
             inspectEnteredResolve()
@@ -675,13 +689,12 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
               data: { mode: 'write', reason: 'user' },
             },
           ]
-          return read({
-            id,
+          return {
             header: { origin: 'foreground' },
-            snapshotEvents: () => staleWriteEvents,
-            surface: { nodes: [] },
+            events: staleWriteEvents,
             inheritedEventCount: 0,
-          })
+            [Symbol.dispose]: () => {},
+          }
         }
 
       const pendingSnap = mem.getSessionOpeningMemory('s_cold_race_incog')
@@ -708,17 +721,15 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       const otherPaths = mem.topology.ensureAgentScaffold('other')
       writeFileSync(otherPaths.coreFile, '# Core Memory Snapshot\n- other private\n', 'utf8')
 
-      ;(host.ctx.sessionQuery as unknown as { inspectSession: (...args: unknown[]) => unknown }).inspectSession =
-        async (id: string, read: (session: unknown) => unknown) =>
-          read({
-            id,
-            header: { origin: 'foreground' },
-            snapshotEvents: () => {
-              throw new Error('corrupt event buffer')
-            },
-            surface: { nodes: [] },
-            inheritedEventCount: 0,
-          })
+      ;(host.ctx.sessionQuery as unknown as { observeSession: (...args: unknown[]) => unknown }).observeSession =
+        async () => ({
+          header: { origin: 'foreground' },
+          get events() {
+            throw new Error('corrupt event buffer')
+          },
+          inheritedEventCount: 0,
+          [Symbol.dispose]: () => {},
+        })
 
       await expect(
         mem.getSessionOpeningMemory('s_snapshot_throws', { agentId: 'other' }),
@@ -753,18 +764,17 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         }),
         'utf8',
       )
-      ;(host.ctx.sessionQuery as unknown as { inspectSession: (...args: unknown[]) => unknown }).inspectSession =
-        async (id: string, read: (session: unknown) => unknown) => {
+      ;(host.ctx.sessionQuery as unknown as { observeSession: (...args: unknown[]) => unknown }).observeSession =
+        async (id: string) => {
           if (String(id).includes('lost_log_started')) {
             const err = new Error('not found') as Error & { code: string }
             err.code = 'SESSION_QUERY_SESSION_NOT_FOUND'
             throw err
           }
           if (String(id).includes('profile_unstarted')) {
-            return read({
-              id,
+            return {
               header: { origin: 'foreground' },
-              snapshotEvents: () => [
+              events: [
                 {
                   seq: 0,
                   ignorable: true,
@@ -772,14 +782,13 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
                   data: { agentId: 'clair' },
                 },
               ],
-              surface: { nodes: [] },
               inheritedEventCount: 0,
-            })
+              [Symbol.dispose]: () => {},
+            }
           }
-          return read({
-            id,
+          return {
             header: { origin: 'foreground' },
-            snapshotEvents: () => [
+            events: [
               {
                 seq: 0,
                 ignorable: true,
@@ -802,9 +811,9 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
                 },
               },
             ],
-            surface: { nodes: [1] },
             inheritedEventCount: 0,
-          })
+            [Symbol.dispose]: () => {},
+          }
         }
 
       const lostSnap = await mem.getSessionOpeningMemory('s_lost_log_started', { agentId: 'clair' })
@@ -919,8 +928,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await created.dispose()
         await sleep(40)
 
-        // 2. Pause cold `inspectSession`
-        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        // 2. Pause cold `observeSession`
+        const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
         let releaseRead!: () => void
         const readGate = new Promise<void>(r => {
           releaseRead = r
@@ -929,19 +938,19 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         const enteredPromise = new Promise<void>(r => {
           enteredRead = r
         })
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          async (id, read) => {
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          async (id, opts) => {
             enteredRead()
             await readGate
-            return origInspect(id, read)
+            return origObserve(id, opts)
           }
 
         const pendingOpening = mem.getSessionOpeningMemory(sessionId)
         await enteredPromise
 
-        // Restore original inspectSession before resuming/querying again
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          origInspect
+        // Restore original observeSession before resuming/querying again
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          origObserve
 
         // 3. Switch cold session to incognito, verify cold query returns incognito + empty CORE
         expect(
@@ -2271,7 +2280,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         )
         await mem.reconcileAgentIndex('liora')
 
-        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
         let enteredOrigin!: () => void
         const originEnteredP = new Promise<void>(r => {
           enteredOrigin = r
@@ -2280,13 +2289,13 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         const originGate = new Promise<void>(r => {
           releaseOrigin = r
         })
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          async (id, read) => {
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          async (id, opts) => {
             if (String(id).includes('r5_p2_cold_origin_src')) {
               enteredOrigin()
               await originGate
             }
-            return origInspect(id, read)
+            return origObserve(id, opts)
           }
 
         const originTool = host.ctx.tools.get('memory_read_origin')!
@@ -2315,8 +2324,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         appendPluginRecord(created.agent.session, 'plugin:apsis-agent-profile/binding' as never, {
           agentId: 'clair',
         } as never)
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          origInspect
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          origObserve
         releaseOrigin()
 
         const [originRes, searchSettled] = await Promise.all([inFlightOrigin, inFlightSearchSettled])
@@ -2343,7 +2352,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await created.dispose()
         await sleep(30)
 
-        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
         let enteredFirst!: () => void
         const firstEnteredP = new Promise<void>(r => {
           enteredFirst = r
@@ -2353,16 +2362,16 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
           releaseFirst = r
         })
         let firstIntercepted = false
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          async (id, read) => {
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          async (id, opts) => {
             if (!firstIntercepted) {
               firstIntercepted = true
-              const staleSnap = await origInspect(id, read)
+              const staleSnap = await origObserve(id, opts)
               enteredFirst()
               await firstGate
               return staleSnap
             }
-            return origInspect(id, read)
+            return origObserve(id, opts)
           }
 
         const oldReadP = mem.getSessionOpeningMemory(sid)
@@ -2383,8 +2392,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await resumed.dispose()
         await sleep(30)
 
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          origInspect
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          origObserve
         releaseFirst()
 
         const oldReadRes = await oldReadP
@@ -2449,7 +2458,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await created.dispose()
         await sleep(30)
 
-        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
         let enteredOnce!: () => void
         const enteredP = new Promise<void>(r => {
           enteredOnce = r
@@ -2459,16 +2468,16 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
           releaseGate = r
         })
         let pausedCount = 0
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          async (id, read) => {
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          async (id, opts) => {
             if (String(id).includes('r6_aba_sess') && pausedCount < 1) {
               pausedCount += 1
-              const snap = await origInspect(id, read)
+              const snap = await origObserve(id, opts)
               enteredOnce()
               await gateP
               return snap
             }
-            return origInspect(id, read)
+            return origObserve(id, opts)
           }
 
         const inFlightSearchP = mem.searchMemory({
@@ -2478,7 +2487,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         })
         await enteredP
 
-        // Rebind `other -> clair`, resume (committing to JSONL), and close BEFORE releasing old `inspectSession`
+        // Rebind `other -> clair`, resume (committing to JSONL), and close BEFORE releasing old `observeSession`
         expect(
           (await host.postAction({ action: 'bind_session_agent', sessionId: sid, agentId: 'clair' })).status,
         ).toBe(200)
@@ -2489,8 +2498,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await sleep(30)
         await resumed.dispose()
         await sleep(30)
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          origInspect
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          origObserve
         releaseGate()
 
         const searchOut = await inFlightSearchP
@@ -2507,16 +2516,16 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         const gateP2 = new Promise<void>(r => {
           release2 = r
         })
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          async (id, read) => {
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          async (id, opts) => {
             if (String(id).includes('r6_aba_sess') && pausedCount < 1) {
               pausedCount += 1
-              const snap = await origInspect(id, read)
+              const snap = await origObserve(id, opts)
               entered2()
               await gateP2
               return snap
             }
-            return origInspect(id, read)
+            return origObserve(id, opts)
           }
         const inFlightForgetP = host.postAction({
           action: 'forget_item',
@@ -2535,8 +2544,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await sleep(30)
         await resumed2.dispose()
         await sleep(30)
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          origInspect
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          origObserve
         release2()
         await inFlightForgetP
         expect(readFileSync(otherPaths.itemFiles.facts_and_prefs, 'utf8')).toContain('OTHER_ABA_SECRET')
@@ -2707,7 +2716,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
 
       // R6-P1-05A & R7-P1-01: Normal group session uses real `memberAgentIds` + `roster-updated` protocol:
       // allows current member `clair`, rejects non-member `other`, and immediately rejects `clair` after roster removal!
-      const groupNormal = await host.ctx.sessions.create('s_r6_group_normal' as never)
+      const groupNormal = await createStoreSession(host.ctx, 's_r6_group_normal' as SessionId)
       appendPluginRecord(groupNormal, 'plugin:apsis-group-chat/session', {
         groupId: 'grp_r6_normal',
         memberAgentIds: ['liora', 'clair'],
@@ -2871,12 +2880,12 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         await created.dispose()
         await sleep(30)
 
-        const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+        const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
         let callNum = 0
         let inMutation = false
-        ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-          async (id, read) => {
-            const snap = await origInspect(id, read)
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          async (id, opts) => {
+            const snap = await origObserve(id, opts)
             if (!inMutation && String(id).includes('r6_p2_aba_exhaust') && callNum < 3) {
               callNum += 1
               inMutation = true
@@ -2898,8 +2907,8 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
           expect(exhaustedSnap.status).toBe('committed')
           expect(exhaustedSnap.coreMarkdown).toBe('')
         } finally {
-          ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
-            origInspect
+          ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+            origObserve
         }
       }
 
@@ -3003,6 +3012,154 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       }
       expect(afterRewind.sessions.prev?.dreamedUpToSeq).toBe(0)
       expect(afterRewind.sessions.s_prev).toBeUndefined()
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('DSH 0.3.0: folds incremental system/message section deltas (active, retired, reset) and intercepts ctx.agents.createFromData lifecycle handles', async () => {
+    const root = makeSandbox('dsh-030-regressions')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const snapText =
+        '<apsis-memory-snapshot>\n### Core Memory\n- DSH 0.3.0 增量节快照\n</apsis-memory-snapshot>'
+      const origObserve = host.ctx.sessionQuery.observeSession.bind(host.ctx.sessionQuery)
+
+      // 1. Incremental section delta for unrelated section MUST preserve `apsis:memory-core`
+      const deltaPreservedEvents = [
+        {
+          seq: SessionSeq(0),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append' as const,
+          data: {
+            message: {
+              role: 'system',
+              content: [
+                { type: 'text', text: 'Base instructions' },
+                { type: 'text', text: snapText },
+              ],
+              source: {
+                kind: 'system-prompt',
+                reset: true,
+                sections: [
+                  { name: 'base', state: 'active', order: 10, contentIndex: 0 },
+                  { name: 'apsis:memory-core', state: 'active', order: 250, contentIndex: 1 },
+                ],
+              },
+            },
+          },
+        },
+        {
+          seq: SessionSeq(1),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append' as const,
+          data: {
+            message: {
+              role: 'system',
+              content: [{ type: 'text', text: 'Plan mode active' }],
+              source: {
+                kind: 'system-prompt',
+                sections: [{ name: 'plan-mode', state: 'active', order: 500, contentIndex: 0 }],
+              },
+            },
+          },
+        },
+      ]
+      // 2. Retiring `apsis:memory-core` clears committed snapshot (never resurrects seq 0)
+      const retiredEvents = [
+        ...deltaPreservedEvents,
+        {
+          seq: SessionSeq(2),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append' as const,
+          data: {
+            message: {
+              role: 'system',
+              content: [{ type: 'text', text: 'Memory section retired' }],
+              source: {
+                kind: 'system-prompt',
+                sections: [{ name: 'apsis:memory-core', state: 'retired', noticeIndex: [0] }],
+              },
+            },
+          },
+        },
+      ]
+      // 3. Reset without memory section also clears committed snapshot
+      const resetEvents = [
+        ...deltaPreservedEvents,
+        {
+          seq: SessionSeq(2),
+          time: Date.now(),
+          type: 'system/message',
+          surfaceOp: 'append' as const,
+          data: {
+            message: {
+              role: 'system',
+              content: [{ type: 'text', text: 'Fresh compacted base' }],
+              source: {
+                kind: 'system-prompt',
+                reset: true,
+                sections: [{ name: 'base', state: 'active', order: 10, contentIndex: 0 }],
+              },
+            },
+          },
+        },
+      ]
+
+      ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+        async id => {
+          const sid = String(id)
+          const events = sid.includes('retired')
+            ? retiredEvents
+            : sid.includes('reset')
+              ? resetEvents
+              : deltaPreservedEvents
+          return {
+            header: { origin: 'foreground' },
+            events,
+            inheritedEventCount: 0,
+            [Symbol.dispose]: () => {},
+          } as never
+        }
+
+      try {
+        const preservedSnap = await mem.getSessionOpeningMemory('s_dsh030_delta_keep')
+        expect(preservedSnap.status).toBe('committed')
+        expect(preservedSnap.coreMarkdown).toContain('DSH 0.3.0 增量节快照')
+
+        const retiredSnap = await mem.getSessionOpeningMemory('s_dsh030_delta_retired')
+        expect(retiredSnap.status).toBe('committed')
+        expect(retiredSnap.coreMarkdown).toBe('')
+
+        const resetSnap = await mem.getSessionOpeningMemory('s_dsh030_delta_reset')
+        expect(resetSnap.status).toBe('committed')
+        expect(resetSnap.coreMarkdown).toBe('')
+      } finally {
+        ;(host.ctx.sessionQuery as unknown as { observeSession: typeof origObserve }).observeSession =
+          origObserve
+      }
+
+      // 4. `ctx.agents.createFromData` MUST capture `handle.dispose` on `ctx[Context.root]` so delete tears down live agent
+      const createdData = await host.ctx.sessionData.create('s_from_data_030' as SessionId, {
+        cwd: root,
+      })
+      const createdFromData = await host.ctx.agents.createFromData(createdData, {
+        mode: 'create',
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      expect(host.ctx.agents.get('s_from_data_030' as SessionId)).toBe(createdFromData.agent)
+      const rootReg = (host.ctx[Context.root] as unknown as Record<symbol, unknown>)[
+        Symbol.for('apsis.memory.liveSessionRegistry.v1')
+      ] as { disposers: Map<string, () => Promise<void> | void> } | undefined
+      expect(rootReg?.disposers.has('s_from_data_030')).toBe(true)
+
+      await mem.deleteSessionCascade('s_from_data_030')
+      expect(host.ctx.agents.get('s_from_data_030' as SessionId)).toBeUndefined()
+      expect(host.ctx.sessions.get('s_from_data_030' as SessionId)).toBeUndefined()
     } finally {
       await host.dispose()
     }

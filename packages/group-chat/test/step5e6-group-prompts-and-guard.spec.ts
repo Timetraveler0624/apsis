@@ -7,11 +7,8 @@ import {
   type GenerateOptions,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import {
-  SESSION_FORMAT_VERSION,
-  Session,
-  SessionId,
-} from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { MemorySessionDataService, SessionStore } from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import ApsisGroupChat, {
   buildNeutralCompactionPrompt,
@@ -96,24 +93,10 @@ describe('Step 5E-6: Group Chat Prompt Alignment & Frozen Compaction Side-Channe
   it('handles frozen compaction GenerateOptions by cloning/re-dispatching neutral transcript and fails closed on rewrite errors', async () => {
     const dir = makeTempDir()
     const ctx = new Context()
-    const sessions = new Map<string, Session>()
     const forwardedRequests: GenerateOptions[] = []
 
-    ctx.provide('sessions', {
-      get: (id: SessionId) => sessions.get(String(id)),
-      list: () => [...sessions.values()],
-      create: (id: SessionId, meta?: { cwd?: string }) => {
-        const s = Session.create(id, undefined, {
-          version: SESSION_FORMAT_VERSION,
-          id,
-          createdAt: Date.now(),
-          isSeeded: false,
-          ...(meta?.cwd ? { cwd: meta.cwd } : {}),
-        })
-        sessions.set(String(id), s)
-        return s
-      },
-    } as unknown as Context['sessions'])
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
 
     ctx.provide('apsisAgentProfile' as never, {
       listProfiles: () => [

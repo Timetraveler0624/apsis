@@ -39,11 +39,11 @@ import {
   type ModelModality,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import {
-  SessionStore,
-  type Session,
-  type SessionId,
+import type {
+  Session,
+  SessionId,
 } from '@deepseek-ai/dsh-session'
+import { PersistedSessionDataService, SessionStore } from './_dsh-session-helper.js'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import AgentProfilePlugin from '@apsis-ai/agent-profile'
@@ -87,7 +87,7 @@ const imp = (spec: string) => import(pathToFileURL(spec).href)
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
 const SystemPrompt = (await imp(baseReq.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(baseReq.resolve('@deepseek-ai/dsh-tools'))).default
-const NativeToolExecutor = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
+const NativeToolRegistry = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistence = await imp(baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'))
 const LocalAttachmentStore = (await imp(baseReq.resolve('@deepseek-ai/dsh-attachment-local')))
@@ -383,12 +383,13 @@ describe('Phase 4 Batch 6 · Cold open_group, get_messages pagination, and lifec
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
 
       class MockAdapter extends LlmAdapter {
@@ -471,7 +472,7 @@ describe('Phase 4 Batch 6 · Cold open_group, get_messages pagination, and lifec
         managedPersonaContent: 'You are Nova.',
       })
 
-      const created = boot1.ctx.apsisGroupChat.createGroupSession({
+      const created = await boot1.ctx.apsisGroupChat.createGroupSession({
         title: 'Batch 6 Salon',
         topic: '  Testing cold restore & history  ',
         memberAgentIds: ['clair', 'liora'],
@@ -698,12 +699,13 @@ describe('Phase 4 Batch 6 · Cold open_group, get_messages pagination, and lifec
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     class MultiSpeakerDeltaAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {
@@ -777,7 +779,7 @@ describe('Phase 4 Batch 6 · Cold open_group, get_messages pagination, and lifec
         managedPersonaContent: 'You are Liora.',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'SSE Live Room',
         memberAgentIds: ['clair', 'liora'],
         routingMode: 'mention_only',
@@ -1022,12 +1024,13 @@ describe('Phase 4 Batch 6 · Attachments, Magic-Byte Validation & Fail-Closed Pr
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
     await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
     await ctx.plugin(LocalAttachmentStore, { dshHome })
 
@@ -1087,12 +1090,12 @@ describe('Phase 4 Batch 6 · Attachments, Magic-Byte Validation & Fail-Closed Pr
         observedRequests.push({ speakerId: info.speaker.agentId, request: info.request })
       })
 
-      const roomA = ctx.apsisGroupChat.createGroupSession({
+      const roomA = await ctx.apsisGroupChat.createGroupSession({
         title: 'Room A',
         memberAgentIds: ['clair', 'liora'],
         routingMode: 'mention_only',
       })
-      const roomB = ctx.apsisGroupChat.createGroupSession({
+      const roomB = await ctx.apsisGroupChat.createGroupSession({
         title: 'Room B',
         memberAgentIds: ['clair', 'liora'],
         routingMode: 'mention_only',
@@ -1280,12 +1283,13 @@ describe('Phase 4 Batch 6 · delete_group, profile sync, mid-turn pruning, memor
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
 
       let slowDelayMs = 0
@@ -1394,14 +1398,14 @@ describe('Phase 4 Batch 6 · delete_group, profile sync, mid-turn pruning, memor
       })
       expect(badTopic.status).toBe(400)
 
-      const room1 = b1.ctx.apsisGroupChat.createGroupSession({
+      const room1 = await b1.ctx.apsisGroupChat.createGroupSession({
         title: 'Room To Delete',
         topic: 'Temporary topic',
         memberAgentIds: ['clair', 'liora'],
       })
       deletedSid = room1.sessionId
 
-      const room2 = b1.ctx.apsisGroupChat.createGroupSession({
+      const room2 = await b1.ctx.apsisGroupChat.createGroupSession({
         title: 'Room To Keep',
         topic: 'Keep topic',
         memberAgentIds: ['clair', 'liora'],
@@ -1496,12 +1500,13 @@ describe('Phase 4 Batch 6 · delete_group, profile sync, mid-turn pruning, memor
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     const spokenLog: string[] = []
     const observedRequests: ProjectedSpeakerRequest[] = []
@@ -1602,7 +1607,7 @@ describe('Phase 4 Batch 6 · delete_group, profile sync, mid-turn pruning, memor
       expect(badMode.status).toBe(400)
 
       // 1) Create room with `memoryMode: 'incognito'`
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Incognito Salon',
         memberAgentIds: ['clair', 'liora'],
         routingMode: 'mention_only',
@@ -1854,12 +1859,13 @@ describe('Phase 4 Batch 6 · Experimental hideHumanIdentity zero-leak guarantees
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
       class SimpleAdapter extends LlmAdapter {
         override resolveModel(provider: string, model: string) {
@@ -1914,7 +1920,7 @@ describe('Phase 4 Batch 6 · Experimental hideHumanIdentity zero-leak guarantees
         capturedRequests.push(info.request)
       })
 
-      const room = ctx1.apsisGroupChat.createGroupSession({
+      const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Blind Salon',
         memberAgentIds: ['clair', 'liora'],
         routingMode: 'mention_only',
@@ -2120,12 +2126,13 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
       class SimpleAdapter extends LlmAdapter {
         override resolveModel(provider: string, model: string) {
@@ -2169,7 +2176,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
         primaryModel: { provider: 'mock', model: 'liora-m' },
         managedPersonaContent: 'You are Liora.',
       })
-      const created = ctx1.apsisGroupChat.createGroupSession({
+      const created = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Native Resume Delete Target',
         memberAgentIds: ['clair', 'liora'],
       })
@@ -2238,12 +2245,13 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
     await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshHome })
@@ -2284,7 +2292,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
         bio: 'Architect',
         managedPersonaContent: 'You are Liora.',
       })
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Cascade Retry Room',
         memberAgentIds: ['clair', 'liora'],
       })
@@ -2377,6 +2385,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctxA2 = new Context()
     await ctxA2.plugin(LlmRuntime)
     await ctxA2.plugin(SessionStore)
+    await ctxA2.plugin(PersistedSessionDataService)
     ctxA2.provide('sessionPersistence' as never, {
       async list() {
         return mockDeleted ? [] : [{ header: fakeHeader, revision: 'rev-1' }]
@@ -2458,12 +2467,13 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctxB = new Context()
     await ctxB.plugin(LlmRuntime)
     await ctxB.plugin(SessionStore)
+    await ctxB.plugin(PersistedSessionDataService)
     await ctxB.plugin(Projections)
     await ctxB.plugin(SystemPrompt, {})
     await ctxB.plugin(ToolRuntime)
-    await ctxB.plugin(NativeToolExecutor)
+    await ctxB.plugin(NativeToolRegistry)
     await ctxB.plugin(AgentRegistry)
-    await ctxB.plugin(AgentLoop, { agents: [] })
+    await ctxB.plugin(AgentLoop, {})
     await ctxB.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
     class CountAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {
@@ -2494,7 +2504,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     ctxB.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
     await sleep(80)
     try {
-      const liveRoom = ctxB.apsisGroupChat.createGroupSession({
+      const liveRoom = await ctxB.apsisGroupChat.createGroupSession({
         title: 'Delete Mid-Upload Room',
         memberAgentIds: ['clair', 'liora'],
       })
@@ -2579,6 +2589,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     const http = createMockWebServer()
     ctx.provide('webServer', http.webServer)
     ctx.provide('connection' as never, { requestRejection: () => undefined })
@@ -2693,6 +2704,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.provide('sessionPersistence' as never, {
       async list() {
         return [{ header, revision: 'rev-1' }]
@@ -2841,12 +2853,13 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
     class TwoHopAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {
         return Promise.resolve({ provider, id: model, name: model })
@@ -2892,7 +2905,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
       ctx.apsisGroupChat.onSpeakerRequest(info => {
         requestsBySpeaker.set(info.speaker.agentId, info.request)
       })
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Dynamic Toggle Room',
         memberAgentIds: ['clair', 'liora'],
         routingMode: 'mention_only',
@@ -3004,6 +3017,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(LocalAttachmentStore, { dshHome })
 
     const http = createMockWebServer()
@@ -3026,7 +3040,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
         bio: '',
         managedPersonaContent: 'Liora',
       })
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Integrity Room',
         memberAgentIds: ['clair', 'liora'],
       })
@@ -3112,12 +3126,13 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
       class OrderAdapter extends LlmAdapter {
         override resolveModel(provider: string, model: string) {
@@ -3157,7 +3172,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
         primaryModel: { provider: 'mock', model: 'liora-m' },
         managedPersonaContent: 'You are Liora.',
       })
-      const room = ctx1.apsisGroupChat.createGroupSession({
+      const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Maintenance Lock Room',
         memberAgentIds: ['clair', 'liora'],
       })
@@ -3276,6 +3291,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     // Intentionally provide ONLY `sessionQuery`, NO `sessionPersistence`!
     ctx.provide('sessionQuery' as never, {
       async listSessions() {
@@ -3446,6 +3462,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(LocalAttachmentStore, { dshHome })
     const http = createMockWebServer()
     ctx.provide('webServer', http.webServer)
@@ -3467,7 +3484,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
         bio: '',
         managedPersonaContent: 'Liora',
       })
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Public Filter Room',
         memberAgentIds: ['clair', 'liora'],
       })
@@ -3564,6 +3581,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(LocalAttachmentStore, { dshHome })
 
     const exact = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
@@ -3617,7 +3635,7 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
         bio: '',
         managedPersonaContent: 'Liora',
       })
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Unicode Filename Room',
         memberAgentIds: ['clair', 'liora'],
       })

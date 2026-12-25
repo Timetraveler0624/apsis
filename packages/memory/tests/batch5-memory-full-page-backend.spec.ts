@@ -31,7 +31,8 @@ vi.mock('@deepseek-ai/dsh-client-store', () => ({
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SESSION_FORMAT_VERSION, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { createTestSession } from './_dsh-session-helper.js'
 import ApsisMemory, {
   archiveExpiredInvalidatedItemsSync,
   CasConflictError,
@@ -1005,7 +1006,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
 
     for (let i = 1; i <= 5; i += 1) {
       const sid = `hist-sess-${String(i)}`
-      const s = Session.create(sid as SessionId, undefined, {
+      const s = createTestSession(sid as SessionId, undefined, {
         version: SESSION_FORMAT_VERSION,
         id: sid as SessionId,
         createdAt: baseCreatedAt + i * 1000,

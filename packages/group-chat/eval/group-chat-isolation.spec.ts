@@ -11,7 +11,8 @@ import {
   type Message,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { SessionStore, type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import { PersistedSessionDataService, SessionStore } from '../test/_dsh-session-helper.js'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import MemoryPlugin from '@apsis-ai/memory'
 import AgentProfilePlugin from '@apsis-ai/agent-profile'
@@ -97,6 +98,7 @@ describe('Eval: Multi-Agent Group Chat Zero Cross-Agent Private Memory Leakage',
 
     const ctx = new Context()
     ctx.plugin(SessionStore)
+    ctx.plugin(PersistedSessionDataService)
     ctx.plugin(LlmRuntime)
     ctx.plugin(CoreInfraPlugin, { storageDir })
     ctx.plugin(MemoryPlugin, {
@@ -167,7 +169,7 @@ describe('Eval: Multi-Agent Group Chat Zero Cross-Agent Private Memory Leakage',
       await ctx.apsisMemory.reconcileAgentIndex('liora', true)
       await ctx.apsisMemory.reconcileAgentIndex('clair', true)
 
-      const group = ctx.apsisGroupChat.createGroupSession({
+      const group = await ctx.apsisGroupChat.createGroupSession({
         title: '双人安全隔离评测房',
         memberAgentIds: ['liora', 'clair'],
         maxRelayHops: 2,

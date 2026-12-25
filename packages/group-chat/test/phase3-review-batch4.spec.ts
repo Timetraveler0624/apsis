@@ -20,7 +20,13 @@ import {
   type ModelModality,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import { SessionStore, appendPluginRecord, type Session, type SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  createStoreSession,
+  PersistedSessionDataService,
+  SessionStore,
+} from './_dsh-session-helper.js'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import AgentProfilePlugin from '@apsis-ai/agent-profile'
@@ -45,7 +51,7 @@ const imp = (spec: string) => import(pathToFileURL(spec).href)
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
 const SystemPrompt = (await imp(baseReq.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(baseReq.resolve('@deepseek-ai/dsh-tools'))).default
-const NativeToolExecutor = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
+const NativeToolRegistry = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistence = await imp(baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'))
 
@@ -171,12 +177,13 @@ describe('Batch 4 · G-P1-01 & G-P1-02: Outer Turn Ownership, Native Stop, Strea
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     let slowMs = 0
     const modelCalls: string[] = []
@@ -369,12 +376,13 @@ describe('Batch 4 · G-P1-03: Automatic Neutral Compaction, Overflow Retry & Exp
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     let overflowAttempts = 0
     class CompactionAndFailureAdapter extends LlmAdapter {
@@ -449,7 +457,7 @@ describe('Batch 4 · G-P1-03: Automatic Neutral Compaction, Overflow Retry & Exp
       })
 
       // 1) Proactive automatic neutral compaction when history exceeds member's contextWindow
-      const g = ctx.apsisGroupChat.createGroupSession({
+      const g = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['tight', 'overflower', 'boom'],
         routingMode: 'mention_only',
       })
@@ -538,12 +546,13 @@ describe('Batch 4 · G-P1-03: Automatic Neutral Compaction, Overflow Retry & Exp
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     const capturedOptions: Array<{ readonly model: string; readonly maxTokens?: number }> = []
     class BudgetAlignmentAdapter extends LlmAdapter {
@@ -614,7 +623,7 @@ describe('Batch 4 · G-P1-03: Automatic Neutral Compaction, Overflow Retry & Exp
         managedPersonaContent: 'You are Oversized.',
       })
 
-      const g = ctx.apsisGroupChat.createGroupSession({
+      const g = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['halfout', 'oversized'],
         routingMode: 'mention_only',
       })
@@ -658,6 +667,7 @@ describe('Batch 4 · G-P1-04 & G-P2-03: Persisted Group Index (loaded/indexed), 
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(JsonlPersistence, { root: jsonlDir })
       class SimpleAdapter extends LlmAdapter {
@@ -700,7 +710,7 @@ describe('Batch 4 · G-P1-04 & G-P2-03: Persisted Group Index (loaded/indexed), 
     {
       const ctx = await bootHost()
       try {
-        const g = ctx.apsisGroupChat.createGroupSession({
+        const g = await ctx.apsisGroupChat.createGroupSession({
           title: '持久化客厅',
           memberAgentIds: ['liora', 'clair'],
           maxRelayHops: 10,
@@ -727,7 +737,7 @@ describe('Batch 4 · G-P1-04 & G-P2-03: Persisted Group Index (loaded/indexed), 
         expect(Object.keys(recentTurnSpeakers).length).toBe(4)
 
         // Non-group negative cache test: 0 rescans after initial `session/created`
-        const solo = ctx.sessions.create(brandString<SessionId>('solo-neg-cache-1'))
+        const solo = await createStoreSession(ctx, brandString<SessionId>('solo-neg-cache-1'))
         const spy = vi.spyOn(solo, 'snapshotEvents')
         for (let i = 0; i < 10; i += 1) {
           expect(ctx.apsisGroupChat.isGroupSession(solo)).toBe(false)
@@ -774,6 +784,7 @@ describe('Batch 4 · G-P2-01, G-P2-04 & G-P2-05: HTTP Validation, Persist-Before
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
 
     class SlowJudgeAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {
@@ -870,7 +881,7 @@ describe('Batch 4 · G-P2-01, G-P2-04 & G-P2-05: HTTP Validation, Persist-Before
         ).status,
       ).toBe(400)
 
-      const g = ctx.apsisGroupChat.createGroupSession({
+      const g = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['liora', 'clair'],
         maxRelayHops: 3,
       })
@@ -1082,6 +1093,7 @@ describe('Batch 4 · G-P2-02 & G-P3-01/02/05/06: Modalities, File Expansion, Com
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     let capturedLlmRequest = ''
     class InspectAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {
@@ -1132,7 +1144,7 @@ describe('Batch 4 · G-P2-02 & G-P3-01/02/05/06: Modalities, File Expansion, Com
       await ctx.apsisMemory.addQuickNote('星回记忆徽标测试关键字：RECALL_BADGE_TOPIC', 'liora')
       await ctx.apsisMemory.reconcileAgentIndex('liora', true)
 
-      const g = ctx.apsisGroupChat.createGroupSession({
+      const g = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['liora', 'clair'],
         routingMode: 'mention_only',
       })
@@ -1193,13 +1205,14 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(JsonlPersistence, { root: jsonlDir })
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
 
       class DelayedAdapter extends LlmAdapter {
         override resolveModel(provider: string, model: string) {
@@ -1254,7 +1267,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = await bootFull(35)
       try {
         // Default room with omitted `cwd` MUST still receive an absolute `cwd` and registered Agent
-        const room = ctx.apsisGroupChat.createGroupSession({
+        const room = await ctx.apsisGroupChat.createGroupSession({
           memberAgentIds: ['alpha', 'beta'],
           title: 'Default CWD Room',
         })
@@ -1353,13 +1366,14 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       if (withAgents) {
         await ctx.plugin(Projections)
         await ctx.plugin(SystemPrompt, {})
         await ctx.plugin(ToolRuntime)
-        await ctx.plugin(NativeToolExecutor)
+        await ctx.plugin(NativeToolRegistry)
         await ctx.plugin(AgentRegistry)
-        await ctx.plugin(AgentLoop, { agents: [] })
+        await ctx.plugin(AgentLoop, {})
       }
       class SlowStreamAdapter extends LlmAdapter {
         override resolveModel(provider: string, model: string) {
@@ -1403,7 +1417,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
             managedPersonaContent: `You are ${id}.`,
           })
         }
-        const { sessionId } = ctx.apsisGroupChat.createGroupSession({
+        const { sessionId } = await ctx.apsisGroupChat.createGroupSession({
           memberAgentIds: ['alpha', 'beta'],
           cwd: root,
         })
@@ -1434,6 +1448,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     class OkAdapter extends LlmAdapter {
       override resolveModel(provider: string, model: string) {
         return Promise.resolve({ provider, id: model, name: model })
@@ -1474,7 +1489,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       await ctx.apsisMemory.addQuickNote('TOGGLE_CANARY_FACT_99', 'alpha')
       await ctx.apsisMemory.reconcileAgentIndex('alpha', true)
 
-      const { sessionId } = ctx.apsisGroupChat.createGroupSession({
+      const { sessionId } = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['alpha', 'beta'],
         cwd: root,
       })
@@ -1530,6 +1545,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(JsonlPersistence, { root: jsonlDir })
       class AckAdapter extends LlmAdapter {
@@ -1576,16 +1592,20 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     {
       const ctx = await bootWithMemory()
       try {
-        deletedSid = ctx.apsisGroupChat.createGroupSession({
-          title: 'To Be Deleted',
-          memberAgentIds: ['alpha', 'beta'],
-          cwd: root,
-        }).sessionId
-        keptSid = ctx.apsisGroupChat.createGroupSession({
-          title: 'Stays Alive',
-          memberAgentIds: ['alpha', 'beta'],
-          cwd: root,
-        }).sessionId
+        deletedSid = (
+          await ctx.apsisGroupChat.createGroupSession({
+            title: 'To Be Deleted',
+            memberAgentIds: ['alpha', 'beta'],
+            cwd: root,
+          })
+        ).sessionId
+        keptSid = (
+          await ctx.apsisGroupChat.createGroupSession({
+            title: 'Stays Alive',
+            memberAgentIds: ['alpha', 'beta'],
+            cwd: root,
+          })
+        ).sessionId
         await ctx.apsisGroupChat.sendGroupMessage(deletedSid, '@alpha Bye')
         await ctx.apsisGroupChat.sendGroupMessage(keptSid, '@alpha Stay')
       } finally {
@@ -1619,13 +1639,14 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(JsonlPersistence, { root: jsonlDir })
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(NativeToolExecutor)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(NativeToolRegistry)
+      await ctx.plugin(AgentLoop, {})
       let callIdx = 0
       class ControlledAdapter extends LlmAdapter {
         override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -1680,9 +1701,11 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         }
       })
       try {
-        stopSid = ctx.apsisGroupChat.createGroupSession({
-          memberAgentIds: ['alpha', 'beta'],
-        }).sessionId
+        stopSid = (
+          await ctx.apsisGroupChat.createGroupSession({
+            memberAgentIds: ['alpha', 'beta'],
+          })
+        ).sessionId
         const agent = ctx.agents.get(stopSid as SessionId)!
         const session = ctx.sessions.get(stopSid as SessionId)!
 
@@ -1724,9 +1747,11 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     {
       const ctx = await bootFull()
       try {
-        mixedSid = ctx.apsisGroupChat.createGroupSession({
-          memberAgentIds: ['alpha', 'beta'],
-        }).sessionId
+        mixedSid = (
+          await ctx.apsisGroupChat.createGroupSession({
+            memberAgentIds: ['alpha', 'beta'],
+          })
+        ).sessionId
         await ctx.apsisGroupChat.sendGroupMessage(mixedSid, '@alpha Before restart')
       } finally {
         await ctx.fiber.dispose()
@@ -1786,6 +1811,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(JsonlPersistence, { root: jsonlDir })
       await ctx.plugin(AgentRegistry)
@@ -1844,19 +1870,24 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         failCount += 1
         throw Object.assign(new Error('Transient EIO'), { code: 'EIO' })
       }
+      // 1) Transient `sessionPersistence.create` EIO -> createGroupSession rejects immediately with 0 zombie rooms, retry creates & persists cleanly
       try {
         try {
-          recoveredSid = ctx.apsisGroupChat.createGroupSession({
-            memberAgentIds: ['alpha', 'beta'],
-          }).sessionId
           await expect(
-            ctx.apsisGroupChat.sendGroupMessage(recoveredSid, '@alpha First'),
+            ctx.apsisGroupChat.createGroupSession({
+              memberAgentIds: ['alpha', 'beta'],
+            }),
           ).rejects.toThrow(/Transient EIO/)
         } finally {
           persistence.create = origCreate
         }
         expect(failCount).toBe(1)
+        expect(ctx.sessions.list()).toHaveLength(0)
         expect(ctx.apsisGroupChat.getSnapshot().lastError?.where).toBe('group-chat:persistence-create')
+        const createdAfterRecovery = await ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+        })
+        recoveredSid = createdAfterRecovery.sessionId
         const second = await ctx.apsisGroupChat.sendGroupMessage(recoveredSid, '@beta After recovery')
         expect(second.spokenAgentIds).toEqual(['beta'])
       } finally {
@@ -1890,9 +1921,11 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         entered()
         await releaseP
       })
-      shutdownSid = ctx.apsisGroupChat.createGroupSession({
-        memberAgentIds: ['alpha', 'beta'],
-      }).sessionId
+      shutdownSid = (
+        await ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+        })
+      ).sessionId
       const session = ctx.sessions.get(shutdownSid as SessionId)!
       ctx.apsisGroupChat.enqueueGroupMessage(shutdownSid, '@beta Mid-reply shutdown')
       await enteredP
@@ -1942,6 +1975,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(JsonlPersistence, { root: jsonlDir })
     await ctx.plugin(AgentRegistry)
@@ -1996,7 +2030,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
 
       // 1) Durable inbox splice visibility while Turn 1 is active (`P3R3-P1-04`)
       pauseFirstCall = true
-      const { sessionId: inboxSid } = ctx.apsisGroupChat.createGroupSession({
+      const { sessionId: inboxSid } = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['alpha', 'beta'],
       })
       const inboxAgent = ctx.agents.get(inboxSid as SessionId)!
@@ -2032,7 +2066,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
 
       // 2) `runMaintenance` holds follow-ups in inbox until maintenance completes (`P3R3-P2-02`)
       const callsBeforeMaint = modelCalls
-      const { sessionId: maintSid } = ctx.apsisGroupChat.createGroupSession({
+      const { sessionId: maintSid } = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['alpha', 'beta'],
       })
       const maintAgent = ctx.agents.get(maintSid as SessionId)!
@@ -2078,7 +2112,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         { global: true },
       )
       try {
-        const { sessionId: gateSid } = ctx.apsisGroupChat.createGroupSession({
+        const { sessionId: gateSid } = await ctx.apsisGroupChat.createGroupSession({
           memberAgentIds: ['alpha', 'beta'],
         })
         const gateAgent = ctx.agents.get(gateSid as SessionId)!
@@ -2098,7 +2132,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         offCreated()
       }
 
-      // 4) Stop while awaiting writer creation prevents model call (`P3R3-P2-01`)
+      // 4) createGroupSession awaits writer creation before registering the session/agent (`P3R3-P2-01`)
       const callsBeforeWriterStop = modelCalls
       const persistence = (
         ctx as unknown as {
@@ -2115,16 +2149,16 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         return origCreate.apply(this, args)
       }
       try {
-        const { sessionId: writerSid } = ctx.apsisGroupChat.createGroupSession({
+        const pendingCreate = ctx.apsisGroupChat.createGroupSession({
           memberAgentIds: ['alpha', 'beta'],
         })
-        const writerAgent = ctx.agents.get(writerSid as SessionId)!
-        ctx.apsisGroupChat.enqueueGroupMessage(writerSid, '@alpha Stop before writer ready')
-        await sleep(5)
-        expect(writerAgent.status).toBe('running')
-        expect(ctx.apsisGroupChat.stopGroupRelay(writerSid, { abortActiveStream: true })).toBe(true)
+        await sleep(10)
+        // Session/Agent MUST NOT be published before writer creation resolves
+        expect(modelCalls).toBe(callsBeforeWriterStop)
         releaseWriter()
-        await writerAgent.whenIdle()
+        const { sessionId: writerSid } = await pendingCreate
+        const writerAgent = ctx.agents.get(writerSid as SessionId)!
+        expect(writerAgent).toBeDefined()
         expect(modelCalls).toBe(callsBeforeWriterStop)
       } finally {
         releaseWriter()
@@ -2142,6 +2176,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
 
@@ -2183,7 +2218,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       })
 
       // Text-only member first, vision member second
-      const { sessionId } = ctx.apsisGroupChat.createGroupSession({
+      const { sessionId } = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['alpha', 'beta'],
       })
       const agent = ctx.agents.get(sessionId as SessionId)!
@@ -2239,6 +2274,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(JsonlPersistence, { root: jsonlDir })
       await ctx.plugin(AgentRegistry)
@@ -2275,54 +2311,32 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     {
       const ctx = await boot()
       try {
-        const persistence = (
-          ctx as unknown as {
-            sessionPersistence: {
-              create: (...args: unknown[]) => Promise<{
-                append: (events: unknown[]) => Promise<void>
-                flush: () => Promise<void>
-                close: () => Promise<void>
-              }>
-            }
-          }
-        ).sessionPersistence
-        const origCreate = persistence.create
         let seedFaults = 0
         let markFailed!: () => void
         const failed = new Promise<void>(r => {
           markFailed = r
         })
-        persistence.create = async function (...args: unknown[]) {
-          const handle = await origCreate.apply(this, args)
-          return new Proxy(handle, {
-            get(target, prop) {
-              if (prop === 'append') {
-                return async (events: unknown[]) => {
-                  if (++seedFaults === 1) {
-                    markFailed()
-                    throw Object.assign(new Error('simulated seed append EIO'), { code: 'EIO' })
-                  }
-                  return target.append(events)
-                }
-              }
-              const value = Reflect.get(target, prop, target)
-              return typeof value === 'function' ? value.bind(target) : value
-            },
-          })
-        }
+        const unsubFlushFault = ctx.on('session/flush', async () => {
+          if (++seedFaults === 1) {
+            markFailed()
+            throw Object.assign(new Error('simulated seed append EIO'), { code: 'EIO' })
+          }
+        })
         try {
-          roomId = ctx.apsisGroupChat.createGroupSession({ memberAgentIds: ['alpha', 'beta'] }).sessionId
+          await expect(
+            ctx.apsisGroupChat.createGroupSession({ memberAgentIds: ['alpha', 'beta'] }),
+          ).rejects.toThrow(/simulated seed append EIO/)
           await failed
           await sleep(10)
         } finally {
-          persistence.create = origCreate
+          unsubFlushFault()
         }
 
-        // First send must surface the unreported seed-append failure instead of silently succeeding
-        await expect(ctx.apsisGroupChat.sendGroupMessage(roomId, '@alpha Should reject')).rejects.toThrow(
-          /simulated seed append EIO/,
-        )
-        // Second send retries persistence creation from seq 0 and persists the full turn durably
+        // Failed seed flush rolled back cleanly with 0 stranded sessions; next create + turn persists durably
+        expect(ctx.sessions.list()).toHaveLength(0)
+        roomId = (
+          await ctx.apsisGroupChat.createGroupSession({ memberAgentIds: ['alpha', 'beta'] })
+        ).sessionId
         const second = await ctx.apsisGroupChat.sendGroupMessage(roomId, '@beta After recovery')
         expect(second.spokenAgentIds).toEqual(['beta'])
         expect(second.turn).toBe(1)
@@ -2373,6 +2387,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
 
@@ -2408,7 +2423,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         primaryModel: { provider: 'fixture', model: 'm' },
       })
 
-      const { sessionId } = ctx.apsisGroupChat.createGroupSession({
+      const { sessionId } = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['alpha', 'beta'],
       })
       const agent = ctx.agents.get(sessionId as SessionId)!
@@ -2466,6 +2481,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
 
@@ -2502,7 +2518,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       })
 
       // 1) P3R4-P2-01: in-place same-ID edit of a queued message delivers the edited speaker result
-      const { sessionId: editSid } = ctx.apsisGroupChat.createGroupSession({
+      const { sessionId: editSid } = await ctx.apsisGroupChat.createGroupSession({
         memberAgentIds: ['alpha', 'beta'],
       })
       const editAgent = ctx.agents.get(editSid as SessionId)!
@@ -2544,7 +2560,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         throw new Error('broken creation initializer')
       })
       try {
-        const { sessionId: brokenSid } = ctx.apsisGroupChat.createGroupSession({
+        const { sessionId: brokenSid } = await ctx.apsisGroupChat.createGroupSession({
           memberAgentIds: ['alpha', 'beta'],
         })
         const brokenAgent = ctx.agents.get(brokenSid as SessionId)!
@@ -2581,13 +2597,14 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(JsonlPersistence, { root: jsonlDir })
       await ctx.plugin(SystemPrompt)
       await ctx.plugin(ToolRuntime)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(NativeToolExecutor)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(NativeToolRegistry)
+      await ctx.plugin(AgentLoop, {})
       ctx.provide('agentDefaultModel', {
         currentSelection: () => ({ provider: 'fixture', model: 'text' }),
       } as never)
@@ -2646,7 +2663,7 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         })
         onVisionProbeStart = startedVision
 
-        const { sessionId: slowSid } = ctx.apsisGroupChat.createGroupSession({
+        const { sessionId: slowSid } = await ctx.apsisGroupChat.createGroupSession({
           memberAgentIds: ['alpha', 'beta'],
         })
         const slowAgent = ctx.agents.get(slowSid as SessionId)!
@@ -2663,9 +2680,11 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
         expect(slowAgent.model.current()).toEqual({ provider: 'fixture', model: 'text' })
 
         // Vision member first records durable `model/selection: vision` and seeds turn 1
-        visionFirstSid = ctx.apsisGroupChat.createGroupSession({
-          memberAgentIds: ['beta', 'alpha'],
-        }).sessionId
+        visionFirstSid = (
+          await ctx.apsisGroupChat.createGroupSession({
+            memberAgentIds: ['beta', 'alpha'],
+          })
+        ).sessionId
         const vfAgent = ctx.agents.get(visionFirstSid as SessionId)!
         await waitUntil(() => vfAgent.model.current()?.model === 'vision', 'vision-first sync')
         const firstRes = await ctx.apsisGroupChat.sendGroupMessage(visionFirstSid, '@alpha Seed turn')

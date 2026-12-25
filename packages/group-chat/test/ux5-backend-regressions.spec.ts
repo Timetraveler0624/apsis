@@ -40,12 +40,17 @@ import {
   type LlmResolvedModelInfo,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import {
-  SessionStore,
   appendPluginRecord,
+  createStoreSession,
+  createTestSession,
+  makeMockSessionHeader,
+  PersistedSessionDataService,
   pluginRecordOf,
-  type SessionId,
-} from '@deepseek-ai/dsh-session'
+  SessionStore,
+  ZERO_OFFSET,
+} from './_dsh-session-helper.js'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import AgentProfilePlugin from '@apsis-ai/agent-profile'
@@ -83,7 +88,7 @@ const imp = (spec: string) => import(pathToFileURL(spec).href)
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
 const SystemPrompt = (await imp(baseReq.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(baseReq.resolve('@deepseek-ai/dsh-tools'))).default
-const NativeToolExecutor = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
+const NativeToolRegistry = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistence = await imp(baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'))
 const LocalAttachmentStore = (await imp(baseReq.resolve('@deepseek-ai/dsh-attachment-local'))).default
@@ -339,12 +344,13 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     await ctx.plugin(FsLocal)
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(SystemPrompt, {})
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
     await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root })
     await ctx.plugin(LocalFileReferenceService)
     await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions'), compression: 'none' })
@@ -530,6 +536,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(LocalAttachmentStore, { root: join(root, 'attachments') })
     ctx.provide('webServer' as never, http.webServer)
     ctx.provide('connection' as never, { requestRejection: () => undefined })
@@ -572,7 +579,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'You are Clair.',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Large Image Room',
         memberAgentIds: ['liora', 'clair'],
         routingMode: 'mention_only',
@@ -659,6 +666,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.provide('webServer' as never, http.webServer)
     ctx.provide('connection' as never, { requestRejection: () => undefined })
 
@@ -683,7 +691,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'Clair',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Compaction Clean Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -771,12 +779,13 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
       ctx.provide('webServer' as never, http.webServer)
       ctx.provide('connection' as never, {
@@ -883,7 +892,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(sanitized!).not.toContain('<private>')
       expect(Array.from(sanitized!).length).toBeLessThanOrEqual(80)
 
-      const room = host1.ctx.apsisGroupChat.createGroupSession({
+      const room = await host1.ctx.apsisGroupChat.createGroupSession({
         title: 'Retry & Recall Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1109,7 +1118,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       // Seed a second room with a persisted failed message for Phase 2 cold-room auto-wake test
       failBoom = true
-      const coldRoom = host1.ctx.apsisGroupChat.createGroupSession({
+      const coldRoom = await host1.ctx.apsisGroupChat.createGroupSession({
         title: 'Cold Retry Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1393,12 +1402,13 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
 
       class NativeResumeAdapter extends LlmAdapter {
@@ -1447,7 +1457,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         primaryModel: { provider: 'mock', model: 'ok-m' },
         initialPersonaContent: 'Clair',
       })
-      const room = ctx1.apsisGroupChat.createGroupSession({
+      const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Native Resume Retry Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1500,6 +1510,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
 
     let failBoom = true
     let releaseRetryStream!: () => void
@@ -1561,7 +1572,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'Clair',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Direct Mode Serial Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1608,6 +1619,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(LocalAttachmentStore, { root: join(root, 'attachments') })
 
     let failBoom = true
@@ -1669,7 +1681,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         bio: 'Turn 2 bio',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Retry Boundary Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1746,7 +1758,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       // R2-P1-01 (no historical bio case): Room initially had NO explicit bio or persona, then switched
       // to Persona 2 (`团子二号` + `Turn 2 bio`); retrying Turn 1 MUST NOT inject Persona 2's name or bio into system prompt!
       failBoom = true
-      const noBioRoom = ctx.apsisGroupChat.createGroupSession({
+      const noBioRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'No Historical Bio Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1774,7 +1786,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(JSON.stringify(noBioRetryReq.messages)).not.toContain('AFTER_SWITCH_TURN2')
 
       // R2-P2-03: Broken parent link or cyclic `retryOfMessageId` chain MUST reject with 409 APSIS_GROUP_RETRY_UNAVAILABLE
-      const brokenChainRoom = ctx.apsisGroupChat.createGroupSession({
+      const brokenChainRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'Broken Chain Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1858,7 +1870,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
 
       // Unrecoverable boundary: room whose only history before the failed reply is a checkpoint with no surviving public prompt -> 409 APSIS_GROUP_RETRY_UNAVAILABLE
-      const prunedRoom = ctx.apsisGroupChat.createGroupSession({
+      const prunedRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'Pruned Boundary Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -1899,6 +1911,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
 
@@ -1967,7 +1980,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'Clair',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Guard Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -2033,10 +2046,11 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       await ctx.plugin(FsLocal)
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root })
       await ctx.plugin(LocalFileReferenceService)
@@ -2151,7 +2165,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         }
       })
 
-      const deletingInitRoom = ctx1.apsisGroupChat.createGroupSession({
+      const deletingInitRoom = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Deleting While Init',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -2165,7 +2179,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(ctx1.apsisGroupChat.getSnapshot().lastError).toBeNull()
 
       // 2) A-P2-03: GroupSessionAgent retry honors immediate human-interruption brake!
-      const brakeRoom = ctx1.apsisGroupChat.createGroupSession({
+      const brakeRoom = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Brake Retry Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -2203,7 +2217,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       // 3) Seed a room for Phase 2 cold-room open failure rollback (`A-P2-02`)
       slowBoomMs = 0
-      const coldSeed = ctx1.apsisGroupChat.createGroupSession({
+      const coldSeed = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Cold Open Rollback Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -2259,12 +2273,13 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
       await ctx.plugin(JsonlPersistence, { root: persistenceRoot, compression: 'none' })
 
       class FlakyNativeAdapter extends LlmAdapter {
@@ -2319,7 +2334,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         primaryModel: { provider: 'mock', model: 'ok-m' },
         initialPersonaContent: 'Clair',
       })
-      const room = ctx1.apsisGroupChat.createGroupSession({
+      const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Native R2 Recovery Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -2392,10 +2407,11 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       await ctx.plugin(FsLocal)
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(WorkingDirectoryService, { defaultDirectory: root })
       await ctx.plugin(LocalFileReferenceService)
@@ -2442,7 +2458,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         primaryModel: { provider: 'mock', model: 'm' },
         initialPersonaContent: 'Clair',
       })
-      const room = ctx1.apsisGroupChat.createGroupSession({
+      const room = await ctx1.apsisGroupChat.createGroupSession({
         title: 'Cold Delete Cycle Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -2535,7 +2551,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         }
       })
 
-      const slowRoom = ctx2.apsisGroupChat.createGroupSession({
+      const slowRoom = await ctx2.apsisGroupChat.createGroupSession({
         title: 'Slow Timeout Scope Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -2579,6 +2595,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
     ctx.provide('webServer' as never, http.webServer)
@@ -2701,7 +2718,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
 
       // 1) R2-P2-06: Zero `listMemoryItems` scans on `message_committed` when room has NO SSE subscribers!
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'R2 Signal & Hydration Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -2861,6 +2878,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
 
     let failBoom = true
     let holdFirstBoomGate: Promise<void> | null = null
@@ -2921,7 +2939,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         displayName: '初见团子',
         bio: '',
       })
-      const room1 = ctx.apsisGroupChat.createGroupSession({
+      const room1 = await ctx.apsisGroupChat.createGroupSession({
         title: 'In-Place Persona Mutation Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -2966,7 +2984,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         displayName: '隐身团子',
         bio: 'HIDDEN_PERSONA_SECRET_BIO',
       })
-      const room2 = ctx.apsisGroupChat.createGroupSession({
+      const room2 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Mid-Flight Hide Toggle Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -3040,7 +3058,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         displayName: '旧版团子',
         bio: 'LEGACY_MUTATED_LIVE_BIO_SHOULD_NOT_LEAK',
       })
-      const room3 = ctx.apsisGroupChat.createGroupSession({
+      const room3 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Legacy Fallback Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -3107,6 +3125,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctxSeed = new Context()
     await ctxSeed.plugin(LlmRuntime)
     await ctxSeed.plugin(SessionStore)
+    await ctxSeed.plugin(PersistedSessionDataService)
     await ctxSeed.plugin(Projections)
     await ctxSeed.plugin(AgentRegistry)
     await ctxSeed.plugin(JsonlPersistence, { root: sessionsDir, compression: 'none' })
@@ -3141,14 +3160,14 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         primaryModel: { provider: 'mock', model: 'clair-m' },
         initialPersonaContent: 'Clair',
       })
-      const r1 = ctxSeed.apsisGroupChat.createGroupSession({
+      const r1 = await ctxSeed.apsisGroupChat.createGroupSession({
         title: 'Cold Vision Probe Room',
         memberAgentIds: ['liora', 'clair'],
       })
       coldVisionSid = r1.sessionId
       await ctxSeed.apsisGroupChat.sendGroupMessage(coldVisionSid, '@liora seed 1')
 
-      const r2 = ctxSeed.apsisGroupChat.createGroupSession({
+      const r2 = await ctxSeed.apsisGroupChat.createGroupSession({
         title: 'Cold Slow Announce Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -3162,6 +3181,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx2 = new Context()
     await ctx2.plugin(LlmRuntime)
     await ctx2.plugin(SessionStore)
+    await ctx2.plugin(PersistedSessionDataService)
     await ctx2.plugin(Projections)
     await ctx2.plugin(AgentRegistry)
     await ctx2.plugin(JsonlPersistence, { root: sessionsDir, compression: 'none' })
@@ -3275,6 +3295,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const ctxUnmount = new Context()
       await ctxUnmount.plugin(LlmRuntime)
       await ctxUnmount.plugin(SessionStore)
+        await ctxUnmount.plugin(PersistedSessionDataService)
       await ctxUnmount.plugin(Projections)
       await ctxUnmount.plugin(SystemPrompt, {})
       await ctxUnmount.plugin(AgentRegistry)
@@ -3341,7 +3362,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
           primaryModel: { provider: 'mock', model: 'm2' },
           initialPersonaContent: 'Clair',
         })
-        ctxUnmount.apsisGroupChat.createGroupSession({
+        await ctxUnmount.apsisGroupChat.createGroupSession({
           title: `Unmount Scope Guard (${mode})`,
           memberAgentIds: ['liora', 'clair'],
         })
@@ -3382,6 +3403,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
 
     let failBoom = true
     const capturedRequests: GenerateOptions[] = []
@@ -3430,7 +3452,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
 
       // 1) Legitimate targeted `retry_speaker({ agentId: 'boom' })` (no prior failed message for `boom`)
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Targeted Retry Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -3486,7 +3508,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
       // 2) Corrupted history: missing `turn/start` for `rootFailedTurn` AND no `triggerMessageId`
       //    MUST fail closed with `409 APSIS_GROUP_RETRY_UNAVAILABLE` instead of falling back to an unrelated earlier prompt!
-      const corruptRoom = ctx.apsisGroupChat.createGroupSession({
+      const corruptRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'Corrupted Missing TurnStart Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -3540,6 +3562,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
     ctx.provide('webServer' as never, http.webServer)
@@ -3609,7 +3632,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'Clair',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Pending Retry Visibility Room',
         memberAgentIds: ['boom', 'ok'],
         routingMode: 'mention_only',
@@ -3803,6 +3826,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctxSeed = new Context()
     await ctxSeed.plugin(LlmRuntime)
     await ctxSeed.plugin(SessionStore)
+    await ctxSeed.plugin(PersistedSessionDataService)
     await ctxSeed.plugin(Projections)
     await ctxSeed.plugin(AgentRegistry)
     await ctxSeed.plugin(JsonlPersistence, { root: sessionsDir, compression: 'none' })
@@ -3838,7 +3862,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         primaryModel: { provider: 'mock', model: 'clair-m' },
         initialPersonaContent: 'Clair',
       })
-      const r = ctxSeed.apsisGroupChat.createGroupSession({
+      const r = await ctxSeed.apsisGroupChat.createGroupSession({
         title: 'R4 Retiring Guard Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -3851,6 +3875,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx2 = new Context()
     await ctx2.plugin(LlmRuntime)
     await ctx2.plugin(SessionStore)
+    await ctx2.plugin(PersistedSessionDataService)
     await ctx2.plugin(Projections)
     await ctx2.plugin(AgentRegistry)
     await ctx2.plugin(JsonlPersistence, { root: sessionsDir, compression: 'none' })
@@ -3973,6 +3998,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctxMem = new Context()
     await ctxMem.plugin(LlmRuntime)
     await ctxMem.plugin(SessionStore)
+    await ctxMem.plugin(PersistedSessionDataService)
     await ctxMem.plugin(Projections)
     await ctxMem.plugin(AgentRegistry)
     ctxMem.provide('webServer' as never, httpMem.webServer)
@@ -4016,7 +4042,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'Clair',
       })
 
-      const memRoom = ctxMem.apsisGroupChat.createGroupSession({
+      const memRoom = await ctxMem.apsisGroupChat.createGroupSession({
         title: 'In-Memory Timed-Out Delete Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -4063,6 +4089,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctxMem = new Context()
     await ctxMem.plugin(LlmRuntime)
     await ctxMem.plugin(SessionStore)
+    await ctxMem.plugin(PersistedSessionDataService)
     ctxMem.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra-mem') })
     ctxMem.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh-mem') })
     ctxMem.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only', defaultMaxRelayHops: 2 })
@@ -4084,6 +4111,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctxPersist = new Context()
     await ctxPersist.plugin(LlmRuntime)
     await ctxPersist.plugin(SessionStore)
+    await ctxPersist.plugin(PersistedSessionDataService)
     ctxPersist.provide('sessionPersistence' as never, {
       list: async () => {
         listCallCount += 1
@@ -4138,6 +4166,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
 
@@ -4194,7 +4223,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
 
       // 1) Deleted in-memory room: holding onto old `Session` reference MUST NOT resurrect it or allow enqueue/send!
-      const r1 = ctx.apsisGroupChat.createGroupSession({
+      const r1 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Stale Session Guard Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -4221,7 +4250,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       // 2) Timed-out delete on pure in-memory room: passing stale `Session` while retiring agent is still
       //    detaching MUST throw 409 APSIS_GROUP_BUSY and NEVER resurrect or drop messages!
       holdSlowRoom = true
-      const r2 = ctx.apsisGroupChat.createGroupSession({
+      const r2 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Retiring Sync Enqueue Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -4248,7 +4277,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       )
 
       // 3) Synchronous `enqueueGroupMessage` on disposed service MUST throw 503 APSIS_GROUP_DISPOSED!
-      const r3 = ctx.apsisGroupChat.createGroupSession({
+      const r3 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Disposed Sync Enqueue Room',
         memberAgentIds: ['liora', 'clair'],
       })
@@ -4296,6 +4325,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     const persistFiber = ctx.plugin(MockCordisPersistenceService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
@@ -4331,6 +4361,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctxReal = new Context()
     await ctxReal.plugin(LlmRuntime)
     await ctxReal.plugin(SessionStore)
+    await ctxReal.plugin(PersistedSessionDataService)
     await ctxReal.plugin(JsonlPersistence, { root: join(root, 'real-sessions'), compression: 'none' })
     ctxReal.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra2') })
     ctxReal.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh2') })
@@ -4351,6 +4382,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'round_robin', defaultMaxRelayHops: 1 })
@@ -4393,7 +4425,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(longScenario.length).toBeGreaterThan(800)
 
       // Even with legacy maxRelayHops=1, all 4 members MUST speak once in exact roster order under round_robin (全员回复)
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'AI娘测试局',
         topic: longScenario,
         memberAgentIds: ['dafeiyu', 'jiqimiao', 'daxiaojie', 'fangyulong'],
@@ -4466,6 +4498,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
@@ -4517,7 +4550,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'You are Clair.',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Context Vial Room',
         topic: '初始情景设定 V1：请务必记住暗号星回一号',
         memberAgentIds: ['liora', 'clair'],
@@ -4583,6 +4616,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.plugin(GroupChatPlugin)
@@ -4590,18 +4624,14 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     const sharedId = 'shared-collision-sid' as SessionId
     const now = Date.now()
-    // Build real DSH plugin-record events using SessionStore + appendPluginRecord so event shapes match runtime 1:1
+    // Build real DSH plugin-record events using createTestSession + appendPluginRecord so event shapes match runtime 1:1
     const buildRealSessionEvents = (
       id: string,
-      populate: (s: ReturnType<typeof ctx.sessions.create>) => void,
+      populate: (s: Session) => void,
     ) => {
-      const tmpCtx = new Context()
-      const store = new SessionStore(tmpCtx)
-      const s = store.create(id as SessionId)
+      const s = createTestSession(id as SessionId)
       populate(s)
-      const evs = s.snapshotEvents()
-      void tmpCtx.fiber.dispose()
-      return evs
+      return s.snapshotEvents()
     }
     const groupEvents = buildRealSessionEvents(sharedId, s => {
       appendPluginRecord(s, 'plugin:apsis-group-chat/session', {
@@ -4660,8 +4690,13 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       list() {
         return this.impl.list()
       }
-      open(id: SessionId) {
-        return this.impl.open(id)
+      async open(id: SessionId) {
+        const h = await this.impl.open(id)
+        return {
+          ...h,
+          header: makeMockSessionHeader(h.header.id, h.header),
+          inheritedEventCount: ZERO_OFFSET,
+        }
       }
       delete(id: SessionId) {
         return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
@@ -4831,6 +4866,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_and_judge' })
@@ -4861,7 +4897,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const longScenario = `${'规则前置说明。'.repeat(1300)}\n${longTailMarker}`
       expect(longScenario.length).toBeGreaterThan(8500)
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Judge Hardening',
         topic: longScenario,
         memberAgentIds: ['alpha', 'beta'],
@@ -4925,6 +4961,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.provide('agentDefaultModel', {
@@ -5015,7 +5052,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         initialPersonaContent: 'Third.',
       })
 
-      const room = ctx.apsisGroupChat.createGroupSession({
+      const room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Context Hardening',
         topic: '初始场景',
         memberAgentIds: ['longp', 'shortp', 'thirdp'],
@@ -5106,7 +5143,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(ctx.apsisGroupChat.getGroup(room.sessionId)!.contextUsage!.contextWindow).toBe(8_000)
 
       // P2-02: Legacy failed record (missing effectiveTopic) freezes topic at matching step/start, not post-start edit
-      const legacyRoom = ctx.apsisGroupChat.createGroupSession({
+      const legacyRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'Legacy Retry Room',
         topic: 'LEGACY_STEP_START_TOPIC',
         memberAgentIds: ['longp', 'shortp'],
@@ -5156,6 +5193,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
@@ -5182,9 +5220,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       id: string,
       opts: { readonly isGroup: boolean; readonly topic?: string; readonly userText: string },
     ) => {
-      const tmpCtx = new Context()
-      const tmpStore = new SessionStore(tmpCtx)
-      const store = tmpStore.create(id as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      const store = createTestSession(id as SessionId, undefined, { agentPreset: 'apsis-chat' })
       if (opts.isGroup) {
         appendPluginRecord(store, 'plugin:apsis-group-chat/session', {
           groupId: `grp_${id}`,
@@ -5202,9 +5238,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         createUserMessage({ content: [{ type: 'text', text: opts.userText }], source: { kind: 'user' } }),
         { surfaceOp: 'append' },
       )
-      const events = store.snapshotEvents()
-      void tmpCtx.fiber.dispose()
-      return events
+      return store.snapshotEvents()
     }
 
     class MockPersistenceService extends Service {
@@ -5236,8 +5270,24 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       list() {
         return this.impl.list()
       }
-      open(id: SessionId, mode?: 'read' | 'write') {
-        return this.impl.open(id, mode)
+      async create(header: Session['header']) {
+        return {
+          id: header.id,
+          header,
+          inheritedEventCount: ZERO_OFFSET,
+          read: async () => ({ events: [] }),
+          append: async () => {},
+          flush: async () => {},
+          close: async () => {},
+        }
+      }
+      async open(id: SessionId, mode?: 'read' | 'write') {
+        const h = await this.impl.open(id, mode)
+        return {
+          ...h,
+          header: makeMockSessionHeader(h.header.id, h.header as Partial<Session['header']>),
+          inheritedEventCount: ZERO_OFFSET,
+        }
       }
       delete(id: SessionId) {
         return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
@@ -5500,7 +5550,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       await forkLiveA.dispose()
       await sleep(15)
       if (!ctx.sessions.get(liveCollisionSid as SessionId)) {
-        const externalLive = ctx.sessions.create(liveCollisionSid as SessionId, {
+        const externalLive = await createStoreSession(ctx, liveCollisionSid as SessionId, {
           seed: liveCollisionGroupEvents as never,
           meta: { agentPreset: 'apsis-chat' },
         })
@@ -5810,6 +5860,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_and_judge' })
@@ -5867,7 +5918,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       })
 
       // 1) R2-P1-03: Default humanDisplayName ("User") under hideHumanIdentity maps to neutral peer alias across Judge & speaker prompts
-      const hiddenRoom = ctx.apsisGroupChat.createGroupSession({
+      const hiddenRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'Hidden Default Alias',
         memberAgentIds: ['alpha', 'beta'],
         routingMode: 'mention_and_judge',
@@ -5915,7 +5966,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(collisionProjected.system).not.toContain('- User')
 
       // 2) R2-P2-02: Clearing long humanBio + enabling hideHumanIdentity IMMEDIATELY drops systemTokens
-      const bioRoom = ctx.apsisGroupChat.createGroupSession({
+      const bioRoom = await ctx.apsisGroupChat.createGroupSession({
         title: 'Bio Invalidation Room',
         memberAgentIds: ['alpha', 'beta'],
         routingMode: 'round_robin',
@@ -5934,12 +5985,12 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(droppedTokens).toBeLessThan(highTokens - 1_000)
 
       // 3) R2-P2-01: Concurrent 2-room speaker resolveModelInfo race cannot regress 8192 back to 48000
-      const raceRoom1 = ctx.apsisGroupChat.createGroupSession({
+      const raceRoom1 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Race Room 1',
         memberAgentIds: ['racer', 'alpha'],
         routingMode: 'mention_only',
       })
-      const raceRoom2 = ctx.apsisGroupChat.createGroupSession({
+      const raceRoom2 = await ctx.apsisGroupChat.createGroupSession({
         title: 'Race Room 2',
         memberAgentIds: ['racer', 'alpha'],
         routingMode: 'mention_only',
@@ -5982,6 +6033,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
     ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
     ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
@@ -6017,9 +6069,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         readonly fileAttachmentId?: string
       },
     ) => {
-      const tmpCtx = new Context()
-      const tmpStore = new SessionStore(tmpCtx)
-      const store = tmpStore.create(id as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      const store = createTestSession(id as SessionId, undefined, { agentPreset: 'apsis-chat' })
       if (opts.isGroup) {
         appendPluginRecord(store, 'plugin:apsis-group-chat/session', {
           groupId: opts.groupId ?? `grp_${id}`,
@@ -6049,9 +6099,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         createUserMessage({ content: blocks as never, source: { kind: 'user' } }),
         { surfaceOp: 'append' },
       )
-      const events = store.snapshotEvents()
-      void tmpCtx.fiber.dispose()
-      return events
+      return store.snapshotEvents()
     }
 
     class MockPersistenceService extends Service {
@@ -6083,8 +6131,24 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       list() {
         return this.impl.list()
       }
-      open(id: SessionId, mode?: 'read' | 'write') {
-        return this.impl.open(id, mode)
+      async create(header: Session['header']) {
+        return {
+          id: header.id,
+          header,
+          inheritedEventCount: ZERO_OFFSET,
+          read: async () => ({ events: [] }),
+          append: async () => {},
+          flush: async () => {},
+          close: async () => {},
+        }
+      }
+      async open(id: SessionId, mode?: 'read' | 'write') {
+        const h = await this.impl.open(id, mode)
+        return {
+          ...h,
+          header: makeMockSessionHeader(h.header.id, h.header as Partial<Session['header']>),
+          inheritedEventCount: ZERO_OFFSET,
+        }
       }
       delete(id: SessionId) {
         return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
@@ -6169,7 +6233,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       // Disk turns into ordinary single chat AND live single-chat Session enters SessionStore
       p01Rev = 'rev-ordinary'
       p01Events = p01OrdinaryEvents
-      const liveOrdinary = ctx.sessions.create(p01Sid as SessionId, {
+      const liveOrdinary = await createStoreSession(ctx, p01Sid as SessionId, {
         seed: p01OrdinaryEvents as never,
         meta: { agentPreset: 'apsis-chat' },
       })
@@ -6193,7 +6257,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const p02Sid = 'r3-p02-groupid-sid'
       const p02GroupA = makeEvents(p02Sid, { isGroup: true, groupId: 'grp_A', userText: 'msg A' })
       const p02GroupC = makeEvents(p02Sid, { isGroup: true, groupId: 'grp_C', userText: 'msg C' })
-      ctx.sessions.create(p02Sid as SessionId, { seed: p02GroupA as never })
+      await createStoreSession(ctx, p02Sid as SessionId, { seed: p02GroupA as never })
       expect(ctx.apsisGroupChat.getGroup(p02Sid)?.groupId).toBe('grp_A')
 
       let p02DeleteCalls = 0
@@ -6230,7 +6294,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       await sleep(15)
 
       // 3) R3-P0-03 Path B: Pure in-memory delete (source=undefined) refuses cascade if Source B mounts mid-teardown
-      const p03Room = ctx.apsisGroupChat.createGroupSession({
+      const p03Room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Pure Mem P03',
         memberAgentIds: ['alpha', 'beta'],
         routingMode: 'mention_only',
@@ -6804,8 +6868,24 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       list() {
         return this.impl.list()
       }
-      open(id: SessionId, mode?: 'read' | 'write') {
-        return this.impl.open(id, mode)
+      async create(header: Session['header']) {
+        return {
+          id: header.id,
+          header,
+          inheritedEventCount: ZERO_OFFSET,
+          read: async () => ({ events: [] }),
+          append: async () => {},
+          flush: async () => {},
+          close: async () => {},
+        }
+      }
+      async open(id: SessionId, mode?: 'read' | 'write') {
+        const h = await this.impl.open(id, mode)
+        return {
+          ...h,
+          header: makeMockSessionHeader(h.header.id, h.header as Partial<Session['header']>),
+          inheritedEventCount: ZERO_OFFSET,
+        }
       }
       delete(id: SessionId) {
         return this.impl.delete ? this.impl.delete(id) : Promise.resolve()
@@ -6854,6 +6934,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     const ctx = new Context()
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(Projections)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(LlmRuntime)
@@ -6905,9 +6986,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       userText: string,
       attachmentId?: string,
     ): readonly unknown[] => {
-      const tmpCtx = new Context()
-      const tmpStore = new SessionStore(tmpCtx)
-      const store = tmpStore.create(sid as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      const store = createTestSession(sid as SessionId, undefined, { agentPreset: 'apsis-chat' })
       appendPluginRecord(store, 'plugin:apsis-group-chat/session', {
         groupId,
         title: `Group ${groupId}`,
@@ -6935,22 +7014,16 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         createUserMessage({ content: content as never, source: { kind: 'user' } }),
         { surfaceOp: 'append' },
       )
-      const events = store.snapshotEvents()
-      void tmpCtx.fiber.dispose()
-      return events
+      return store.snapshotEvents()
     }
     const makeOrdinaryEvents = (text: string, sid = 'ordinary-tmp'): readonly unknown[] => {
-      const tmpCtx = new Context()
-      const tmpStore = new SessionStore(tmpCtx)
-      const store = tmpStore.create(sid as SessionId, { meta: { agentPreset: 'apsis-chat' } })
+      const store = createTestSession(sid as SessionId, undefined, { agentPreset: 'apsis-chat' })
       store.append(
         'user/message',
         createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }),
         { surfaceOp: 'append' },
       )
-      const events = store.snapshotEvents()
-      void tmpCtx.fiber.dispose()
-      return events
+      return store.snapshotEvents()
     }
 
     const removeLiveSession = (id: string): void => {
@@ -7096,7 +7169,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         await closeStarted
         // Swap disk to ordinary single chat AND enter live ordinary Session + mock Agent while `handle.close()` is paused!
         diskEvents = makeOrdinaryEvents('PRIVATE_ORDINARY_CHAT')
-        const ordinarySession = ctx.sessions.create(p02Sid as SessionId, {
+        const ordinarySession = await createStoreSession(ctx, p02Sid as SessionId, {
           seed: diskEvents as never,
           meta: { agentPreset: 'apsis-chat' },
         })
@@ -7378,7 +7451,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const probeGate = new Promise<void>(r => {
         releaseProbe = r
       })
-      const p14Room = ctx.apsisGroupChat.createGroupSession({
+      const p14Room = await ctx.apsisGroupChat.createGroupSession({
         title: 'Fast Open Room',
         memberAgentIds: ['alpha', 'beta'],
         routingMode: 'mention_only',
@@ -7394,7 +7467,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       await probeStarted
       // Replace live group session with an ordinary 4200-char single chat during probe!
       removeLiveSession(p14Sid)
-      const longOrdinary = ctx.sessions.create(p14Sid as SessionId, {
+      const longOrdinary = await createStoreSession(ctx, p14Sid as SessionId, {
         seed: makeOrdinaryEvents('X'.repeat(4200)) as never,
       })
       modelInfoHook = null
@@ -7581,7 +7654,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       expect(ctx.apsisGroupChat.getSnapshot().groups.some(g => g.sessionId === p16Sid)).toBe(true)
 
       // 8c) R4-P2-01: Ordinary live Session shadowing cold room A invalidates revision so A re-indexes after ordinary exits!
-      const shadowOrdinary = ctx.sessions.create(p16Sid as SessionId, {
+      const shadowOrdinary = await createStoreSession(ctx, p16Sid as SessionId, {
         seed: makeOrdinaryEvents('ordinary shadow') as never,
       })
       expect(ctx.apsisGroupChat.getGroup(p16Sid)).toBeUndefined()
@@ -7679,13 +7752,14 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       const ctx = new Context()
       await ctx.plugin(LlmRuntime)
       await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(Projections)
       await ctx.plugin(SystemPrompt, {})
       await ctx.plugin(ToolRuntime)
-      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(NativeToolRegistry)
       await ctx.plugin(JsonlPersistence, { root: sessionsDir })
       await ctx.plugin(AgentRegistry)
-      await ctx.plugin(AgentLoop, { agents: [] })
+      await ctx.plugin(AgentLoop, {})
 
       class TrackingAdapter extends LlmAdapter {
         override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -7833,6 +7907,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
 
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     ctx.provide('agentDefaultModel' as never, {
       currentSelection: () => currentDefault,
     })
@@ -7870,7 +7945,7 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
         bio: 'Also uses global default model',
         initialPersonaContent: 'You also follow the global default model.',
       })
-      ctx.apsisGroupChat.createGroupSession({
+      await ctx.apsisGroupChat.createGroupSession({
         title: 'Global Default Sync Room',
         memberAgentIds: ['fallback-partner-1', 'fallback-partner-2'],
         routingMode: 'mention_only',
@@ -7894,6 +7969,185 @@ describe('UX-5 Backend Regressions (P0-1 + Tasks 2–7)', () => {
       unsub()
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('DSH 0.3.0 SessionData: repairs interrupted cold turns before announce, closes write lock on TOCTOU validation failure, and maps SESSION_DATA_SERVICE_UNAVAILABLE to 503', async () => {
+    const root = makeTempDir('apsis-group-dsh030-')
+    const jsonlDir = join(root, 'sessions')
+    const dshHome = join(root, 'dsh')
+
+    class SimpleAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({ provider, id: model, name: model })
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'text-delta', text: '恢复后的新回复。' }
+        yield { type: 'finish', reason: { kind: 'stop' }, usage: { inputTokens: 10, outputTokens: 5 } }
+      }
+    }
+
+    // 1) Interrupted cold turn recovery via `ctx.sessionData.open` -> `prepare` -> `data.flush` -> `enter` -> `announce`
+    let interruptedSid = ''
+    {
+      const ctx1 = new Context()
+      await ctx1.plugin(LlmRuntime)
+      await ctx1.plugin(SessionStore)
+      await ctx1.plugin(PersistedSessionDataService)
+      await ctx1.plugin(Projections)
+      await ctx1.plugin(JsonlPersistence, { root: jsonlDir, compression: 'none' })
+      ctx1.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra1') })
+      ctx1.plugin(AgentProfilePlugin, { dshHomeDir: dshHome })
+      ctx1.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(60)
+      try {
+        ctx1.llm.registerAdapter(['mock'], new SimpleAdapter())
+        ctx1.apsisAgentProfile.createProfile({
+          agentId: 'alpha',
+          displayName: 'Alpha',
+          bio: 'A',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+        ctx1.apsisAgentProfile.createProfile({
+          agentId: 'beta',
+          displayName: 'Beta',
+          bio: 'B',
+          primaryModel: { provider: 'mock', model: 'm1' },
+        })
+        const created = await ctx1.apsisGroupChat.createGroupSession({
+          title: 'Interrupted Turn Room',
+          memberAgentIds: ['alpha', 'beta'],
+          routingMode: 'mention_only',
+        })
+        interruptedSid = created.sessionId
+        const sess = ctx1.sessions.get(interruptedSid as SessionId)!
+        // Simulate crash mid-turn: turn/start 1 + user/message WITHOUT turn/end 1
+        sess.append('turn/start', { turn: 1 })
+        sess.append(
+          'user/message',
+          createUserMessage({ content: [{ type: 'text', text: '@alpha crashed turn' }], source: { kind: 'user' } }),
+          { surfaceOp: 'append' },
+        )
+        await (ctx1.sessions as unknown as { flush(s: Session): Promise<boolean> }).flush(sess)
+      } finally {
+        await ctx1.fiber.dispose()
+      }
+    }
+
+    // Reopen on fresh host: openGroupSession repairs Turn 1 as `interrupted` before announce, then Turn 2 runs cleanly!
+    {
+      const ctx2 = new Context()
+      await ctx2.plugin(LlmRuntime)
+      await ctx2.plugin(SessionStore)
+      await ctx2.plugin(PersistedSessionDataService)
+      await ctx2.plugin(Projections)
+      await ctx2.plugin(JsonlPersistence, { root: jsonlDir, compression: 'none' })
+      ctx2.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra2') })
+      ctx2.plugin(AgentProfilePlugin, { dshHomeDir: dshHome })
+      ctx2.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(60)
+      try {
+        ctx2.llm.registerAdapter(['mock'], new SimpleAdapter())
+        const opened = await ctx2.apsisGroupChat.openGroupSession(interruptedSid)
+        expect(opened.state).toBe('loaded')
+        const liveSess = ctx2.sessions.get(interruptedSid as SessionId)!
+        const repairedEnds = liveSess
+          .snapshotEvents()
+          .filter(e => e.type === 'turn/end')
+          .map(e => [(e.data as { turn?: number }).turn, (e.data as { reason?: { kind?: string } }).reason?.kind])
+        expect(repairedEnds).toEqual([[1, 'interrupted']])
+
+        const turn2 = await ctx2.apsisGroupChat.sendGroupMessage(interruptedSid, '@alpha after repair')
+        expect(turn2.turn).toBe(2)
+        expect(turn2.spokenAgentIds).toEqual(['alpha'])
+      } finally {
+        await ctx2.fiber.dispose()
+      }
+    }
+
+    // 2) TOCTOU write-open validation failure immediately closes `SessionData` write lock & returns 404
+    // 3) Reloaded/expired `SessionDataService` (`SESSION_DATA_SERVICE_UNAVAILABLE`) maps to 503 on create & open
+    {
+      const ctx3 = new Context()
+      await ctx3.plugin(LlmRuntime)
+      await ctx3.plugin(SessionStore)
+      await ctx3.plugin(PersistedSessionDataService)
+      const toctouSid = 'toctou-non-group-sid' as SessionId
+      const now = Date.now()
+      const validGroupEvents = createTestSession(toctouSid, undefined, { agentPreset: 'apsis-chat' })
+      appendPluginRecord(validGroupEvents, 'plugin:apsis-group-chat/session', {
+        groupId: 'grp_toctou',
+        title: 'TOCTOU Room',
+        memberAgentIds: ['alpha', 'beta'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
+        memoryMode: 'readonly',
+      })
+      const groupSnapshot = validGroupEvents.snapshotEvents()
+      const ordinarySess = createTestSession(toctouSid, undefined, { agentPreset: 'apsis-chat' })
+      ordinarySess.append(
+        'user/message',
+        createUserMessage({ content: [{ type: 'text', text: 'became ordinary' }], source: { kind: 'user' } }),
+        { surfaceOp: 'append' },
+      )
+      const ordinarySnapshot = ordinarySess.snapshotEvents()
+
+      let writeCloseCount = 0
+      let failUnavailable = false
+      ctx3.provide('sessionPersistence' as never, {
+        async list() {
+          return [{ header: makeMockSessionHeader(toctouSid, { createdAt: now }), revision: 'r1' }]
+        },
+        async create() {
+          throw Object.assign(new Error('expired'), { code: 'SESSION_DATA_SERVICE_UNAVAILABLE' })
+        },
+        async open(id: SessionId, access: 'read' | 'write') {
+          if (failUnavailable) {
+            throw Object.assign(new Error('expired'), { code: 'SESSION_DATA_SERVICE_UNAVAILABLE' })
+          }
+          // Read preflight sees group events, write open observes TOCTOU swap to ordinary non-group!
+          return {
+            id,
+            header: makeMockSessionHeader(id, { createdAt: now }),
+            inheritedEventCount: ZERO_OFFSET,
+            async read() {
+              return { events: access === 'read' ? groupSnapshot : ordinarySnapshot }
+            },
+            async append() {},
+            async flush() {},
+            async close() {
+              if (access === 'write') writeCloseCount += 1
+            },
+          }
+        },
+      })
+      ctx3.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra3') })
+      ctx3.plugin(AgentProfilePlugin, { dshHomeDir: dshHome })
+      ctx3.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only' })
+      await sleep(60)
+      try {
+        await expect(ctx3.apsisGroupChat.openGroupSession(toctouSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_NOT_FOUND',
+          statusCode: 404,
+        })
+        expect(writeCloseCount).toBe(1)
+        expect(ctx3.sessions.get(toctouSid)).toBeUndefined()
+
+        // SESSION_DATA_SERVICE_UNAVAILABLE -> structured 503 APSIS_GROUP_PERSISTENCE_UNAVAILABLE on create & open
+        await expect(
+          ctx3.apsisGroupChat.createGroupSession({ memberAgentIds: ['alpha', 'beta'] }),
+        ).rejects.toMatchObject({
+          code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          statusCode: 503,
+        })
+        failUnavailable = true
+        await expect(ctx3.apsisGroupChat.openGroupSession(toctouSid)).rejects.toMatchObject({
+          code: 'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+          statusCode: 503,
+        })
+      } finally {
+        await ctx3.fiber.dispose()
+      }
     }
   })
 })

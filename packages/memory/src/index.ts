@@ -12,21 +12,19 @@ import {
   type ApsisLastError,
   type ModelRouteConfig,
 } from '@apsis-ai/core-infra'
-import { symbols as cordisSymbols, type Context, type Volatile } from '@deepseek-ai/cordis'
+import { Context, symbols as cordisSymbols, type Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-compaction'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import {
-  appendPluginRecord,
-  foldSurface,
-  pluginRecordOf,
-  type Session,
-  type SessionEvent,
-  type SessionId,
-  type SessionMessageProjection,
+import type {
+  Session,
+  SessionEvent,
+  SessionId,
+  SessionMessageProjection,
 } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, foldSurface, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -890,13 +888,16 @@ interface HostSessionLifecycleRegistry {
 }
 
 // Store captured AgentHandle.dispose() / SessionStore.enter() teardown closures & in-flight
-// create/resume tracking on a well-known Symbol on `ctx.root` so handles survive ESM/HMR module
-// reloads and plugin disable/re-enable cycles (swept against live registries on `apply()`).
+// create/resume tracking on a well-known Symbol on the root context (`ctx[Context.root]`, Cordis 4.2.1
+// removed the `ctx.root` instance property) so handles survive ESM/HMR module reloads and plugin
+// disable/re-enable cycles (swept against live registries on `apply()`).
 const HOST_SESSION_LIFECYCLE_REGISTRY_SYM = Symbol.for('apsis.memory.liveSessionRegistry.v1')
 
 function getHostSessionLifecycleRegistry(ctx: Context): HostSessionLifecycleRegistry {
-  const hostCarrier = ((ctx as unknown as { readonly root?: Record<symbol, unknown> }).root ??
-    (ctx as unknown as Record<symbol, unknown>)) as Record<symbol, unknown>
+  const rootCtx = (ctx as unknown as Record<symbol, unknown>)[Context.root] as
+    | Record<symbol, unknown>
+    | undefined
+  const hostCarrier = (rootCtx ?? (ctx as unknown as Record<symbol, unknown>)) as Record<symbol, unknown>
   let entry = hostCarrier[HOST_SESSION_LIFECYCLE_REGISTRY_SYM] as
     | HostSessionLifecycleRegistry
     | undefined
@@ -2019,10 +2020,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       const raw = (svc[cordisSymbols.original] ?? svc) as {
         create?: (...args: unknown[]) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
         resume?: (...args: unknown[]) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
+        createFromData?: (
+          ...args: unknown[]
+        ) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
         register?: (agent: { id?: unknown }) => () => Promise<void> | void
       }
       const origCreate = raw.create
       const origResume = raw.resume
+      const origCreateFromData = raw.createFromData
       const origRegister = raw.register
 
       if (typeof origCreate === 'function') {
@@ -2060,6 +2065,26 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         }
       }
+      // DSH 0.3.0: `session/fork`, sidechat & other data-first paths call `createFromData(data, opts)`
+      // directly without passing through `create()`; the session id lives on `data.header.id`.
+      if (typeof origCreateFromData === 'function') {
+        raw.createFromData = async function (this: unknown, ...args: unknown[]) {
+          const header = (args[0] as { readonly header?: { readonly id?: unknown } } | undefined)?.header
+          const rawId = header?.id
+          const trackedKey =
+            typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
+          if (trackedKey) inFlightSessionCreates.add(trackedKey)
+          try {
+            const handle = await Reflect.apply(origCreateFromData, this, args)
+            if (handle?.agent?.id && typeof handle.dispose === 'function') {
+              registeredSessionDisposers.set(String(handle.agent.id), () => handle.dispose!())
+            }
+            return handle
+          } finally {
+            if (trackedKey) inFlightSessionCreates.delete(trackedKey)
+          }
+        }
+      }
       if (typeof origRegister === 'function') {
         raw.register = function (this: unknown, agent: { id?: unknown }) {
           const disposer = Reflect.apply(origRegister, this, [agent]) as () => Promise<void> | void
@@ -2073,6 +2098,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       return () => {
         if (origCreate) raw.create = origCreate
         if (origResume) raw.resume = origResume
+        if (origCreateFromData) raw.createFromData = origCreateFromData
         if (origRegister) raw.register = origRegister
       }
     })
@@ -3312,7 +3338,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sessionQuerySvc = (
       ctx as unknown as {
         get(k: 'sessionQuery'): {
-          inspectSession?<T>(id: SessionId, read: (session: Session) => T): Promise<T>
           observeSession?(
             id: SessionId,
           ): Promise<{
@@ -3324,9 +3349,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     ).get('sessionQuery')
 
-    const hasInspect = typeof sessionQuerySvc?.inspectSession === 'function'
+    // `sessionQuery.inspectSession()` was removed upstream (0.2.2-rc.5); `observeSession` is the only cold reader.
     const hasObserve = typeof sessionQuerySvc?.observeSession === 'function'
-    if (!hasInspect && !hasObserve) {
+    if (!hasObserve) {
       return { observed: undefined, confirmedNotFound: false, queryAvailable: false }
     }
 
@@ -3340,25 +3365,6 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     for (const candidateId of candidateIds) {
       try {
-        if (hasInspect) {
-          const observed = await sessionQuerySvc!.inspectSession!(
-            candidateId as SessionId,
-            coldSession => ({
-              matchedId: candidateId,
-              header: coldSession.header,
-              events: readSessionEventsStrict(coldSession),
-              ...(opts?.includeSurface
-                ? {
-                    surfaceNodes: Array.isArray(coldSession.surface?.nodes)
-                      ? [...coldSession.surface.nodes]
-                      : undefined,
-                  }
-                : {}),
-              inheritedEventCount: Number(coldSession.inheritedEventCount ?? 0),
-            }),
-          )
-          return { observed, confirmedNotFound: false, queryAvailable: true }
-        }
         const obs = await sessionQuerySvc!.observeSession!(candidateId as SessionId)
         try {
           const obsEvents = [...obs.events]
@@ -4203,83 +4209,131 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   /**
-   * Resolve the effective committed memory snapshot using the exact same system-prompt selection
-   * semantics as DSH `agent-loop/runtime-context.ts`: walk effective surface order and pick the
-   * last non-empty `system/message` (falling back to the head system node if all were cleared).
+   * Resolve the effective committed memory snapshot across BOTH DSH 0.3.0 incremental section-delta
+   * `system/message` events (`message.source.sections` + `source.reset`) AND legacy whole-prompt
+   * `system/message` events (without `source.sections`).
+   * - Walks effective surface order (when `surfaceNodes` is provided) or log order.
+   * - For 0.3.0 structured messages, accumulates active sections (honoring `source.reset` and
+   *   `state: 'retired'`, ignoring notice blocks), then extracts `<apsis-memory-snapshot>` from
+   *   the active `apsis:memory-core` section (or any active section containing the block).
+   * - For legacy whole-prompt messages, selects the last non-empty `system/message` (falling back
+   *   to the head system node if all were empty), never resurrecting an overridden snapshot.
    * Returns `undefined` only when no `system/message` exists on the surface yet, `''` when the
-   * effective system prompt has no `<apsis-memory-snapshot>` block (never resurrecting an older one).
+   * effective system prompt has no `<apsis-memory-snapshot>` block.
    */
   const extractLatestCommittedMemorySnapshotFromEvents = (
     events: readonly SessionEvent[],
     surfaceNodes?: readonly number[],
   ): string | undefined => {
     if (events.length === 0) return undefined
-    const systemNodes: { readonly event: SessionEvent; readonly text: string }[] = []
+    const systemEvents: SessionEvent[] = []
     if (surfaceNodes !== undefined) {
       for (const seq of surfaceNodes) {
         const idx = Number(seq)
         const candidate =
           events[idx]?.seq === seq ? events[idx] : events.find(ev => ev.seq === seq)
         if (candidate?.type !== 'system/message') continue
-        systemNodes.push({ event: candidate, text: extractSystemEventText(candidate) })
+        systemEvents.push(candidate)
       }
     } else {
       for (const ev of events) {
         if (ev?.type !== 'system/message') continue
-        systemNodes.push({ event: ev, text: extractSystemEventText(ev) })
+        systemEvents.push(ev)
       }
     }
-    if (systemNodes.length === 0) return undefined
-    let effective = systemNodes[0]!
-    for (let i = systemNodes.length - 1; i >= 0; i -= 1) {
-      if (systemNodes[i]!.text !== '') {
-        effective = systemNodes[i]!
-        break
+    if (systemEvents.length === 0) return undefined
+
+    type SectionStateEntry = {
+      readonly name?: unknown
+      readonly state?: unknown
+      readonly contentIndex?: unknown
+    }
+    const activeSections = new Map<string, string>()
+    let mode: 'none' | 'structured' | 'legacy' = 'none'
+    let legacyEffectiveText = ''
+
+    for (const ev of systemEvents) {
+      const msg = (
+        ev.data as
+          | {
+              readonly message?: {
+                readonly content?: readonly ContentBlock[]
+                readonly source?: {
+                  readonly reset?: unknown
+                  readonly sections?: readonly SectionStateEntry[]
+                }
+              }
+            }
+          | undefined
+      )?.message
+      const source = msg?.source
+      if (Array.isArray(source?.sections)) {
+        if (source.reset === true) {
+          activeSections.clear()
+          legacyEffectiveText = ''
+        }
+        mode = 'structured'
+        const blocks = Array.isArray(msg?.content) ? msg.content : []
+        for (const sec of source.sections) {
+          if (!sec || typeof sec.name !== 'string') continue
+          if (sec.state === 'retired') {
+            activeSections.delete(sec.name)
+          } else if (typeof sec.contentIndex === 'number') {
+            const blk = blocks[sec.contentIndex]
+            const txt = blk && blk.type === 'text' && typeof blk.text === 'string' ? blk.text : ''
+            activeSections.set(sec.name, txt)
+          }
+        }
+      } else {
+        const txt = extractSystemEventText(ev)
+        if (mode === 'none') {
+          mode = 'legacy'
+          legacyEffectiveText = txt
+        } else if (mode === 'legacy') {
+          if (txt !== '') legacyEffectiveText = txt
+        } else {
+          // Structured sections superseded by a legacy whole-prompt message.
+          if (txt !== '') {
+            activeSections.clear()
+            mode = 'legacy'
+            legacyEffectiveText = txt
+          }
+        }
       }
     }
-    const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(effective.text)
+
+    if (mode === 'structured') {
+      const ownSection = activeSections.get('apsis:memory-core')
+      if (ownSection !== undefined) {
+        const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(ownSection)
+        return match ? match[0] : ''
+      }
+      for (const secText of activeSections.values()) {
+        const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(secText)
+        if (match) return match[0]
+      }
+      return ''
+    }
+
+    const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(legacyEffectiveText)
     return match ? match[0] : ''
   }
 
   /**
    * Extract the exact committed `<apsis-memory-snapshot>...</apsis-memory-snapshot>` block from
-   * a session's head `system/message` (returning `''` if a committed `system/message` exists
-   * without any memory snapshot, or `undefined` if no `system/message` has been committed yet).
+   * a session's effective `system/message` surface (supporting 0.3.0 incremental section deltas
+   * as well as legacy whole-prompt system messages; returning `''` if a committed `system/message`
+   * exists without any memory snapshot, or `undefined` if no `system/message` has been committed yet).
    * Guarantees byte-identical Prefix KV Cache preservation for seeded forks & `/btw` branches!
    */
   const extractCommittedMemorySnapshotFromSession = (session: Session): string | undefined => {
     const events = readSessionEventsSafe(session)
     if (events.length === 0) return undefined
-    const surfaceNodes = session.surface?.nodes ?? []
-    let headSysEvent: SessionEvent | undefined
-    if (surfaceNodes.length > 0) {
-      const headSeq = surfaceNodes[0]!
-      const idx = Number(headSeq)
-      const candidate =
-        events[idx]?.seq === headSeq ? events[idx] : events.find(ev => ev.seq === headSeq)
-      if (candidate?.type === 'system/message') {
-        headSysEvent = candidate
-      }
-    }
-    if (!headSysEvent) {
-      headSysEvent = events.find(ev => ev.type === 'system/message')
-    }
-    if (!headSysEvent || headSysEvent.type !== 'system/message') return undefined
-    const blocks = (
-      headSysEvent.data as
-        | { readonly message?: { readonly content?: readonly ContentBlock[] } }
-        | undefined
-    )?.message?.content
-    if (!Array.isArray(blocks)) return ''
-    const sysText = blocks
-      .filter(
-        (b): b is Extract<ContentBlock, { type: 'text' }> =>
-          b.type === 'text' && typeof b.text === 'string',
-      )
-      .map(b => b.text)
-      .join('\n')
-    const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(sysText)
-    return match ? match[0] : ''
+    const surfaceNodes = session.surface?.nodes
+    return extractLatestCommittedMemorySnapshotFromEvents(
+      events,
+      Array.isArray(surfaceNodes) && surfaceNodes.length > 0 ? surfaceNodes : undefined,
+    )
   }
 
   const lockSessionReadonlyOnFork = (

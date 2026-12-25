@@ -5,12 +5,12 @@ import { createDeveloperMessage, createUserMessage, type ContentBlock, type Mess
 import {
   SessionSeq,
   isReplacementSurfaceEvent,
-  pluginRecordOf,
   type Session,
   type SessionEvent,
   type SessionHeader,
   type SessionId,
 } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type { CasFileStore } from './cas-fs.js'
 import {
   parseGrowthProposalRecords,

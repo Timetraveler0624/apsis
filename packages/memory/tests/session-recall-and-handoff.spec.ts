@@ -11,10 +11,10 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import {
   SESSION_FORMAT_VERSION,
-  Session,
   SessionId,
   SessionLogOffset,
 } from '@deepseek-ai/dsh-session'
+import { createTestSession, restoreTestSession } from './_dsh-session-helper.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import MemoryPlugin, {
   appendAtomicItems,
@@ -238,7 +238,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
 
       // 1. Real DSH `Session` with `agentPreset: 'work'` bound to `agentId: 'clair'` in `incognito` mode while blank!
       const sid = SessionId('session-incog-clair')
-      const blankSession = Session.create(sid, undefined, {
+      const blankSession = createTestSession(sid, undefined, {
         version: SESSION_FORMAT_VERSION,
         id: sid,
         createdAt: Date.now(),
@@ -261,11 +261,12 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       )
       expect(mem.getSessionMode(blankSession)).toBe('incognito')
 
-      const restoredSession = Session.fromRestore(
+      const restoredSession = restoreTestSession(
         sid,
         [...savedEvents],
         blankSession.header,
         SessionLogOffset(0),
+        undefined,
         'shared-frozen',
       )
 
@@ -295,7 +296,7 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
 
       // 2. Readonly session allows reads, strictly blocks writes, and locks permanently once `turn/start` enters!
       const roId = SessionId('session-readonly-01')
-      const roSession = Session.create(roId)
+      const roSession = createTestSession(roId)
       mem.setSessionMode(roSession, 'readonly')
       await expect(
         mem.addQuickNote('只读窗口也绝不允许写笔记', 'liora', String(roId)),

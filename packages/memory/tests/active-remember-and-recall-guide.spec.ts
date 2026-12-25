@@ -9,7 +9,7 @@ import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset, type SessionId } from '@deepseek-ai/dsh-session'
 import ApsisMemory, {
   appendAtomicItems,
   extractAtomicItems,
@@ -28,13 +28,13 @@ const baseReq = createRequire(
 const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
 
 const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
-const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
+import { PersistedSessionDataService, SessionStore } from './_dsh-session-helper.js'
 const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
 const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
 const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
 const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
-const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
-const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const NativeToolRegistryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-registry-native'))
+const NativeToolRegistry = NativeToolRegistryMod.default ?? NativeToolRegistryMod
 const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
 const JsonlPersistenceMod = await imp(
   baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
@@ -68,15 +68,16 @@ async function bootRealHost(label: string, memoryConfig: Record<string, unknown>
   const llmRequests: any[] = []
 
   await ctx.plugin(LlmMod.default)
-  await ctx.plugin(SessionModule.default)
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(Projections)
   await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
   await ctx.plugin(SqliteQuery, { path: join(root, 'session-query.sqlite') })
   await ctx.plugin(SystemPrompt, {})
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
+  await ctx.plugin(AgentLoop, {})
 
   class MockAdapter extends LlmAdapter {
     override resolveModel(provider: string, model: string) {
@@ -301,7 +302,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       const { agent: forkChild } = await ctx.agents.create({
         sessionId: brandString<SessionId>('fork-child-01'),
         seed: events,
-        inheritedEventCount: SessionModule.SessionLogOffset(events.length),
+        inheritedEventCount: SessionLogOffset(events.length),
         meta: { isSeeded: true },
         agentOptions: { provider: 'mock', model: 'm' },
       } as any)
@@ -315,7 +316,7 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       const { agent: subAgent } = await ctx.agents.create({
         sessionId: brandString<SessionId>('subagent-01'),
         seed: events,
-        inheritedEventCount: SessionModule.SessionLogOffset(events.length),
+        inheritedEventCount: SessionLogOffset(events.length),
         meta: { isSeeded: true, origin: 'subagent', parentSession: mainAgent.session.id },
         agentOptions: { provider: 'mock', model: 'm' },
       } as any)

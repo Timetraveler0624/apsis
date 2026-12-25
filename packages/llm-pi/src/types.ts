@@ -78,6 +78,7 @@ export interface RefreshCatalogOptions {
 
 /** Host service provided on `ctx.apsisLlmPi` for diagnostics and on-demand catalog hot-refresh. */
 export interface ApsisLlmPiService {
+  mediaCapabilities(provider: string, model: string): import('@apsis-ai/core-infra/media').MediaCapabilities
   getSnapshot(): ApsisLlmPiSnapshot
   getCatalogStatus(): CatalogCacheSnapshot
   getGoogleAiUltraStatus(): GoogleAiUltraStatus

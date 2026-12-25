@@ -1,4 +1,6 @@
 import { GroupChatError, type GroupSendAttachmentInput } from './types.js'
+import type { FileBlock } from '@deepseek-ai/dsh-llm'
+import { mediaCandidate } from '@apsis-ai/core-infra/media'
 
 export const MAX_ATTACHMENTS_PER_MESSAGE = 4
 export const MAX_IMAGE_ATTACHMENT_BYTES = 4 * 1024 * 1024
@@ -29,6 +31,7 @@ export interface ValidatedGroupFileAttachment {
 }
 
 export type ValidatedGroupAttachment =
+  | { readonly kind: 'media'; readonly ref: FileBlock['attachment'] }
   | ValidatedGroupImageAttachment
   | ValidatedGroupFileAttachment
 
@@ -150,6 +153,7 @@ export function decodeStrictBase64Attachment(
  */
 export function validateGroupSendAttachments(
   rawAttachments: readonly GroupSendAttachmentInput[] | undefined,
+  resolveMedia?: (receipt: string) => FileBlock['attachment'] | undefined,
 ): ValidatedGroupAttachment[] {
   if (rawAttachments === undefined || rawAttachments.length === 0) {
     return []
@@ -180,6 +184,12 @@ export function validateGroupSendAttachments(
       )
     }
 
+    if (item.kind === 'media') {
+      const ref = typeof item.receiptId === 'string' && resolveMedia?.(item.receiptId)
+      if (!ref) throw new GroupChatError('Invalid or expired media receipt.', 'APSIS_GROUP_BAD_REQUEST', 400)
+      out.push({ kind: 'media', ref })
+      continue
+    }
     if (item.kind === 'image') {
       const declaredMime =
         typeof item.mimeType === 'string' ? item.mimeType.trim().toLowerCase() : ''
@@ -223,6 +233,9 @@ export function validateGroupSendAttachments(
     }
 
     if (item.kind === 'file') {
+      if (mediaCandidate(sanitizeAttachmentFilename(item.name, ''), item.mimeType)) {
+        throw new GroupChatError('Media requires a streamed upload.', 'APSIS_GROUP_BAD_REQUEST', 400)
+      }
       const bytes = decodeStrictBase64Attachment(
         item.dataBase64,
         MAX_FILE_ATTACHMENT_BYTES,

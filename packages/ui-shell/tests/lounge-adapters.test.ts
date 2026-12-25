@@ -23,6 +23,8 @@ import {
   type ApsisShellLocaleKey,
 } from '../src/client/i18n.js'
 import { formatLoungeError } from '../src/client/lounge/components/LoungeShared.js'
+import { checkMedia, hintKey } from '../src/client/chat/MediaHint.js'
+import { MEDIA_LIMIT, MEDIA_INLINE_LIMIT, GROUP_MEDIA_UPLOAD_PATH } from '@apsis-ai/core-infra/media'
 import {
   createLiveLoungeAdapter,
   detectAllowedImageMagicMime,
@@ -117,6 +119,32 @@ function createTestObservable<T>(initial: T): HostObservable<T> & {
     listenerCount: () => listeners.size,
   }
 }
+
+describe('media preflight and raw upload', () => {
+  it('rejects mismatched media and oversize files, but keeps a valid file as a Blob until send', async () => {
+    const file = new File(['RIFF1234WAVEdata'], 'note.wav', { type: 'application/octet-stream' })
+    const wholeFile = vi.spyOn(file, 'arrayBuffer')
+    expect(await checkMedia({ name: 'clip.mp4', size: MEDIA_LIMIT + 1 } as File)).toBe('media.tooLarge')
+    const batch = await prepareLoungeAttachments([file, new File(['html'], 'fake.mp4'), new File(['ID3'], 'bad.avi')])
+    expect(batch.errors.map(e => e.code)).toEqual(['unsupported_media', 'unsupported_media'])
+    expect(batch.accepted[0]?.mediaFile).toBe(file)
+    expect(batch.accepted[0]?.dataBase64).toBeUndefined()
+    expect(wholeFile).not.toHaveBeenCalled()
+    expect(hintKey([{ name: 'video.mov', sizeBytes: MEDIA_INLINE_LIMIT + 1 }],
+      [{ audio: true, video: true, supportsLargeFileApi: false }], false)).toBe('media.large')
+    const store = createTestObservable({ revision: 1, groups: [makeGroupView()] })
+    const sendMessage = vi.fn(async () => ({ accepted: true }))
+    const client = { store, sendMessage, subscribeRoomStream: () => () => {} }
+    const adapter = createLiveLoungeAdapter({ get: key => key === 'apsisGroupChatClient' ? client : undefined })
+    const upload = vi.fn(async () => Response.json({ value: { receiptId: 'r1' } }))
+    vi.stubGlobal('fetch', upload)
+    try {
+      await adapter.sendMessage({ sessionId: 'grp_live_1', attachments: batch.accepted })
+      expect(upload).toHaveBeenCalledWith(expect.stringContaining(GROUP_MEDIA_UPLOAD_PATH), expect.objectContaining({ body: file }))
+      expect(sendMessage).toHaveBeenCalledWith({ sessionId: 'grp_live_1', attachments: [{ kind: 'media', receiptId: 'r1' }] })
+    } finally { adapter.dispose(); vi.unstubAllGlobals() }
+  })
+})
 
 function makeFakeFile(
   name: string,

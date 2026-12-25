@@ -528,7 +528,7 @@ export function registerBatch1ChatSlots(
     // 12. Zero-residue capture-phase width-handle seed bridge (prevents 704px -> DSH formula jump on first drag)
     installWidthHandleSeedBridge(),
     // 13. Site-accurate cross-window file-drop router wrapping native `conversation.input.attachments` (`R5-P1-01`)
-    registerScopedAttachmentsSlot(ctx),
+    registerScopedAttachmentsSlot(ctx, resolveT),
   ]
 
   let disposed = false

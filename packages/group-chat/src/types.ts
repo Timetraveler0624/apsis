@@ -155,7 +155,7 @@ export interface GroupSpeakerAttributionView {
 }
 
 /** Wire attachment upload payload accepted by `send_message`. */
-export interface GroupSendAttachmentInput {
+export type GroupSendAttachmentInput = { readonly kind: 'media'; readonly receiptId: string } | {
   readonly kind: 'image' | 'file'
   readonly name: string
   readonly mimeType: string

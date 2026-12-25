@@ -20,6 +20,7 @@ import {
   isKnownChatApi,
   knownCompatFieldsForApi,
   MODALITIES,
+  catalogInputs,
   THINKING_LEVELS,
   type PiAiModality,
   type PiCatalogRegistry,
@@ -44,6 +45,11 @@ export interface CatalogRefreshConfig {
   timeoutMs?: number
 }
 
+type StoredCatalogModel = Omit<Model<Api>, 'cost' | 'input'> & {
+  readonly cost?: ModelCost
+  readonly input: readonly PiAiModality[]
+}
+
 export interface PiCatalogCacheDocument {
   readonly schemaVersion: typeof CATALOG_CACHE_SCHEMA_VERSION
   readonly fetchedAt: string
@@ -53,9 +59,7 @@ export interface PiCatalogCacheDocument {
   readonly etag?: string
   readonly lastModified?: string
   readonly generatedAt?: string
-  readonly providers: Readonly<
-    Record<string, readonly (Omit<Model<Api>, 'cost'> & { readonly cost?: ModelCost })[]>
-  >
+  readonly providers: Readonly<Record<string, readonly StoredCatalogModel[]>>
 }
 
 export interface ParsedCatalogOverlay {
@@ -337,7 +341,7 @@ function validateOverlayModel(
     api,
     provider: providerId,
     baseUrl,
-    input,
+    ...catalogInputs(input),
     reasoning,
     cost: sanitizeCost(raw['cost']),
     contextWindow,
@@ -495,13 +499,16 @@ async function readBoundedText(response: Response, url: string): Promise<string>
 }
 
 function serializeCatalogModelForDisk(
-  m: Model<Api>,
-): Omit<Model<Api>, 'cost'> & { readonly cost?: ModelCost } {
-  if (m.cost && OMITTED_COST_SYMBOL in m.cost) {
-    const { cost: _omitted, ...rest } = m
-    return rest
+  m: Model<Api> & { mediaInput?: readonly PiAiModality[] },
+): StoredCatalogModel {
+  // The on-disk schema is the original catalog. Only the in-memory model splits
+  // media declarations out of pi-ai's text/image input field.
+  const { cost, input, mediaInput, ...rest } = m
+  return {
+    ...rest,
+    input: mediaInput?.length ? [...input, ...mediaInput] : input,
+    ...(cost && OMITTED_COST_SYMBOL in cost ? {} : { cost }),
   }
-  return m
 }
 
 function diffOverlayProviders(
@@ -908,7 +915,7 @@ export class PiCatalogCacheManager {
     const etag = sanitizeHttpHeaderValue(response.headers.get('etag'))
     const lastModified = sanitizeHttpHeaderValue(response.headers.get('last-modified'))
 
-    const serializedProviders: Record<string, Array<Omit<Model<Api>, 'cost'> & { readonly cost?: ModelCost }>> = {}
+    const serializedProviders: Record<string, StoredCatalogModel[]> = {}
     for (const [providerId, modelMap] of validated.overlay) {
       serializedProviders[providerId] = [...modelMap.values()].map(serializeCatalogModelForDisk)
     }

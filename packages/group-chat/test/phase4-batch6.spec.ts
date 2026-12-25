@@ -46,6 +46,7 @@ import type {
 import { PersistedSessionDataService, SessionStore } from './_dsh-session-helper.js'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
+import { GROUP_MEDIA_UPLOAD_PATH, MEDIA_PATH } from '@apsis-ai/core-infra/media'
 import AgentProfilePlugin from '@apsis-ai/agent-profile'
 import MemoryPlugin from '@apsis-ai/memory'
 import GroupChatPlugin, {
@@ -896,6 +897,111 @@ describe('Phase 4 Batch 6 · Cold open_group, get_messages pagination, and lifec
 })
 
 describe('Phase 4 Batch 6 · Attachments, Magic-Byte Validation & Fail-Closed Preview Route', () => {
+  it('streams media into a room, binds receipts and range reads to it and projects per speaker', async () => {
+    const dshHome = makeTempDir('group-media-')
+    const ctx = new Context()
+    const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const http = createServer((req, res) => {
+      const path = req.url!.split('?')[0]!
+      const handler = routes.get(path) ?? (path.startsWith(GROUP_CHAT_ATTACHMENTS_PATH + '/') && routes.get(GROUP_CHAT_ATTACHMENTS_PATH))
+      if (handler) handler(req, res)
+      else res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => http.listen(0, '127.0.0.1', resolve))
+    const origin = 'http://127.0.0.1:' + (http.address() as { port: number }).port
+    let owner = true
+    const captured = new Map<string, ProjectedSpeakerRequest>()
+    try {
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(LocalAttachmentStore, { dshHome })
+      ctx.provide('connection' as never, {
+        admit: () => owner ? { peer: { principal: { kind: 'owner' }, signal: new AbortController().signal } } : { rejection: 401 },
+      })
+      ctx.provide('webServer', {
+        register({ path, handler }: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+          routes.set(path, handler)
+          return () => routes.delete(path)
+        },
+      } as never)
+      ctx.provide('apsisLlmPi' as never, {
+        mediaCapabilities: (_provider: string, id: string) => ({ audio: id === 'vision', video: id === 'vision' }),
+      })
+      class Adapter extends LlmAdapter {
+        override async resolveModel(provider: string, id: string) {
+          return { provider, id, name: id, inputModalities: ['text'] as const }
+        }
+        override async *stream(): AsyncIterable<StreamChunk> {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'ok' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new Adapter()))
+      await ctx.plugin(CoreInfraPlugin, { storageDir: join(dshHome, 'infra') })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshHome })
+      const plugin = ctx.plugin(GroupChatPlugin, { defaultRoutingMode: 'mention_only', defaultMaxRelayHops: 2 })
+      await plugin
+      for (const agentId of ['vision', 'text']) ctx.apsisAgentProfile.createProfile({
+        agentId, displayName: agentId, bio: '', managedPersonaContent: agentId,
+        primaryModel: { provider: 'mock', model: agentId },
+      })
+      ctx.apsisGroupChat.onSpeakerRequest(info => { captured.set(info.speaker.agentId, info.request) })
+      const create = () => ctx.apsisGroupChat.createGroupSession({ memberAgentIds: ['vision', 'text'], routingMode: 'mention_only' })
+      const a = (await create()).sessionId
+      const b = (await create()).sessionId
+      const upload = (name: string, body: string) => fetch(origin + GROUP_MEDIA_UPLOAD_PATH + '?sessionId=' + a + '&name=' + name, {
+        method: 'POST', body, headers: { 'content-type': 'application/octet-stream' },
+      })
+      owner = false
+      expect((await upload('test.mp3', 'ID3music')).status).toBe(401)
+      owner = true
+      expect((await upload('test.mp3', 'bad')).status).toBe(415)
+      const receipts = []
+      for (const [name, data] of [['test.mp3', 'ID3music'], ['movie.mp4', '0000ftypisom-video']]) {
+        const response = await upload(name!, data!)
+        expect(response.status).toBe(200)
+        const result = await response.json() as { value: { receiptId: string } }
+        receipts.push({ kind: 'media', receiptId: result.value.receiptId })
+      }
+      const send = (sessionId: string) => fetch(origin + GROUP_CHAT_ACTIONS_PATH, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'send_message', sessionId, text: '@vision @text inspect', attachments: receipts }),
+      })
+      expect((await send(b)).status).toBe(400)
+      const sent = await send(a)
+      expect(sent.status, await sent.text()).toBe(200)
+      await waitUntil(() => captured.size === 2, 4000)
+      expect(captured.get('vision')!.messages.flatMap(m => m.content).filter(b => b.type === 'file')).toHaveLength(2)
+      expect(captured.get('text')!.messages.flatMap(m => m.content).some(b => b.type === 'file')).toBe(false)
+      expect(JSON.stringify(captured.get('text')!.messages)).toContain('audio/mpeg')
+      expect((await send(a)).status).toBe(400)
+      const page = await ctx.apsisGroupChat.getGroupMessages(a)
+      const attachments = page.messages.find(m => m.attachments)?.attachments!
+      expect(attachments.map(att => att.mimeType)).toEqual(['audio/mpeg', 'video/mp4'])
+      const url = origin + attachments[1]!.previewUrl
+      const range = await fetch(url, { headers: { range: 'bytes=4-7' } })
+      expect(range.status).toBe(206)
+      expect(range.headers.get('content-type')).toBe('video/mp4')
+      expect(range.headers.get('x-content-type-options')).toBe('nosniff')
+      expect(await range.text()).toBe('ftyp')
+      expect((await fetch(url, { headers: { range: 'bytes=8-3' } })).status).toBe(416)
+      expect((await fetch(url.replace(a, b))).status).toBe(404)
+      expect((await fetch(origin + MEDIA_PATH + '?sessionId=' + a + '&attachmentId=' + attachments[1]!.id)).status).toBe(404)
+      owner = false
+      expect((await fetch(url)).status).toBe(401)
+      await plugin.dispose()
+      expect((await fetch(url)).status).toBe(404)
+      expect((await upload('test.mp3', 'ID3music')).status).toBe(404)
+    } finally {
+      http.closeAllConnections()
+      http.close()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('validates image magic bytes and UTF-8 files strictly and rejects SVG, HTML, GIF, NUL bytes, oversizes, and >4 attachments', () => {
     expect(detectAllowedImageMagicBytes(Buffer.from(VALID_PNG_BASE64, 'base64'))).toBe('image/png')
     expect(detectAllowedImageMagicBytes(Buffer.from(VALID_JPG_BASE64, 'base64'))).toBe('image/jpeg')

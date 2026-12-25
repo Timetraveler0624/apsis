@@ -1,3 +1,5 @@
+import { GROUP_MEDIA_UPLOAD_PATH, mediaCandidate, mediaMime } from '@apsis-ai/core-infra/media'
+import { checkMedia } from '../chat/MediaHint.js'
 import {
   isLoungeRoomArchived,
   lookupBySessionId,
@@ -326,6 +328,19 @@ export async function prepareLoungeAttachments(
     }
 
     const declaredMime = typeof file.type === 'string' ? file.type.trim().toLowerCase() : ''
+    if (mediaCandidate(fileName, declaredMime)) {
+      const error = await checkMedia(file as File)
+      const mime = mediaMime(fileName)
+      if (error || !mime) {
+        errors.push({ fileName, code: error === 'media.tooLarge' ? 'media_too_large' : 'unsupported_media' })
+      } else {
+        accepted.push({
+          id: nextAttachmentDraftId(), name: fileName, kind: 'file', mimeType: mime,
+          sizeBytes: file.size!, mediaFile: file as File,
+        })
+      }
+      continue
+    }
     const treatAsImage = isImageCandidate(fileName, declaredMime)
 
     if (treatAsImage) {
@@ -859,6 +874,7 @@ export function createLiveLoungeAdapter(
   options: LiveLoungeAdapterOptions = {},
 ): LoungeAdapter {
   let disposed = false
+  const mediaLifetime = new AbortController()
   const cleanups: (() => void)[] = []
   const defaultLimit = options.defaultMessageLimit ?? DEFAULT_MESSAGE_PAGE_LIMIT
 
@@ -3448,17 +3464,31 @@ export function createLiveLoungeAdapter(
         messages: sortTimelineMessages([...prev.messages, optimisticMessage]),
       }))
 
-      const wireAttachments: readonly ApsisGroupAttachmentInputLike[] | undefined =
-        drafts.length > 0
-          ? drafts.map(att => ({
-              kind: att.kind,
-              name: att.name,
-              mimeType: att.mimeType,
-              dataBase64: att.dataBase64,
-            }))
-          : undefined
-
       try {
+        const wireAttachments: ApsisGroupAttachmentInputLike[] | undefined = drafts.length ? [] : undefined
+        for (const att of drafts) {
+          if (!att.mediaFile) {
+            wireAttachments!.push({ kind: att.kind, name: att.name, mimeType: att.mimeType, dataBase64: att.dataBase64! })
+            continue
+          }
+          const query = new URLSearchParams({ sessionId: input.sessionId, name: att.name })
+          const response = await fetch(GROUP_MEDIA_UPLOAD_PATH + '?' + query, {
+            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/octet-stream' },
+            body: att.mediaFile, signal: mediaLifetime.signal, redirect: 'error',
+          })
+          const receipt = await response.json().catch(() => null) as {
+            value?: { receiptId?: string }
+            error?: { message?: string }
+          } | null
+          if (!response.ok || !receipt?.value?.receiptId) {
+            const reason = receipt?.error?.message
+            throw new Error(reason || `Media upload failed (HTTP ${String(response.status)})`)
+          }
+          if (disposed || serviceGeneration !== startServiceGen || (roomDeleteGenByRoom.get(norm) ?? 0) !== startDeleteGen) {
+            throw new Error('Room changed during media upload')
+          }
+          wireAttachments!.push({ kind: 'media', receiptId: receipt.value.receiptId })
+        }
         if (typeof client.sendMessage === 'function') {
           await client.sendMessage({
             sessionId: input.sessionId,
@@ -3867,6 +3897,7 @@ export function createLiveLoungeAdapter(
     dispose() {
       if (disposed) return
       disposed = true
+      mediaLifetime.abort()
       for (const cleanup of [...cleanups].reverse()) {
         try {
           cleanup()

@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
+import { mediaLabel, mediaMime } from '@apsis-ai/core-infra/media'
 import { createUserMessage, type ContentBlock, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { TaskHandoffRecord } from './types.js'
 
@@ -23,6 +24,8 @@ function extractTextFromBlocks(blocks: readonly ContentBlock[] | undefined): str
     if (b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string') {
       const t = b.text.trim()
       if (t) parts.push(t)
+    } else if (b?.type === 'file' && mediaMime(b.attachment.name)) {
+      parts.push(mediaLabel(b.attachment))
     }
   }
   return parts.join('\n').trim()

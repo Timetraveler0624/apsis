@@ -1,3 +1,4 @@
+import { MediaHint } from '../../chat/MediaHint.js'
 import {
   useCallback,
   useContext,
@@ -1492,6 +1493,7 @@ export function LoungeComposer({
                 </div>
               )}
 
+              {attachments.length > 0 && <MediaHint files={attachments} members={room.members} t={t} />}
               <textarea
                 ref={textareaRef}
                 rows={1}

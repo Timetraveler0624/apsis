@@ -28,6 +28,7 @@ import type {
   ApsisEditedPromptEntryLike,
 } from './apsis-stores.js'
 import styles from './ApsisEditPromptAction.module.css'
+import { SingleMedia } from './MediaAttachment.js'
 
 const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -1021,6 +1022,8 @@ export function createApsisEditPromptSlot(
     return (
       <>
         <span ref={anchorRef} className={styles.anchor} aria-hidden="true" />
+        {sessionId && userNode?.data?.content && portalBlockHost &&
+          <SingleMedia sessionId={sessionId} content={userNode.data.content} host={portalBlockHost} t={t} />}
         {contentView && portalBlockHost && typeof document !== 'undefined'
           ? createPortal(contentView, portalBlockHost)
           : contentView}

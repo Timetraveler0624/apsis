@@ -321,6 +321,14 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
       APSIS_TASK_COMPACTION_INSTRUCTION,
     )
 
+    const attachment = { name: 'clip.mov', bytes: 1024, attachmentId: ('sha256:' + 'a'.repeat(64)) as never }
+    const clip = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'file', attachment }] })
+    await invokeSummarize({ messages: [clip] }, chatAgent)
+    expect(captured[2]!.messages[0]!.content).toEqual([
+      { type: 'text', text: '[File "clip.mov" (1024 bytes, video/quicktime, sha256:aaaaaaaa)]' },
+    ])
+    expect(clip.content[0]!.type).toBe('file')
+
     // 3. MAX_TOKENS throws fail-closed with code === 'MAX_TOKENS'
     nextStreamMode = 'max-tokens'
     await expect(invokeSummarize({ messages: prefixMessages }, taskAgent)).rejects.toMatchObject({

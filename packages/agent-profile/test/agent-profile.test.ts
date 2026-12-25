@@ -26,6 +26,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import ApsisChatSkills from '../src/chat-skills.js'
 import { mountSystemPromptDeps } from './_dsh-test-setup.js'
 import ApsisAgentProfile, {
+  buildDeterministicChatSummary,
   AgentProfileStore,
   AgentSessionLockedError,
   parseSimpleSkillMarkdown,
@@ -275,6 +276,15 @@ describe('Step 3A · AgentProfileStore, Path Guards & External .md Offline Cache
 })
 
 describe('Step 3A · SystemPrompt Rendering, Subagent Isolation, KV-Cache Freeze, Chat Skills & Task Handoff', () => {
+  it('preserves only compact metadata for a media-only handoff turn', () => {
+    const attachment = { name: 'brief.wav', bytes: 1024, attachmentId: ('sha256:' + 'b'.repeat(64)) as never }
+    const summary = buildDeterministicChatSummary([
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'file', attachment }] }),
+    ])
+    expect(summary).toContain('[File "brief.wav" (1024 bytes, audio/wav, sha256:bbbbbbbb)]')
+    expect(summary).not.toContain(attachment.attachmentId)
+  })
+
   it('renders apsis:agent-persona literally ({{...}} safe), skips subagents & group sessions, suppresses boilerplate prefix, and freezes persona once Turn 1 starts', async () => {
     const root = makeTempDir('apsis-prompt-test-')
     const dshHome = join(root, 'dsh')

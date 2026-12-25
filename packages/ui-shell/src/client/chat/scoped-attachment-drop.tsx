@@ -5,10 +5,15 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   useSyncExternalStore,
   type ComponentType,
   type ReactNode,
 } from 'react'
+import { MEDIA_LIMIT, mediaCandidate, mediaMime } from '@apsis-ai/core-infra/media'
+import type { ShellTranslate } from '../i18n.js'
+import type { PrismModelDirectoriesServiceLike } from '../prism/register-prism-slots.js'
+import { checkMedia, MediaHint, type MediaError } from './MediaHint.js'
 
 export const CONVERSATION_INPUT_ATTACHMENTS_SLOT = 'conversation.input.attachments'
 export const APSIS_SCOPED_ATTACHMENTS_SLOT_ID = 'apsis-scoped-attachments'
@@ -45,6 +50,7 @@ export interface ScopedAttachmentsSlotRegistryLike {
 
 export interface ScopedAttachmentsContextLike {
   readonly slots: ScopedAttachmentsSlotRegistryLike
+  get?(name: string): unknown
 }
 
 export interface DropEventLike {
@@ -446,6 +452,7 @@ function registerMountedInstance(instance: MountedAttachmentInstance): () => voi
 
 interface ComposerAttachmentsSlotPropsLike extends Record<string, unknown> {
   readonly sessionId?: string
+  readonly attachments?: readonly { file: File }[]
   readonly canAcceptDrop?: boolean
   readonly onAddFiles?: (files: readonly File[], directories?: ReadonlySet<File>) => void
 }
@@ -455,7 +462,7 @@ interface NativeEntryStore {
   subscribe(listener: () => void): () => void
 }
 
-function createScopedAttachmentsComponent(nativeStore: NativeEntryStore) {
+function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, ctx: ScopedAttachmentsContextLike, resolveT?: () => ShellTranslate) {
   function ApsisScopedComposerAttachments(props: ComposerAttachmentsSlotPropsLike): ReactNode {
     const nativeEntry = useSyncExternalStore(
       nativeStore.subscribe,
@@ -470,6 +477,44 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore) {
     const anchorRef = useRef<HTMLSpanElement | null>(null)
     const propsRef = useRef(props)
     propsRef.current = props
+    const [error, setError] = useState<MediaError>()
+    const intake = useCallback((files: readonly File[], directories?: ReadonlySet<File>) => {
+      const current = propsRef.current
+      setError(undefined)
+      const media = files.filter(file => !directories?.has(file) && mediaCandidate(file.name, file.type))
+      if (files.some(file => file.size > MEDIA_LIMIT)) { setError('media.tooLarge'); return }
+      if (!media.length) return current.onAddFiles?.(files, directories)
+      void Promise.all(media.map(checkMedia)).then(errors => {
+        if (!anchorRef.current || propsRef.current.sessionId !== current.sessionId) return
+        const rejected = errors.find(Boolean)
+        if (rejected) { setError(rejected); return }
+        // Desktop resolves OS-backed File objects into path mentions. A Blob-backed File
+        // keeps the native streaming upload/receipt path without copying bytes into JS.
+        propsRef.current.onAddFiles?.(files.map(file => media.includes(file)
+          ? new File([file], file.name, { type: mediaMime(file.name), lastModified: file.lastModified })
+          : file), directories)
+      })
+    }, [])
+
+    useEffect(() => {
+      const card = anchorRef.current?.closest('[data-composer-card]')
+      if (!card) return
+      const picked = (event: Event) => {
+        const input = event.target
+        if (!(input instanceof HTMLInputElement) || input.type !== 'file' || !input.files) return
+        const files = Array.from(input.files)
+        if (!files.some(file => mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT)) {
+          setError(undefined)
+          return
+        }
+        event.stopPropagation()
+        input.value = ''
+        intake(files)
+      }
+      card.addEventListener('change', picked, true)
+      return () => card.removeEventListener('change', picked, true)
+    }, [intake])
+    useEffect(() => { setError(undefined) }, [props.sessionId])
 
     useEffect(() => {
       const instance: MountedAttachmentInstance = {
@@ -497,8 +542,7 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore) {
         if (typeof rawOnAddFiles !== 'function') return
         const drop = activeDropSnapshot
         if (!drop) {
-          // Non-drop intake (file picker `+` button or clipboard paste): ALWAYS forward unchanged.
-          rawOnAddFiles(files, directories)
+          intake(files, directories)
           return
         }
         if (!propsRef.current.canAcceptDrop) return
@@ -507,9 +551,9 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore) {
           defaultPrevented: drop.handledBeforeDocument,
         })
         if (!eligible) return
-        rawOnAddFiles(files, directories)
+        intake(files, directories)
       },
-      [rawOnAddFiles],
+      [rawOnAddFiles, intake],
     )
 
     const effectiveCanAcceptDrop = hover.active
@@ -521,6 +565,14 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore) {
         ? (nativeEntry.component as ComponentType<Record<string, unknown>>)
         : null
 
+    const files = (props.attachments ?? []).flatMap(({ file }) =>
+      file && mediaMime(file.name) ? [{ name: file.name, sizeBytes: file.size }] : [])
+    let directory
+    if (files.length && props.sessionId) {
+      try {
+        directory = (ctx.get?.('modelDirectories') as PrismModelDirectoriesServiceLike | undefined)?.directoryFor(props.sessionId)
+      } catch { /* Host may already be detaching the session. */ }
+    }
     return createElement(
       Fragment,
       null,
@@ -538,6 +590,9 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore) {
             onAddFiles: guardedOnAddFiles,
           })
         : null,
+      resolveT && (files.length || error) ? createElement(MediaHint, {
+        files, sessionId: props.sessionId, directory, t: resolveT(), error,
+      }) : null,
     )
   }
 
@@ -567,7 +622,7 @@ function findNativeAttachmentEntry(
  * Hot-disable reversible: disposing unregisters our wrapper and tears down all global listeners,
  * immediately restoring native `ComposerAttachments` untouched.
  */
-export function registerScopedAttachmentsSlot(ctx: ScopedAttachmentsContextLike): () => void {
+export function registerScopedAttachmentsSlot(ctx: ScopedAttachmentsContextLike, resolveT?: () => ShellTranslate): () => void {
   const slots = ctx?.slots
   if (!slots || typeof slots.register !== 'function') return () => {}
   const hasEntries = typeof slots.entries === 'function'
@@ -601,7 +656,7 @@ export function registerScopedAttachmentsSlot(ctx: ScopedAttachmentsContextLike)
       },
     }
 
-    const ScopedAttachmentsWrapper = createScopedAttachmentsComponent(nativeStore)
+    const ScopedAttachmentsWrapper = createScopedAttachmentsComponent(nativeStore, ctx, resolveT)
 
     const sync = (): void => {
       if (disposed || mutatingWrapper) return

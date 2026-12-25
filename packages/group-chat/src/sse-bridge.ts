@@ -1,5 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { GROUP_MEDIA_UPLOAD_PATH } from '@apsis-ai/core-infra/media'
 import {
+  receiveUpload,
+  streamMedia,
+  withMediaOwner,
+  type BoundMedia,
   ApsisHttpError,
   createApsisSnapshotHandler,
   enforceApsisAuth,
@@ -67,7 +72,7 @@ export function formatAttachmentContentDisposition(rawName: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
 }
 
-export interface RoomAttachmentReadResult {
+export type RoomAttachmentReadResult = { kind: 'media'; media: BoundMedia; release(): void } | {
   readonly kind: 'image' | 'file'
   readonly name: string
   readonly mimeType: string
@@ -94,6 +99,7 @@ export type GroupChatAuthAdmission =
   | { readonly ok: false; readonly status: number }
 
 export interface GroupChatWebExtraHandlers {
+  uploadMedia?: Parameters<typeof receiveUpload>[3]
   /** Return initial relay state for a known room (`loaded` or `indexed`), or `null` if unknown. */
   getInitialRoomRelay(sessionId: string): GroupRelayLiveState | null
   /** Read an attachment strictly verified to belong to a message in `sessionId`, or `null` if unknown/unowned. */
@@ -128,12 +134,15 @@ const memoryModeOptionalSchema = z.union([
   z.const(undefined),
 ])
 
-const attachmentInputSchema = z.object({
+const attachmentInputSchema = z.union([z.object({
+  kind: z.const('media').required(),
+  receiptId: z.string().required(),
+}), z.object({
   kind: z.union([z.const('image'), z.const('file')]).required(),
   name: z.string().required(),
   mimeType: z.string().required(),
   dataBase64: z.string().required(),
-})
+})])
 
 const GROUP_CHAT_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEntry>> = {
   create_group: {
@@ -809,6 +818,7 @@ export function mountGroupChatWebRoutes(
     })
   }
 
+  const mediaLifetime = new AbortController()
   const attachmentHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (!enforceApsisAuth(req, res, rejectUnauthorized)) return
 
@@ -880,6 +890,17 @@ export function mountGroupChatWebRoutes(
 
     try {
       const attachment = await extras.readRoomAttachment(sessionId, attachmentId)
+      if (attachment?.kind === 'media') {
+        try {
+          if (disposed) { res.writeHead(404).end(); return }
+          if (!extras.admitRequest) { res.writeHead(403).end(); return }
+          await withMediaOwner(req, res, extras.admitRequest, mediaLifetime.signal,
+            signal => streamMedia(req, res, attachment.media, signal))
+        } finally {
+          attachment.release()
+        }
+        return
+      }
       if (!attachment || disposed) {
         sendApsisJson(res, 404, {
           ok: false,
@@ -927,6 +948,11 @@ export function mountGroupChatWebRoutes(
     }
   }
 
+  const unregisterUpload = extras?.uploadMedia && extras.admitRequest && webServer.register({
+    kind: 'exact', path: GROUP_MEDIA_UPLOAD_PATH,
+    handler: (req, res) => withMediaOwner(req, res, extras.admitRequest!, mediaLifetime.signal,
+      signal => receiveUpload(req, res, signal, extras.uploadMedia!, true)),
+  })
   const unregisterSnapshot = webServer.register({
     kind: 'exact',
     path: GROUP_CHAT_SNAPSHOT_PATH,
@@ -988,6 +1014,8 @@ export function mountGroupChatWebRoutes(
       }
       roomSubscribers.clear()
       unregisterSnapshot()
+      mediaLifetime.abort()
+      unregisterUpload?.()
       unregisterActions()
       unregisterStream()
       unregisterAttachments()

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { mediaLabel, mediaMime } from '@apsis-ai/core-infra/media'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import {
   compactCheckpointSource,
@@ -212,7 +213,7 @@ export function buildNeutralGroupTranscript(
       } else if (block.type === 'image') {
         textParts.push(`[image: ${block.attachment.name ?? 'attachment'}]`)
       } else if (block.type === 'file') {
-        textParts.push(`[file: ${block.attachment.name}]`)
+        textParts.push(mediaMime(block.attachment.name) ? mediaLabel(block.attachment) : `[file: ${block.attachment.name}]`)
       }
     }
 

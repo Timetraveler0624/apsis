@@ -1,4 +1,6 @@
 import { memo, useState, type CSSProperties, type ReactNode } from 'react'
+import { MediaAttachment } from '../../chat/MediaAttachment.js'
+import { mediaMime } from '@apsis-ai/core-infra/media'
 import type { ShellTranslate } from '../../i18n.js'
 import { memorySourceLabelKey } from '../../memory-page/components/MemoryPageShared.js'
 import type { ApsisMemorySourceKind } from '../../memory-page/types.js'
@@ -130,6 +132,9 @@ function AttachmentStrip({
     <div className={css.attachmentStrip} data-apsis-lounge-attachments="true">
       {attachments.map((att, idx) => {
         const key = att.id ?? `${att.name}-${String(idx)}`
+        if (att.previewUrl?.startsWith('/api/apsis/groups/attachments/') && mediaMime(att.name)) {
+          return <MediaAttachment key={key + idx} name={att.name} bytes={att.sizeBytes ?? 0} src={att.previewUrl} t={t} />
+        }
         if (att.kind === 'image' && att.previewUrl) {
           const alt = t('lounge.stream.attachmentImageAlt', { name: att.name })
           return (

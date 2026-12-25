@@ -62,6 +62,7 @@ import {
   resolveGoogleAiUltra,
 } from './google-ai-ultra.js'
 import { registerProviderFlow } from './login.js'
+import { captureMedia } from './media.js'
 import { providerDefaultsOf } from './provider-data.js'
 import type {
   ApsisLlmPiService,
@@ -437,6 +438,7 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const auth = { credentials: credentialStoreFrom(ctx), authContext: authContextFrom(ctx) }
+  ctx.on('llm/stream', captureMedia)
   const adapter = new PiAiAdapter({
     profiles,
     resolveApiKey,
@@ -453,6 +455,16 @@ export function apply(ctx: Context, config: Config): void {
       provider === GOOGLE_AI_ULTRA_PROVIDER_ID ? googleAiUltraAbortController.signal : undefined,
     prepareHeaders: (request, headers) => ctx.waterfall('llm-pi-ai/request-headers', request, headers, () => headers),
     resolveAttachments: () => ctx.get('attachments'),
+    media: {
+      events: id => {
+        const sessions = (ctx as unknown as {
+          get(k: 'sessions'): { get(key: string): { id: string; snapshotEvents(): readonly unknown[] } | undefined } | undefined
+        }).get('sessions')
+        const session = sessions?.get(id)
+        return session?.id === id ? session.snapshotEvents() : undefined
+      },
+      handle: ref => ctx.llm.fileRequestText(ref),
+    },
     resolveImageAccess: (attachments, ref) =>
       resolveImageAttachmentAccess(
         attachments,
@@ -654,6 +666,7 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const service: ApsisLlmPiService = {
+    mediaCapabilities: (provider, model) => adapter.mediaCapabilities(provider, model),
     getSnapshot(): ApsisLlmPiSnapshot {
       const currentProfiles = profiles()
       return {

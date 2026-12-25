@@ -229,7 +229,9 @@ export interface LoungeAttachmentDraft {
   readonly name: string
   readonly mimeType: string
   readonly sizeBytes: number
-  readonly dataBase64: string
+  readonly dataBase64?: string
+  /** Retained by reference in the draft until the room is live and ready to stage a receipt. */
+  readonly mediaFile?: Blob
   /** Safe `data:image/<png|jpeg|webp>;base64,...` URI for images; undefined for text files. */
   readonly previewUrl?: string
   /** Short UTF-8 text preview excerpt for text file chips. */
@@ -237,6 +239,8 @@ export interface LoungeAttachmentDraft {
 }
 
 export type LoungeAttachmentValidationErrorCode =
+  | 'media_too_large'
+  | 'unsupported_media'
   | 'max_count_exceeded'
   | 'unsupported_image_type'
   | 'image_too_large'

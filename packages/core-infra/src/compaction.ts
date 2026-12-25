@@ -64,6 +64,7 @@ import {
   type AdaptiveCompactSpec,
 } from './compaction-policy.js'
 import type { ApsisCoreInfraService } from './index.js'
+import { mediaLabel, mediaMime } from './media.js'
 
 export * from './compaction-policy.js'
 
@@ -586,7 +587,7 @@ export class ApsisCompactionEngine extends BasicCompactionEngine {
   /**
    * Mode-aware, multilingual, KV-cache-reusing summarization (`W-15`) with adaptive
    * `computeAdaptiveSummaryMaxTokens` capping for `< 64k` models and oversized policy `maxTokens`.
-   * Replays the conversation's exact system prompt, tools, and message prefix verbatim,
+   * Replays the original prompt, tools and message prefix (media reduced to metadata),
    * appending only the mode-appropriate compaction directive as the trailing user message.
    */
   protected override async summarize(
@@ -606,7 +607,16 @@ export class ApsisCompactionEngine extends BasicCompactionEngine {
       role: 'user',
       content: Object.freeze([Object.freeze({ type: 'text' as const, text: instruction })]),
     })
-    const messages: RequestMessage[] = [...input.messages, trailingDirective]
+    const messages: RequestMessage[] = input.messages.map(message => {
+      if (message.role !== 'user' || !message.content.some(block =>
+        block.type === 'file' && mediaMime(block.attachment.name))) return message
+      return {
+        ...message,
+        content: message.content.map(block => block.type === 'file' && mediaMime(block.attachment.name)
+          ? { type: 'text' as const, text: mediaLabel(block.attachment) } : block),
+      }
+    })
+    messages.push(trailingDirective)
     const options: GenerateOptions = {
       provider: resolved.route.provider,
       model: resolved.route.model,

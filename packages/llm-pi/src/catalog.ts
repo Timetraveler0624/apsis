@@ -31,12 +31,14 @@ import type {
 const NO_COST: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 
 /** One request modality a pi-ai model may accept. */
-export type PiAiModality = Model<Api>['input'][number]
+export type PiAiModality = Model<Api>['input'][number] | 'audio' | 'video'
 
 /** Drift gate over every pi-ai request modality. */
 const MODALITY_GATE: Record<PiAiModality, true> = {
   text: true,
   image: true,
+  audio: true,
+  video: true,
 }
 
 /** Every request modality a profile may declare. */
@@ -65,8 +67,14 @@ export function isKnownChatApi(api: string): api is KnownApi {
   return KNOWN_CHAT_APIS.has(api)
 }
 
-function declaredInput(configured: readonly PiAiModality[] | undefined): Model<Api>['input'] | undefined {
-  return configured === undefined || configured.length === 0 ? undefined : [...configured]
+/** Keep route-only media declarations out of pi-ai and the DSH text/image catalog. */
+export function catalogInputs(input: readonly PiAiModality[]) {
+  const native = input.filter(item => item === 'text' || item === 'image')
+  const mediaInput = input.filter(item => item === 'audio' || item === 'video')
+  return {
+    input: native.length ? native : ['text'] as Model<Api>['input'],
+    mediaInput: mediaInput.length ? mediaInput : undefined,
+  }
 }
 
 /** Drift gate over every pi-ai thinking level, in escalation order. */
@@ -692,7 +700,7 @@ export interface RouteCatalogRequest {
   compat?: PiAiCompatProfile
   defaultContextWindow: number
   defaultMaxTokens: number
-  defaultInput: Model<Api>['input']
+  defaultInput: readonly PiAiModality[]
 }
 
 /** An expected configuration failure that stored-catalog reads may retain for repair. */
@@ -901,7 +909,7 @@ export function resolveRouteModels(
       api,
       provider,
       baseUrl,
-      input: declaredInput(entry.input) ?? base?.input ?? [...request.defaultInput],
+      ...(entry.input?.length ? catalogInputs(entry.input) : base ? { input: base.input } : catalogInputs(request.defaultInput)),
       cost: base?.cost ?? NO_COST,
       contextWindow,
       maxTokens,

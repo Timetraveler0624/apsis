@@ -1,6 +1,8 @@
 import { randomInt, randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { join } from 'node:path'
+import { mountMediaRoutes, type MediaServices } from './media-http.js'
+export * from './media-http.js'
 import { mountFeedbackSubmit } from './feedback-submit.js'
 import { feedbackRedactionHints } from './feedback-shared.js'
 import { localIdentity } from './feedback-identity.js'
@@ -770,6 +772,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
 
       const disposeFeedback = mountFeedbackSubmit(child.webServer, admitRequest)
+      const media = mountMediaRoutes(child.webServer, admitRequest, key => (child as unknown as { get: MediaServices }).get(key))
+      const stopUpload = child.on('connection/request' as never, media.upload)
       const disposeUiModeRoute = mountUiModeWebRoute({
         webServer: child.webServer,
         controller: uiModeController,
@@ -800,6 +804,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       return () => {
         disposeOpenDirectoryRoute()
         disposeFeedback()
+        stopUpload()
+        media.dispose()
         disposeNativePickerRoute()
         disposeUiModeRoute()
         for (const entry of externalTopics.values()) {

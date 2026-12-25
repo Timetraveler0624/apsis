@@ -1463,7 +1463,7 @@ export interface ApsisGroupChatSnapshotLike {
   readonly lastError?: ApsisLastErrorLike | null
 }
 
-export interface ApsisGroupAttachmentInputLike {
+export type ApsisGroupAttachmentInputLike = { readonly kind: 'media'; readonly receiptId: string } | {
   readonly kind: 'image' | 'file'
   readonly name: string
   readonly mimeType: string

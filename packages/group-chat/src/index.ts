@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { mediaLabel, mediaMime, validMediaRef, type MediaCapabilities } from '@apsis-ai/core-infra/media'
 import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { basename, dirname, resolve } from 'node:path'
@@ -502,6 +503,9 @@ interface OptionalSessionQuery {
 }
 
 interface OptionalAttachmentStore {
+  saveFileStream?(input: {
+    data: AsyncIterable<Uint8Array>; name: string; signal: AbortSignal
+  }): Promise<FileBlock['attachment']>
   saveImage?(input: {
     readonly data: Uint8Array
     readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp'
@@ -3383,6 +3387,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const resolveFileBlockForGroup = (block: FileBlock): string => {
     const att = block.attachment as FileBlock['attachment'] & { id?: string }
+    if (mediaMime(att.name)) return mediaLabel(att)
     let hostPath: string | undefined
     try {
       hostPath = getAttachmentsSvc()?.fileHostPath?.(att)
@@ -3516,12 +3521,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       } else if (block.type === 'file') {
         const att = block.attachment
         const attId = String(att.attachmentId)
+        const mime = mediaMime(att.name)
         out.push({
           id: attId,
           attachmentId: attId,
           kind: 'file',
           name: att.name,
-          mimeType: 'text/plain',
+          mimeType: mime ?? 'text/plain',
+          ...(mime ? { previewUrl: `${GROUP_CHAT_ATTACHMENTS_PATH}/${encodeURIComponent(sid)}/${encodeURIComponent(attId)}` } : {}),
           bytes: att.bytes,
           sizeBytes: att.bytes,
         })
@@ -4167,6 +4174,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             break
           }
           if (block.type === 'file' && String(block.attachment.attachmentId) === attachmentId) {
+            if (mediaMime(block.attachment.name) &&
+              (ev.type !== 'user/message' || ev.data.source?.kind !== 'user')) continue
             matchedFile = block.attachment
             break
           }
@@ -4237,6 +4246,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       if (matchedFile) {
+        if (mediaMime(matchedFile.name)) {
+          if (!validMediaRef(matchedFile)) return null
+          const path = attachmentsSvc.fileHostPath?.(matchedFile)
+          const stillBound = () => isAttachmentSourceUnchanged() &&
+            !isDeletedOrDeleting(sid, genBefore, sourceBeforeSync.generation)
+          if (!path || !stillBound()) return null
+          // Keep the lifecycle counters live across the async file open in the HTTP handler.
+          return { kind: 'media', media: { ref: matchedFile, path, stillBound }, release: watchSessionLifecycle(sid).release }
+        }
         let rawBytes: Buffer | null = null
         // P1-08: When the attachment store exposes verified `readFileStream`, NEVER fall back to
         // unverified raw host-path reading on integrity/digest failure.
@@ -4305,13 +4323,23 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
-  const buildUserMessageWithAttachments = async (input: {
+  // A digest is not a receipt. Bind staged uploads to the exact live room, even across same-id replacement.
+  const stagedMedia = new WeakMap<Session, Map<string, { ref: FileBlock['attachment']; expires: number }>>()
+  const buildUserMessageWithAttachments = async (session: Session, input: {
     readonly text?: string
     readonly attachments?: readonly GroupSendAttachmentInput[]
   }): Promise<{ readonly userMessage: UserMessage; readonly triggerText: string }> => {
     const rawText = input.text === undefined ? '' : assertOptionalString(input.text, 'text') ?? ''
     const cleanText = rawText.trim()
-    const validatedAttachments = validateGroupSendAttachments(input.attachments)
+    const receipts = stagedMedia.get(session)
+    const used = new Set<string>()
+    const validatedAttachments = validateGroupSendAttachments(input.attachments, id => {
+      const item = receipts?.get(id)
+      if (!item || item.expires <= Date.now() || used.has(id)) return
+      used.add(id)
+      return item.ref
+    })
+    for (const id of used) receipts?.delete(id)
 
     if (cleanText.length === 0 && validatedAttachments.length === 0) {
       throw new GroupChatError(
@@ -4336,7 +4364,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         )
       }
       for (const att of validatedAttachments) {
-        if (att.kind === 'image') {
+        if (att.kind === 'media') {
+          blocks.push({ type: 'file', attachment: att.ref })
+        } else if (att.kind === 'image') {
           if (typeof attachmentsSvc.saveImage !== 'function') {
             throw new GroupChatError(
               'Image attachment storage is unavailable.',
@@ -4473,6 +4503,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     getAutoCompactionThresholdRatio: () =>
       getCoreInfra()?.getAutoCompactionThresholdRatio?.() ?? 0.3,
     resolveFileBlock: resolveFileBlockForGroup,
+    mediaCapabilities: (provider, model) => {
+      const pi = (ctx as unknown as {
+        get(key: 'apsisLlmPi'): { mediaCapabilities?(p: string, m: string): MediaCapabilities } | undefined
+      }).get('apsisLlmPi')
+      return pi?.mediaCapabilities?.(provider, model)
+    },
     resolveLiveAgent: lookupLiveAgent,
     emitAssistantStreamFrame: (agent: Agent, frame: AssistantStreamFrame) => {
       try {
@@ -8277,7 +8313,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const genBefore = getDeleteGeneration(rec.sessionId)
     const hasAttachments = options?.attachments !== undefined && options.attachments.length > 0
     const prepared = hasAttachments
-      ? await buildUserMessageWithAttachments({ text, attachments: options.attachments })
+      ? await buildUserMessageWithAttachments(session, { text, attachments: options.attachments })
       : (() => {
           const cleanText = assertNonEmptyString(text, 'text')
           return {
@@ -8537,7 +8573,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw failedInitGroupErrors.get(rec.sessionId)
     }
     const genBefore = getDeleteGeneration(rec.sessionId)
-    const prepared = await buildUserMessageWithAttachments({
+    const prepared = await buildUserMessageWithAttachments(session, {
       ...(input.text === undefined ? {} : { text: input.text }),
       ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
     })
@@ -10816,6 +10852,27 @@ export function apply(ctx: Context, config: Config = {}): void {
             return orchestrator.getRelayState(sid)
           },
           readRoomAttachment,
+          async uploadMedia({ sessionId, name, data, signal }) {
+            const session = lookupLiveSession(sessionId)
+            const rec = ensureGroupRecord(sessionId)
+            const store = getAttachmentsSvc()
+            if (!session || !rec || !store?.saveFileStream || isDeletingInActiveSource(sessionId)) {
+              throw new Error('Room unavailable')
+            }
+            const generation = getDeleteGeneration(sessionId)
+            const ref = await store.saveFileStream({ name, data, signal })
+            signal.throwIfAborted()
+            if (disposed || !validMediaRef(ref) || assertRoomAliveForSend(sessionId, session, generation).groupId !== rec.groupId) {
+              throw new Error('Room changed during upload')
+            }
+            const receipts = stagedMedia.get(session) ?? new Map()
+            stagedMedia.set(session, receipts)
+            for (const [id, entry] of receipts) if (entry.expires <= Date.now()) receipts.delete(id)
+            if (receipts.size >= 64) receipts.delete(receipts.keys().next().value!)
+            const receiptId = randomUUID()
+            receipts.set(receiptId, { ref, expires: Date.now() + 30 * 60_000 })
+            return { receiptId }
+          },
           admitRequest,
         },
       )

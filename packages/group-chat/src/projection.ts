@@ -14,9 +14,11 @@ import {
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { GroupMemberInfo, GroupProtocolFamily } from './types.js'
+import { MEDIA_INLINE_LIMIT, mediaLabel, mediaMime, supportsMedia, validMediaRef, type MediaCapabilities } from '@apsis-ai/core-infra/media'
 
 /** Resolved identity & active model route of the member about to speak. */
 export interface ProjectionSpeakerTarget {
+  readonly media?: MediaCapabilities
   readonly agentId: string
   readonly displayName: string
   readonly provider: string
@@ -590,12 +592,13 @@ function extractSafeUserBlocks(
   allowImages: boolean,
   options?: {
     readonly escapeHeadersForHumanName?: string
+    readonly media?: MediaCapabilities
     readonly extraDisplayNames?: readonly string[]
     readonly resolveFileBlock?: (block: FileBlock) => string
   },
 ): ContentBlock[] {
   const textParts: string[] = []
-  const images: ContentBlock[] = []
+  const attachments: ContentBlock[] = []
 
   for (const block of blocks) {
     if (block.type === 'text') {
@@ -611,11 +614,19 @@ function extractSafeUserBlocks(
       }
     } else if (block.type === 'image') {
       if (allowImages && block.offloaded !== true) {
-        images.push(block)
+        attachments.push(block)
       } else {
         textParts.push(formatImagePlaceholder(block))
       }
     } else if (block.type === 'file') {
+      if (mediaMime(block.attachment.name)) {
+        const caps = options?.media
+        const supported = caps && supportsMedia(caps, block.attachment.name)
+          && (block.attachment.bytes <= MEDIA_INLINE_LIMIT || caps.supportsLargeFileApi)
+        if (supported && validMediaRef(block.attachment)) attachments.push(block)
+        else textParts.push(mediaLabel(block.attachment))
+        continue
+      }
       const expanded = options?.resolveFileBlock
         ? options.resolveFileBlock(block)
         : formatDefaultFileBlockText(block)
@@ -635,10 +646,10 @@ function extractSafeUserBlocks(
   const out: ContentBlock[] = []
   if (joinedText.length > 0) {
     out.push({ type: 'text', text: prefix ? `${prefix}${joinedText}` : joinedText })
-  } else if (images.length > 0 && prefix) {
+  } else if (attachments.length > 0 && prefix) {
     out.push({ type: 'text', text: prefix.trimEnd() })
   }
-  for (const img of images) out.push(img)
+  out.push(...attachments)
   return out
 }
 
@@ -958,6 +969,7 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
       )
       const blocks = extractSafeUserBlocks(msg.content, `[${effectiveMsgHumanName}]: `, allowImages, {
         escapeHeadersForHumanName: effectiveMsgHumanName,
+        media: msg.source?.kind === 'user' ? input.speaker.media : undefined,
         extraDisplayNames: candidateSpeakerDisplayNames,
         ...(input.resolveFileBlock ? { resolveFileBlock: input.resolveFileBlock } : {}),
       })

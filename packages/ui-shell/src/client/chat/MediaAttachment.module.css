@@ -1,0 +1,112 @@
+@layer apsis-base {
+  [data-apsis-media-original] { display: none !important; }
+
+  .portal, .card {
+    display: flex;
+    /* A media-only DSH user stack shrink-wraps its children. Supply an intrinsic
+       width before resolving percentages, then clamp in narrow panes. */
+    width: 22rem;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .card {
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-space-2);
+    color: var(--apsis-text);
+    background: var(--apsis-glass-sheen), var(--apsis-glass-fill);
+    box-shadow: var(--apsis-card-ring), var(--apsis-glass-highlight);
+    border-radius: var(--apsis-radius-popover);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    container-type: inline-size;
+    text-align: start;
+  }
+
+  .fileInfo, .track, .failure {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .fileInfo {
+    padding-inline: var(--apsis-space-1);
+    color: var(--apsis-text-muted);
+  }
+
+  .name {
+    flex: 1;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    color: var(--apsis-text);
+    font-size: var(--apsis-type-sm);
+  }
+
+  .card button {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: var(--apsis-icon-btn);
+    height: var(--apsis-icon-btn);
+    padding: 0;
+    border: none;
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    cursor: pointer;
+    color: inherit;
+  }
+
+  .card button:hover { background-color: var(--apsis-hover); }
+  .card :focus-visible { outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring); }
+  .track input { flex: 1; min-width: 0; width: 0; margin: 0; accent-color: var(--apsis-warm); cursor: pointer; }
+  .clock { color: var(--apsis-text-muted); }
+  @container (max-width: 15rem) {
+    .track { flex-wrap: wrap; }
+    .clock { order: 1; width: 100%; text-align: center; }
+  }
+
+  .frame {
+    position: relative;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    border-radius: var(--apsis-radius-md);
+    background-color: var(--apsis-p-shade);
+  }
+
+  .frame video { width: 100%; min-width: 0; max-height: min(45vh, 20rem); }
+  .frame video:not([controls]) { aspect-ratio: 16 / 9; object-fit: cover; }
+  .frame .close, .frame .playVideo, .badge {
+    position: absolute;
+    color: var(--apsis-p-light);
+    background: color-mix(in srgb, var(--apsis-p-shade) 68%, transparent);
+    backdrop-filter: var(--apsis-glass-filter);
+  }
+  .frame button:hover { background: color-mix(in srgb, var(--apsis-p-shade) 85%, transparent); }
+  .frame .playVideo { width: var(--apsis-space-8); height: var(--apsis-space-8); }
+  .frame .close { top: var(--apsis-space-2); right: var(--apsis-space-2); }
+  .badge {
+    right: var(--apsis-space-2);
+    bottom: var(--apsis-space-2);
+    font-variant-numeric: tabular-nums;
+    padding: 0 var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+  }
+  .failure { flex-wrap: wrap; white-space: normal; }
+  .failure a { color: var(--apsis-warm); }
+  .hint {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    overflow-wrap: anywhere;
+  }
+}

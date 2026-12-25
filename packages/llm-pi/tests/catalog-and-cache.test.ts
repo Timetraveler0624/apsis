@@ -344,7 +344,7 @@ describe('PiCatalogCacheManager lifecycle, atomic persistence, and ETag handling
             name: 'Gemini Next Overlay',
             api: 'google-generative-ai',
             baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-            input: ['text', 'image'],
+            input: ['text', 'image', 'audio', 'video'],
             reasoning: true,
             contextWindow: 2_000_000,
             maxTokens: 65_536,
@@ -406,6 +406,9 @@ describe('PiCatalogCacheManager lifecycle, atomic persistence, and ETag handling
     const freshManager = new PiCatalogCacheManager({ cachePath, registry: freshRegistry })
     expect(freshManager.loadFromDiskSync()).toBe(true)
     expect(freshRegistry.models('google').has('gemini-next-test-overlay')).toBe(true)
+    expect(freshRegistry.models('google').get('gemini-next-test-overlay')).toMatchObject({
+      input: ['text', 'image'], mediaInput: ['audio', 'video'],
+    })
   })
 
   it('rejects an all-invalid remote catalog without clobbering existing overlay', async () => {

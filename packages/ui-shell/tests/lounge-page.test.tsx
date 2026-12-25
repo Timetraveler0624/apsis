@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HostObservable } from '../src/client/chat/apsis-stores.js'
 import { FeedbackContext } from '../src/client/feedback/entries.js'
 import { createShellTranslator } from '../src/client/i18n.js'
+import { MediaAttachment } from '../src/client/chat/MediaAttachment.js'
+import { MediaHint } from '../src/client/chat/MediaHint.js'
 import { createApsisDraftStore } from '../src/client/navigation/draft-store.js'
 import { ApsisLeftRail } from '../src/client/navigation/ApsisLeftRail.js'
 import { ApsisSessionDrawer } from '../src/client/navigation/ApsisSessionDrawer.js'
@@ -120,6 +122,7 @@ interface FakeEvent {
   metaKey: boolean
   preventDefault(): void
   stopPropagation(): void
+  stopImmediatePropagation(): void
 }
 
 function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
@@ -144,6 +147,9 @@ function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
       if (evt.cancelable) evt.defaultPrevented = true
     },
     stopPropagation() {
+      evt.propagationStopped = true
+    },
+    stopImmediatePropagation() {
       evt.propagationStopped = true
     },
   }
@@ -936,6 +942,64 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 // 1. Frameless Option A messages, recall provenance & compaction divider
 // ---------------------------------------------------------------------------
+
+describe('shared media attachments', () => {
+  it('pauses the previous audio, handles Escape locally and releases the active player on unmount', async () => {
+    vi.stubGlobal('requestAnimationFrame', (fn: () => void) => { fn(); return 1 })
+    try {
+      await withMountedDom(async ({ root, container, dispatchWindowKeyDown }) => {
+        act(() => root.render(createElement('div', {}, ...['one.wav', 'two.mp3', 'movie.mp4'].map(name =>
+          createElement(MediaAttachment, { name, bytes: 128, src: '/media/' + name, t: tZh, key: name })))))
+        const tracks = container.querySelectorAll('audio,video')
+        expect(tracks).toHaveLength(3)
+        const stops = tracks.map(element => {
+          const pause = vi.fn(() => { element.dispatchEvent(createFakeEvent('pause')) })
+          Object.assign(element, {
+            paused: false, pause,
+            play: async () => { element.dispatchEvent(createFakeEvent('play')) },
+          })
+          return pause
+        })
+        act(() => container.querySelector('[aria-label="播放"]')!.click())
+        expect(container.querySelectorAll('[aria-label="暂停"]')).toHaveLength(1)
+        act(() => container.querySelector('[aria-label="播放"]')!.click())
+        expect(stops[0]).toHaveBeenCalledOnce()
+        act(() => container.querySelector('[aria-label="静音"]')!.click())
+        expect(container.querySelector('[aria-label="取消静音"]')).toBeTruthy()
+        act(() => container.querySelector('[aria-label="播放视频"]')!.click())
+        expect(container.querySelector('[aria-label="关闭预览"]')).toBeTruthy()
+        act(() => {
+          const esc = dispatchWindowKeyDown({ key: 'Escape' })
+          expect(esc.defaultPrevented && esc.propagationStopped).toBe(true)
+        })
+        expect(container.querySelector('[aria-label="关闭预览"]')).toBeNull()
+        act(() => tracks[0]!.dispatchEvent(createFakeEvent('error')))
+        expect(container.textContent).toContain('媒体暂时无法加载')
+        expect(container.querySelector('a')!.textContent).toBe('下载文件')
+        act(() => container.querySelector('[aria-label="播放视频"]')!.click())
+        act(() => root.render(null))
+        expect(container.querySelector('video')).toBeNull()
+        expect(stops[2]!.mock.calls.length).toBeGreaterThan(1)
+        expect(dispatchWindowKeyDown({ key: 'Escape' }).defaultPrevented).toBe(false)
+      })
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it('shows localized, non-blocking notices for a mixed room and a single unsupported model', async () => {
+    vi.stubGlobal('fetch', async () => Response.json({ audio: false, video: false, supportsLargeFileApi: false }))
+    try {
+      await withMountedDom(async ({ root, container }) => {
+        const props = { files: [{ name: 'a.mp4', sizeBytes: 10 }], t: tZh }
+        await act(async () => { root.render(createElement(MediaHint, { ...props, sessionId: 's' })) })
+        expect(container.textContent).toBe(tZh('media.single'))
+        await act(async () => { root.render(createElement(MediaHint, { ...props, members: [{}] })) })
+        expect(container.textContent).toBe(tZh('media.mixed'))
+        act(() => root.render(null))
+        expect(container.textContent).toBe('')
+      })
+    } finally { vi.unstubAllGlobals() }
+  })
+})
 
 describe('ApsisLoungePage — Frameless Option A Messages, Recall & Compaction', () => {
   it('renders frameless messages with 2px speaker hairline CSS, expands recall provenance, and expands compaction divider', async () => {

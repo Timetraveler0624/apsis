@@ -181,6 +181,8 @@ export function formatAttachmentValidationError(
   t: ShellTranslate,
 ): string {
   switch (error.code) {
+    case 'media_too_large': return t('media.tooLarge')
+    case 'unsupported_media': return t('media.unsupported')
     case 'max_count_exceeded':
       return t('lounge.composer.attachErrorCount', { max: LOUNGE_MAX_ATTACHMENTS })
     case 'unsupported_image_type':

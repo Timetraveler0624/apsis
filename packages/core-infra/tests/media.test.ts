@@ -142,23 +142,33 @@ describe('streaming media intake', () => {
     let liveReplacement: { id: string; snapshotEvents: () => unknown[] } | undefined
     const seenSignals: (AbortSignal | undefined)[] = []
     const close = vi.fn(async () => {})
-    const services = {
-      sessions: { get: (sid: string) => (sid === 'swap' ? liveReplacement : undefined) },
-      sessionPersistence: {
-        open: async (sid: string, _mode: string, signal?: AbortSignal) => {
-          seenSignals.push(signal)
-          if (sid !== 'swap') return undefined
-          return {
-            id: sid,
-            read: async (_from: number, _limit: unknown, opts?: { signal?: AbortSignal }) => {
-              seenSignals.push(opts?.signal)
+    let swapPersistenceDuringRead = false
+    let activePersistence: Record<string, unknown> = {
+      open: async (sid: string, _mode: string, opts?: { signal?: AbortSignal }) => {
+        seenSignals.push(opts?.signal)
+        if (sid !== 'swap' && sid !== 'hotswap') return undefined
+        return {
+          id: sid,
+          read: async (_from: number, _limit: unknown, readOpts?: { signal?: AbortSignal }) => {
+            seenSignals.push(readOpts?.signal)
+            if (sid === 'swap') {
               // Simulate a same-ID live session without the attachment taking over mid-read.
               liveReplacement = { id: 'swap', snapshotEvents: () => [] }
-              return { events: coldEvents }
-            },
-            close,
-          }
-        },
+            }
+            if (sid === 'hotswap' && swapPersistenceDuringRead) {
+              // Simulate `sessionPersistence` service being hot-swapped mid-cold-read.
+              activePersistence = { open: async () => undefined }
+            }
+            return { events: coldEvents }
+          },
+          close,
+        }
+      },
+    }
+    const services = {
+      sessions: { get: (sid: string) => (sid === 'swap' ? liveReplacement : undefined) },
+      get sessionPersistence() {
+        return activePersistence
       },
       attachments: { fileHostPath: () => path },
     }
@@ -179,7 +189,7 @@ describe('streaming media intake', () => {
     const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port
     const url = origin + MEDIA_PATH + '?sessionId=swap&attachmentId=' + encodeURIComponent(id)
     try {
-      // Replaced mid-read -> MUST return 404 immediately and pass AbortSignal into open/read with exactly 1 close.
+      // Replaced mid-read -> MUST return 404 immediately and pass `{ signal }` into open & read with 1 close.
       expect((await fetch(url)).status).toBe(404)
       expect(seenSignals).toHaveLength(2)
       expect(seenSignals[0]).toBeInstanceOf(AbortSignal)
@@ -187,6 +197,10 @@ describe('streaming media intake', () => {
       expect(close).toHaveBeenCalledTimes(1)
       // Subsequent Range request against the same ID MUST stay 404 (no stale cold cache reuse).
       expect((await fetch(url, { headers: { range: 'bytes=0-3' } })).status).toBe(404)
+      // Hot-swapping `sessionPersistence` during cold read MUST fail closed with 404 (never 206).
+      swapPersistenceDuringRead = true
+      const swapUrl = origin + MEDIA_PATH + '?sessionId=hotswap&attachmentId=' + encodeURIComponent(id)
+      expect((await fetch(swapUrl, { headers: { range: 'bytes=0-3' } })).status).toBe(404)
     } finally {
       media.dispose()
       server.closeAllConnections()

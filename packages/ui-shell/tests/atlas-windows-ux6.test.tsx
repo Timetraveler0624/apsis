@@ -215,7 +215,7 @@ function createInteractiveDom(viewport: { readonly width: number; readonly heigh
       }
     }
     dispatchEvent(event: FakeEvent): boolean {
-      event.target = this
+      Object.defineProperty(event, 'target', { configurable: true, writable: true, value: this })
       const path: FakeNode[] = []
       let cur: FakeNode | null = this
       while (cur) {
@@ -224,7 +224,7 @@ function createInteractiveDom(viewport: { readonly width: number; readonly heigh
       }
       for (let i = path.length - 1; i >= 0; i -= 1) {
         const node = path[i]!
-        event.currentTarget = node
+        Object.defineProperty(event, 'currentTarget', { configurable: true, writable: true, value: node })
         for (const item of [...(node.listeners.get(event.type) ?? [])]) {
           if (item.capture) item.fn(event)
         }
@@ -232,7 +232,7 @@ function createInteractiveDom(viewport: { readonly width: number; readonly heigh
       }
       for (let i = 0; i < path.length; i += 1) {
         const node = path[i]!
-        event.currentTarget = node
+        Object.defineProperty(event, 'currentTarget', { configurable: true, writable: true, value: node })
         for (const item of [...(node.listeners.get(event.type) ?? [])]) {
           if (!item.capture) item.fn(event)
         }
@@ -2814,32 +2814,51 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
         activeRoot!.render(
           createElement(
             'div',
-            { 'data-composer-card': 'true' },
-            createElement('textarea', { 'data-paste-target': 'true' }),
-            createElement(WrapperComp as never, {
-              sessionId: 's-paste',
-              canAcceptDrop: true,
-              onAddFiles: (files: readonly File[]) => received.push(...files),
-            }),
+            { 'data-apsis-drop-scope': 'main' },
+            createElement('div', { 'data-outside-chat-body': 'true' }),
+            createElement(
+              'div',
+              { 'data-composer-card': 'true' },
+              createElement('div', { contentEditable: 'true', 'data-paste-target': 'true' }),
+              createElement(WrapperComp as never, {
+                sessionId: 's-paste',
+                canAcceptDrop: true,
+                onAddFiles: (files: readonly File[]) => received.push(...files),
+              }),
+            ),
           ),
         )
       })
       const target = activeDom!.container.querySelector('[data-paste-target="true"]')!
-      const dispatchPaste = (files: File[]) => {
+      const outsideBody = activeDom!.container.querySelector('[data-outside-chat-body="true"]')!
+      const replayedTexts: string[] = []
+      target.addEventListener('paste', (ev: FakeEvent) => {
+        const cd = (ev as unknown as { clipboardData?: { files: File[]; getData(k: string): string } }).clipboardData
+        if (cd && cd.files.length === 0) {
+          replayedTexts.push(cd.getData('text/plain'))
+        }
+      })
+      const dispatchPaste = (onEl: typeof target, files: File[], plainText = '') => {
         const ev = Object.assign(createFakeEvent('paste', { bubbles: true, cancelable: true }), {
-          clipboardData: { files, items: [] },
+          clipboardData: {
+            files,
+            items: [],
+            getData(format: string) {
+              return format === 'text/plain' ? plainText : ''
+            },
+          },
           stopImmediatePropagation() {
             this.stopPropagation()
           },
         })
-        target.dispatchEvent(ev)
+        onEl.dispatchEvent(ev)
         return ev
       }
 
       // 1. Plain non-media file passes through untouched.
       let txtEv!: FakeEvent
       act(() => {
-        txtEv = dispatchPaste([new File(['hello'], 'notes.txt', { type: 'text/plain' })])
+        txtEv = dispatchPaste(target, [new File(['hello'], 'notes.txt', { type: 'text/plain' })])
       })
       expect(txtEv.defaultPrevented).toBe(false)
       expect(received).toHaveLength(0)
@@ -2847,7 +2866,7 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       // 2. Spoofed media (HTML disguised as .mp3) is intercepted, rejected, and renders MediaHint error.
       let badEv!: FakeEvent
       await act(async () => {
-        badEv = dispatchPaste([new File(['<html>bad</html>'], 'fake.mp3', { type: 'audio/mpeg' })])
+        badEv = dispatchPaste(target, [new File(['<html>bad</html>'], 'fake.mp3', { type: 'audio/mpeg' })])
         await new Promise<void>(r => setTimeout(r, 20))
       })
       expect(badEv.defaultPrevented).toBe(true)
@@ -2855,16 +2874,34 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       expect(received).toHaveLength(0)
       expect(activeDom!.container.textContent).toContain('media.unsupported')
 
-      // 3. Valid MP3 pasted into composer is intercepted and forwarded as Blob-backed File with canonical MIME.
-      let goodEv!: FakeEvent
+      // 3. Mixed media + text paste inside composer validates the media AND replays plain text into the editor!
+      let mixedEv!: FakeEvent
       await act(async () => {
-        goodEv = dispatchPaste([new File(['ID3music-payload'], 'clip.mp3', { type: 'application/octet-stream' })])
+        mixedEv = dispatchPaste(
+          target,
+          [new File(['ID3music-payload'], 'clip.mp3', { type: 'application/octet-stream' })],
+          'listen to this track',
+        )
         await new Promise<void>(r => setTimeout(r, 20))
       })
-      expect(goodEv.defaultPrevented).toBe(true)
+      expect(mixedEv.defaultPrevented).toBe(true)
       expect(received).toHaveLength(1)
       expect(received[0]!.name).toBe('clip.mp3')
       expect(received[0]!.type).toBe('audio/mpeg')
+      expect(replayedTexts).toEqual(['listen to this track'])
+
+      // 4. Document-level paste outside [data-composer-card] (e.g. focused on transcript body) is ALSO intercepted!
+      let docPasteEv!: FakeEvent
+      await act(async () => {
+        docPasteEv = dispatchPaste(
+          outsideBody,
+          [new File(['ID3second-track'], 'outside.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(docPasteEv.defaultPrevented).toBe(true)
+      expect(received).toHaveLength(2)
+      expect(received[1]!.name).toBe('outside.mp3')
     } finally {
       disposeScoped()
     }

@@ -51,7 +51,20 @@ import {
   upsertHandoffEntry,
   type HandoffDocument,
 } from './handoff.js'
-import { findJournalEntry, isJournalDate, iterateJournal, journalDateFromId, mutateJournal } from './journal.js'
+import {
+  checkJournalEntryLiveness,
+  findJournalEntry,
+  getCachedJournalDayCount,
+  isJournalDate,
+  iterateJournal,
+  journalDateFromId,
+  journalDates,
+  mutateJournal,
+  readJournalDay,
+  type JournalDayLivenessCache,
+  type JournalDayStatEntry,
+  type JournalLiveness,
+} from './journal.js'
 import { MemoryIndexWorkerClient, type SearchFtsOptions, type SearchFtsOutcome } from './index-worker/client.js'
 import {
   assertNoSymlinksInMemorySubtree,
@@ -1000,6 +1013,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const purgingAgentIds = new Set<string>()
   const purgedAgentEpochs = new Map<string, number>()
   const hydratedAgentIds = new Set<string>()
+  const hydratedJournalDateCounts = new Map<string, Map<string, number>>()
+  const journalDayStatCache = new Map<string, JournalDayStatEntry>()
   const inFlightInitialHydrate = new Map<string, Promise<'ready' | 'failed'>>()
   const nonActionableColdSkipCache = new Map<
     string,
@@ -1795,6 +1810,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       allowPersistSharedTags: isSharePublicFactsEnabled,
       preserveCasWatcherHashes,
       syncEmbeddingsIfCached: isMemoryEnabled(),
+      journalDayStatCache,
+      onBaselineError: err => reportError(`memory:journal-baseline:${agentId}`, err),
       shouldContinueEmbedding: () =>
         !disposed &&
         !purgingAgentIds.has(agentId) &&
@@ -1807,6 +1824,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw conflictError('Memory service was disposed or agent partition was purged during index reconciliation.')
     }
     hydratedAgentIds.add(agentId)
+    hydratedJournalDateCounts.set(agentId, new Map(Object.entries(reconcileRes.journalDateCounts)))
     const stats = await worker.getStats()
     const embeddingStatus = await worker.getEmbeddingStatus().catch(() => undefined)
     if (disposed || purgingAgentIds.has(agentId) || (purgedAgentEpochs.get(agentId) ?? 0) !== purgeEpoch) {
@@ -1961,7 +1979,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             Date.now(),
             readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
           )
-          await worker.reconcileFromPlaintext({
+          const initRes = await worker.reconcileFromPlaintext({
             topology,
             cas,
             todayDate,
@@ -1970,9 +1988,12 @@ export function apply(ctx: Context, config: Config = {}): void {
             allowPersistSharedTags: false,
             preserveCasWatcherHashes: true,
             syncEmbeddingsIfCached: false,
+            journalDayStatCache,
+            onBaselineError: err => reportError(`memory:journal-baseline:${agentId}`, err),
           })
           if (!disposed) {
             hydratedAgentIds.add(agentId)
+            hydratedJournalDateCounts.set(agentId, new Map(Object.entries(initRes.journalDateCounts)))
             if (isMemoryEnabled()) {
               scheduleBackgroundIndexReconcile(agentId)
             }
@@ -2272,6 +2293,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           topology.forgetScaffoldedAgent(agentId)
           agentStates.delete(agentId)
           hydratedAgentIds.delete(agentId)
+          hydratedJournalDateCounts.delete(agentId)
           inFlightInitialHydrate.delete(agentId)
           pendingDerivedPagesByAgent.delete(agentId)
           const orphanClient = workerClients.get(agentId)
@@ -5418,28 +5440,68 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   })
 
-  // Authoritative journal liveness check so deleted or edited journal entries are also stripped
-  // from cold-restarted sessions whose historical `apsis:memory-recall` messages predate restart.
-  const isRecallItemPurged = (itemId: string, recallAgentId?: string): boolean => {
-    if (purgedItemIds.has(itemId)) return true
-    if (!journalDateFromId(itemId)) return false
-    try {
-      const targetAgent = recallAgentId ? assertSafeAgentSlug(recallAgentId) : getDefaultAgentId()
-      return !findJournalEntry(topology.memoryRootDir, topology.forAgent(targetAgent), itemId)
-    } catch {
-      return true
+  class JournalRecallUnverifiableError extends Error {
+    constructor(message = 'Unable to verify historical journal recall against disk.') {
+      super(message)
+      this.name = 'JournalRecallUnverifiableError'
+    }
+  }
+
+  // Per-pass journal liveness checker: caches day reads by `${agentId}:${date}` and separates
+  // confirmed deletions (`absent`) from transient read/permission errors (`unverifiable`) so
+  // temporary IO failures never permanently rewrite session history via `surfaceOp.replace`.
+  const makeJournalRecallChecker = () => {
+    const dayCache: JournalDayLivenessCache = new Map()
+    const checkLiveness = (itemId: string, recallAgentId?: string): JournalLiveness => {
+      if (purgedItemIds.has(itemId)) return 'absent'
+      if (!journalDateFromId(itemId)) return 'present'
+      try {
+        const targetAgent = recallAgentId ? assertSafeAgentSlug(recallAgentId) : getDefaultAgentId()
+        return checkJournalEntryLiveness(
+          topology.memoryRootDir,
+          topology.forAgent(targetAgent),
+          itemId,
+          dayCache,
+        )
+      } catch {
+        return 'unverifiable'
+      }
+    }
+    return {
+      isConfirmedPurged: (itemId: string, recallAgentId?: string): boolean =>
+        purgedItemIds.has(itemId) || checkLiveness(itemId, recallAgentId) === 'absent',
+      isWithheldForStream: (itemId: string, recallAgentId?: string): boolean =>
+        purgedItemIds.has(itemId) || checkLiveness(itemId, recallAgentId) !== 'present',
+      hasUnverifiableOrPurged: (messages: readonly unknown[]): boolean => {
+        for (const raw of messages) {
+          const msg = raw as {
+            role?: string
+            source?: { kind?: string; agentId?: string; itemIds?: unknown }
+          }
+          if (msg?.role !== 'user' || msg.source?.kind !== 'apsis:memory-recall') continue
+          if (!Array.isArray(msg.source.itemIds)) continue
+          for (const id of msg.source.itemIds) {
+            if (typeof id !== 'string') continue
+            if (purgedItemIds.has(id) || checkLiveness(id, msg.source.agentId) !== 'present') {
+              return true
+            }
+          }
+        }
+        return false
+      },
     }
   }
 
   const redactPurgedRecallsAcrossLiveSessions = (
     position?: { readonly turn?: number; readonly step?: number },
   ): void => {
+    const checker = makeJournalRecallChecker()
     const sessionsSvc = (
       ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }
     ).get('sessions')
     if (sessionsSvc) {
       for (const s of sessionsSvc.list()) {
-        redactPurgedRecallNodesOnSession(s, purgedItemIds, position, isRecallItemPurged)
+        redactPurgedRecallNodesOnSession(s, purgedItemIds, position, checker.isConfirmedPurged)
       }
     }
     const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get(
@@ -5448,7 +5510,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (agentsSvc) {
       for (const a of agentsSvc.list()) {
         if (a?.session) {
-          redactPurgedRecallNodesOnSession(a.session, purgedItemIds, position, isRecallItemPurged)
+          redactPurgedRecallNodesOnSession(
+            a.session,
+            purgedItemIds,
+            position,
+            checker.isConfirmedPurged,
+          )
         }
       }
     }
@@ -5464,8 +5531,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         return decision
       }
 
-      // Redact any purged/forgotten historical recall nodes (and deleted/edited journal recalls across
-      // restarts) on the live Session surface BEFORE `AgentLoop.buildRequest` freezes `options` (`C-P1-02`)!
+      // Redact any confirmed-purged/forgotten historical recall nodes (and deleted/edited journal recalls
+      // across restarts) on the live Session surface BEFORE `AgentLoop.buildRequest` freezes `options` (`C-P1-02`).
+      // Transient read errors leave surface history intact and are guarded transiently in `llm/stream`.
+      const preStepChecker = makeJournalRecallChecker()
       redactPurgedRecallNodesOnSession(
         payload.agent.session,
         purgedItemIds,
@@ -5473,7 +5542,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           turn: payload.turn,
           step: payload.step,
         },
-        isRecallItemPurged,
+        preStepChecker.isConfirmedPurged,
       )
 
       const sid = String(payload.agent.session.id)
@@ -5727,26 +5796,38 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   // 3. Compaction Side-Channel Guard + Unfrozen Direct Stream Sanitizer (`Spec §4.1.3 & §5.4.2`)
   // Note: Frozen `AgentLoop` requests are sanitized upstream at the `Session` surface inside `agent/pre-step` (`C-P1-02`).
+  // When a transient disk read fault prevents verifying a journal recall on a frozen request, fail closed for this turn
+  // without mutating persisted session history (`P2-12`).
   ctx.on('llm/stream', (options, next) => {
+    const purpose = (options as { purpose?: string }).purpose
     try {
-      if (Array.isArray(options.messages) && !Object.isFrozen(options)) {
-        if ((options as { purpose?: string }).purpose === 'compaction') {
-          options.messages = options.messages.filter(
-            msg =>
-              !(
-                msg.role === 'user' &&
-                (msg.source as { kind?: string } | undefined)?.kind === 'apsis:memory-recall'
-              ),
-          )
-        } else {
-          options.messages = filterPurgedItemsFromRecallMessages(
-            options.messages,
-            purgedItemIds,
-            isRecallItemPurged,
-          )
+      if (Array.isArray(options.messages)) {
+        if (!Object.isFrozen(options)) {
+          if (purpose === 'compaction') {
+            options.messages = options.messages.filter(
+              msg =>
+                !(
+                  msg.role === 'user' &&
+                  (msg.source as { kind?: string } | undefined)?.kind === 'apsis:memory-recall'
+                ),
+            )
+          } else {
+            const checker = makeJournalRecallChecker()
+            options.messages = filterPurgedItemsFromRecallMessages(
+              options.messages,
+              purgedItemIds,
+              checker.isWithheldForStream,
+            )
+          }
+        } else if (purpose !== 'compaction') {
+          const checker = makeJournalRecallChecker()
+          if (checker.hasUnverifiableOrPurged(options.messages)) {
+            throw new JournalRecallUnverifiableError()
+          }
         }
       }
     } catch (err) {
+      if (err instanceof JournalRecallUnverifiableError) throw err
       reportError('memory:compaction-filter', err)
     }
     return next()
@@ -12721,10 +12802,37 @@ export function apply(ctx: Context, config: Config = {}): void {
     const agentId = assertSafeAgentSlug(opts.agentId)
     const offset = Math.max(0, Math.floor(opts.offset ?? 0))
     const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)))
+    const paths = topology.forAgent(agentId)
+    const dates = journalDates(topology.memoryRootDir, paths)
+    const hydratedCounts = hydratedAgentIds.has(agentId)
+      ? hydratedJournalDateCounts.get(agentId)
+      : undefined
     const entries: JournalEntry[] = []
     let total = 0
-    for (const { entry } of iterateJournal(topology.memoryRootDir, topology.forAgent(agentId))) {
-      if (total++ >= offset && entries.length < limit) entries.push(entry)
+    for (const date of dates) {
+      const needMore = entries.length < limit
+      const cachedCount = hydratedCounts?.has(date)
+        ? hydratedCounts.get(date)!
+        : getCachedJournalDayCount(topology.memoryRootDir, paths, date, journalDayStatCache)
+      if (!needMore) {
+        if (cachedCount !== undefined) {
+          total += cachedCount
+          continue
+        }
+        const day = readJournalDay(topology.memoryRootDir, paths, date, journalDayStatCache)
+        if (day) total += day.entries.length
+        continue
+      }
+      if (cachedCount !== undefined && total + cachedCount <= offset) {
+        total += cachedCount
+        continue
+      }
+      const day = readJournalDay(topology.memoryRootDir, paths, date, journalDayStatCache)
+      if (!day) continue
+      const ordered = [...day.entries].reverse()
+      for (const entry of ordered) {
+        if (total++ >= offset && entries.length < limit) entries.push(entry)
+      }
     }
     return { agentId, entries, total, hasMore: offset + entries.length < total }
   }
@@ -15230,6 +15338,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     pendingImportTasks.clear()
     pendingDreamTasks.clear()
     hydratedAgentIds.clear()
+    hydratedJournalDateCounts.clear()
+    journalDayStatCache.clear()
     inFlightInitialHydrate.clear()
     nonActionableColdSkipCache.clear()
     pendingEmbeddingBackfillAgents.clear()

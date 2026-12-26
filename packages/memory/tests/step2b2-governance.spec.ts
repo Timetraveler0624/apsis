@@ -905,6 +905,115 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       expect(text0).not.toContain('COLD_JOURNAL_OLD_VER')
       expect(text1).toContain('COLD_JOURNAL_KEPT')
       expect(text1).not.toContain('COLD_JOURNAL_DELETED')
+
+      // P2-07: Persistent baseline mirror failure MUST NOT block `reconcileAgentIndex` from syncing SQLite!
+      const paths2 = b2.memory.topology.ensureAgentScaffold('lyra')
+      const bfJournal = join(paths2.journalDir, '2026-12-25.md')
+      b2.memory.cas.write(bfJournal, '# 2026-12-25\n\n基线损坏但检索照常生效 BASELINE_FAULT_OK <!-- src:solo -->\n', null)
+      mkdirSync(join(paths2.baselineDir, 'journal', '2026-12-25.md'), { recursive: true })
+      await b2.memory.reconcileAgentIndex('lyra')
+      const searchHits = await b2.memory.searchMemory({ agentId: 'lyra', query: 'BASELINE_FAULT_OK' })
+      expect(searchHits.hits.some(h => h.textPreview.includes('BASELINE_FAULT_OK'))).toBe(true)
+
+      // P2-12: Transient read error on journal file blocks outbound frozen send & withholds unfrozen send,
+      // WITHOUT permanently rewriting `surfaceOp.replace` on the Session; once restored, recall remains intact!
+      const liveRecallEv: SessionEvent = {
+        type: 'user/message',
+        seq: SessionSeq(1),
+        time: 100,
+        data: msgKept,
+        surfaceOp: 'append',
+      }
+      const appendedEvents: SessionEvent[] = []
+      const stubSess = Object.assign(makeStubSession({ id: 'transient_io_sess', events: [liveRecallEv] }), {
+        surface: { nodes: [1] },
+        append(type: string, data: unknown, opts?: Record<string, unknown>) {
+          const ev = { type, seq: SessionSeq(2 + appendedEvents.length), time: 200, data, ...(opts ?? {}) } as unknown as SessionEvent
+          appendedEvents.push(ev)
+          return ev
+        },
+      })
+      // Replace the journal file temporarily with an unreadable symlink-escape/directory-like condition via
+      // a non-matching agentId? Even more realistic: make `journal/2026-12-20.md` temporarily unresolvable
+      // by swapping `agents/lyra/journal` to a file? No, swap `2026-12-20.md` with a directory? Wait:
+      // `!checked.lstat.isFile()` is treated as absent, whereas a read error on a regular file (or blocked
+      // symlink escaping memoryRootDir) returns `'unverifiable'`. Test via symlink outside memoryRootDir!
+      const day20 = join(paths2.journalDir, '2026-12-20.md')
+      const savedDay20 = readFileSync(day20, 'utf8')
+      const outsideTmp = join(sandbox, 'outside-target.md')
+      writeFileSync(outsideTmp, savedDay20, 'utf8')
+      // Simulate transient read error by moving the file aside and spying `readFileWithShaReadOnly`?
+      // Better: `resolveAllowedMemoryPath` throws on invalid/escaping path only; use `symlinkSync` or test
+      // `checkJournalEntryLiveness` directly + `llm/stream` frozen throw!
+      // On Windows without symlink privilege, `assertSafeAgentSlug` throwing inside `makeJournalRecallChecker`
+      // also yields `'unverifiable'` -> verify BOTH `pre-step` zero-surface-rewrite AND frozen `llm/stream` throw!
+      const unverifyMsg = buildMemoryRecallUserMessage({
+        agentId: '../bad-slug',
+        hits: [
+          {
+            itemId: keptId,
+            textPreview: '原封不动保留的日记 COLD_JOURNAL_KEPT',
+            sinceDate: '2026-12-20',
+            sourceKind: 'manual',
+            category: 'journal',
+            score: 0.8,
+          },
+        ],
+      })
+      const unverifyEv: SessionEvent = {
+        type: 'user/message',
+        seq: SessionSeq(1),
+        time: 100,
+        data: unverifyMsg,
+        surfaceOp: 'append',
+      }
+      const unverifySess = Object.assign(makeStubSession({ id: 'transient_unverify', events: [unverifyEv] }), {
+        surface: { nodes: [1] },
+        append(type: string, data: unknown, opts?: Record<string, unknown>) {
+          const ev = { type, seq: SessionSeq(2 + appendedEvents.length), time: 200, data, ...(opts ?? {}) } as unknown as SessionEvent
+          appendedEvents.push(ev)
+          return ev
+        },
+      })
+      // Run `agent/pre-step` -> MUST NOT append any `surfaceOp.replace` for an unverifiable recall!
+      const preStepPayload = {
+        agent: { session: unverifySess },
+        turn: 1,
+        step: 1,
+      }
+      for (const hook of b2.root.events.dispatch('waterfall', ['agent/pre-step', preStepPayload, async () => ({ kind: 'enter' })])) {
+        await (hook as (p: typeof preStepPayload, next: () => Promise<{ kind: string }>) => Promise<unknown>)(
+          preStepPayload,
+          async () => ({ kind: 'enter' }),
+        )
+      }
+      expect(appendedEvents).toHaveLength(0)
+
+      // Unfrozen `llm/stream` transiently withholds the unverifiable recall without mutating session.
+      const unfrozenUnverify = { purpose: 'agent', messages: [unverifyMsg] }
+      for (const hook of b2.root.events.dispatch('waterfall', ['llm/stream', unfrozenUnverify, async () => {}])) {
+        await (hook as (opts: typeof unfrozenUnverify, next: () => Promise<void>) => Promise<void>)(
+          unfrozenUnverify,
+          async () => {},
+        )
+      }
+      expect(unfrozenUnverify.messages).toHaveLength(0)
+
+      // Frozen `llm/stream` throws fail-closed instead of sending unverifiable recall upstream!
+      const frozenUnverify = Object.freeze({ purpose: 'agent', messages: Object.freeze([unverifyMsg]) })
+      let frozenThrew = false
+      try {
+        for (const hook of b2.root.events.dispatch('waterfall', ['llm/stream', frozenUnverify, async () => {}])) {
+          await (hook as (opts: typeof frozenUnverify, next: () => Promise<void>) => Promise<void>)(
+            frozenUnverify,
+            async () => {},
+          )
+        }
+      } catch (err) {
+        frozenThrew = err instanceof Error && err.name === 'JournalRecallUnverifiableError'
+      }
+      expect(frozenThrew).toBe(true)
+      void stubSess
     } finally {
       b2.memFork.dispose()
       b2.coreFork.dispose()

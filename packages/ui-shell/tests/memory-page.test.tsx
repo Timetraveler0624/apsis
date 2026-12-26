@@ -1176,11 +1176,16 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
         editBtn.click()
         await flushMicrotasks()
       })
-      // Search input, submit, and clear buttons must all be disabled while editing an atomic item
+      // Search input, submit, clear, and filter chips must all be disabled while editing an atomic item
       expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(true)
       expect(container.querySelector('[data-testid="memory-search-submit"]')!.disabled).toBe(true)
       expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(true)
-      // Cancel editing -> search controls re-enable
+      expect(container.querySelector('[data-testid="memory-filter-invalidated"]')!.disabled).toBe(true)
+      const sharedChip = container
+        .querySelectorAll('button')
+        .find(b => b.textContent?.includes(tEn('memoryPage.memories.includeShared')))!
+      expect(sharedChip.disabled).toBe(true)
+      // Cancel editing -> search controls and filter chips re-enable
       const cancelBtn = container
         .querySelector('[data-testid="memory-item-m_def0010a1b"]')!
         .querySelectorAll('button')
@@ -1191,6 +1196,8 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       })
       expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(false)
       expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(false)
+      expect(container.querySelector('[data-testid="memory-filter-invalidated"]')!.disabled).toBe(false)
+      expect(sharedChip.disabled).toBe(false)
     })
   })
 

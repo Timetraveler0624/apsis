@@ -179,7 +179,7 @@ export async function streamMedia(
 interface MediaHost {
   sessions: { get(id: string): { id: string; snapshotEvents(): readonly unknown[] } | undefined }
   sessionPersistence: {
-    open(id: string, mode: 'read', signal?: AbortSignal): Promise<{
+    open(id: string, mode: 'read', options?: { readonly signal?: AbortSignal }): Promise<{
       id: string
       read(offset?: number, length?: number, options?: { readonly signal?: AbortSignal }): Promise<{ events: readonly unknown[] }>
       close(): Promise<void>
@@ -204,12 +204,13 @@ async function resolveSingle(
   if (!safeMediaSessionId(id) || !/^sha256:[a-f0-9]{64}$/.test(digest)) return
   signal.throwIfAborted()
   const live = get('sessions')?.get(id)
+  const persistence = live ? undefined : get('sessionPersistence')
   const owns = (events: readonly unknown[]): MediaRef | undefined =>
     isGroupSessionEvents(events) ? undefined : sessionMedia(events).find(item => item.attachmentId === digest)
   const current = () => {
     const now = get('sessions')?.get(id)
     if (live) return now === live
-    if (now === undefined) return true
+    if (now === undefined) return get('sessionPersistence') === persistence
     return now.id === id && Boolean(owns(now.snapshotEvents()))
   }
   let events: readonly unknown[]
@@ -217,7 +218,7 @@ async function resolveSingle(
     if (live.id !== id) return
     events = live.snapshotEvents()
   } else {
-    const handle = await get('sessionPersistence')?.open(id, 'read', signal)
+    const handle = await persistence?.open(id, 'read', { signal })
     if (!handle) return
     let closed = false
     const closeOnce = async () => {
@@ -238,6 +239,8 @@ async function resolveSingle(
     if (activated !== undefined) {
       if (activated.id !== id) return
       events = activated.snapshotEvents()
+    } else if (get('sessionPersistence') !== persistence) {
+      return
     }
   }
   // Rooms must use the room route, including its public-message and lifecycle fences.

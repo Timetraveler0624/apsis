@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs'
+import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { CasConflictError, readFileWithShaReadOnly, sha256Utf8, type CasFileStore } from './cas-fs.js'
 import { resolveAllowedMemoryPath, type AgentMemoryPaths } from './layout.js'
@@ -65,24 +65,118 @@ export function journalEntries(
   return entries
 }
 
-export function readJournalDay(root: string, paths: AgentMemoryPaths, date: string) {
+export interface JournalDayStatEntry {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly count: number
+}
+
+export type JournalLiveness = 'present' | 'absent' | 'unverifiable'
+
+export type JournalDayLivenessCache = Map<
+  string,
+  ReturnType<typeof readJournalDay> | 'unverifiable'
+>
+
+export function readJournalDay(
+  root: string,
+  paths: AgentMemoryPaths,
+  date: string,
+  statCache?: Map<string, JournalDayStatEntry>,
+) {
   if (!isJournalDate(date)) return null
   const path = join(paths.journalDir, date + '.md')
   const checked = resolveAllowedMemoryPath(root, paths.agentDir, path)
-  if (!checked.exists || !checked.lstat?.isFile()) return null
+  if (!checked.exists || !checked.lstat?.isFile()) {
+    statCache?.delete(checked.realPath)
+    return null
+  }
   const file = readFileWithShaReadOnly(checked.realPath)
-  if (!file.sha256) return null
+  if (!file.sha256) {
+    statCache?.delete(checked.realPath)
+    return null
+  }
   const doc = parseJournalDocument(file.content)
+  const entries = journalEntries(paths.agentId, date, doc, file.sha256)
+  if (statCache) {
+    try {
+      const st = lstatSync(checked.realPath)
+      if (st.isFile()) {
+        statCache.set(checked.realPath, {
+          mtimeMs: Math.trunc(st.mtimeMs),
+          size: st.size,
+          count: entries.length,
+        })
+      }
+    } catch {
+      // Non-fatal cache miss
+    }
+  }
   return {
     path, doc, content: file.content, sha256: file.sha256, mtimeMs: file.mtimeMs,
-    entries: journalEntries(paths.agentId, date, doc, file.sha256),
+    entries,
   }
+}
+
+/**
+ * Returns the cached entry count for `date` if the file's `(mtimeMs, size)` matches `statCache`,
+ * avoiding a full UTF-8 file read when skipping or counting untouched dates during pagination.
+ */
+export function getCachedJournalDayCount(
+  root: string,
+  paths: AgentMemoryPaths,
+  date: string,
+  statCache: Map<string, JournalDayStatEntry>,
+): number | undefined {
+  if (!isJournalDate(date)) return 0
+  const path = join(paths.journalDir, date + '.md')
+  const checked = resolveAllowedMemoryPath(root, paths.agentDir, path)
+  if (!checked.exists || !checked.lstat?.isFile()) {
+    statCache.delete(checked.realPath)
+    return 0
+  }
+  const cached = statCache.get(checked.realPath)
+  if (!cached) return undefined
+  if (Math.trunc(checked.lstat.mtimeMs) === cached.mtimeMs && checked.lstat.size === cached.size) {
+    return cached.count
+  }
+  return undefined
 }
 
 export function findJournalEntry(root: string, paths: AgentMemoryPaths, entryId: string) {
   const date = journalDateFromId(entryId)
   if (!date) return undefined
   return readJournalDay(root, paths, date)?.entries.find(e => e.entryId === entryId)
+}
+
+/**
+ * Checks whether a recalled journal entry still exists on disk while distinguishing
+ * confirmed deletion (`absent`) from transient read/permission errors (`unverifiable`).
+ * Accepts a per-pass `dayCache` so multiple recalls from the same date read the file at most once.
+ */
+export function checkJournalEntryLiveness(
+  root: string,
+  paths: AgentMemoryPaths,
+  entryId: string,
+  dayCache?: JournalDayLivenessCache,
+): JournalLiveness {
+  const date = journalDateFromId(entryId)
+  if (!date) return 'absent'
+  const cacheKey = `${paths.agentId}:${date}`
+  let cached: ReturnType<typeof readJournalDay> | 'unverifiable' | undefined
+  if (dayCache?.has(cacheKey)) {
+    cached = dayCache.get(cacheKey)
+  } else {
+    try {
+      cached = readJournalDay(root, paths, date)
+    } catch {
+      cached = 'unverifiable'
+    }
+    dayCache?.set(cacheKey, cached)
+  }
+  if (cached === 'unverifiable') return 'unverifiable'
+  if (!cached) return 'absent'
+  return cached.entries.some(e => e.entryId === entryId) ? 'present' : 'absent'
 }
 
 export function* iterateJournal(

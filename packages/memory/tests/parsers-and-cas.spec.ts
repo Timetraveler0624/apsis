@@ -20,7 +20,16 @@ import {
   stripJournalParagraphsBySession,
 } from '../src/index.js'
 import { appendJournalParagraph } from '../src/parser/journal-doc.js'
-import { isPureHtmlComment, journalEntries, mutateJournal, readJournalDay } from '../src/journal.js'
+import {
+  checkJournalEntryLiveness,
+  getCachedJournalDayCount,
+  isPureHtmlComment,
+  journalEntries,
+  mutateJournal,
+  readJournalDay,
+  type JournalDayLivenessCache,
+  type JournalDayStatEntry,
+} from '../src/journal.js'
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -360,5 +369,22 @@ describe('Plaintext Contracts: Canonical Idempotent Parsers, Code-Fence/Heading 
     expect(bfRes.entry?.text).toBe('主文件已原子落盘')
     expect(bfRes.baselineError).toBeDefined()
     expect(cas.read(baseFailFile).content).toContain('主文件已原子落盘')
+
+    // 5. P2-11 & P2-12: Stat-validated journal count cache & per-pass dayCache avoid redundant disk reads.
+    const statCache = new Map<string, JournalDayStatEntry>()
+    const cachedDay = readJournalDay(memDir, paths, '2026-12-24', statCache)!
+    expect(cachedDay.entries).toHaveLength(1)
+    expect(getCachedJournalDayCount(memDir, paths, '2026-12-24', statCache)).toBe(1)
+
+    const dayCache: JournalDayLivenessCache = new Map()
+    const entryId = cachedDay.entries[0]!.entryId
+    expect(checkJournalEntryLiveness(memDir, paths, entryId, dayCache)).toBe('present')
+    expect(dayCache.size).toBe(1)
+    // Missing ID on same cached date returns 'absent' without adding another cache entry.
+    expect(checkJournalEntryLiveness(memDir, paths, 'j_20261224_00000000000000000000', dayCache)).toBe('absent')
+    expect(dayCache.size).toBe(1)
+    // Pre-seeded 'unverifiable' sentinel propagates cleanly without misreporting 'absent'.
+    dayCache.set('lyra:2026-12-24', 'unverifiable')
+    expect(checkJournalEntryLiveness(memDir, paths, entryId, dayCache)).toBe('unverifiable')
   })
 })

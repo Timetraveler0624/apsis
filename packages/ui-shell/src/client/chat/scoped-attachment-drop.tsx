@@ -155,6 +155,9 @@ export function isDropScopeEligibleForNode(
 interface MountedAttachmentInstance {
   getAnchor(): HTMLElement | null
   getCanAcceptDrop(): boolean
+  getComposerCard(): Element | null
+  intakeFiles(files: readonly File[], directories?: ReadonlySet<File>): void
+  clearError(): void
 }
 
 interface ActiveDropSnapshot {
@@ -179,7 +182,9 @@ const IDLE_HOVER_SNAPSHOT: DragHoverSnapshot = Object.freeze({
 
 const mountedInstances = new Set<MountedAttachmentInstance>()
 const hoverSubscribers = new Set<() => void>()
+const replayingPasteEvents = new WeakSet<Event>()
 
+let lastFocusedInstance: MountedAttachmentInstance | null = null
 let activeDropSnapshot: ActiveDropSnapshot | null = null
 let nextDropToken = 0
 let hoverSnapshot: DragHoverSnapshot = IDLE_HOVER_SNAPSHOT
@@ -238,6 +243,133 @@ function resolveEligibleMountedInstance(
     }
   }
   return null
+}
+
+const EDITABLE_TARGET_SELECTOR = 'input, textarea, [contenteditable=""], [contenteditable="true"]'
+
+function extractClipboardFiles(data: DataTransfer): File[] {
+  const direct = Array.from(data.files ?? [])
+  if (direct.length > 0) return direct
+  return Array.from(data.items ?? [])
+    .filter(item => item.kind === 'file')
+    .map(item => item.getAsFile())
+    .filter((file): file is File => file !== null)
+}
+
+function isEditableElement(target: EventTarget | null): Element | null {
+  const el = toClosestElement(target)
+  if (!el || typeof el.closest !== 'function') return null
+  return el.closest(EDITABLE_TARGET_SELECTOR)
+}
+
+function resolvePasteInstance(target: EventTarget | null): {
+  readonly instance: MountedAttachmentInstance | null
+  readonly insideCard: boolean
+} {
+  const el = toClosestElement(target)
+  const hitCard = el && typeof el.closest === 'function' ? el.closest('[data-composer-card]') : null
+  if (hitCard) {
+    for (const instance of mountedInstances) {
+      if (instance.getComposerCard() === hitCard && !isNodeDropInactive(instance.getAnchor())) {
+        return { instance, insideCard: true }
+      }
+    }
+    return { instance: null, insideCard: true }
+  }
+  // Never steal clipboard pastes aimed at Lounge or unrelated editable inputs (Settings, Memory, etc.).
+  const hitScope = resolveTargetDropScope(target)
+  if (hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge') {
+    return { instance: null, insideCard: false }
+  }
+  if (isEditableElement(target)) {
+    return { instance: null, insideCard: false }
+  }
+  if (
+    lastFocusedInstance &&
+    mountedInstances.has(lastFocusedInstance) &&
+    !isNodeDropInactive(lastFocusedInstance.getAnchor())
+  ) {
+    return { instance: lastFocusedInstance, insideCard: false }
+  }
+  return {
+    instance: resolveEligibleMountedInstance(target, false),
+    insideCard: false,
+  }
+}
+
+function replayPlainTextPaste(
+  target: EventTarget | null,
+  plainText: string,
+  htmlText: string,
+): void {
+  if (!plainText && !htmlText) return
+  const editable = isEditableElement(target)
+  if (!editable) return
+  const maybeInput = editable as Partial<HTMLTextAreaElement> & {
+    dispatchEvent?(ev: Event): boolean
+  }
+  if (
+    typeof maybeInput.setRangeText === 'function' &&
+    (editable.tagName === 'TEXTAREA' || editable.tagName === 'INPUT')
+  ) {
+    const start = maybeInput.selectionStart ?? (maybeInput.value?.length ?? 0)
+    const end = maybeInput.selectionEnd ?? start
+    maybeInput.setRangeText(plainText, start, end, 'end')
+    if (typeof Event === 'function' && typeof maybeInput.dispatchEvent === 'function') {
+      maybeInput.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    return
+  }
+  // Lexical / contenteditable composers consume synthetic `ClipboardEvent` via `instanceof ClipboardEvent`.
+  if (typeof editable.dispatchEvent !== 'function') return
+  let synthetic: Event | null = null
+  if (typeof ClipboardEvent === 'function' && typeof DataTransfer === 'function') {
+    try {
+      const dt = new DataTransfer()
+      if (plainText) dt.setData('text/plain', plainText)
+      if (htmlText) dt.setData('text/html', htmlText)
+      synthetic = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      })
+    } catch {
+      synthetic = null
+    }
+  }
+  if (!synthetic) {
+    const EventCtor =
+      typeof ClipboardEvent === 'function'
+        ? ClipboardEvent
+        : typeof Event === 'function'
+          ? Event
+          : null
+    if (!EventCtor) return
+    const types: string[] = []
+    if (plainText) types.push('text/plain')
+    if (htmlText) types.push('text/html')
+    const textOnlyClipboard = {
+      files: [] as unknown as FileList,
+      items: [] as unknown as DataTransferItemList,
+      types,
+      getData(format: string): string {
+        if (format === 'text/plain' || format === 'Text') return plainText
+        if (format === 'text/html') return htmlText
+        return ''
+      },
+    }
+    synthetic = new EventCtor('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(synthetic, 'clipboardData', {
+      configurable: true,
+      value: textOnlyClipboard,
+    })
+  }
+  replayingPasteEvents.add(synthetic)
+  try {
+    editable.dispatchEvent(synthetic)
+  } finally {
+    replayingPasteEvents.delete(synthetic)
+  }
 }
 
 function resetDshOverlayIfNeeded(win: Window | null): void {
@@ -390,10 +522,51 @@ function installGlobalDropTracker(): (() => void) | null {
     }
   }
 
+  const handleDocumentFocusInCapture = (event: Event): void => {
+    const el = toClosestElement(event.target)
+    const card = el && typeof el.closest === 'function' ? el.closest('[data-composer-card]') : null
+    if (!card) return
+    for (const instance of mountedInstances) {
+      if (instance.getComposerCard() === card && !isNodeDropInactive(instance.getAnchor())) {
+        lastFocusedInstance = instance
+        break
+      }
+    }
+  }
+
+  const handleDocumentPasteCapture = (event: Event): void => {
+    if (event.defaultPrevented || replayingPasteEvents.has(event)) return
+    const clipEv = event as ClipboardEvent
+    const data = clipEv.clipboardData
+    if (!data) return
+    const files = extractClipboardFiles(data)
+    if (files.length === 0) return
+    const { instance, insideCard } = resolvePasteInstance(event.target)
+    if (!instance || !instance.getCanAcceptDrop()) return
+    if (!files.some(file => mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT)) {
+      instance.clearError()
+      return
+    }
+    const plainText = typeof data.getData === 'function' ? data.getData('text/plain') : ''
+    const htmlText = typeof data.getData === 'function' ? data.getData('text/html') : ''
+    event.preventDefault()
+    if (typeof event.stopImmediatePropagation === 'function') {
+      event.stopImmediatePropagation()
+    } else {
+      event.stopPropagation()
+    }
+    instance.intakeFiles(files)
+    if (insideCard && (plainText || htmlText)) {
+      replayPlainTextPaste(event.target, plainText, htmlText)
+    }
+  }
+
   doc.addEventListener('dragenter', handleDragHoverCapture, true)
   doc.addEventListener('dragover', handleDragHoverCapture, true)
   doc.addEventListener('dragleave', handleDragLeaveCapture, true)
   doc.addEventListener('drop', handleDropCapture, true)
+  doc.addEventListener('focusin', handleDocumentFocusInCapture, true)
+  doc.addEventListener('paste', handleDocumentPasteCapture, true)
 
   if (body && typeof body.addEventListener === 'function') {
     body.addEventListener('dragenter', handleBodyBubbleDrag, false)
@@ -413,6 +586,8 @@ function installGlobalDropTracker(): (() => void) | null {
     doc.removeEventListener('dragover', handleDragHoverCapture, true)
     doc.removeEventListener('dragleave', handleDragLeaveCapture, true)
     doc.removeEventListener('drop', handleDropCapture, true)
+    doc.removeEventListener('focusin', handleDocumentFocusInCapture, true)
+    doc.removeEventListener('paste', handleDocumentPasteCapture, true)
     if (body && typeof body.removeEventListener === 'function') {
       body.removeEventListener('dragenter', handleBodyBubbleDrag, false)
       body.removeEventListener('dragover', handleBodyBubbleDrag, false)
@@ -425,6 +600,7 @@ function installGlobalDropTracker(): (() => void) | null {
       win.removeEventListener('drop', handleWindowDropEnd, false)
     }
     clearActiveDropSnapshot()
+    lastFocusedInstance = null
     dshOverlayMayBeOpen = false
     publishHoverSnapshot(IDLE_HOVER_SNAPSHOT)
   }
@@ -437,6 +613,9 @@ function registerMountedInstance(instance: MountedAttachmentInstance): () => voi
   }
   return () => {
     mountedInstances.delete(instance)
+    if (lastFocusedInstance === instance) {
+      lastFocusedInstance = null
+    }
     if (mountedInstances.size === 0 && trackerTeardown !== null) {
       const teardown = trackerTeardown
       trackerTeardown = null
@@ -510,30 +689,9 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, resolve
         input.value = ''
         intake(files)
       }
-      const pasted = (event: ClipboardEvent) => {
-        const data = event.clipboardData
-        if (!data) return
-        const direct = Array.from(data.files ?? [])
-        const files = direct.length > 0
-          ? direct
-          : Array.from(data.items ?? [])
-              .filter(item => item.kind === 'file')
-              .map(item => item.getAsFile())
-              .filter((file): file is File => file !== null)
-        if (!files.length) return
-        if (!files.some(file => mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT)) {
-          setError(undefined)
-          return
-        }
-        event.preventDefault()
-        event.stopImmediatePropagation()
-        intake(files)
-      }
       card.addEventListener('change', picked, true)
-      card.addEventListener('paste', pasted as EventListener, true)
       return () => {
         card.removeEventListener('change', picked, true)
-        card.removeEventListener('paste', pasted as EventListener, true)
       }
     }, [intake])
     useEffect(() => { setError(undefined) }, [props.sessionId])
@@ -542,9 +700,12 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, resolve
       const instance: MountedAttachmentInstance = {
         getAnchor: () => anchorRef.current,
         getCanAcceptDrop: () => Boolean(propsRef.current.canAcceptDrop),
+        getComposerCard: () => anchorRef.current?.closest('[data-composer-card]') ?? null,
+        intakeFiles: (files, directories) => intake(files, directories),
+        clearError: () => setError(undefined),
       }
       return registerMountedInstance(instance)
-    }, [])
+    }, [intake])
 
     const nativeInjected = useMemo<Readonly<Record<string, unknown>>>(() => {
       if (!nativeEntry?.inject) return EMPTY_RECORD

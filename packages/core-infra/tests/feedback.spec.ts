@@ -80,6 +80,19 @@ describe('Feedback redaction', () => {
     expect(clean).toBe('{"password": "[REDACTED]", "token": "[REDACTED]", "api_key": \'[REDACTED]\'}')
     expect(redactFeedback(clean)).toBe(clean)
 
+    // Unclosed / truncated quotes and multiline quoted secrets must also be masked idempotently.
+    for (const edge of [
+      'token="synthetic private value',
+      'token="synthetic private\\"',
+      'password="line one private\nline two private"',
+      'secret=\'unclosed single private\nnext line visible',
+    ]) {
+      const masked = redactFeedback(edge)
+      expect(masked).not.toContain('private')
+      expect(redactFeedback(masked)).toBe(masked)
+    }
+    expect(redactFeedback('secret=\'unclosed single private\nnext line visible')).toContain('next line visible')
+
     const identity = { home: '/vol/fixture-login', username: 'fixture-login' }
     const report = cleanReport({
       ...sample,

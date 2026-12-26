@@ -805,10 +805,13 @@ export function MemoryBrowserTab({
                   {isSearchMode && (
                     <button
                       type="button"
-                      disabled={journalActive}
+                      disabled={journalActive || editingItem !== null}
                       aria-pressed={includeSharedInSearch}
                       className={cx(css.toggleChip, includeSharedInSearch && css.toggleChipActive)}
-                      onClick={() => setIncludeSharedInSearch(prev => !prev)}
+                      onClick={() => {
+                        if (editingItem !== null) return
+                        setIncludeSharedInSearch(prev => !prev)
+                      }}
                     >
                       <span className={css.toggleChipCheck} aria-hidden="true">
                         {includeSharedInSearch && (
@@ -830,12 +833,15 @@ export function MemoryBrowserTab({
                   )}
                   <button
                     type="button"
-                    disabled={journalActive}
+                    disabled={journalActive || editingItem !== null}
                     aria-pressed={includeInvalidated}
                     title={t('memoryPage.memories.includeInvalidatedHint')}
                     className={cx(css.toggleChip, includeInvalidated && css.toggleChipActive)}
                     data-testid="memory-filter-invalidated"
-                    onClick={() => setIncludeInvalidated(prev => !prev)}
+                    onClick={() => {
+                      if (editingItem !== null) return
+                      setIncludeInvalidated(prev => !prev)
+                    }}
                   >
                     <span className={css.toggleChipCheck} aria-hidden="true">
                       {includeInvalidated && (
@@ -857,10 +863,14 @@ export function MemoryBrowserTab({
                   {!isSearchMode && (
                     <button
                       type="button"
+                      disabled={editingItem !== null}
                       aria-pressed={includeArchived}
                       className={cx(css.toggleChip, includeArchived && css.toggleChipActive)}
                       data-testid="memory-filter-archived"
-                      onClick={() => setIncludeArchived(prev => !prev)}
+                      onClick={() => {
+                        if (editingItem !== null) return
+                        setIncludeArchived(prev => !prev)
+                      }}
                     >
                       <span className={css.toggleChipCheck} aria-hidden="true">
                         {includeArchived && (

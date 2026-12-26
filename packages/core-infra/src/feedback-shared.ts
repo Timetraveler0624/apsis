@@ -122,7 +122,10 @@ export function redactFeedback(
     .replace(/(\b[a-z][\w+.-]*:\/\/)[^\s/?#]+@/gi, '$1[REDACTED]@')
     .replace(/(\bBearer\s+)[^\s,;"'<>]+/gi, '$1[REDACTED]')
     .replace(/([?&]key=)[^&#\s"'<>;,]+/gi, '$1[REDACTED]')
-    .replace(/((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2/gi, '$1$2[REDACTED]$2')
+    .replace(
+      /((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)(["'])(?:(?:\\.|(?!\2)[^\\])*(\2)|[^\r\n]*)/gi,
+      (_match, prefix: string, quote: string, close?: string) => `${prefix}${quote}[REDACTED]${close ?? ''}`,
+    )
     .replace(/((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)[^&#\s"'<>;,]+/gi, '$1[REDACTED]')
     .replace(/(?<![a-z0-9])(?:sk-(?:ant-|or-)?|gh[pousr]_|github_pat_|AIza|xox[baprs]-)[\w.+/=-]+/gi, '[REDACTED]')
   if (local?.home && local.home.length > 1) {

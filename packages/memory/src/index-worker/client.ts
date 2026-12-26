@@ -7,7 +7,12 @@ import {
   normalizeEmbeddingConfig,
   type EmbeddingUsageMeta,
 } from '../embedding/index.js'
-import { journalDates, readJournalDay, syncJournalBaseline } from '../journal.js'
+import {
+  journalDates,
+  readJournalDay,
+  syncJournalBaseline,
+  type JournalDayStatEntry,
+} from '../journal.js'
 import { toPosixRelPath, type MemoryStorageTopology } from '../layout.js'
 import {
   extractAtomicItems,
@@ -526,10 +531,15 @@ export class MemoryIndexWorkerClient {
     readonly syncEmbeddingsIfCached?: boolean
     /** Live continuation predicate checked before and between embedding backfill batches (`P1-07`). */
     readonly shouldContinueEmbedding?: () => boolean
+    /** Optional stat-validated journal day-count cache populated during reconcile (`P2-11`). */
+    readonly journalDayStatCache?: Map<string, JournalDayStatEntry>
+    /** Non-fatal hook called when mirroring a journal baseline fails (`P2-07`). */
+    readonly onBaselineError?: (err: unknown) => void
   }): Promise<{
     readonly syncedFiles: number
     readonly normalizedManualItems: number
     readonly duplicateItemIds: readonly string[]
+    readonly journalDateCounts: Readonly<Record<string, number>>
   }> {
     const sqliteExisted = existsSync(this.sqliteFilePath)
     const watermarks = !options.forceFull && sqliteExisted ? await this.getWatermarks() : {}
@@ -658,14 +668,21 @@ export class MemoryIndexWorkerClient {
     // Authoritative day files participate in the same watermark, FTS and vector lifecycle.
     const root = options.topology.memoryRootDir
     const baselines = new Set(journalDates(root, paths, true))
+    const journalDateCounts: Record<string, number> = {}
     for (const date of journalDates(root, paths)) {
-      const day = readJournalDay(root, paths, date)
+      const day = readJournalDay(root, paths, date, options.journalDayStatCache)
       if (!day) continue
+      journalDateCounts[date] = day.entries.length
       const relPath = toPosixRelPath(root, day.path)
       allRelPaths.add(relPath)
       const dirty = options.forceFull || watermarks[relPath] !== day.sha256
       if (!baselines.delete(date) || dirty) {
-        syncJournalBaseline(root, paths, options.cas, date, day.content)
+        try {
+          syncJournalBaseline(root, paths, options.cas, date, day.content)
+        } catch (err) {
+          // Baseline is a derived mirror; never let a mirror IO failure block authoritative indexing.
+          options.onBaselineError?.(err)
+        }
       }
       if (!dirty) continue
       dirtyPayloads.push({
@@ -677,7 +694,11 @@ export class MemoryIndexWorkerClient {
       })
     }
     for (const date of baselines) {
-      syncJournalBaseline(root, paths, options.cas, date, null)
+      try {
+        syncJournalBaseline(root, paths, options.cas, date, null)
+      } catch (err) {
+        options.onBaselineError?.(err)
+      }
     }
 
     if (options.forceFull || !sqliteExisted) {
@@ -734,6 +755,7 @@ export class MemoryIndexWorkerClient {
       syncedFiles: dirtyPayloads.length,
       normalizedManualItems,
       duplicateItemIds: [...duplicates].sort(),
+      journalDateCounts,
     }
   }
 

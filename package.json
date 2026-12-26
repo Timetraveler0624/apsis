@@ -18,6 +18,7 @@
     "package:mac": "pnpm --filter @apsis-ai/desktop run package:mac",
     "package:linux": "pnpm --filter @apsis-ai/desktop run package:linux",
     "smoke:packaged": "pnpm --filter @apsis-ai/desktop run smoke:packaged",
+    "lint:tokens": "pnpm --filter @apsis-ai/ui-shell run lint:tokens",
     "build": "pnpm -r --if-present run build",
     "typecheck": "pnpm -r --if-present run typecheck",
     "test": "pnpm -r --if-present run test"

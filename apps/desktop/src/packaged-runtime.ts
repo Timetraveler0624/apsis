@@ -17,7 +17,7 @@ function verifyNodeRuntimeVersion(nodeBin: string, env: NodeJS.ProcessEnv): void
   }
 }
 
-/** Resolve the interpreter independently of the packaged layout (also used by external Node overrides). */
+/** Only Electron's Node runtime understands the virtual filesystem of a packaged Host. */
 export function resolveDesktopRuntime(options: {
   readonly isPackaged: boolean
   readonly resourcesPath: string
@@ -27,7 +27,7 @@ export function resolveDesktopRuntime(options: {
   readonly verifyNode?: typeof verifyNodeRuntimeVersion
 }) {
   const { isPackaged, resourcesPath, env = process.env, nodeVersion = process.versions.node } = options
-  const embedded = env.APSIS_NODE_BINARY === undefined && (isPackaged || env.APSIS_USE_EMBEDDED_NODE === '1')
+  const embedded = isPackaged || (env.APSIS_NODE_BINARY === undefined && env.APSIS_USE_EMBEDDED_NODE === '1')
   const command = embedded ? (options.execPath ?? process.execPath) : (env.APSIS_NODE_BINARY ?? 'node')
   const childEnv: NodeJS.ProcessEnv = { ...env, APSIS_DESKTOP_SHELL: '1' }
   if (embedded) {
@@ -35,6 +35,13 @@ export function resolveDesktopRuntime(options: {
       throw new Error(`[apsis-desktop] Embedded Node.js v${nodeVersion} does not satisfy ${REQUIRED_NODE_RANGE}.`)
     }
     childEnv.ELECTRON_RUN_AS_NODE = '1'
+    if (isPackaged) {
+      delete childEnv.ELECTRON_NO_ASAR
+      delete childEnv.APSIS_NODE_BINARY
+      delete childEnv.APSIS_USE_EMBEDDED_NODE
+      delete childEnv.APSIS_BUNDLED_PNPM_ENTRY
+      delete childEnv.APSIS_BUNDLED_NODE_BIN_DIR
+    }
   } else {
     delete childEnv.ELECTRON_RUN_AS_NODE
     const verify = options.verifyNode ?? verifyNodeRuntimeVersion

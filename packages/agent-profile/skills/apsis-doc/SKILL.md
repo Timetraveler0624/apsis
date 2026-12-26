@@ -9,6 +9,8 @@ Use this skill alongside `dsh-doc` whenever answering questions about **Apsis**,
 
 Everything in this skill — including the YAML AST helper script `scripts/apsis-config-helper.mjs` — runs **on demand** so idle chat sessions pay zero extra tool-schema tokens.
 
+In a packaged desktop session, if the reported skill path contains an `app.asar` directory segment, use the sibling `app.asar.unpacked` segment for the helper's physical path. Both system Node and the bundled interpreter can run that copy.
+
 ## Golden Safety Rules for Conversational Customization
 
 1. **Inspect Live Runtime First (Match Active Session Mode)**:

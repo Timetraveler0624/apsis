@@ -18,6 +18,7 @@ const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
 const DESKTOP_PEEK_NAV_CHANNEL = 'apsis:desktop:peek-pending-navigation'
 const DESKTOP_ACK_NAV_CHANNEL = 'apsis:desktop:ack-pending-navigation'
 const DESKTOP_FLUSH_STORAGE_CHANNEL = 'apsis:desktop:flush-storage'
+const UPDATE_CHANNEL = 'apsis:desktop:update:'
 
 const VALID_SOURCES = new Set(['light', 'dark', 'system'])
 const TITLEBAR_HEIGHT = process.platform === 'win32' || process.platform === 'linux' || process.platform === 'darwin' ? 36 : 0
@@ -126,6 +127,22 @@ contextBridge.exposeInMainWorld(
     peekPendingNavigation: () => ipcRenderer.invoke(DESKTOP_PEEK_NAV_CHANNEL),
     ackPendingNavigation: (id) => ipcRenderer.invoke(DESKTOP_ACK_NAV_CHANNEL, id),
     flushStorage: () => ipcRenderer.send(DESKTOP_FLUSH_STORAGE_CHANNEL),
+    getUpdateState: () => ipcRenderer.invoke(UPDATE_CHANNEL + 'get'),
+    onUpdateState: (callback) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event, state) => callback(Object.freeze(state))
+      ipcRenderer.on(UPDATE_CHANNEL + 'state', listener)
+      return () => ipcRenderer.removeListener(UPDATE_CHANNEL + 'state', listener)
+    },
+    checkForUpdates: () => ipcRenderer.invoke(UPDATE_CHANNEL + 'check'),
+    setAutoCheckUpdates: (enabled) => ipcRenderer.invoke(UPDATE_CHANNEL + 'auto', enabled),
+    restartAndInstallUpdate: () => {
+      // Synchronously persist all live composers before Chromium flushes localStorage.
+      const saved = window.dispatchEvent(new Event('apsis:before-update', { cancelable: true }))
+      if (saved) ipcRenderer.send(DESKTOP_FLUSH_STORAGE_CHANNEL)
+      return ipcRenderer.invoke(UPDATE_CHANNEL + 'install', saved)
+    },
+    openUpdateDownload: () => ipcRenderer.invoke(UPDATE_CHANNEL + 'open'),
   }),
 )
 

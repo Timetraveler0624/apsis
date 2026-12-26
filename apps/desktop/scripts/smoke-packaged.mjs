@@ -5,7 +5,6 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { verifyRuntime } from './verify-runtime.mjs'
 
 const windows = process.platform === 'win32'
@@ -24,7 +23,7 @@ const system32 = windows ? join(process.env.SystemRoot, 'System32') : ''
 // Windows environment keys are case insensitive. Remove all Path/PATH variants and
 // inherited workspace, package-manager and Node settings before starting any child.
 const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  !/^(?:path$|node_|npm_|pnpm_|corepack_|apsis_|dsh_|electron_run_as_node$|electron_override_dist_path$|(?:http|https|all|no)_proxy$)/i.test(key)))
+  !/^(?:path$|node_|npm_|pnpm_|corepack_|apsis_|dsh_|electron_run_as_node$|electron_no_asar$|electron_override_dist_path$|(?:http|https|all|no)_proxy$)/i.test(key)))
 const emptyPathDir = join(scratch, 'empty-path')
 mkdirSync(emptyPathDir)
 clean.PATH = windows ? `${system32};${process.env.SystemRoot}` : emptyPathDir
@@ -161,7 +160,7 @@ try {
   const unpacked = mac ? join(isolatedAppRoot, 'Contents') : isolatedAppRoot
   const executable = join(unpacked, windows ? 'Apsis.exe' : mac ? 'MacOS/Apsis' : 'apsis')
   const resources = join(unpacked, mac ? 'Resources' : 'resources')
-  const host = join(resources, 'host')
+  const host = join(resources, 'app.asar', 'host')
   const runtime = join(resources, 'runtime')
   const bin = join(runtime, 'bin')
   const pnpm = join(runtime, 'pnpm/bin/pnpm.mjs')
@@ -170,9 +169,7 @@ try {
   assert.equal(versions.arch, process.arch)
   assert.equal(versions.pnpmVersion, '11.28.5')
   assert.equal(versions.nodeVersion, '24.22.3')
-  verifyRuntime(resources, versions)
-
-  const { desktopPnpmInvocation } = await import(pathToFileURL(join(host, 'lib/desktop-pnpm.js')).href)
+  verifyRuntime(resources, versions, { packaged: true })
   console.log('Smoke PATH =', isolated.PATH)
 
   // 1. Out-of-repo Desktop cold boot & UI takeover check
@@ -192,6 +189,15 @@ try {
   assert.equal(result.hostWorkerPath, join(host, 'lib/ipc-worker.js'))
   assert.equal(result.apsisUiMounted, true)
   assert.equal(result.apsisDesktopProbe.exposed, true)
+  assert.equal(result.apsisDesktopProbe.updateState.status, 'disabled')
+  assert.equal(result.apsisDesktopProbe.updateCheck.status, 'disabled')
+  assert.equal(result.apsisDesktopProbe.updateState.currentVersion, versions.apsisVersion)
+  const assets = result.apsisDesktopProbe.assets
+  assert.equal(assets.length, 4)
+  for (const { path, status, type, bytes } of assets) {
+    assert(status === 200 && bytes > 512 && /woff2|webp|png|javascript/.test(type), 'Invalid ui-shell resource ' + path)
+  }
+  console.log('PASS ui-shell fonts, backdrops, brand and artifact runtime served from ASAR')
   assert.deepEqual(result.preloadErrors, [])
   assert.equal(result.trayActive, true)
   assert.equal(result.iconTelemetry.usedFallback, false)
@@ -203,8 +209,22 @@ try {
   console.log(`PASS ${result.pageTitle} | ${result.hostRuntimeKind} | bundled pnpm | PID ${result.hostPid} exited`)
 
   // 2. Bundled node / pnpm / dsh shims + offline install via BOTH plugin-manager AND dshmarket (P0-01)
-  const invocation = desktopPnpmInvocation(pnpm, bin, executable, isolated.PATH)
+  // Resolve the real packaged invocation inside Electron. System Node cannot import ASAR entries.
+  const invocation = JSON.parse(await run(executable, [
+    '--expose-internals', '--input-type=module', '-e',
+    "import {pathToFileURL} from 'node:url'; const {desktopPnpmInvocation} = await import(pathToFileURL(process.argv[1]).href); console.log(JSON.stringify(desktopPnpmInvocation(process.argv[2],process.argv[3])))",
+    join(host, 'lib/desktop-pnpm.js'), pnpm, bin,
+  ], { ...isolated, ELECTRON_RUN_AS_NODE: '1' }))
   const shimEnv = { ...isolated, ...invocation.env }
+  const helper = join(resources, 'app.asar.unpacked/host/node_modules/@apsis-ai/agent-profile/skills/apsis-doc/scripts/apsis-config-helper.mjs')
+  const helperHome = join(scratch, 'configuration test')
+  const profile = join(helperHome, 'profiles/apsis')
+  mkdirSync(profile, { recursive: true })
+  writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n')
+  const helperArgs = [helper, '--home', helperHome, '--json', 'validate']
+  assert.equal(JSON.parse(await run(process.execPath, helperArgs, isolated)).ok, true)
+  assert.equal(JSON.parse(await run(executable, ['--expose-internals', ...helperArgs], shimEnv)).ok, true)
+  console.log('PASS apsis-doc YAML validation on external and bundled Node')
   const nodeOut = windows
     ? await run(join(system32, 'cmd.exe'), ['/d', '/c', '.\\node.cmd', '--version'], shimEnv, bin)
     : await run(join(bin, 'node'), ['--version'], shimEnv)
@@ -385,7 +405,7 @@ try {
         const load = require('node:module').createRequire(process.argv[1])
 
         // Verify out-of-repo isolation: devDependencies must NOT be resolvable (P2-02)
-        for (const devPkg of ['tsx', 'typescript', 'vitest']) {
+        for (const devPkg of ['tsx', 'typescript', 'vitest', 'playwright-core', 'electron-builder', '@electron/asar']) {
           assert.throws(() => load.resolve(devPkg), /Cannot find module/, 'Dev dependency leaked: ' + devPkg)
         }
 
@@ -401,6 +421,10 @@ try {
         const sharp = load('sharp')
         const flock = load('@deepseek-ai/node-addon-system/flock')
         ;(async () => {
+          const rg = await load('@deepseek-ai/dsh-util-ripgrep').resolveRgPath()
+          assert(rg.includes('app.asar.unpacked' + path.sep))
+          const version = require('node:child_process').execFileSync(rg, ['--version'], { encoding: 'utf8', windowsHide: true })
+          assert.match(version, /^ripgrep /)
           const lockFile = path.join(process.argv[2], 'flock-smoke.lock')
           const fd = fs.openSync(lockFile, 'w+')
           try {
@@ -443,7 +467,7 @@ try {
     { ...isolated, ELECTRON_RUN_AS_NODE: '1' },
   )
   assert(nativeOut.includes('NATIVE_ALL_OK'))
-  console.log('PASS native modules (FTS5, ONNX, tokenizers, koffi, flock, sharp PNG, PTY) + zero dev-dep leakage')
+  console.log('PASS native modules (FTS5, ONNX, tokenizers, koffi, flock, sharp PNG, ripgrep, PTY) + zero dev-dep leakage')
 } catch (err) {
   primaryError = err
 } finally {

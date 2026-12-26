@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { isEngineNoisePlugin, RuntimeModulesInventory } from './PluginsAdvancedSection.js'
+import { useDesktopUpdates } from '../../updates/desktop-updates.js'
+import { AppUpdatesCard } from './AppUpdatesCard.js'
 import opsCss from './OpsSections.module.css'
 import {
   SettingsBadge,
@@ -53,6 +55,7 @@ function formatExecutableBasename(raw: string | undefined): string | undefined {
 
 export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
+  const updates = useDesktopUpdates()
   const uiModeState = useSettingsObservable(adapter.appearance.uiMode)
   const pluginsState = useSettingsObservable(adapter.plugins.state)
   const { generalPrefs, lspAutoSnapshot } = pluginsState
@@ -198,6 +201,8 @@ export function SystemSection({ adapter, t: explicitT }: SettingsSectionProps): 
           {`${t('settings.common.errorPrefix')}: ${actionError}`}
         </SettingsBanner>
       )}
+
+      <AppUpdatesCard updates={updates} t={t} />
 
       {/* 1. Auto-LSP Status Card */}
       <SettingsCard

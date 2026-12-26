@@ -1,0 +1,153 @@
+@layer apsis-base {
+  .anchor {
+    position: relative;
+    flex: none;
+  }
+
+  .anchor .beacon {
+    color: var(--apsis-warm);
+    background: radial-gradient(closest-side, color-mix(in srgb, var(--apsis-warm) 12%, transparent), transparent);
+  }
+
+  .anchor .beacon:hover,
+  .anchor .beacon[aria-expanded='true'] {
+    background: var(--apsis-selected);
+    color: var(--apsis-warm);
+  }
+
+  .beacon svg {
+    width: var(--apsis-rail-icon);
+    height: var(--apsis-rail-icon);
+    filter: drop-shadow(0 0 var(--apsis-space-1) color-mix(in srgb, currentColor 32%, transparent));
+  }
+
+  .positioner {
+    position: absolute;
+    left: 100%;
+    bottom: 0;
+    z-index: var(--apsis-z-popover);
+    padding-left: var(--apsis-space-4);
+    display: flex;
+    width: max-content;
+    max-width: calc(100vw - var(--apsis-rail-w) - var(--apsis-space-12));
+    box-sizing: border-box;
+  }
+
+  .pill,
+  .card {
+    box-sizing: border-box;
+    background: var(--apsis-glass-sheen), var(--apsis-gooey-popover-fill);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    border: var(--apsis-line-width) solid var(--apsis-line-2);
+    font: var(--apsis-type-sm) / var(--apsis-leading-ui) var(--apsis-font-sans);
+    animation: arrive var(--apsis-dur-base) var(--apsis-ease-out) both;
+  }
+
+  .pill {
+    appearance: none;
+    cursor: pointer;
+    border-radius: var(--apsis-radius-full);
+    padding: var(--apsis-space-2) var(--apsis-space-4);
+    color: var(--apsis-warm);
+    border-color: color-mix(in srgb, var(--apsis-warm) 24%, transparent);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .pill:disabled,
+  .anchor .beacon[aria-disabled='true'] {
+    cursor: progress;
+  }
+
+  .pill:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .card {
+    width: var(--apsis-popover-w-model);
+    max-height: var(--apsis-popover-max-h);
+    min-width: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: var(--apsis-space-4);
+    border-radius: var(--apsis-radius-popover);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    color: var(--apsis-text-dim);
+    overflow-wrap: anywhere;
+  }
+
+  .card h3, .notes h4, .card p, .notes ul {
+    margin: 0;
+  }
+
+  .card h3 {
+    font-size: var(--apsis-type-lg);
+    font-weight: var(--apsis-weight-strong);
+    color: var(--apsis-text-strong);
+  }
+
+  .notes {
+    margin-top: var(--apsis-space-2);
+    padding-top: var(--apsis-space-3);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    overflow-y: auto;
+    min-height: var(--apsis-rail-btn);
+    user-select: text;
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text);
+  }
+
+  .notes h4 {
+    margin-bottom: var(--apsis-space-1);
+    color: var(--apsis-text-muted);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .notes ul {
+    padding-left: var(--apsis-space-4);
+    list-style: disc;
+  }
+
+  .notes li::marker {
+    color: var(--apsis-warm);
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    margin-top: var(--apsis-space-3);
+  }
+
+  .actions > :first-child {
+    margin-right: auto;
+  }
+
+  @keyframes arrive {
+    from {
+      opacity: 0;
+      transform: translateX(calc(-1 * var(--apsis-space-2)));
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+
+  :global([data-apsis-motion='off']) .pill,
+  :global([data-apsis-motion='off']) .card {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pill, .card {
+      animation: none;
+    }
+  }
+}

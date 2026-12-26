@@ -255,8 +255,8 @@ function writeLaunchers(runtime) {
   writeFileSync(join(bin, 'pnpm.cmd'), [...winHeader, '"%APSIS_DESKTOP_NODE_EXECUTABLE%" --expose-internals "%~dp0..\\pnpm\\bin\\pnpm.mjs" %*', ''].join('\r\n'))
   writeFileSync(join(bin, 'pnpm'), ['#!/bin/sh', 'export ELECTRON_RUN_AS_NODE=1', posixBinDir, `${posixExec} "$BIN_DIR/../pnpm/bin/pnpm.mjs" "$@"`, ''].join('\n'), { mode: 0o755 })
 
-  writeFileSync(join(bin, 'dsh.cmd'), [...winHeader, '"%APSIS_DESKTOP_NODE_EXECUTABLE%" --expose-internals "%~dp0..\\..\\host\\lib\\dsh-cli-entry.js" %*', ''].join('\r\n'))
-  writeFileSync(join(bin, 'dsh'), ['#!/bin/sh', 'export ELECTRON_RUN_AS_NODE=1', posixBinDir, `${posixExec} "$BIN_DIR/../../host/lib/dsh-cli-entry.js" "$@"`, ''].join('\n'), { mode: 0o755 })
+  writeFileSync(join(bin, 'dsh.cmd'), [...winHeader, 'set "ELECTRON_NO_ASAR="', '"%APSIS_DESKTOP_NODE_EXECUTABLE%" --expose-internals "%~dp0..\\..\\app.asar\\host\\lib\\dsh-cli-entry.js" %*', ''].join('\r\n'))
+  writeFileSync(join(bin, 'dsh'), ['#!/bin/sh', 'export ELECTRON_RUN_AS_NODE=1', 'unset ELECTRON_NO_ASAR', posixBinDir, `${posixExec} "$BIN_DIR/../../app.asar/host/lib/dsh-cli-entry.js" "$@"`, ''].join('\n'), { mode: 0o755 })
 }
 
 function prepare(target) {

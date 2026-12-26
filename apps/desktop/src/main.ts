@@ -55,11 +55,14 @@ import {
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
   extractDesktopCliArgv,
   isTrustedMainFrameIpcSender,
+  isTrustedOrigin,
   migrateLegacyDesktopPrefsIfNeeded,
   normalizeDesktopAccountAuthMessage,
   normalizeDesktopNotificationMessage,
   parseDesktopFlags,
+  patchDesktopPrefs,
   pruneStaleEphemeralUserDataDirs,
+  readDesktopPrefs,
   removeEphemeralUserDataDir,
   resolveDefaultDesktopHotkey,
   resolveDesktopAppUserModelId,
@@ -81,6 +84,9 @@ import {
   type DesktopSystemAppearance,
 } from './icon.js'
 import { resolveDesktopRuntime } from './packaged-runtime.js'
+import { DesktopUpdateCoordinator } from './update-coordinator.js'
+import { checkDesktopUpdate } from './electron-updates.js'
+import { RELEASES_URL } from './update-source.js'
 
 export {
   DEFAULT_DESKTOP_DEV_HOTKEY,
@@ -125,6 +131,7 @@ interface HostReadyPayload {
 export const DEFAULT_DESKTOP_DEV_PORT = 3180
 export const DEFAULT_DESKTOP_PROD_PORT = 3181
 export const DESKTOP_NATIVE_THEME_CHANNEL = 'apsis:desktop:native-theme-set'
+const UPDATE_CHANNEL = 'apsis:desktop:update:'
 
 const VALID_NATIVE_THEME_SOURCES = new Set<typeof nativeTheme.themeSource>(['light', 'dark', 'system'])
 
@@ -233,7 +240,7 @@ interface ManagedHostHandle {
   readonly hostWorkerPath: string
   readonly ready: Promise<HostReadyPayload>
   readonly isShuttingDown: () => boolean
-  shutdown(): Promise<void>
+  shutdown(timeoutMs?: number): Promise<void>
 }
 
 function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
@@ -310,9 +317,9 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
 
   let shuttingDownFlag = false
   let shutdownPromise: Promise<void> | undefined
-  const shutdown = (): Promise<void> => {
+  const shutdown = (timeoutMs?: number): Promise<void> => {
     shuttingDownFlag = true
-    shutdownPromise ??= shutdownManagedHostChild(child)
+    shutdownPromise ??= shutdownManagedHostChild(child, { timeoutMs })
     return shutdownPromise
   }
 
@@ -327,6 +334,7 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
 }
 
 let mainWindow: BrowserWindow | null = null
+let hostOrigin = ''
 let tray: Tray | null = null
 let isQuitting = false
 
@@ -346,8 +354,13 @@ function toggleWindowVisibility(): void {
   }
 }
 
-async function bootstrapDesktop(): Promise<void> {
-  if (!flags.smoke) {
+// Closing the last window during an update must not race Host shutdown or quitAndInstall.
+app.on('window-all-closed', () => {
+  if (!isQuitting) app.quit()
+})
+
+async function bootstrapDesktop(recoveredUpdates?: DesktopUpdateCoordinator): Promise<void> {
+  if (!flags.smoke && !recoveredUpdates) {
     const gotLock = app.requestSingleInstanceLock()
     if (!gotLock) {
       app.quit()
@@ -403,7 +416,7 @@ async function bootstrapDesktop(): Promise<void> {
     return
   }
 
-  let hostOrigin = new URL(hostInfo.url).origin
+  hostOrigin = new URL(hostInfo.url).origin
 
   const activeNotifications = createActiveNotificationTracker<Notification>()
   const navigationBridge = createDesktopNavigationBridge({
@@ -964,6 +977,7 @@ async function bootstrapDesktop(): Promise<void> {
 
   let cleanupPromise: Promise<void> | null = null
   let cleanupFinished = false
+  let closingForUpdate = false
   const handleTerminationSignal = (): void => {
     if (isQuitting) return
     isQuitting = true
@@ -982,19 +996,21 @@ async function bootstrapDesktop(): Promise<void> {
     }
   }
 
-  const closeMainWindowGracefully = async (): Promise<void> => {
+  const closeMainWindowGracefully = async (allowForce = true): Promise<void> => {
     const win = mainWindow
     if (!win || win.isDestroyed()) return
-    await new Promise<void>((resolveClosed) => {
+    await new Promise<void>((resolveClosed, rejectClosed) => {
       let settled = false
       const done = (): void => {
         if (settled) return
         settled = true
         clearTimeout(timeoutId)
-        resolveClosed()
+        win.off('closed', done)
+        if (!allowForce && !win.isDestroyed()) rejectClosed(new Error('Window did not close'))
+        else resolveClosed()
       }
       const timeoutId = setTimeout(() => {
-        if (!win.isDestroyed()) {
+        if (allowForce && !win.isDestroyed()) {
           try {
             win.destroy()
           } catch {
@@ -1002,7 +1018,7 @@ async function bootstrapDesktop(): Promise<void> {
           }
         }
         done()
-      }, 600)
+      }, allowForce ? 600 : 5_000)
       win.once('closed', done)
       try {
         win.close()
@@ -1039,6 +1055,8 @@ async function bootstrapDesktop(): Promise<void> {
       ipcMain.removeHandler(DESKTOP_CONSUME_NAV_CHANNEL)
       ipcMain.removeHandler(DESKTOP_PEEK_NAV_CHANNEL)
       ipcMain.removeHandler(DESKTOP_ACK_NAV_CHANNEL)
+      for (const name of Object.keys(updateHandlers)) ipcMain.removeHandler(UPDATE_CHANNEL + name)
+      if (!closingForUpdate) updates.dispose()
       activeNotifications.clear(true)
       navigationBridge.clear()
       session.defaultSession.setPermissionCheckHandler(null)
@@ -1046,7 +1064,7 @@ async function bootstrapDesktop(): Promise<void> {
       globalShortcut.unregisterAll()
       tray?.destroy()
       tray = null
-      await currentHost.shutdown()
+      await currentHost.shutdown(closingForUpdate ? 30_000 : undefined)
       flushChromiumStorage()
       // Ephemeral userData cleanup also runs in `will-quit` / `process.once('exit')` after Chromium
       // releases LevelDB handles, plus stale-dir pruning on next startup (`D1-05`).
@@ -1065,14 +1083,82 @@ async function bootstrapDesktop(): Promise<void> {
     app.quit()
   }
 
-  app.on('before-quit', (event) => {
+  const handleBeforeQuit = (event: Electron.Event): void => {
     if (!cleanupFinished) {
       event.preventDefault()
+      if (closingForUpdate) return
       void performFullCleanup().then(() => {
         finishGracefulQuit()
       })
     }
+  }
+  app.on('before-quit', handleBeforeQuit)
+
+  const updates = recoveredUpdates ?? new DesktopUpdateCoordinator({
+    isPackaged: app.isPackaged,
+    mode: flags.mode,
+    smoke: flags.smoke,
+    currentVersion: app.getVersion(),
+    autoCheck: readDesktopPrefs(app.getPath('userData')).autoCheckUpdates,
+    persist: enabled => patchDesktopPrefs(app.getPath('userData'), { autoCheckUpdates: enabled }),
+    check: checkDesktopUpdate,
+    notify: state => {
+      try {
+        if (!mainWindow || mainWindow.isDestroyed()) return
+        const contents = mainWindow.webContents
+        if (contents.isDestroyed() || contents.isCrashed() || !isTrustedOrigin(contents.mainFrame.url, hostOrigin)) return
+        contents.mainFrame.send(UPDATE_CHANNEL + 'state', state)
+      } catch {
+        // A new main frame reads the current snapshot on mount.
+      }
+    },
   })
+
+  const installUpdate = async (saved: unknown) => {
+    let closed = false
+    const state = await updates.install(saved === true, async () => {
+      if (isQuitting || !mainWindow || mainWindow.isDestroyed()) throw new Error('Window unavailable')
+      session.defaultSession.flushStorageData()
+      closingForUpdate = true
+      isQuitting = true
+      try {
+        await closeMainWindowGracefully(false)
+      } catch (error) {
+        closingForUpdate = false
+        isQuitting = false
+        throw error
+      }
+      closed = true
+      await performFullCleanup()
+      if (currentHost.child.exitCode !== 0) throw new Error('Host did not shut down cleanly')
+      session.defaultSession.flushStorageData()
+    })
+    if (closed && state.status === 'install-error') {
+      // The installer can fail after the renderer and Host are gone. Rebuild the shell
+      // with the same coordinator and preferences, without a second lock.
+      app.off('before-quit', handleBeforeQuit)
+      isQuitting = false
+      await bootstrapDesktop(updates)
+    }
+    return state
+  }
+  const updateHandlers = {
+    get: () => updates.snapshot,
+    check: () => updates.check(),
+    auto: (enabled: unknown) => updates.setAutoCheck(enabled),
+    install: installUpdate,
+    open: async () => {
+      if (!['manual-download', 'install-error'].includes(updates.snapshot.status)) return false
+      await shell.openExternal(RELEASES_URL)
+      return true
+    },
+  }
+  for (const [name, handler] of Object.entries(updateHandlers)) {
+    ipcMain.handle(UPDATE_CHANNEL + name, (event, value: unknown) => {
+      if (!isTrustedMainFrameSender(event)) throw new Error('Unauthorized IPC sender')
+      return handler(value)
+    })
+  }
 
   await mainWindow.loadURL(hostInfo.entryUrl)
 
@@ -1183,6 +1269,17 @@ async function bootstrapDesktop(): Promise<void> {
       const api = window.apsisDesktop;
       if (!api || typeof api.getGlobalHotkey !== 'function') return { exposed: false };
       const initial = await api.getGlobalHotkey();
+      const updateState = await api.getUpdateState();
+      const updateCheck = await api.checkForUpdates();
+      const assets = await Promise.all([
+        '/apsis-fonts/inter/inter-latin-400-normal.woff2',
+        '/apsis-backdrops/city-night-rain.webp',
+        '/apsis-brand/apsis-mark.png',
+        '/apsis-artifact-runtimes/mermaid.min.js',
+      ].map(async path => {
+        const response = await fetch(path);
+        return { path, status: response.status, type: response.headers.get('content-type'), bytes: (await response.arrayBuffer()).byteLength };
+      }));
       const invalidRes = await api.setGlobalHotkey('');
       const invalidSaveRes = typeof api.saveTextFile === 'function'
         ? await api.saveTextFile({ content: 123 })
@@ -1222,6 +1319,9 @@ async function bootstrapDesktop(): Promise<void> {
       const persistedAtlasPrefsAfter = window.localStorage.getItem('apsis.ui-shell.atlas3d.v1');
       return {
         exposed: true,
+        updateState,
+        updateCheck,
+        assets,
         platform: api.platform,
         titlebar: api.titlebar,
         hasSetTitleBarOverlay: typeof api.setTitleBarOverlay === 'function',

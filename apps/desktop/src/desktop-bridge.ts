@@ -156,6 +156,7 @@ export type DesktopPickFileResult = DesktopPickDirectoryResult
 
 export interface DesktopPrefs {
   readonly globalHotkey?: string | null
+  readonly autoCheckUpdates?: boolean
 }
 
 export interface DesktopHotkeyState {
@@ -442,24 +443,25 @@ interface ExtractedDesktopPrefsResult {
 function extractValidatedDesktopPrefsFromObject(
   obj: Record<string, unknown>,
 ): ExtractedDesktopPrefsResult {
+  const prefs: DesktopPrefs = typeof obj.autoCheckUpdates === 'boolean' ? { autoCheckUpdates: obj.autoCheckUpdates } : {}
   if (!Object.prototype.hasOwnProperty.call(obj, 'globalHotkey') || obj.globalHotkey === undefined) {
-    return { prefs: {} }
+    return { prefs }
   }
   if (obj.globalHotkey === null) {
-    return { prefs: { globalHotkey: null } }
+    return { prefs: { ...prefs, globalHotkey: null } }
   }
   if (typeof obj.globalHotkey === 'string') {
     const validated = normalizeAndValidateAccelerator(obj.globalHotkey)
     if (validated.ok) {
-      return { prefs: { globalHotkey: validated.accelerator } }
+      return { prefs: { ...prefs, globalHotkey: validated.accelerator } }
     }
     return {
-      prefs: {},
+      prefs,
       invalidHotkey: { raw: obj.globalHotkey, reason: validated.error },
     }
   }
   return {
-    prefs: {},
+    prefs,
     invalidHotkey: {
       raw: obj.globalHotkey,
       reason: 'Global hotkey must be a non-empty string or null.',
@@ -496,6 +498,11 @@ export function writeDesktopPrefsAtomic(
     mode: 0o600,
     ...options,
   })
+}
+
+/** Each preference owner updates only its own field. Re-read synchronously to avoid stale snapshots. */
+export function patchDesktopPrefs(userDataDir: string, patch: DesktopPrefs): void {
+  writeDesktopPrefsAtomic(userDataDir, { ...readDesktopPrefs(userDataDir), ...patch })
 }
 
 export function resolveInitialDesktopHotkey(input: {
@@ -558,7 +565,7 @@ export function createDesktopHotkeyManager(
 ): DesktopHotkeyManager {
   const defaultHotkey = options.defaultHotkey === undefined ? DEFAULT_DESKTOP_HOTKEY : options.defaultHotkey
   const platform = options.platform ?? process.platform
-  const writePrefs = options.writePrefs ?? writeDesktopPrefsAtomic
+  const writePrefs = options.writePrefs ?? patchDesktopPrefs
   const persisted = readDesktopPrefs(options.userDataDir, {
     onInvalidHotkey: (raw, reason) => {
       options.warn?.(
@@ -2893,13 +2900,13 @@ export interface ManagedHostWorkerLaunchPlan {
  *    compiled worker file does not exist yet.
  */
 export function resolveManagedHostWorkerLaunch(options?: {
-  /** Packaged workers live outside app.asar and must never fall back to workspace resolution. */
+  /** Packaged workers must never fall back to workspace resolution. */
   readonly resourcesPath?: string
   readonly resolveModule?: (specifier: string) => string
   readonly exists?: (filePath: string) => boolean
 }): ManagedHostWorkerLaunchPlan {
   if (options?.resourcesPath !== undefined) {
-    const workerScriptPath = join(options.resourcesPath, 'host', 'lib', 'ipc-worker.js')
+    const workerScriptPath = join(options.resourcesPath, 'app.asar', 'host', 'lib', 'ipc-worker.js')
     return { workerScriptPath, execArgs: [workerScriptPath], usesTsx: false }
   }
   const defaultRequire = createRequire(import.meta.url)

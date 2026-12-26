@@ -897,6 +897,20 @@ export function createApsisComposerFxBridge(
   streamingControls?: ComposerStreamingControlsDeps,
 ): (props: ComposerSlotRuntimeProps) => ReactNode {
   function ApsisComposerFxBridgeInner(props: ComposerSlotRuntimeProps): ReactNode {
+    useEffect(() => {
+      const actions = props.inputActions
+      if (!actions?.persistDraft || typeof window === 'undefined') return
+      const persist = (event: Event) => {
+        try {
+          actions.persistDraft?.()
+        } catch {
+          event.preventDefault()
+        }
+      }
+      window.addEventListener('apsis:before-update', persist)
+      return () => window.removeEventListener('apsis:before-update', persist)
+    }, [props.inputActions])
+
     const t = resolveT(props.t)
     const sessionId = props.sessionId
     const anchorRef = useRef<HTMLSpanElement | null>(null)

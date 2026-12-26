@@ -1,4 +1,13 @@
 @layer apsis-base {
+  .updateStatus {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--apsis-text-dim);
+    font-size: var(--apsis-type-sm);
+    font-variant-numeric: tabular-nums;
+  }
+
   .inlineGroup {
     display: flex;
     align-items: center;

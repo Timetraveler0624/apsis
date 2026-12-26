@@ -4,6 +4,8 @@ import { readFileSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { verifyRuntime } from './scripts/verify-runtime.mjs'
+import { writeWindowsPayload } from './scripts/windows-payload.mjs'
+import { updateFeed } from './src/update-source.ts'
 
 const require = createRequire(import.meta.url)
 const prepared = '.packaging/${platform}-${arch}'
@@ -41,13 +43,29 @@ export default {
   ...(process.platform === 'darwin' ? {} : { electronDist: dirname(localElectron) }),
   electronFuses: { runAsNode: true },
   npmRebuild: false,
-  asar: true,
-  asarUnpack: ['assets/icons/**/*'],
-  files: ['lib/**/*', 'assets/icons/**/*', 'package.json', '!node_modules/**/*'],
+  publish: updateFeed(process.env.APSIS_UPDATE_FEED_URL, process.env.APSIS_UPDATE_TEST === '1'),
+  asar: { smartUnpack: false },
+  asarUnpack: [
+    'assets/icons/**/*',
+    '**/*.{node,dll,exe,dylib,so}', '**/*.so.*', '**/spawn-helper', '**/landlock-run',
+    '**/@vscode/ripgrep{,-*}/**/*',
+    '**/@deepseek-ai/libreoffice-kit-*/**/*',
+    '**/@deepseek-ai/dsh-cua-*/native/bin/**/*',
+    '**/@deepseek-ai/dsh-app-cast/native/bin/**/*',
+    '**/@apsis-ai/agent-profile/skills/apsis-doc/**/*',
+    // The helper is also invoked directly by system Node, which cannot resolve through ASAR.
+    '**/host/node_modules/{yaml,js-yaml}/package.json',
+    '**/host/node_modules/yaml/dist/**/*.js',
+    '**/host/node_modules/js-yaml/dist/js-yaml.mjs',
+  ],
+  files: [
+    'lib/**/*.js', 'lib/preload.cjs', 'assets/icons/**/*', 'package.json',
+    '!node_modules/**/*.map',
+    { from: prepared + '/host', to: 'host', filter: ['**/*'] },
+    // FileMatcher excludes the source root's node_modules, even for a staged production tree.
+    { from: prepared + '/host/node_modules', to: 'host/node_modules', filter: ['**/*'] },
+  ],
   extraResources: [
-    { from: prepared + '/host', to: 'host' },
-    // electron-builder's FileMatcher skips a top-level node_modules even for extraResources.
-    { from: prepared + '/host/node_modules', to: 'host/node_modules' },
     { from: prepared + '/runtime', to: 'runtime' },
     { from: '../../LICENSE', to: 'LICENSE' },
     { from: '../../THIRD_PARTY_NOTICES.md', to: 'THIRD_PARTY_NOTICES.md' },
@@ -66,13 +84,18 @@ export default {
         `Packaged Electron architecture mismatch: binary is ${actual.platform}-${actual.arch}, runtime is ${target.platform}-${target.arch}`,
       )
     }
-    verifyRuntime(resources, target)
+    const stagingDir = join(import.meta.dirname, '.packaging', target.platform + '-' + target.arch)
+    verifyRuntime(resources, target, { packaged: true, stagingDir })
+    if (electronPlatformName === 'win32') writeWindowsPayload(appOutDir, stagingDir)
   },
   win: {
     icon: 'assets/icons/icon.ico',
     target: [{ target: 'nsis', arch: ['x64'] }],
   },
   nsis: {
+    include: 'build/installer.nsh',
+    preCompressedFileExtensions: [],
+    deleteAppDataOnUninstall: false,
     oneClick: false,
     perMachine: false,
     allowToChangeInstallationDirectory: true,

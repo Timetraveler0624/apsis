@@ -53,7 +53,17 @@ Run `pnpm install --frozen-lockfile` at the repository root on the target OS. Us
 | `pnpm package:linux` | Linux x64 `AppImage` |
 
 - `pnpm build && pnpm prepare:runtime` stages the standalone runtime into `apps/desktop/.packaging/<platform>-<arch>/` and validates singletons, patches, native targets, and Windows path lengths before packaging.
-- Development defaults to system Node.js; set `APSIS_USE_EMBEDDED_NODE=1` to run on Electron's embedded Node runtime (an explicit `APSIS_NODE_BINARY` always wins). Set `APSIS_BUNDLED_PNPM_ENTRY` and `APSIS_BUNDLED_NODE_BIN_DIR` to test a staged package manager in development.
+- Packaged Host workers and the `dsh` launcher use Electron's embedded Node to read `app.asar/host`. Native executables, shared libraries, icons and the standalone configuration skill have physical copies in `app.asar.unpacked`. The private package manager and its launchers live in `resources/runtime`.
+- Development defaults to system Node.js. Set `APSIS_USE_EMBEDDED_NODE=1` to exercise embedded Node or `APSIS_NODE_BINARY` to select an external interpreter during development. Set `APSIS_BUNDLED_PNPM_ENTRY` and `APSIS_BUNDLED_NODE_BIN_DIR` to test a staged package manager.
+
+### Desktop updates / 桌面更新
+
+Packaged production sessions check GitHub Releases after 30 seconds and every four hours. Settings → System controls automatic checks and manual checks. Downloads are verified in the background. Restart from the update card to install. Builds that cannot self-update open the HTTPS release page on request. Development, clean, custom and smoke sessions do not check for releases.
+
+正式版默认后台检查并校验新版。可在「设置 → 系统 → 应用更新」关闭自动检查或手动检查。点「稍后」会收起提示，仍可从左轨重新打开。覆盖安装和静默更新保留用户数据。手动卸载时，删除正式版数据的选项默认关闭。工作区、开发版和外部链接目标保留。
+
+- Keep the installer, `.blockmap` and `latest.yml` together for Windows releases. Set `APSIS_UPDATE_FEED_URL` to an HTTPS directory at build time for a generic mirror. Do not include credentials, query strings or fragments.
+- Run `pnpm --filter @apsis-ai/desktop run smoke:updates` after `package:win` for a disposable loopback test of the real desktop, UI, cache integrity and failed-install recovery. The test replaces the final OS installer launch with a controlled failure. The runtime feed override `APSIS_UPDATE_TEST_FEED_URL` is read only with `APSIS_UPDATE_TEST=1`. HTTP is restricted to literal `127.0.0.1` under that test flag.
 
 ## Environment Isolation / 目录隔离说明
 

@@ -11,6 +11,8 @@ import {
   type ReactNode,
 } from 'react'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
+import { showUpdateButton, useDesktopUpdates } from '../updates/desktop-updates.js'
+import { UpdateRailButton } from '../updates/UpdateRailButton.js'
 import { ApsisThinkingOrb } from '../fx/index.js'
 import { animateFlipSlot, cancelSpringSlot, type FlipRectLike } from '../motion/springEngine.js'
 import { renderPresetAvatarIcon } from '../shared/avatar-presets.js'
@@ -279,6 +281,8 @@ export function ApsisLeftRail({
 }: ApsisLeftRailProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
+  const updates = useDesktopUpdates()
+  const showUpdate = showUpdateButton(updates?.state)
 
   const resolvedWorkshopPanels = workshopPanels ?? []
   const showWorkshop =
@@ -549,7 +553,7 @@ export function ApsisLeftRail({
       indicatorEl.style.transform = ''
     }
     skipNextIndicatorFlipRef.current = false
-  }, [activeId, characterOrderKey, isReordering, showLounge, showWorkshop, showModelSetup])
+  }, [activeId, characterOrderKey, isReordering, showLounge, showWorkshop, showModelSetup, showUpdate])
 
   useEffect(() => {
     return () => {
@@ -566,9 +570,11 @@ export function ApsisLeftRail({
     }
     if (showLounge) list.push('lounge')
     if (showWorkshop) list.push('workshop')
-    list.push('memory', 'settings')
+    list.push('memory')
+    if (showUpdate) list.push('update')
+    list.push('settings')
     return list
-  }, [showModelSetup, characters, showLounge, showWorkshop])
+  }, [showModelSetup, characters, showLounge, showWorkshop, showUpdate])
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -1359,6 +1365,18 @@ export function ApsisLeftRail({
       >
         {PARTNER_ICON}
       </button>
+
+      {showUpdate && updates && (
+        <UpdateRailButton
+          key={updates.state.status + updates.state.version}
+          updates={updates}
+          activeId={activeId}
+          t={t}
+          buttonRef={setButtonRef('update')}
+          buttonClass={cx(css.railBtn)}
+          onOpen={closeWorkshopCardImmediate}
+        />
+      )}
 
       <button
         ref={setButtonRef('settings')}

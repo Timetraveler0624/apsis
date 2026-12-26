@@ -19,14 +19,20 @@
     "package:mac:unsigned": "pnpm -w run build && pnpm run prepare:runtime --mac && node -e \"process.env.APSIS_DESKTOP_UNSIGNED='1'; require('node:child_process').execFileSync('electron-builder', ['--config', 'electron-builder.config.mjs', '--mac', '--arm64', '--x64', '--publish', 'never'], { stdio: 'inherit', shell: process.platform === 'win32' })\"",
     "package:linux": "pnpm -w run build && pnpm run prepare:runtime --linux && electron-builder --config electron-builder.config.mjs --linux --x64 --publish never",
     "smoke:packaged": "node ./scripts/smoke-packaged.mjs",
+    "smoke:updates": "node ./scripts/smoke-updates.mjs",
     "typecheck": "tsc -p tsconfig.check.json --noEmit",
     "test": "vitest run"
   },
+  "dependencies": {
+    "electron-updater": "6.8.11"
+  },
   "devDependencies": {
     "@apsis-ai/host": "workspace:*",
+    "@electron/asar": "3.4.1",
     "@types/node": "catalog:",
     "electron": "catalog:",
     "electron-builder": "^26.17.0",
+    "playwright-core": "catalog:",
     "pnpm": "11.28.5",
     "tsx": "catalog:",
     "typescript": "catalog:",

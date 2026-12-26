@@ -404,10 +404,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## Bundled desktop package manager
+## Bundled desktop package manager and updater
 
 Desktop installers include [pnpm 11.28.5](https://github.com/pnpm/pnpm) for profile plugin management.
 The MIT license and copyright notice ship with the package at `resources/runtime/pnpm/LICENSE`.
+
+The desktop update client uses [electron-updater 6.8.11](https://github.com/electron-userland/electron-builder/tree/master/packages/electron-updater) (MIT, Copyright (c) 2015 Loopline Systems). Its license ships inside `resources/app.asar` at `node_modules/electron-updater/LICENSE`.
 
 ---
 

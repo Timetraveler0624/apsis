@@ -1,5 +1,6 @@
 import { FEEDBACK_EN, FEEDBACK_ZH } from './feedback/i18n.js'
 import { ONBOARDING_EN, ONBOARDING_ZH } from './onboarding/onboarding-i18n.js'
+import { UPDATE_EN, UPDATE_ZH } from './updates/update-i18n.js'
 import { MCP_SETTINGS_EN, MCP_SETTINGS_ZH } from './settings/mcp-i18n.js'
 
 export const APSIS_SHELL_LOCALE_NS = 'apsis.shell'
@@ -1298,7 +1299,7 @@ export const APSIS_SHELL_ZH = {
   'settings.plugins.hostPrefs.transcriptView.verbose': '完整',
   'settings.plugins.hostPrefs.developerTools': '开发者工具',
   'settings.system.title': '系统',
-  'settings.system.subtitle': '代码智能、插件管理、界面模式与诊断入口',
+  'settings.system.subtitle': '应用更新、代码智能、插件管理、界面模式与诊断入口',
   'settings.system.lspAuto.title': '代码智能（自动 LSP）',
   'settings.system.lspAuto.probing': '正在探测本机语言服务器…',
   'settings.system.lspAuto.error': '无法读取自动 LSP 状态',
@@ -2295,6 +2296,7 @@ export const APSIS_SHELL_ZH = {
   ...MCP_SETTINGS_ZH,
   ...FEEDBACK_ZH,
   ...ONBOARDING_ZH,
+  ...UPDATE_ZH,
 } as const
 
 export type ApsisShellLocaleKey = keyof typeof APSIS_SHELL_ZH
@@ -3593,7 +3595,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'settings.plugins.hostPrefs.transcriptView.verbose': 'Verbose',
   'settings.plugins.hostPrefs.developerTools': 'Developer tools',
   'settings.system.title': 'System',
-  'settings.system.subtitle': 'Code intelligence, plugins, interface shell, and diagnostics',
+  'settings.system.subtitle': 'Updates, code intelligence, plugins, interface shell, and diagnostics',
   'settings.system.lspAuto.title': 'Code intelligence (Auto LSP)',
   'settings.system.lspAuto.probing': 'Probing local language servers…',
   'settings.system.lspAuto.error': 'Unable to read Auto LSP status',
@@ -4591,6 +4593,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   ...MCP_SETTINGS_EN,
   ...FEEDBACK_EN,
   ...ONBOARDING_EN,
+  ...UPDATE_EN,
 }
 
 export const APSIS_SHELL_LOCALES = {

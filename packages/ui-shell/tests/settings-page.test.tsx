@@ -30,6 +30,8 @@ import {
   FieldHelpTip,
 } from '../src/client/shared/FieldHelpTip.js'
 import { ApsisSettingsPage } from '../src/client/settings/components/ApsisSettingsPage.js'
+import { UpdateRailButton } from '../src/client/updates/UpdateRailButton.js'
+import type { DesktopUpdateBridge, DesktopUpdateStatus } from '../src/desktop-updates.js'
 import {
   AppearanceSection,
   computeComboboxMenuCoords,
@@ -3590,6 +3592,52 @@ describe('Settings Section 6 — HotkeysDesktopSection', () => {
 // ---------------------------------------------------------------------------
 
 describe('Settings Section 7 — RuntimeModulesInventory & SystemSection', () => {
+  it('finds System by update and version keywords in both languages', async () => {
+    await withMountedDom(({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('desktop')
+      act(() => root.render(createElement(ApsisSettingsPage, { adapter })))
+      const input = container.querySelector('[data-testid="settings-nav-search"]')!
+      for (const query of ['更新', '应用更新', '检查更新', '自动更新', '版本', 'update', 'updates', 'version']) {
+        act(() => changeInputValue(input, query))
+        expect(container.querySelector('[data-testid="settings-nav-system"]'), query).not.toBeNull()
+      }
+      expect(tZh('settings.system.subtitle')).toBe('应用更新、代码智能、插件管理、界面模式与诊断入口')
+      expect(tEn('settings.system.subtitle')).toBe('Updates, code intelligence, plugins, interface shell, and diagnostics')
+    })
+  })
+
+  it('reintroduces a repaired update in the same window, but not on an ordinary remount', async () => {
+    const bridge: DesktopUpdateBridge = {
+      getUpdateState: vi.fn(), onUpdateState: vi.fn(), checkForUpdates: vi.fn(),
+      setAutoCheckUpdates: vi.fn(), restartAndInstallUpdate: vi.fn(), openUpdateDownload: vi.fn(),
+    }
+    vi.stubGlobal('getComputedStyle', () => ({ paddingLeft: '12px' }))
+    try {
+      await withMountedDom(({ container, root }) => {
+        const show = (status: DesktopUpdateStatus) => act(() => {
+          const state = { currentVersion: '0.1.0', version: '0.2.0', status, autoCheck: true }
+          root.render(status === 'checking' ? null : createElement(UpdateRailButton, {
+            key: status, updates: { bridge, state }, t: tZh, activeId: 'home',
+            buttonClass: 'rail', buttonRef: null, onOpen: vi.fn(),
+          }))
+        })
+        const pill = () => container.querySelector('[data-apsis-update-pill="ready"]')
+        show('ready')
+        expect(pill()).not.toBeNull()
+        show('checking')
+        show('ready')
+        expect(pill()).toBeNull()
+        show('install-error')
+        expect(container.querySelector('[data-apsis-update-card="install-error"]')).not.toBeNull()
+        show('checking')
+        show('ready')
+        expect(pill()).not.toBeNull()
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('filters plugins, toggles non-protected plugins, keeps protected UI shell locked, and fires escape-hatch callbacks', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter('default')

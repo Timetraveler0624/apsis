@@ -9,9 +9,9 @@ describe('Desktop Host runtime', () => {
   const resourcesPath = resolve('Program Files', 'Apsis', 'resources')
   const execPath = resolve('Program Files', 'Apsis', 'Apsis')
   const packaged = { isPackaged: true, resourcesPath, execPath, nodeVersion: '24.22.3', env: {} }
-  const worker = join(resourcesPath, 'host', 'lib', 'ipc-worker.js')
+  const worker = join(resourcesPath, 'app.asar', 'host', 'lib', 'ipc-worker.js')
 
-  it('runs the external worker with the embedded interpreter without probing PATH', () => {
+  it('runs the archived worker with the embedded interpreter without probing PATH', () => {
     const verifyNode = vi.fn()
     const runtime = resolveDesktopRuntime({ ...packaged, verifyNode })
     expect(verifyNode).not.toHaveBeenCalled()
@@ -47,17 +47,20 @@ describe('Desktop Host runtime', () => {
     expect(() => resolveDesktopRuntime({ ...packaged, nodeVersion: '24.22.2' })).toThrow(/Embedded Node/)
   })
 
-  it('honors and verifies explicit external Node even in packaged mode', () => {
+  it('limits external Node overrides to unpackaged workers that can run without ASAR support', () => {
     const env = { APSIS_NODE_BINARY: 'my-node', APSIS_USE_EMBEDDED_NODE: '1', ELECTRON_RUN_AS_NODE: '1' }
     const verifyNode = vi.fn()
-    const runtime = resolveDesktopRuntime({ ...packaged, verifyNode, env })
+    const installed = resolveDesktopRuntime({ ...packaged, verifyNode, env: { ...env, ELECTRON_NO_ASAR: '1' } })
+    expect(installed.command).toBe(execPath)
+    expect(installed.childEnv).toEqual({ ELECTRON_RUN_AS_NODE: '1', APSIS_DESKTOP_SHELL: '1' })
+    expect(verifyNode).not.toHaveBeenCalled()
+    const runtime = resolveDesktopRuntime({ ...packaged, isPackaged: false, verifyNode, env })
     expect(verifyNode).toHaveBeenCalledWith('my-node', runtime.childEnv)
     expect(runtime.childEnv.ELECTRON_RUN_AS_NODE).toBeUndefined()
     expect(env.ELECTRON_RUN_AS_NODE).toBe('1')
     expect(runtime.hostRuntimeKind).toBe('system-node')
-    expect(runtime.args[0]).toBe(worker)
-    expect(runtime.args).toContain('--pnpm-entry')
-    expect(() => resolveDesktopRuntime({ ...packaged, env: { APSIS_NODE_BINARY: join(resourcesPath, 'missing') } }))
+    expect(runtime.hostWorkerPath).not.toContain('app.asar')
+    expect(() => resolveDesktopRuntime({ ...packaged, isPackaged: false, env: { APSIS_NODE_BINARY: join(resourcesPath, 'missing') } }))
       .toThrow(/Could not execute/)
   })
 

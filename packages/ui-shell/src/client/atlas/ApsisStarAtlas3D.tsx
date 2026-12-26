@@ -982,11 +982,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', flushNow)
+      window.addEventListener('apsis:before-update', flushNow)
       window.addEventListener('beforeunload', flushNow)
     }
     return () => {
       if (typeof window !== 'undefined') {
         window.removeEventListener('pagehide', flushNow)
+        window.removeEventListener('apsis:before-update', flushNow)
         window.removeEventListener('beforeunload', flushNow)
       }
       flushNow()
@@ -4155,7 +4157,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
       {/* 5. Bottom Spatial Telemetry, Kuiper Belt Depth Slider & Minimized Dock */}
       <div className={css.hudBottom}>
-        <div className={css.hudBottomLeft}>
+        <div className={css.hudBottomLeft} data-apsis-atlas-hud="true">
           <div
             className={cx(css.starStyleSwitch, css.glass)}
             role="group"

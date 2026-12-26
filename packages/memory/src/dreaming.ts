@@ -17,7 +17,8 @@ import {
   serializeGrowthProposalRecords,
 } from './growth-cards.js'
 import { isAuthenticHumanUserSourceKind } from './handoff.js'
-import { computeJournalDate, type MemoryStorageTopology } from './layout.js'
+import { isJournalDate, isSingleJournalParagraph } from './journal.js'
+import { computeJournalDate, resolveAllowedMemoryPath, type MemoryStorageTopology } from './layout.js'
 import {
   appendAtomicItems,
   extractAtomicItems,
@@ -3449,15 +3450,17 @@ export async function runIncrementalDreaming(
           proofIncrementedCount += 1
           itemsMutated = true
         } else if (op.op === 'append_journal') {
-          const cleanPara = sanitizeSecrets(op.paragraph.trim()).sanitizedText
+          const cleanPara = sanitizeSecrets(op.paragraph.trim()).sanitizedText.replace(/\r\n?/gu, '\n')
+          if (!isSingleJournalParagraph(cleanPara)) continue
           if (!cleanPara || isBlockedByTombstone(cleanPara, [srcAnchor], commitTombstones)) {
             if (cleanPara) blockedByTombstoneCount += 1
             continue
           }
           const journalDate =
-            op.date && /^\d{4}-\d{2}-\d{2}$/u.test(op.date) ? op.date : batch.sessionDate
+            op.date && isJournalDate(op.date) ? op.date : batch.sessionDate
           const journalPath = join(paths.journalDir, `${journalDate}.md`)
-          const curJournal = options.cas.read(journalPath)
+          resolveAllowedMemoryPath(options.topology.memoryRootDir, paths.agentDir, journalPath)
+          const curJournal = options.cas.peek(journalPath)
           const parsedJournal = parseJournalDocument(curJournal.content)
           const normNewPara = normalizeTextForExactDedup(cleanPara)
           const alreadyHasIdenticalPara = parsedJournal.blocks.some(

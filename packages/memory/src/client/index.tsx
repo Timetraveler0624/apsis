@@ -25,6 +25,11 @@ import type {
   ListSessionItemsOptions,
   ListTombstonesOptions,
   ListTombstonesResult,
+  JournalEntry,
+  JournalMutationOptions,
+  ListJournalEntriesOptions,
+  ListJournalEntriesResult,
+  UpdateJournalEntryOptions,
   MemoryClientActionRequest,
   MemoryEditableSettings,
   MemoryFileReadResult,
@@ -122,6 +127,9 @@ export interface ApsisMemoryClientService {
     readonly sessionIds?: readonly string[]
     readonly maxSessions?: number
   }): Promise<unknown>
+  listJournalEntries(options: ListJournalEntriesOptions): Promise<ListJournalEntriesResult>
+  updateJournalEntry(options: UpdateJournalEntryOptions): Promise<JournalEntry>
+  deleteJournalEntry(options: JournalMutationOptions): Promise<{ deleted: boolean }>
   listMemoryItems(options?: ListMemoryItemsOptions): Promise<ListMemoryItemsResult>
   searchMemory(options: SearchMemoryItemsOptions): Promise<MemorySearchResult>
   rememberItem(options: RememberActionOptions): Promise<RememberItemResult>
@@ -246,6 +254,7 @@ export function apply(ctx: Context): () => void {
     'preview_delete_session',
     'inspect_agent_memory',
     'preview_historical_sessions',
+    'list_journal_entries',
     'list_memory_items',
     'search_memory',
     'list_memory_files',
@@ -414,6 +423,9 @@ export function apply(ctx: Context): () => void {
         ...(opts?.sessionIds ? { sessionIds: opts.sessionIds } : {}),
         ...(opts?.maxSessions === undefined ? {} : { maxSessions: opts.maxSessions }),
       }),
+    listJournalEntries: opts => invokeAction({ ...opts, action: 'list_journal_entries' }),
+    updateJournalEntry: opts => invokeAction({ ...opts, action: 'update_journal_entry' }),
+    deleteJournalEntry: opts => invokeAction({ ...opts, action: 'delete_journal_entry' }),
     listMemoryItems: opts =>
       invokeAction<ListMemoryItemsResult>(
         {

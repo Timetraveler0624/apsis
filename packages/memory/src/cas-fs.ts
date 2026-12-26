@@ -186,6 +186,17 @@ export class CasFileStore {
     }
   }
 
+  /** Compare the normalized file under the same synchronous write barrier as CAS writes. */
+  remove(filePath: string, expectedSha256: string): void {
+    const abs = resolve(filePath)
+    const current = this.peek(abs)
+    if (current.sha256 !== expectedSha256) {
+      throw new CasConflictError(abs, expectedSha256, current.sha256)
+    }
+    rmSync(abs)
+    this.knownHashes.delete(abs)
+  }
+
   /**
    * Read an external file verbatim (preserving original CRLF/LF and whitespace without `normalizeLf`),
    * used for external user persona files like `<profile>/AGENTS.md` (`R3-P3-02`).

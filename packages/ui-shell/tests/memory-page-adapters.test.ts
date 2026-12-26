@@ -712,7 +712,9 @@ describe('createLiveMemoryPageAdapter', () => {
     const memRefresh2 = vi.fn(async () => {})
     const agentRefresh = vi.fn(async () => {})
 
+    const invokeMemory = vi.fn(async () => ({ entries: [], total: 0, hasMore: false, agentId: 'default' }))
     let activeMemClient: ApsisMemoryClientLike | undefined = {
+      invokeAction: invokeMemory as ApsisMemoryClientLike['invokeAction'],
       store: memStore1,
       refresh: memRefresh1,
     }
@@ -785,6 +787,16 @@ describe('createLiveMemoryPageAdapter', () => {
     expect(localeObs.listenerCount()).toBe(1)
     expect(serviceEventListeners.size).toBe(1)
 
+    await adapter.memory.listJournalEntries({ agentId: 'default' })
+    expect(invokeMemory).toHaveBeenCalledWith(
+      { action: 'list_journal_entries', agentId: 'default' }, { skipRefresh: true },
+    )
+    const journal = { entryId: 'j_demo', agentId: 'default', expectedText: 'old', expectedFileSha256: 'hash' }
+    await adapter.memory.updateJournalEntry({ ...journal, text: 'new' })
+    await adapter.memory.deleteJournalEntry(journal)
+    expect(invokeMemory).toHaveBeenCalledWith({ action: 'update_journal_entry', ...journal, text: 'new' })
+    expect(invokeMemory).toHaveBeenCalledWith({ action: 'delete_journal_entry', ...journal })
+
     // Locale mirror reacts to DSH locale changes
     adapter.setLocale?.('en')
     expect(setLocaleSpy).toHaveBeenCalledWith('en')
@@ -807,6 +819,8 @@ describe('createLiveMemoryPageAdapter', () => {
     for (const fn of serviceEventListeners) fn()
     expect(memStore1.listenerCount()).toBe(0)
     expect(memStore2.listenerCount()).toBe(1)
+    await expect(adapter.memory.listJournalEntries({ agentId: 'default' })).rejects.toThrow(/listJournalEntries/)
+    expect(invokeMemory).toHaveBeenCalledTimes(3)
     expect(adapter.state.getSnapshot().memorySnapshot?.revision).toBe(2)
 
     await adapter.refresh()

@@ -364,6 +364,7 @@ export type ParsedMemoryCategory =
   | 'experiences'
   | 'observations'
   | 'passersby'
+  | 'journal'
 
 export interface ParsedMemoryRecallItem {
   readonly itemId: string
@@ -409,6 +410,7 @@ const VALID_MEMORY_CATEGORIES = new Set<ParsedMemoryCategory>([
   'experiences',
   'observations',
   'passersby',
+  'journal',
 ])
 
 function asPlainRecord(value: unknown): Record<string, unknown> | null {

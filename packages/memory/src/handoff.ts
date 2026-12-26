@@ -1,7 +1,8 @@
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import { extractAtomicItems, parseAtomicDocument } from './parser/atomic-items.js'
 import { sanitizeSecrets } from './sanitizer.js'
-import type { HandoffSessionEntry } from './types.js'
+import { computeJournalDate } from './layout.js'
+import type { HandoffSessionEntry, JournalEntry, RecentJournalNote } from './types.js'
 
 const HANDOFF_HEADING_RE = /^##\s+Session\s+`([^`]+)`(?:\s+·\s+(.*))?$/u
 const HANDOFF_META_RE = /^<!--\s*handoff\s+session:([^\s]+)\s+seq:(\d+)\s+updated_at:([^\s]+)\s*-->$/u
@@ -429,9 +430,10 @@ export interface ParsedFrozenMemoryPrompt {
   readonly coreLineCount: number
   readonly handoffEntries: readonly string[]
   readonly soloAwaySummary: string | null
+  readonly recentJournal?: RecentJournalNote | null
 }
 
-type SnapshotSectionKey = 'shared' | 'core' | 'handoff' | 'solo' | 'guide'
+type SnapshotSectionKey = 'shared' | 'core' | 'handoff' | 'solo' | 'journal' | 'guide'
 
 const KNOWN_SNAPSHOT_SECTION_HEADINGS: ReadonlyArray<{
   readonly key: SnapshotSectionKey
@@ -440,6 +442,7 @@ const KNOWN_SNAPSHOT_SECTION_HEADINGS: ReadonlyArray<{
   { key: 'shared', pattern: SHARED_FACTS_SECTION_RE },
   { key: 'core', pattern: /^###\s+Core Memory\s*$/u },
   { key: 'handoff', pattern: /^###\s+Recent Cross-Session Handoff\s*$/u },
+  { key: 'journal', pattern: /^###\s+Recent Journal Note\s*$/u },
   { key: 'solo', pattern: /^###\s+Notes While Away\s*$/u },
   { key: 'guide', pattern: /^###\s+Memory Recall & Tool Discipline\s*$/u },
 ]
@@ -488,6 +491,7 @@ export function parseFrozenMemoryPromptSection(snapshot: string): ParsedFrozenMe
     core: [],
     handoff: [],
     solo: [],
+    journal: [],
     guide: [],
   }
 
@@ -510,6 +514,7 @@ export function parseFrozenMemoryPromptSection(snapshot: string): ParsedFrozenMe
     ? coreMarkdown.split('\n').filter(line => line.trim().length > 0).length
     : 0
   const handoffEntries = extractBulletItems(buckets.handoff)
+  const note = /^- \[(\d{4}-\d{2}-\d{2})\] (.+)$/u.exec(buckets.journal[0] ?? '')
   const soloItems = extractBulletItems(buckets.solo)
   const soloAwaySummary = soloItems.length > 0 ? soloItems.join('\n') : null
 
@@ -519,10 +524,16 @@ export function parseFrozenMemoryPromptSection(snapshot: string): ParsedFrozenMe
     coreLineCount,
     handoffEntries,
     soloAwaySummary,
+    ...(note?.[1] && note[2] ? { recentJournal: { date: note[1], text: note[2] } } : {}),
   }
 }
 
 export interface FrozenMemoryPromptInput {
+  /** Null freezes the absence of a note. Undefined permits selection from the live journal. */
+  readonly committedJournal?: RecentJournalNote | null
+  /** Lazy, newest first, including reverse paragraph order for the same day. */
+  readonly journalEntries?: Iterable<Pick<JournalEntry, 'date' | 'text' | 'src'>>
+  readonly todayDate?: string
   readonly sharedFactsMarkdown?: string
   readonly coreMarkdown: string
   readonly handoffDoc: HandoffDocument
@@ -619,6 +630,24 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
     sections.push(`### Recent Cross-Session Handoff\n${handoffBullets.join('\n')}`)
   }
 
+  let journal = input.committedJournal
+  if (journal === undefined && input.journalEntries) {
+    const today = Date.parse(input.todayDate ?? computeJournalDate())
+    for (const note of input.journalEntries) {
+      const ageDays = (today - Date.parse(note.date)) / 86_400_000
+      if (!(ageDays >= 0 && ageDays < 7)) continue
+      if (
+        normalizedCurrentSid.length > 0 &&
+        note.src.split(',').some(a => a.trim().split('#')[0]?.replace(/^s_/, '') === normalizedCurrentSid)
+      ) continue
+      const clean = sanitizeInlineText(note.text).replace(/<\/?apsis-memory-[^>]*>/giu, '').trim()
+      if (!clean) continue
+      journal = { date: note.date, text: Array.from(clean).slice(0, 240).join('') }
+      break
+    }
+  }
+  if (journal) sections.push(`### Recent Journal Note\n- [${journal.date}] ${journal.text}`)
+
   if (input.soloAwaySummary) {
     sections.push(`### Notes While Away\n- ${input.soloAwaySummary}`)
   }
@@ -635,7 +664,9 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
         '- Never speak like a database lookup (avoid "my memory only stores...", "no record in memory", or citing `m_...` IDs to the user); if you do not know a detail, simply say so naturally in your own voice.',
         '- Automatic memory recall runs before EVERY user turn and injects any matching items in `<apsis-memory-recall>`. If a turn has NO `<apsis-memory-recall>` block (and no `status="timeout"`), automatic recall ALREADY checked your memory and found nothing new matching this message—answer directly without probing memory.',
         '- NEVER call `memory_search` repeating keywords/concepts from the current user message unless `<apsis-memory-recall status="timeout">` is present, `<apsis-memory-recall omitted="N">` shows `N > 0`, or the user explicitly asks to search a different proper noun/topic not already surfaced.',
-        '- Call `memory_read_origin` only when verbatim turn excerpts (`#tN`) behind a specific `m_...` ID are needed.',
+        journal
+          ? '- Call `memory_read_origin` only when verbatim turn excerpts (`#tN`) behind a specific `m_...` or `j_...` ID are needed.'
+          : '- Call `memory_read_origin` only when verbatim turn excerpts (`#tN`) behind a specific `m_...` ID are needed.',
         writeDiscipline,
       ].join('\n'),
     )

@@ -51,6 +51,7 @@ import {
   upsertHandoffEntry,
   type HandoffDocument,
 } from './handoff.js'
+import { findJournalEntry, iterateJournal, mutateJournal } from './journal.js'
 import { MemoryIndexWorkerClient, type SearchFtsOptions, type SearchFtsOutcome } from './index-worker/client.js'
 import {
   assertNoSymlinksInMemorySubtree,
@@ -176,6 +177,12 @@ import {
   type ApsisSessionDeletedDetail,
   type ArchiveExpiredItemsResult,
   type AtomicItemCategory,
+  type IndexedMemoryCategory,
+  type JournalEntry,
+  type JournalMutationOptions,
+  type ListJournalEntriesOptions,
+  type ListJournalEntriesResult,
+  type UpdateJournalEntryOptions,
   type AtomicMemoryItem,
   type DeleteSessionCascadeOptions,
   type DeleteSessionCascadePreview,
@@ -496,6 +503,9 @@ export interface ApsisMemoryService {
   rememberItem(options: RememberItemOptions): Promise<RememberItemResult>
   /** Persist a memory item across agent categories or `shared_facts` (used by Batch 5 Memory Page). */
   rememberActionItem(options: RememberActionOptions): Promise<RememberItemResult>
+  listJournalEntries(options: ListJournalEntriesOptions): ListJournalEntriesResult
+  updateJournalEntry(options: UpdateJournalEntryOptions): Promise<JournalEntry>
+  deleteJournalEntry(options: JournalMutationOptions): Promise<{ deleted: boolean }>
   /** Browse paginated atomic memory items from plaintext ledgers. */
   listMemoryItems(options?: ListMemoryItemsOptions): ListMemoryItemsResult
   /** Interactive memory search with enriched browser metadata and optional greeting bypass / invalidated search. */
@@ -948,6 +958,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     } catch {
       return 'default'
     }
+  }
+
+  const openingJournal = (agentId: string) => {
+    const todayDate = computeJournalDate(
+      Date.now(), readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
+    // Walk at most seven logical dates. Stop reading files as soon as a note qualifies.
+    function* recent() {
+      const dates = Array.from({ length: 7 }, (_, n) =>
+        new Date(Date.parse(todayDate) - n * 86_400_000).toISOString().slice(0, 10))
+      for (const { entry } of iterateJournal(topology.memoryRootDir, topology.forAgent(agentId), dates)) {
+        yield entry
+      }
+    }
+    return { todayDate, journalEntries: recent() }
   }
 
   const getDefaultSessionMemoryMode = (): SessionMemoryMode => {
@@ -1870,30 +1895,36 @@ export function apply(ctx: Context, config: Config = {}): void {
    * stale shared row is caught in SQLite, invalidates `hydratedAgentIds` and triggers reconcile.
    */
   const filterValidDeliveredHits = <
-    T extends { readonly itemId: string; readonly category: AtomicItemCategory },
+    T extends { readonly itemId: string; readonly category: IndexedMemoryCategory },
   >(
     agentId: string,
     hits: readonly T[],
     allowShared: boolean,
   ): T[] => {
     let activeSharedIds: ReadonlySet<string> | null = null
-    let sawStaleShared = false
+    let sawStaleRow = false
     const filtered: T[] = []
     for (const hit of hits) {
-      if (purgedItemIds.has(hit.itemId)) continue
+      if (hit.category === 'journal') {
+        // A writer or an external edit can win the race with the worker reply.
+        if (!findJournalEntry(topology.memoryRootDir, topology.forAgent(agentId), hit.itemId)) {
+          sawStaleRow = true
+          continue
+        }
+      } else if (purgedItemIds.has(hit.itemId)) continue
       if (hit.category === 'shared_facts') {
         if (!allowShared) continue
         if (activeSharedIds === null) {
           activeSharedIds = getActiveSharedFactIdsReadOnly()
         }
         if (!activeSharedIds.has(hit.itemId)) {
-          sawStaleShared = true
+          sawStaleRow = true
           continue
         }
       }
       filtered.push(hit)
     }
-    if (sawStaleShared) {
+    if (sawStaleRow) {
       hydratedAgentIds.delete(agentId)
       scheduleBackgroundIndexReconcile(agentId)
     }
@@ -5351,7 +5382,13 @@ export function apply(ctx: Context, config: Config = {}): void {
               ? buildSoloAwayMicroSummary(cas.peek(paths.itemFiles.experiences).content)
               : null
 
+            // Cache eviction (e.g. hot reload) must never backfill a journal into an old
+            // session. Keep the committed note or its absence, independently of live CORE policy.
+            const committed = canFreezePrompt ? extractCommittedMemorySnapshotFromSession(agent.session) : undefined
             const built = buildFrozenMemoryPromptSection({
+              ...(committed === undefined
+                ? openingJournal(agentId)
+                : { committedJournal: parseFrozenMemoryPromptSection(committed).recentJournal ?? null }),
               sharedFactsMarkdown: sharedMarkdown,
               coreMarkdown,
               handoffDoc,
@@ -5574,6 +5611,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               query: queryText,
               includeShared: isSharePublicFactsEnabled(),
               limit: desiredLimit,
+              automaticRecall: true,
               maxTokens: 600,
               knownVocatives: getKnownVocativeList(),
               ...(hasExcludedItems ? { excludeItemTexts } : {}),
@@ -8242,6 +8280,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     const liveSession = sessionCtx?.liveSession
 
+    if (opts.supersedesItemId?.trim().startsWith('j_')) {
+      return { saved: false, rejectedReason: 'supersede_target_not_found', hint: 'Journal entries are read-only for memory_remember.' }
+    }
     if (
       opts.category !== undefined &&
       opts.category !== 'facts_and_prefs' &&
@@ -9191,6 +9232,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         sharedFacts: parsed.sharedFacts,
         handoffEntries: parsed.handoffEntries,
         soloAwaySummary: parsed.soloAwaySummary,
+        recentJournal: parsed.recentJournal ?? null,
       }
     }
 
@@ -9227,6 +9269,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         : null
 
     const previewPrompt = buildFrozenMemoryPromptSection({
+      ...openingJournal(agentId),
       sharedFactsMarkdown: sharedMarkdown,
       coreMarkdown,
       handoffDoc,
@@ -9251,6 +9294,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       sharedFacts: parsedPreview.sharedFacts,
       handoffEntries: parsedPreview.handoffEntries,
       soloAwaySummary: parsedPreview.soloAwaySummary,
+      recentJournal: parsedPreview.recentJournal ?? null,
     }
   }
 
@@ -9371,6 +9415,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (sqliteRows && sqliteRows.length > 0) {
       for (let i = 0; i < sqliteRows.length; i += 1) {
         const row = sqliteRows[i]!
+        // Read journal entries from current plaintext after the session permission recheck below.
+        if (row.category === 'journal') continue
         const disk = diskById.get(row.itemId)
         // If disk files exist and this item was deleted from disk before reconcile, skip stale SQLite ghost
         if (scannedAnyDiskFile && !disk) {
@@ -9445,10 +9491,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
     }
 
-    ranked.sort((a, b) => b.updatedAt - a.updatedAt || b.sortTie - a.sortTie)
+    let journalAllowed = sessionCtx.mode !== 'incognito' && !sessionCtx.isGroup &&
+      !sessionCtx.isSubagent && !sessionCtx.governanceCorrupt
     // Re-check live/cold ownership, explicit-agent match & query availability before returning private items (`R6-P1-01`, `R7-P1-02`, `R7-P1-07`).
     const liveAtReturn = lookupLiveSession(trimmedRaw)
     if (liveAtReturn) {
+      journalAllowed &&= getSessionMode(liveAtReturn) !== 'incognito' && !isSharedGroupSession(liveAtReturn)
       const ownerAtReturn = resolveAgentOwnershipForSession(liveAtReturn)
       if (ownerAtReturn.conflict) {
         throw createOwnershipPermissionError(
@@ -9475,6 +9523,8 @@ export function apply(ctx: Context, config: Config = {}): void {
           `[apsis-memory] Session "${trimmedRaw}" ownership became conflicting during item listing.`,
         )
       }
+      journalAllowed &&= recheck.mode !== 'incognito' && !recheck.isGroup && !recheck.isSubagent &&
+        !recheck.governanceCorrupt
       if (!options?.agentId && recheck.agentId !== agentId) {
         throw createOwnershipPermissionError(
           `[apsis-memory] Session "${trimmedRaw}" ownership changed during item listing.`,
@@ -9484,6 +9534,21 @@ export function apply(ctx: Context, config: Config = {}): void {
         return []
       }
     }
+    if (journalAllowed && isMemoryEnabled() && !disposed) {
+      let journalOrder = 0
+      for (const { entry, mtimeMs } of iterateJournal(topology.memoryRootDir, paths)) {
+        const src = entry.src.split(',')
+        if (!src.some(anchor => matchesSessionSrcAnchor(anchor, cleanSid))) continue
+        ranked.push({
+          summary: {
+            itemId: entry.entryId, text: entry.text, category: 'journal', sinceDate: entry.date,
+            source: 'dreaming', src, updatedAt: mtimeMs,
+          },
+          updatedAt: mtimeMs, sortTie: --journalOrder,
+        })
+      }
+    }
+    ranked.sort((a, b) => b.updatedAt - a.updatedAt || b.sortTie - a.sortTie)
     // Re-check live sharing permission after async SQLite query so disabling sharing mid-call never leaks shared items (`R5-P2-01`).
     const allowSharedAtReturn = isSharePublicFactsEnabled()
     return ranked
@@ -9513,6 +9578,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const runSync = (): LinearTurnReplacementResult =>
         executeLinearTurnReplacementSync({
           agentId,
+          onJournalRemoved: id => purgedItemIds.add(id),
           sessionId: cleanSid,
           replacedTurnNumbers: opts.replacedTurnNumbers,
           ...(opts.rewindDreamSeqTo === undefined
@@ -10399,6 +10465,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           const runCascadeCommit = () =>
             executeSessionMemoryCascadeSync({
               agentId: targetAgent,
+              onJournalRemoved: id => purgedItemIds.add(id),
               cascadedSessionIds,
               topology,
               cas,
@@ -11922,6 +11989,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               return { blockedByMode: 'incognito', hits: [] }
             }
             if (exec.agent) {
+              if (isSharedGroupSession(exec.agent.session)) return { blockedByMode: 'group_ephemeral', hits: [] }
               const searchOwnership = resolveAgentOwnershipForSession(exec.agent.session)
               if (searchOwnership.conflict) {
                 return { blockedByMode: 'ownership_conflict', hits: [] }
@@ -11947,6 +12015,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               return { blockedByMode: 'incognito', hits: [] }
             }
             if (exec.agent) {
+              if (isSharedGroupSession(exec.agent.session)) return { blockedByMode: 'group_ephemeral', hits: [] }
               const postHydrateOwner = resolveAgentOwnershipForSession(exec.agent.session)
               if (postHydrateOwner.conflict || postHydrateOwner.agentId !== agentId) {
                 return { blockedByMode: 'ownership_conflict', hits: [] }
@@ -11970,6 +12039,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               return { blockedByMode: 'incognito', hits: [] }
             }
             if (exec.agent) {
+              if (isSharedGroupSession(exec.agent.session)) return { blockedByMode: 'group_ephemeral', hits: [] }
               const finalSearchOwner = resolveAgentOwnershipForSession(exec.agent.session)
               if (finalSearchOwner.conflict || finalSearchOwner.agentId !== agentId) {
                 return { blockedByMode: 'ownership_conflict', hits: [] }
@@ -12237,12 +12307,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         defineTool({
           name: 'memory_read_origin',
           description:
-            'Inspect the full atomic item metadata, origin anchors (`src`), and original conversation turn excerpts (`#tN`) for a specific memory item ID (`m_...`).',
+            'Inspect memory metadata, source anchors and original turn excerpts (#tN) for an atomic item (m_...) or a read-only journal paragraph (j_...).',
           parameters: {
             itemId: {
               type: 'string',
               required: true,
-              description: 'Memory item ID such as m_8f3a2c10ab.',
+              description: 'An m_... or j_... ID from memory recall or search.',
             },
           },
           output: {
@@ -12294,6 +12364,9 @@ export function apply(ctx: Context, config: Config = {}): void {
               }
             }
             if (exec.agent) {
+              if (isSharedGroupSession(exec.agent.session)) {
+                return { found: false, itemId: args.itemId, blockedByMode: 'group_ephemeral' }
+              }
               const originOwnership = resolveAgentOwnershipForSession(exec.agent.session)
               if (originOwnership.conflict) {
                 return {
@@ -12308,17 +12381,22 @@ export function apply(ctx: Context, config: Config = {}): void {
               : getDefaultAgentId()
             const paths = topology.forAgent(agentId)
             const includeShared = isSharePublicFactsEnabled()
-            const candidateFiles = [
-              ...(includeShared ? [topology.sharedFactsFile] : []),
-              ...Object.values(paths.itemFiles),
-            ]
+            const journal = findJournalEntry(topology.memoryRootDir, paths, args.itemId)
+            const candidateFiles = journal
+              ? [join(paths.journalDir, journal.date + '.md')]
+              : [
+                  ...(includeShared ? [topology.sharedFactsFile] : []),
+                  ...Object.values(paths.itemFiles),
+                ]
 
             for (const f of candidateFiles) {
               if (!existsSync(f)) continue
-              const doc = parseAtomicDocument(readFileWithShaReadOnly(f).content)
-              for (const node of doc.nodes) {
-                if (node.kind === 'atomic' && node.item.id === args.itemId) {
-                  const excerpts = await readOriginTurnExcerpts(node.item.src, agentId)
+              const items = journal
+                ? [{ id: journal.entryId, text: journal.text, since: journal.date, src: journal.src.split(',') }]
+                : extractAtomicItems(parseAtomicDocument(readFileWithShaReadOnly(f).content), { includeInvalidated: true })
+              for (const item of items) {
+                if (item.id === args.itemId) {
+                  const excerpts = await readOriginTurnExcerpts(item.src, agentId)
                   if (disposed || !isMemoryEnabled()) {
                     return { found: false, itemId: args.itemId, blockedByMode: 'disabled' }
                   }
@@ -12326,6 +12404,9 @@ export function apply(ctx: Context, config: Config = {}): void {
                     return { found: false, itemId: args.itemId, blockedByMode: 'incognito' }
                   }
                   if (exec.agent) {
+                    if (isSharedGroupSession(exec.agent.session)) {
+                      return { found: false, itemId: args.itemId, blockedByMode: 'group_ephemeral' }
+                    }
                     const finalOriginOwner = resolveAgentOwnershipForSession(exec.agent.session)
                     if (finalOriginOwner.conflict || finalOriginOwner.agentId !== agentId) {
                       return {
@@ -12338,12 +12419,15 @@ export function apply(ctx: Context, config: Config = {}): void {
                   if (f === topology.sharedFactsFile && !isSharePublicFactsEnabled()) {
                     return { found: false, itemId: args.itemId }
                   }
+                  if (journal && !findJournalEntry(topology.memoryRootDir, paths, args.itemId)) {
+                    return { found: false, itemId: args.itemId }
+                  }
                   return {
                     found: true,
-                    itemId: node.item.id,
-                    text: node.item.text,
-                    src: [...node.item.src],
-                    since: node.item.since,
+                    itemId: item.id,
+                    text: item.text,
+                    src: [...item.src],
+                    since: item.since,
                     fileRelPath: toPosixRelPath(topology.memoryRootDir, f),
                     excerpts,
                   }
@@ -12598,6 +12682,76 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
   }
 
+  const listJournalEntries: ApsisMemoryService['listJournalEntries'] = opts => {
+    const agentId = assertSafeAgentSlug(opts.agentId)
+    const offset = Math.max(0, Math.floor(opts.offset ?? 0))
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)))
+    const entries: JournalEntry[] = []
+    let total = 0
+    for (const { entry } of iterateJournal(topology.memoryRootDir, topology.forAgent(agentId))) {
+      if (total++ >= offset && entries.length < limit) entries.push(entry)
+    }
+    return { agentId, entries, total, hasMore: offset + entries.length < total }
+  }
+
+  const commitJournalChange = async (opts: JournalMutationOptions | UpdateJournalEntryOptions) => {
+    const agentId = assertSafeAgentSlug(opts.agentId)
+    const epoch = purgedAgentEpochs.get(agentId) ?? 0
+    const coreInfra = getCoreInfra()
+    const action = 'text' in opts ? 'update_journal_entry' : 'delete_journal_entry'
+    const runSync = () => {
+      if (disposed || !isMemoryEnabled() || purgingAgentIds.has(agentId) ||
+          (purgedAgentEpochs.get(agentId) ?? 0) !== epoch) {
+        throw conflictError('Cannot change this journal while memory is unavailable.')
+      }
+      const result = mutateJournal(topology.memoryRootDir, topology.forAgent(agentId), cas, opts)
+      hydratedAgentIds.delete(agentId)
+      if (result) purgedItemIds.delete(result.entryId)
+      if (result?.entryId !== opts.entryId) {
+        traceLogger.scrubItems([opts.entryId])
+        purgedItemIds.add(opts.entryId)
+        redactPurgedRecallsAcrossLiveSessions()
+      }
+      return result
+    }
+    const result = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:journal', label: action, scopeKey: governanceWriteScopeKey(agentId),
+          priority: 'high', visibility: 'internal', preemptible: false,
+          async run(taskCtx) { return taskCtx.commit(runSync) },
+        }).result
+      : runSync()
+    // Preserve already committed opening bytes. A blank preview always reads fresh plaintext.
+    traceLogger.record({
+      kind: 'governance', agentId, action, outcome: result ? 'updated' : 'deleted',
+      details: { itemId: opts.entryId },
+    })
+    try {
+      await reconcileAgentIndex(agentId)
+    } catch (err) {
+      // The plaintext commit succeeded. Do not ask the user to replay a stale CAS mutation.
+      reportError('memory:journal-reconcile', err)
+      hydratedAgentIds.delete(agentId)
+      scheduleIdempotentDerivedRepair(agentId, [], true)
+      bumpAgentRevision(agentId)
+      emitChange()
+    }
+    return result
+  }
+
+  const updateJournalEntry: ApsisMemoryService['updateJournalEntry'] = async opts => {
+    if (typeof opts.text !== 'string') throw badRequestError('Journal text is required.')
+    const entry = await commitJournalChange(opts)
+    if (!entry) throw conflictError('Journal update did not produce an entry.')
+    return entry
+  }
+
+  const deleteJournalEntry: ApsisMemoryService['deleteJournalEntry'] = async opts => {
+    const { agentId, entryId, expectedFileSha256, expectedText } = opts
+    await commitJournalChange({ agentId, entryId, expectedFileSha256, expectedText })
+    return { deleted: true }
+  }
+
   const listMemoryItems: ApsisMemoryService['listMemoryItems'] = opts => {
     const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
     const scope: 'agent' | 'shared' =
@@ -12649,8 +12803,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  type SearchableItem = Omit<MemorySearchHit, 'channel' | 'textPreview' | 'score'>
   const matchesInteractiveFallbackQuery = (
-    item: MemoryBrowserItem,
+    item: SearchableItem,
     qLower: string,
     whitespaceTerms: readonly string[],
     conceptTokens: readonly string[],
@@ -12711,7 +12866,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       includeShared,
       includeArchived: false,
     })
-    const diskById = new Map<string, MemoryBrowserItem>()
+    const diskById = new Map<string, SearchableItem>()
     for (const entry of diskScanned) {
       diskById.set(entry.item.itemId, entry.item)
     }
@@ -12756,6 +12911,19 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
           : {}),
       })
+    }
+
+    // Re-read after the async worker query so neither previews nor fallback results revive a stale day.
+    if (includeAgent) {
+      for (const { entry, mtimeMs, path } of iterateJournal(topology.memoryRootDir, paths)) {
+        const src = entry.src.split(',')
+        diskById.set(entry.entryId, {
+          itemId: entry.entryId, category: 'journal', journalEntry: entry, scope: 'agent', agentId,
+          fileRelPath: toPosixRelPath(topology.memoryRootDir, path), fileMtimeMs: mtimeMs,
+          fileSha256: entry.fileSha256, text: entry.text, src, since: entry.date,
+          sourceKind: classifyMemorySourceKind(src), archived: false, pinned: false, proofCount: 1,
+        })
+      }
     }
 
     const qLower = query.toLowerCase()
@@ -12823,7 +12991,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const fallbackHits: MemorySearchHit[] = []
       const exactIdHits: MemorySearchHit[] = []
 
-      for (const { item } of diskScanned) {
+      for (const item of diskById.values()) {
         if (seenIds.has(item.itemId)) continue
         const isInvalid = Boolean(item.invalidAt)
         if (isInvalid && !includeInvalidated) continue
@@ -13126,6 +13294,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   const rememberActionItem: ApsisMemoryService['rememberActionItem'] = async opts => {
     if (!isMemoryEnabled()) {
       throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
+    }
+    if (opts.supersedesItemId?.trim().startsWith('j_')) {
+      return { saved: false, rejectedReason: 'supersede_target_not_found' }
     }
     if (opts.category === 'shared_facts') {
       return rememberSharedFactItem(opts)
@@ -14091,6 +14262,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           ...(req.maxSessions === undefined ? {} : { maxSessions: req.maxSessions }),
         })
       }
+      case 'list_journal_entries':
+        return listJournalEntries(req)
+      case 'update_journal_entry':
+        return updateJournalEntry(req)
+      case 'delete_journal_entry':
+        return deleteJournalEntry(req)
       case 'list_memory_items': {
         return listMemoryItems({
           ...(req.agentId ? { agentId: req.agentId } : {}),
@@ -14536,8 +14713,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (searchSessionCtx.isGroup) {
           // Group chat performs per-speaker isolated recall: each member agent queries its own partition,
           // rather than being forced onto a single solo owner (`R6-P1-05`).
+          if (!opts.agentId) {
+            throw createOwnershipPermissionError('A group memory search requires an explicit speaker.')
+          }
           if (
-            opts.agentId &&
             searchSessionCtx.groupMembers !== undefined &&
             !searchSessionCtx.groupMembers.includes(opts.agentId)
           ) {
@@ -14648,6 +14827,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const outcome = await worker.searchHybrid({
         query: opts.query,
         includeShared: effectiveIncludeShared,
+        automaticRecall: opts.automaticRecall ?? isSessionBound,
         ...(opts.scope ? { scope: opts.scope } : {}),
         limit: opts.limit ?? readVolatile(liveCfg().maxRecalledItems ?? config.maxRecalledItems, 3),
         maxTokens: opts.maxTokens ?? 600,
@@ -14748,8 +14928,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     buildFrozenMemoryForAgent(agentId, opts) {
       if (!isMemoryEnabled()) return ''
-      if (opts?.sessionId && getSessionMode(opts.sessionId) === 'incognito') {
-        return ''
+      if (opts?.sessionId) {
+        const live = lookupLiveSession(opts.sessionId)
+        if (getSessionMode(live ?? opts.sessionId) === 'incognito') return ''
+        if (live && isSharedGroupSession(live)) {
+          const members = extractGroupMembersFromEvents(readSessionEventsSafe(live))
+          if (members && !members.includes(agentId)) return ''
+        } else if (live) {
+          const owner = resolveAgentOwnershipForSession(live)
+          if (owner.conflict || owner.agentId !== agentId) return ''
+        }
       }
       const safeAgentId = assertSafeAgentSlug(agentId)
       const paths = topology.ensureAgentScaffold(safeAgentId)
@@ -14766,6 +14954,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         : null
       const mode: 'write' | 'readonly' = opts?.sessionMode ?? 'readonly'
       return buildFrozenMemoryPromptSection({
+        ...openingJournal(safeAgentId),
         sharedFactsMarkdown: sharedMarkdown,
         coreMarkdown,
         handoffDoc,
@@ -14784,6 +14973,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     rememberItem,
     rememberActionItem,
     listMemoryItems,
+    listJournalEntries,
+    updateJournalEntry,
+    deleteJournalEntry,
     searchMemoryItems,
     updateMemoryItem,
     listMemoryFiles,

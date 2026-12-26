@@ -126,6 +126,89 @@ async function say(agent: { followup(m: any): void; whenIdle(): Promise<void> },
 }
 
 describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discipline', () => {
+  it('indexes Dreaming journals, recalls one alongside facts and only traces origins for the owner', async () => {
+    const { ctx, mem, llmRequests } = await bootRealHost('journal-tools', { maxRecalledItems: 1 })
+    try {
+      const makeAgent = async (id: string) => (await ctx.agents.create({
+        sessionId: brandString<SessionId>(id), agentOptions: { provider: 'mock', model: 'm' },
+      })).agent
+      const source = await makeAgent('source-journal')
+      await say(source, '在 MeridianGlade 看到了第一颗流星。')
+      const result = await mem.runDreaming({
+        agentId: 'lyra',
+        async customInvokeLlm() {
+          return {
+            text: JSON.stringify({ operations: [
+              { op: 'append_journal', paragraph: '在 MeridianGlade 第一次看见流星，大家都安静了下来。', turnNumbers: [1] },
+            ] }),
+            totalTokens: 50,
+          }
+        },
+      })
+      expect(result.journalAppendedCount).toBe(1)
+      const { entries } = mem.listJournalEntries({ agentId: 'lyra' })
+      expect(entries).toHaveLength(1)
+      const entry = entries[0]!
+      expect(entry.entryId).toMatch(/^j_\d{8}_[a-f0-9]+$/u)
+      const paths = mem.topology.forAgent('lyra')
+      const day = join(paths.journalDir, entry.date + '.md')
+      const original = mem.cas.peek(day)
+      mem.cas.write(day, original.content + '\nMeridianGlade 的木屋旁开满了紫色的花。 <!-- src:solo -->\n', original.sha256)
+      const facts = Array.from({ length: 15 }, (_, n) => ({
+        id: 'm_' + (900000 + n), since: entry.date, src: ['manual'],
+        text: n === 0 ? 'MeridianGlade 的天文台开放时间是周六。' : '无关的烘焙笔记第 ' + n + ' 条。',
+      }))
+      mem.cas.write(paths.itemFiles.facts_and_prefs,
+        serializeAtomicDocument(appendAtomicItems(parseAtomicDocument(''), facts)))
+      await mem.reconcileAgentIndex('lyra')
+      const agent = await makeAgent('journal-reader')
+      const searchTool = ctx.tools.get('memory_search')!
+      const originTool = ctx.tools.get('memory_read_origin')!
+      const query = 'MeridianGlade'
+      const explicit = await searchTool.execute({ query }, { agent } as never) as {
+        hits: { category: string; itemId: string }[]
+      }
+      expect(explicit.hits.filter(h => h.category === 'journal')).toHaveLength(2)
+      const origin = await originTool.execute({ itemId: entry.entryId }, { agent } as never)
+      expect(origin).toMatchObject({
+        found: true, src: [entry.src], since: entry.date,
+        excerpts: [expect.objectContaining({ turnNumber: 1, userText: expect.stringContaining('第一颗流星') })],
+      })
+      expect(await mem.listSessionItems('source-journal')).toContainEqual(
+        expect.objectContaining({ category: 'journal', itemId: entry.entryId, source: 'dreaming' }))
+      const update = await ctx.tools.get('memory_remember')!.execute({
+        supersedesItemId: entry.entryId, text: 'Does not replace a journal.',
+      }, { agent } as never)
+      expect(update).toMatchObject({ saved: false, rejectedReason: 'supersede_target_not_found' })
+      await say(agent, query)
+      const recall = llmRequests.at(-1).messages.find((m: any) => m.source?.kind === 'apsis:memory-recall')
+      expect(recall.source.itemIds).toHaveLength(2)
+      expect(recall.source.itemIds[0]).toBe('m_900000')
+      expect(recall.content[0].text.match(/ · journal · /gu)).toHaveLength(1)
+      expect(recall.content[0].text).toContain(' · journal · ' + entry.date)
+      const other = await makeAgent('journal-other')
+      mem.bindSessionToAgent(other.session, 'celia')
+      expect(await searchTool.execute({ query }, { agent: other } as never)).toMatchObject({ hits: [] })
+      expect(await originTool.execute({ itemId: entry.entryId }, { agent: other } as never)).toMatchObject({ found: false })
+      const incognito = await makeAgent('journal-incognito')
+      mem.setSessionMode(incognito.session, 'incognito')
+      await say(incognito, query)
+      expect(JSON.stringify(llmRequests.at(-1))).not.toContain('第一颗流星')
+      expect(await searchTool.execute({ query }, { agent: incognito } as never)).toMatchObject({
+        blockedByMode: 'incognito', hits: [],
+      })
+      expect(await originTool.execute({ itemId: entry.entryId }, { agent: incognito } as never))
+        .toMatchObject({ blockedByMode: 'incognito', found: false })
+      const cascade = await mem.deleteSessionCascade('source-journal')
+      expect(cascade.strippedJournalParagraphs).toBe(1)
+      expect((await mem.searchMemory({ query, agentId: 'lyra' })).hits.map(h => h.itemId)).not.toContain(entry.entryId)
+      expect(mem.listJournalEntries({ agentId: 'lyra' }).entries.map(e => e.src)).toEqual(['solo'])
+      expect(mem.cas.peek(join(paths.baselineDir, 'journal', entry.date + '.md')).content).not.toContain('流星')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  }, 30_000)
+
   it('1. actively persists & supersedes items with session `#tN` provenance, refreshes CORE.md without false `pinned` locks, deduplicates in Dreaming, and cascades cleanly on session delete', async () => {
     const { ctx, mem } = await bootRealHost('e2e-remember')
     try {

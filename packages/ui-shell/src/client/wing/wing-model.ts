@@ -330,7 +330,8 @@ export function countOpeningMemoryEntries(
   const sharedCount = Array.isArray(opening.sharedFacts) ? opening.sharedFacts.length : 0
   const handoffCount = Array.isArray(opening.handoffEntries) ? opening.handoffEntries.length : 0
   const hasAway = Boolean(opening.soloAwaySummary && sanitizeOpeningCoreMarkdown(opening.soloAwaySummary).length > 0)
-  return (hasCore ? 1 : 0) + sharedCount + handoffCount + (hasAway ? 1 : 0)
+  const hasJournal = Boolean(opening.recentJournal?.text.trim())
+  return (hasCore ? 1 : 0) + sharedCount + handoffCount + (hasAway ? 1 : 0) + (hasJournal ? 1 : 0)
 }
 
 // ---------------------------------------------------------------------------

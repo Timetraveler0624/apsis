@@ -14,12 +14,14 @@ import {
 import { recordForgottenMemory } from '../../chat/forgotten-memory-store.js'
 import {
   isMemoryCasConflictError,
+  type ApsisJournalEntryLike,
   type ApsisMemoryBrowserItemLike,
   type ApsisMemoryPageAdapter,
   type ApsisMemorySearchHitLike,
   type ApsisMemorySearchResultLike,
   type ApsisRememberActionCategory,
 } from '../types.js'
+import { JournalRow, type JournalAction } from './JournalRow.js'
 import css from './MemoryBrowserTab.module.css'
 import {
   formatErrorMessage,
@@ -40,7 +42,12 @@ function cx(...parts: readonly (string | false | null | undefined)[]): string {
 
 const PAGE_LIMIT = 50
 
-type CategoryFilter = 'all' | 'facts_and_prefs' | 'experiences' | 'observations' | 'passersby'
+type CategoryFilter = 'all' | 'facts_and_prefs' | 'experiences' | 'observations' | 'passersby' | 'journal'
+type BrowserRow = ApsisMemoryBrowserItemLike | {
+  readonly itemId: string
+  readonly category: 'journal'
+  readonly journalEntry: ApsisJournalEntryLike
+}
 type AgentRememberCategory = Exclude<ApsisRememberActionCategory, 'shared_facts'>
 
 export interface MemoryBrowserTabProps {
@@ -79,7 +86,10 @@ export function MemoryBrowserTab({
   const [searchError, setSearchError] = useState<string | null>(null)
 
   // Paginated list state
-  const [items, setItems] = useState<readonly ApsisMemoryBrowserItemLike[]>([])
+  const [items, setItems] = useState<readonly BrowserRow[]>([])
+  const [journalAction, setJournalAction] = useState<JournalAction | null>(null)
+  const journalActive = journalAction !== null
+  const journalView = categoryFilter === 'journal' && !activeSearchQuery
   const [totalItems, setTotalItems] = useState(0)
   const [hasMore, setHasMore] = useState(false)
   const [listLoading, setListLoading] = useState(false)
@@ -122,6 +132,7 @@ export function MemoryBrowserTab({
 
   // Report unsaved add/edit draft to ApsisMemoryPage navigation guard
   const hasUnsavedDraft =
+    (journalAction?.kind === 'edit' && journalAction.draft.trim() !== journalAction.entry.text) ||
     (addOpen && addText.trim().length > 0) ||
     (editingItem !== null &&
       (editText.trim() !== editingItem.text.trim() || editPinned !== editingItem.pinned))
@@ -170,7 +181,44 @@ export function MemoryBrowserTab({
     setAddError(null)
     setConfirmingForget(null)
     setForgetBusyKey(null)
+    setJournalAction(null)
   }, [agentId])
+
+  useEffect(() => {
+    if (memoryAvailable && memoryEnabled) return
+    setJournalAction(null)
+    if (!memoryAvailable) {
+      listReqRef.current++
+      searchReqRef.current++
+      setItems([])
+      setSearchResult(null)
+    }
+  }, [memoryAvailable, memoryEnabled])
+
+  const readPage = useCallback(async (offset: number, limit: number) => {
+    if (categoryFilter !== 'journal') {
+      return adapter.memory.listItems({
+        agentId, scope: 'agent',
+        ...(categoryFilter === 'all' ? {} : { category: categoryFilter }),
+        includeInvalidated, includeArchived, offset, limit,
+      })
+    }
+    const rows: BrowserRow[] = []
+    let more = false
+    let total = 0
+    do {
+      const res = await adapter.memory.listJournalEntries({
+        agentId, offset: offset + rows.length, limit: Math.min(200, limit - rows.length),
+      })
+      if (res.agentId !== agentId || !res.entries.length) break
+      for (const entry of res.entries) {
+        rows.push({ itemId: entry.entryId, category: 'journal', journalEntry: entry })
+      }
+      more = res.hasMore
+      total = res.total
+    } while (more && rows.length < limit)
+    return { items: rows, total, hasMore: more }
+  }, [adapter, agentId, categoryFilter, includeArchived, includeInvalidated])
 
   const loadList = useCallback(
     async (opts?: { readonly append?: boolean; readonly keepCount?: boolean }) => {
@@ -195,15 +243,7 @@ export function MemoryBrowserTab({
           : PAGE_LIMIT
 
       try {
-        const res = await adapter.memory.listItems({
-          agentId: targetAgent,
-          scope: 'agent',
-          ...(categoryFilter === 'all' ? {} : { category: categoryFilter }),
-          includeInvalidated,
-          includeArchived,
-          offset,
-          limit,
-        })
+        const res = await readPage(offset, limit)
         if (
           !mountedRef.current ||
           activeAgentRef.current !== targetAgent ||
@@ -243,15 +283,7 @@ export function MemoryBrowserTab({
         }
       }
     },
-    [
-      adapter,
-      agentId,
-      categoryFilter,
-      includeArchived,
-      includeInvalidated,
-      items.length,
-      memoryAvailable,
-    ],
+    [agentId, items.length, memoryAvailable, readPage],
   )
 
   const runSearch = useCallback(
@@ -303,22 +335,13 @@ export function MemoryBrowserTab({
 
   // Initial & reactive list load on agentId / filter / revision changes
   useEffect(() => {
-    if (!memoryAvailable) return
+    if (!memoryAvailable || journalActive) return
     const reqId = ++listReqRef.current
     const targetAgent = agentId
     setLoadingMore(false)
     setListLoading(true)
     setListError(null)
-    void adapter.memory
-      .listItems({
-        agentId: targetAgent,
-        scope: 'agent',
-        ...(categoryFilter === 'all' ? {} : { category: categoryFilter }),
-        includeInvalidated,
-        includeArchived,
-        offset: 0,
-        limit: Math.max(PAGE_LIMIT, loadedLimitRef.current),
-      })
+    void readPage(0, Math.max(PAGE_LIMIT, loadedLimitRef.current))
       .then(res => {
         if (!mountedRef.current || activeAgentRef.current !== targetAgent || reqId !== listReqRef.current) {
           return
@@ -337,13 +360,14 @@ export function MemoryBrowserTab({
         setListLoading(false)
         setLoadingMore(false)
       })
-  }, [adapter, agentId, categoryFilter, includeInvalidated, includeArchived, memoryAvailable, revision])
+  }, [agentId, memoryAvailable, revision, readPage, journalActive])
 
   // Single search runner triggered on submit, filter changes, or snapshot revision updates
   useEffect(() => {
-    if (!activeSearchQuery || !memoryAvailable) return
+    if (!activeSearchQuery || !memoryAvailable || journalActive) return
     void runSearch(activeSearchQuery)
   }, [
+    journalActive,
     activeSearchQuery,
     includeInvalidated,
     includeSharedInSearch,
@@ -364,6 +388,7 @@ export function MemoryBrowserTab({
 
   const handleSearchSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
+    if (journalActive) return
     const trimmed = searchDraft.trim()
     if (!trimmed) {
       handleClearSearch()
@@ -516,22 +541,14 @@ export function MemoryBrowserTab({
     const reqId = ++listReqRef.current
     setListLoading(true)
     try {
-      const res = await adapter.memory.listItems({
-        agentId,
-        scope: 'agent',
-        ...(categoryFilter === 'all' ? {} : { category: categoryFilter }),
-        includeInvalidated,
-        includeArchived,
-        offset: 0,
-        limit: Math.max(PAGE_LIMIT, loadedLimitRef.current),
-      })
+      const res = await readPage(0, Math.max(PAGE_LIMIT, loadedLimitRef.current))
       if (reqId !== listReqRef.current || !mountedRef.current) return
       setItems(res.items)
       setTotalItems(res.total)
       setHasMore(res.hasMore)
       if (targetId) {
         const refreshed = res.items.find(i => i.itemId === targetId)
-        if (refreshed) {
+        if (refreshed && refreshed.category !== 'journal') {
           setEditingItem(refreshed)
           setEditText(refreshed.text)
           setEditPinned(refreshed.pinned)
@@ -645,7 +662,7 @@ export function MemoryBrowserTab({
   }
 
   const isSearchMode = activeSearchQuery.length > 0
-  const displayedItems: readonly (ApsisMemoryBrowserItemLike | ApsisMemorySearchHitLike)[] =
+  const displayedItems: readonly (BrowserRow | ApsisMemorySearchHitLike)[] =
     isSearchMode ? (searchResult?.hits ?? []) : items
   const isLoading = isSearchMode ? searchLoading : listLoading
   const activeError = isSearchMode ? searchError : listError
@@ -662,6 +679,9 @@ export function MemoryBrowserTab({
     !isLoading &&
     displayedItems.length === 0 &&
     !hasAnyStoredMemories
+  const categoryOptions: readonly CategoryFilter[] = isFreshEmpty
+    ? ['all', 'journal']
+    : ['all', 'facts_and_prefs', 'experiences', 'observations', 'passersby', 'journal']
 
   return (
     <div className={css.root} data-testid="memory-browser-tab">
@@ -674,6 +694,7 @@ export function MemoryBrowserTab({
                 <SettingsInput
                   type="search"
                   value={searchDraft}
+                  disabled={journalActive}
                   placeholder={t('memoryPage.memories.searchPlaceholder')}
                   aria-label={t('memoryPage.memories.searchPlaceholder')}
                   data-testid="memory-search-input"
@@ -684,7 +705,7 @@ export function MemoryBrowserTab({
                 type="submit"
                 size="sm"
                 variant="default"
-                disabled={searchLoading || !searchDraft.trim()}
+                disabled={journalActive || searchLoading || !searchDraft.trim()}
                 data-testid="memory-search-submit"
               >
                 {t('memoryPage.memories.searchAction')}
@@ -694,6 +715,7 @@ export function MemoryBrowserTab({
                   size="sm"
                   variant="ghost"
                   onClick={handleClearSearch}
+                  disabled={journalActive}
                   data-testid="memory-search-clear"
                 >
                   {t('memoryPage.memories.clearSearch')}
@@ -713,147 +735,146 @@ export function MemoryBrowserTab({
             >
               {t('memoryPage.memories.filesButton')}
             </SettingsButton>
-            <SettingsButton
-              size="sm"
-              variant={addOpen ? 'default' : 'primary'}
-              disabled={!memoryEnabled}
-              title={!memoryEnabled ? t('memoryPage.memories.addDisabledHint') : undefined}
-              onClick={() => {
-                setAddOpen(prev => !prev)
-                setAddError(null)
-              }}
-              data-testid="memory-add-toggle-btn"
-            >
-              {t('memoryPage.memories.addButton')}
-            </SettingsButton>
+            {!journalView && (
+              <SettingsButton
+                size="sm"
+                variant={addOpen ? 'default' : 'primary'}
+                disabled={!memoryEnabled || journalActive}
+                title={!memoryEnabled ? t('memoryPage.memories.addDisabledHint') : undefined}
+                onClick={() => {
+                  setAddOpen(prev => !prev)
+                  setAddError(null)
+                }}
+                data-testid="memory-add-toggle-btn"
+              >
+                {t('memoryPage.memories.addButton')}
+              </SettingsButton>
+            )}
           </div>
         </div>
 
-        {!isFreshEmpty && (
-          <div className={css.toolbarFilterRow}>
-            {!isSearchMode && (
-              <div className={css.filterPrimaryGroup}>
-                <SettingsSegment<CategoryFilter>
-                  compact
-                  value={categoryFilter}
-                  ariaLabel={t('memoryPage.memories.addCategory')}
-                  options={[
-                    { value: 'all', label: t('memoryPage.memories.filterAll') },
-                    {
-                      value: 'facts_and_prefs',
-                      label: t('memoryPage.memories.category.facts_and_prefs'),
-                    },
-                    {
-                      value: 'experiences',
-                      label: t('memoryPage.memories.category.experiences'),
-                    },
-                    {
-                      value: 'observations',
-                      label: t('memoryPage.memories.category.observations'),
-                    },
-                    {
-                      value: 'passersby',
-                      label: t('memoryPage.memories.category.passersby'),
-                    },
-                  ]}
-                  onChange={next => setCategoryFilter(next)}
-                />
-              </div>
-            )}
-
-            {!isSearchMode && <span className={css.filterDivider} aria-hidden="true" />}
-
-            <div
-              className={css.filterOverlayGroup}
-              role="group"
-              aria-label={t('memoryPage.memories.filterOverlayLabel')}
-            >
-              <span className={css.filterOverlayLabel}>
-                {t('memoryPage.memories.filterOverlayLabel')}
-              </span>
-              <div className={css.filterChips}>
-                {isSearchMode && (
-                  <button
-                    type="button"
-                    aria-pressed={includeSharedInSearch}
-                    className={cx(css.toggleChip, includeSharedInSearch && css.toggleChipActive)}
-                    onClick={() => setIncludeSharedInSearch(prev => !prev)}
-                  >
-                    <span className={css.toggleChipCheck} aria-hidden="true">
-                      {includeSharedInSearch && (
-                        <svg
-                          className={css.toggleChipCheckIcon}
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        >
-                          <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
-                        </svg>
-                      )}
-                    </span>
-                    <span>{t('memoryPage.memories.includeShared')}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  aria-pressed={includeInvalidated}
-                  title={t('memoryPage.memories.includeInvalidatedHint')}
-                  className={cx(css.toggleChip, includeInvalidated && css.toggleChipActive)}
-                  data-testid="memory-filter-invalidated"
-                  onClick={() => setIncludeInvalidated(prev => !prev)}
-                >
-                  <span className={css.toggleChipCheck} aria-hidden="true">
-                    {includeInvalidated && (
-                      <svg
-                        className={css.toggleChipCheckIcon}
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
-                      </svg>
-                    )}
-                  </span>
-                  <span>{t('memoryPage.memories.includeInvalidated')}</span>
-                </button>
-                {!isSearchMode && (
-                  <button
-                    type="button"
-                    aria-pressed={includeArchived}
-                    className={cx(css.toggleChip, includeArchived && css.toggleChipActive)}
-                    data-testid="memory-filter-archived"
-                    onClick={() => setIncludeArchived(prev => !prev)}
-                  >
-                    <span className={css.toggleChipCheck} aria-hidden="true">
-                      {includeArchived && (
-                        <svg
-                          className={css.toggleChipCheckIcon}
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2.2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        >
-                          <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
-                        </svg>
-                      )}
-                    </span>
-                    <span>{t('memoryPage.memories.includeArchived')}</span>
-                  </button>
-                )}
-              </div>
+        <div className={css.toolbarFilterRow}>
+          {!isSearchMode && (
+            <div className={css.filterPrimaryGroup}>
+              <SettingsSegment<CategoryFilter>
+                compact
+                value={categoryFilter}
+                disabled={journalActive || editingItem !== null || addBusy}
+                ariaLabel={t('memoryPage.memories.addCategory')}
+                options={categoryOptions.map(value => ({
+                  value,
+                  label: t(value === 'all' ? 'memoryPage.memories.filterAll' : memoryCategoryLabelKey(value)),
+                }))}
+                onChange={next => {
+                  if (next === categoryFilter) return
+                  listReqRef.current++
+                  setItems([])
+                  setHasMore(false)
+                  setConfirmingForget(null)
+                  setCategoryFilter(next)
+                }}
+              />
             </div>
-          </div>
-        )}
+          )}
 
-        {!isFreshEmpty && (indexStats || (isSearchMode && searchResult)) && (
+          {!isFreshEmpty && !journalView && (
+            <>
+              {!isSearchMode && <span className={css.filterDivider} aria-hidden="true" />}
+
+              <div
+                className={css.filterOverlayGroup}
+                role="group"
+                aria-label={t('memoryPage.memories.filterOverlayLabel')}
+              >
+                <span className={css.filterOverlayLabel}>
+                  {t('memoryPage.memories.filterOverlayLabel')}
+                </span>
+                <div className={css.filterChips}>
+                  {isSearchMode && (
+                    <button
+                      type="button"
+                      disabled={journalActive}
+                      aria-pressed={includeSharedInSearch}
+                      className={cx(css.toggleChip, includeSharedInSearch && css.toggleChipActive)}
+                      onClick={() => setIncludeSharedInSearch(prev => !prev)}
+                    >
+                      <span className={css.toggleChipCheck} aria-hidden="true">
+                        {includeSharedInSearch && (
+                          <svg
+                            className={css.toggleChipCheckIcon}
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
+                          </svg>
+                        )}
+                      </span>
+                      <span>{t('memoryPage.memories.includeShared')}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={journalActive}
+                    aria-pressed={includeInvalidated}
+                    title={t('memoryPage.memories.includeInvalidatedHint')}
+                    className={cx(css.toggleChip, includeInvalidated && css.toggleChipActive)}
+                    data-testid="memory-filter-invalidated"
+                    onClick={() => setIncludeInvalidated(prev => !prev)}
+                  >
+                    <span className={css.toggleChipCheck} aria-hidden="true">
+                      {includeInvalidated && (
+                        <svg
+                          className={css.toggleChipCheckIcon}
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
+                        </svg>
+                      )}
+                    </span>
+                    <span>{t('memoryPage.memories.includeInvalidated')}</span>
+                  </button>
+                  {!isSearchMode && (
+                    <button
+                      type="button"
+                      aria-pressed={includeArchived}
+                      className={cx(css.toggleChip, includeArchived && css.toggleChipActive)}
+                      data-testid="memory-filter-archived"
+                      onClick={() => setIncludeArchived(prev => !prev)}
+                    >
+                      <span className={css.toggleChipCheck} aria-hidden="true">
+                        {includeArchived && (
+                          <svg
+                            className={css.toggleChipCheckIcon}
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="M3.25 8.4L6.5 11.6L12.75 4.8" />
+                          </svg>
+                        )}
+                      </span>
+                      <span>{t('memoryPage.memories.includeArchived')}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {!isFreshEmpty && !journalView && (indexStats || (isSearchMode && searchResult)) && (
           <div className={css.statsLine}>
             {isSearchMode && searchResult ? (
               <span>
@@ -930,7 +951,7 @@ export function MemoryBrowserTab({
       )}
 
       {/* Collapsible Add Memory Inline Panel */}
-      {addOpen && (
+      {addOpen && !journalView && (
         <SettingsCard title={t('memoryPage.memories.addTitle')} data-testid="memory-add-panel">
           {!memoryEnabled ? (
             <SettingsBanner tone="warn">{t('memoryPage.memories.addDisabledHint')}</SettingsBanner>
@@ -1016,6 +1037,10 @@ export function MemoryBrowserTab({
           <div className={css.emptyCardBody}>
             <p className={css.emptyDesc}>{t('memoryPage.common.loading')}</p>
           </div>
+        ) : journalView && displayedItems.length === 0 ? (
+          <div className={css.emptyCardBody} data-testid="journal-empty">
+            {!activeError && <p className={css.emptyTitle}>{t('memoryPage.journal.empty')}</p>}
+          </div>
         ) : displayedItems.length === 0 ? (
           <div className={css.emptyCardBody} data-testid="memory-items-empty">
             <p className={css.emptyTitle}>
@@ -1042,6 +1067,26 @@ export function MemoryBrowserTab({
         ) : (
           <div className={css.listRows}>
             {displayedItems.map(item => {
+              if (item.category === 'journal') {
+                return item.journalEntry && (
+                  <JournalRow key={item.itemId} adapter={adapter} entry={item.journalEntry}
+                    agentId={agentId} t={t} search={isSearchMode} enabled={memoryEnabled && !editingItem && !addBusy}
+                    action={journalAction} onAction={next => {
+                      if (next && !journalAction) {
+                        listReqRef.current++
+                        searchReqRef.current++
+                        setSearchLoading(false)
+                        setListLoading(false)
+                      }
+                      setJournalAction(next)
+                    }}
+                    onComplete={message => {
+                      setJournalAction(null)
+                      if (message) transientNotice.notify(message, 'success')
+                    }}
+                  />
+                )
+              }
               const targetScope: 'agent' | 'shared' = item.scope ?? 'agent'
               const rowKey = `${targetScope}:${item.itemId}`
               const isEditing = editingItem?.itemId === item.itemId
@@ -1266,7 +1311,7 @@ export function MemoryBrowserTab({
             <SettingsButton
               size="sm"
               variant="default"
-              disabled={loadingMore}
+              disabled={loadingMore || journalActive}
               onClick={() => void loadList({ append: true })}
               data-testid="memory-load-more-btn"
             >

@@ -7,6 +7,7 @@ import {
   normalizeEmbeddingConfig,
   type EmbeddingUsageMeta,
 } from '../embedding/index.js'
+import { journalDates, readJournalDay, syncJournalBaseline } from '../journal.js'
 import { toPosixRelPath, type MemoryStorageTopology } from '../layout.js'
 import {
   extractAtomicItems,
@@ -37,6 +38,8 @@ import type {
 export type { HybridSearchDiagnostics, SqliteSessionItemRow }
 
 export interface SearchFtsOptions {
+  /** Protect the atomic MMR budget, then add at most one separate journal note. */
+  readonly automaticRecall?: boolean
   readonly query: string
   readonly includeShared?: boolean
   readonly scope?: 'all' | 'agent' | 'shared'
@@ -652,6 +655,31 @@ export class MemoryIndexWorkerClient {
       })
     }
 
+    // Authoritative day files participate in the same watermark, FTS and vector lifecycle.
+    const root = options.topology.memoryRootDir
+    const baselines = new Set(journalDates(root, paths, true))
+    for (const date of journalDates(root, paths)) {
+      const day = readJournalDay(root, paths, date)
+      if (!day) continue
+      const relPath = toPosixRelPath(root, day.path)
+      allRelPaths.add(relPath)
+      const dirty = options.forceFull || watermarks[relPath] !== day.sha256
+      if (!baselines.delete(date) || dirty) {
+        syncJournalBaseline(root, paths, options.cas, date, day.content)
+      }
+      if (!dirty) continue
+      dirtyPayloads.push({
+        relPath, sha256: day.sha256, scope: 'agent', category: 'journal',
+        items: day.entries.map(entry => ({
+          id: entry.entryId, since: entry.date, text: entry.text,
+          src: entry.src.split(','), extraMeta: { origin: 'dreaming' },
+        })),
+      })
+    }
+    for (const date of baselines) {
+      syncJournalBaseline(root, paths, options.cas, date, null)
+    }
+
     if (options.forceFull || !sqliteExisted) {
       await this.syncFiles(dirtyPayloads, true)
     } else {
@@ -733,6 +761,7 @@ export class MemoryIndexWorkerClient {
       const data = await this.sendRpc<HybridSearchResponseData>(
         {
           type: 'search_hybrid',
+          automaticRecall: options.automaticRecall === true,
           query: options.query,
           includeShared: options.includeShared ?? true,
           ...(options.scope ? { scope: options.scope } : {}),

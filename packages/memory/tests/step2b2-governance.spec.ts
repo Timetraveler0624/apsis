@@ -282,6 +282,11 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
         },
       })
 
+      const journal = memory.listJournalEntries({ agentId: 'lyra' }).entries[0]!
+      expect(journal.text).toContain('MongoDB')
+      expect((await memory.searchMemory({ agentId: 'lyra', query: 'MongoDB' })).hits.map(h => h.itemId))
+        .toContain(journal.entryId)
+
       // 2A. Dispatch a `compact-checkpoint` surface replacement -> MUST NOT invalidate Turn 1 memory!
       const compactMsg = createUserMessage({
         source: { kind: 'compact-checkpoint' } as ReturnType<typeof createUserMessage>['source'],
@@ -321,6 +326,10 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       linearSession.pushEvent(userReplaceEv)
       root.emit('session/event', linearSession, userReplaceEv)
       await new Promise(resolve => setTimeout(resolve, 100))
+
+      expect(memory.listJournalEntries({ agentId: 'lyra' }).total).toBe(0)
+      expect((await memory.searchMemory({ agentId: 'lyra', query: 'MongoDB' })).hits.map(h => h.itemId))
+        .not.toContain(journal.entryId)
 
       const activeAfterUndo = extractAtomicItems(
         parseAtomicDocument(memory.cas.read(paths.itemFiles.facts_and_prefs).content),

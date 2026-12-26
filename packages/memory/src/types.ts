@@ -15,6 +15,47 @@ export type AtomicItemCategory =
   | 'observations'
   | 'passersby'
 
+/** Journal paragraphs are searchable but never atomic write targets. */
+export type IndexedMemoryCategory = AtomicItemCategory | 'journal'
+
+export interface JournalEntry {
+  readonly entryId: string
+  readonly date: string
+  readonly paragraphIndex: number
+  readonly text: string
+  readonly src: string
+  readonly fileSha256: string
+}
+
+export interface ListJournalEntriesOptions {
+  readonly agentId: string
+  readonly offset?: number
+  readonly limit?: number
+}
+
+export interface ListJournalEntriesResult {
+  readonly agentId: string
+  readonly entries: readonly JournalEntry[]
+  readonly total: number
+  readonly hasMore: boolean
+}
+
+export interface JournalMutationOptions {
+  readonly agentId: string
+  readonly entryId: string
+  readonly expectedFileSha256: string
+  readonly expectedText: string
+}
+
+export interface UpdateJournalEntryOptions extends JournalMutationOptions {
+  readonly text: string
+}
+
+export interface RecentJournalNote {
+  readonly date: string
+  readonly text: string
+}
+
 export type MemorySourceKind = 'session' | 'import' | 'manual' | 'solo'
 
 export type SessionMemoryItemSource = 'remember' | 'dreaming' | 'quick_note'
@@ -22,7 +63,7 @@ export type SessionMemoryItemSource = 'remember' | 'dreaming' | 'quick_note'
 export interface SessionMemoryItemSummary {
   readonly itemId: string
   readonly text: string
-  readonly category: AtomicItemCategory
+  readonly category: IndexedMemoryCategory
   readonly src: readonly string[]
   readonly sinceDate?: string
   readonly supersedes?: string
@@ -132,7 +173,7 @@ export interface RecalledItemSummary {
   readonly textPreview: string
   readonly sinceDate: string
   readonly sourceKind: MemorySourceKind
-  readonly category: AtomicItemCategory
+  readonly category: IndexedMemoryCategory
   readonly score: number
   readonly channel?: RecallMatchChannel
 }
@@ -141,7 +182,7 @@ export interface RecallProvenanceBadgeItem {
   readonly itemId: string
   readonly sinceDate: string
   readonly sourceKind: MemorySourceKind
-  readonly category: AtomicItemCategory
+  readonly category: IndexedMemoryCategory
 }
 
 export interface HandoffSessionEntry {
@@ -372,7 +413,9 @@ export interface SearchMemoryItemsOptions {
   readonly bypassGreetingShortCircuit?: boolean
 }
 
-export interface MemorySearchHit extends MemoryBrowserItem {
+export interface MemorySearchHit extends Omit<MemoryBrowserItem, 'category'> {
+  readonly category: IndexedMemoryCategory
+  readonly journalEntry?: JournalEntry
   readonly textPreview: string
   readonly score: number
   readonly channel: RecallMatchChannel | 'substring'
@@ -647,10 +690,14 @@ export interface SessionOpeningMemorySnapshot {
   readonly sharedFacts: readonly string[]
   readonly handoffEntries: readonly string[]
   readonly soloAwaySummary: string | null
+  readonly recentJournal?: RecentJournalNote | null
 }
 
 /** Browser-to-Host authenticated write/governance action contract (`POST /api/apsis/memory/actions`). */
 export type MemoryClientActionRequest =
+  | ({ readonly action: 'list_journal_entries' } & ListJournalEntriesOptions)
+  | ({ readonly action: 'update_journal_entry' } & UpdateJournalEntryOptions)
+  | ({ readonly action: 'delete_journal_entry' } & JournalMutationOptions)
   | {
       readonly action: 'set_session_mode'
       readonly sessionId: string

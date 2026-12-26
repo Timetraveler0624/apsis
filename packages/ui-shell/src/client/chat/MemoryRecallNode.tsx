@@ -258,6 +258,7 @@ const CATEGORY_KEYS: Readonly<Record<ParsedMemoryCategory, ApsisShellLocaleKey>>
   experiences: 'chat.recall.category.experiences',
   observations: 'chat.recall.category.observations',
   passersby: 'chat.recall.category.passersby',
+  journal: 'chat.recall.category.journal',
 }
 
 const MEMORY_ICON = (
@@ -537,6 +538,7 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
                     !recall.timedOut &&
                     recall.agentId.length > 0 &&
                     item.categoryExplicit !== false &&
+                    item.category !== 'journal' && !item.itemId.startsWith('j_') &&
                     preview &&
                     preview.trim().length > 0,
                 )
@@ -569,6 +571,9 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
                           </span>
                         ) : null}
                       </div>
+                      {item.category === 'journal' && (
+                        <span className={styles.dateText}>{t('chat.recall.journalReadOnly')}</span>
+                      )}
                       {itemCanForget ? (
                         <div className={styles.itemActions}>
                           {isConfirming ? (
@@ -1292,24 +1297,14 @@ export function createApsisContextNodeSlot(
       liveMemorySnapshot !== undefined
         ? liveMemorySnapshot
         : memoryClient?.store?.getSnapshot?.() ?? null
-    const sessionWritable = useMemo(() => {
-      // Enforce session write permission (`M3 P1-01`): require explicit `sessionId` AND writable session state
-      // so `readonly` forks, group chats, `incognito`, and `pendingDelete` sessions never bypass write gates.
-      if (!cleanSessionId) return false
-      if (!effectiveSnapshot) return false
-      if (effectiveSnapshot.enabled === false) return false
-      const resolved = resolveSessionMemoryView({
-        sessionId: cleanSessionId,
-        sessionBlank: false,
-        memorySnapshot: effectiveSnapshot,
-      })
-      return (
-        resolved.availability === 'ready' &&
-        resolved.mode === 'write' &&
-        !resolved.isPendingDelete &&
-        !resolved.isForkReadonly
-      )
-    }, [cleanSessionId, effectiveSnapshot])
+    const access = useMemo(() => resolveSessionMemoryView({
+      sessionId: cleanSessionId,
+      sessionBlank: false,
+      memorySnapshot: effectiveSnapshot,
+    }), [cleanSessionId, effectiveSnapshot])
+    const sessionWritable = cleanSessionId && effectiveSnapshot?.enabled !== false &&
+      access.availability === 'ready' && access.mode === 'write' &&
+      !access.isPendingDelete && !access.isForkReadonly
 
     const canForget = Boolean(
       recall &&
@@ -1357,9 +1352,21 @@ export function createApsisContextNodeSlot(
     }
 
     if (recall) {
+      // A previously loaded transcript can outlive the memory client or its read permission.
+      const hideJournal = effectiveSnapshot?.enabled === false || access.mode === 'incognito' ||
+        access.reason === 'group' || (useMemoryHook && !effectiveSnapshot)
+      let visibleRecall = recall
+      if (hideJournal && recall.items.some(i => i.category === 'journal')) {
+        const items = recall.items.filter(i => i.category !== 'journal')
+        if (!items.length) return null
+        visibleRecall = {
+          ...recall, items, itemIds: items.map(i => i.itemId),
+          totalCount: items.length, retainedMessages: items.length, references: [],
+        }
+      }
       return (
         <ApsisMemoryRecallCard
-          recall={recall}
+          recall={visibleRecall}
           previews={previews}
           onForgetItem={canForget ? handleForgetRecallItem : undefined}
           t={t}

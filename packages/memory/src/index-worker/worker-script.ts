@@ -20,7 +20,7 @@ import {
   type QueryConceptUnit,
 } from '../tokenizer.js'
 import type {
-  AtomicItemCategory,
+  IndexedMemoryCategory,
   AtomicMemoryItem,
   MemoryEmbeddingConfig,
   MemoryEmbeddingRuntimeStatus,
@@ -57,7 +57,7 @@ export interface IndexedFilePayload {
   readonly relPath: string
   readonly sha256: string
   readonly scope: 'shared' | 'agent'
-  readonly category: AtomicItemCategory
+  readonly category: IndexedMemoryCategory
   readonly items: readonly AtomicMemoryItem[]
 }
 
@@ -92,7 +92,7 @@ export interface HybridSearchResponseData {
 export interface SqliteSessionItemRow {
   readonly itemId: string
   readonly text: string
-  readonly category: AtomicItemCategory
+  readonly category: IndexedMemoryCategory
   readonly src: readonly string[]
   readonly sinceDate?: string
   readonly supersedes?: string
@@ -152,6 +152,7 @@ export type IndexWorkerRequest =
   | {
       readonly id: number
       readonly type: 'search_hybrid'
+      readonly automaticRecall?: boolean
       readonly query: string
       readonly includeShared: boolean
       readonly scope?: 'all' | 'agent' | 'shared'
@@ -257,7 +258,7 @@ interface CandidateRow {
   readonly since: string
   readonly src_raw: string
   readonly proof: number
-  readonly category: AtomicItemCategory
+  readonly category: IndexedMemoryCategory
 }
 
 interface FtsScoredCandidate {
@@ -840,7 +841,16 @@ function bootIndexWorker(init: WorkerInitData): void {
     const shownText = excludeMap[row.id]
     // Only exclude when the exact text version is already visible in this session;
     // in-place edits (`shownText !== row.text`) MUST resurface the updated memory!
-    return shownText === null || shownText === row.text
+    // Journal IDs already identify the exact content, even if only a short excerpt was shown.
+    return row.category === 'journal' || shownText === null || shownText === row.text
+  }
+
+  // A long series of similar diary notes must not crowd facts out before MMR.
+  const capCandidates = <T extends { row: CandidateRow }>(rows: T[], cap: number): T[] => {
+    if (rows.length <= cap) return rows
+    let facts = 0
+    let journals = 0
+    return rows.filter(c => c.row.category === 'journal' ? ++journals <= cap : ++facts <= cap)
   }
 
   const runGatedFtsArm = (
@@ -1143,14 +1153,14 @@ function bootIndexWorker(init: WorkerInitData): void {
         }
       }
 
-      if (out.length >= candidateCap || rows.length < pageLimit) {
+      if (rows.length < pageLimit || out.filter(c => c.row.category !== 'journal').length >= candidateCap) {
         break
       }
     }
 
     out.sort((a, b) => b.ftsScore - a.ftsScore)
     corroborationOut.sort((a, b) => b.ftsScore - a.ftsScore)
-    const primarySlice = out.slice(0, candidateCap)
+    const primarySlice = capCandidates(out, candidateCap)
     if (!collectVectorCorroboration || corroborationOut.length === 0) {
       return primarySlice
     }
@@ -1360,7 +1370,7 @@ function bootIndexWorker(init: WorkerInitData): void {
 
     hits.sort((a, b) => b.similarity - a.similarity)
     return {
-      candidates: hits.slice(0, candidateCap),
+      candidates: capCandidates(hits, candidateCap),
       docVectorsByKey,
       queryVec,
       ...(topBelowId
@@ -1371,6 +1381,7 @@ function bootIndexWorker(init: WorkerInitData): void {
   }
 
   const searchHybrid = async (opts: {
+    readonly automaticRecall: boolean
     readonly query: string
     readonly includeShared: boolean
     readonly scope?: 'all' | 'agent' | 'shared'
@@ -1479,7 +1490,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       }
       qualifiedFtsCandidates.push(c)
     }
-    const ftsCandidates = qualifiedFtsCandidates.slice(0, candidateCap)
+    const ftsCandidates = capCandidates(qualifiedFtsCandidates, candidateCap)
 
     const excludedAlreadyInSessionCount = excludedDocKeys.size
     const diagnostics: HybridSearchDiagnostics = {
@@ -1583,7 +1594,8 @@ function bootIndexWorker(init: WorkerInitData): void {
 
     // MMR Diversity + Near-Duplicate Twin Suppression (`>= 0.88`) + Hindsight Skip-Not-Break Token Packing (`<= 600` tokens)
     const selected: MergedEntry[] = []
-    const remaining = [...pool]
+    const journals = opts.automaticRecall ? pool.filter(c => c.row.category === 'journal') : []
+    const remaining = journals.length ? pool.filter(c => c.row.category !== 'journal') : [...pool]
     const targetLimit = Math.max(1, opts.limit)
     const maxTokens = Math.max(80, opts.maxTokens)
     let usedTokens = 0
@@ -1641,6 +1653,12 @@ function bootIndexWorker(init: WorkerInitData): void {
     // Floor guarantee: if every qualifying candidate individually exceeded `maxTokens`, return #1 rather than empty
     if (selected.length === 0 && skippedByBudget) {
       selected.push(skippedByBudget)
+    }
+
+    if (journals.length) {
+      const note = journals.find(c => selected.every(s => pairSimilarity(c, s) < NEAR_DUPLICATE_SIM_THRESHOLD))
+      if (note) selected.push(note)
+      remaining.push(...journals)
     }
 
     // Count distinct non-twin qualifying candidates so `<apsis-memory-recall omitted="N">` reports true omitted items
@@ -1817,6 +1835,7 @@ function bootIndexWorker(init: WorkerInitData): void {
           busyBlockMs(msg.simulateBlockMs)
         }
         return searchHybrid({
+          automaticRecall: msg.automaticRecall === true,
           query: msg.query,
           includeShared: msg.includeShared,
           ...(msg.scope ? { scope: msg.scope } : {}),
@@ -1854,7 +1873,7 @@ function bootIndexWorker(init: WorkerInitData): void {
           .all(msg.includeShared ? 1 : 0, msg.includeInvalidated ? 1 : 0, cleanSid) as {
           id: string
           text: string
-          category: AtomicItemCategory
+          category: IndexedMemoryCategory
           src_raw: string
           since: string
           supersedes: string | null

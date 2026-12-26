@@ -477,10 +477,40 @@ export interface ApsisForgetItemResultLike {
   readonly refreshedDerivedPages: readonly string[]
 }
 
+export interface ApsisJournalEntryLike {
+  readonly entryId: string
+  readonly date: string
+  readonly paragraphIndex: number
+  readonly text: string
+  readonly src: string
+  readonly fileSha256: string
+}
+
+export interface ApsisJournalListOptionsLike {
+  readonly agentId: string
+  readonly offset?: number
+  readonly limit?: number
+}
+
+export interface ApsisJournalListResultLike {
+  readonly agentId: string
+  readonly entries: readonly ApsisJournalEntryLike[]
+  readonly total: number
+  readonly hasMore: boolean
+}
+
+export interface ApsisJournalMutationLike {
+  readonly agentId: string
+  readonly entryId: string
+  readonly expectedText: string
+  readonly expectedFileSha256: string
+}
+
 export interface ApsisMemoryBrowserItemLike {
   readonly itemId: string
   readonly text: string
-  readonly category: ApsisAtomicItemCategory
+  readonly category: ApsisAtomicItemCategory | 'journal'
+  readonly journalEntry?: ApsisJournalEntryLike
   readonly scope: 'agent' | 'shared'
   readonly agentId: string
   readonly fileRelPath: string
@@ -737,6 +767,7 @@ export interface ApsisSessionOpeningMemoryLike {
   readonly sharedFacts: readonly string[]
   readonly handoffEntries: readonly string[]
   readonly soloAwaySummary: string | null
+  readonly recentJournal?: { readonly date: string; readonly text: string } | null
 }
 
 export interface ApsisMemoryClientLike {
@@ -777,6 +808,9 @@ export interface ApsisMemoryClientLike {
           readonly disallowGroup?: boolean
         },
   ): Promise<ApsisDeleteSessionResultLike>
+  listJournalEntries?(opts: ApsisJournalListOptionsLike): Promise<ApsisJournalListResultLike>
+  updateJournalEntry?(opts: ApsisJournalMutationLike & { text: string }): Promise<ApsisJournalEntryLike>
+  deleteJournalEntry?(opts: ApsisJournalMutationLike): Promise<{ deleted: boolean }>
   listMemoryItems?(options?: ApsisListMemoryItemsOptionsLike): Promise<ApsisListMemoryItemsResultLike>
   searchMemory?(options: ApsisSearchMemoryItemsOptionsLike): Promise<ApsisMemorySearchResultLike>
   rememberItem?(options: ApsisRememberActionOptionsLike): Promise<ApsisRememberItemResultLike>

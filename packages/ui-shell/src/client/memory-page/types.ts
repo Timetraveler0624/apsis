@@ -18,6 +18,10 @@ import type {
   ApsisForgetItemResultLike,
   ApsisGetAgentProfileResultLike,
   ApsisGrowthProposalSummaryLike,
+  ApsisJournalEntryLike,
+  ApsisJournalListOptionsLike,
+  ApsisJournalListResultLike,
+  ApsisJournalMutationLike,
   ApsisLastErrorLike,
   ApsisListMemoryFilesResultLike,
   ApsisListMemoryItemsOptionsLike,
@@ -83,6 +87,10 @@ export type {
   ApsisForgetItemResultLike,
   ApsisGetAgentProfileResultLike,
   ApsisGrowthProposalSummaryLike,
+  ApsisJournalEntryLike,
+  ApsisJournalListOptionsLike,
+  ApsisJournalListResultLike,
+  ApsisJournalMutationLike,
   ApsisLastErrorLike,
   ApsisListMemoryFilesResultLike,
   ApsisListMemoryItemsOptionsLike,
@@ -525,6 +533,9 @@ export interface MemoryPageAdapterState {
 export type MemoryPageSnapshot = MemoryPageAdapterState
 
 export interface MemoryPageMemoryActions {
+  listJournalEntries(opts: ApsisJournalListOptionsLike): Promise<ApsisJournalListResultLike>
+  updateJournalEntry(opts: ApsisJournalMutationLike & { text: string }): Promise<ApsisJournalEntryLike>
+  deleteJournalEntry(opts: ApsisJournalMutationLike): Promise<{ deleted: boolean }>
   listItems(options?: ApsisListMemoryItemsOptionsLike): Promise<ApsisListMemoryItemsResultLike>
   search(options: ApsisSearchMemoryItemsOptionsLike): Promise<ApsisMemorySearchResultLike>
   rememberItem(options: ApsisRememberActionOptionsLike): Promise<ApsisRememberItemResultLike>

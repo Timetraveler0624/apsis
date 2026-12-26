@@ -37,6 +37,7 @@ const CATEGORIES = new Map<string, ApsisShellLocaleKey>([
   ['experiences', 'chat.recall.category.experiences'],
   ['observations', 'chat.recall.category.observations'],
   ['passersby', 'chat.recall.category.passersby'],
+  ['journal', 'chat.recall.category.journal'],
 ])
 
 const NOTICES = {
@@ -89,6 +90,7 @@ function OpeningMemory({ opening, sessions = [], onJumpToHandoffSource, t }: {
   const [expanded, setExpanded] = useState(false)
   const [full, setFull] = useState(false)
   const core = sanitizeOpeningCoreMarkdown(opening.coreMarkdown)
+  const note = opening.recentJournal
   const away = sanitizeOpeningCoreMarkdown(opening.soloAwaySummary)
   const shared = opening.sharedFacts.map(sanitizeOpeningCoreMarkdown).filter(Boolean)
   const handoffs = opening.handoffEntries.map(parseOpeningHandoffEntry).filter(item => item.summary)
@@ -100,6 +102,7 @@ function OpeningMemory({ opening, sessions = [], onJumpToHandoffSource, t }: {
     (core || opening.coreLineCount > 0) && `${t('wing.section.memoryOpeningCore')} ${coreSize}`,
     shared.length > 0 && `${t('wing.section.memoryOpeningShared')} ${t('wing.section.memoryOpeningItems', { count: shared.length })}`,
     handoffs.length > 0 && t('wing.section.memoryOpeningSessions', { count: handoffs.length }),
+    note?.text.trim() && t('wing.section.memoryOpeningJournal'),
     away && t('wing.section.memoryOpeningAway'),
   ].filter(Boolean).join(' · ')
   const label = t(opening.status === 'preview' ? 'wing.section.memoryOpeningPreview' : 'wing.section.memoryOpening')
@@ -151,6 +154,13 @@ function OpeningMemory({ opening, sessions = [], onJumpToHandoffSource, t }: {
               </div>
             )
           })}
+          {note?.text.trim() && (
+            <div data-wing-opening-journal="true">
+              <h5>{t('wing.section.memoryOpeningJournal')}</h5>
+              <time className={styles.quiet} dateTime={note.date}>{note.date}</time>
+              <p>{note.text}</p>
+            </div>
+          )}
           {away && (
             <>
               <h5>{t('wing.section.memoryOpeningAway')}</h5>
@@ -181,7 +191,8 @@ function MemoryRow({ item, t, onForgetMemory, confirming, onConfirm }: {
   const long = text.length > 96 || /\n[^\n]*\n/.test(text)
   const scope = category === 'shared_facts' ? 'shared' : 'agent'
   const agentId = scope === 'shared' ? undefined : item.agentId
-  const canForget = onForgetMemory && (scope === 'shared' || agentId) && text.trim() &&
+  const canForget = category !== 'journal' && !itemId.startsWith('j_') &&
+    onForgetMemory && (scope === 'shared' || agentId) && text.trim() &&
     (!recalled || (item.categoryExplicit !== false && item.hasPreviewText !== false))
 
   async function forget() {
@@ -245,10 +256,11 @@ export function SessionMemory({
 }: SessionMemoryProps): ReactNode {
   const [confirming, setConfirming] = useState<string | null>(null)
   useForgottenMemoryVersion()
-  const recalled = data.recalled.filter(item => !lookupForgottenMemory(item))
-  const saved = data.saved.filter(item => !lookupForgottenMemory(item))
   const opening = data.opening
   const status = notice ?? (opening && Object.hasOwn(NOTICES, opening.status) ? opening.status as OpeningNotice : undefined)
+  const visible = (item: MemoryItem) => !(status && item.category === 'journal') && !lookupForgottenMemory(item)
+  const recalled = data.recalled.filter(visible)
+  const saved = data.saved.filter(visible)
   const openingCount = status ? 0 : countOpeningMemoryEntries(opening)
   const count = recalled.length + saved.length || openingCount
   usePanelCount(reportCount, count)

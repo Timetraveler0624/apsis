@@ -2,6 +2,7 @@ import { act, createElement, StrictMode, useSyncExternalStore, type ComponentTyp
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { parseMemoryRecallSource } from '../src/client/chat/process-model.js'
 import { ApsisMemoryRecallCard } from '../src/client/chat/MemoryRecallNode.js'
 import {
   clearForgottenMemoryStoreForTest,
@@ -1600,6 +1601,62 @@ describe('Native session panel', () => {
     }
     selectHostSession(ctxFallbackOnly, 's_target_handoff')
     expect(legacySelectSpy).toHaveBeenCalledWith('s_target_handoff')
+  })
+
+  it('shows a journal-only opening and keeps saved and recalled journal rows read-only in both languages', async () => {
+    const itemId = 'j_20261201_12345678901234567890'
+    const date = '2026-12-01'
+    const text = 'A night by the sea'
+    const source = {
+      kind: 'apsis:memory-recall', form: 'recall', agentId: 'alpha', itemIds: [itemId],
+      items: [{ itemId, sourceKind: 'session', category: 'journal', sinceDate: date }],
+      references: [{ label: 'Memory', retainedMessages: 1, omittedMessages: 0, truncated: false }],
+    }
+    const recall = parseMemoryRecallSource(source)!
+    const recalled = aggregateRecalledMemories([{
+      type: 'user/message',
+      data: { source, content: [{ type: 'text', text: `- [${itemId} · journal · ${date}] ${text}` }] },
+    }])
+    expect(recalled[0]).toMatchObject({ category: 'journal', text, categoryExplicit: true })
+    const opening = {
+      sessionId: 's_alpha', agentId: 'alpha', status: 'committed' as const, mode: 'write' as const,
+      sharePublicFacts: true, handoffEntries: [], sharedFacts: [], coreMarkdown: '', coreLineCount: 0,
+      soloAwaySummary: null, recentJournal: { date, text: 'Last night' },
+    }
+    const saved = normalizeSavedMemoryItems([{
+      category: 'journal', itemId, text, src: ['s_alpha#t1'], source: 'dreaming', sinceDate: date,
+    }], 'alpha')
+    const forget = vi.fn()
+    for (const t of [tEn, tZh]) {
+      await withReactDom(async ({ container, root }) => {
+        act(() => root.render(createElement(SessionMemory, { t, data: { opening, saved: [], recalled: [] } })))
+        const toggle = container.querySelector('[data-wing-opening-toggle]')!
+        expect(toggle.textContent).toContain(t('wing.section.memoryOpeningJournal'))
+        act(() => toggle.click())
+        const detail = container.querySelector('[data-wing-opening-journal]')!
+        expect(detail.textContent).toContain(date)
+        expect(detail.textContent).toContain('Last night')
+        act(() => root.render(createElement('div', null,
+          createElement(ApsisMemoryRecallCard, {
+            recall, previews: new Map([[itemId, text]]), defaultOpen: true, t, onForgetItem: forget,
+          }),
+          createElement(SessionMemory, { t, data: { opening, recalled, saved }, onForgetMemory: forget }),
+        )))
+        for (const attr of ['data-recall-item-id', 'data-wing-recalled-id', 'data-wing-saved-id']) {
+          const row = container.querySelector(`[${attr}="${itemId}"]`)!
+          expect(row.textContent).toContain(t('chat.recall.category.journal'))
+          expect(row.textContent).toContain(text)
+        }
+        expect(container.querySelector('[data-wing-forget-btn]')).toBeNull()
+        expect(container.querySelector('[data-recall-forget-btn]')).toBeNull()
+        expect(container.textContent).toContain(t('chat.recall.journalReadOnly'))
+        act(() => root.render(createElement(SessionMemory, {
+          t, notice: 'disabled', data: { opening, recalled, saved }, onForgetMemory: forget,
+        })))
+        expect(container.textContent).not.toContain(text)
+        expect(container.querySelector('[data-wing-opening-toggle]')).toBeNull()
+      })
+    }
   })
 
   it('syncs inline 2-click forget bidirectionally between chat-stream recall card and session panel, and omits stale Long-Term Memory footer', async () => {

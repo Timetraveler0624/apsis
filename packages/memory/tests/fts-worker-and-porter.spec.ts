@@ -50,6 +50,60 @@ describe('Externalized worker_thread SQLite FTS5, Concept-Unit Chinese Recall & 
     }
   })
 
+  it.runIf(HAS_CACHED_LOCAL_ONNX)('shares FTS and real ONNX vectors with journal paragraphs across rebuild, import and removal', async () => {
+    const root = makeTempDir()
+    const cas = new CasFileStore()
+    const topology = createMemoryTopology({
+      memoryRootDir: join(root, 'memory'), externalIndexRootDir: join(root, 'index'),
+      externalModelsCacheDir: SHARED_MODELS_CACHE_DIR,
+    }, (p, text) => cas.write(p, text, null))
+    const paths = topology.ensureAgentScaffold('lyra')
+    const date = '2026-12-01'
+    const file = join(paths.journalDir, date + '.md')
+    const query = '今天一起在海边看到了紫色的极光'
+    const body = query + ' <!-- src:s_65#t3 -->'
+    writeFileSync(file, ['# Notes', body, body, 'Nightfall sk-12345678901234567890 <!-- src:solo -->'].join('\n\n'))
+    const worker = new MemoryIndexWorkerClient('lyra', paths.sqliteIndexFile, {
+      modelsCacheDir: SHARED_MODELS_CACHE_DIR,
+      embeddingConfig: { mode: 'local', localModel: DEFAULT_LOCAL_EMBEDDING_MODEL },
+    })
+    const reconcile = (forceFull = false) => worker.reconcileFromPlaintext({
+      topology, cas, todayDate: date, forceFull,
+    })
+    try {
+      await reconcile()
+      await worker.syncAllEmbeddings({ allowDownloadWait: true })
+      expect((await worker.getStats()).vectorizedItemCount).toBe(3)
+      const fts = await worker.searchFts({ query, scope: 'agent' })
+      expect(fts.hits[0]).toMatchObject({ category: 'journal', sinceDate: date, sourceKind: 'session' })
+      const indexed = await worker.listSessionItems({ sessionId: '65' })
+      expect(indexed).toHaveLength(2)
+      expect(new Set(indexed.map(e => e.itemId)).size).toBe(2)
+      expect(indexed[0]?.src).toEqual(['s_65#t3'])
+      const hybrid = await worker.searchHybrid({ query, automaticRecall: true, allowDownloadWait: true })
+      expect(hybrid.hits).toHaveLength(1)
+      expect(hybrid.hits[0]).toMatchObject({ category: 'journal', channel: 'hybrid' })
+      expect((await worker.searchHybrid({ query, scope: 'shared' })).hits).toHaveLength(0)
+      const scrubbed = await worker.searchFts({ query: 'Nightfall' })
+      expect(scrubbed.hits[0]?.textPreview).toBe('Nightfall [REDACTED_API_KEY]')
+      await reconcile(true)
+      expect((await worker.listSessionItems({ sessionId: '65' })).map(r => r.itemId).sort())
+        .toEqual(indexed.map(r => r.itemId).sort())
+      const bundle = join(root, 'bundle')
+      exportMemoryBundle(topology, 'lyra', bundle)
+      rmSync(file)
+      await reconcile()
+      expect((await worker.searchHybrid({ query })).hits).toEqual([])
+      expect((await worker.getStats()).vectorizedItemCount).toBe(0)
+      importIsomorphicBundle(topology, cas, bundle, 'lyra', { mode: 'replace' })
+      await reconcile()
+      expect((await worker.searchFts({ query })).hits[0]?.category).toBe('journal')
+      expect((await worker.getStats()).vectorizedItemCount).toBe(3)
+    } finally {
+      await worker.dispose()
+    }
+  }, 30_000)
+
   it('recalls natural Chinese queries with proper nouns (P1-5), protects active writes from timeout kill (P1-1), and isolates cross-file IDs (P1-6, P1-8)', async () => {
     const root = makeTempDir()
     const memDir = join(root, 'memory')

@@ -15,9 +15,12 @@ import {
   PersistedSessionDataService,
   SessionStore,
 } from './_dsh-session-helper.js'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import ApsisMemory, {
   buildFrozenMemoryPromptSection,
+  computeJournalDate,
+  type JournalEntry,
+  type ListJournalEntriesResult,
   hasSharedFactsSection,
   MEMORY_ACTIONS_PATH,
   parseFrozenMemoryPromptSection,
@@ -272,6 +275,121 @@ describe('UX-4A · parseFrozenMemoryPromptSection & shared-facts heading detecti
 })
 
 describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () => {
+  it('selects one logical-week note, excludes mixed current origins and adds zero bytes for older notes', () => {
+    const input = {
+      todayDate: '2026-03-03', currentSessionId: 's_42', coreMarkdown: 'core',
+      handoffDoc: parseHandoffDocument(''), includeUsageGuide: true,
+    }
+    const old = { date: '2026-02-24', src: 'solo', text: 'Too old' }
+    const excluded = [
+      { date: '2026-03-04', src: 'solo', text: 'Future' },
+      { date: '2026-03-03', src: 's_3#t4,s_42#t8-9', text: 'Mixed source' },
+      { date: '2026-03-02', src: 's_42', text: 'This session' },
+    ]
+    const base = buildFrozenMemoryPromptSection(input)
+    expect(buildFrozenMemoryPromptSection({ ...input, journalEntries: [...excluded, old] })).toBe(base)
+    const snapshot = buildFrozenMemoryPromptSection({
+      ...input, journalEntries: [
+        ...excluded,
+        { date: '2026-02-25', src: 's_420#t1', text: 'Light\nsk-12345678901234567890 ' + '星'.repeat(300) },
+        { date: '2026-02-25', src: 'solo', text: 'Earlier note' }, old,
+      ],
+    })
+    expect(snapshot).toContain('### Recent Journal Note\n- [2026-02-25] Light [REDACTED_API_KEY]')
+    expect(snapshot).not.toMatch(/sk-123|Earlier note|This session|Mixed source|Future/u)
+    expect(parseFrozenMemoryPromptSection(snapshot).recentJournal?.text).toHaveLength(240)
+    expect(parseFrozenMemoryPromptSection(base).recentJournal).toBeFalsy()
+  })
+
+  it('paginates journal actions, verifies both CAS inputs and removes only the final paragraph’s file', async () => {
+    const host = await bootMemoryHost(makeSandbox('journal-actions'))
+    try {
+      const mem = host.ctx.apsisMemory
+      const paths = mem.topology.ensureAgentScaffold('lyra')
+      const file = join(paths.journalDir, '2026-01-08.md')
+      const baseline = join(paths.baselineDir, 'journal', '2026-01-08.md')
+      const previous = join(paths.journalDir, '2026-01-07.md')
+      writeFileSync(previous, 'Earlier day <!-- src:solo -->\n')
+      writeFileSync(file, '# Notes\n\nOther note <!-- src:solo -->\n\nFirst line\nSecond line\n<!-- src:s_42#t8-12 -->\n')
+      writeFileSync(join(paths.journalDir, '2026-02-31.md'), 'Invalid calendar day')
+      await mem.reconcileAgentIndex('lyra')
+      const list = async (offset: number) => {
+        const res = await host.postAction({ action: 'list_journal_entries', agentId: 'lyra', offset, limit: 1 })
+        expect(res.status).toBe(200)
+        return res.body.result as ListJournalEntriesResult
+      }
+      const page = await list(0)
+      expect(page).toMatchObject({ agentId: 'lyra', total: 3, hasMore: true })
+      const entry = page.entries[0]!
+      expect(entry).toMatchObject({
+        paragraphIndex: 1, date: '2026-01-08', text: 'First line\nSecond line', src: 's_42#t8-12',
+      })
+      const sibling = (await list(1)).entries[0]!
+      expect((await list(2)).hasMore).toBe(false)
+      expect(mem.listJournalEntries({ agentId: 'celia' }).total).toBe(0)
+      const cas = (e: JournalEntry) => ({
+        agentId: 'lyra', entryId: e.entryId, expectedFileSha256: e.fileSha256, expectedText: e.text,
+      })
+      const update = { action: 'update_journal_entry', ...cas(entry), text: 'NorthCliff\nSunrise sk-12345678901234567890' }
+      const del = { action: 'delete_journal_entry', ...cas(entry) }
+      expect((await host.postAction({ ...del, expectedText: 'Wrong text' })).status).toBe(409)
+      expect((await host.postAction({ ...update, expectedText: 'Wrong text' })).status).toBe(409)
+      expect((await host.postAction({ ...del, entryId: '../other' })).status).toBe(400)
+      expect((await host.postAction({ ...update, text: 'split\n\nbody' })).status).toBe(400)
+      expect((await host.postAction({ ...update, text: 'spoof <!-- src:solo -->' })).status).toBe(400)
+      const attempts = await Promise.all([host.postAction(update), host.postAction(update)])
+      expect(attempts.map(r => r.status).sort()).toEqual([200, 409])
+      const updated = (await list(0)).entries[0]!
+      expect(updated.entryId).not.toBe(entry.entryId)
+      expect(updated.text).toBe('NorthCliff\nSunrise [REDACTED_API_KEY]')
+      expect(readFileSync(file, 'utf8')).toContain(updated.text + '\n<!-- src:s_42#t8-12 -->')
+      expect(readFileSync(baseline, 'utf8')).toBe(readFileSync(file, 'utf8'))
+      expect((await list(1)).entries[0]!.entryId).toBe(sibling.entryId)
+      expect((await host.postAction({ action: del.action, ...cas(sibling) })).status).toBe(409)
+      const search = await mem.searchMemoryItems({
+        agentId: 'lyra', query: 'NorthCliff', bypassGreetingShortCircuit: true,
+      })
+      expect(search.hits[0]).toMatchObject({ category: 'journal', journalEntry: updated })
+      expect((await host.postAction({ action: del.action, ...cas(updated) })).status).toBe(200)
+      expect(readFileSync(file, 'utf8')).toContain('Other note')
+      expect(readFileSync(file, 'utf8')).not.toContain('NorthCliff')
+      expect((await mem.searchMemory({ query: 'NorthCliff', agentId: 'lyra' })).hits).toEqual([])
+      expect((await host.postAction({ action: del.action, ...cas((await list(0)).entries[0]!) })).status).toBe(200)
+      expect(existsSync(file)).toBe(false)
+      expect(existsSync(baseline)).toBe(false)
+      expect(readFileSync(previous, 'utf8')).toContain('Earlier day')
+      expect((await host.postAction(del)).status).toBe(409)
+      expect(JSON.stringify(mem.readDiagnosticTraces({ agentId: 'lyra' }))).not.toMatch(/NorthCliff|First line|Other note/)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('mirrors external journal edits and file removals without manual reindexing', async () => {
+    const host = await bootMemoryHost(makeSandbox('journal-watcher'))
+    try {
+      const mem = host.ctx.apsisMemory
+      const paths = mem.topology.ensureAgentScaffold('lyra')
+      const file = join(paths.journalDir, '2026-06-11.md')
+      const baseline = join(paths.baselineDir, 'journal', '2026-06-11.md')
+      await mem.reconcileAgentIndex('lyra')
+      const waitFor = (check: () => void) => vi.waitFor(check, { interval: 100, timeout: 7000 })
+      const search = (query: string) => mem.searchMemory({ agentId: 'lyra', query, timeoutMs: 2000 })
+      writeFileSync(file, 'TwilightPeak 登顶那天的光 <!-- src:solo -->\n')
+      await waitFor(() => expect(mem.cas.peek(baseline).content).toContain('TwilightPeak'))
+      await waitFor(async () => expect((await search('TwilightPeak')).hits[0]?.category).toBe('journal'))
+      writeFileSync(file, 'AmberForest 重逢 <!-- src:s_8#t1 -->\n')
+      await waitFor(() => expect(mem.cas.peek(baseline).content).toContain('AmberForest'))
+      await waitFor(async () => expect((await search('AmberForest')).hits[0]?.category).toBe('journal'))
+      expect((await search('TwilightPeak')).hits).toEqual([])
+      rmSync(file)
+      await waitFor(() => expect(existsSync(baseline)).toBe(false))
+      expect((await search('AmberForest')).hits).toEqual([])
+    } finally {
+      await host.dispose()
+    }
+  }, 30_000)
+
   it('returns preview for blank sessions, committed snapshot for started sessions, and enforces incognito / group / subagent / disabled isolation', async () => {
     const root = makeSandbox('e2e')
     const host = await bootMemoryHost(root)
@@ -313,6 +431,9 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
         'utf8',
       )
 
+      const date = computeJournalDate()
+      const journalPath = join(paths.journalDir, date + '.md')
+      writeFileSync(journalPath, 'Earlier <!-- src:s_other#t2 -->\n\nMorning light <!-- src:solo -->\n')
       // 1. Blank foreground session -> preview (strictly read-only, no phantom directory creation for unknown agent)
       const previewResp = await host.postAction({
         action: 'get_session_opening_memory',
@@ -323,6 +444,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       const preview = previewResp.body.result as SessionOpeningMemorySnapshot
       expect(preview.status).toBe('preview')
       expect(preview.mode).toBe('write')
+      expect(preview.recentJournal).toEqual({ date, text: 'Morning light' })
       expect(preview.sharedFacts).toEqual(['主屏分辨率为 2560x1440'])
       expect(preview.coreMarkdown).toContain('阿澈喜欢干净克制的暗色玻璃')
       expect(preview.coreLineCount).toBe(2)
@@ -346,6 +468,7 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       expect(incognitoSnap.sharedFacts).toEqual([])
       expect(incognitoSnap.handoffEntries).toEqual([])
       expect(incognitoSnap.soloAwaySummary).toBeNull()
+      expect(incognitoSnap.recentJournal).toBeFalsy()
 
       // 3. Group session -> group_ephemeral zero leak
       const groupSession = await createStoreSession(host.ctx, 's_group_1' as SessionId)
@@ -356,6 +479,23 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       expect(groupSnap.status).toBe('group_ephemeral')
       expect(groupSnap.coreMarkdown).toBe('')
       expect(groupSnap.sharedFacts).toEqual([])
+      expect(groupSnap.recentJournal).toBeFalsy()
+      expect(mem.buildFrozenMemoryForAgent('lyra', { sessionId: String(groupSession.id) })).toContain('Morning light')
+      expect(mem.buildFrozenMemoryForAgent('celia', { sessionId: String(groupSession.id) })).not.toContain('Morning light')
+
+      const groupId = String(groupSession.id)
+      const groupSearch = { sessionId: groupId, query: 'Morning light' }
+      await expect(mem.searchMemory(groupSearch)).rejects.toThrow(/speaker/u)
+      await expect(mem.searchMemory({ ...groupSearch, agentId: 'third' })).rejects.toThrow(/member/u)
+      expect(mem.buildFrozenMemoryForAgent('third', { sessionId: groupId })).toBe('')
+      expect((await mem.searchMemory({ ...groupSearch, agentId: 'lyra' })).hits.some(h => h.category === 'journal')).toBe(true)
+      expect((await mem.searchMemory({ ...groupSearch, agentId: 'celia' })).hits.some(h => h.category === 'journal')).toBe(false)
+      const exec = { agent: { session: groupSession } } as never
+      const j = mem.listJournalEntries({ agentId: 'lyra' }).entries[0]!
+      expect(await host.ctx.tools.get('memory_search')!.execute({ query: groupSearch.query }, exec))
+        .toMatchObject({ blockedByMode: 'group_ephemeral', hits: [] })
+      expect(await host.ctx.tools.get('memory_read_origin')!.execute({ itemId: j.entryId }, exec))
+        .toMatchObject({ blockedByMode: 'group_ephemeral', found: false })
 
       // 4. Subagent session -> committed empty (never leaks foreground preview)
       const subagentSession = await createStoreSession(host.ctx, 's_subagent_1' as SessionId, {
@@ -373,13 +513,50 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       })
       await runCompletedTurn(startedAgent, '你好呀', host.capturedRequests)
       // Mutate disk after commit to prove committed snapshot stays faithful
+      writeFileSync(journalPath, 'Newer text <!-- src:solo -->\n')
       writeFileSync(paths.coreFile, '# Core Memory Snapshot\n- 后续修改的新核心记忆\n', 'utf8')
       const committedSnap = await mem.getSessionOpeningMemory(String(startedAgent.session.id))
       expect(committedSnap.status).toBe('committed')
+      expect(committedSnap.recentJournal).toEqual({ date, text: 'Morning light' })
+      host.setMemoryEnabled(false)
+      expect((await mem.getSessionOpeningMemory(String(startedAgent.session.id))).recentJournal).toBeFalsy()
       expect(committedSnap.sharedFacts).toEqual(['主屏分辨率为 2560x1440'])
       expect(committedSnap.coreMarkdown).toContain('阿澈喜欢干净克制的暗色玻璃')
       expect(committedSnap.coreMarkdown).not.toContain('后续修改的新核心记忆')
       expect(committedSnap.coreMarkdown).not.toContain('Memory Recall & Tool Discipline')
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('keeps committed journal bytes (including absence) after a hot disable/enable clears the prompt cache', async () => {
+    const host = await bootMemoryHost(makeSandbox('journal-prefix'))
+    try {
+      const mem = host.ctx.apsisMemory
+      const paths = mem.topology.ensureAgentScaffold('lyra')
+      const file = join(paths.journalDir, computeJournalDate() + '.md')
+      const start = async (sessionId: string) => {
+        const { agent } = await host.ctx.agents.create({
+          sessionId: sessionId as SessionId, agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await runCompletedTurn(agent, '早上好', host.capturedRequests)
+        return agent
+      }
+      const older = await start('s_no_journal_yet')
+      writeFileSync(file, 'First sunrise <!-- src:solo -->\n')
+      const newer = await start('s_has_journal')
+      expect((await mem.getSessionOpeningMemory(String(newer.session.id))).recentJournal?.text).toBe('First sunrise')
+      writeFileSync(file, 'Second sunrise <!-- src:solo -->\n')
+      const events = host.ctx as unknown as { emit(name: string): void }
+      for (const enabled of [false, true]) {
+        host.setMemoryEnabled(enabled)
+        events.emit('loader/volatile-update')
+      }
+      const section = async (agent: typeof older) => (await host.ctx.systemPrompt.assemble({ agent, session: agent.session } as never))
+        .sections.find(s => s.name === 'apsis:memory-core')?.text
+      expect(await section(older)).not.toContain('### Recent Journal Note')
+      expect(await section(newer)).toContain('First sunrise')
+      expect(await section(newer)).not.toContain('Second sunrise')
     } finally {
       await host.dispose()
     }

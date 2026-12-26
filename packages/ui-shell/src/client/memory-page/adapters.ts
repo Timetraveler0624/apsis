@@ -8,6 +8,8 @@ import {
   type ApsisForgetItemResultLike,
   type ApsisGetAgentProfileResultLike,
   type ApsisGrowthProposalSummaryLike,
+  type ApsisJournalEntryLike,
+  type ApsisJournalListResultLike,
   type ApsisListMemoryFilesResultLike,
   type ApsisListMemoryItemsResultLike,
   type ApsisManagedPersonaVersionDetailLike,
@@ -760,6 +762,30 @@ export function createLiveMemoryPageAdapter(
     setMemoryEnabled,
 
     memory: {
+      async listJournalEntries(opts) {
+        const client = requireMemoryClient()
+        if (client.listJournalEntries) return client.listJournalEntries(opts)
+        if (client.invokeAction) return client.invokeAction<ApsisJournalListResultLike>(
+          { ...opts, action: 'list_journal_entries' }, { skipRefresh: true },
+        )
+        throw new Error('Memory client does not support listJournalEntries')
+      },
+      async updateJournalEntry(opts) {
+        const client = requireMemoryClient()
+        if (client.updateJournalEntry) return client.updateJournalEntry(opts)
+        if (client.invokeAction) return client.invokeAction<ApsisJournalEntryLike>({
+          ...opts, action: 'update_journal_entry',
+        })
+        throw new Error('Memory client does not support updateJournalEntry')
+      },
+      async deleteJournalEntry(opts) {
+        const client = requireMemoryClient()
+        if (client.deleteJournalEntry) return client.deleteJournalEntry(opts)
+        if (client.invokeAction) return client.invokeAction<{ deleted: boolean }>({
+          ...opts, action: 'delete_journal_entry',
+        })
+        throw new Error('Memory client does not support deleteJournalEntry')
+      },
       async listItems(opts) {
         const client = requireMemoryClient()
         if (typeof client.listMemoryItems === 'function') {

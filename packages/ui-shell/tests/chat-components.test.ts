@@ -2854,6 +2854,16 @@ describe('Codex P1/P2 Runtime Regression Tests (Findings #1, #2, #7, #8)', () =>
       },
     })
 
+    // A mixed recall card must stop exposing its journal row on incognito or hot disable.
+    const renderMixed = (sessionId: string) => renderToStaticMarkup(createElement(ContextSlot, {
+      sessionId, node: makeRecallNode('test-agent', 'j_20261212_12345678901234567890', 'journal'),
+    }))
+    expect(renderMixed('s_write_1')).toContain('data-recall-count="2"')
+    expect(renderMixed('s_incognito_1')).toContain('data-recall-count="1"')
+    memorySnapshot.enabled = false
+    expect(renderMixed('s_write_1')).toContain('data-recall-count="1"')
+    memorySnapshot.enabled = true
+
     // 2. Interactive checks across P1-01, P1-02, P2-01..04
     await withMinimalDom(async ({ doc }) => {
       const container = doc.createElement('div')

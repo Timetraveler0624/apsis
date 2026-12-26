@@ -17,6 +17,7 @@ import {
   serializeGrowthProposalRecords,
 } from './growth-cards.js'
 import { parseHandoffDocument, serializeHandoffDocument } from './handoff.js'
+import { journalEntries } from './journal.js'
 import {
   assertSafeAgentSlug,
   resolveAllowedMemoryPath,
@@ -43,6 +44,7 @@ import {
   parseJournalDocument,
   serializeJournalDocument,
   stripJournalParagraphsBySession,
+  type JournalDocument,
 } from './parser/journal-doc.js'
 import { sanitizeSecrets } from './sanitizer.js'
 import {
@@ -773,8 +775,31 @@ export function pruneQuickNotesByItemIdsSync(
   return removedCount
 }
 
+/** Retire the old IDs only after CAS succeeds, including paragraphs whose mixed source changed. */
+function commitPrunedJournal(
+  options: {
+    readonly agentId: string
+    readonly cas: CasFileStore
+    readonly onJournalRemoved?: (entryId: string) => void
+  },
+  path: string, date: string, sha256: string | null, before: JournalDocument, after: JournalDocument,
+): boolean {
+  if (!sha256) return false
+  const empty = !after.blocks.some(b => b.kind === 'paragraph')
+  if (empty) options.cas.remove(path, sha256)
+  else options.cas.write(path, serializeJournalDocument(after), sha256)
+  if (options.onJournalRemoved) {
+    const kept = new Set(journalEntries(options.agentId, date, after, '').map(e => e.entryId))
+    for (const { entryId } of journalEntries(options.agentId, date, before, sha256)) {
+      if (!kept.has(entryId)) options.onJournalRemoved(entryId)
+    }
+  }
+  return empty
+}
+
 export function executeLinearTurnReplacementSync(options: {
   readonly agentId: string
+  readonly onJournalRemoved?: (entryId: string) => void
   readonly sessionId: string
   readonly replacedTurnNumbers: readonly number[]
   readonly rewindDreamSeqTo?: number
@@ -864,6 +889,7 @@ export function executeLinearTurnReplacementSync(options: {
 
     // Strip journal paragraphs whose `src` exclusively cites the replaced turns
     if (existsSync(paths.journalDir)) {
+      resolveAllowedMemoryPath(options.topology.memoryRootDir, paths.agentDir, paths.journalDir)
       for (const entry of readdirSync(paths.journalDir, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith('.md')) continue
         const jPath = join(paths.journalDir, entry.name)
@@ -898,17 +924,9 @@ export function executeLinearTurnReplacementSync(options: {
         }
 
         if (jDirty) {
-          const hasRemainingPara = nextBlocks.some(b => b.kind === 'paragraph')
-          if (!hasRemainingPara) {
-            rmSync(jPath, { force: true })
-            options.cas.forgetHash(jPath)
-          } else {
-            options.cas.write(
-              jPath,
-              serializeJournalDocument({ blocks: nextBlocks, trailingNewline: true }),
-              curJ.sha256,
-            )
-          }
+          commitPrunedJournal(options, jPath, entry.name.slice(0, -3), curJ.sha256, jDoc, {
+            blocks: nextBlocks, trailingNewline: true,
+          })
         }
       }
     }
@@ -2308,6 +2326,7 @@ function isOriginFromSessions(origin: string, targetSessionSet: ReadonlySet<stri
 
 export function executeSessionMemoryCascadeSync(options: {
   readonly agentId: string
+  readonly onJournalRemoved?: (entryId: string) => void
   readonly cascadedSessionIds: readonly string[]
   readonly topology: MemoryStorageTopology
   readonly cas: CasFileStore
@@ -2345,11 +2364,13 @@ export function executeSessionMemoryCascadeSync(options: {
   let strippedJournalParagraphs = 0
   let deletedJournalFiles = 0
   if (existsSync(paths.journalDir)) {
+    resolveAllowedMemoryPath(options.topology.memoryRootDir, paths.agentDir, paths.journalDir)
     for (const entry of readdirSync(paths.journalDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.md')) continue
       const jPath = join(paths.journalDir, entry.name)
       const curJ = options.cas.read(jPath)
-      let jDoc = parseJournalDocument(curJ.content)
+      const original = parseJournalDocument(curJ.content)
+      let jDoc = original
       let fileRemovedCount = 0
       let fileDirtyCount = 0
 
@@ -2362,13 +2383,8 @@ export function executeSessionMemoryCascadeSync(options: {
 
       strippedJournalParagraphs += fileRemovedCount
       if (fileRemovedCount > 0 || fileDirtyCount > 0) {
-        const hasAnyRemainingParagraph = jDoc.blocks.some(b => b.kind === 'paragraph')
-        if (!hasAnyRemainingParagraph) {
-          rmSync(jPath, { force: true })
-          options.cas.forgetHash(jPath)
+        if (commitPrunedJournal(options, jPath, entry.name.slice(0, -3), curJ.sha256, original, jDoc)) {
           deletedJournalFiles += 1
-        } else {
-          options.cas.write(jPath, serializeJournalDocument(jDoc), curJ.sha256)
         }
       }
     }
@@ -2982,7 +2998,7 @@ export function filterPurgedItemsFromRecallMessages<
       .join('\n')
 
     const filteredLines = rawText.split('\n').filter(line => {
-      const m = /^-\s+\[(m_[a-zA-Z0-9_-]+)\b/u.exec(line.trim())
+      const m = /^-\s+\[([mj]_[a-zA-Z0-9_-]+)\b/u.exec(line.trim())
       if (!m?.[1]) return true
       return !purgedItemIds.has(m[1])
     })

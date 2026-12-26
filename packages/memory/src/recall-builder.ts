@@ -1,5 +1,6 @@
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { parseGrowthProposalRecords } from './growth-cards.js'
+import { sanitizeSecrets } from './sanitizer.js'
 import { extractAtomicItems, parseAtomicDocument } from './parser/atomic-items.js'
 import type {
   ApsisMemoryRecallMessageSource,
@@ -58,7 +59,10 @@ export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput)
   let truncated = false
   const keptHits: RecalledItemSummary[] = []
 
+  // Keep atomic line/character limits independent of the single optional narrative excerpt.
+  const journal = input.hits.find(hit => hit.category === 'journal')
   for (const hit of input.hits) {
+    if (hit.category === 'journal') continue
     const scopeTag = hit.category === 'shared_facts' ? ' · shared' : ''
     const line = `- [${hit.itemId}${scopeTag} · since:${hit.sinceDate}] ${hit.textPreview}`
     if (charCount + line.length > maxChars && keptHits.length > 0) {
@@ -68,6 +72,17 @@ export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput)
     lines.push(line)
     keptHits.push(hit)
     charCount += line.length + 1
+  }
+
+  if (journal) {
+    const text = sanitizeSecrets(journal.textPreview).sanitizedText
+      .replace(/<\/?apsis-memory-[^>]*>/giu, '').replace(/\s+/gu, ' ').trim()
+    const excerpt = Array.from(text).slice(0, 240).join('')
+    if (excerpt) {
+      lines.push(`- [${journal.itemId} · journal · ${journal.sinceDate}] ${excerpt}`)
+      keptHits.push(journal)
+      if (excerpt !== text) truncated = true
+    }
   }
 
   const totalCandidates = Math.max(keptHits.length, input.totalCandidates ?? input.hits.length)

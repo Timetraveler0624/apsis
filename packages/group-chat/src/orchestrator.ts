@@ -490,17 +490,25 @@ function buildSpeakerPrivateRecallMessage(
     readonly text?: string
     readonly sinceDate?: string
     readonly sourceKind?: string
+    readonly category?: string
   }[],
 ): { readonly message: UserMessage; readonly badges: readonly GroupRecallSummaryBadge[] } | null {
   if (hits.length === 0) return null
   const lines: string[] = []
   const badges: GroupRecallSummaryBadge[] = []
   const itemIds: string[] = []
+  let includedJournal = false
   for (const h of hits) {
-    const snippet = (h.textPreview ?? h.text ?? '').trim()
+    const journal = h.category === 'journal'
+    if (journal && includedJournal) continue
+    const raw = (h.textPreview ?? h.text ?? '').trim()
+    const snippet = journal
+      ? Array.from(raw.replace(/<\/?apsis-memory-[^>]*>/giu, '').replace(/\s+/gu, ' ').trim()).slice(0, 240).join('')
+      : raw
     if (!snippet) continue
     const datePart = h.sinceDate ? ` [${h.sinceDate}]` : ''
-    lines.push(`- (${h.itemId}${datePart}) ${snippet}`)
+    if (journal) includedJournal = true
+    lines.push(`- (${h.itemId}${journal ? ' · journal' : ''}${datePart}) ${snippet}`)
     itemIds.push(h.itemId)
     // A-P1-01: Persist ONLY attribution metadata (`itemId` / `sinceDate` / `sourceKind`) in
     // shared session logs & snapshots; readable `summary` excerpts are hydrated live from

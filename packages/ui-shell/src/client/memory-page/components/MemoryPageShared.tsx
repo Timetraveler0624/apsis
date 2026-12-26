@@ -103,7 +103,7 @@ export function formatCompactNumber(value: number): string {
   return Math.round(value).toLocaleString()
 }
 
-export function memoryCategoryLabelKey(category: ApsisAtomicItemCategory): ApsisShellLocaleKey {
+export function memoryCategoryLabelKey(category: ApsisAtomicItemCategory | 'journal'): ApsisShellLocaleKey {
   switch (category) {
     case 'facts_and_prefs':
       return 'memoryPage.memories.category.facts_and_prefs'
@@ -111,6 +111,8 @@ export function memoryCategoryLabelKey(category: ApsisAtomicItemCategory): Apsis
       return 'memoryPage.memories.category.experiences'
     case 'observations':
       return 'memoryPage.memories.category.observations'
+    case 'journal':
+      return 'memoryPage.memories.category.journal'
     case 'passersby':
       return 'memoryPage.memories.category.passersby'
     case 'shared_facts':

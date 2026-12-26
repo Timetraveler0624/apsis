@@ -8,6 +8,8 @@ import type {
   ApsisDeleteAgentProfileResultLike,
   ApsisForgetItemResultLike,
   ApsisGetAgentProfileResultLike,
+  ApsisJournalEntryLike,
+  ApsisJournalMutationLike,
   ApsisGrowthProposalSummaryLike,
   ApsisListMemoryFilesResultLike,
   ApsisListMemoryItemsOptionsLike,
@@ -187,7 +189,7 @@ interface MockAgentState {
   }
   handoffSummary: string
   cognitionNote: string
-  journalEntry: string
+  journal: { text: string; src: string }[]
   duplicateItemIds: string[]
 }
 
@@ -678,11 +680,10 @@ export function createMockMemoryPageAdapter(
       '',
       '- Maintain strict separation between memory partition files and host workspace config.',
     ].join('\n'),
-    journalEntry: [
-      '# 2026-12-01 Journal',
-      '',
-      '- Consolidated 4 sessions covering token hygiene, settings forms, and avatar validation.',
-    ].join('\n'),
+    journal: isEmpty ? [] : [
+      { text: '第一次试着把窗边的雨声写进笔记。', src: 'solo' },
+      { text: '我们一起挑了那张雨后的照片。\n水面上还留着最后一点天光。', src: 's_demo#t3-5' },
+    ],
     duplicateItemIds: [],
   })
 
@@ -796,7 +797,7 @@ export function createMockMemoryPageAdapter(
       },
       handoffSummary: '# Session Handoff — nova\n\n- Comparing embedding quantization strategies.',
       cognitionNote: '# Nova Notes\n\n- Keep citations explicit and reproducible.',
-      journalEntry: '# 2026-12-01 Journal — nova\n\n- Drafted comparison memo on recall timeouts.',
+      journal: [{ text: 'Drafted comparison memo on recall timeouts.', src: 'solo' }],
       duplicateItemIds: [],
     })
 
@@ -867,7 +868,7 @@ export function createMockMemoryPageAdapter(
       },
       handoffSummary: '# Session Handoff — atlas\n\n- Completed Batch 4 token lint verification.',
       cognitionNote: '# Atlas Notes\n\n- Flag duplicate instruction sources early.',
-      journalEntry: '# 2026-12-01 Journal — atlas\n\n- Audited repository config boundaries.',
+      journal: [{ text: 'Audited repository config boundaries.', src: 'solo' }],
       duplicateItemIds: [],
     })
   }
@@ -1162,7 +1163,9 @@ export function createMockMemoryPageAdapter(
     map.set(`agents/${id}/CORE.md`, { kind: 'core', content: createMockCoreMarkdown(agent, sharedItems) })
     map.set(`agents/${id}/HANDOFF.md`, { kind: 'handoff', content: agent.handoffSummary })
     map.set(`agents/${id}/cognition/self.md`, { kind: 'cognition', content: agent.cognitionNote })
-    map.set(`agents/${id}/journal/2026-12-01.md`, { kind: 'journal', content: agent.journalEntry })
+    if (agent.journal.length) {
+      map.set(`agents/${id}/journal/2026-12-01.md`, { kind: 'journal', content: journalMarkdown(agent) })
+    }
     const facts = agent.items.filter(i => i.category === 'facts_and_prefs' && !i.archived)
     const exps = agent.items.filter(i => i.category === 'experiences' && !i.archived)
     const obs = agent.items.filter(i => i.category === 'observations' && !i.archived)
@@ -1220,6 +1223,10 @@ export function createMockMemoryPageAdapter(
           `${item.itemId}|${item.text}|${item.pinned ? '1' : '0'}|${item.archived ? '1' : '0'}|${item.invalidAt ?? ''}|${String(item.fileMtimeMs)}`,
       ),
     ].join('\n')
+    return mockDigest(payload)
+  }
+
+  const mockDigest = (payload: string): string => {
     const lanes = new Uint32Array([
       0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
       0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -1238,6 +1245,27 @@ export function createMockMemoryPageAdapter(
       hex += lanes[lane]!.toString(16).padStart(8, '0')
     }
     return hex
+  }
+
+  const journalMarkdown = (agent: MockAgentState): string =>
+    ['# 2026-12-01', ...agent.journal.map(e => `${e.text} <!-- src:${e.src} -->`)].join('\n\n') + '\n'
+
+  const journalEntries = (agent: MockAgentState): ApsisJournalEntryLike[] => {
+    const fileSha256 = mockDigest(journalMarkdown(agent))
+    return agent.journal.map(({ text, src }, paragraphIndex) => ({
+      entryId: 'j_20261201_' + mockDigest(JSON.stringify([agent.profile.agentId, text, src])).slice(0, 20),
+      date: '2026-12-01', paragraphIndex, text, src, fileSha256,
+    })).reverse()
+  }
+
+  const journalTarget = (opts: ApsisJournalMutationLike) => {
+    assertMemoryWriteAllowed()
+    const agent = ensureAgent(opts.agentId)
+    const entry = journalEntries(agent).find(e => e.entryId === opts.entryId)
+    if (!entry || entry.fileSha256 !== opts.expectedFileSha256 || entry.text !== opts.expectedText) {
+      throw createCodedError('Journal CAS conflict', 'APSIS_MEMORY_CAS_CONFLICT', 409)
+    }
+    return { agent, entry }
   }
 
   const stampMockFileSha256 = (
@@ -1266,6 +1294,27 @@ export function createMockMemoryPageAdapter(
     },
 
     memory: {
+      async listJournalEntries({ agentId, offset = 0, limit = 50 }) {
+        const all = journalEntries(ensureAgent(agentId))
+        const entries = all.slice(offset, offset + limit)
+        return { agentId, entries, total: all.length, hasMore: offset + entries.length < all.length }
+      },
+      async updateJournalEntry(opts) {
+        const { agent, entry } = journalTarget(opts)
+        const { text } = scrubMockSecrets(opts.text.trim())
+        if (!text || /\n\s*\n|^\s*#{1,6}\s|<!--\s*src:/imu.test(text)) {
+          throw createCodedError('Invalid paragraph', 'APSIS_MEMORY_BAD_REQUEST', 400)
+        }
+        agent.journal[entry.paragraphIndex] = { text, src: entry.src }
+        emitState()
+        return journalEntries(agent).find(e => e.paragraphIndex === entry.paragraphIndex)!
+      },
+      async deleteJournalEntry(opts) {
+        const { agent, entry } = journalTarget(opts)
+        agent.journal.splice(entry.paragraphIndex, 1)
+        emitState()
+        return { deleted: true }
+      },
       async listItems(opts: ApsisListMemoryItemsOptionsLike = {}): Promise<ApsisListMemoryItemsResultLike> {
         const scope = opts.scope === 'shared' ? 'shared' : 'agent'
         const agentId = opts.agentId?.trim() || defaultAgentId
@@ -1352,6 +1401,18 @@ export function createMockMemoryPageAdapter(
           })
         }
 
+        if (scopeFilter !== 'shared') {
+          for (const entry of journalEntries(agent)) {
+            if (!`${entry.entryId} ${entry.text}`.toLowerCase().includes(queryLower)) continue
+            hits.push({
+              itemId: entry.entryId, agentId, category: 'journal', scope: 'agent', journalEntry: entry,
+              fileRelPath: `agents/${agentId}/journal/${entry.date}.md`, fileMtimeMs: 0,
+              fileSha256: entry.fileSha256, since: entry.date, text: entry.text, textPreview: entry.text,
+              src: [entry.src], sourceKind: entry.src === 'solo' ? 'solo' : 'session',
+              archived: false, pinned: false, proofCount: 1, channel: 'substring', score: 0.88,
+            })
+          }
+        }
         hits.sort((a, b) => b.score - a.score)
         const sliced = hits.slice(0, limit)
         return {
@@ -1844,7 +1905,7 @@ export function createMockMemoryPageAdapter(
           dreaming: { state: 'idle' },
           handoffSummary: `# Session Handoff — ${slug}\n`,
           cognitionNote: `# Cognition Notes — ${slug}\n`,
-          journalEntry: `# Journal — ${slug}\n`,
+          journal: [],
           duplicateItemIds: [],
         })
         emitState()

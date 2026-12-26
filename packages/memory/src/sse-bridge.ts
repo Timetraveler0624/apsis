@@ -16,6 +16,13 @@ export interface MemoryWebBridgeHandle {
   dispose(): void
 }
 
+const journalMutationFields = {
+  agentId: z.string().required(),
+  entryId: z.string().required(),
+  expectedFileSha256: z.string().required(),
+  expectedText: z.string().required(),
+}
+
 const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSchemaEntry>> = {
   set_session_mode: z.object({
     action: z.const('set_session_mode').required(),
@@ -105,6 +112,21 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     agentId: z.string(),
     sessionIds: z.array(z.string()),
     maxSessions: z.number().min(1),
+  }),
+  list_journal_entries: z.object({
+    action: z.const('list_journal_entries').required(),
+    agentId: z.string().required(),
+    offset: z.number().min(0),
+    limit: z.number().min(1),
+  }),
+  update_journal_entry: z.object({
+    action: z.const('update_journal_entry').required(),
+    ...journalMutationFields,
+    text: z.string().required(),
+  }),
+  delete_journal_entry: z.object({
+    action: z.const('delete_journal_entry').required(),
+    ...journalMutationFields,
   }),
   list_memory_items: z.object({
     action: z.const('list_memory_items').required(),

@@ -1007,6 +1007,143 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
 // ---------------------------------------------------------------------------
 
 describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forget & File Inspector', () => {
+  it('browses and edits journal paragraphs, rejects stale CAS and confirms deletion inline without atomic actions', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const forget = vi.spyOn(adapter.memory, 'forgetItem')
+      const remove = vi.spyOn(adapter.memory, 'deleteJournalEntry')
+      const update = vi.spyOn(adapter.memory, 'updateJournalEntry')
+      const button = (text: string) => container.querySelectorAll('button').find(b => b.textContent === text)!
+      const click = async (text: string) => act(async () => {
+        button(text).click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        root.render(createElement(ApsisMemoryPage, {
+          adapter, initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' }, t: tZh,
+        }))
+        await flushMicrotasks()
+      })
+      expect(container.textContent).not.toContain('最后一点天光')
+      await click('日记')
+      expect(container.textContent).toContain('2026-12-01')
+      expect(container.textContent).toContain('对话整理')
+      expect(container.textContent).toContain('独处漫游')
+      expect(container.textContent).toContain('雨后的照片。\n水面上')
+      expect(container.querySelector('[data-testid="memory-filter-invalidated"]')).toBeNull()
+      expect(container.querySelector('[data-testid="memory-item-m_def0010a1b"]')).toBeNull()
+
+      const { entries } = await adapter.memory.listJournalEntries({ agentId: 'default' })
+      const first = entries[0]!
+      const sibling = entries[1]!
+      await click('编辑')
+      act(() => changeInputValue(container.querySelector('textarea')!, '我的草稿'))
+      // A same-day edit arrives via the observable while the editor is open.
+      await act(async () => {
+        await adapter.memory.updateJournalEntry({
+          agentId: 'default', entryId: sibling.entryId, expectedText: sibling.text,
+          expectedFileSha256: sibling.fileSha256, text: '窗边的雨声',
+        })
+      })
+      await click('保存')
+      expect(update).toHaveBeenLastCalledWith(expect.objectContaining({
+        entryId: first.entryId, expectedText: first.text, expectedFileSha256: first.fileSha256,
+      }))
+      expect(container.textContent).toContain('这条日记已在别处更新，请刷新后再试')
+      await click('刷新')
+      expect(container.textContent).toContain('窗边的雨声')
+      await click('编辑')
+      act(() => changeInputValue(container.querySelector('textarea')!, '晨光\n落在水上'))
+      await click('保存')
+      expect(container.textContent).toContain('已更新日记')
+      expect(container.textContent).toContain('晨光\n落在水上')
+      await click('删除')
+      expect(remove).not.toHaveBeenCalled()
+      await click('取消')
+      expect(remove).not.toHaveBeenCalled()
+      await click('删除')
+      await click('确认删除')
+      expect(container.textContent).toContain('已删除这条日记')
+      expect(container.textContent).not.toContain('落在水上')
+      expect(container.textContent).toContain('窗边的雨声')
+      await click('删除')
+      await click('确认删除')
+      expect(container.textContent).toContain(tZh('memoryPage.journal.empty'))
+      expect(remove).toHaveBeenCalledTimes(2)
+      expect(forget).not.toHaveBeenCalled()
+    })
+  })
+
+  it('keeps Journal accessible without facts, and routes journal search hits to journal controls', async () => {
+    for (const scenario of ['empty', 'default'] as const) {
+      await withMountedDom(async ({ container, root, changeInputValue }) => {
+        const adapter = makeMemoryAdapter({ scenario, initialLocale: 'en' })
+        await act(async () => {
+          root.render(createElement(ApsisMemoryPage, {
+            adapter, initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' }, t: tEn,
+          }))
+          await flushMicrotasks()
+        })
+        if (scenario === 'empty') {
+          await act(async () => {
+            container.querySelectorAll('button[role="radio"]').find(b => b.textContent === 'Journal')!.click()
+            await flushMicrotasks()
+          })
+          expect(container.textContent).toContain(tEn('memoryPage.journal.empty'))
+        } else {
+          act(() => changeInputValue(container.querySelector('[data-testid="memory-search-input"]')!, '雨后的照片'))
+          await act(async () => {
+            container.querySelector('[data-testid="memory-search-submit"]')!.click()
+            await flushMicrotasks()
+          })
+          const results = container.querySelector('[data-testid="memory-items-card"]')!
+          expect(results.textContent).toContain('Journal')
+          expect(results.textContent).toContain('Delete')
+          expect(results.textContent).not.toContain('Forget')
+          expect(results.textContent).not.toContain('Solo exploration')
+        }
+      })
+    }
+  })
+
+  it('clears an open journal confirmation when switching partners and loads the next partner immediately', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const button = (text: string) => container.querySelectorAll('button').find(b => b.textContent === text)!
+      await act(async () => {
+        root.render(createElement(ApsisMemoryPage, {
+          adapter, initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' }, t: tZh,
+        }))
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        button('日记').click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        button('删除').click()
+        await flushMicrotasks()
+      })
+      expect(container.textContent).toContain('确认删除')
+      // Switch partner without unsaved draft -> must clear journalAction and load Nova's journal
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        button('日记').click()
+        await flushMicrotasks()
+      })
+      expect(container.textContent).not.toContain('确认删除')
+      expect(container.textContent).toContain('Drafted comparison memo on recall timeouts.')
+      expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(false)
+    })
+  })
+
   it('filters by category and invalidated/archived toggles, and searches with bypassGreetingShortCircuit: true', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })

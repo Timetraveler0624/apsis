@@ -202,12 +202,11 @@ export function FeedbackDialog({
               </label>
               <div className={glass.dialogCheckboxCard}>
                 <div className={`${css.row} ${css.options}`}>
-                  <span className={glass.dialogCheckboxLabel}>{t('feedback.diagnostics')}</span>
+                  <span className={css.note}>{t(form.diagnostics ? 'feedback.privacy' : 'feedback.unavailable')}</span>
                   <button type="button" className={css.link} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
                     {t(expanded ? 'feedback.collapse' : 'feedback.preview')}
                   </button>
                 </div>
-                <p className={css.note}>{t(form.diagnostics ? 'feedback.privacy' : 'feedback.unavailable')}</p>
                 {redacted && <p className={css.note} role="status">{t('feedback.redacted')}</p>}
                 {expanded && <pre className={css.preview}>{json}</pre>}
               </div>

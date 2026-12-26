@@ -7,6 +7,7 @@
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
+  "files": ["lib"],
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -19,6 +20,10 @@
     "./ipc-worker": {
       "types": "./lib/ipc-worker.d.ts",
       "default": "./lib/ipc-worker.js"
+    },
+    "./dsh-cli-entry": {
+      "types": "./lib/dsh-cli-entry.d.ts",
+      "default": "./lib/dsh-cli-entry.js"
     },
     "./package.json": "./package.json"
   },

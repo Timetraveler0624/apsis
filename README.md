@@ -13,7 +13,11 @@
 - **Living-Room Group Chat (v1)**: Multi-agent group conversation with pure-function per-speaker perspective projection, strict cross-agent private memory isolation, neutral third-party compaction, mention + judge relay routing, and instant human-interruption braking.
 - **Cross-Platform Ready**: Designed from day one for Windows, macOS, Linux desktop, and containerized cloud deployment.
 
-## Requirements / 运行环境
+## Development Requirements / 开发环境
+
+Desktop installers bundle Electron's built-in Node.js runtime and a private copy of `pnpm` for plugin management — end users do **not** need Node.js, `pnpm`, or `tsx` installed.
+
+正式桌面端安装包内置 Electron 自带 Node.js 运行时与私有 `pnpm`，普通用户无需预装 Node.js、`pnpm` 或 `tsx` 即可直接启动并安装工坊插件。
 
 - **Node.js**: `^24.22.3 || >=26.13.1`
 - **Package Manager**: `pnpm@11.28.5`
@@ -35,6 +39,21 @@ pnpm dev            # Launch isolated dev host (~/.apsis-dev, port 3180)
 pnpm dev:clean      # Launch clean ephemeral data-dir host
 pnpm dev:desktop    # Launch Electron desktop shell (dev mode by default)
 ```
+
+## Desktop Packaging / 桌面端打包
+
+Run `pnpm install --frozen-lockfile` at the repository root on the target OS. Use `pnpm package:dir` followed by `pnpm smoke:packaged` to build and verify the unpacked app under a stripped `PATH` (no global Node.js or `pnpm`, validating native modules and offline plugin installation).
+
+在目标操作系统下于仓库根目录执行 `pnpm install --frozen-lockfile` 后，可按需打出免依赖桌面端安装包，并通过 `pnpm smoke:packaged` 在剥离 `PATH`（零全局 Node / pnpm）环境下校验冷启、原生模块与离线插件安装。
+
+| Command | Output in `apps/desktop/release/` |
+| --- | --- |
+| `pnpm package:win` | Windows x64 NSIS installer & `.blockmap`（Windows 安装包与增量差分索引） |
+| `pnpm package:mac` | macOS arm64 & x64 `.dmg` / `.zip`（Intel Mac 自动锁定 `onnxruntime-node@1.23.2`） |
+| `pnpm package:linux` | Linux x64 `AppImage` |
+
+- `pnpm build && pnpm prepare:runtime` stages the standalone runtime into `apps/desktop/.packaging/<platform>-<arch>/` and validates singletons, patches, native targets, and Windows path lengths before packaging.
+- Development defaults to system Node.js; set `APSIS_USE_EMBEDDED_NODE=1` to run on Electron's embedded Node runtime (an explicit `APSIS_NODE_BINARY` always wins). Set `APSIS_BUNDLED_PNPM_ENTRY` and `APSIS_BUNDLED_NODE_BIN_DIR` to test a staged package manager in development.
 
 ## Environment Isolation / 目录隔离说明
 

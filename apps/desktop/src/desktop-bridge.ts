@@ -2893,9 +2893,15 @@ export interface ManagedHostWorkerLaunchPlan {
  *    compiled worker file does not exist yet.
  */
 export function resolveManagedHostWorkerLaunch(options?: {
+  /** Packaged workers live outside app.asar and must never fall back to workspace resolution. */
+  readonly resourcesPath?: string
   readonly resolveModule?: (specifier: string) => string
   readonly exists?: (filePath: string) => boolean
 }): ManagedHostWorkerLaunchPlan {
+  if (options?.resourcesPath !== undefined) {
+    const workerScriptPath = join(options.resourcesPath, 'host', 'lib', 'ipc-worker.js')
+    return { workerScriptPath, execArgs: [workerScriptPath], usesTsx: false }
+  }
   const defaultRequire = createRequire(import.meta.url)
   const resolveModule = options?.resolveModule ?? ((id: string) => defaultRequire.resolve(id))
   const fileExists = options?.exists ?? existsSync

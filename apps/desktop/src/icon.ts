@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { deflateSync } from 'node:zlib'
 
@@ -186,6 +186,11 @@ export function resolveDesktopIconVariant(
  * Locate the static desktop icons directory across dev (`src/`), compiled (`lib/`), and packaged layouts.
  */
 export function resolveDesktopIconsDir(moduleDir = dirname(fileURLToPath(import.meta.url))): string {
+  const appRoot = dirname(moduleDir)
+  if (basename(appRoot) === 'app.asar') {
+    const unpacked = join(`${appRoot}.unpacked`, 'assets', 'icons')
+    return existsSync(unpacked) ? unpacked : join(dirname(appRoot), 'icons')
+  }
   const candidates = [
     resolve(moduleDir, '..', 'assets', 'icons'),
     resolve(moduleDir, 'assets', 'icons'),

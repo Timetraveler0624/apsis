@@ -2,6 +2,7 @@ import { parseArgs } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { bootApsisHost, type BootedApsisHost } from './boot.js'
 import { createManagedHostShutdownController } from './cli.js'
+import { desktopPnpmInvocation } from './desktop-pnpm.js'
 import {
   attachDeepSeekAccountDesktopBridge,
   type DeepSeekAccountServiceLike,
@@ -19,6 +20,7 @@ export type { HostIpcAccountAuthFocusMessage, HostIpcAccountAuthOpenMessage }
 
 export interface HostIpcReadyMessage {
   readonly type: 'ready'
+  readonly bundledPnpmConfigured: boolean
   readonly mode: ApsisHostMode
   readonly pid: number
   readonly homeDir: string
@@ -51,12 +53,15 @@ function sendIpc(payload: object): Promise<void> {
   })
 }
 
-async function main(): Promise<void> {
+export function parseWorkerOptions(args: string[]) {
   const { values } = parseArgs({
+    args,
     options: {
       mode: { type: 'string', default: 'dev' },
       home: { type: 'string' },
       port: { type: 'string' },
+      'pnpm-entry': { type: 'string' },
+      'node-bin-dir': { type: 'string' },
     },
     strict: false,
   })
@@ -90,6 +95,13 @@ async function main(): Promise<void> {
     port = parsedPort
   }
 
+  const packageManager = desktopPnpmInvocation(values['pnpm-entry'], values['node-bin-dir'])
+  return { mode, customHome, port, packageManager }
+}
+
+async function main(): Promise<void> {
+  const options = parseWorkerOptions(process.argv.slice(2))
+  // Keep ELECTRON_RUN_AS_NODE on embedded Hosts for plugins spawning process.execPath.
   // Suppress printing one-time login token URLs to worker stdout in managed Desktop mode
   process.env.APSIS_PRINT_ENTRY_URL ??= '0'
   // Mark Host as managed by `@apsis-ai/desktop` so DeepSeek account reports desktop platform identity
@@ -136,10 +148,8 @@ async function main(): Promise<void> {
   })
 
   const bootPromise: Promise<BootedApsisHost> = bootApsisHost({
-    mode,
-    customHome,
+    ...options,
     host: '127.0.0.1',
-    ...(port !== undefined ? { port } : {}),
     openBrowser: false,
   })
   shutdownController.setBootPromise(bootPromise)
@@ -181,6 +191,7 @@ async function main(): Promise<void> {
 
   const readyMsg: HostIpcReadyMessage = {
     type: 'ready',
+    bundledPnpmConfigured: hostInstance.ctx.get('profileContext')?.packageManager !== undefined,
     mode: hostInstance.mode,
     pid: process.pid,
     homeDir: hostInstance.homeDir,

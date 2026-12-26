@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, posix, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
+import type { ProfilePnpmInvocation } from '@deepseek-ai/dsh-app-boot'
 import { isMap, isSeq, parseDocument, type YAMLMap } from 'yaml'
 import {
   APSIS_CLEAN_KEEP_AMBIENT_LLM_ENV,
@@ -133,6 +134,7 @@ function acquireCleanAmbientLlmEnvStrip(): () => void {
 }
 
 export interface BootApsisHostOptions {
+  readonly packageManager?: ProfilePnpmInvocation
   readonly mode?: ApsisHostMode
   readonly customHome?: string
   readonly shareExternalAgents?: boolean
@@ -1000,6 +1002,7 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
       .filter((entry): entry is [string, string] => !envKeysBeforeLayered.has(entry[0]) && entry[1] !== undefined)
 
     const booted = await runProfile({
+      ...(options.packageManager && { packageManager: options.packageManager }),
       environment: launchEnvironment,
       profile: APSIS_PROFILE_NAME,
       resolvedProfile: {

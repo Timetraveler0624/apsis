@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
+  "author": "Apsis Contributors",
   "type": "module",
   "main": "./lib/main.js",
   "scripts": {
@@ -11,15 +12,22 @@
     "dev": "pnpm run build && electron ./lib/main.js --mode dev",
     "dev:clean": "pnpm run build && electron ./lib/main.js --mode clean",
     "generate:icons": "node ./scripts/generate-icons.mjs",
+    "prepare:runtime": "node ./scripts/prepare-runtime.mjs",
+    "package:dir": "pnpm -w run build && pnpm run prepare:runtime && electron-builder --config electron-builder.config.mjs --dir --publish never",
+    "package:win": "pnpm -w run build && pnpm run prepare:runtime --win && electron-builder --config electron-builder.config.mjs --win --x64 --publish never",
+    "package:mac": "pnpm -w run build && pnpm run prepare:runtime --mac && electron-builder --config electron-builder.config.mjs --mac --arm64 --x64 --publish never",
+    "package:mac:unsigned": "pnpm -w run build && pnpm run prepare:runtime --mac && node -e \"process.env.APSIS_DESKTOP_UNSIGNED='1'; require('node:child_process').execFileSync('electron-builder', ['--config', 'electron-builder.config.mjs', '--mac', '--arm64', '--x64', '--publish', 'never'], { stdio: 'inherit', shell: process.platform === 'win32' })\"",
+    "package:linux": "pnpm -w run build && pnpm run prepare:runtime --linux && electron-builder --config electron-builder.config.mjs --linux --x64 --publish never",
+    "smoke:packaged": "node ./scripts/smoke-packaged.mjs",
     "typecheck": "tsc -p tsconfig.check.json --noEmit",
     "test": "vitest run"
   },
-  "dependencies": {
-    "@apsis-ai/host": "workspace:*"
-  },
   "devDependencies": {
+    "@apsis-ai/host": "workspace:*",
     "@types/node": "catalog:",
     "electron": "catalog:",
+    "electron-builder": "^26.17.0",
+    "pnpm": "11.28.5",
     "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

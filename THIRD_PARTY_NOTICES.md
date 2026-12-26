@@ -76,7 +76,7 @@ SOFTWARE.
 
 ## 3. ONNX Runtime & HuggingFace Tokenizers
 
-- **`onnxruntime-node@1.31.1`**: MIT License (`Copyright (c) Microsoft Corporation`)
+- **`onnxruntime-node@1.31.1`** (Intel macOS builds use **`1.23.2`**) — MIT License (`Copyright (c) Microsoft Corporation`)
 - **`@huggingface/tokenizers@0.2.0`**: Apache License 2.0 (`Copyright (c) Hugging Face`) — full Apache License 2.0 text reproduced in [Section 12](#12-apache-license-version-20-full-text).
 
 ---
@@ -401,6 +401,13 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - **Local compatibility patch (`patches/node-pty@1.2.0-beta.15.patch`, aligned with DeepSeek Harness)**:
   1. `lib/unixTerminal.js`: adds support for resolving `spawn-helper` via `process.env.DSH_NODE_PTY_SPAWN_HELPER` or an executable-sibling `${process.execPath}-spawn-helper` path before falling back to the package-relative helper path (enabling embedded/packaged runtimes).
   2. `lib/windowsPtyAgent.js`: invokes `this._conoutSocketWorker.dispose()` immediately inside `kill()` so Windows ConPTY processes that exit without emitting trailing output still drain and terminate cleanly without hanging.
+
+---
+
+## Bundled desktop package manager
+
+Desktop installers include [pnpm 11.28.5](https://github.com/pnpm/pnpm) for profile plugin management.
+The MIT license and copyright notice ship with the package at `resources/runtime/pnpm/LICENSE`.
 
 ---
 

@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -68,7 +68,6 @@ import {
   resolveDesktopTitlebarMode,
   resolveDesktopUserDataTarget,
   resolveDesktopWindowTitle,
-  resolveManagedHostWorkerLaunch,
   resolveZoomActionFromInput,
   shutdownManagedHostChild,
   writeEphemeralUserDataPidMarker,
@@ -81,7 +80,7 @@ import {
   type DesktopIconBundle,
   type DesktopSystemAppearance,
 } from './icon.js'
-import { isSupportedNodeVersion, REQUIRED_NODE_RANGE } from './node-runtime.js'
+import { resolveDesktopRuntime } from './packaged-runtime.js'
 
 export {
   DEFAULT_DESKTOP_DEV_HOTKEY,
@@ -111,6 +110,7 @@ export {
 
 interface HostReadyPayload {
   readonly type: 'ready'
+  readonly bundledPnpmConfigured: boolean
   readonly mode?: DesktopRunMode
   readonly pid: number
   readonly homeDir: string
@@ -227,45 +227,17 @@ const i18n = {
   },
 } as const
 
-function resolveSystemNodeBinary(): string {
-  return process.env.APSIS_NODE_BINARY ?? 'node'
-}
-
-function verifyNodeRuntimeVersion(nodeBin: string): void {
-  const probe = spawnSync(nodeBin, ['--version'], {
-    encoding: 'utf8',
-    timeout: 5000,
-    windowsHide: true,
-  })
-  if (probe.error || probe.status !== 0) {
-    throw new Error(
-      `[apsis-desktop] Could not execute system Node.js binary "${nodeBin}". ` +
-        `Please install Node.js ${REQUIRED_NODE_RANGE} or set APSIS_NODE_BINARY.`,
-    )
-  }
-  const versionText = probe.stdout.trim().replace(/^v/, '')
-  if (!isSupportedNodeVersion(versionText)) {
-    throw new Error(
-      `[apsis-desktop] System Node.js "${nodeBin}" is v${versionText}, which does not satisfy the required ` +
-        `${REQUIRED_NODE_RANGE} (pre-release builds, Node 25.x, and releases below 24.22.3 / 26.13.1 are unsupported).`,
-    )
-  }
-}
-
 interface ManagedHostHandle {
   readonly child: ChildProcess
+  readonly hostRuntimeKind: 'embedded-electron' | 'system-node'
+  readonly hostWorkerPath: string
   readonly ready: Promise<HostReadyPayload>
   readonly isShuttingDown: () => boolean
   shutdown(): Promise<void>
 }
 
 function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
-  const nodeBin = resolveSystemNodeBinary()
-  verifyNodeRuntimeVersion(nodeBin)
-
-  // Prefer compiled `@apsis-ai/host/ipc-worker` (`lib/ipc-worker.js`) directly on system Node,
-  // falling back to `--import tsx` only in unbuilt source trees (`D1-07`).
-  const launchPlan = resolveManagedHostWorkerLaunch()
+  const runtime = resolveDesktopRuntime({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath })
 
   // Resolve port policy: explicit `--port` wins; clean/custom/smoke force ephemeral `0`;
   // `prod` (3181 w/ busy fallback) and `dev` (3180) delegate default port selection to `@apsis-ai/host`.
@@ -277,7 +249,7 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
 
   // Spawn a single Node process directly so IPC `disconnect` connects straight to the Host worker.
   const childArgs = [
-    ...launchPlan.execArgs,
+    ...runtime.args,
     '--mode',
     desktopFlags.mode,
   ]
@@ -288,14 +260,8 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
     childArgs.push('--home', desktopFlags.home)
   }
 
-  const childEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    APSIS_DESKTOP_SHELL: '1',
-  }
-  delete childEnv.ELECTRON_RUN_AS_NODE
-
-  const child = spawn(nodeBin, childArgs, {
-    env: childEnv,
+  const child = spawn(runtime.command, childArgs, {
+    env: runtime.childEnv,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
   })
@@ -352,6 +318,8 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
 
   return {
     child,
+    hostRuntimeKind: runtime.hostRuntimeKind,
+    hostWorkerPath: runtime.hostWorkerPath,
     ready,
     isShuttingDown: () => shuttingDownFlag,
     shutdown,
@@ -1139,6 +1107,10 @@ async function bootstrapDesktop(): Promise<void> {
     }
 
     const pageTitle = await mainWindow.webContents.executeJavaScript('document.title')
+    const apsisUiMounted = await mainWindow.webContents.executeJavaScript(
+      `Boolean(document.querySelector('[data-apsis-root-shell="active"] [data-apsis-slot="main"]') &&
+        document.querySelector('style[data-apsis-style]'))`,
+    )
     const hasDataPlatformAttr = Boolean(
       await mainWindow.webContents.executeJavaScript("document.documentElement.hasAttribute('data-platform')"),
     )
@@ -1326,6 +1298,10 @@ async function bootstrapDesktop(): Promise<void> {
       '__APSIS_DESKTOP_SMOKE__' +
         JSON.stringify({
           mode: flags.mode,
+          isPackaged: app.isPackaged,
+          hostRuntimeKind: currentHost.hostRuntimeKind,
+          hostWorkerPath: currentHost.hostWorkerPath,
+          bundledPnpmConfigured: hostInfo.bundledPnpmConfigured,
           appUserModelId,
           defaultHotkey: defaultDesktopHotkey,
           deepSeekDesktopPlatform: hostInfo.deepSeekDesktopPlatform ?? null,
@@ -1337,6 +1313,7 @@ async function bootstrapDesktop(): Promise<void> {
           userDataDir: app.getPath('userData'),
           zoomFactor: mainWindow.webContents.getZoomFactor(),
           trayActive: tray !== null,
+          apsisUiMounted,
           iconTelemetry,
           registeredHotkey,
           pageTitle,

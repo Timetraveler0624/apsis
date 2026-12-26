@@ -7,6 +7,7 @@ dist/
 lib/
 out/
 release/
+.packaging/
 *.tsbuildinfo
 
 # Test & coverage

@@ -92,6 +92,7 @@ export function readJournalDay(
     statCache?.delete(checked.realPath)
     return null
   }
+  const beforeStat = checked.lstat
   const file = readFileWithShaReadOnly(checked.realPath)
   if (!file.sha256) {
     statCache?.delete(checked.realPath)
@@ -101,17 +102,26 @@ export function readJournalDay(
   const entries = journalEntries(paths.agentId, date, doc, file.sha256)
   if (statCache) {
     try {
-      const st = lstatSync(checked.realPath)
-      if (st.isFile()) {
+      // Double-checked seqlock: only cache when pre-read and post-read stats match identically,
+      // preventing a concurrent external write mid-read from binding stale counts to new timestamps.
+      const afterStat = lstatSync(checked.realPath)
+      if (
+        afterStat.isFile() &&
+        afterStat.mtimeMs === beforeStat.mtimeMs &&
+        afterStat.ctimeMs === beforeStat.ctimeMs &&
+        afterStat.size === beforeStat.size
+      ) {
         statCache.set(checked.realPath, {
-          mtimeMs: st.mtimeMs,
-          ctimeMs: st.ctimeMs,
-          size: st.size,
+          mtimeMs: afterStat.mtimeMs,
+          ctimeMs: afterStat.ctimeMs,
+          size: afterStat.size,
           count: entries.length,
         })
+      } else {
+        statCache.delete(checked.realPath)
       }
     } catch {
-      // Non-fatal cache miss
+      statCache.delete(checked.realPath)
     }
   }
   return {

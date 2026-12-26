@@ -123,7 +123,7 @@ export function redactFeedback(
     .replace(/(\bBearer\s+)[^\s,;"'<>]+/gi, '$1[REDACTED]')
     .replace(/([?&]key=)[^&#\s"'<>;,]+/gi, '$1[REDACTED]')
     .replace(
-      /((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)(["'])(?:(?:\\.|(?!\2)(?!\r?\n\s*["']?(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=])[^\\])*(\2)|[^\r\n]*)/gi,
+      /((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)(["'])(?:(?:\\.|(?!\2)(?!\r?\n[^\r\n]*[:=])[^\\])*(\2)|[^\r\n]*)/gi,
       (_match, prefix: string, quote: string, close?: string) => `${prefix}${quote}[REDACTED]${close ?? ''}`,
     )
     .replace(/((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)[^&#\s"'<>;,]+/gi, '$1[REDACTED]')

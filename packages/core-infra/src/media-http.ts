@@ -219,12 +219,13 @@ async function resolveSingle(
   if (!safeMediaSessionId(id) || !/^sha256:[a-f0-9]{64}$/.test(digest)) return
   signal.throwIfAborted()
   const live = get('sessions')?.get(id)
+  let boundLive = live
   const persistence = live ? undefined : get('sessionPersistence')
   const owns = (events: readonly unknown[]): MediaRef | undefined =>
     isGroupSessionEvents(events) ? undefined : sessionMedia(events).find(item => item.attachmentId === digest)
   const current = () => {
     const now = get('sessions')?.get(id)
-    if (live) return now === live
+    if (boundLive) return now === boundLive
     if (now === undefined) return samePersistenceService(get('sessionPersistence'), persistence)
     return now.id === id && Boolean(owns(now.snapshotEvents()))
   }
@@ -253,6 +254,7 @@ async function resolveSingle(
     const activated = get('sessions')?.get(id)
     if (activated !== undefined) {
       if (activated.id !== id) return
+      boundLive = activated
       events = activated.snapshotEvents()
     } else if (!samePersistenceService(get('sessionPersistence'), persistence)) {
       return

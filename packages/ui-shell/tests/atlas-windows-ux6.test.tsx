@@ -3040,6 +3040,80 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       expect(received).toHaveLength(2)
       expect(receivedB).toHaveLength(1)
       expect(receivedB[0]!.name).toBe('fallback.mp3')
+
+      // 7. P2-06 cross-window isolation & menu guard: when focused Atlas window A is disabled and sibling
+      // window B is unfocused, paste MUST NOT misdeliver into unfocused B; foreground `role="menu"` is also blocked.
+      const receivedUnfocused: File[] = []
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement('div', { 'data-outside-atlas': 'true' }),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'true' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-focused-a': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-focus-a',
+                  canAcceptDrop: false,
+                  onAddFiles: (files: readonly File[]) => received.push(...files),
+                }),
+              ),
+            ),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'false' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-unfocused-b': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-unfocus-b',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => receivedUnfocused.push(...files),
+                }),
+              ),
+            ),
+            createElement(
+              'div',
+              { role: 'menu' },
+              createElement('button', { type: 'button', 'data-menu-item': 'true' }, 'Action'),
+            ),
+          ),
+        )
+      })
+      act(() => {
+        activeDom!.container
+          .querySelector('[data-focused-a="true"]')!
+          .dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      const outsideAtlas = activeDom!.container.querySelector('[data-outside-atlas="true"]')!
+      let crossWinEv!: FakeEvent
+      await act(async () => {
+        crossWinEv = dispatchPaste(
+          outsideAtlas,
+          [new File(['ID3no-cross'], 'cross.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(crossWinEv.defaultPrevented).toBe(true)
+      expect(receivedUnfocused).toHaveLength(0)
+
+      const menuBtn = activeDom!.container.querySelector('[data-menu-item="true"]')!
+      let menuPasteEv!: FakeEvent
+      await act(async () => {
+        menuPasteEv = dispatchPaste(
+          menuBtn,
+          [new File(['ID3menu-block'], 'menu.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(menuPasteEv.defaultPrevented).toBe(true)
+      expect(receivedUnfocused).toHaveLength(0)
     } finally {
       disposeScoped()
     }

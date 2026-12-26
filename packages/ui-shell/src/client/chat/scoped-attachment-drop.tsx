@@ -246,7 +246,8 @@ function resolveEligibleMountedInstance(
 }
 
 const EDITABLE_TARGET_SELECTOR = 'input, textarea, [contenteditable=""], [contenteditable="true"]'
-const MODAL_OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]'
+const MODAL_OVERLAY_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], dialog[open]'
 
 function extractClipboardFiles(data: DataTransfer): File[] {
   const direct = Array.from(data.files ?? [])
@@ -305,26 +306,27 @@ function resolvePasteInstance(
   if (isEditableElement(target)) {
     return { instance: null, insideCard: false, blockDshFallback: false }
   }
-  // Never route non-editable paste events through an open foreground modal/dialog to a background composer.
+  // Never route non-editable paste events through an open foreground modal/menu to a background composer.
   if (isBlockedByForegroundModal(target, doc)) {
     return { instance: null, insideCard: false, blockDshFallback: true }
   }
+  // Strictly honor the focused/targeted scope: never cross-deliver media into an unrelated unfocused window.
+  const eligible = resolveEligibleMountedInstance(target, false)
   if (
     lastFocusedInstance &&
     mountedInstances.has(lastFocusedInstance) &&
-    !isNodeDropInactive(lastFocusedInstance.getAnchor()) &&
-    lastFocusedInstance.getCanAcceptDrop()
+    !isNodeDropInactive(lastFocusedInstance.getAnchor())
   ) {
-    return { instance: lastFocusedInstance, insideCard: false, blockDshFallback: true }
+    if (lastFocusedInstance.getCanAcceptDrop()) {
+      return { instance: lastFocusedInstance, insideCard: false, blockDshFallback: true }
+    }
+    if (eligible && eligible !== lastFocusedInstance && eligible.getCanAcceptDrop()) {
+      return { instance: eligible, insideCard: false, blockDshFallback: true }
+    }
+    return { instance: null, insideCard: false, blockDshFallback: true }
   }
-  const eligible = resolveEligibleMountedInstance(target, false)
   if (eligible && eligible.getCanAcceptDrop()) {
     return { instance: eligible, insideCard: false, blockDshFallback: true }
-  }
-  for (const candidate of mountedInstances) {
-    if (!isNodeDropInactive(candidate.getAnchor()) && candidate.getCanAcceptDrop()) {
-      return { instance: candidate, insideCard: false, blockDshFallback: true }
-    }
   }
   return { instance: null, insideCard: false, blockDshFallback: true }
 }

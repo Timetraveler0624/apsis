@@ -280,6 +280,66 @@ describe('streaming media intake', () => {
       }
       const swappedRes = await fetch(url, { headers: { range: 'bytes=8-11' } })
       expect(swappedRes.status).toBe(404)
+
+      // Cold log WITHOUT attachment -> briefly activated live session WITH attachment -> detached before
+      // `stillBound()` check -> MUST fail closed with 404 (boundLive tracks the activated session)!
+      let ephemeralLive: { id: string; snapshotEvents: () => unknown[] } | undefined
+      let detachOnHostPath = false
+      const liveEphemeralRoutes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+      const media2 = mountMediaRoutes(
+        {
+          register(r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+            liveEphemeralRoutes.set(r.path, r.handler)
+            return () => liveEphemeralRoutes.delete(r.path)
+          },
+        } as never,
+        req => resolveConnectionRequestAdmission(conn, req),
+        (key => {
+          if (key === 'sessions') return { get: (sid: string) => (sid === 'ephemeral' ? ephemeralLive : undefined) }
+          if (key === 'sessionPersistence') {
+            return {
+              identity: Symbol('empty-cold'),
+              open: async (sid: string) => ({
+                id: sid,
+                read: async () => {
+                  // Cold log has NO attachment; a live session carrying it appears mid-read, then detaches!
+                  ephemeralLive = { id: sid, snapshotEvents: () => coldEvents }
+                  detachOnHostPath = true
+                  return { events: [] }
+                },
+                close: async () => {},
+              }),
+            }
+          }
+          if (key === 'attachments') {
+            return {
+              fileHostPath: () => {
+                if (detachOnHostPath) ephemeralLive = undefined
+                return path
+              },
+            }
+          }
+          return undefined
+        }) as never,
+      )
+      const server2 = createServer((req, res) => {
+        const h = liveEphemeralRoutes.get(req.url!.split('?')[0]!)
+        if (h) h(req, res)
+        else res.writeHead(404).end()
+      })
+      await new Promise<void>(resolve => server2.listen(0, '127.0.0.1', resolve))
+      const origin2 = 'http://127.0.0.1:' + (server2.address() as { port: number }).port
+      try {
+        const res2 = await fetch(
+          origin2 + MEDIA_PATH + '?sessionId=ephemeral&attachmentId=' + encodeURIComponent(id),
+          { headers: { range: 'bytes=8-11' } },
+        )
+        expect(res2.status).toBe(404)
+      } finally {
+        media2.dispose()
+        server2.closeAllConnections()
+        server2.close()
+      }
     } finally {
       media.dispose()
       server.closeAllConnections()

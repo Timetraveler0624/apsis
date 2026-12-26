@@ -122,8 +122,6 @@ export class MemoryIndexWorkerClient {
   private nextReqId = 1
   private readonly pending = new Map<number, PendingRpc>()
   private activeWriteCount = 0
-  private readonly failedJournalBaselineDates = new Set<string>()
-  private journalBaselineDirFailed = false
   private disposed = false
   private embeddingConfigGeneration = 0
   private embeddingConfig: MemoryEmbeddingConfig
@@ -669,17 +667,12 @@ export class MemoryIndexWorkerClient {
 
     // Authoritative day files participate in the same watermark, FTS and vector lifecycle.
     const root = options.topology.memoryRootDir
-    let baselineDirEnumerated = false
     const baselines = new Set<string>()
     try {
       for (const d of journalDates(root, paths, true)) baselines.add(d)
-      baselineDirEnumerated = true
     } catch (err) {
-      this.journalBaselineDirFailed = true
       options.onBaselineError?.(err)
     }
-    const retryAllBaselines = this.journalBaselineDirFailed && baselineDirEnumerated
-    let anyBaselineFailure = !baselineDirEnumerated
     const journalDateCounts: Record<string, number> = {}
     for (const date of journalDates(root, paths)) {
       const day = readJournalDay(root, paths, date, options.journalDayStatCache)
@@ -688,20 +681,13 @@ export class MemoryIndexWorkerClient {
       const relPath = toPosixRelPath(root, day.path)
       allRelPaths.add(relPath)
       const dirty = options.forceFull || watermarks[relPath] !== day.sha256
-      const missingBaseline = !baselines.delete(date)
-      const needsBaselineSync =
-        missingBaseline || dirty || retryAllBaselines || this.failedJournalBaselineDates.has(date)
-      if (needsBaselineSync) {
-        try {
-          syncJournalBaseline(root, paths, options.cas, date, day.content)
-          this.failedJournalBaselineDates.delete(date)
-        } catch (err) {
-          // Baseline is a derived mirror; never let a mirror IO failure block authoritative indexing.
-          // Record the date so the next normal reconcile retries mirroring once disk recovers.
-          this.failedJournalBaselineDates.add(date)
-          anyBaselineFailure = true
-          options.onBaselineError?.(err)
-        }
+      baselines.delete(date)
+      try {
+        // Stateless self-healing mirror: `syncJournalBaseline` compares via `cas.peek` and only
+        // writes when missing or diverged, so recovery works even after Worker recreation or restart.
+        syncJournalBaseline(root, paths, options.cas, date, day.content)
+      } catch (err) {
+        options.onBaselineError?.(err)
       }
       if (!dirty) continue
       dirtyPayloads.push({
@@ -715,15 +701,9 @@ export class MemoryIndexWorkerClient {
     for (const date of baselines) {
       try {
         syncJournalBaseline(root, paths, options.cas, date, null)
-        this.failedJournalBaselineDates.delete(date)
       } catch (err) {
-        this.failedJournalBaselineDates.add(date)
-        anyBaselineFailure = true
         options.onBaselineError?.(err)
       }
-    }
-    if (baselineDirEnumerated && !anyBaselineFailure) {
-      this.journalBaselineDirFailed = false
     }
 
     if (options.forceFull || !sqliteExisted) {

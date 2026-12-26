@@ -88,13 +88,14 @@ describe('Feedback redaction', () => {
       'password="line one private\nline two private"',
       'secret=\'unclosed single private\nnext line visible',
       'token="first line\npassword="synthetic private value"',
+      'token="first line\nDB_PASSWORD="synthetic private value"',
     ]) {
       const masked = redactFeedback(edge)
       expect(masked).not.toContain('private')
       expect(redactFeedback(masked)).toBe(masked)
     }
-    expect(redactFeedback('token="first line\npassword="synthetic private value"'))
-      .toBe('token="[REDACTED]\npassword="[REDACTED]"')
+    expect(redactFeedback('token="first line\nDB_PASSWORD="synthetic private value"'))
+      .toBe('token="[REDACTED]\nDB_PASSWORD="[REDACTED]"')
     expect(redactFeedback('secret=\'unclosed single private\nnext line visible')).toContain('next line visible')
 
     const identity = { home: '/vol/fixture-login', username: 'fixture-login' }

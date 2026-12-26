@@ -1241,6 +1241,52 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(false)
       expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(false)
       expect(sharedChip.disabled).toBe(false)
+
+      // P2-09 draft preservation: a transient search error during editing MUST NOT silently wipe the
+      // unsaved draft; clicking Retry restores the search result with the draft intact!
+      await act(async () => {
+        container.querySelector('[data-testid="memory-search-submit"]')!.click()
+        await flushMicrotasks(10)
+      })
+      let releaseFail!: () => void
+      const failGate = new Promise<void>(resolve => {
+        releaseFail = resolve
+      })
+      vi.spyOn(adapter.memory, 'search').mockImplementationOnce(async () => {
+        await failGate
+        throw new Error('transient search failure')
+      })
+      // Kick off an in-flight search, then open editor and type an unsaved draft BEFORE it fails.
+      await act(async () => {
+        sharedChip.click()
+        await flushMicrotasks(2)
+      })
+      const rowForDraft = container.querySelector('[data-testid="memory-item-m_def0010a1b"]')!
+      await act(async () => {
+        rowForDraft
+          .querySelectorAll('button')
+          .find(b => b.textContent === tEn('memoryPage.memories.action.edit'))!
+          .click()
+        await flushMicrotasks(2)
+      })
+      const draftTextarea = container.querySelector('[data-testid="memory-item-m_def0010a1b"] textarea')!
+      act(() => changeInputValue(draftTextarea, 'unsaved precious draft'))
+      await act(async () => {
+        releaseFail()
+        await flushMicrotasks(10)
+      })
+      // Transient failure banner appears with Retry button; clicking Retry restores the editor + unsaved draft!
+      const retryBtn = container
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('memoryPage.common.retry'))!
+      expect(retryBtn).not.toBeUndefined()
+      await act(async () => {
+        retryBtn.click()
+        await flushMicrotasks(15)
+      })
+      expect(
+        container.querySelector('[data-testid="memory-item-m_def0010a1b"] textarea')!.value,
+      ).toBe('unsaved precious draft')
     })
   })
 

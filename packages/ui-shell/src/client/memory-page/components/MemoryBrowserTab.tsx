@@ -476,21 +476,42 @@ export function MemoryBrowserTab({
 
   // Never let an in-flight search/list/filter response strand an off-screen `editingItem`
   // whose cancel button vanished while keeping search and filter controls locked (`P2-09`).
+  // Preserve unsaved drafts across transient search/list errors so Retry restores the editor.
   useEffect(() => {
     if (!editingItem || editBusy) return
     if (journalView) {
       cancelEdit()
       return
     }
+    const inSearch = activeSearchQuery.length > 0
+    if (
+      inSearch
+        ? searchLoading || searchError !== null || searchResult === null
+        : listLoading || listError !== null
+    ) {
+      return
+    }
     const visibleItems: readonly { readonly itemId: string; readonly scope?: string }[] =
-      activeSearchQuery.length > 0 ? (searchResult?.hits ?? []) : items
+      inSearch ? searchResult!.hits : items
     const stillVisible = visibleItems.some(
       item => item.itemId === editingItem.itemId && item.scope === editingItem.scope,
     )
     if (!stillVisible) {
       cancelEdit()
     }
-  }, [editingItem, editBusy, journalView, activeSearchQuery, searchResult, items, cancelEdit])
+  }, [
+    editingItem,
+    editBusy,
+    journalView,
+    activeSearchQuery,
+    searchLoading,
+    searchError,
+    searchResult,
+    listLoading,
+    listError,
+    items,
+    cancelEdit,
+  ])
 
   const handleSaveEdit = async (): Promise<void> => {
     if (!editingItem || !memoryEnabled || editBusy) return

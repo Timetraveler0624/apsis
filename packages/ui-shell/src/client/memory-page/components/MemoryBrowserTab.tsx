@@ -399,7 +399,7 @@ export function MemoryBrowserTab({
   }
 
   const handleClearSearch = (): void => {
-    if (editingItem !== null) return
+    if (editingItem !== null || journalActive) return
     searchReqRef.current += 1
     setSearchDraft('')
     setActiveSearchQuery('')
@@ -474,34 +474,48 @@ export function MemoryBrowserTab({
     setEditCasConflict(false)
   }, [])
 
-  // Never let an in-flight search/list/filter response strand an off-screen `editingItem`
-  // whose cancel button vanished while keeping search and filter controls locked (`P2-09`).
-  // Preserve unsaved drafts across transient search/list errors so Retry restores the editor.
+  // Never let an in-flight search/list/filter response strand an off-screen `editingItem` or
+  // `journalAction` whose cancel button vanished while keeping search and filter controls locked (`P2-09`).
+  // Preserve unsaved drafts across transient search/list errors and search timeouts so Retry restores the editor.
   useEffect(() => {
-    if (!editingItem || editBusy) return
-    if (journalView) {
-      cancelEdit()
-      return
+    if (editingItem && !editBusy) {
+      if (journalView) {
+        cancelEdit()
+      } else {
+        const inSearch = activeSearchQuery.length > 0
+        const transientFailure = inSearch
+          ? searchLoading || searchError !== null || searchResult === null || searchResult.timedOut
+          : listLoading || listError !== null
+        if (!transientFailure) {
+          const visibleItems: readonly { readonly itemId: string; readonly scope?: string }[] =
+            inSearch ? searchResult!.hits : items
+          const stillVisible = visibleItems.some(
+            item => item.itemId === editingItem.itemId && item.scope === editingItem.scope,
+          )
+          if (!stillVisible) {
+            cancelEdit()
+          }
+        }
+      }
     }
-    const inSearch = activeSearchQuery.length > 0
-    if (
-      inSearch
+    if (journalAction) {
+      const inSearch = activeSearchQuery.length > 0
+      const transientFailure = inSearch
         ? searchLoading || searchError !== null || searchResult === null || searchResult.timedOut
         : listLoading || listError !== null
-    ) {
-      return
-    }
-    const visibleItems: readonly { readonly itemId: string; readonly scope?: string }[] =
-      inSearch ? searchResult!.hits : items
-    const stillVisible = visibleItems.some(
-      item => item.itemId === editingItem.itemId && item.scope === editingItem.scope,
-    )
-    if (!stillVisible) {
-      cancelEdit()
+      if (!transientFailure) {
+        const visibleIds = inSearch
+          ? (searchResult!.hits.filter(h => h.category === 'journal').map(h => h.itemId))
+          : (journalView ? items.filter(r => r.category === 'journal').map(r => r.itemId) : [])
+        if (!visibleIds.includes(journalAction.entry.entryId)) {
+          setJournalAction(null)
+        }
+      }
     }
   }, [
     editingItem,
     editBusy,
+    journalAction,
     journalView,
     activeSearchQuery,
     searchLoading,
@@ -1121,6 +1135,10 @@ export function MemoryBrowserTab({
             <p className={css.emptyDesc}>{t('memoryPage.memories.emptyDesc')}</p>
             {editingItem !== null ? (
               <SettingsButton size="sm" variant="default" onClick={cancelEdit}>
+                {t('memoryPage.common.cancel')}
+              </SettingsButton>
+            ) : journalAction !== null ? (
+              <SettingsButton size="sm" variant="default" onClick={() => setJournalAction(null)}>
                 {t('memoryPage.common.cancel')}
               </SettingsButton>
             ) : isSearchMode ? (

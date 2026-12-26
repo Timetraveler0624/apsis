@@ -298,13 +298,16 @@ function resolvePasteInstance(
     }
     return { instance: null, insideCard: true, blockDshFallback: false }
   }
-  // Never steal clipboard pastes aimed at Lounge or unrelated editable inputs (Settings, Memory, modal textboxes).
-  const hitScope = resolveTargetDropScope(target)
-  if (hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge') {
-    return { instance: null, insideCard: false, blockDshFallback: false }
-  }
+  // Never steal clipboard pastes aimed at editable inputs outside our composer card
+  // (Lounge composer textarea, Settings, Memory, modal textboxes).
   if (isEditableElement(target)) {
     return { instance: null, insideCard: false, blockDshFallback: false }
+  }
+  // Non-editable pastes inside Lounge (e.g. Atlas Lounge titlebar/transcript) must neither route
+  // to a background single-chat composer nor bubble to DSH's document paste fallback.
+  const hitScope = resolveTargetDropScope(target)
+  if (hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge') {
+    return { instance: null, insideCard: false, blockDshFallback: true }
   }
   // Never route non-editable paste events through an open foreground modal/menu to a background composer.
   if (isBlockedByForegroundModal(target, doc)) {
@@ -321,10 +324,10 @@ function resolvePasteInstance(
       blockDshFallback: true,
     }
   }
-  const hasFocusedAtlasWindow =
+  const hasFocusedScope =
     typeof doc.querySelector === 'function' &&
-    doc.querySelector('[data-apsis-drop-scope="atlas-window"][data-focused="true"]') !== null
-  if (hitScope !== null || hasFocusedAtlasWindow) {
+    doc.querySelector('[data-apsis-drop-scope][data-focused="true"]') !== null
+  if (hitScope !== null || hasFocusedScope) {
     return { instance: null, insideCard: false, blockDshFallback: true }
   }
   if (

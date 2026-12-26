@@ -90,12 +90,15 @@ describe('Feedback redaction', () => {
       'token="first line\npassword="synthetic private value"',
       'token="first line\nDB_PASSWORD="synthetic private value"',
       'token="first line\nexport DB_PASSWORD="synthetic private value"',
+      'export TOKEN="line one\nprivate==" DB_PASSWORD="sample private"',
       'token="line one\nprivate=="',
     ]) {
       const masked = redactFeedback(edge)
       expect(masked).not.toContain('private')
       expect(redactFeedback(masked)).toBe(masked)
     }
+    expect(redactFeedback('export TOKEN="line one\nprivate==" DB_PASSWORD="sample private"'))
+      .toBe('export TOKEN="[REDACTED]" DB_PASSWORD="[REDACTED]"')
     expect(redactFeedback('token="line one\nprivate=="')).toBe('token="[REDACTED]"')
     expect(redactFeedback('token="first line\nexport DB_PASSWORD="synthetic private value"'))
       .toBe('token="[REDACTED]\nexport DB_PASSWORD="[REDACTED]"')

@@ -3221,6 +3221,67 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       })
       expect(brokenEv.defaultPrevented).toBe(true)
       expect(receivedStaleB).toHaveLength(0)
+
+      // 10. P2-06 focused Atlas Lounge window guard: switching focus to an Atlas Lounge window and
+      // pasting on outer blank area MUST NOT route media back to a previously focused single-chat window B!
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement('div', { 'data-outer-blank': 'true' }),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'lounge', 'data-focused': 'true' },
+              createElement('div', { 'data-lounge-titlebar': 'true' }, 'Lounge'),
+            ),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'false' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-input-b3': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-win-b3',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => receivedStaleB.push(...files),
+                }),
+              ),
+            ),
+          ),
+        )
+      })
+      act(() => {
+        activeDom!.container
+          .querySelector('[data-input-b3="true"]')!
+          .dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      const outerBlank = activeDom!.container.querySelector('[data-outer-blank="true"]')!
+      let loungeFocusEv!: FakeEvent
+      await act(async () => {
+        loungeFocusEv = dispatchPaste(
+          outerBlank,
+          [new File(['ID3lounge-focus'], 'lounge-focus.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(loungeFocusEv.defaultPrevented).toBe(true)
+      expect(receivedStaleB).toHaveLength(0)
+
+      // Pasting directly on Lounge's titlebar (non-editable inside `data-apsis-drop-scope="lounge"`)
+      // MUST ALSO prevent DSH's document bubble fallback from delivering to stale single-chat B!
+      const loungeTitlebar = activeDom!.container.querySelector('[data-lounge-titlebar="true"]')!
+      let loungeTitleEv!: FakeEvent
+      await act(async () => {
+        loungeTitleEv = dispatchPaste(
+          loungeTitlebar,
+          [new File(['ID3lounge-title'], 'lounge-title.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(loungeTitleEv.defaultPrevented).toBe(true)
+      expect(receivedStaleB).toHaveLength(0)
     } finally {
       disposeScoped()
     }

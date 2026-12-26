@@ -1315,6 +1315,78 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       expect(
         container.querySelector('[data-testid="memory-item-m_def0010a1b"] textarea')!.value,
       ).toBe('unsaved precious draft')
+
+      // P2-09 journal search timeout + failed Retry: editing a journal hit returned with `timedOut: true`,
+      // then clicking Retry when the retry fails MUST show Cancel (not Clear search) and unlock cleanly!
+      await act(async () => {
+        container
+          .querySelector('[data-testid="memory-item-m_def0010a1b"]')!
+          .querySelectorAll('button')
+          .find(b => b.textContent === tEn('memoryPage.common.cancel'))!
+          .click()
+        await flushMicrotasks(5)
+      })
+      const journalEntries = (await adapter.memory.listJournalEntries({ agentId: 'default' })).entries
+      const jHit = journalEntries[0]!
+      vi.spyOn(adapter.memory, 'search').mockResolvedValueOnce({
+        agentId: 'default',
+        query: 'rain',
+        hits: [
+          {
+            itemId: jHit.entryId,
+            category: 'journal',
+            scope: 'agent',
+            agentId: 'default',
+            text: jHit.text,
+            since: jHit.date,
+            score: 0.9,
+            pinned: false,
+            archived: false,
+            src: [jHit.src],
+            sourceKind: 'manual',
+            journalEntry: jHit,
+          } as never,
+        ],
+        total: 1,
+        timedOut: true,
+        shortCircuitedGreeting: false,
+        elapsedMs: 800,
+      })
+      act(() => changeInputValue(container.querySelector('[data-testid="memory-search-input"]')!, 'rain'))
+      await act(async () => {
+        container.querySelector('[data-testid="memory-search-submit"]')!.click()
+        await flushMicrotasks(10)
+      })
+      // Open journal inline edit while `timedOut` banner is visible
+      await act(async () => {
+        container
+          .querySelector('[data-testid="memory-items-card"]')!
+          .querySelectorAll('button')
+          .find(b => b.textContent === tEn('memoryPage.memories.action.edit'))!
+          .click()
+        await flushMicrotasks(5)
+      })
+      // Click Retry on timedOut banner while next search rejects -> empty state MUST show Cancel (not Clear search)
+      vi.spyOn(adapter.memory, 'search').mockRejectedValueOnce(new Error('retry failed'))
+      await act(async () => {
+        container
+          .querySelectorAll('button')
+          .find(b => b.textContent === tEn('memoryPage.common.retry'))!
+          .click()
+        await flushMicrotasks(15)
+      })
+      const emptyCard = container.querySelector('[data-testid="memory-items-empty"]')!
+      expect(emptyCard).not.toBeNull()
+      const journalCancelBtn = emptyCard
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('memoryPage.common.cancel'))!
+      expect(journalCancelBtn).not.toBeUndefined()
+      await act(async () => {
+        journalCancelBtn.click()
+        await flushMicrotasks(5)
+      })
+      expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(false)
+      expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(false)
     })
   })
 

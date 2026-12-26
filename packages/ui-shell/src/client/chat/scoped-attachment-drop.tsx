@@ -310,23 +310,24 @@ function resolvePasteInstance(
   if (isBlockedByForegroundModal(target, doc)) {
     return { instance: null, insideCard: false, blockDshFallback: true }
   }
-  // Strictly honor the focused/targeted scope: never cross-deliver media into an unrelated unfocused window.
+  // Always prioritize the explicit drop-scope under `target` (or currently focused Atlas window / main)
+  // before falling back to `lastFocusedInstance`, so switching windows via titlebar never routes pastes
+  // back to a previously focused sibling window (`P2-06`).
   const eligible = resolveEligibleMountedInstance(target, false)
+  if (eligible) {
+    return {
+      instance: eligible.getCanAcceptDrop() ? eligible : null,
+      insideCard: false,
+      blockDshFallback: true,
+    }
+  }
   if (
     lastFocusedInstance &&
     mountedInstances.has(lastFocusedInstance) &&
-    !isNodeDropInactive(lastFocusedInstance.getAnchor())
+    !isNodeDropInactive(lastFocusedInstance.getAnchor()) &&
+    lastFocusedInstance.getCanAcceptDrop()
   ) {
-    if (lastFocusedInstance.getCanAcceptDrop()) {
-      return { instance: lastFocusedInstance, insideCard: false, blockDshFallback: true }
-    }
-    if (eligible && eligible !== lastFocusedInstance && eligible.getCanAcceptDrop()) {
-      return { instance: eligible, insideCard: false, blockDshFallback: true }
-    }
-    return { instance: null, insideCard: false, blockDshFallback: true }
-  }
-  if (eligible && eligible.getCanAcceptDrop()) {
-    return { instance: eligible, insideCard: false, blockDshFallback: true }
+    return { instance: lastFocusedInstance, insideCard: false, blockDshFallback: true }
   }
   return { instance: null, insideCard: false, blockDshFallback: true }
 }

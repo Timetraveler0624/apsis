@@ -486,7 +486,7 @@ export function MemoryBrowserTab({
     const inSearch = activeSearchQuery.length > 0
     if (
       inSearch
-        ? searchLoading || searchError !== null || searchResult === null
+        ? searchLoading || searchError !== null || searchResult === null || searchResult.timedOut
         : listLoading || listError !== null
     ) {
       return

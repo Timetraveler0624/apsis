@@ -3114,6 +3114,67 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       })
       expect(menuPasteEv.defaultPrevented).toBe(true)
       expect(receivedUnfocused).toHaveLength(0)
+
+      // 8. P2-06 titlebar switch: focus composer B, switch to Atlas window A (focused, enabled) via titlebar,
+      // and paste inside A's non-editable area -> MUST deliver to A (NOT stale lastFocusedInstance B)!
+      const receivedA: File[] = []
+      const receivedStaleB: File[] = []
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'true' },
+              createElement('div', { 'data-win-a-body': 'true' }),
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-input-a': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-win-a',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => receivedA.push(...files),
+                }),
+              ),
+            ),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'false' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-input-b': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-win-b',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => receivedStaleB.push(...files),
+                }),
+              ),
+            ),
+          ),
+        )
+      })
+      // Focus B first, then paste in A's non-editable body (simulating titlebar switch to A without focusing A's input).
+      act(() => {
+        activeDom!.container
+          .querySelector('[data-input-b="true"]')!
+          .dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      const winABody = activeDom!.container.querySelector('[data-win-a-body="true"]')!
+      let switchEv!: FakeEvent
+      await act(async () => {
+        switchEv = dispatchPaste(
+          winABody,
+          [new File(['ID3win-a'], 'win-a.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(switchEv.defaultPrevented).toBe(true)
+      expect(receivedA).toHaveLength(1)
+      expect(receivedA[0]!.name).toBe('win-a.mp3')
+      expect(receivedStaleB).toHaveLength(0)
     } finally {
       disposeScoped()
     }

@@ -1287,6 +1287,30 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       expect(
         container.querySelector('[data-testid="memory-item-m_def0010a1b"] textarea')!.value,
       ).toBe('unsaved precious draft')
+
+      // Search timeout (`timedOut: true, hits: []`) during editing MUST also preserve the unsaved draft!
+      vi.spyOn(adapter.memory, 'search').mockResolvedValueOnce({
+        agentId: 'default',
+        query: 'TypeScript',
+        hits: [],
+        total: 0,
+        timedOut: true,
+        shortCircuitedGreeting: false,
+        elapsedMs: 800,
+      })
+      // Trigger a search re-run via revision refresh (re-render with incremented snapshot revision)
+      await act(async () => {
+        await adapter.memory.rememberItem({ text: 'unrelated ping', category: 'observations', agentId: 'default' })
+        await flushMicrotasks(15)
+      })
+      // After a subsequent healthy search refresh, the unsaved draft MUST still be intact!
+      await act(async () => {
+        await adapter.memory.rememberItem({ text: 'unrelated ping 2', category: 'observations', agentId: 'default' })
+        await flushMicrotasks(15)
+      })
+      expect(
+        container.querySelector('[data-testid="memory-item-m_def0010a1b"] textarea')!.value,
+      ).toBe('unsaved precious draft')
     })
   })
 

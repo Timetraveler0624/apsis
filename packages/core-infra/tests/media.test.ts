@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { MEDIA_LIMIT, MEDIA_PATH, sniffMedia } from '../src/media.js'
 import { mountMediaRoutes, validatedFileChunks } from '../src/media-http.js'
 import { resolveConnectionRequestAdmission } from '../src/http-action.js'
@@ -205,6 +206,85 @@ describe('streaming media intake', () => {
       media.dispose()
       server.closeAllConnections()
       server.close()
+      await rm(dir, { force: true, recursive: true })
+    }
+  })
+
+  it('serves cold media with 206 through real Cordis Service proxies via stable identity and returns 404 on replacement', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'media-cordis-'))
+    const path = join(dir, 'sample.wav')
+    await writeFile(path, wav)
+    const id = 'sha256:' + createHash('sha256').update(wav).digest('hex')
+    const ref = { attachmentId: id, bytes: wav.length, name: 'sample.wav' }
+    const coldEvents = [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'file', attachment: ref }] } }]
+
+    let onReadHook: (() => Promise<void>) | undefined
+    class FakePersistence extends Service {
+      readonly identity = Symbol('sessionPersistence')
+      constructor(ctx: Context) {
+        super(ctx, 'sessionPersistence' as never, true)
+      }
+      async open(sid: string) {
+        return {
+          id: sid,
+          read: async () => {
+            if (onReadHook) await onReadHook()
+            return { events: coldEvents }
+          },
+          close: async () => {},
+        }
+      }
+    }
+
+    const root = new Context()
+    const fork1 = root.plugin(FakePersistence)
+    await fork1
+    // Confirm real Cordis returns fresh proxy wrappers across `get()` calls while `identity` stays stable.
+    expect(root.get('sessionPersistence' as never)).not.toBe(root.get('sessionPersistence' as never))
+    expect((root.get('sessionPersistence' as never) as { identity: symbol }).identity)
+      .toBe((root.get('sessionPersistence' as never) as { identity: symbol }).identity)
+
+    const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const register = (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
+      routes.set(r.path, r.handler)
+      return () => routes.delete(r.path)
+    }
+    const conn = { admit: () => ({ peer: { principal: { kind: 'owner' }, signal: new AbortController().signal } }) }
+    const media = mountMediaRoutes(
+      { register } as never,
+      req => resolveConnectionRequestAdmission(conn, req),
+      (key => {
+        if (key === 'sessionPersistence') return root.get('sessionPersistence' as never)
+        if (key === 'attachments') return { fileHostPath: () => path }
+        return undefined
+      }) as never,
+    )
+    const server = createServer((req, res) => {
+      const handler = routes.get(req.url!.split('?')[0]!)
+      if (handler) handler(req, res)
+      else res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port
+    const url = origin + MEDIA_PATH + '?sessionId=cold-real&attachmentId=' + encodeURIComponent(id)
+    try {
+      // Normal cold playback under real Cordis proxies MUST succeed with 206!
+      const okRes = await fetch(url, { headers: { range: 'bytes=8-11' } })
+      expect(okRes.status).toBe(206)
+      expect(await okRes.text()).toBe('WAVE')
+
+      // Replacing the persistence service mid-read changes `identity` -> MUST fail closed with 404!
+      onReadHook = async () => {
+        await fork1.dispose()
+        await root.plugin(FakePersistence)
+      }
+      const swappedRes = await fetch(url, { headers: { range: 'bytes=8-11' } })
+      expect(swappedRes.status).toBe(404)
+    } finally {
+      media.dispose()
+      server.closeAllConnections()
+      server.close()
+      await root.fiber.dispose()
       await rm(dir, { force: true, recursive: true })
     }
   })

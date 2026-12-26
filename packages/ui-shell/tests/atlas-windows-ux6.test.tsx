@@ -2902,6 +2902,144 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       expect(docPasteEv.defaultPrevented).toBe(true)
       expect(received).toHaveLength(2)
       expect(received[1]!.name).toBe('outside.mp3')
+
+      // 5. P2-06 modal guard: pasting media while a foreground modal button has focus MUST NOT
+      // route to the background composer (and blocks DSH's document bubble fallback).
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'main' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-paste-target': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-paste',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => received.push(...files),
+                }),
+              ),
+            ),
+            createElement(
+              'div',
+              { role: 'dialog', 'aria-modal': 'true' },
+              createElement('button', { type: 'button', 'data-modal-btn': 'true' }, 'Confirm'),
+            ),
+          ),
+        )
+      })
+      const modalBtn = activeDom!.container.querySelector('[data-modal-btn="true"]')!
+      let modalPasteEv!: FakeEvent
+      await act(async () => {
+        modalPasteEv = dispatchPaste(
+          modalBtn,
+          [new File(['ID3modal-track'], 'modal.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(modalPasteEv.defaultPrevented).toBe(true)
+      expect(received).toHaveLength(2)
+
+      // 6. P2-06 fallback: when last-focused composer A becomes disabled (`canAcceptDrop: false`),
+      // document-level paste falls back to active composer B (still validating media, never bypassing to DSH).
+      const receivedB: File[] = []
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement('div', { 'data-outside-fallback': 'true' }),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'false' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-card-a': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-a',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => received.push(...files),
+                }),
+              ),
+            ),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'main' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-card-b': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-b',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => receivedB.push(...files),
+                }),
+              ),
+            ),
+          ),
+        )
+      })
+      // Focus composer A, then disable composer A (`canAcceptDrop: false`), then paste on outside body.
+      act(() => {
+        activeDom!.container
+          .querySelector('[data-card-a="true"]')!
+          .dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement('div', { 'data-outside-fallback': 'true' }),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'false' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-card-a': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-a',
+                  canAcceptDrop: false,
+                  onAddFiles: (files: readonly File[]) => received.push(...files),
+                }),
+              ),
+            ),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'main' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-card-b': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-b',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => receivedB.push(...files),
+                }),
+              ),
+            ),
+          ),
+        )
+      })
+      const outsideFallback = activeDom!.container.querySelector('[data-outside-fallback="true"]')!
+      let fallbackPasteEv!: FakeEvent
+      await act(async () => {
+        fallbackPasteEv = dispatchPaste(
+          outsideFallback,
+          [new File(['ID3fallback-track'], 'fallback.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(fallbackPasteEv.defaultPrevented).toBe(true)
+      expect(received).toHaveLength(2)
+      expect(receivedB).toHaveLength(1)
+      expect(receivedB[0]!.name).toBe('fallback.mp3')
     } finally {
       disposeScoped()
     }

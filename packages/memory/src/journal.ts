@@ -67,6 +67,7 @@ export function journalEntries(
 
 export interface JournalDayStatEntry {
   readonly mtimeMs: number
+  readonly ctimeMs: number
   readonly size: number
   readonly count: number
 }
@@ -103,7 +104,8 @@ export function readJournalDay(
       const st = lstatSync(checked.realPath)
       if (st.isFile()) {
         statCache.set(checked.realPath, {
-          mtimeMs: Math.trunc(st.mtimeMs),
+          mtimeMs: st.mtimeMs,
+          ctimeMs: st.ctimeMs,
           size: st.size,
           count: entries.length,
         })
@@ -119,8 +121,9 @@ export function readJournalDay(
 }
 
 /**
- * Returns the cached entry count for `date` if the file's `(mtimeMs, size)` matches `statCache`,
- * avoiding a full UTF-8 file read when skipping or counting untouched dates during pagination.
+ * Returns the cached entry count for `date` if the file's `(mtimeMs, ctimeMs, size)` matches `statCache`,
+ * avoiding a full UTF-8 file read when skipping or counting untouched dates during pagination while
+ * immediately catching external edits.
  */
 export function getCachedJournalDayCount(
   root: string,
@@ -137,7 +140,11 @@ export function getCachedJournalDayCount(
   }
   const cached = statCache.get(checked.realPath)
   if (!cached) return undefined
-  if (Math.trunc(checked.lstat.mtimeMs) === cached.mtimeMs && checked.lstat.size === cached.size) {
+  if (
+    checked.lstat.mtimeMs === cached.mtimeMs &&
+    checked.lstat.ctimeMs === cached.ctimeMs &&
+    checked.lstat.size === cached.size
+  ) {
     return cached.count
   }
   return undefined

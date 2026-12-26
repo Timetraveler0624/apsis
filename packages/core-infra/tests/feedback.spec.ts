@@ -80,17 +80,21 @@ describe('Feedback redaction', () => {
     expect(clean).toBe('{"password": "[REDACTED]", "token": "[REDACTED]", "api_key": \'[REDACTED]\'}')
     expect(redactFeedback(clean)).toBe(clean)
 
-    // Unclosed / truncated quotes and multiline quoted secrets must also be masked idempotently.
+    // Unclosed / truncated quotes, multiline quoted secrets, and cross-line adjacent credentials
+    // must all be masked idempotently without stealing the next field's opening quote.
     for (const edge of [
       'token="synthetic private value',
       'token="synthetic private\\"',
       'password="line one private\nline two private"',
       'secret=\'unclosed single private\nnext line visible',
+      'token="first line\npassword="synthetic private value"',
     ]) {
       const masked = redactFeedback(edge)
       expect(masked).not.toContain('private')
       expect(redactFeedback(masked)).toBe(masked)
     }
+    expect(redactFeedback('token="first line\npassword="synthetic private value"'))
+      .toBe('token="[REDACTED]\npassword="[REDACTED]"')
     expect(redactFeedback('secret=\'unclosed single private\nnext line visible')).toContain('next line visible')
 
     const identity = { home: '/vol/fixture-login', username: 'fixture-login' }

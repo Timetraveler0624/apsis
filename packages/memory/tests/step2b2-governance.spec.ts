@@ -906,14 +906,68 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       expect(text1).toContain('COLD_JOURNAL_KEPT')
       expect(text1).not.toContain('COLD_JOURNAL_DELETED')
 
-      // P2-07: Persistent baseline mirror failure MUST NOT block `reconcileAgentIndex` from syncing SQLite!
+      // P2-07: Persistent baseline mirror failure MUST NOT block `reconcileAgentIndex` from syncing SQLite,
+      // AND once the baseline path recovers, the next normal `reconcileAgentIndex` heals the stale mirror!
       const paths2 = b2.memory.topology.ensureAgentScaffold('lyra')
       const bfJournal = join(paths2.journalDir, '2026-12-25.md')
+      const bfBaseline = join(paths2.baselineDir, 'journal', '2026-12-25.md')
       b2.memory.cas.write(bfJournal, '# 2026-12-25\n\n基线损坏但检索照常生效 BASELINE_FAULT_OK <!-- src:solo -->\n', null)
-      mkdirSync(join(paths2.baselineDir, 'journal', '2026-12-25.md'), { recursive: true })
+      mkdirSync(bfBaseline, { recursive: true })
       await b2.memory.reconcileAgentIndex('lyra')
       const searchHits = await b2.memory.searchMemory({ agentId: 'lyra', query: 'BASELINE_FAULT_OK' })
       expect(searchHits.hits.some(h => h.textPreview.includes('BASELINE_FAULT_OK'))).toBe(true)
+      // Remove directory blocker & leave a stale baseline copy -> next normal reconcile MUST overwrite it!
+      rmSync(bfBaseline, { recursive: true, force: true })
+      writeFileSync(bfBaseline, '# 2026-12-25\n\n已删除的旧残留 STALE_MIRROR_TEXT <!-- src:solo -->\n', 'utf8')
+      await b2.memory.reconcileAgentIndex('lyra')
+      expect(readFileSync(bfBaseline, 'utf8')).toContain('BASELINE_FAULT_OK')
+      expect(readFileSync(bfBaseline, 'utf8')).not.toContain('STALE_MIRROR_TEXT')
+
+      // P2-11: External append on an already-hydrated journal day reflects immediately on page 0 AND page 1!
+      const page0Before = b2.memory.listJournalEntries({ agentId: 'lyra', offset: 0, limit: 1 })
+      writeFileSync(
+        bfJournal,
+        readFileSync(bfJournal, 'utf8') + '\n外部追加的新段落 EXTERNAL_APPEND_LIVE <!-- src:solo -->\n',
+        'utf8',
+      )
+      const page0After = b2.memory.listJournalEntries({ agentId: 'lyra', offset: 0, limit: 1 })
+      const page1After = b2.memory.listJournalEntries({ agentId: 'lyra', offset: 1, limit: 1 })
+      expect(page0After.total).toBe(page0Before.total + 1)
+      expect(page1After.total).toBe(page0Before.total + 1)
+      expect(page0After.entries[0]!.text).toContain('EXTERNAL_APPEND_LIVE')
+      expect(page1After.entries[0]!.text).toContain('BASELINE_FAULT_OK')
+
+      // P2-13: Resumed subagent carrying an inherited deleted journal recall MUST redact it in `agent/pre-step`
+      // so frozen `llm/stream` succeeds instead of throwing `JournalRecallUnverifiableError` forever!
+      const subAppended: SessionEvent[] = []
+      const subDeletedEv: SessionEvent = {
+        type: 'user/message',
+        seq: SessionSeq(1),
+        time: 100,
+        data: msgDeleted,
+        surfaceOp: 'append',
+      }
+      const subSess = Object.assign(
+        makeStubSession({ id: 'resumed_sub_1', origin: 'subagent', parentSession: 'main_1', events: [subDeletedEv] }),
+        {
+          surface: { nodes: [1] },
+          append(type: string, data: unknown, opts?: Record<string, unknown>) {
+            const ev = { type, seq: SessionSeq(2 + subAppended.length), time: 200, data, ...(opts ?? {}) } as unknown as SessionEvent
+            subAppended.push(ev)
+            return ev
+          },
+        },
+      )
+      const subPrePayload = { agent: { session: subSess }, turn: 1, step: 1 }
+      for (const hook of b2.root.events.dispatch('waterfall', ['agent/pre-step', subPrePayload, async () => ({ kind: 'enter' })])) {
+        await (hook as (p: typeof subPrePayload, next: () => Promise<{ kind: string }>) => Promise<unknown>)(
+          subPrePayload,
+          async () => ({ kind: 'enter' }),
+        )
+      }
+      // Confirmed-deleted recall WAS redacted on subagent surface before AgentLoop request freeze!
+      expect(subAppended).toHaveLength(1)
+      expect((subAppended[0] as unknown as { surfaceOp?: { op?: string } }).surfaceOp?.op).toBe('replace')
 
       // P2-12: Transient read error on journal file blocks outbound frozen send & withholds unfrozen send,
       // WITHOUT permanently rewriting `surfaceOp.replace` on the Session; once restored, recall remains intact!

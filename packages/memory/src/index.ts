@@ -1013,7 +1013,6 @@ export function apply(ctx: Context, config: Config = {}): void {
   const purgingAgentIds = new Set<string>()
   const purgedAgentEpochs = new Map<string, number>()
   const hydratedAgentIds = new Set<string>()
-  const hydratedJournalDateCounts = new Map<string, Map<string, number>>()
   const journalDayStatCache = new Map<string, JournalDayStatEntry>()
   const inFlightInitialHydrate = new Map<string, Promise<'ready' | 'failed'>>()
   const nonActionableColdSkipCache = new Map<
@@ -1824,7 +1823,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw conflictError('Memory service was disposed or agent partition was purged during index reconciliation.')
     }
     hydratedAgentIds.add(agentId)
-    hydratedJournalDateCounts.set(agentId, new Map(Object.entries(reconcileRes.journalDateCounts)))
     const stats = await worker.getStats()
     const embeddingStatus = await worker.getEmbeddingStatus().catch(() => undefined)
     if (disposed || purgingAgentIds.has(agentId) || (purgedAgentEpochs.get(agentId) ?? 0) !== purgeEpoch) {
@@ -1979,7 +1977,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             Date.now(),
             readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
           )
-          const initRes = await worker.reconcileFromPlaintext({
+          await worker.reconcileFromPlaintext({
             topology,
             cas,
             todayDate,
@@ -1993,7 +1991,6 @@ export function apply(ctx: Context, config: Config = {}): void {
           })
           if (!disposed) {
             hydratedAgentIds.add(agentId)
-            hydratedJournalDateCounts.set(agentId, new Map(Object.entries(initRes.journalDateCounts)))
             if (isMemoryEnabled()) {
               scheduleBackgroundIndexReconcile(agentId)
             }
@@ -2293,7 +2290,6 @@ export function apply(ctx: Context, config: Config = {}): void {
           topology.forgetScaffoldedAgent(agentId)
           agentStates.delete(agentId)
           hydratedAgentIds.delete(agentId)
-          hydratedJournalDateCounts.delete(agentId)
           inFlightInitialHydrate.delete(agentId)
           pendingDerivedPagesByAgent.delete(agentId)
           const orphanClient = workerClients.get(agentId)
@@ -5527,12 +5523,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (decision.kind !== 'enter') return decision
 
     try {
-      if (!isForegroundAgent(payload.agent)) {
-        return decision
-      }
-
       // Redact any confirmed-purged/forgotten historical recall nodes (and deleted/edited journal recalls
       // across restarts) on the live Session surface BEFORE `AgentLoop.buildRequest` freezes `options` (`C-P1-02`).
+      // Runs for BOTH foreground agents and subagents so inherited deleted recalls never stall subagents (`P2-13`).
       // Transient read errors leave surface history intact and are guarded transiently in `llm/stream`.
       const preStepChecker = makeJournalRecallChecker()
       redactPurgedRecallNodesOnSession(
@@ -5544,6 +5537,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         },
         preStepChecker.isConfirmedPurged,
       )
+
+      if (!isForegroundAgent(payload.agent)) {
+        return decision
+      }
 
       const sid = String(payload.agent.session.id)
       // Once the first step enters, this session's memory mode is permanently locked and persisted (`P0-1`)!
@@ -12804,16 +12801,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)))
     const paths = topology.forAgent(agentId)
     const dates = journalDates(topology.memoryRootDir, paths)
-    const hydratedCounts = hydratedAgentIds.has(agentId)
-      ? hydratedJournalDateCounts.get(agentId)
-      : undefined
     const entries: JournalEntry[] = []
     let total = 0
     for (const date of dates) {
       const needMore = entries.length < limit
-      const cachedCount = hydratedCounts?.has(date)
-        ? hydratedCounts.get(date)!
-        : getCachedJournalDayCount(topology.memoryRootDir, paths, date, journalDayStatCache)
+      const cachedCount = getCachedJournalDayCount(
+        topology.memoryRootDir,
+        paths,
+        date,
+        journalDayStatCache,
+      )
       if (!needMore) {
         if (cachedCount !== undefined) {
           total += cachedCount
@@ -15338,7 +15335,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     pendingImportTasks.clear()
     pendingDreamTasks.clear()
     hydratedAgentIds.clear()
-    hydratedJournalDateCounts.clear()
     journalDayStatCache.clear()
     inFlightInitialHydrate.clear()
     nonActionableColdSkipCache.clear()

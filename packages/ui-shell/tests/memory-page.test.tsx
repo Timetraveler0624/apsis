@@ -1198,6 +1198,49 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(false)
       expect(container.querySelector('[data-testid="memory-filter-invalidated"]')!.disabled).toBe(false)
       expect(sharedChip.disabled).toBe(false)
+
+      // P2-09 race: clicking Edit while an in-flight search response removes the edited row MUST clear
+      // editingItem automatically instead of leaving search and filter chips permanently locked.
+      let releaseSearch!: () => void
+      const searchGate = new Promise<void>(resolve => {
+        releaseSearch = resolve
+      })
+      vi.spyOn(adapter.memory, 'search').mockImplementationOnce(async () => {
+        await searchGate
+        return {
+          agentId: 'default',
+          query: 'TypeScript',
+          hits: [],
+          total: 0,
+          timedOut: false,
+          shortCircuitedGreeting: false,
+          elapsedMs: 1,
+        }
+      })
+      // Toggle includeShared (starts in-flight search), then edit `m_def0010a1b` BEFORE response arrives.
+      await act(async () => {
+        sharedChip.click()
+        await flushMicrotasks(2)
+      })
+      const itemBeforeResolve = container.querySelector('[data-testid="memory-item-m_def0010a1b"]')!
+      const editBtnAgain = itemBeforeResolve
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('memoryPage.memories.action.edit'))!
+      await act(async () => {
+        editBtnAgain.click()
+        await flushMicrotasks(2)
+      })
+      expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(true)
+      expect(sharedChip.disabled).toBe(true)
+      // In-flight search resolves with 0 hits (removing the edited row) -> editingItem MUST auto-clear!
+      await act(async () => {
+        releaseSearch()
+        await flushMicrotasks(15)
+      })
+      expect(container.querySelector('[data-testid="memory-item-m_def0010a1b"]')).toBeNull()
+      expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(false)
+      expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(false)
+      expect(sharedChip.disabled).toBe(false)
     })
   })
 

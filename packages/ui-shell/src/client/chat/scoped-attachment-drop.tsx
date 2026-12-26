@@ -246,6 +246,7 @@ function resolveEligibleMountedInstance(
 }
 
 const EDITABLE_TARGET_SELECTOR = 'input, textarea, [contenteditable=""], [contenteditable="true"]'
+const MODAL_OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog[open]'
 
 function extractClipboardFiles(data: DataTransfer): File[] {
   const direct = Array.from(data.files ?? [])
@@ -262,39 +263,70 @@ function isEditableElement(target: EventTarget | null): Element | null {
   return el.closest(EDITABLE_TARGET_SELECTOR)
 }
 
-function resolvePasteInstance(target: EventTarget | null): {
+function isBlockedByForegroundModal(target: EventTarget | null, doc: Document): boolean {
+  const el = toClosestElement(target)
+  if (el && typeof el.closest === 'function' && el.closest(MODAL_OVERLAY_SELECTOR)) {
+    return true
+  }
+  if (typeof doc.querySelector === 'function') {
+    const openModal = doc.querySelector('[aria-modal="true"], dialog[open]')
+    if (openModal) return true
+  }
+  return false
+}
+
+function resolvePasteInstance(
+  target: EventTarget | null,
+  doc: Document,
+): {
   readonly instance: MountedAttachmentInstance | null
   readonly insideCard: boolean
+  readonly blockDshFallback: boolean
 } {
   const el = toClosestElement(target)
   const hitCard = el && typeof el.closest === 'function' ? el.closest('[data-composer-card]') : null
   if (hitCard) {
     for (const instance of mountedInstances) {
       if (instance.getComposerCard() === hitCard && !isNodeDropInactive(instance.getAnchor())) {
-        return { instance, insideCard: true }
+        return {
+          instance: instance.getCanAcceptDrop() ? instance : null,
+          insideCard: true,
+          blockDshFallback: true,
+        }
       }
     }
-    return { instance: null, insideCard: true }
+    return { instance: null, insideCard: true, blockDshFallback: false }
   }
-  // Never steal clipboard pastes aimed at Lounge or unrelated editable inputs (Settings, Memory, etc.).
+  // Never steal clipboard pastes aimed at Lounge or unrelated editable inputs (Settings, Memory, modal textboxes).
   const hitScope = resolveTargetDropScope(target)
   if (hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge') {
-    return { instance: null, insideCard: false }
+    return { instance: null, insideCard: false, blockDshFallback: false }
   }
   if (isEditableElement(target)) {
-    return { instance: null, insideCard: false }
+    return { instance: null, insideCard: false, blockDshFallback: false }
+  }
+  // Never route non-editable paste events through an open foreground modal/dialog to a background composer.
+  if (isBlockedByForegroundModal(target, doc)) {
+    return { instance: null, insideCard: false, blockDshFallback: true }
   }
   if (
     lastFocusedInstance &&
     mountedInstances.has(lastFocusedInstance) &&
-    !isNodeDropInactive(lastFocusedInstance.getAnchor())
+    !isNodeDropInactive(lastFocusedInstance.getAnchor()) &&
+    lastFocusedInstance.getCanAcceptDrop()
   ) {
-    return { instance: lastFocusedInstance, insideCard: false }
+    return { instance: lastFocusedInstance, insideCard: false, blockDshFallback: true }
   }
-  return {
-    instance: resolveEligibleMountedInstance(target, false),
-    insideCard: false,
+  const eligible = resolveEligibleMountedInstance(target, false)
+  if (eligible && eligible.getCanAcceptDrop()) {
+    return { instance: eligible, insideCard: false, blockDshFallback: true }
   }
+  for (const candidate of mountedInstances) {
+    if (!isNodeDropInactive(candidate.getAnchor()) && candidate.getCanAcceptDrop()) {
+      return { instance: candidate, insideCard: false, blockDshFallback: true }
+    }
+  }
+  return { instance: null, insideCard: false, blockDshFallback: true }
 }
 
 function replayPlainTextPaste(
@@ -541,9 +573,22 @@ function installGlobalDropTracker(): (() => void) | null {
     if (!data) return
     const files = extractClipboardFiles(data)
     if (files.length === 0) return
-    const { instance, insideCard } = resolvePasteInstance(event.target)
-    if (!instance || !instance.getCanAcceptDrop()) return
-    if (!files.some(file => mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT)) {
+    const isMediaOrOversize = files.some(
+      file => mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT,
+    )
+    const { instance, insideCard, blockDshFallback } = resolvePasteInstance(event.target, doc)
+    if (!instance) {
+      if (blockDshFallback && isMediaOrOversize) {
+        event.preventDefault()
+        if (typeof event.stopImmediatePropagation === 'function') {
+          event.stopImmediatePropagation()
+        } else {
+          event.stopPropagation()
+        }
+      }
+      return
+    }
+    if (!isMediaOrOversize) {
       instance.clearError()
       return
     }

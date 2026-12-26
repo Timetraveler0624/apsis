@@ -466,13 +466,31 @@ export function MemoryBrowserTab({
     setEditCasConflict(false)
   }
 
-  const cancelEdit = (): void => {
+  const cancelEdit = useCallback((): void => {
     setEditingItem(null)
     setEditText('')
     setEditPinned(false)
     setEditError(null)
     setEditCasConflict(false)
-  }
+  }, [])
+
+  // Never let an in-flight search/list/filter response strand an off-screen `editingItem`
+  // whose cancel button vanished while keeping search and filter controls locked (`P2-09`).
+  useEffect(() => {
+    if (!editingItem || editBusy) return
+    if (journalView) {
+      cancelEdit()
+      return
+    }
+    const visibleItems: readonly { readonly itemId: string; readonly scope?: string }[] =
+      activeSearchQuery.length > 0 ? (searchResult?.hits ?? []) : items
+    const stillVisible = visibleItems.some(
+      item => item.itemId === editingItem.itemId && item.scope === editingItem.scope,
+    )
+    if (!stillVisible) {
+      cancelEdit()
+    }
+  }, [editingItem, editBusy, journalView, activeSearchQuery, searchResult, items, cancelEdit])
 
   const handleSaveEdit = async (): Promise<void> => {
     if (!editingItem || !memoryEnabled || editBusy) return

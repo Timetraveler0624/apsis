@@ -179,6 +179,7 @@ export async function streamMedia(
 interface MediaHost {
   sessions: { get(id: string): { id: string; snapshotEvents(): readonly unknown[] } | undefined }
   sessionPersistence: {
+    readonly identity?: symbol
     open(id: string, mode: 'read', options?: { readonly signal?: AbortSignal }): Promise<{
       id: string
       read(offset?: number, length?: number, options?: { readonly signal?: AbortSignal }): Promise<{ events: readonly unknown[] }>
@@ -190,6 +191,20 @@ interface MediaHost {
 }
 
 export type MediaServices = <K extends keyof MediaHost>(key: K) => MediaHost[K] | undefined
+
+function samePersistenceService(
+  a: MediaHost['sessionPersistence'] | undefined,
+  b: MediaHost['sessionPersistence'] | undefined,
+): boolean {
+  if (!a || !b) return false
+  // Cordis returns a fresh Service proxy on each `ctx.get('sessionPersistence')` read,
+  // whereas DSH's `SessionPersistence.identity` symbol is stable through proxies and
+  // distinct across service replacement.
+  if (a.identity !== undefined || b.identity !== undefined) {
+    return a.identity === b.identity
+  }
+  return a === b
+}
 
 function isGroupSessionEvents(events: readonly unknown[]): boolean {
   return events.some(e => {
@@ -210,7 +225,7 @@ async function resolveSingle(
   const current = () => {
     const now = get('sessions')?.get(id)
     if (live) return now === live
-    if (now === undefined) return get('sessionPersistence') === persistence
+    if (now === undefined) return samePersistenceService(get('sessionPersistence'), persistence)
     return now.id === id && Boolean(owns(now.snapshotEvents()))
   }
   let events: readonly unknown[]
@@ -239,7 +254,7 @@ async function resolveSingle(
     if (activated !== undefined) {
       if (activated.id !== id) return
       events = activated.snapshotEvents()
-    } else if (get('sessionPersistence') !== persistence) {
+    } else if (!samePersistenceService(get('sessionPersistence'), persistence)) {
       return
     }
   }

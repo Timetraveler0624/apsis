@@ -474,59 +474,6 @@ export function MemoryBrowserTab({
     setEditCasConflict(false)
   }, [])
 
-  // Never let an in-flight search/list/filter response strand an off-screen `editingItem` or
-  // `journalAction` whose cancel button vanished while keeping search and filter controls locked (`P2-09`).
-  // Preserve unsaved drafts across transient search/list errors and search timeouts so Retry restores the editor.
-  useEffect(() => {
-    if (editingItem && !editBusy) {
-      if (journalView) {
-        cancelEdit()
-      } else {
-        const inSearch = activeSearchQuery.length > 0
-        const transientFailure = inSearch
-          ? searchLoading || searchError !== null || searchResult === null || searchResult.timedOut
-          : listLoading || listError !== null
-        if (!transientFailure) {
-          const visibleItems: readonly { readonly itemId: string; readonly scope?: string }[] =
-            inSearch ? searchResult!.hits : items
-          const stillVisible = visibleItems.some(
-            item => item.itemId === editingItem.itemId && item.scope === editingItem.scope,
-          )
-          if (!stillVisible) {
-            cancelEdit()
-          }
-        }
-      }
-    }
-    if (journalAction) {
-      const inSearch = activeSearchQuery.length > 0
-      const transientFailure = inSearch
-        ? searchLoading || searchError !== null || searchResult === null || searchResult.timedOut
-        : listLoading || listError !== null
-      if (!transientFailure) {
-        const visibleIds = inSearch
-          ? (searchResult!.hits.filter(h => h.category === 'journal').map(h => h.itemId))
-          : (journalView ? items.filter(r => r.category === 'journal').map(r => r.itemId) : [])
-        if (!visibleIds.includes(journalAction.entry.entryId)) {
-          setJournalAction(null)
-        }
-      }
-    }
-  }, [
-    editingItem,
-    editBusy,
-    journalAction,
-    journalView,
-    activeSearchQuery,
-    searchLoading,
-    searchError,
-    searchResult,
-    listLoading,
-    listError,
-    items,
-    cancelEdit,
-  ])
-
   const handleSaveEdit = async (): Promise<void> => {
     if (!editingItem || !memoryEnabled || editBusy) return
     const trimmed = editText.trim()
@@ -716,8 +663,38 @@ export function MemoryBrowserTab({
   }
 
   const isSearchMode = activeSearchQuery.length > 0
-  const displayedItems: readonly (BrowserRow | ApsisMemorySearchHitLike)[] =
+  const baseDisplayedItems: readonly (BrowserRow | ApsisMemorySearchHitLike)[] =
     isSearchMode ? (searchResult?.hits ?? []) : items
+  // Keep any active inline editor (`editingItem` or `journalAction`) pinned in the rendered list
+  // even if an in-flight filter change, re-ranking, search timeout, or transient error drops it
+  // from `baseDisplayedItems`, guaranteeing zero silent draft loss and an always-reachable Cancel (`P2-09`).
+  const displayedItems: readonly (BrowserRow | ApsisMemorySearchHitLike)[] = (() => {
+    const pinned: (BrowserRow | ApsisMemorySearchHitLike)[] = []
+    if (
+      editingItem &&
+      !baseDisplayedItems.some(
+        row =>
+          row.category !== 'journal' &&
+          row.itemId === editingItem.itemId &&
+          (row.scope ?? 'agent') === editingItem.scope,
+      )
+    ) {
+      pinned.push(editingItem)
+    }
+    if (
+      journalAction &&
+      !baseDisplayedItems.some(
+        row => row.category === 'journal' && row.itemId === journalAction.entry.entryId,
+      )
+    ) {
+      pinned.push({
+        itemId: journalAction.entry.entryId,
+        category: 'journal',
+        journalEntry: journalAction.entry,
+      })
+    }
+    return pinned.length > 0 ? [...pinned, ...baseDisplayedItems] : baseDisplayedItems
+  })()
   const isLoading = isSearchMode ? searchLoading : listLoading
   const activeError = isSearchMode ? searchError : listError
 

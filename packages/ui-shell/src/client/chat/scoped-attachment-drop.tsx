@@ -590,7 +590,10 @@ function installGlobalDropTracker(): (() => void) | null {
     )
     const { instance, insideCard, blockDshFallback } = resolvePasteInstance(event.target, doc)
     if (!instance) {
-      if (blockDshFallback && isMediaOrOversize) {
+      // Whenever paste targets a blocked surface (foreground modal/menu, Lounge titlebar,
+      // disabled/unmounted focused Atlas window), block DSH's document fallback for ALL files
+      // (including PNG screenshots and plain files) so nothing leaks into a background single chat.
+      if (blockDshFallback) {
         event.preventDefault()
         if (typeof event.stopImmediatePropagation === 'function') {
           event.stopImmediatePropagation()

@@ -3282,6 +3282,19 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       })
       expect(loungeTitleEv.defaultPrevented).toBe(true)
       expect(receivedStaleB).toHaveLength(0)
+
+      // P2-06 non-media guard: PNG screenshots & plain files pasted on Lounge titlebar (or modal)
+      // MUST ALSO block DSH's document fallback so they never leak into a stale background single chat!
+      let loungePngEv!: FakeEvent
+      await act(async () => {
+        loungePngEv = dispatchPaste(
+          loungeTitlebar,
+          [new File([new Uint8Array([137, 80, 78, 71])], 'screenshot.png', { type: 'image/png' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(loungePngEv.defaultPrevented).toBe(true)
+      expect(receivedStaleB).toHaveLength(0)
     } finally {
       disposeScoped()
     }

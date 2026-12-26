@@ -985,19 +985,17 @@ describe('shared media attachments', () => {
     } finally { vi.unstubAllGlobals() }
   })
 
-  it('shows localized, non-blocking notices for a mixed room and a single unsupported model', async () => {
-    vi.stubGlobal('fetch', async () => Response.json({ audio: false, video: false, supportsLargeFileApi: false }))
-    try {
-      await withMountedDom(async ({ root, container }) => {
-        const props = { files: [{ name: 'a.mp4', sizeBytes: 10 }], t: tZh }
-        await act(async () => { root.render(createElement(MediaHint, { ...props, sessionId: 's' })) })
-        expect(container.textContent).toBe(tZh('media.single'))
-        await act(async () => { root.render(createElement(MediaHint, { ...props, members: [{}] })) })
-        expect(container.textContent).toBe(tZh('media.mixed'))
-        act(() => root.render(null))
-        expect(container.textContent).toBe('')
-      })
-    } finally { vi.unstubAllGlobals() }
+  it('renders localized intake validation errors only when present', async () => {
+    await withMountedDom(async ({ root, container }) => {
+      await act(async () => { root.render(createElement(MediaHint, { t: tZh })) })
+      expect(container.textContent).toBe('')
+      await act(async () => { root.render(createElement(MediaHint, { t: tZh, error: 'media.tooLarge' })) })
+      expect(container.textContent).toBe(tZh('media.tooLarge'))
+      await act(async () => { root.render(createElement(MediaHint, { t: tZh, error: 'media.unsupported' })) })
+      expect(container.textContent).toBe(tZh('media.unsupported'))
+      act(() => root.render(null))
+      expect(container.textContent).toBe('')
+    })
   })
 })
 

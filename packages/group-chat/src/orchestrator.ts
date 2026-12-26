@@ -133,7 +133,6 @@ export interface CommittedSpeakerMessageMeta {
 
 /** Dependencies injected into `GroupOrchestrator` for clean runtime & testability. */
 export interface GroupOrchestratorDeps {
-  readonly mediaCapabilities?: (provider: string, model: string) => import('@apsis-ai/core-infra/media').MediaCapabilities | undefined
   readonly getLlm: () => LlmRuntime
   readonly getRosterMembers: (memberAgentIds: readonly string[]) => readonly GroupMemberInfo[]
   readonly readPersonaPrompt: (agentId: string) => string
@@ -2351,7 +2350,6 @@ export class GroupOrchestrator {
           displayName: speaker.displayName,
           provider: route.provider,
           model: route.model,
-          media: this.deps.mediaCapabilities?.(route.provider, route.model),
           ...(modelInfo?.inputModalities !== undefined
             ? { inputModalities: modelInfo.inputModalities }
             : {}),

@@ -12,7 +12,6 @@ import {
 } from 'react'
 import { MEDIA_LIMIT, mediaCandidate, mediaMime } from '@apsis-ai/core-infra/media'
 import type { ShellTranslate } from '../i18n.js'
-import type { PrismModelDirectoriesServiceLike } from '../prism/register-prism-slots.js'
 import { checkMedia, MediaHint, type MediaError } from './MediaHint.js'
 
 export const CONVERSATION_INPUT_ATTACHMENTS_SLOT = 'conversation.input.attachments'
@@ -462,7 +461,7 @@ interface NativeEntryStore {
   subscribe(listener: () => void): () => void
 }
 
-function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, ctx: ScopedAttachmentsContextLike, resolveT?: () => ShellTranslate) {
+function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, resolveT?: () => ShellTranslate) {
   function ApsisScopedComposerAttachments(props: ComposerAttachmentsSlotPropsLike): ReactNode {
     const nativeEntry = useSyncExternalStore(
       nativeStore.subscribe,
@@ -565,14 +564,6 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, ctx: Sc
         ? (nativeEntry.component as ComponentType<Record<string, unknown>>)
         : null
 
-    const files = (props.attachments ?? []).flatMap(({ file }) =>
-      file && mediaMime(file.name) ? [{ name: file.name, sizeBytes: file.size }] : [])
-    let directory
-    if (files.length && props.sessionId) {
-      try {
-        directory = (ctx.get?.('modelDirectories') as PrismModelDirectoriesServiceLike | undefined)?.directoryFor(props.sessionId)
-      } catch { /* Host may already be detaching the session. */ }
-    }
     return createElement(
       Fragment,
       null,
@@ -590,8 +581,8 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, ctx: Sc
             onAddFiles: guardedOnAddFiles,
           })
         : null,
-      resolveT && (files.length || error) ? createElement(MediaHint, {
-        files, sessionId: props.sessionId, directory, t: resolveT(), error,
+      resolveT && error ? createElement(MediaHint, {
+        t: resolveT(), error,
       }) : null,
     )
   }
@@ -656,7 +647,7 @@ export function registerScopedAttachmentsSlot(ctx: ScopedAttachmentsContextLike,
       },
     }
 
-    const ScopedAttachmentsWrapper = createScopedAttachmentsComponent(nativeStore, ctx, resolveT)
+    const ScopedAttachmentsWrapper = createScopedAttachmentsComponent(nativeStore, resolveT)
 
     const sync = (): void => {
       if (disposed || mutatingWrapper) return

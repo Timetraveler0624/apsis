@@ -1,21 +1,8 @@
 /** Shared, browser-safe policy. A suffix selects a decoder, never grants read access. */
 export const MEDIA_LIMIT = 100 * 1024 * 1024
-export const MEDIA_INLINE_LIMIT = 18 * 1024 * 1024
 export const MEDIA_HEADER_BYTES = 12
 export const MEDIA_PATH = '/api/apsis/media'
-export const MEDIA_CAPABILITIES_PATH = '/api/apsis/media-capabilities'
 export const GROUP_MEDIA_UPLOAD_PATH = '/api/apsis/groups/media-upload'
-
-export interface MediaCapabilities {
-  audio: boolean
-  video: boolean
-  supportsLargeFileApi: boolean
-  audioFormats?: readonly string[]
-}
-
-export const NO_MEDIA: MediaCapabilities = Object.freeze({
-  audio: false, video: false, supportsLargeFileApi: false,
-})
 
 const mimeByExtension = {
   mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg',
@@ -32,14 +19,6 @@ export function mediaFormat(name: string): MediaFormat | undefined {
 export function mediaMime(name: string): string | undefined {
   const format = mediaFormat(name)
   return format && mimeByExtension[format]
-}
-
-/** Route-level format support, shared by composer hints, room projection and wire encoding. */
-export function supportsMedia(route: MediaCapabilities, name: string): boolean {
-  const format = mediaFormat(name)
-  if (!format) return false
-  return mimeByExtension[format].startsWith('video/') ? route.video
-    : route.audio && (!route.audioFormats || route.audioFormats.includes(format))
 }
 
 export function mediaCandidate(name: string, type = ''): boolean {

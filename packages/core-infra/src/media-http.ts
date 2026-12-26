@@ -4,8 +4,8 @@ import { pipeline } from 'node:stream/promises'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import { enforceApsisAdmission, sendApsisJson, type ConnectionRequestAdmission } from './http-action.js'
 import {
-  MEDIA_CAPABILITIES_PATH, MEDIA_HEADER_BYTES, MEDIA_LIMIT, MEDIA_PATH, NO_MEDIA,
-  mediaCandidate, mediaFormat, sessionMedia, sniffMedia, validMediaRef, type MediaCapabilities, type MediaRef,
+  MEDIA_HEADER_BYTES, MEDIA_LIMIT, MEDIA_PATH,
+  mediaCandidate, mediaFormat, sessionMedia, sniffMedia, validMediaRef, type MediaRef,
 } from './media.js'
 
 type Admit = (req: IncomingMessage) => ConnectionRequestAdmission
@@ -176,7 +176,6 @@ export async function streamMedia(
   }
 }
 
-type Route = { provider: string; model: string }
 interface MediaHost {
   sessions: { get(id: string): { id: string; snapshotEvents(): readonly unknown[] } | undefined }
   sessionPersistence: {
@@ -185,9 +184,6 @@ interface MediaHost {
     }>
   }
   attachments: { fileHostPath(ref: MediaRef): string | undefined }
-  agents: { get(id: string): { model: { current(): Route | undefined } } | undefined }
-  agentDefaultModel: { currentSelection(): Route }
-  apsisLlmPi: { mediaCapabilities(provider: string, model: string): MediaCapabilities }
   fileUploads: { uploadStream: Save }
 }
 
@@ -226,25 +222,16 @@ async function resolveSingle(get: MediaServices, id: string, digest: string): Pr
 
 export function mountMediaRoutes(server: WebServer, admit: Admit, get: MediaServices) {
   const lifetime = new AbortController()
-  const unregister = [MEDIA_PATH, MEDIA_CAPABILITIES_PATH].map(path => server.register({
-    kind: 'exact', path,
+  const unregister = server.register({
+    kind: 'exact', path: MEDIA_PATH,
     handler: (req, res) => withMediaOwner(req, res, admit, lifetime.signal, async signal => {
       if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return }
       const query = new URL(req.url!, 'http://localhost').searchParams
-      const sid = query.get('sessionId') ?? ''
-      if (path === MEDIA_CAPABILITIES_PATH) {
-        const provider = query.get('provider')
-        const model = query.get('model')
-        const route = provider && model ? { provider, model }
-          : (sid ? get('agents')?.get(sid)?.model.current() : undefined) ?? get('agentDefaultModel')?.currentSelection()
-        sendApsisJson(res, 200, route && get('apsisLlmPi')?.mediaCapabilities(route.provider, route.model) || NO_MEDIA)
-        return
-      }
-      const media = await resolveSingle(get, sid, query.get('attachmentId') ?? '')
+      const media = await resolveSingle(get, query.get('sessionId') ?? '', query.get('attachmentId') ?? '')
       if (!media) { res.writeHead(404).end(); return }
       await streamMedia(req, res, media, signal)
     }),
-  }))
+  })
   return {
     // The Connection waterfall runs after DSH authentication, before the raw fetch dispatcher.
     upload(req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) {
@@ -261,7 +248,7 @@ export function mountMediaRoutes(server: WebServer, admit: Admit, get: MediaServ
     },
     dispose() {
       lifetime.abort()
-      for (const remove of unregister) remove()
+      unregister()
     },
   }
 }

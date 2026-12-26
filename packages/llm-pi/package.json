@@ -31,7 +31,6 @@
     "gen-provider-data:check": "tsx scripts/gen-provider-data.ts --check"
   },
   "dependencies": {
-    "@apsis-ai/core-infra": "workspace:*",
     "@deepseek-ai/cordis": "catalog:",
     "@deepseek-ai/cordis-plugin-loader": "catalog:",
     "@deepseek-ai/dsh-attachment": "catalog:",

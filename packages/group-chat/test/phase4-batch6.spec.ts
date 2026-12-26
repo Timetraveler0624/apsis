@@ -925,9 +925,6 @@ describe('Phase 4 Batch 6 · Attachments, Magic-Byte Validation & Fail-Closed Pr
           return () => routes.delete(path)
         },
       } as never)
-      ctx.provide('apsisLlmPi' as never, {
-        mediaCapabilities: (_provider: string, id: string) => ({ audio: id === 'vision', video: id === 'vision' }),
-      })
       class Adapter extends LlmAdapter {
         override async resolveModel(provider: string, id: string) {
           return { provider, id, name: id, inputModalities: ['text'] as const }
@@ -974,9 +971,11 @@ describe('Phase 4 Batch 6 · Attachments, Magic-Byte Validation & Fail-Closed Pr
       const sent = await send(a)
       expect(sent.status, await sent.text()).toBe(200)
       await waitUntil(() => captured.size === 2, 4000)
-      expect(captured.get('vision')!.messages.flatMap(m => m.content).filter(b => b.type === 'file')).toHaveLength(2)
-      expect(captured.get('text')!.messages.flatMap(m => m.content).some(b => b.type === 'file')).toBe(false)
-      expect(JSON.stringify(captured.get('text')!.messages)).toContain('audio/mpeg')
+      for (const agentId of ['vision', 'text']) {
+        expect(captured.get(agentId)!.messages.flatMap(m => m.content).some(b => b.type === 'file')).toBe(false)
+        expect(JSON.stringify(captured.get(agentId)!.messages)).toContain('audio/mpeg')
+        expect(JSON.stringify(captured.get(agentId)!.messages)).toContain('video/mp4')
+      }
       expect((await send(a)).status).toBe(400)
       const page = await ctx.apsisGroupChat.getGroupMessages(a)
       const attachments = page.messages.find(m => m.attachments)?.attachments!

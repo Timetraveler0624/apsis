@@ -52,8 +52,6 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.js'
 import { requestImageTarget, toPiContext } from './context.js'
-import { prepareMedia, routeMedia, withFileRetry, type MediaSource } from './media.js'
-import { NO_MEDIA } from '@apsis-ai/core-infra/media'
 import { resolveImageRequestBudget } from './image-policy.js'
 import {
   collectGeminiReplaySignatures,
@@ -161,7 +159,6 @@ export interface PiAiAdapterOptions {
   revocationSignalFor?: (provider: string) => AbortSignal | undefined
   prepareHeaders?: (request: PiAiRequestHeaderContext, headers: Headers) => Headers
   resolveAttachments?: () => AttachmentStore | undefined
-  media?: Pick<MediaSource, 'events' | 'handle'>
   resolveImageAccess?: (attachments: AttachmentStore, ref: ImageAttachmentRef) => ImageAttachmentAccess | undefined
   onReplayDegrade?: (detail: { provider: string; model: string; reason: string }) => void
   onThinkingOmitted?: (detail: { provider: string; model: string; count: number }) => void
@@ -352,14 +349,6 @@ export class PiAiAdapter extends LlmAdapter {
     return { id: provider, name: this.current().profiles.get(provider)?.displayName ?? provider }
   }
 
-  mediaCapabilities(provider: string, model: string) {
-    try {
-      return routeMedia(this.modelOf(this.current(), provider, model))
-    } catch {
-      return NO_MEDIA
-    }
-  }
-
   override providerRetryPolicy(provider: string): ResolvedRetryPolicy | undefined {
     return this.current().profiles.get(provider)?.retryPolicy
   }
@@ -468,7 +457,7 @@ export class PiAiAdapter extends LlmAdapter {
           message.role === 'developer'
           && message.content.some(block => block.type === 'tool-addition' || block.type === 'tool-removal'),
       )
-    const rawRequest = needsPlaceholder
+    const request = needsPlaceholder
       ? { ...options, tools: [ANTHROPIC_TOOL_UPDATE_PLACEHOLDER, ...tools] }
       : options
     const reasoning = resolveReasoningLevel(
@@ -495,18 +484,6 @@ export class PiAiAdapter extends LlmAdapter {
     using watchdog = idleWatchdog(upstream, streamIdleTimeoutMs, 'LLM_STREAM_IDLE_TIMEOUT')
 
     try {
-      const media = this.config.media && await prepareMedia(rawRequest, model, {
-        ...this.config.media,
-        store: () => this.config.resolveAttachments?.(),
-        signal: upstream,
-        key: async () => {
-          if (apiKey) return apiKey
-          const auth = (await snapshot.models.getAuth(model, { signal: upstream }))?.auth
-          if (auth?.baseUrl && auth.baseUrl !== model.baseUrl) return undefined
-          return auth?.apiKey
-        },
-      })
-      const request = media?.options ?? rawRequest
       const containsImage = options.messages.some(message => contentHasImage(message.content))
       if (containsImage && !model.input.includes('image')) {
         throw new LlmError(`pi-ai model "${model.id}" does not support image input`, 'UNSUPPORTED_CONTENT')
@@ -561,8 +538,7 @@ export class PiAiAdapter extends LlmAdapter {
       // The last response decides: pi-ai reports each one, and a call it
       // resends ends on the response to the request it sent last.
       let lastResponse: ProviderResponse | undefined
-      const replay = geminiReplayTurns && hasReplayableGeminiSignatures(geminiReplayTurns) ? geminiReplayTurns : undefined
-      const start = () => snapshot.models.streamSimple(model, context, {
+      const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, effectiveApiKey),
         onResponse: (response) => { lastResponse = response },
         ...(isExplicitKeylessRelay ? { fetch: createUnauthenticatedFetch(UNAUTHENTICATED_SENTINEL) } : {}),
@@ -578,16 +554,12 @@ export class PiAiAdapter extends LlmAdapter {
                 geminiTracker.observeChunk(chunk)
               },
             }),
-        ...(replay || media?.slots.length ? {
-          onPayload: (payload: unknown) => {
-            const withReplay = replay ? injectGeminiReplaySignatures(payload, replay) ?? payload : payload
-            return media?.slots.length ? media.inject(withReplay) : withReplay
-          },
-        } : {}),
+        ...(geminiReplayTurns === undefined || !hasReplayableGeminiSignatures(geminiReplayTurns)
+          ? {}
+          : {
+              onPayload: (payload: unknown) => injectGeminiReplaySignatures(payload, geminiReplayTurns),
+            }),
       })
-      const events = media?.slots.some(slot => slot.reload)
-        ? withFileRetry(start, media.slots, () => lastResponse?.status)
-        : start()
       const iterator = toStreamChunks(
         events,
         model.contextWindow,

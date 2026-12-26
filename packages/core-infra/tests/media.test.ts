@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { MEDIA_LIMIT, MEDIA_PATH, MEDIA_CAPABILITIES_PATH, sniffMedia } from '../src/media.js'
+import { MEDIA_LIMIT, MEDIA_PATH, sniffMedia } from '../src/media.js'
 import { mountMediaRoutes, validatedFileChunks } from '../src/media-http.js'
 import { resolveConnectionRequestAdmission } from '../src/http-action.js'
 
@@ -65,8 +65,6 @@ describe('streaming media intake', () => {
         await writeFile(path, data)
         return { receiptId: 'receipt', file: ref }
       } },
-      agents: { get: () => ({ model: { current: () => ({ provider: 'test', model: 'gemini' }) } }) },
-      apsisLlmPi: { mediaCapabilities: () => ({ audio: true, video: true, supportsLargeFileApi: false }) },
     }
     const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
     const register = (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
@@ -102,7 +100,6 @@ describe('streaming media intake', () => {
       expect((await get(url.replace('one', '..%2Fsecret'))).status).toBe(404)
       expect((await get(url + 'bad')).status).toBe(404)
       expect(hostPath).not.toHaveBeenCalled()
-      expect(await (await get(origin + MEDIA_CAPABILITIES_PATH + '?sessionId=one')).json()).toMatchObject({ audio: true, video: true })
       const response = await get(url, 'bytes=8-11')
       expect(response.status).toBe(206)
       expect(response.headers.get('content-range')).toBe('bytes 8-11/' + wav.length)

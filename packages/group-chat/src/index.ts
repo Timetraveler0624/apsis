@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mediaLabel, mediaMime, validMediaRef, type MediaCapabilities } from '@apsis-ai/core-infra/media'
+import { mediaLabel, mediaMime, validMediaRef } from '@apsis-ai/core-infra/media'
 import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { basename, dirname, resolve } from 'node:path'
@@ -4503,12 +4503,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     getAutoCompactionThresholdRatio: () =>
       getCoreInfra()?.getAutoCompactionThresholdRatio?.() ?? 0.3,
     resolveFileBlock: resolveFileBlockForGroup,
-    mediaCapabilities: (provider, model) => {
-      const pi = (ctx as unknown as {
-        get(key: 'apsisLlmPi'): { mediaCapabilities?(p: string, m: string): MediaCapabilities } | undefined
-      }).get('apsisLlmPi')
-      return pi?.mediaCapabilities?.(provider, model)
-    },
     resolveLiveAgent: lookupLiveAgent,
     emitAssistantStreamFrame: (agent: Agent, frame: AssistantStreamFrame) => {
       try {

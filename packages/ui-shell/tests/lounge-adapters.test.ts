@@ -23,8 +23,8 @@ import {
   type ApsisShellLocaleKey,
 } from '../src/client/i18n.js'
 import { formatLoungeError } from '../src/client/lounge/components/LoungeShared.js'
-import { checkMedia, hintKey } from '../src/client/chat/MediaHint.js'
-import { MEDIA_LIMIT, MEDIA_INLINE_LIMIT, GROUP_MEDIA_UPLOAD_PATH } from '@apsis-ai/core-infra/media'
+import { checkMedia } from '../src/client/chat/MediaHint.js'
+import { MEDIA_LIMIT, GROUP_MEDIA_UPLOAD_PATH } from '@apsis-ai/core-infra/media'
 import {
   createLiveLoungeAdapter,
   detectAllowedImageMagicMime,
@@ -130,8 +130,6 @@ describe('media preflight and raw upload', () => {
     expect(batch.accepted[0]?.mediaFile).toBe(file)
     expect(batch.accepted[0]?.dataBase64).toBeUndefined()
     expect(wholeFile).not.toHaveBeenCalled()
-    expect(hintKey([{ name: 'video.mov', sizeBytes: MEDIA_INLINE_LIMIT + 1 }],
-      [{ audio: true, video: true, supportsLargeFileApi: false }], false)).toBe('media.large')
     const store = createTestObservable({ revision: 1, groups: [makeGroupView()] })
     const sendMessage = vi.fn(async () => ({ accepted: true }))
     const client = { store, sendMessage, subscribeRoomStream: () => () => {} }

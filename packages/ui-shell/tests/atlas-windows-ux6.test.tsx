@@ -3309,6 +3309,105 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       })
       expect(loungePngEv.defaultPrevented).toBe(true)
       expect(receivedStaleB).toHaveLength(0)
+
+      // 11. P2-06 popup trigger & directory metadata parity:
+      // (a) When a `[data-menu-popup]` / `[role="menu"]` dropdown is open while focus stays on its
+      //     trigger button, pasting PNG/TXT MUST NOT route into the background single chat.
+      // (b) Document-level folder paste preserves `directories` Set from `webkitGetAsEntry().isDirectory`.
+      const receivedMainFiles: Array<{ name: string; isDir: boolean }> = []
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement('button', { type: 'button', 'data-menu-trigger': 'true' }, 'Terminal'),
+            createElement('div', { 'data-menu-popup': 'true', role: 'menu' }, 'Shell A'),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'main' },
+              createElement('div', { 'data-main-body': 'true' }),
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-main-input': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-main-dir',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[], directories?: ReadonlySet<File>) => {
+                    for (const f of files) {
+                      receivedMainFiles.push({ name: f.name, isDir: Boolean(directories?.has(f)) })
+                    }
+                  },
+                }),
+              ),
+            ),
+          ),
+        )
+      })
+      const triggerBtn = activeDom!.container.querySelector('[data-menu-trigger="true"]')!
+      let triggerPngEv!: FakeEvent
+      await act(async () => {
+        triggerPngEv = dispatchPaste(
+          triggerBtn,
+          [new File([new Uint8Array([137, 80, 78, 71])], 'blocked.png', { type: 'image/png' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(triggerPngEv.defaultPrevented).toBe(true)
+      expect(receivedMainFiles).toHaveLength(0)
+
+      // Now close the menu popup and paste a folder entry on main body -> `directories` MUST be preserved!
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'main' },
+              createElement('div', { 'data-main-body': 'true' }),
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-main-input': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-main-dir',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[], directories?: ReadonlySet<File>) => {
+                    for (const f of files) {
+                      receivedMainFiles.push({ name: f.name, isDir: Boolean(directories?.has(f)) })
+                    }
+                  },
+                }),
+              ),
+            ),
+          ),
+        )
+      })
+      const mainBody = activeDom!.container.querySelector('[data-main-body="true"]')!
+      const folderFile = new File([], 'project-folder', { type: '' })
+      const dirEv = Object.assign(createFakeEvent('paste', { bubbles: true, cancelable: true }), {
+        clipboardData: {
+          files: [folderFile],
+          items: [
+            {
+              kind: 'file',
+              getAsFile: () => folderFile,
+              webkitGetAsEntry: () => ({ isDirectory: true }),
+            },
+          ],
+          getData: () => '',
+        },
+        stopImmediatePropagation() {
+          this.stopPropagation()
+        },
+      })
+      await act(async () => {
+        mainBody.dispatchEvent(dirEv)
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(dirEv.defaultPrevented).toBe(true)
+      expect(receivedMainFiles).toEqual([{ name: 'project-folder', isDir: true }])
     } finally {
       disposeScoped()
     }

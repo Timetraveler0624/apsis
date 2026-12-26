@@ -245,33 +245,79 @@ function resolveEligibleMountedInstance(
   return null
 }
 
-const EDITABLE_TARGET_SELECTOR = 'input, textarea, [contenteditable=""], [contenteditable="true"]'
+const EDITABLE_TARGET_SELECTOR = 'input, textarea, select, [contenteditable]'
 const MODAL_OVERLAY_SELECTOR =
-  '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [aria-modal="true"], dialog[open]'
+  '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-menu-popup], [aria-modal="true"], dialog[open]'
+const DOCUMENT_FOREGROUND_OVERLAY_SELECTOR =
+  '[aria-modal="true"], dialog[open], [data-menu-popup], [role="menu"], [role="listbox"]'
 
-function extractClipboardFiles(data: DataTransfer): File[] {
-  const direct = Array.from(data.files ?? [])
-  if (direct.length > 0) return direct
-  return Array.from(data.items ?? [])
-    .filter(item => item.kind === 'file')
-    .map(item => item.getAsFile())
-    .filter((file): file is File => file !== null)
+function extractClipboardFiles(data: DataTransfer): {
+  readonly files: File[]
+  readonly directories: ReadonlySet<File>
+} {
+  // Mirror DSH `clipboardFiles()` verbatim: inspect `data.items` first so directory entries
+  // (`webkitGetAsEntry()?.isDirectory`) are preserved for both desktop and browser handlers.
+  const files: File[] = []
+  const directories = new Set<File>()
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== 'file') continue
+    const file = item.getAsFile()
+    if (file === null) continue
+    files.push(file)
+    const entry =
+      typeof (item as { webkitGetAsEntry?: () => { isDirectory?: boolean } | null })
+        .webkitGetAsEntry === 'function'
+        ? (item as { webkitGetAsEntry: () => { isDirectory?: boolean } | null }).webkitGetAsEntry()
+        : null
+    if (entry?.isDirectory === true) {
+      directories.add(file)
+    }
+  }
+  if (files.length === 0) {
+    for (const file of Array.from(data.files ?? [])) {
+      files.push(file)
+    }
+  }
+  return { files, directories }
 }
 
 function isEditableElement(target: EventTarget | null): Element | null {
   const el = toClosestElement(target)
   if (!el || typeof el.closest !== 'function') return null
-  return el.closest(EDITABLE_TARGET_SELECTOR)
+  const hit = el.closest(EDITABLE_TARGET_SELECTOR)
+  if (!hit) return null
+  if (hit.getAttribute?.('contenteditable') === 'false') return null
+  return hit
 }
 
-function isBlockedByForegroundModal(target: EventTarget | null, doc: Document): boolean {
-  const el = toClosestElement(target)
-  if (el && typeof el.closest === 'function' && el.closest(MODAL_OVERLAY_SELECTOR)) {
-    return true
+function getTopForegroundOverlay(doc: Document): Element | null {
+  if (typeof doc.querySelectorAll === 'function') {
+    const overlays = Array.from(doc.querySelectorAll(DOCUMENT_FOREGROUND_OVERLAY_SELECTOR))
+    return overlays.length > 0 ? overlays[overlays.length - 1]! : null
   }
   if (typeof doc.querySelector === 'function') {
-    const openModal = doc.querySelector('[aria-modal="true"], dialog[open]')
-    if (openModal) return true
+    return doc.querySelector(DOCUMENT_FOREGROUND_OVERLAY_SELECTOR)
+  }
+  return null
+}
+
+function isBlockedByForegroundModal(
+  target: EventTarget | null,
+  doc: Document,
+  candidateCard?: Element | null,
+): boolean {
+  const el = toClosestElement(target)
+  if (
+    el &&
+    typeof el.closest === 'function' &&
+    el.closest(MODAL_OVERLAY_SELECTOR) &&
+    (!candidateCard || !el.closest(MODAL_OVERLAY_SELECTOR)?.contains(candidateCard))
+  ) {
+    return true
+  }
+  const topOverlay = getTopForegroundOverlay(doc)
+  if (topOverlay && (!candidateCard || !topOverlay.contains(candidateCard))) {
+    return true
   }
   return false
 }
@@ -287,6 +333,9 @@ function resolvePasteInstance(
   const el = toClosestElement(target)
   const hitCard = el && typeof el.closest === 'function' ? el.closest('[data-composer-card]') : null
   if (hitCard) {
+    if (!isEditableElement(target) && isBlockedByForegroundModal(target, doc, hitCard)) {
+      return { instance: null, insideCard: false, blockDshFallback: true }
+    }
     for (const instance of mountedInstances) {
       if (instance.getComposerCard() === hitCard && !isNodeDropInactive(instance.getAnchor())) {
         return {
@@ -309,7 +358,8 @@ function resolvePasteInstance(
   if (hitScope?.getAttribute('data-apsis-drop-scope') === 'lounge') {
     return { instance: null, insideCard: false, blockDshFallback: true }
   }
-  // Never route non-editable paste events through an open foreground modal/menu to a background composer.
+  // Never route non-editable paste events through an open foreground modal/menu/popup (even when focus
+  // stays on the trigger button outside the popup) to a background composer.
   if (isBlockedByForegroundModal(target, doc)) {
     return { instance: null, insideCard: false, blockDshFallback: true }
   }
@@ -583,14 +633,14 @@ function installGlobalDropTracker(): (() => void) | null {
     const clipEv = event as ClipboardEvent
     const data = clipEv.clipboardData
     if (!data) return
-    const files = extractClipboardFiles(data)
+    const { files, directories } = extractClipboardFiles(data)
     if (files.length === 0) return
     const isMediaOrOversize = files.some(
-      file => mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT,
+      file => !directories.has(file) && (mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT),
     )
     const { instance, insideCard, blockDshFallback } = resolvePasteInstance(event.target, doc)
     if (!instance) {
-      // Whenever paste targets a blocked surface (foreground modal/menu, Lounge titlebar,
+      // Whenever paste targets a blocked surface (foreground modal/menu/popup, Lounge titlebar,
       // disabled/unmounted focused Atlas window), block DSH's document fallback for ALL files
       // (including PNG screenshots and plain files) so nothing leaks into a background single chat.
       if (blockDshFallback) {
@@ -605,8 +655,8 @@ function installGlobalDropTracker(): (() => void) | null {
     }
     // Inside a composer card, let DSH's own editor paste handler process ordinary non-media files
     // (preserving native Lexical mixed text+image handling); for non-editable document-level pastes
-    // outside a card, route ALL files (PNG/TXT/media) directly to the resolved target window so DSH's
-    // document fallback never misdelivers them to a stale previously-focused sibling window (`P2-06`).
+    // outside a card, route ALL files (PNG/TXT/folders/media) directly to the resolved target window
+    // so DSH's document fallback never misdelivers them to a stale previously-focused sibling window (`P2-06`).
     if (!isMediaOrOversize && insideCard) {
       instance.clearError()
       return
@@ -619,7 +669,7 @@ function installGlobalDropTracker(): (() => void) | null {
     } else {
       event.stopPropagation()
     }
-    instance.intakeFiles(files)
+    instance.intakeFiles(files, directories.size > 0 ? directories : undefined)
     if (insideCard && (plainText || htmlText)) {
       replayPlainTextPaste(event.target, plainText, htmlText)
     }

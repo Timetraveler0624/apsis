@@ -2966,8 +2966,14 @@ export function filterPurgedItemsFromRecallMessages<
     readonly source?: unknown
     readonly content: readonly ContentBlock[]
   },
->(messages: readonly M[], purgedItemIds: ReadonlySet<string>): M[] {
-  if (purgedItemIds.size === 0) return [...messages]
+>(
+  messages: readonly M[],
+  purgedItemIds: ReadonlySet<string>,
+  isItemPurged?: (itemId: string, recallAgentId?: string) => boolean,
+): M[] {
+  if (purgedItemIds.size === 0 && !isItemPurged) return [...messages]
+  const checkPurged = (id: string, agentId?: string): boolean =>
+    purgedItemIds.has(id) || Boolean(isItemPurged?.(id, agentId))
 
   const out: M[] = []
   for (const msg of messages) {
@@ -2981,12 +2987,12 @@ export function filterPurgedItemsFromRecallMessages<
       continue
     }
 
-    if (!src.itemIds.some(id => purgedItemIds.has(id))) {
+    if (!src.itemIds.some(id => checkPurged(id, src.agentId))) {
       out.push(msg)
       continue
     }
 
-    const keptIds = src.itemIds.filter(id => !purgedItemIds.has(id))
+    const keptIds = src.itemIds.filter(id => !checkPurged(id, src.agentId))
     if (keptIds.length === 0) {
       // Every recalled item in this historical injection was deleted or forgotten -> omit completely!
       continue
@@ -3000,11 +3006,11 @@ export function filterPurgedItemsFromRecallMessages<
     const filteredLines = rawText.split('\n').filter(line => {
       const m = /^-\s+\[([mj]_[a-zA-Z0-9_-]+)\b/u.exec(line.trim())
       if (!m?.[1]) return true
-      return !purgedItemIds.has(m[1])
+      return !checkPurged(m[1], src.agentId)
     })
 
     const keptBadges = Array.isArray(src.items)
-      ? src.items.filter(b => !purgedItemIds.has(b.itemId))
+      ? src.items.filter(b => !checkPurged(b.itemId, src.agentId))
       : []
     const prevRef = src.references?.[0]
     const preservedOmitted = Math.max(0, prevRef?.omittedMessages ?? 0)
@@ -3046,8 +3052,11 @@ export function redactPurgedRecallNodesOnSession(
   session: Session,
   purgedItemIds: ReadonlySet<string>,
   position?: { readonly turn?: number; readonly step?: number },
+  isItemPurged?: (itemId: string, recallAgentId?: string) => boolean,
 ): number {
-  if (purgedItemIds.size === 0) return 0
+  if (purgedItemIds.size === 0 && !isItemPurged) return 0
+  const checkPurged = (id: string, agentId?: string): boolean =>
+    purgedItemIds.has(id) || Boolean(isItemPurged?.(id, agentId))
   const surface = (session as unknown as { surface?: { nodes?: readonly number[] } }).surface
   const snapshotFn = (session as unknown as { snapshotEvents?: () => readonly SessionEvent[] })
     .snapshotEvents
@@ -3085,9 +3094,9 @@ export function redactPurgedRecallNodesOnSession(
     const msg = ev.data as Message
     const src = msg.source as Partial<ApsisMemoryRecallMessageSource> | undefined
     if (src?.kind !== 'apsis:memory-recall' || !Array.isArray(src.itemIds)) continue
-    if (!src.itemIds.some(id => purgedItemIds.has(id))) continue
+    if (!src.itemIds.some(id => checkPurged(id, src.agentId))) continue
 
-    const filtered = filterPurgedItemsFromRecallMessages([msg], purgedItemIds)
+    const filtered = filterPurgedItemsFromRecallMessages([msg], purgedItemIds, isItemPurged)
     const seqBranded = SessionSeq(nodeSeq)
     try {
       if (filtered.length === 0) {

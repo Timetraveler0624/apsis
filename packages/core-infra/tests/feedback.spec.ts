@@ -73,6 +73,23 @@ describe('Feedback redaction', () => {
     expect(redactFeedback('https://id:secret@part@site.invalid/')).toBe('https://[REDACTED]@site.invalid/')
   })
 
+  it('masks quoted multi-word credentials with spaces/punctuation and preserves user contact matching OS login', () => {
+    const payload = '{"password": "my secret phrase & part; 2", "token": "abc\\"def ghi", "api_key": \'single & quoted\'}'
+    const clean = redactFeedback(payload)
+    expect(clean).not.toMatch(/secret|phrase|part|abc|def|ghi|single|quoted/)
+    expect(clean).toBe('{"password": "[REDACTED]", "token": "[REDACTED]", "api_key": \'[REDACTED]\'}')
+    expect(redactFeedback(clean)).toBe(clean)
+
+    const identity = { home: '/vol/fixture-login', username: 'fixture-login' }
+    const report = cleanReport({
+      ...sample,
+      description: 'User fixture-login hit password="my secret phrase"',
+      contact: 'fixture-login@example.invalid /vol/fixture-login/file token="my secret"',
+    }, identity)
+    expect(report.description).toBe('User <USER> hit password="[REDACTED]"')
+    expect(report.contact).toBe('fixture-login@example.invalid <HOME>/file token="[REDACTED]"')
+  })
+
   it('allowlists diagnostics, cleans branding and strips unchecked data', () => {
     const source = { ...sample, messages: ['private'], diagnostics: { ...sample.diagnostics!, env: 'private' } }
     expect(cleanReport(source)).toEqual({

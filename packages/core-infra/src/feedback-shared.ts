@@ -112,13 +112,18 @@ function literal(value: string): string {
 }
 
 /** Mask before clipping so a partial key cannot survive a length limit. */
-export function redactFeedback(text: string, context?: RedactionContext): string {
+export function redactFeedback(
+  text: string,
+  context?: RedactionContext,
+  opts?: { readonly skipBareUsername?: boolean },
+): string {
   const local = context && 'seed' in context ? matchedIdentity(text, context) : context
   let clean = text
     .replace(/(\b[a-z][\w+.-]*:\/\/)[^\s/?#]+@/gi, '$1[REDACTED]@')
     .replace(/(\bBearer\s+)[^\s,;"'<>]+/gi, '$1[REDACTED]')
     .replace(/([?&]key=)[^&#\s"'<>;,]+/gi, '$1[REDACTED]')
-    .replace(/((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*["']?)[^&#\s"'<>;,]+/gi, '$1[REDACTED]')
+    .replace(/((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2/gi, '$1$2[REDACTED]$2')
+    .replace(/((?:\b|_)(?:(?:api|access|secret|private|auth|signing)[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret)["']?\s*[:=]\s*)[^&#\s"'<>;,]+/gi, '$1[REDACTED]')
     .replace(/(?<![a-z0-9])(?:sk-(?:ant-|or-)?|gh[pousr]_|github_pat_|AIza|xox[baprs]-)[\w.+/=-]+/gi, '[REDACTED]')
   if (local?.home && local.home.length > 1) {
     const home = local.home.split(/[\\/]/).map(literal).join('[\\\\/]+')
@@ -126,7 +131,7 @@ export function redactFeedback(text: string, context?: RedactionContext): string
   }
   clean = clean.replace(/(?:[a-z]:[\\/]+users|\/(?:users|home))[\\/]+[^\\/\r\n"<>?*|:]+(?=[\\/])/gi, '<HOME>')
     .replace(/(?:[a-z]:[\\/]+users|\/(?:users|home))[\\/]+[^\s\\/"<>?*|:]+/gi, '<HOME>')
-  if (local?.username && shouldRedactBareUsername(local.username)) {
+  if (!opts?.skipBareUsername && local?.username && shouldRedactBareUsername(local.username)) {
     const name = literal(local.username)
     clean = clean.replace(new RegExp('(?<![\\p{L}\\p{N}_<])' + name + '(?![\\p{L}\\p{N}_>])', 'giu'), '<USER>')
   }
@@ -147,7 +152,10 @@ export function cleanDraft(draft: FeedbackDraft, local?: RedactionContext): Feed
 
 /** Rebuild the wire object by allowlist even for typed callers. Never spread a live store. */
 export function cleanReport(input: FeedbackReport, local?: RedactionContext): FeedbackReport {
-  const contact = clipFeedback(redactFeedback(input.contact?.trim() ?? '', local), FEEDBACK_LIMITS.contact)
+  const contact = clipFeedback(
+    redactFeedback(input.contact?.trim() ?? '', local, { skipBareUsername: true }),
+    FEEDBACK_LIMITS.contact,
+  )
   const result: FeedbackReport = {
     ...cleanDraft(input, local),
     ...(contact ? { contact } : {}),

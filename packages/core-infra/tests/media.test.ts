@@ -131,4 +131,67 @@ describe('streaming media intake', () => {
       await rm(dir, { force: true, recursive: true })
     }
   })
+
+  it('rejects cold media when a same-ID live session replaces it and forwards AbortSignal with single handle close', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'media-race-'))
+    const path = join(dir, 'sample.wav')
+    await writeFile(path, wav)
+    const id = 'sha256:' + createHash('sha256').update(wav).digest('hex')
+    const ref = { attachmentId: id, bytes: wav.length, name: 'sample.wav' }
+    const coldEvents = [{ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'file', attachment: ref }] } }]
+    let liveReplacement: { id: string; snapshotEvents: () => unknown[] } | undefined
+    const seenSignals: (AbortSignal | undefined)[] = []
+    const close = vi.fn(async () => {})
+    const services = {
+      sessions: { get: (sid: string) => (sid === 'swap' ? liveReplacement : undefined) },
+      sessionPersistence: {
+        open: async (sid: string, _mode: string, signal?: AbortSignal) => {
+          seenSignals.push(signal)
+          if (sid !== 'swap') return undefined
+          return {
+            id: sid,
+            read: async (_from: number, _limit: unknown, opts?: { signal?: AbortSignal }) => {
+              seenSignals.push(opts?.signal)
+              // Simulate a same-ID live session without the attachment taking over mid-read.
+              liveReplacement = { id: 'swap', snapshotEvents: () => [] }
+              return { events: coldEvents }
+            },
+            close,
+          }
+        },
+      },
+      attachments: { fileHostPath: () => path },
+    }
+    const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const register = (r: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
+      routes.set(r.path, r.handler)
+      return () => routes.delete(r.path)
+    }
+    const conn = { admit: () => ({ peer: { principal: { kind: 'owner' }, signal: new AbortController().signal } }) }
+    const media = mountMediaRoutes({ register } as never, req => resolveConnectionRequestAdmission(conn, req),
+      (key => services[key as keyof typeof services]) as never)
+    const server = createServer((req, res) => {
+      const handler = routes.get(req.url!.split('?')[0]!)
+      if (handler) handler(req, res)
+      else res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port
+    const url = origin + MEDIA_PATH + '?sessionId=swap&attachmentId=' + encodeURIComponent(id)
+    try {
+      // Replaced mid-read -> MUST return 404 immediately and pass AbortSignal into open/read with exactly 1 close.
+      expect((await fetch(url)).status).toBe(404)
+      expect(seenSignals).toHaveLength(2)
+      expect(seenSignals[0]).toBeInstanceOf(AbortSignal)
+      expect(seenSignals[1]).toBeInstanceOf(AbortSignal)
+      expect(close).toHaveBeenCalledTimes(1)
+      // Subsequent Range request against the same ID MUST stay 404 (no stale cold cache reuse).
+      expect((await fetch(url, { headers: { range: 'bytes=0-3' } })).status).toBe(404)
+    } finally {
+      media.dispose()
+      server.closeAllConnections()
+      server.close()
+      await rm(dir, { force: true, recursive: true })
+    }
+  })
 })

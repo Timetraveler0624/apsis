@@ -388,7 +388,7 @@ export function MemoryBrowserTab({
 
   const handleSearchSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
-    if (journalActive) return
+    if (journalActive || editingItem !== null) return
     const trimmed = searchDraft.trim()
     if (!trimmed) {
       handleClearSearch()
@@ -399,6 +399,7 @@ export function MemoryBrowserTab({
   }
 
   const handleClearSearch = (): void => {
+    if (editingItem !== null) return
     searchReqRef.current += 1
     setSearchDraft('')
     setActiveSearchQuery('')
@@ -705,7 +706,7 @@ export function MemoryBrowserTab({
               <SettingsInput
                 type="search"
                 value={searchDraft}
-                disabled={journalActive}
+                disabled={journalActive || editingItem !== null}
                 placeholder={t('memoryPage.memories.searchPlaceholder')}
                 aria-label={t('memoryPage.memories.searchPlaceholder')}
                 data-testid="memory-search-input"
@@ -716,7 +717,7 @@ export function MemoryBrowserTab({
               type="submit"
               size="sm"
               variant="default"
-              disabled={journalActive || searchLoading || !searchDraft.trim()}
+              disabled={journalActive || editingItem !== null || searchLoading || !searchDraft.trim()}
               data-testid="memory-search-submit"
             >
               {t('memoryPage.memories.searchAction')}
@@ -726,7 +727,7 @@ export function MemoryBrowserTab({
                 size="sm"
                 variant="ghost"
                 onClick={handleClearSearch}
-                disabled={journalActive}
+                disabled={journalActive || editingItem !== null}
                 data-testid="memory-search-clear"
               >
                 {t('memoryPage.memories.clearSearch')}

@@ -973,8 +973,13 @@ describe('Phase 4 Batch 6 · Attachments, Magic-Byte Validation & Fail-Closed Pr
       await waitUntil(() => captured.size === 2, 4000)
       for (const agentId of ['vision', 'text']) {
         expect(captured.get(agentId)!.messages.flatMap(m => m.content).some(b => b.type === 'file')).toBe(false)
-        expect(JSON.stringify(captured.get(agentId)!.messages)).toContain('audio/mpeg')
-        expect(JSON.stringify(captured.get(agentId)!.messages)).toContain('video/mp4')
+        const serialized = JSON.stringify(captured.get(agentId)!.messages)
+        expect(serialized).toContain('[File \\"test.mp3\\"')
+        expect(serialized).toContain('(audio/mpeg)')
+        expect(serialized).toContain('[File \\"movie.mp4\\"')
+        expect(serialized).toContain('(video/mp4)')
+        expect(serialized).not.toContain('ID3music')
+        expect(serialized).not.toContain('ftypisom-video')
       }
       expect((await send(a)).status).toBe(400)
       const page = await ctx.apsisGroupChat.getGroupMessages(a)
@@ -3920,6 +3925,86 @@ describe('Phase 4 Batch 6 · Codex Review Hardening Regressions (P1-01..08, P1-1
       expect(healthyDraining.getWrites()).toBeGreaterThan(MAX_SSE_BACKPRESSURE_WRITES)
     } finally {
       bridge.dispose()
+    }
+  })
+
+  it('hydrates journal recall badges to date labels in Lounge without scanning listMemoryItems', async () => {
+    const root = makeTempDir('apsis-b6-journal-badge-')
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(Projections)
+    await ctx.plugin(SystemPrompt, {})
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolRegistry)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(AgentLoop, {})
+
+    class SimpleAdapter extends LlmAdapter {
+      override async resolveModel(provider: string, id: string) {
+        return { provider, id, name: id, inputModalities: ['text'] as const }
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'noted' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'noted' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new SimpleAdapter()))
+
+    const listMemoryItems = vi.fn(() => ({ items: [], total: 0, hasMore: false }))
+    ctx.provide('apsisMemory' as never, {
+      isDisposed: false,
+      isMemoryEnabled: () => true,
+      isSharePublicFactsEnabled: () => false,
+      getSessionMode: () => 'readonly',
+      setSessionMode: () => {},
+      buildFrozenMemoryForAgent: () => '',
+      searchMemory: async () => ({
+        hits: [
+          {
+            itemId: 'j_20261205_0123456789abcdef0123',
+            textPreview: '私密独处日记内容绝不泄露',
+            sourceKind: 'journal',
+          },
+        ],
+      }),
+      listMemoryItems,
+    })
+
+    ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, {
+      defaultRoutingMode: 'mention_only',
+      defaultMaxRelayHops: 2,
+      enablePerTurnMemoryRecall: true,
+    })
+    await sleep(80)
+    try {
+      for (const agentId of ['lyra', 'celia']) {
+        ctx.apsisAgentProfile.createProfile({
+          agentId,
+          displayName: agentId,
+          bio: '',
+          primaryModel: { provider: 'mock', model: 'm' },
+          initialPersonaContent: agentId,
+        })
+      }
+      const room = await ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['lyra', 'celia'],
+        routingMode: 'mention_only',
+      })
+      await ctx.apsisGroupChat.sendGroupMessage(room.sessionId, '@lyra hi')
+      const page = await ctx.apsisGroupChat.getGroupMessages(room.sessionId, { limit: 5 })
+      const reply = page.messages.find(m => m.speaker?.agentId === 'lyra')
+      expect(reply?.speaker?.recallSummary).toEqual([
+        { itemId: 'j_20261205_0123456789abcdef0123', sourceKind: 'journal', summary: '日记 · 2026-12-05' },
+      ])
+      expect(listMemoryItems).not.toHaveBeenCalled()
+    } finally {
+      await ctx.fiber.dispose()
     }
   })
 })

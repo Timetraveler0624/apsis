@@ -51,7 +51,7 @@ import {
   upsertHandoffEntry,
   type HandoffDocument,
 } from './handoff.js'
-import { findJournalEntry, iterateJournal, mutateJournal } from './journal.js'
+import { findJournalEntry, isJournalDate, iterateJournal, journalDateFromId, mutateJournal } from './journal.js'
 import { MemoryIndexWorkerClient, type SearchFtsOptions, type SearchFtsOutcome } from './index-worker/client.js'
 import {
   assertNoSymlinksInMemorySubtree,
@@ -5418,16 +5418,28 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   })
 
+  // Authoritative journal liveness check so deleted or edited journal entries are also stripped
+  // from cold-restarted sessions whose historical `apsis:memory-recall` messages predate restart.
+  const isRecallItemPurged = (itemId: string, recallAgentId?: string): boolean => {
+    if (purgedItemIds.has(itemId)) return true
+    if (!journalDateFromId(itemId)) return false
+    try {
+      const targetAgent = recallAgentId ? assertSafeAgentSlug(recallAgentId) : getDefaultAgentId()
+      return !findJournalEntry(topology.memoryRootDir, topology.forAgent(targetAgent), itemId)
+    } catch {
+      return true
+    }
+  }
+
   const redactPurgedRecallsAcrossLiveSessions = (
     position?: { readonly turn?: number; readonly step?: number },
   ): void => {
-    if (purgedItemIds.size === 0) return
     const sessionsSvc = (
       ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }
     ).get('sessions')
     if (sessionsSvc) {
       for (const s of sessionsSvc.list()) {
-        redactPurgedRecallNodesOnSession(s, purgedItemIds, position)
+        redactPurgedRecallNodesOnSession(s, purgedItemIds, position, isRecallItemPurged)
       }
     }
     const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get(
@@ -5436,7 +5448,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (agentsSvc) {
       for (const a of agentsSvc.list()) {
         if (a?.session) {
-          redactPurgedRecallNodesOnSession(a.session, purgedItemIds, position)
+          redactPurgedRecallNodesOnSession(a.session, purgedItemIds, position, isRecallItemPurged)
         }
       }
     }
@@ -5452,13 +5464,17 @@ export function apply(ctx: Context, config: Config = {}): void {
         return decision
       }
 
-      // Redact any purged/forgotten historical recall nodes on the live Session surface BEFORE `AgentLoop.buildRequest` freezes `options` (`C-P1-02`)!
-      if (purgedItemIds.size > 0) {
-        redactPurgedRecallNodesOnSession(payload.agent.session, purgedItemIds, {
+      // Redact any purged/forgotten historical recall nodes (and deleted/edited journal recalls across
+      // restarts) on the live Session surface BEFORE `AgentLoop.buildRequest` freezes `options` (`C-P1-02`)!
+      redactPurgedRecallNodesOnSession(
+        payload.agent.session,
+        purgedItemIds,
+        {
           turn: payload.turn,
           step: payload.step,
-        })
-      }
+        },
+        isRecallItemPurged,
+      )
 
       const sid = String(payload.agent.session.id)
       // Once the first step enters, this session's memory mode is permanently locked and persisted (`P0-1`)!
@@ -5722,8 +5738,12 @@ export function apply(ctx: Context, config: Config = {}): void {
                 (msg.source as { kind?: string } | undefined)?.kind === 'apsis:memory-recall'
               ),
           )
-        } else if (purgedItemIds.size > 0) {
-          options.messages = filterPurgedItemsFromRecallMessages(options.messages, purgedItemIds)
+        } else {
+          options.messages = filterPurgedItemsFromRecallMessages(
+            options.messages,
+            purgedItemIds,
+            isRecallItemPurged,
+          )
         }
       }
     } catch (err) {
@@ -9535,8 +9555,23 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     if (journalAllowed && isMemoryEnabled() && !disposed) {
+      // Narrow disk reads to SQLite-indexed candidate dates (+ recent 2 days for unindexed fresh writes)
+      // when a hydrated worker is available; fall back to full date scan when index is absent/cold.
+      let candidateDates: string[] | undefined
+      if (sqliteRows !== null && hydratedAgentIds.has(agentId)) {
+        const dateSet = new Set<string>()
+        for (const row of sqliteRows) {
+          if (row.category !== 'journal') continue
+          const d = row.sinceDate ?? journalDateFromId(row.itemId)
+          if (d && isJournalDate(d)) dateSet.add(d)
+        }
+        const nowMs = Date.now()
+        dateSet.add(new Date(nowMs).toISOString().slice(0, 10))
+        dateSet.add(new Date(nowMs - 86_400_000).toISOString().slice(0, 10))
+        candidateDates = [...dateSet].sort().reverse()
+      }
       let journalOrder = 0
-      for (const { entry, mtimeMs } of iterateJournal(topology.memoryRootDir, paths)) {
+      for (const { entry, mtimeMs } of iterateJournal(topology.memoryRootDir, paths, candidateDates)) {
         const src = entry.src.split(',')
         if (!src.some(anchor => matchesSessionSrcAnchor(anchor, cleanSid))) continue
         ranked.push({
@@ -12704,23 +12739,28 @@ export function apply(ctx: Context, config: Config = {}): void {
           (purgedAgentEpochs.get(agentId) ?? 0) !== epoch) {
         throw conflictError('Cannot change this journal while memory is unavailable.')
       }
-      const result = mutateJournal(topology.memoryRootDir, topology.forAgent(agentId), cas, opts)
+      const mutation = mutateJournal(topology.memoryRootDir, topology.forAgent(agentId), cas, opts)
       hydratedAgentIds.delete(agentId)
-      if (result) purgedItemIds.delete(result.entryId)
-      if (result?.entryId !== opts.entryId) {
-        traceLogger.scrubItems([opts.entryId])
-        purgedItemIds.add(opts.entryId)
+      for (const id of mutation.survivingIds) purgedItemIds.delete(id)
+      if (mutation.removedIds.length > 0) {
+        traceLogger.scrubItems(mutation.removedIds)
+        for (const id of mutation.removedIds) purgedItemIds.add(id)
         redactPurgedRecallsAcrossLiveSessions()
       }
-      return result
+      return mutation
     }
-    const result = coreInfra
+    const mutation = coreInfra
       ? await coreInfra.enqueueTask({
           kind: 'memory:journal', label: action, scopeKey: governanceWriteScopeKey(agentId),
           priority: 'high', visibility: 'internal', preemptible: false,
           async run(taskCtx) { return taskCtx.commit(runSync) },
         }).result
       : runSync()
+    const result = mutation.entry
+    if (mutation.baselineError !== undefined) {
+      reportError('memory:journal-baseline', mutation.baselineError)
+      scheduleIdempotentDerivedRepair(agentId, [], true)
+    }
     // Preserve already committed opening bytes. A blank preview always reads fresh plaintext.
     traceLogger.record({
       kind: 'governance', agentId, action, outcome: result ? 'updated' : 'deleted',

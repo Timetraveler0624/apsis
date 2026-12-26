@@ -761,4 +761,154 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       await new Promise(resolve => setTimeout(resolve, 30))
     }
   })
+
+  it('6. strips deleted and edited journal recall entries from historical llm/stream messages even across a cold restart', async () => {
+    const sandbox = makeSandboxDir()
+    const memRoot = join(sandbox, 'memory')
+    const idxRoot = join(sandbox, 'cache', 'memory-index')
+
+    const boot = async () => {
+      const root = new Context()
+      root.provide('sessions', {
+        get: () => undefined,
+        list: () => [],
+        detach: () => {},
+      } as unknown as Context['sessions'])
+      const coreFork = root.plugin(ApsisCoreInfra, { storageDir: join(sandbox, 'core-infra') })
+      const memFork = root.plugin(ApsisMemory, {
+        memoryRootDir: memRoot,
+        externalIndexRootDir: idxRoot,
+        defaultAgentId: 'lyra',
+        embedding: { mode: 'disabled' },
+        autoDreamOnIdle: false,
+      })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return { root, coreFork, memFork, memory: root.apsisMemory }
+    }
+
+    // Boot 1: write 3 journal entries, delete one, edit another, keep the third untouched.
+    const b1 = await boot()
+    let deletedId = ''
+    let oldEditedId = ''
+    let keptId = ''
+    try {
+      const paths = b1.memory.topology.ensureAgentScaffold('lyra')
+      const dayFile = join(paths.journalDir, '2026-12-20.md')
+      b1.memory.cas.write(
+        dayFile,
+        [
+          '# 2026-12-20',
+          '',
+          '要被彻底删除的旧日记 COLD_JOURNAL_DELETED <!-- src:solo -->',
+          '',
+          '要被改写的旧版本日记 COLD_JOURNAL_OLD_VER <!-- src:solo -->',
+          '',
+          '原封不动保留的日记 COLD_JOURNAL_KEPT <!-- src:solo -->',
+          '',
+        ].join('\n'),
+        null,
+      )
+      await b1.memory.reconcileAgentIndex('lyra')
+      const initial = b1.memory.listJournalEntries({ agentId: 'lyra' }).entries
+      const delEntry = initial.find(e => e.text.includes('COLD_JOURNAL_DELETED'))!
+      const editEntry = initial.find(e => e.text.includes('COLD_JOURNAL_OLD_VER'))!
+      const keepEntry = initial.find(e => e.text.includes('COLD_JOURNAL_KEPT'))!
+      deletedId = delEntry.entryId
+      oldEditedId = editEntry.entryId
+      keptId = keepEntry.entryId
+
+      await b1.memory.deleteJournalEntry({
+        agentId: 'lyra',
+        entryId: delEntry.entryId,
+        expectedText: delEntry.text,
+        expectedFileSha256: delEntry.fileSha256,
+      })
+      const refreshedEdit = b1.memory
+        .listJournalEntries({ agentId: 'lyra' })
+        .entries.find(e => e.entryId === oldEditedId)!
+      await b1.memory.updateJournalEntry({
+        agentId: 'lyra',
+        entryId: refreshedEdit.entryId,
+        expectedText: refreshedEdit.text,
+        expectedFileSha256: refreshedEdit.fileSha256,
+        text: '改写后的新版日记 COLD_JOURNAL_NEW_VER',
+      })
+    } finally {
+      b1.memFork.dispose()
+      b1.coreFork.dispose()
+      await new Promise(resolve => setTimeout(resolve, 40))
+    }
+
+    // Boot 2: fresh MemoryService with EMPTY in-memory `purgedItemIds` -> historical recall messages
+    // containing deletedId (omitted), oldEditedId + live atomic (partially stripped), and keptId (preserved).
+    const b2 = await boot()
+    try {
+      const { itemId: liveAtomicId } = await b2.memory.addQuickNote('常驻保留事实 COLD_ATOMIC_KEPT', 'lyra')
+      const msgDeleted = buildMemoryRecallUserMessage({
+        agentId: 'lyra',
+        hits: [
+          {
+            itemId: deletedId,
+            textPreview: '要被彻底删除的旧日记 COLD_JOURNAL_DELETED',
+            sinceDate: '2026-12-20',
+            sourceKind: 'manual',
+            category: 'journal',
+            score: 0.9,
+          },
+        ],
+      })
+      const msgEditedPlusAtomic = buildMemoryRecallUserMessage({
+        agentId: 'lyra',
+        hits: [
+          {
+            itemId: liveAtomicId,
+            textPreview: '常驻保留事实 COLD_ATOMIC_KEPT',
+            sinceDate: '2026-12-20',
+            sourceKind: 'manual',
+            category: 'facts_and_prefs',
+            score: 0.88,
+          },
+          {
+            itemId: oldEditedId,
+            textPreview: '要被改写的旧版本日记 COLD_JOURNAL_OLD_VER',
+            sinceDate: '2026-12-20',
+            sourceKind: 'manual',
+            category: 'journal',
+            score: 0.85,
+          },
+        ],
+      })
+      const msgKept = buildMemoryRecallUserMessage({
+        agentId: 'lyra',
+        hits: [
+          {
+            itemId: keptId,
+            textPreview: '原封不动保留的日记 COLD_JOURNAL_KEPT',
+            sinceDate: '2026-12-20',
+            sourceKind: 'manual',
+            category: 'journal',
+            score: 0.8,
+          },
+        ],
+      })
+      const streamOptions = { purpose: 'agent', messages: [msgDeleted, msgEditedPlusAtomic, msgKept] }
+      for (const hook of b2.root.events.dispatch('waterfall', ['llm/stream', streamOptions, async () => {}])) {
+        await (hook as (opts: typeof streamOptions, next: () => Promise<void>) => Promise<void>)(
+          streamOptions,
+          async () => {},
+        )
+      }
+      expect(streamOptions.messages).toHaveLength(2)
+      const text0 = (streamOptions.messages[0]!.content[0] as { text: string }).text
+      const text1 = (streamOptions.messages[1]!.content[0] as { text: string }).text
+      expect(text0).toContain('COLD_ATOMIC_KEPT')
+      expect(text0).not.toContain('COLD_JOURNAL_OLD_VER')
+      expect(text1).toContain('COLD_JOURNAL_KEPT')
+      expect(text1).not.toContain('COLD_JOURNAL_DELETED')
+    } finally {
+      b2.memFork.dispose()
+      b2.coreFork.dispose()
+      await new Promise(resolve => setTimeout(resolve, 40))
+    }
+  })
 })

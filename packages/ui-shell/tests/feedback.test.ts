@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { cleanReport } from '@apsis-ai/core-infra/feedback-shared'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { githubIssue } from '../src/client/feedback/report.js'
@@ -155,5 +156,47 @@ describe('Feedback input and draft lifecycle', () => {
       'mode',
       'ui-mode',
     ])
+  })
+
+  it('restores real Cordis Service commandUi.candidates cleanly across repeated mount/dispose cycles without wrapper stacking', async () => {
+    let baseCalls = 0
+    class RealCommandUi extends Service {
+      constructor(ctx: Context) {
+        super(ctx, 'commandUi' as never, true)
+      }
+      async candidates() {
+        baseCalls += 1
+        return [
+          { name: 'compact', label: '压缩' },
+          { name: 'agent', description: 'legacy cli' },
+          { name: 'memory', description: 'legacy cli' },
+        ]
+      }
+    }
+
+    const root = new Context()
+    await root.plugin(RealCommandUi)
+    try {
+      const commandUi = root.get('commandUi' as never) as {
+        candidates(): Promise<{ name: string }[]>
+      }
+      // Verify real Cordis Service proxy returns a fresh wrapper per read, making descriptor checks essential.
+      expect(commandUi.candidates).not.toBe(commandUi.candidates)
+
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        const dispose = installApsisLegacyCommandMenuFilter(root as never)
+        await new Promise<void>(r => setTimeout(r, 10))
+        const filtered = await commandUi.candidates()
+        expect(filtered.map(i => i.name)).toEqual(['compact'])
+        dispose()
+        await new Promise<void>(r => setTimeout(r, 10))
+        expect(Object.prototype.hasOwnProperty.call(commandUi, 'candidates')).toBe(false)
+        const restored = await commandUi.candidates()
+        expect(restored.map(i => i.name)).toEqual(['compact', 'agent', 'memory'])
+      }
+      expect(baseCalls).toBe(6)
+    } finally {
+      await root.fiber.dispose()
+    }
   })
 })

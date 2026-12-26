@@ -2203,29 +2203,40 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (targetIds.size === 0) continue
       const remaining = new Set<string>(targetIds)
       const found = new Map<string, string>()
-      try {
-        for (let page = 0; page < maxPages && remaining.size > 0; page += 1) {
-          const res = memorySvc.listMemoryItems({
-            agentId,
-            scope: 'agent',
-            includeInvalidated: false,
-            includeArchived: false,
-            offset: page * pageSize,
-            limit: pageSize,
-          })
-          for (const item of res.items) {
-            if (!item.itemId || item.invalidAt || !remaining.has(item.itemId)) continue
-            const formatted = formatRecallBadgeSummary(item.text)
-            if (formatted) {
-              found.set(item.itemId, formatted)
-            }
-            remaining.delete(item.itemId)
-            if (remaining.size === 0) break
-          }
-          if (!res.hasMore || res.items.length === 0) break
+      // Journal entries carry private solo narrative; preserve privacy in group rooms and skip
+      // fruitless atomic pagination scans by resolving a concise date label directly from the ID.
+      for (const id of [...remaining]) {
+        const journalMatch = /^j_(\d{4})(\d{2})(\d{2})_[a-f0-9]{20}$/u.exec(id)
+        if (journalMatch) {
+          found.set(id, `日记 · ${journalMatch[1]}-${journalMatch[2]}-${journalMatch[3]}`)
+          remaining.delete(id)
         }
-      } catch {
-        // Memory unavailable or unauthorized: degrade silently to itemId fallback
+      }
+      if (remaining.size > 0) {
+        try {
+          for (let page = 0; page < maxPages && remaining.size > 0; page += 1) {
+            const res = memorySvc.listMemoryItems({
+              agentId,
+              scope: 'agent',
+              includeInvalidated: false,
+              includeArchived: false,
+              offset: page * pageSize,
+              limit: pageSize,
+            })
+            for (const item of res.items) {
+              if (!item.itemId || item.invalidAt || !remaining.has(item.itemId)) continue
+              const formatted = formatRecallBadgeSummary(item.text)
+              if (formatted) {
+                found.set(item.itemId, formatted)
+              }
+              remaining.delete(item.itemId)
+              if (remaining.size === 0) break
+            }
+            if (!res.hasMore || res.items.length === 0) break
+          }
+        } catch {
+          // Memory unavailable or unauthorized: degrade silently to itemId fallback
+        }
       }
       agentSummaries.set(agentId, found)
       if (remaining.size > 0 && allowShared) {
@@ -3387,7 +3398,17 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const resolveFileBlockForGroup = (block: FileBlock): string => {
     const att = block.attachment as FileBlock['attachment'] & { id?: string }
-    if (mediaMime(att.name)) return mediaLabel(att)
+    const mediaType = mediaMime(att.name)
+    if (mediaType) {
+      const rendered =
+        typeof att?.attachmentId === 'string' &&
+        att.attachmentId.length > 0 &&
+        typeof att.bytes === 'number'
+          ? `${fileHandleText(att, undefined)} (${mediaType})`
+          : mediaLabel(att)
+      cacheFileBlockTokens(getFileBlockCacheKey(block), rendered)
+      return rendered
+    }
     let hostPath: string | undefined
     try {
       hostPath = getAttachmentsSvc()?.fileHostPath?.(att)

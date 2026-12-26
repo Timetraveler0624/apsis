@@ -179,8 +179,10 @@ export async function streamMedia(
 interface MediaHost {
   sessions: { get(id: string): { id: string; snapshotEvents(): readonly unknown[] } | undefined }
   sessionPersistence: {
-    open(id: string, mode: 'read'): Promise<{
-      id: string; read(offset: number): Promise<{ events: readonly unknown[] }>; close(): Promise<void>
+    open(id: string, mode: 'read', signal?: AbortSignal): Promise<{
+      id: string
+      read(offset?: number, length?: number, options?: { readonly signal?: AbortSignal }): Promise<{ events: readonly unknown[] }>
+      close(): Promise<void>
     }>
   }
   attachments: { fileHostPath(ref: MediaRef): string | undefined }
@@ -189,33 +191,57 @@ interface MediaHost {
 
 export type MediaServices = <K extends keyof MediaHost>(key: K) => MediaHost[K] | undefined
 
-async function resolveSingle(get: MediaServices, id: string, digest: string): Promise<BoundMedia | undefined> {
+function isGroupSessionEvents(events: readonly unknown[]): boolean {
+  return events.some(e => {
+    const ev = e as { type?: string; data?: { type?: string } }
+    return [ev.type, ev.data?.type].includes('plugin:apsis-group-chat/session')
+  })
+}
+
+async function resolveSingle(
+  get: MediaServices, id: string, digest: string, signal: AbortSignal,
+): Promise<BoundMedia | undefined> {
   if (!safeMediaSessionId(id) || !/^sha256:[a-f0-9]{64}$/.test(digest)) return
+  signal.throwIfAborted()
   const live = get('sessions')?.get(id)
+  const owns = (events: readonly unknown[]): MediaRef | undefined =>
+    isGroupSessionEvents(events) ? undefined : sessionMedia(events).find(item => item.attachmentId === digest)
   const current = () => {
     const now = get('sessions')?.get(id)
-    return live ? now === live : (now === undefined || now.id === id)
+    if (live) return now === live
+    if (now === undefined) return true
+    return now.id === id && Boolean(owns(now.snapshotEvents()))
   }
   let events: readonly unknown[]
   if (live) {
     if (live.id !== id) return
     events = live.snapshotEvents()
   } else {
-    const handle = await get('sessionPersistence')?.open(id, 'read')
+    const handle = await get('sessionPersistence')?.open(id, 'read', signal)
     if (!handle) return
-    try {
-      if (handle.id !== id) return
-      events = (await handle.read(0)).events
-    } finally {
+    let closed = false
+    const closeOnce = async () => {
+      if (closed) return
+      closed = true
       await handle.close()
+    }
+    try {
+      signal.throwIfAborted()
+      if (handle.id !== id) return
+      events = (await handle.read(0, undefined, { signal })).events
+      signal.throwIfAborted()
+    } finally {
+      await closeOnce()
+    }
+    // Re-check against any live session mounted under the same ID while the cold log was read.
+    const activated = get('sessions')?.get(id)
+    if (activated !== undefined) {
+      if (activated.id !== id) return
+      events = activated.snapshotEvents()
     }
   }
   // Rooms must use the room route, including its public-message and lifecycle fences.
-  if (events.some(e => {
-    const ev = e as { type?: string; data?: { type?: string } }
-    return [ev.type, ev.data?.type].includes('plugin:apsis-group-chat/session')
-  })) return
-  const ref = sessionMedia(events).find(item => item.attachmentId === digest)
+  const ref = owns(events)
   const path = ref && current() && get('attachments')?.fileHostPath(ref)
   if (ref && path) return { ref, path, stillBound: current }
 }
@@ -227,7 +253,7 @@ export function mountMediaRoutes(server: WebServer, admit: Admit, get: MediaServ
     handler: (req, res) => withMediaOwner(req, res, admit, lifetime.signal, async signal => {
       if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405).end(); return }
       const query = new URL(req.url!, 'http://localhost').searchParams
-      const media = await resolveSingle(get, query.get('sessionId') ?? '', query.get('attachmentId') ?? '')
+      const media = await resolveSingle(get, query.get('sessionId') ?? '', query.get('attachmentId') ?? '', signal)
       if (!media) { res.writeHead(404).end(); return }
       await streamMedia(req, res, media, signal)
     }),

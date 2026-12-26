@@ -7,7 +7,14 @@
 const INLINE_END_SRC_RE = /^(.*?)\s*<!--\s*src:([^\s<>]+)\s*-->\s*$/su
 const STANDALONE_SRC_LINE_RE = /^<!--\s*src:([^\s<>]+)\s*-->\s*$/u
 const FENCE_OPEN_RE = /^(\s*)(`{3,}|~{3,})/
+const CLOSING_FENCE_LINE_RE = /^\s*(?:`{3,}|~{3,})\s*$/u
 const HEADING_LINE_RE = /^\s*#{1,6}\s+\S/u
+
+export function endsWithClosingCodeFence(text: string): boolean {
+  const lines = text.trimEnd().split('\n')
+  const last = lines[lines.length - 1] ?? ''
+  return CLOSING_FENCE_LINE_RE.test(last)
+}
 
 export type JournalBlock =
   | {
@@ -154,7 +161,7 @@ export function serializeJournalDocument(doc: JournalDocument): string {
       rendered = block.rawBlock
     } else if (!block.src || block.commentPlacement === 'none') {
       rendered = block.text
-    } else if (block.commentPlacement === 'newline') {
+    } else if (block.commentPlacement === 'newline' || endsWithClosingCodeFence(block.text)) {
       rendered = `${block.text}\n<!-- src:${block.src} -->`
     } else {
       rendered = `${block.text} <!-- src:${block.src} -->`
@@ -189,11 +196,15 @@ export function appendJournalParagraph(
     })
   }
 
+  const trimmedText = options.text.trim()
   blocks.push({
     kind: 'paragraph',
-    text: options.text.trim(),
+    text: trimmedText,
     src: options.src,
-    commentPlacement: options.placement ?? 'inline',
+    commentPlacement:
+      options.placement === 'newline' || endsWithClosingCodeFence(trimmedText)
+        ? 'newline'
+        : (options.placement ?? 'inline'),
   })
 
   return {

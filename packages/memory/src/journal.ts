@@ -2,7 +2,12 @@ import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { CasConflictError, readFileWithShaReadOnly, sha256Utf8, type CasFileStore } from './cas-fs.js'
 import { resolveAllowedMemoryPath, type AgentMemoryPaths } from './layout.js'
-import { parseJournalDocument, serializeJournalDocument, type JournalDocument } from './parser/journal-doc.js'
+import {
+  endsWithClosingCodeFence,
+  parseJournalDocument,
+  serializeJournalDocument,
+  type JournalDocument,
+} from './parser/journal-doc.js'
 import { sanitizeSecrets } from './sanitizer.js'
 import type { JournalEntry, JournalMutationOptions, UpdateJournalEntryOptions } from './types.js'
 
@@ -29,6 +34,12 @@ export function journalDates(root: string, paths: AgentMemoryPaths, baseline = f
     .sort().reverse()
 }
 
+export function isPureHtmlComment(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return true
+  return trimmed.replace(/<!--[\s\S]*?-->/gu, '').trim().length === 0
+}
+
 /** Zero-based paragraph positions exclude headings. IDs survive edits to unrelated paragraphs. */
 export function journalEntries(
   agentId: string, date: string, doc: JournalDocument, fileSha256: string,
@@ -40,7 +51,7 @@ export function journalEntries(
     if (block.kind !== 'paragraph') continue
     const paragraphIndex = index++
     const text = sanitizeSecrets(block.text).sanitizedText.trim()
-    if (!text || /^<!--[\s\S]*?-->$/u.test(text)) continue
+    if (!text || isPureHtmlComment(text)) continue
     const src = sanitizeSecrets(block.src ?? 'manual').sanitizedText
     const key = JSON.stringify([agentId, date, src, text])
     const ordinal = occurrences.get(key) ?? 0
@@ -101,18 +112,44 @@ export function syncJournalBaseline(
 }
 
 export function isSingleJournalParagraph(text: string): boolean {
-  if (!text || /<!--\s*src\s*:/iu.test(text)) return false
-  // A trailing open code fence must not swallow tomorrow's append or its provenance.
-  const { blocks } = parseJournalDocument(text + '\n\nnext')
-  return blocks.length === 2 && blocks[0]?.kind === 'paragraph' && blocks[0].text === text &&
-    !/^<!--[\s\S]*?-->$/u.test(text)
+  if (!text || /<!--\s*src\s*:/iu.test(text) || isPureHtmlComment(text)) return false
+  // Verify the serialized paragraph (including its provenance comment) cannot swallow the next entry.
+  const synthetic = serializeJournalDocument({
+    blocks: [
+      {
+        kind: 'paragraph',
+        text,
+        src: 's_check#t1',
+        commentPlacement: endsWithClosingCodeFence(text) ? 'newline' : 'inline',
+      },
+      { kind: 'paragraph', text: 'next', src: 's_next#t2', commentPlacement: 'inline' },
+    ],
+    trailingNewline: true,
+  })
+  const { blocks } = parseJournalDocument(synthetic)
+  return (
+    blocks.length === 2 &&
+    blocks[0]?.kind === 'paragraph' &&
+    blocks[0].text === text &&
+    blocks[0].src === 's_check#t1' &&
+    blocks[1]?.kind === 'paragraph' &&
+    blocks[1].text === 'next' &&
+    blocks[1].src === 's_next#t2'
+  )
+}
+
+export interface JournalMutationResult {
+  readonly entry: JournalEntry | null
+  readonly removedIds: readonly string[]
+  readonly survivingIds: readonly string[]
+  readonly baselineError?: unknown
 }
 
 /** Runs synchronously inside the same per-agent write barrier as Dreaming and session cleanup. */
 export function mutateJournal(
   root: string, paths: AgentMemoryPaths, cas: CasFileStore,
   opts: JournalMutationOptions | UpdateJournalEntryOptions,
-): JournalEntry | null {
+): JournalMutationResult {
   const invalid = () => Object.assign(new Error('Expected a single journal paragraph and a valid entry ID.'), {
     code: 'APSIS_MEMORY_BAD_REQUEST',
   })
@@ -135,7 +172,11 @@ export function mutateJournal(
   } else {
     const text = sanitizeSecrets(opts.text.replace(/\r\n?/gu, '\n').trim()).sanitizedText.trim()
     if (!isSingleJournalParagraph(text) || !text.replace(/\[REDACTED_\w+\]/gu, '').trim()) throw invalid()
-    blocks[i] = { ...block, text }
+    blocks[i] = {
+      ...block,
+      text,
+      ...(block.src && endsWithClosingCodeFence(text) ? { commentPlacement: 'newline' as const } : {}),
+    }
   }
 
   const content = serializeJournalDocument({ ...day.doc, blocks })
@@ -145,14 +186,43 @@ export function mutateJournal(
     const next = parsed.blocks[idx]
     return b.kind === 'paragraph' && (next?.kind !== 'paragraph' || next.src !== b.src || next.text !== b.text)
   })) throw invalid()
+  const trailingCheck = parseJournalDocument(
+    (content.endsWith('\n') ? content : `${content}\n`) + '\nnext-sentinel <!-- src:s_next#t2 -->\n',
+  )
+  const sentinelBlock = trailingCheck.blocks[trailingCheck.blocks.length - 1]
+  if (
+    trailingCheck.blocks.length !== blocks.length + 1 ||
+    sentinelBlock?.kind !== 'paragraph' ||
+    sentinelBlock.text !== 'next-sentinel' ||
+    sentinelBlock.src !== 's_next#t2'
+  ) {
+    throw invalid()
+  }
 
   const nextEntries = journalEntries(paths.agentId, date, parsed, sha256Utf8(content))
   const next = deleting ? null : nextEntries.find(e => e.paragraphIndex === entry.paragraphIndex)
   if (next === undefined) throw invalid()
-  const empty = nextEntries.length === 0
+  // Only remove the physical date file when no paragraph blocks remain (never drop handwritten blocks).
+  const empty = parsed.blocks.every(b => b.kind === 'heading')
   resolveAllowedMemoryPath(root, paths.agentDir, join(paths.baselineDir, 'journal', date + '.md'))
   if (empty) cas.remove(day.path, day.sha256)
   else cas.write(day.path, content, day.sha256)
-  syncJournalBaseline(root, paths, cas, date, empty ? null : content)
-  return next
+
+  let baselineError: unknown
+  try {
+    syncJournalBaseline(root, paths, cas, date, empty ? null : content)
+  } catch (err) {
+    baselineError = err
+  }
+
+  const beforeIds = new Set(day.entries.map(e => e.entryId))
+  const afterIds = new Set(nextEntries.map(e => e.entryId))
+  const removedIds = [...beforeIds].filter(id => !afterIds.has(id))
+  const survivingIds = [...afterIds]
+  return {
+    entry: next,
+    removedIds,
+    survivingIds,
+    ...(baselineError !== undefined ? { baselineError } : {}),
+  }
 }

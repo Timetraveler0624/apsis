@@ -1144,6 +1144,56 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
     })
   })
 
+  it('locks search inputs while editing an atomic item opened from a Journal-tab search', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const radio = (text: string) =>
+        container.querySelectorAll('button[role="radio"]').find(b => b.textContent === text)!
+      await act(async () => {
+        root.render(createElement(ApsisMemoryPage, {
+          adapter, initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' }, t: tEn,
+        }))
+        await flushMicrotasks()
+      })
+      // Switch to Journal tab, then search for an atomic fact item
+      await act(async () => {
+        radio('Journal').click()
+        await flushMicrotasks()
+      })
+      const searchInput = container.querySelector('[data-testid="memory-search-input"]')!
+      act(() => changeInputValue(searchInput, 'TypeScript'))
+      await act(async () => {
+        container.querySelector('[data-testid="memory-search-submit"]')!.click()
+        await flushMicrotasks()
+      })
+      const itemEl = container.querySelector('[data-testid="memory-item-m_def0010a1b"]')!
+      expect(itemEl).not.toBeNull()
+      const editBtn = itemEl
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('memoryPage.memories.action.edit'))!
+      expect(editBtn).not.toBeUndefined()
+      await act(async () => {
+        editBtn.click()
+        await flushMicrotasks()
+      })
+      // Search input, submit, and clear buttons must all be disabled while editing an atomic item
+      expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(true)
+      expect(container.querySelector('[data-testid="memory-search-submit"]')!.disabled).toBe(true)
+      expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(true)
+      // Cancel editing -> search controls re-enable
+      const cancelBtn = container
+        .querySelector('[data-testid="memory-item-m_def0010a1b"]')!
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('memoryPage.common.cancel'))!
+      await act(async () => {
+        cancelBtn.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="memory-search-input"]')!.disabled).toBe(false)
+      expect(container.querySelector('[data-testid="memory-search-clear"]')!.disabled).toBe(false)
+    })
+  })
+
   it('filters by category and invalidated/archived toggles, and searches with bypassGreetingShortCircuit: true', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })

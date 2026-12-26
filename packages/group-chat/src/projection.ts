@@ -14,7 +14,6 @@ import {
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { GroupMemberInfo, GroupProtocolFamily } from './types.js'
-import { mediaLabel, mediaMime } from '@apsis-ai/core-infra/media'
 
 /** Resolved identity & active model route of the member about to speak. */
 export interface ProjectionSpeakerTarget {
@@ -617,10 +616,6 @@ function extractSafeUserBlocks(
         textParts.push(formatImagePlaceholder(block))
       }
     } else if (block.type === 'file') {
-      if (mediaMime(block.attachment.name)) {
-        textParts.push(mediaLabel(block.attachment))
-        continue
-      }
       const expanded = options?.resolveFileBlock
         ? options.resolveFileBlock(block)
         : formatDefaultFileBlockText(block)

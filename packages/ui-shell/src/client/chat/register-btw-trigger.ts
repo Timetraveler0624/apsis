@@ -670,7 +670,10 @@ export function installApsisLegacyCommandMenuFilter(
       return () => {
         if (restored) return
         restored = true
-        if (commandUi.candidates !== wrapped) return
+        // Cordis Service proxies bind methods on every property read, so compare via the
+        // own property descriptor rather than `commandUi.candidates !== wrapped`.
+        const currentDescriptor = Object.getOwnPropertyDescriptor(commandUi, 'candidates')
+        if (!currentDescriptor || currentDescriptor.value !== wrapped) return
         if (hadOwn && originalDescriptor) {
           Object.defineProperty(commandUi, 'candidates', originalDescriptor)
         } else {

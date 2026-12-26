@@ -510,8 +510,31 @@ function createScopedAttachmentsComponent(nativeStore: NativeEntryStore, resolve
         input.value = ''
         intake(files)
       }
+      const pasted = (event: ClipboardEvent) => {
+        const data = event.clipboardData
+        if (!data) return
+        const direct = Array.from(data.files ?? [])
+        const files = direct.length > 0
+          ? direct
+          : Array.from(data.items ?? [])
+              .filter(item => item.kind === 'file')
+              .map(item => item.getAsFile())
+              .filter((file): file is File => file !== null)
+        if (!files.length) return
+        if (!files.some(file => mediaCandidate(file.name, file.type) || file.size > MEDIA_LIMIT)) {
+          setError(undefined)
+          return
+        }
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        intake(files)
+      }
       card.addEventListener('change', picked, true)
-      return () => card.removeEventListener('change', picked, true)
+      card.addEventListener('paste', pasted as EventListener, true)
+      return () => {
+        card.removeEventListener('change', picked, true)
+        card.removeEventListener('paste', pasted as EventListener, true)
+      }
     }, [intake])
     useEffect(() => { setError(undefined) }, [props.sessionId])
 

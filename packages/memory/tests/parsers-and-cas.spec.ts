@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -19,6 +19,8 @@ import {
   serializeJournalDocument,
   stripJournalParagraphsBySession,
 } from '../src/index.js'
+import { appendJournalParagraph } from '../src/parser/journal-doc.js'
+import { isPureHtmlComment, journalEntries, mutateJournal, readJournalDay } from '../src/journal.js'
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -231,5 +233,132 @@ describe('Plaintext Contracts: Canonical Idempotent Parsers, Code-Fence/Heading 
       watcher.dispose()
       process.off('unhandledRejection', onUnhandled)
     }
+  })
+
+  it('keeps fenced-code journals, comment-wrapped prose, baseline fault tolerance, and duplicate-entry IDs intact', () => {
+    const root = makeTempDir()
+    const memDir = join(root, 'memory')
+    const idxDir = join(root, 'cache-idx')
+    const cas = new CasFileStore()
+    const topology = createMemoryTopology(
+      { memoryRootDir: memDir, externalIndexRootDir: idxDir },
+      (p, c) => cas.write(p, c, null),
+    )
+    const paths = topology.ensureAgentScaffold('lyra')
+
+    // 1. P1-03: Fenced code block at end of journal paragraph places `<!-- src:... -->` on a standalone line
+    // and never swallows the following paragraph during parse/serialize or session cascade delete.
+    let doc = parseJournalDocument('')
+    doc = appendJournalParagraph(doc, {
+      dateHeader: '2026-12-21',
+      text: '今天调通了代码片段：\n```ts\nconst x = 1\n```',
+      src: 's_code#t1',
+    })
+    doc = appendJournalParagraph(doc, {
+      text: '第二段独立日记不能被吞并。',
+      src: 's_keep#t2',
+    })
+    const serialized = serializeJournalDocument(doc)
+    expect(serialized).toContain('```\n<!-- src:s_code#t1 -->')
+    const reparsed = parseJournalDocument(serialized)
+    expect(reparsed.blocks.filter(b => b.kind === 'paragraph')).toHaveLength(2)
+    const stripped = stripJournalParagraphsBySession(reparsed, 's_code')
+    expect(stripped.removedCount).toBe(1)
+    expect(serializeJournalDocument(stripped.doc)).toContain('第二段独立日记不能被吞并。')
+
+    // 2. P1-04: Text wrapped between HTML comments is indexed; pure multi-comment blocks are skipped
+    // and deleting the last indexed entry MUST NOT delete the physical `.md` file when a comment block remains.
+    expect(isPureHtmlComment('<!-- a -->\n<!-- b -->')).toBe(true)
+    expect(isPureHtmlComment('<!-- begin -->\n手写内容\n<!-- end -->')).toBe(false)
+
+    const dayFile = join(paths.journalDir, '2026-12-22.md')
+    cas.write(
+      dayFile,
+      [
+        '# 2026-12-22',
+        '',
+        '<!-- private handwritten marker -->',
+        '',
+        '<!-- begin -->\n夹在注释之间的手写日记\n<!-- end -->',
+        '',
+      ].join('\n'),
+      null,
+    )
+    const dayBefore = readJournalDay(memDir, paths, '2026-12-22')!
+    expect(dayBefore.entries).toHaveLength(1)
+    expect(dayBefore.entries[0]!.text).toContain('夹在注释之间的手写日记')
+
+    // Editing into an unclosed code fence MUST be rejected before touching disk.
+    expect(() =>
+      mutateJournal(memDir, paths, cas, {
+        agentId: 'lyra',
+        entryId: dayBefore.entries[0]!.entryId,
+        expectedText: dayBefore.entries[0]!.text,
+        expectedFileSha256: dayBefore.sha256,
+        text: '```ts\n未闭合的代码块',
+      }),
+    ).toThrow(/single journal paragraph/i)
+
+    // Editing into a closed code fence MUST succeed and put src/comment safely on a newline if present.
+    const edited = mutateJournal(memDir, paths, cas, {
+      agentId: 'lyra',
+      entryId: dayBefore.entries[0]!.entryId,
+      expectedText: dayBefore.entries[0]!.text,
+      expectedFileSha256: dayBefore.sha256,
+      text: '修好了代码：\n```ts\nconst ok = true\n```',
+    })
+    expect(edited.entry?.text).toContain('const ok = true')
+
+    // Deleting the last indexed entry leaves the pure HTML comment block intact (file NOT deleted).
+    const dayAfterEdit = readJournalDay(memDir, paths, '2026-12-22')!
+    const deleted = mutateJournal(memDir, paths, cas, {
+      agentId: 'lyra',
+      entryId: dayAfterEdit.entries[0]!.entryId,
+      expectedText: dayAfterEdit.entries[0]!.text,
+      expectedFileSha256: dayAfterEdit.sha256,
+    })
+    expect(deleted.entry).toBeNull()
+    expect(existsSync(dayFile)).toBe(true)
+    expect(cas.read(dayFile).content).toContain('<!-- private handwritten marker -->')
+
+    // 3. P2-08: Deleting the first of two identical same-day entries only marks the vanished ordinal ID as removed.
+    const dupFile = join(paths.journalDir, '2026-12-23.md')
+    cas.write(
+      dupFile,
+      '# 2026-12-23\n\n相同日记段落 <!-- src:solo -->\n\n相同日记段落 <!-- src:solo -->\n',
+      null,
+    )
+    const dupDay = readJournalDay(memDir, paths, '2026-12-23')!
+    expect(dupDay.entries).toHaveLength(2)
+    const [firstDup, secondDup] = dupDay.entries
+    expect(firstDup!.entryId).not.toBe(secondDup!.entryId)
+    const dupRes = mutateJournal(memDir, paths, cas, {
+      agentId: 'lyra',
+      entryId: firstDup!.entryId,
+      expectedText: firstDup!.text,
+      expectedFileSha256: dupDay.sha256,
+    })
+    // Remaining single copy now hashes as ordinal 0 (`firstDup.entryId`), so ONLY `secondDup.entryId` vanished!
+    expect(dupRes.removedIds).toEqual([secondDup!.entryId])
+    expect(dupRes.survivingIds).toEqual([firstDup!.entryId])
+    expect(journalEntries('lyra', '2026-12-23', parseJournalDocument(cas.read(dupFile).content), '')[0]!.entryId)
+      .toBe(firstDup!.entryId)
+
+    // 4. P2-07: Baseline mirror write failure after primary CAS commit succeeds cleanly and reports `baselineError`.
+    const baseFailFile = join(paths.journalDir, '2026-12-24.md')
+    cas.write(baseFailFile, '# 2026-12-24\n\n测试基线异常容错 <!-- src:solo -->\n', null)
+    // Turn the baseline target path into a directory so `syncJournalBaseline` fails after primary commit.
+    mkdirSync(join(paths.baselineDir, 'journal', '2026-12-24.md'), { recursive: true })
+    const bfDay = readJournalDay(memDir, paths, '2026-12-24')!
+    const bfRes = mutateJournal(memDir, paths, cas, {
+      agentId: 'lyra',
+      entryId: bfDay.entries[0]!.entryId,
+      expectedText: bfDay.entries[0]!.text,
+      expectedFileSha256: bfDay.sha256,
+      text: '主文件已原子落盘',
+    })
+    expect(bfRes.entry?.text).toBe('主文件已原子落盘')
+    expect(bfRes.baselineError).toBeDefined()
+    expect(cas.read(baseFailFile).content).toContain('主文件已原子落盘')
   })
 })

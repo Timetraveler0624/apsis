@@ -2777,4 +2777,96 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       else g.window = prevWindow
     }
   })
+
+  it('intercepts pasted media and oversized files on [data-composer-card] identically to picker and drop', async () => {
+    activeDom = createInteractiveDom({ width: 1280, height: 800 })
+    activeRoot = createRoot(activeDom.container as unknown as Element)
+    const slotEntries: StoredAttachmentEntryLike[] = []
+    const listeners = new Set<() => void>()
+    const mockSlots = {
+      register(options: { name: string; id?: string; priority?: number }, component: (props: never) => unknown) {
+        const entry: StoredAttachmentEntryLike = { component, options }
+        slotEntries.unshift(entry)
+        return () => {
+          const idx = slotEntries.indexOf(entry)
+          if (idx >= 0) slotEntries.splice(idx, 1)
+        }
+      },
+      entries: () => slotEntries,
+      subscribe: (_name: string, fn: () => void) => {
+        listeners.add(fn)
+        return () => {
+          listeners.delete(fn)
+        }
+      },
+    }
+    const received: File[] = []
+    const MockNative = () => createElement('div', { 'data-mock-native': 'true' })
+    slotEntries.push({ component: MockNative, options: { priority: 0 } })
+
+    const disposeScoped = registerScopedAttachmentsSlot(
+      { slots: mockSlots as never },
+      () => (key => key) as never,
+    )
+    const WrapperComp = slotEntries[0]!.component as (props: Record<string, unknown>) => unknown
+    try {
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            { 'data-composer-card': 'true' },
+            createElement('textarea', { 'data-paste-target': 'true' }),
+            createElement(WrapperComp as never, {
+              sessionId: 's-paste',
+              canAcceptDrop: true,
+              onAddFiles: (files: readonly File[]) => received.push(...files),
+            }),
+          ),
+        )
+      })
+      const target = activeDom!.container.querySelector('[data-paste-target="true"]')!
+      const dispatchPaste = (files: File[]) => {
+        const ev = Object.assign(createFakeEvent('paste', { bubbles: true, cancelable: true }), {
+          clipboardData: { files, items: [] },
+          stopImmediatePropagation() {
+            this.stopPropagation()
+          },
+        })
+        target.dispatchEvent(ev)
+        return ev
+      }
+
+      // 1. Plain non-media file passes through untouched.
+      let txtEv!: FakeEvent
+      act(() => {
+        txtEv = dispatchPaste([new File(['hello'], 'notes.txt', { type: 'text/plain' })])
+      })
+      expect(txtEv.defaultPrevented).toBe(false)
+      expect(received).toHaveLength(0)
+
+      // 2. Spoofed media (HTML disguised as .mp3) is intercepted, rejected, and renders MediaHint error.
+      let badEv!: FakeEvent
+      await act(async () => {
+        badEv = dispatchPaste([new File(['<html>bad</html>'], 'fake.mp3', { type: 'audio/mpeg' })])
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(badEv.defaultPrevented).toBe(true)
+      expect(badEv.propagationStopped).toBe(true)
+      expect(received).toHaveLength(0)
+      expect(activeDom!.container.textContent).toContain('media.unsupported')
+
+      // 3. Valid MP3 pasted into composer is intercepted and forwarded as Blob-backed File with canonical MIME.
+      let goodEv!: FakeEvent
+      await act(async () => {
+        goodEv = dispatchPaste([new File(['ID3music-payload'], 'clip.mp3', { type: 'application/octet-stream' })])
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(goodEv.defaultPrevented).toBe(true)
+      expect(received).toHaveLength(1)
+      expect(received[0]!.name).toBe('clip.mp3')
+      expect(received[0]!.type).toBe('audio/mpeg')
+    } finally {
+      disposeScoped()
+    }
+  })
 })

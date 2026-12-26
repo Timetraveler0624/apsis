@@ -3175,6 +3175,52 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       expect(receivedA).toHaveLength(1)
       expect(receivedA[0]!.name).toBe('win-a.mp3')
       expect(receivedStaleB).toHaveLength(0)
+
+      // 9. P2-06 unmounted composer guard: when focused window A failed to load (no composer mounted),
+      // pasting inside A (or on document outside) MUST NOT route back to stale unfocused window B!
+      await act(async () => {
+        activeRoot!.render(
+          createElement(
+            'div',
+            null,
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'true' },
+              createElement('div', { 'data-broken-win-a': 'true' }, 'Load failed'),
+            ),
+            createElement(
+              'div',
+              { 'data-apsis-drop-scope': 'atlas-window', 'data-focused': 'false' },
+              createElement(
+                'div',
+                { 'data-composer-card': 'true' },
+                createElement('div', { contentEditable: 'true', 'data-input-b2': 'true' }),
+                createElement(WrapperComp as never, {
+                  sessionId: 's-win-b2',
+                  canAcceptDrop: true,
+                  onAddFiles: (files: readonly File[]) => receivedStaleB.push(...files),
+                }),
+              ),
+            ),
+          ),
+        )
+      })
+      act(() => {
+        activeDom!.container
+          .querySelector('[data-input-b2="true"]')!
+          .dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      const brokenWinA = activeDom!.container.querySelector('[data-broken-win-a="true"]')!
+      let brokenEv!: FakeEvent
+      await act(async () => {
+        brokenEv = dispatchPaste(
+          brokenWinA,
+          [new File(['ID3broken'], 'broken.mp3', { type: 'audio/mpeg' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(brokenEv.defaultPrevented).toBe(true)
+      expect(receivedStaleB).toHaveLength(0)
     } finally {
       disposeScoped()
     }

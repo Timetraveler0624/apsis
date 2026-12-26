@@ -1288,7 +1288,8 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
         container.querySelector('[data-testid="memory-item-m_def0010a1b"] textarea')!.value,
       ).toBe('unsaved precious draft')
 
-      // Search timeout (`timedOut: true, hits: []`) during editing MUST also preserve the unsaved draft!
+      // Search timeout (`timedOut: true, hits: []`) during editing MUST preserve the unsaved draft
+      // AND expose BOTH a Retry button (restores editor + draft) and Cancel action (never traps user)!
       vi.spyOn(adapter.memory, 'search').mockResolvedValueOnce({
         agentId: 'default',
         query: 'TypeScript',
@@ -1298,14 +1299,17 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
         shortCircuitedGreeting: false,
         elapsedMs: 800,
       })
-      // Trigger a search re-run via revision refresh (re-render with incremented snapshot revision)
       await act(async () => {
         await adapter.memory.rememberItem({ text: 'unrelated ping', category: 'observations', agentId: 'default' })
         await flushMicrotasks(15)
       })
-      // After a subsequent healthy search refresh, the unsaved draft MUST still be intact!
+      // Timed-out banner exposes a Retry button; clicking Retry immediately restores editor + unsaved draft!
+      const timeoutRetryBtn = container
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('memoryPage.common.retry'))!
+      expect(timeoutRetryBtn).not.toBeUndefined()
       await act(async () => {
-        await adapter.memory.rememberItem({ text: 'unrelated ping 2', category: 'observations', agentId: 'default' })
+        timeoutRetryBtn.click()
         await flushMicrotasks(15)
       })
       expect(

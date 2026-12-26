@@ -963,7 +963,16 @@ export function MemoryBrowserTab({
 
       {/* Notices & Errors */}
       {isSearchMode && searchResult?.timedOut && (
-        <SettingsBanner tone="warn">{t('memoryPage.memories.searchTimedOut')}</SettingsBanner>
+        <SettingsBanner
+          tone="warn"
+          action={
+            <SettingsButton size="sm" variant="default" onClick={() => void refreshActiveView()}>
+              {t('memoryPage.common.retry')}
+            </SettingsButton>
+          }
+        >
+          {t('memoryPage.memories.searchTimedOut')}
+        </SettingsBanner>
       )}
 
       {pinCasConflict && (
@@ -1110,7 +1119,11 @@ export function MemoryBrowserTab({
                 : t('memoryPage.memories.emptyTitle')}
             </p>
             <p className={css.emptyDesc}>{t('memoryPage.memories.emptyDesc')}</p>
-            {isSearchMode ? (
+            {editingItem !== null ? (
+              <SettingsButton size="sm" variant="default" onClick={cancelEdit}>
+                {t('memoryPage.common.cancel')}
+              </SettingsButton>
+            ) : isSearchMode ? (
               <SettingsButton size="sm" variant="default" onClick={handleClearSearch}>
                 {t('memoryPage.memories.clearSearch')}
               </SettingsButton>

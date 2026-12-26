@@ -311,8 +311,8 @@ function resolvePasteInstance(
     return { instance: null, insideCard: false, blockDshFallback: true }
   }
   // Always prioritize the explicit drop-scope under `target` (or currently focused Atlas window / main)
-  // before falling back to `lastFocusedInstance`, so switching windows via titlebar never routes pastes
-  // back to a previously focused sibling window (`P2-06`).
+  // before falling back to `lastFocusedInstance`, so switching windows via titlebar (including into a
+  // window whose composer failed to mount) never routes pastes back to a previously focused sibling (`P2-06`).
   const eligible = resolveEligibleMountedInstance(target, false)
   if (eligible) {
     return {
@@ -320,6 +320,12 @@ function resolvePasteInstance(
       insideCard: false,
       blockDshFallback: true,
     }
+  }
+  const hasFocusedAtlasWindow =
+    typeof doc.querySelector === 'function' &&
+    doc.querySelector('[data-apsis-drop-scope="atlas-window"][data-focused="true"]') !== null
+  if (hitScope !== null || hasFocusedAtlasWindow) {
+    return { instance: null, insideCard: false, blockDshFallback: true }
   }
   if (
     lastFocusedInstance &&

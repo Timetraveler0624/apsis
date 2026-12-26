@@ -29,7 +29,7 @@ allowBuilds:
   '@deepseek-ai/dsh-subprocess-local': true
 
 overrides:
-  '@earendil-works/pi-ai': '^1.10.0'
+  '@earendil-works/pi-ai': '^1.12.0'
   '@deepseek-ai/cordis': '4.2.1'
   '@deepseek-ai/cosmokit': '1.10.1'
   '@deepseek-ai/schemastery': '3.20.1'
@@ -137,7 +137,7 @@ catalog:
   '@deepseek-ai/node-addon-system': 0.1.2
 
   # Multi-provider LLM engine consumed by @apsis-ai/llm-pi (MIT, zero runtime patches)
-  '@earendil-works/pi-ai': ^1.10.0
+  '@earendil-works/pi-ai': ^1.12.0
 
   # vetted MIT community plugins & test utilities
   dshmarket: 1.88.11

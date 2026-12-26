@@ -49,7 +49,11 @@ describe('pi-ai@1.10.0 catalog registry and drift gates', () => {
 
   it('tracks pi-ai@1.10.0 compat fields for Google, OpenAI Completions, Anthropic, and Bedrock', () => {
     expect(knownCompatFieldsForApi('google-generative-ai')?.has('supportsStrictMode')).toBe(true)
+    expect(knownCompatFieldsForApi('google-generative-ai')?.has('thinkingConfig')).toBe(true)
+    expect(knownCompatFieldsForApi('google-generative-ai')?.has('requiresToolCallId')).toBe(true)
     expect(knownCompatFieldsForApi('google-vertex')?.has('supportsStrictMode')).toBe(true)
+    expect(knownCompatFieldsForApi('google-vertex')?.has('thinkingConfig')).toBe(true)
+    expect(knownCompatFieldsForApi('google-vertex')?.has('requiresToolCallId')).toBe(true)
     const completions = knownCompatFieldsForApi('openai-completions')
     expect(completions?.has('requiresNonNullAssistantContent')).toBe(true)
     expect(completions?.has('requiresToolsWithToolHistory')).toBe(true)

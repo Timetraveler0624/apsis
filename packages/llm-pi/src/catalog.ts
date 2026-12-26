@@ -3,7 +3,7 @@
  * per-instance validated catalog overlays (`pi-catalog-cache.json`) and
  * opt-in dynamic providers (`google-ai-ultra`).
  *
- * Upgraded for `@earendil-works/pi-ai@^1.10.0` drift gates.
+ * Upgraded for `@earendil-works/pi-ai@^1.12.0` drift gates.
  */
 
 import { builtinProviders, getAllBuiltinModels, getBuiltinModels } from '@earendil-works/pi-ai/providers/all'
@@ -148,6 +148,18 @@ const PROMPT_CACHE_KEY_MODE_GATE: Record<PiAiPromptCacheKeyMode, true> = {
 
 /** The `prompt_cache_key` modes a profile may name. */
 export const PROMPT_CACHE_KEY_MODES = Object.keys(PROMPT_CACHE_KEY_MODE_GATE) as readonly PiAiPromptCacheKeyMode[]
+
+/** The Google thinking wire formats a profile may name (`@earendil-works/pi-ai@^1.12.0`). */
+export type PiAiGoogleThinkingConfig = NonNullable<GoogleCompat['thinkingConfig']>
+
+/** Drift gate over {@link PiAiGoogleThinkingConfig}; a new upstream format fails compilation until named. */
+const GOOGLE_THINKING_CONFIG_GATE: Record<PiAiGoogleThinkingConfig, true> = {
+  budget: true,
+  level: true,
+}
+
+/** The Google thinking config formats a profile may name. */
+export const GOOGLE_THINKING_CONFIGS = Object.keys(GOOGLE_THINKING_CONFIG_GATE) as readonly PiAiGoogleThinkingConfig[]
 
 /** The request-state placeholders a `chat_template_kwargs` value may name. */
 export type PiAiChatTemplateVar = Extract<ChatTemplateKwargValue, { $var: string }>['$var']
@@ -470,9 +482,11 @@ const MISTRAL_COMPAT_GATE = {
   supportsStrictMode: 'offer',
 } as const satisfies Record<keyof MistralConversationsCompat, CompatDisposition>
 
-/** Drift gate over every `GoogleCompat` field (new in `@earendil-works/pi-ai@^1.10.0`). */
+/** Drift gate over every `GoogleCompat` field (`@earendil-works/pi-ai@^1.12.0`). */
 const GOOGLE_COMPAT_GATE = {
   supportsStrictMode: 'offer',
+  thinkingConfig: 'offer',
+  requiresToolCallId: 'offer',
 } as const satisfies Record<keyof GoogleCompat, CompatDisposition>
 
 /** Every wire protocol pi-ai gives a compat type. */
@@ -553,6 +567,10 @@ export interface PiAiCompatProfile {
   supportsMaxOutputTokens?: boolean
   /** Whether the endpoint accepts `strict` in tool definitions; completions, Responses, Bedrock, Mistral, Google. */
   supportsStrictMode?: boolean
+  /** Google thinking wire format (`budget` token budget vs `level` enum); `google-generative-ai` and `google-vertex`. */
+  thinkingConfig?: PiAiGoogleThinkingConfig
+  /** Whether function calls and responses must carry explicit tool call IDs; `google-generative-ai` and `google-vertex`. */
+  requiresToolCallId?: boolean
   /** Prompt-cache marker convention; `openai-completions`. */
   cacheControlFormat?: NonNullable<OpenAICompletionsCompat['cacheControlFormat']>
   /**

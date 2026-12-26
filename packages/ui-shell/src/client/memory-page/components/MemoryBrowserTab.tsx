@@ -679,9 +679,13 @@ export function MemoryBrowserTab({
     !isLoading &&
     displayedItems.length === 0 &&
     !hasAnyStoredMemories
-  const atomicCategoryOptions: readonly CategoryFilter[] = isFreshEmpty
-    ? ['all']
-    : ['all', 'facts_and_prefs', 'experiences', 'observations', 'passersby']
+  const atomicCategoryOptions: readonly CategoryFilter[] = [
+    'all',
+    'facts_and_prefs',
+    'experiences',
+    'observations',
+    'passersby',
+  ]
   const selectCategory = (next: CategoryFilter): void => {
     if (next === categoryFilter) return
     listReqRef.current++
@@ -696,43 +700,39 @@ export function MemoryBrowserTab({
       {/* Toolbar */}
       <div className={css.toolbar}>
         <div className={css.toolbarPrimaryRow}>
-          {!isFreshEmpty ? (
-            <form className={css.searchForm} onSubmit={handleSearchSubmit}>
-              <div className={css.queryFieldWrap}>
-                <SettingsInput
-                  type="search"
-                  value={searchDraft}
-                  disabled={journalActive}
-                  placeholder={t('memoryPage.memories.searchPlaceholder')}
-                  aria-label={t('memoryPage.memories.searchPlaceholder')}
-                  data-testid="memory-search-input"
-                  onChange={event => setSearchDraft(event.target.value)}
-                />
-              </div>
+          <form className={css.searchForm} onSubmit={handleSearchSubmit}>
+            <div className={css.queryFieldWrap}>
+              <SettingsInput
+                type="search"
+                value={searchDraft}
+                disabled={journalActive}
+                placeholder={t('memoryPage.memories.searchPlaceholder')}
+                aria-label={t('memoryPage.memories.searchPlaceholder')}
+                data-testid="memory-search-input"
+                onChange={event => setSearchDraft(event.target.value)}
+              />
+            </div>
+            <SettingsButton
+              type="submit"
+              size="sm"
+              variant="default"
+              disabled={journalActive || searchLoading || !searchDraft.trim()}
+              data-testid="memory-search-submit"
+            >
+              {t('memoryPage.memories.searchAction')}
+            </SettingsButton>
+            {(isSearchMode || searchDraft.trim().length > 0) && (
               <SettingsButton
-                type="submit"
                 size="sm"
-                variant="default"
-                disabled={journalActive || searchLoading || !searchDraft.trim()}
-                data-testid="memory-search-submit"
+                variant="ghost"
+                onClick={handleClearSearch}
+                disabled={journalActive}
+                data-testid="memory-search-clear"
               >
-                {t('memoryPage.memories.searchAction')}
+                {t('memoryPage.memories.clearSearch')}
               </SettingsButton>
-              {(isSearchMode || searchDraft.trim().length > 0) && (
-                <SettingsButton
-                  size="sm"
-                  variant="ghost"
-                  onClick={handleClearSearch}
-                  disabled={journalActive}
-                  data-testid="memory-search-clear"
-                >
-                  {t('memoryPage.memories.clearSearch')}
-                </SettingsButton>
-              )}
-            </form>
-          ) : (
-            <div />
-          )}
+            )}
+          </form>
 
           <div className={css.toolbarActions}>
             <SettingsButton
@@ -790,7 +790,7 @@ export function MemoryBrowserTab({
             </div>
           )}
 
-          {!isFreshEmpty && !journalView && (
+          {!journalView && (
             <>
               <div
                 className={css.filterOverlayGroup}
@@ -885,7 +885,7 @@ export function MemoryBrowserTab({
           )}
         </div>
 
-        {!isFreshEmpty && !journalView && (indexStats || (isSearchMode && searchResult)) && (
+        {!journalView && (indexStats || (isSearchMode && searchResult)) && (
           <div className={css.statsLine}>
             {isSearchMode && searchResult ? (
               <span>
@@ -1063,15 +1063,6 @@ export function MemoryBrowserTab({
             {isSearchMode ? (
               <SettingsButton size="sm" variant="default" onClick={handleClearSearch}>
                 {t('memoryPage.memories.clearSearch')}
-              </SettingsButton>
-            ) : isFreshEmpty && !includeArchived ? (
-              <SettingsButton
-                size="sm"
-                variant="default"
-                data-testid="memory-empty-view-archived"
-                onClick={() => setIncludeArchived(true)}
-              >
-                {t('memoryPage.memories.includeArchived')}
               </SettingsButton>
             ) : null}
           </div>

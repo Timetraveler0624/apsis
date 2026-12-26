@@ -2998,7 +2998,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       ).toBe(true)
     })
 
-    // 2. Empty scenario: 0-item memories hides search/filter toolbar noise; empty identities shows 未设置 & inline CTA
+    // 2. Empty scenario: 0-item memories keeps stable search/filter toolbar without jumping across tabs; empty identities shows 未设置 & inline CTA
     await withMountedDom(async ({ container, root }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh', scenario: 'empty' })
 
@@ -3014,12 +3014,17 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       })
 
       expect(container.querySelector('[data-testid="memory-items-empty"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="memory-search-input"]')).toBeNull()
+      expect(container.querySelector('[data-testid="memory-items-empty"]')!.textContent).toContain(
+        tZh('memoryPage.memories.emptyFreshTitle'),
+      )
+      expect(container.querySelector('[data-testid="memory-empty-view-archived"]')).toBeNull()
+      expect(container.querySelector('[data-testid="memory-search-input"]')).not.toBeNull()
       expect(
         container
           .querySelectorAll('button[role="radio"]')
           .some(b => b.textContent === tZh('memoryPage.memories.category.passersby')),
-      ).toBe(false)
+      ).toBe(true)
+      expect(container.querySelector('[data-testid="memory-filter-archived"]')).not.toBeNull()
 
       // Left rail shows 未设置 rather than duplicating 我的身份
       const navIdentities = container.querySelector('[data-testid="memory-nav-user-personas"]')!

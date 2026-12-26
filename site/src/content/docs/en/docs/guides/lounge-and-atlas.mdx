@@ -1,0 +1,109 @@
+---
+title: Lounge & 3D Star Atlas
+description: Invite multiple AI Partners into a shared Lounge room, and use the 3D Star Atlas to navigate sessions by Partner or workspace, tile floating windows, and archive or delete safely.
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Beyond 1-on-1 threads, Apsis offers two spatial views that step outside a linear sidebar: **Lounge** brings multiple Partners into one room to exchange perspectives, and the **3D Star Atlas** lays out every session across your Partners and workspaces on an interactive canvas with floating windows.
+
+## Multi-Partner Lounge
+
+Open **Lounge** from the left rail and pick at least **2 Partners** to create a room. Use the room drawer anytime to add or remove members, focus a member card and press `Alt+↑` / `Alt+↓` to adjust default speaking order, or assign a room-specific identity from **Partners → My Identities**.
+
+### Three routing modes
+
+Choose how Partners take turns based on the pace of the discussion:
+
+| Mode | Behavior | Best for |
+| :--- | :--- | :--- |
+| **Contextual** (default) | After each message you send, the auxiliary model runs a lightweight routing pass and selects the 1 to N most relevant Partners to reply in order. | Open discussions and brainstorming where the best-suited voice should jump in first |
+| **@Mention only** | Partners listen quietly and only respond when explicitly addressed via `@agentId`, `@DisplayName`, or `@all` / `@everyone`. | Targeted questions or polling specific roles one at a time |
+| **Everyone replies** | Every human message prompts all room members to reply once in roster order. | Design reviews or decisions where you want every perspective represented |
+
+Explicit `@` mentions always take highest priority, regardless of the active routing mode.
+
+### Single-pass routing and instant human interrupt
+
+Group rooms with multiple models can easily spiral into endless AI-to-AI chatter or force you to wait while redirecting a topic. Lounge constrains both at the routing kernel:
+
+- **Strict single-pass routing**: Each human message triggers one routing pass. Even if a Partner writes `@` to reference another member inside its reply, Apsis **never** triggers secondary AI relay hops or infinite reply loops, keeping discussions grounded and token usage predictable.
+- **Instant human interrupt**: While a Partner is streaming or others are queued, sending a new message—or clicking **Send now**—immediately clears the remaining queue and aborts the active stream within milliseconds so your new direction takes effect right away. You can also click **Stop relay** anytime to halt the room outright. If you disable auto-interrupt in room settings, sending a message still clears the queued speakers and waits for the current speaker to finish before processing your new prompt.
+
+### Strict private memory isolation
+
+Lounge always runs in **Chat mode** (`apsis-chat`), and room memory is restricted to **Read-only** or **Off**. Group conversations **never write back** to any Partner's private long-term memory.
+
+Before each Partner speaks, Apsis builds an isolated perspective projection: that speaker sees only its own private recalled memories plus any **Shared Memory** enabled for the room. Other Partners' private recall blocks and internal reasoning are stripped before the request is sent, preventing cross-Partner leaks.
+
+### Experimental Hide human identity mode
+
+Room settings include an experimental **Hide human identity** switch. When enabled, the context drops the distinction between human and AI speakers, normalizes message prefixes to plain display names, and shuffles member order. Turn this on when you want Partners to debate or explore viewpoints on equal footing rather than deferring to the questioner.
+
+<details>
+<summary>Under the hood: perspective projection, room attachments, and slash commands</summary>
+
+- **Perspective projection**: A pure function (`projectMessagesForSpeaker`) strips all private recall blocks where `visibleTo !== speaker.agentId` along with other Partners' thinking and tool blocks before each inference call. Other members' messages are mapped to the `user` role with a speaker prefix, and forged speaker headers are escaped to keep cross-model reasoning blocks valid.
+- **Room attachment limits**: Images (PNG / JPEG / WebP) up to `4 MiB` each; UTF-8 text files up to `512 KiB`; larger audio and video files upload over the streaming media route.
+- **Slash commands**: `/group list`, `/group create`, `/group mode`, `/group roster`, `/group stop`, and `/group compact`.
+
+</details>
+
+## 3D Star Atlas
+
+When several coding projects, everyday chats, and Lounge rooms run concurrently, a flat sidebar stretches fast. Click **Atlas** in the left rail to view every conversation as a three-dimensional starfield where lookup, side-by-side comparison, and cleanup live on one canvas.
+
+### Two lenses and three zoom levels
+
+- **Two lenses**: Switch immediately between **Partners** and **Workspaces** in the top bar. Both views keep dedicated clusters for **Lounge**, **Daily Chat**, and the **Archive Black Hole**.
+- **Three zoom levels**:
+  1. **Galaxy**: Bird's-eye view of every star system and active cluster.
+  2. **System**: Zoom into a single Partner or workspace to browse all of its session planets.
+  3. **Planet**: Focus on a specific conversation, encircled by orbiting satellites for code, documents, images, and videos created in that thread.
+- **Kuiper belt depth and star styles**: Adjust the outer **Kuiper belt** span across recent, balanced, or full history, and switch between volumetric stars and classic halo flare rendering.
+
+### Camera gestures, floating Windows, and `Alt+T` tiling
+
+Left-click enters a system or opens a session planet as a floating window; left-drag orbits in 3D; right-click steps back a level; right-drag pans the camera; scrolling zooms. Press `/` to focus Atlas search, `R` or `0` to fly back to **Galaxy** view, and `Esc` to dismiss overlays or step back one level at a time.
+
+- **Multiple floating Windows**: Open several session **Windows** simultaneously to compare threads side by side. Past the soft window limit, the oldest unfocused window minimizes automatically to the bottom tray without losing state.
+- **Free arrangement and `Alt+T` tiling**: Drag window tabs out into standalone panels or merge them back together. Press **`Alt+T`** (or click **Tile**) to arrange all visible windows neatly across the canvas, and press it again to restore your previous layout. Click the expand icon in a window's top-right corner anytime to jump into full focused chat view.
+
+### Archive Black Hole: Horizon archiving vs. Singularity deletion
+
+The **Archive Black Hole**—along with an on-demand black-hole portal that appears in the bottom-right corner whenever you drag a star or planet—uses two concentric rings to physically separate shelving from permanent removal:
+
+- **Drop onto the outer Horizon (archive, reversible anytime)**:
+  - Drop a **session planet** → Archives the session into the accretion disk. You can enter the black hole to inspect archived threads read-only, and drag any planet past the dashed escape boundary to restore it to its original system.
+  - Drop a **workspace star, Partner star, or Lounge cluster** from Galaxy view → Batch-archives all idle sessions beneath it (skipping active runs) while leaving the workspace, Partner, and Lounge room intact.
+- **Drop into the central Singularity (permanent delete, with confirmation)**:
+  - Drop a **session planet** → Opens a confirmation dialog to permanently delete the session, its cascaded child sessions, and its exclusive memories (with a fallback button inside the dialog to keep it in the Archive Black Hole instead).
+  - Drop a **workspace star** → Opens the workspace removal dialog to clear the workspace entry along with its sessions and exclusive memories.
+  - Drop a non-default **Partner star** → Opens the Partner deletion dialog, where you can purge memory or uncheck deletion to retain the archive under **Partners → Idle Memories**.
+  - **Hard guards**: The default Partner and the Lounge entry cannot be deleted via the Singularity; dropping them there is intercepted with a prompt to use the outer Horizon for batch archiving instead.
+
+<Aside type="caution" title="Local folders and source files on disk are never deleted">
+Whether you drop a workspace star into the **Singularity** in the 3D Star Atlas or remove a project from the sidebar, the operation is **strictly limited to Apsis's internal workspace record, conversation history, and exclusive memories**.
+
+Your real folders, Git repositories, documents, and source files on disk are **never deleted or modified**, and you can re-add the workspace anytime.
+</Aside>
+
+## Further reading
+
+<CardGrid>
+  <LinkCard
+    title="Partners & Personas"
+    description="Reorder Partners, link external Markdown personas, and manage My Identities."
+    href="/en/docs/guides/partners-and-persona/"
+  />
+  <LinkCard
+    title="Chat Workflow"
+    description="Use /btw side questions, smart prompt editing, and branching to keep long threads clean."
+    href="/en/docs/guides/chat-workflow/"
+  />
+  <LinkCard
+    title="Shortcuts & Slash Commands"
+    description="Full keyboard shortcut reference for Star Atlas, Lounge, and everyday chat."
+    href="/en/docs/reference/shortcuts-and-commands/"
+  />
+</CardGrid>

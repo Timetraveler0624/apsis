@@ -1,0 +1,121 @@
+---
+title: 文档总览
+description: Apsis（星回）官方文档入口：按快速上手、日常与进阶、精确查表三层组织，并附面向 AI 工具的 /llms.txt 索引。
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+欢迎来到 **Apsis（星回）** 官方文档。整套文档按使用深度分为三层，你可以按当下的需要直接翻到对应位置：
+
+- **上手**：花三分钟装好应用、接上第一个模型，跑通第一段对话或本地任务。
+- **日常与进阶**：涵盖日常体验、伙伴世界与可扩展生态，先讲清核心思路，再展开具体用法和边界。
+- **精确查表**：把快捷键、斜杠指令、本地目录、隐私边界和排障方案整理成字典式参考页，随查随用。
+
+<Aside type="tip" title="给 AI 工具阅读文档">
+  如果你想让 AI 助手或编码代理直接了解 Apsis，可以将站点根目录的 [`/llms.txt`](/llms.txt) 交给它。这份纯文本索引汇总了全站页面标题、摘要与链接。
+</Aside>
+
+## 快速上手
+
+<CardGrid>
+  <LinkCard
+    title="认识 Apsis（星回）"
+    description="了解 Apsis 是什么、适合哪些日常与工作场景，以及它的核心体验。"
+    href="/docs/getting-started/welcome/"
+  />
+  <LinkCard
+    title="下载与安装"
+    description="Windows、macOS 与 Linux 的安装包选择、升级方式与卸载数据保留说明。"
+    href="/docs/getting-started/install/"
+  />
+  <LinkCard
+    title="接入第一个模型"
+    description="通过 DeepSeek 账号一键登录、主流厂商 API Key 或本地 Ollama 完成连接。"
+    href="/docs/getting-started/first-model/"
+  />
+  <LinkCard
+    title="第一次对话与工作"
+    description="选好伙伴，分清对话、任务与创造三种模式，用好工作区、权限盾牌与文件附件。"
+    href="/docs/getting-started/first-session/"
+  />
+</CardGrid>
+
+## 日常体验与伙伴世界
+
+<CardGrid>
+  <LinkCard
+    title="AI 伙伴与人设"
+    description="创建与排序多位伙伴，管理自定义人设或外部 Markdown，以及恢复闲置记忆。"
+    href="/docs/guides/partners-and-persona/"
+  />
+  <LinkCard
+    title="长期记忆与叙事日记"
+    description="理解核心记忆、公共记忆、叙事日记与空闲后台整理，随时查看召回并遗忘条目。"
+    href="/docs/guides/memory-and-journal/"
+  />
+  <LinkCard
+    title="多伙伴客厅与 3D 星图"
+    description="把多位伙伴请进同一间客厅讨论，并用 3D 星图浏览、平铺和归档会话。"
+    href="/docs/guides/lounge-and-atlas/"
+  />
+  <LinkCard
+    title="高效对话技巧"
+    description="使用旁路追问、编辑提问与分支续聊、大体积音视频播放以及透明反馈。"
+    href="/docs/guides/chat-workflow/"
+  />
+  <LinkCard
+    title="雨夜氛围、主题与更新"
+    description="切换十套内置主题、调节雨窗环境与动效挡位，了解应用更新与界面切换方式。"
+    href="/docs/guides/appearance-and-updates/"
+  />
+</CardGrid>
+
+## 进阶能力与可扩展生态
+
+<CardGrid>
+  <LinkCard
+    title="MCP 服务器与凭据管理"
+    description="接入本地 stdio 与远程 HTTP MCP 工具，并安全管理本地凭据引用。"
+    href="/docs/advanced/mcp-servers/"
+  />
+  <LinkCard
+    title="技能、插件与自定义模式"
+    description="逛工坊插件市场、安装本地技能，在创造模式下定制专属工作模式。"
+    href="/docs/advanced/skills-and-presets/"
+  />
+  <LinkCard
+    title="子智能体团队、ACP 与代码智能"
+    description="启用多智能体协同、接入外部编码子代理，以及零配置自动 LSP。"
+    href="/docs/advanced/subagents-and-lsp/"
+  />
+  <LinkCard
+    title="自动化触发器、联网与终端/Office"
+    description="配置六类后台触发器、模型联网路由、独立浏览器预览与右栏工作台。"
+    href="/docs/advanced/automations-and-web/"
+  />
+</CardGrid>
+
+## 精确参考手册
+
+<CardGrid>
+  <LinkCard
+    title="快捷键与斜杠指令全表"
+    description="桌面全局热键、页面快捷键与全部斜杠指令的精确速查表。"
+    href="/docs/reference/shortcuts-and-commands/"
+  />
+  <LinkCard
+    title="数据目录、隔离模式与文件结构"
+    description="本地运行模式、端口隔离、记忆库纯文本目录树与诊断日志说明。"
+    href="/docs/reference/data-and-storage/"
+  />
+  <LinkCard
+    title="隐私边界、本地数据与安全模型"
+    description="本地凭据隔离、无痕会话、权限与目录边界，以及全部按需联网清单。"
+    href="/docs/reference/privacy-and-security/"
+  />
+  <LinkCard
+    title="常见问题与排障手册"
+    description="覆盖安装权限、模型与更新网络回退、本地向量镜像与常见报错排查。"
+    href="/docs/reference/troubleshooting/"
+  />
+</CardGrid>

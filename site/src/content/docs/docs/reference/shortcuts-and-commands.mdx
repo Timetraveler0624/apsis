@@ -1,0 +1,134 @@
+---
+title: 快捷键与斜杠指令全表
+description: Apsis 桌面端全局热键、窗口缩放、页面级快捷键，以及全部内置与上游斜杠指令的精确语法参考。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+本页列出 Apsis（星回）当前版本的所有桌面端热键、页面级快捷键与斜杠指令精确契约。
+
+## 桌面端全局热键与窗口缩放
+
+仅在桌面客户端生效；Web 端由浏览器接管窗口级快捷键。
+
+| 功能 | 作用域 | 默认按键 | 覆盖与配置方式 |
+| :--- | :--- | :--- | :--- |
+| **呼出 / 隐藏主窗口** | 系统全局 | `prod`：`Alt+Shift+S`<br />`dev` / `custom`：`Alt+Shift+D`<br />`clean`：禁用（`null`） | 在 `设置 → 快捷键` 录制修改、禁用或重置；启动参数 `--hotkey <accelerator>`（至少含 1 个修饰键）或 `--no-hotkey` 可临时覆盖 |
+| **放大界面** | 桌面窗口 | `Ctrl` / `Cmd` + `=` 或 `+` | 缩放范围 `0.5x – 2.0x`，步进 `0.1` |
+| **缩小界面** | 桌面窗口 | `Ctrl` / `Cmd` + `-` | 缩放范围 `0.5x – 2.0x`，步进 `0.1` |
+| **重置缩放** | 桌面窗口 | `Ctrl` / `Cmd` + `0` | 重置为 `1.0x` |
+
+## Apsis 页面级快捷键
+
+下表列出由 Apsis 壳层注册或接管的全部页面级快捷键。
+
+| 功能 | 内部标识 / 区域 | Windows & Linux | macOS | 行为说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| **展开 / 收起左侧栏** | `sidebar.left.toggle` | 桌面：`Ctrl+B`<br />Web：`Ctrl+Alt+B`（兼容 `Ctrl+B`） | 桌面：`⌘+B`<br />Web：`⌘+⌥+B`（兼容 `⌘+B`） | 切换左侧会话抽屉显示 |
+| **打开 / 关闭设置页** | `apsis.settings.open` | 桌面：`Ctrl+Shift+,`<br />Web：`Ctrl+,` | 桌面：`⌘+⇧+,`<br />Web：`⌘+,` | 开关全屏 Apsis 设置页 |
+| **切换 Apsis / 原生 DSH 界面** | `apsis.ui.toggle` | `Ctrl+Alt+Shift+U` | `⌘+⌥+⇧+U` | 热切换 Apsis 界面与原生 DSH 界面，桌面与 Web 通用 |
+| **聚焦抽屉会话搜索** | 拦截 `session.search` | `Ctrl+K` | `⌘+K` | 展开左侧抽屉并聚焦会话搜索框（跟随 `session.search` 改键） |
+| **切换右栏文件树 / 终端** | 右栏引导快捷键 | 文件：`Ctrl+P`<br />终端：`` Ctrl+` `` | 文件：`⌘+P`<br />终端：`` Ctrl+` `` | 运行期同步读取上游快捷键目录 |
+| **对话大纲声呐跳转** | 对话流右侧大纲 | `Alt+↑` / `Alt+↓` | `⌥+↑` / `⌥+↓` | 在多轮对话中按轮次上下跳转定位 |
+| **停止流式生成** | 输入区 | 连按两次 `Esc` | 连按两次 `Esc` | 首次按弹出「再按一次 Esc 停止生成」提示，窗口期内二次按触发停止 |
+| **提交编辑提问** | 行内消息编辑框 | `Enter` / `Ctrl+Enter` | `Enter` / `⌘+Enter` | 提交修改并重发或分支；`Shift+Enter` 换行 |
+| **调整左侧栏伙伴顺序** | 左侧导航栏 | `Alt+↑` / `Alt+↓` | `⌥+↑` / `⌥+↓` | 焦点位于伙伴头像时调整显示顺序 |
+| **调整客厅成员顺序** | 客厅房间抽屉 | `Alt+↑` / `Alt+↓` | `⌥+↑` / `⌥+↓` | 焦点位于成员卡片时调整默认发言顺序 |
+| **星图搜索聚焦** | 3D 星图 | `/` | `/` | 非输入态、无修饰键按下，聚焦星图搜索框 |
+| **星图浮窗平铺 / 恢复** | 3D 星图 | `Alt+T` | `⌥+T` | 切换全部可见浮窗的智能平铺与原布局 |
+| **星图重置视角** | 3D 星图 | `R` 或 `0` | `R` 或 `0` | 非输入态、无修饰键按下，飞回「星海总览」并重置镜头 |
+| **关闭浮层 / 退回上级** | 星图 / 工坊 / 抽屉 | `Esc` | `Esc` | 星图内依次关闭弹窗、浮窗托盘、卫星检视器并逐层退回；关闭工坊页、浮起抽屉与确认对话框 |
+
+<Aside type="note" title="上游内置基础快捷键">
+应用内通用基础快捷键与系统固定快捷键由上游 DSH 运行期动态提供，涵盖「应用导航」「输入」「菜单」「审批确认」四组并支持自定义改键与冲突检测。完整实时键位请以应用内 **设置 → 快捷键** 与「查看系统固定快捷键」目录为准。
+</Aside>
+
+## 斜杠指令全表
+
+在聊天输入框键入 `/` 可唤起指令菜单。Apsis 的斜杠指令按可见性与来源分为三类。
+
+### A. Apsis `/` 菜单默认可见指令
+
+| 指令 | 语法 | 适用范围与行为 |
+| :--- | :--- | :--- |
+| **`/btw`** | `/btw <问题>` | 基于当前主会话最新已完成轮次发起旁路追问分支，不破坏主会话缓存，记忆模式自动单调降级为 `readonly` 或 `incognito`。仅限已开聊的 1v1 主会话；空白会话、子代理会话、客厅群聊与未转正的 `/btw` 分支内禁用。 |
+| **`/feedback`** | `/feedback [简述]` | 打开透明反馈表单提交问题、建议或导出诊断包；子代理会话内禁用。 |
+| **`/ui-mode`** | `/ui-mode` | 一键在 Apsis 界面与原生 DSH 界面之间热切换；任意会话可用。 |
+
+### B. Apsis 保留的命令行指令
+
+以下四组指令在 Apsis UI 的 `/` 下拉菜单中默认隐藏（对应功能已收归图形界面），但在 Apsis 输入框直接完整键入或切回原生 DSH 界面后均可直接执行。
+
+#### `/agent`（伙伴管理）
+
+| 子命令 | 语法 | 行为说明 |
+| :--- | :--- | :--- |
+| `list` | `/agent list` | 列出所有已注册伙伴及当前活跃标识 |
+| `status` | `/agent status` | 查看当前会话绑定的伙伴与锁定状态 |
+| `use` | `/agent use <id>` | 开聊前将当前空白会话绑定到指定伙伴（首轮发送后锁定） |
+| `active` | `/agent active <id>` | 将指定伙伴设为全局默认伙伴 |
+| `create` | `/agent create <id> <name>` | 新建伙伴（`id` 须匹配 `/^[a-z0-9][a-z0-9_-]{0,47}$/`） |
+| `link` | `/agent link <id> <path.md>` | 为伙伴关联本地外部 Markdown 人设文件（拒绝 `~/.dsh` 与 `$DSH_HOME/memory`） |
+| `unlink` | `/agent unlink <id>` | 解除伙伴的外部 Markdown 人设关联 |
+| `model` | `/agent model <id> <provider>/<model>` | 为伙伴设置专属主模型路由 |
+| `clear` | `/agent clear` | 清除伙伴的专属主模型覆写，恢复跟随全局默认主模型 |
+
+#### `/mode`（模式预设与转任务）
+
+| 子命令 | 语法 | 行为说明 |
+| :--- | :--- | :--- |
+| `status` | `/mode status` | 查看当前会话模式预设与锁定状态 |
+| `chat` | `/mode chat` | 开聊前切换至对话模式（`apsis-chat`） |
+| `task` | `/mode task [handoff note]` | 空白会话直接切至任务模式（`apsis-task`）；已开聊的对话会话则自动摘要交接并新开任务会话 |
+| `creator` | `/mode creator` | 开聊前切换至创造模式（`apsis-creator`） |
+| `<customPresetId>` | `/mode <customPresetId>` | 开聊前切换至已安装的自定义模式预设 |
+
+#### `/group`（多伙伴客厅）
+
+| 子命令 | 语法 | 行为说明 |
+| :--- | :--- | :--- |
+| `list` | `/group list` | 列出全部客厅房间 |
+| `create` | `/group create <id1> <id2> [title]` | 创建多伙伴客厅（至少 2 位成员） |
+| `mode` | `/group mode <mention_and_judge\|mention_only\|round_robin>` | 切换当前客厅发言路由模式（情境发言 / 指定发言 / 全员回复） |
+| `roster` | `/group roster <id1> <id2...>` | 更新当前客厅成员列表与顺序 |
+| `stop` | `/group stop` | 立即中止当前发言流并清空待发言队列 |
+| `compact` | `/group compact` | 手动触发当前客厅会话的中立第三人称上下文压缩 |
+
+#### `/memory`（长期记忆全量 14 条子命令）
+
+| # | 语法 | 权限 / 前置条件 | 行为说明 |
+| :--- | :--- | :--- | :--- |
+| 1 | `/memory status` | 任意（默认子命令） | 查看当前伙伴的记忆模式、活跃条目数、索引与向量模型状态 |
+| 2 | `/memory search <q>` | 任意（非 `incognito`） | 执行 FTS5 + 向量混合检索并返回命中条目 ID 与来源 |
+| 3 | `/memory note <text>` | 需 `write` 模式 | 写入一条随手记 / 记忆条目 |
+| 4 | `/memory forget <itemId> [reason]` | 需 `write` 模式 | 移除指定记忆条目、写入 `.forgotten.jsonl` 墓碑并同步擦除诊断日志 |
+| 5 | `/memory delete-session <sid>` | 需 `write` 模式 | 级联删除指定历史会话及其派生记忆（禁止自删当前活跃会话） |
+| 6 | `/memory proposals` | 任意 | 列出 `inbox/growth_proposals.md` 中待审的成长建议 |
+| 7 | `/memory proposal-accept <id> [targetRelPath]` | 需 `write` 模式 | 审批采纳指定成长建议，自动备份旧版后写入目标文件 |
+| 8 | `/memory proposal-reject <id>` | 需 `write` 模式 | 拒绝指定成长建议 |
+| 9 | `/memory handoff` | 任意 | 查看当前伙伴的跨会话衔接摘要（`HANDOFF.md`） |
+| 10 | `/memory dream` | 需 `write` 模式 | 立即手动触发一次后台整理（Dreaming） |
+| 11 | `/memory history-preview` | 任意 | 预览当前伙伴尚未纳管的历史会话数量与预计 Token 消耗 |
+| 12 | `/memory history-import [max]` | 需 `write` 模式 | 将历史旧会话按上限批次导入后台整理（历史补录） |
+| 13 | `/memory mode <write\|readonly\|incognito>` | 仅开聊前可切换 | 设定当前空白会话的记忆模式（开启 / 只读 / 关闭） |
+| 14 | `/memory rebuild` | 任意 | 从纯文本 `$DSH_HOME/memory/` 重建外置 `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite` 索引 |
+
+### C. 预设显式挂载与禁用的上游指令
+
+| 指令 | 挂载状态 | 适用预设与行为 |
+| :--- | :--- | :--- |
+| **`/plan`** (`plan-mode`) | 按预设挂载 | 仅在 `apsis-task`、`apsis-creator`、`apsis` 中启用（`apsis-chat` 已移除）。进入只读规划态并在完成后呈现方案审批，保持工具目录稳定。 |
+| **`/compact`** (`command-compact`) | 全部预设挂载 | 在 `apsis-chat`、`apsis-task`、`apsis-creator`、`apsis` 均可用，触发手动上下文压缩。 |
+| **`/goal`** (`command-goal` + `tool-goal`) | 按预设挂载 | 仅在 `apsis-task`、`apsis-creator`、`apsis` 中启用（`apsis-chat` 已移除）。 |
+| **`/permission`** | 基座全局可用 | 会话级切换执行权限策略（`read-only` / `workspace-write` / `danger-full-access`）。 |
+| **上游 `command-feedback`** | **已显式禁用** | 在 `@apsis-ai/bundle-app` 中关闭，统一由 Apsis 自建 `/feedback` 接管。 |
+
+<Aside type="tip" title="其他上游基础指令">
+诸如基础清屏或会话控制类指令由上游 DSH 依赖包按版本提供，请直接以聊天输入框内键入 `/` 展示的实时目录为准。
+</Aside>
+
+## 延伸阅读
+
+- [数据目录、隔离模式与文件结构](/docs/reference/data-and-storage/)
+- [常见问题与排障手册](/docs/reference/troubleshooting/)
+- [高效对话工作流](/docs/guides/chat-workflow/)

@@ -1,0 +1,200 @@
+---
+title: 技能、工坊与自定义模式
+description: 理解技能目录分层与对话模式白名单机制，使用工坊管理插件与自动化，并在创造模式下定制专属预设与本地扩展包。
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+在 Apsis 中，**技能（Skills）** 负责沉淀可复用的操作规程与脚本，**工坊（Workshop）** 集中管理插件、市场与自动化，**自定义模式预设（Presets）** 则把一组工具和规则打包成独立的会话形态。日常闲聊保持轻量，专业工作流按需装入。
+
+## 技能目录分层与加载规则
+
+Apsis 从两层用户目录发现技能，并在工程模式中附带内置系统技能。
+
+| 目录层 | 路径 | 作用域与用途 |
+| :--- | :--- | :--- |
+| **全局共享目录** | `~/.agents/skills`（受 `DSH_AGENTS_HOME` 控制） | 跨 `prod`、`dev` 与其他兼容 Agent 工具共享通用技能；使用 `clean` 模式或 `--isolate-agents` 时自动隔离 |
+| **环境隔离目录** | `$DSH_HOME/skills` | 仅在当前 Apsis 数据目录内生效，适合存放与当前环境绑定的私有技能 |
+| **内置系统技能** | 随应用内置，挂载于 `apsis-task` 与 `apsis-creator` | 包含 `dsh-doc`（基座参考）与 `apsis-doc`（Apsis 配置与架构指南及安全脚本），按需读取，空闲零额外工具开销 |
+
+### 本地技能的最小目录结构
+
+在 `~/.agents/skills/` 或 `$DSH_HOME/skills/` 下新建以 kebab-case 命名的文件夹，放入包含 YAML frontmatter 的 `SKILL.md` 即可被发现（也支持单 `.md` 文件）：
+
+```text
+~/.agents/skills/
+└─ release-notes/
+   ├─ SKILL.md          # 必填：含 name 与 description frontmatter 及指令正文
+   ├─ references/       # 可选：按需查阅的参考规范
+   └─ scripts/          # 可选：配套执行脚本
+```
+
+```markdown
+---
+name: release-notes
+description: 按提交记录整理简洁的版本更新日志，适合发版前审校使用。
+---
+
+# 版本日志整理规程
+
+1. 按「新增 / 调整 / 修复」三组归纳变更。
+2. 每条只写用户可感知的变化，不照搬内部提交哈希。
+```
+
+### 为什么对话模式（`apsis-chat`）默认隐藏全局技能？
+
+全局目录 `~/.agents/skills` 里往往堆满代码工程、构建脚本与文档转换技能。**对话模式（`apsis-chat`）** 只面向轻量交流，默认仅开放 10 个核心对话、记忆、联网与辅助工具，**自动屏蔽全局与本地工程技能目录**，避免冗长的 `<available_skills>` 清单挤占上下文 Token，同时保证对话前缀缓存稳定。
+
+如果你希望某位伙伴在对话模式里也能调用少数轻量技能（例如特定的写作风格或资料整理卡片），可以通过伙伴级的技能白名单按需开放。
+
+### 伙伴级技能显隐控制
+
+每位伙伴在 `$DSH_HOME/agents/profiles.json` 中都支持可选的 `skillFilter` 配置，用来做精细的显隐隔离（可在任务或创造模式中让伙伴协助写入，或按需维护）：
+
+```json
+{
+  "agentId": "editor",
+  "skillFilter": {
+    "chatAllowedSkills": ["release-notes"],
+    "blockedSkills": ["legacy-deploy-script"]
+  }
+}
+```
+
+- **`chatAllowedSkills`（仅 `apsis-chat` 生效）**：对话模式白名单。留空或省略时，该伙伴在对话模式下不挂载 `skill` 工具，完全保持纯净对话；填入技能名后，仅开放白名单内的技能。多伙伴客厅群聊固定不开放对话技能白名单。
+- **`blockedSkills`（全模式生效）**：黑名单。从技能注册表与工具执行层双重拦截，隐藏该伙伴在所有模式下都不应使用的技能。
+
+<Aside type="note" title="首轮冻结与状态查看">
+  会话发出第一条消息时，当前伙伴的 `chatAllowedSkills` 与 `blockedSkills` 会自动冻结并随会话持久化，防止中途修改打断上下文缓存。调整后开启新会话即可生效；当前对话生效的技能可在右侧栏 **这段对话 → 已启用技能** 查看。
+</Aside>
+
+## 左侧栏「工坊（Workshop）」入口
+
+点击左侧主导航栏的 **工坊**，可在顶部切换三块扩展能力（按 `Esc` 随时返回对话）：
+
+- **插件（Plugins）**：查看已挂载的扩展模块、启停插件及调整插件级设置（例如在 **工坊 → 插件 → Subagents** 配置子智能体跨模型白名单，或在 **实验性插件** 中安装 Codex / Claude Code 外部编码子代理）。
+- **插件市场（Plugin Market）**：浏览与安装社区及官方提供的扩展包。
+- **自动化（Automations）**：创建与管理 6 类后台触发器规则、运行记录与通知通道，详见 [自动化触发器、联网搜索与工作台工具](/docs/advanced/automations-and-web/)。
+
+## 在「创造模式（`apsis-creator`）」下定制专属模式
+
+内置的 `apsis-chat`、`apsis-task`、`apsis-creator` 预设受保护，不要直接改动核心应用包。当你需要把一套固定的工具边界与提示词做成日常复用模式（例如「只读代码审查」「文献精读」或「纯写作模式」），可以把它打包成独立的本地 Bundle，存放在：
+
+```text
+$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/
+```
+
+**创造模式（`apsis-creator`）** 专为这件事设计：它同时挂载运行时自省工具 `cordis_inspect`、包管理工具 `plugin_manager`、`tool-plugin-market` 以及内置的 `apsis-doc` / `dsh-doc` 技能，让你用自然语言对话就能完成定制。
+
+<Steps>
+
+1. **以「创造」模式开启新会话**
+
+   在首屏选择 **创造（`apsis-creator`）** 模式，直接向伙伴说明你想新建的模式目标、需要保留的工具和必须禁用的能力。
+
+2. **自省并生成双文件本地 Bundle**
+
+   伙伴会先调用 `cordis_inspect` 检查当前可用插件与配置结构，再在 `$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/` 下创建独立的 `package.json` 与 `cordis.patch.yml`（声明新的 `custom-*` 预设 ID，不改动内置预设）。
+
+3. **通过 `plugin_manager` 注册与检查**
+
+   伙伴调用 `plugin_manager`（`action: "install_bundle"`）将目录注册进当前环境，并运行 `list_plugins` 确认新预设激活正常、无损坏诊断。
+
+4. **开启新会话使用新模式**
+
+   会话模式会在发出首条消息时锁定。安装完成后，**请新建一段会话**，即可在首屏模式选择器的 **自定义（Custom）** 菜单中选中它，或在空白会话中输入 `/mode <custom-preset-id>` 切换。
+
+</Steps>
+
+### 最小双文件 Bundle 示例
+
+下面以只读「文献精读模式（`custom-lit-review`）」为例，展示保留联网搜索、网页抓取与工作区只读检查、同时关闭终端与文件写入的标准结构：
+
+**`$DSH_HOME/profiles/apsis/custom-bundles/custom-lit-review/package.json`**
+
+```json
+{
+  "name": "@local/apsis-custom-lit-review",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
+```
+
+**`$DSH_HOME/profiles/apsis/custom-bundles/custom-lit-review/cordis.patch.yml`**
+
+```yaml
+- insert:
+    - id: preset-custom-lit-review
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: custom-lit-review
+        name: 文献精读模式
+        description: 联网搜索、网页抓取与工作区只读查阅，不启用终端与文件写入。
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a helpful AI assistant powered by the {{model}} model.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+```
+
+### 更新、启停与卸载
+
+对已有本地 Bundle 做修改前，建议先在目录外留一份备份或纳入 Git 追踪：
+
+- **原地更新**：已经注册过的 Bundle 再次执行 `install_bundle` 会返回 `already-installed`。直接修改原目录文件，待热重载或重启宿主即可生效。
+- **临时停用**：让伙伴调用 `plugin_manager` 的 `set_bundle`，将目标包名的 `enabled` 设为 `false`。
+- **彻底卸载**：调用 `plugin_manager` 的 `remove_bundle` 移除注册。无论停用还是卸载，内置的对话、任务与创造模式始终保持完整。
+
+<details>
+<summary>底层机制说明：自定义预设中的 <code>persona.config.prefix</code> 如何与伙伴人设叠加</summary>
+
+当自定义预设里的 `persona.config.prefix` 严格等于内置样板句（例如 `You are a helpful AI assistant powered by the {{model}} model.` 或 `You are a helpful AI assistant.`）时，Apsis 会自动将其替换为当前伙伴绑定的 `SOUL.md` 或外部 Markdown 人设。
+
+如果你在 `prefix` 中写的是自定义领域指导语，Apsis 会同时保留当前伙伴的人设与你的自定义指导语，互不覆盖。
+
+</details>
+
+## 延伸阅读
+
+- [第一次对话与工作](/docs/getting-started/first-session/) — 回顾对话、任务、创造三种内置模式的定位差异
+- [AI 伙伴与人设](/docs/guides/partners-and-persona/) — 了解伙伴档案、双轨人设与首轮会话锁定机制
+- [MCP 服务器与凭据管理](/docs/advanced/mcp-servers/) — 通过对话安全扩展外部工具服务
+- [数据目录、隔离模式与文件结构](/docs/reference/data-and-storage/) — 查看 `custom-bundles/` 与 `$DSH_HOME` 完整路径布局

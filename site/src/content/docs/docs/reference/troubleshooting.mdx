@@ -1,0 +1,131 @@
+---
+title: 常见问题与排障手册
+description: 按现象、根因与可执行步骤整理 Apsis 在安装更新、本地向量模型、端口与隔离、界面模式、长期记忆与 MCP 中的高频排障方案。
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+本页按「现象 → 根因 → 解决步骤」整理高频故障与可复现排查方法。
+
+## 1. macOS 未签名构建首次打开拦截或无法原地自动更新
+
+- **现象**：安装未签名 `.dmg` / `.zip` 后首次打开被 macOS Gatekeeper 拦截；或应用内 `设置 → 系统 → 应用更新` 提示仅支持手动下载新版。
+- **根因**：
+  - 未签名构建（`APSIS_DESKTOP_UNSIGNED=1`）缺少 Apple Developer ID 签名与公证，首次运行会触发 macOS 隔离属性拦截。
+  - 自动更新器在 macOS 上会调用 `/usr/bin/codesign --verify` 严格校验 Apple Developer ID 证书链（`certificate leaf[field.1.2.840.113635.100.6.1.13]`）；未签名或 ad-hoc 签名构建会主动回退为 `manual-download` 状态，不触发 Squirrel 原地覆盖。
+- **解决步骤**：
+  <Steps>
+  1. 首次打开被拦截时，前往 macOS **系统设置 → 隐私与安全性** 点击「仍要打开」；或在终端对应用包清理隔离属性：
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/Apsis.app
+     ```
+  2. 需要升级版本时，点击应用内 **前往发布页** 或直接访问 [GitHub Releases](https://github.com/Timetraveler0624/apsis/releases/latest) 下载对应架构（`arm64` 或 `x64`）的安装包覆盖安装。
+  3. 覆盖安装保留 `~/.apsis` 下的全部伙伴、记忆与配置，无需重新导入。
+  </Steps>
+
+## 2. 国内或受限网络下本地 ONNX 向量模型下载慢或失败
+
+- **现象**：长期记忆语义检索未启用、模型状态持续显示下载中或失败，或诊断日志中 `vectorReady` 为 `false`。
+- **根因**：
+  - 本地向量模型默认使用 `Xenova/paraphrase-multilingual-MiniLM-L12-v2`（缓存于 `$DSH_HOME/cache/models/`），默认下载地址为 `https://huggingface.co`，**当前版本不会自动切换镜像源**。
+  - 网络受限或命中网关认证/劫持 HTML 页时，下载器会拦截非法响应并按 `0s → 15s → 60s → 180s` 退避重试。
+  - **前台不会阻塞**：在模型未就绪或退避期间，记忆召回自动在 `<5ms` 内降级为本地 **SQLite FTS5 关键词检索**，不影响正常对话。
+- **解决步骤**：
+  <Steps>
+  1. 打开 **设置 → 记忆 → HuggingFace 下载源 / 镜像**，手动填入可用的镜像地址，例如：
+     ```text
+     https://hf-mirror.com
+     ```
+  2. 保存后等待模型后台拉取完成（内置 `.part` 断点续传与跨线程 `.download.lock` 锁）。
+  3. 若希望跳过本地 ONNX 下载，可在同一设置页将向量后端切换为 `openai_compatible`（如本机 Ollama `/v1` 端点）、`gemini`，或设为 `disabled`（纯 FTS5 关键词模式）。
+  4. 发起一轮测试对话后，打开 `$DSH_HOME/logs/memory-trace.jsonl` 查看最新一条 `kind: "recall"` 记录，确认 `details.diagnostics.vectorReady` 为 `true`。
+  </Steps>
+
+## 3. 检查更新失败或无法原地自动更新
+
+- **现象**：**设置 → 系统 → 应用更新** 显示不可用、检查更新报错，或下载完成后提示重新下载 / 手动前往发布页。
+- **根因**：
+  - **运行模式前置条件**：自动更新仅在打包版且 `--mode prod` 且非 `--smoke` 时激活；源码运行、`dev`、`clean`、`custom` 模式下固定为 `disabled`。
+  - **包形态限制**：Windows 便携版（检测到 `PORTABLE_EXECUTABLE_DIR`）、macOS 未签名版，以及 Linux `AppImage` 所在目录不可写或文件不可写时，均自动回退为 `manual-download`。
+  - **网络与完整性校验**：当前默认更新源为 GitHub Releases（`https://github.com/Timetraveler0624/apsis/releases/latest`，启动 30 秒后首检，每 4 小时轮询），下载完成与调用重启安装前会执行**两次 SHA-512 校验**，断网或缓存被篡改均会中止安装。
+- **解决步骤**：
+  1. 确认使用的是打包版生产模式（`prod`），且已在 **设置 → 系统 → 应用更新** 开启「自动检查更新」或手动点击「检查更新」。
+  2. Linux 用户将 `.AppImage` 移动至当前用户拥有读写权限的目录（如 `~/Applications/`）并赋予可执行权限。
+  3. 网络直连 GitHub 困难时，直接点击 **前往发布页** 手动下载新版安装包覆盖安装（保留全部本地数据）。
+  4. 若需自建分发镜像，仅在源码构建阶段通过环境变量 `APSIS_UPDATE_FEED_URL` 指定无凭据的 HTTPS 通用更新目录；若遇 SHA-512 校验失败，重新点击「检查更新」再次下载。
+
+## 4. 端口占用或误指 `~/.dsh` 被硬拦截
+
+- **现象**：启动失败并报端口被占用（`EADDRINUSE`），或报错退出提示 `Refusing to use ... upstream personal "~/.dsh" is strictly off-limits`。
+- **根因**：
+  - `prod` 模式默认优先使用端口 `3181`，被占用时会自动回退到系统随机空闲端口；`dev` 模式为保留浏览器 `localStorage` 状态固定绑定端口 `3180`，被占用时不会静默漂移。
+  - Apsis 对逻辑路径与 `realpathSync` 物理路径（含符号链接与 Windows Junction）执行 fail-closed 强校验，任何指向 `~/.dsh` 或其子目录的启动均会被硬拦截。
+- **解决步骤**：
+  1. **端口冲突**：结束残留的旧进程，或在启动命令显式传入空闲端口：
+     ```bash
+     # 示例：为 dev 或 custom 模式显式指定端口
+     --mode dev --port 3190
+     ```
+  2. **命中 `~/.dsh` 拦截**：取消把 `DSH_HOME` 或 `--home` 设为 `~/.dsh`，改用默认 `~/.apsis`（`prod`）、`~/.apsis-dev`（`dev`）、`--mode clean` 或独立目录；同时检查目标路径及其父目录是否存在指向 `~/.dsh` 的符号链接或目录联接。
+
+## 5. 界面显示异常或需要访问底层 DSH 设置
+
+- **现象**：界面出现异常状态，或需要查看尚未纳入 Apsis 视觉设置页的底层插件表单与原始配置。
+- **根因**：Apsis 通过独立壳层接管界面，同时完整保留原生 DSH `ui-layout` 热切换与经典设置抽屉。
+- **解决步骤**：
+  1. **不离开 Apsis 查看底层设置**：前往 **设置 → 系统 → 诊断**，点击 **经典 DSH 设置面板**，或直接查看原始 `$DSH_HOME/profiles/apsis/cordis.patch.yml`。
+  2. **一键热切回原生 DSH 界面**：使用以下任一入口触发热切换：
+     - 快捷键：`Ctrl+Alt+Shift+U`（macOS：`⌘+⌥+⇧+U`）
+     - 斜杠指令：在输入框键入 `/ui-mode`
+     - 设置页：**设置 → 系统 → 界面模式 → 切换回 DSH 原生界面**
+  3. 排查完成后，点击原生界面左侧栏底部的「返回 Apsis 界面」按钮即可切回。
+
+## 6. 记忆不召回、出现重复条目或后台整理（Dreaming）未触发
+
+- **现象**：预期记忆未出现在召回溯源卡、同一事实反复出现重复条目，或长时间未生成新日记与整理记录。
+- **根因**：
+  - 当前会话处于 `incognito`（关闭）模式，或召回分数低于默认向量阈值 `0.62`（`gated_out`）、同会话已注入被去重（`deduped_in_session`）、本地向量未就绪导致仅靠关键词匹配。
+  - Dreaming 需在对话结束空闲 **`30` 分钟** 后防抖触发（冷启动 `15` 秒后会补扫遗留积压），且全程绝对礼让前台活跃对话；若开启全局每日后台 Token 预算并触顶，会记录 `stopped_by_daily_budget`；若条目曾被显式遗忘，`.forgotten.jsonl` 墓碑会拦截其复生（`blockedByTombstoneCount`）。
+  - 外置 SQLite 影子索引 `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite` 与纯文本 Markdown 出现漂移或损坏（`hydration_failed`）。
+- **解决步骤**：
+  <Steps>
+  1. 在 **任务模式（Task）** 新开会话，让伙伴**先只读**检查 `$DSH_HOME/memory/agents/<agentId>/` 与 `$DSH_HOME/logs/memory-trace.jsonl`（严禁直接编辑 `index.sqlite`）。
+  2. 核对日志关键字段：
+     - 查 `kind: "recall"`：看 `outcome`（`hit` / `gated_out` / `deduped_in_session` / `timeout` / `hydration_failed`）、`details.diagnostics.vectorReady` 与 `details.diagnostics.topNearMissVec`。
+     - 查 `kind: "dreaming"`：看 `outcome`（`completed` / `stopped_by_budget` / `stopped_by_daily_budget` / `aborted_or_failed`）、`remainingBacklogSessions`、`blockedByTombstoneCount` 与 `consumedTokens`。
+  3. 若需立即运行一次整理，前往 **设置 → 记忆 → 手动整理** 或在 `write` 模式会话输入 `/memory dream`；若触顶日预算，可在 **设置 → 用量** 调整每日后台 Token 预算（`0` 表示不限制）。
+  4. 确认去重或纠偏改动后，仅修改 `$DSH_HOME/memory/agents/<agentId>/` 下的纯文本 Markdown（尊重 `.forgotten.jsonl` 墓碑，保留 `pinned:true` 标记与 `<!-- pinned -->` 区块），随后执行 `/memory rebuild` 重建外置 `index.sqlite` 索引。
+  </Steps>
+
+<Aside type="note" title="保留元数据标签">
+手动整理纯文本原子条目时，请保留行尾 `<!-- id:m_... src:... since:... -->` 注释，避免破坏溯源与去重锚点；如需永久删除某条记忆，优先使用 `/memory forget <itemId>` 或聊天流二步遗忘以同步写入墓碑并擦除日志。
+</Aside>
+
+## 7. MCP 停在 `waiting-credentials`、连接失败或需要导出诊断包
+
+- **现象**：MCP 服务器卡片长时间停留在 `waiting-credentials`（等待凭据）、`reconnecting` 或 `failed`，或工具未出现在当前会话。
+- **根因**：
+  - 配置中引用的 `${credential:REF}` 尚未在凭据库录入（系统主动停留在 `waiting-credentials` 等待录入，不会死循环耗尽重连次数）。
+  - `stdio` 命令不在 `PATH`，或 `mcp-remote` 首次冷启加浏览器 OAuth 登录超过默认 `30000` ms 超时。
+  - `streamable-http` 同时填写了 `oauth` 对象与静态 `Authorization` 请求头导致配置校验拒绝。
+  - 会话已发出首条消息，工具目录在首轮已锁定，新连上的服务器不会热注入到旧会话。
+- **解决步骤**：
+  1. **补录凭据**：打开 **设置 → MCP**，找到对应凭据标签并保存密钥（写入 `$DSH_HOME/.credentials.yaml` 后自动重连）。
+  2. **检查超时与配置校验**：
+     - 远程 OAuth 桥接（`mcp-remote`）将 `startupTimeoutMs` 设为 `60000`。
+     - 在任务模式或创造模式下，可让伙伴加载内置 `apsis-doc` 技能执行 `apsis-config-helper.mjs --json validate` 检查 `cordis.patch.yml` 语法与凭据占位符，并在 **设置 → MCP** 点击「测试」查看脱敏报错。
+     - 服务器变为 `Connected` 后，**新开会话**即可使用 `mcp__<serverName>__*` 工具。
+  3. **导出反馈诊断包与收集排障文件**：
+     - 入口：输入框执行 `/feedback`、点击错误卡片「反馈此问题」，或打开 **设置 → 通用 → 反馈**。
+     - 弹窗内可展开「查看将发送的内容」核对脱敏结果；除在线提交外，可直接点击 **导出诊断包** 保存本地 `apsis-feedback.json`，或一键跳转预填 [GitHub Issue](https://github.com/Timetraveler0624/apsis/issues/new)。
+     - 本地排障常用路径汇总：
+       - 记忆诊断日志：`$DSH_HOME/logs/memory-trace.jsonl` 与 `memory-trace.prev.jsonl`
+       - Profile 覆写配置：`$DSH_HOME/profiles/apsis/cordis.patch.yml`（及 `.bak` 备份）
+       - 纯文本记忆真源：`$DSH_HOME/memory/agents/<agentId>/`
+       - 外置索引缓存：`$DSH_HOME/cache/memory-index/<agentId>/index.sqlite`
+
+## 延伸阅读
+
+- [数据目录、隔离模式与文件结构](/docs/reference/data-and-storage/)
+- [隐私边界、本地数据与安全模型](/docs/reference/privacy-and-security/)
+- [快捷键与斜杠指令全表](/docs/reference/shortcuts-and-commands/)

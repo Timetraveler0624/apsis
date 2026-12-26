@@ -1,0 +1,122 @@
+---
+title: Themes, Window & Updates
+description: Switch between 10 built-in dark themes, tune the Home Window atmosphere and live weather sync, configure motion and offline fonts, switch to Classic DSH UI when needed, and understand update verification.
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Apsis is built for extended reading and late-night work: restrained, low-saturation dark palettes, an adjustable atmospheric Home window, motion presets that respect battery life and high-refresh monitors, and a reversible escape hatch back to the underlying DSH interface.
+
+## 10 built-in dark themes
+
+Open `Settings → Appearance` to switch between all 10 dark themes. Palettes are grouped into **Soft dusk** and **Deep night**, with **Nord** enabled by default.
+
+| Group | Theme | Palette character |
+| :--- | :--- | :--- |
+| Soft dusk | **Nord** (default) | Low-saturation cool blue-gray suited for long coding and reading sessions |
+| Soft dusk | **Neutral Gray** | Restrained neutral dark gray with minimal color cast |
+| Soft dusk | **Graphite** | Cool, muted graphite surface |
+| Soft dusk | **Warm Charcoal** | Subtle warm charcoal paired with champagne accents |
+| Soft dusk | **Slate Teal** | Damp-slate muted blue-green |
+| Soft dusk | **Mist Violet** | Soft, understated gray-violet |
+| Deep night | **Night Window** | Deep, quiet blue-gray night tone |
+| Deep night | **Blue Hour** | Post-dusk deep blue gradient base |
+| Deep night | **Misty Rain** | Smoky violet-gray rainy-night surface |
+| Deep night | **Ink Teal** | Deep, wet rainy-night ink teal |
+
+## Home Window atmosphere and live weather
+
+Click **Window** in the top-right corner of **Home** to open the environment popover and tune lighting or weather without leaving the page:
+
+- **Time mode**: Follows **Real** time by default (automatically transitioning across Morning 05–09, Noon 10–16, Evening 17–20, and Night 21–04). You can also lock it to **Morning**, **Noon**, **Evening**, or **Night**, or switch to **Shuffle**.
+- **Weather mode**: Defaults to **Shuffle** (starts on rain, holds each state for 35–55 minutes without immediate repeats, and pauses automatically when the tab or window is hidden to save resources). You can lock **Rain** or **Clear**, or switch to **Real** weather.
+- **Live city weather sync**: Search and bind a reference city under `Settings → Appearance` so window rain and clear skies mirror local conditions. Lookups use MET Norway and Open-Meteo; if no city is configured, the network is unreachable, or cached data is older than 3 hours, Apsis falls back cleanly to **Shuffle** without displaying an error state.
+- **Backdrop source**:
+  - **Photo** (default): 8 built-in city photographs, or upload your own local image.
+  - **Soft Focus**: Lightweight procedural bokeh background with minimal visual distraction.
+  - **Video**: Import a local `.mp4` or `.webm` clip as a looping window backdrop.
+- **Quality presets and sliders**: Quality supports **Auto** (default), **High**, **Low**, and **Static**. Fine sliders tune glass clarity (`0–100%`, default `85%`), theme tint blending (`0–100%`, default `50%`), and daylight brightness ceiling (`35–85%`, default `85%`). You can also switch between standard and airy Home spacing and hide empty activity summaries on the same page.
+
+## Three motion levels and offline typography
+
+### Interface motion levels
+
+In `Settings → Appearance`, choose from three motion presets:
+
+- **Standard spring**: Full spring physics and micro-interactions, suited for high-refresh desktop monitors.
+- **Subtle**: Short fades and light transitions balancing visual polish with lower overhead.
+- **Off**: Disables UI transition animations to prioritize battery life and instant response.
+
+When your operating system enables reduced motion (`prefers-reduced-motion: reduce`), Apsis automatically resolves to **Off** at runtime to honor your system accessibility setting.
+
+### Offline typography
+
+Apsis ships with a complete offline font stack so typography stays consistent without network access: **Noto Sans SC + Inter** for body copy and **JetBrains Mono** for code blocks by default.
+
+Built-in presets also include LXGW WenKai, PingFang, Microsoft YaHei UI, HarmonyOS Sans, MiSans, Noto Serif SC, and Sarasa Gothic, alongside monospace options such as Cascadia, Fira, SF Mono, and Consolas. You can also load or enter any locally installed font name and adjust body and code font sizes independently.
+
+## Switching back to the native DSH interface
+
+Apsis is built on the open-source DeepSeek Harness (DSH). Whenever you want to verify plugin compatibility, inspect underlying runtime state, or use the classic DSH shell temporarily, you can switch losslessly in three ways—leaving all conversations and memories untouched:
+
+1. **Command or shortcut**: Type `/ui-mode` in the composer, or press `Ctrl+Alt+Shift+U` (`⌘⌥⇧U` on macOS).
+2. **Settings toggle**: Open `Settings → System → Interface Mode` and switch to the native DSH UI. Once there, a persistent button at the bottom of the left rail and a banner at the top of native settings let you return to Apsis in one click.
+3. **Inspect raw settings inside Apsis**: If you only need to adjust a low-level configuration field, stay inside Apsis and open **Classic DSH Settings** or inspect the raw `cordis.patch.yml` file directly from `Settings → System`.
+
+<details>
+<summary>Under the hood: hot-switching Interface Mode</summary>
+
+Switching calls `POST /api/apsis/ui-mode` to atomically toggle the `disabled` flags for `apsis-ui-shell` and `ui-layout` inside `$DSH_HOME/profiles/apsis/cordis.patch.yml`, then hot-reloads the profile via `hmr.reconcileProfile`. No manual file edits are required and no user data is affected.
+
+</details>
+
+## App updates
+
+Manage updates under `Settings → System → Updates`, where you can toggle **Check for updates automatically**, view your **Current version**, and click **Check now**, **Download update**, **Restart to update**, **Later**, or **Open releases**.
+
+### Check cadence and double SHA-512 verification
+
+- **When self-updates are enabled**: In-app updates activate only in packaged `prod` builds. Isolated `dev`, `clean`, and `custom` modes automatically disable in-place updates so development environments stay untouched.
+- **Polling cadence**: With automatic checks enabled, Apsis runs its first check **30 seconds after launch** and polls every **4 hours** afterward.
+- **Manual confirmation and double SHA-512 checks**: Finding a new release never triggers a silent download or forced restart—every step requires your confirmation. Downloaded packages undergo **two SHA-512 hash verifications**, once upon download completion and again right before **Restart to update**, protecting against local cache corruption or tampering even if you click **Later** and install days later.
+
+### Update feed and platform fallbacks
+
+- **Default update source**: The current release checks **GitHub Releases** (`https://github.com/Timetraveler0624/apsis/releases/latest`) for update manifests and installers.
+- **Build-time custom mirror**: For internal team distribution or self-hosted release servers, set the build-time environment variable `APSIS_UPDATE_FEED_URL` (accepting only an `https://` directory URL without credentials, query parameters, or fragments) so packaged builds pull directly from your custom feed.
+- **Automatic fallback to manual download**: In the following cases, Apsis skips in-place self-updates and prompts you to click **Open releases** to download and install over the existing app (over-the-top installs always preserve all local memories, sessions, and settings):
+  - GitHub Releases is currently unreachable on your network.
+  - Windows portable builds (detected via portable executable directory).
+  - macOS builds not signed with an official Apple Developer ID certificate.
+  - Linux AppImages located in a read-only directory or non-regular file path.
+
+<details>
+<summary>Under the hood: per-platform verification and install preservation</summary>
+
+- **Windows**: Uses NSIS differential packages (`.exe` + `.blockmap` + `latest.yml`). Over-the-top installs and silent auto-updates both hard-protect and preserve all user data.
+- **macOS**: Runtime checks invoke `/usr/bin/codesign --verify` against Apple Developer ID certificates; unsigned or ad-hoc signed builds fall back directly to `manual-download`.
+- **Linux**: Enables `AppImageUpdater` in-place updates only when `APPIMAGE` points to a regular file inside a writable directory.
+
+For platform-specific installation steps, uninstall data safeguards, and network troubleshooting, see [Download & Install](/en/docs/getting-started/install/) and [Troubleshooting](/en/docs/reference/troubleshooting/).
+
+</details>
+
+## Further reading
+
+<CardGrid>
+  <LinkCard
+    title="Download & Install"
+    description="Full installation, over-the-top upgrade, and uninstall data protection guides for Windows, macOS, and Linux."
+    href="/en/docs/getting-started/install/"
+  />
+  <LinkCard
+    title="Shortcuts & Slash Commands"
+    description="Reference the global toggle hotkey, /ui-mode, and all in-app keyboard shortcuts."
+    href="/en/docs/reference/shortcuts-and-commands/"
+  />
+  <LinkCard
+    title="Troubleshooting"
+    description="Resolve update checks, download mirrors, port conflicts, and log diagnostics."
+    href="/en/docs/reference/troubleshooting/"
+  />
+</CardGrid>

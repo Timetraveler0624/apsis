@@ -1,0 +1,189 @@
+---
+title: MCP 服务器与凭据管理
+description: 在 Apsis 中接入本地 stdio、远程 streamable-http 与 OAuth 2.1 MCP 服务器，管理按需加载策略与安全凭据引用。
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+MCP（Model Context Protocol）让伙伴可以调用外部工具与数据源。在 Apsis 中，MCP 服务器统一托管在宿主根层的 `mcp-manager`，配置写入 `$DSH_HOME/profiles/apsis/cordis.patch.yml`。文件保存后会自动热重载并同步到界面，无需重启应用。
+
+每接入一个服务器，系统会以它的名称作为命名空间，把暴露的工具注册为 `mcp__<serverName>__<rawName>`。
+
+## 三种接入形态
+
+按服务运行位置和鉴权方式，Apsis 支持三种常见接入形态。
+
+<Tabs>
+  <TabItem label="本地命令 (stdio)">
+    适合运行本机命令行服务（例如 `npx`、`uvx`、`node` 或本地编译好的二进制程序）。
+
+    - `args` 按数组逐条原样传给进程，不做 Shell 拆分，可安全包含空格、空字符串或换行符。
+    - 启动子进程前，宿主会自动擦除环境中的密钥变量（含 `KEY`、`PASSWORD`、`SECRET`、`TOKEN`）与 `DSH_*` 变量，再合并你显式声明的 `env`。
+
+    ```yaml
+    - id: mcp-manager
+      config:
+        servers:
+          my-stdio-mcp:
+            transport: stdio
+            command: npx
+            args: ['-y', '@example/mcp-server']
+            env:
+              API_TOKEN: '${credential:MY_SERVICE_TOKEN}'
+            cwd: ''
+            enabled: true
+            startupTimeoutMs: 30000
+    ```
+  </TabItem>
+  <TabItem label="远程服务 (streamable-http)">
+    适合直连远程 `http://` 或 `https://` MCP 端点，支持**静态请求头**与**原生 OAuth 2.1** 两种鉴权方式（同一服务器二选一，不可同时配置 `oauth` 与静态 `Authorization` 请求头）。
+
+    ```yaml
+    - id: mcp-manager
+      config:
+        servers:
+          # 方式 A：静态 Bearer Token（使用凭据占位符）
+          my-remote-mcp:
+            transport: streamable-http
+            url: https://mcp.example.com/mcp
+            headers:
+              Authorization: 'Bearer ${credential:MY_REMOTE_MCP_TOKEN}'
+            toolLoading: eager
+            enabled: true
+
+          # 方式 B：原生 OAuth 2.1（由宿主处理浏览器登录与令牌刷新）
+          my-native-oauth-mcp:
+            transport: streamable-http
+            url: https://oauth-mcp.example.com/mcp
+            oauth:
+              credentialKey: mcp-client/my-native-oauth-mcp
+              scope: read:all
+              requestTimeoutMs: 10000
+              authorizationTimeoutMs: 600000
+            toolLoading: on-demand
+            enabled: true
+    ```
+  </TabItem>
+  <TabItem label="浏览器 OAuth 桥接 (mcp-remote)">
+    当远程服务依赖自定义浏览器 OAuth 流程、暂不适合直连原生 `oauth` 时，可以通过本地 `mcp-remote` 以 `stdio` 形态桥接。
+
+    - 首次拉取 `npx` 并在浏览器里完成授权往往超过默认的 `30000 ms`，建议将 `startupTimeoutMs` 调大到 `60000`。
+    - 授权成功后，`mcp-remote` 会把刷新令牌缓存在 `~/.mcp-auth`，后续重启自动续期。
+    - 将来切换回原生 `streamable-http` OAuth 时，只要保持相同的服务器名，所有 `mcp__<serverName>__*` 工具名就能保持不变。
+
+    ```yaml
+    - id: mcp-manager
+      config:
+        servers:
+          my-oauth-mcp:
+            transport: stdio
+            command: npx
+            args: ['-y', 'mcp-remote', 'https://oauth-mcp.example.com/mcp']
+            startupTimeoutMs: 60000
+            enabled: true
+    ```
+  </TabItem>
+</Tabs>
+
+## 工具加载策略：`eager` 与 `on-demand`
+
+每个服务器条目支持设置 `toolLoading` 字段，控制工具进入对话上下文的时机。
+
+| 策略 | 行为 | 适用场景 |
+| :--- | :--- | :--- |
+| `eager`（默认） | 连接成功后立即把全部工具注入每轮对话的工具目录 | 高频使用、工具数量精简的核心服务 |
+| `on-demand` | 延迟展开，仅在伙伴显式按需请求时才加载该服务器的工具定义 | 工具数量庞大（如几十个接口）或偶尔才用的低频服务，可减少无关上下文消耗 |
+
+## 凭据引用与安全机制
+
+Apsis 要求配置文件中**零明文密钥**。无论在 `env`、`headers`、`url`，还是 `command`、`args`、`cwd` 中，所有 API Key 与 Token 都应写成凭据占位符：
+
+```text
+${credential:REF}
+```
+
+其中 `REF` 须以字母或下划线开头，仅包含字母、数字和下划线（例如 `${credential:GITHUB_TOKEN}`）。
+
+### 凭据如何落盘与生效
+
+1. **配置与密钥分离**：`cordis.patch.yml` 里只保留 `${credential:REF}` 引用名；真实密钥通过界面存入 `$DSH_HOME/.credentials.yaml`，配置与日志中均不保留明文。
+2. **`waiting-credentials` 自动重连**：若引用了尚未填写的凭据，服务器不会反复崩溃或耗尽重试次数，而是安静停在「等待凭据」状态。前往 **设置 → MCP** 找到对应凭据徽标并存入密钥后，客户端会自动感知更新、解析模板、发起连接并同步工具。
+3. **自动脱敏与全局作用域**：连接报错或工具异常日志会自动将已解析的密钥替换为 `[redacted]`。修改或清除某个全局凭据时，所有引用该名称的 MCP 服务器和模型提供商都会同步生效；若凭据来自系统环境变量，界面会标为「环境变量（只读）」。
+
+<Aside type="caution" title="不要在配置文件中写明文令牌">
+  手动或借助脚本写入配置时，务必用 `${credential:REF}` 代替真实密钥。若填入不符合格式的 `${...}` 占位符，校验层会在写入阶段直接拒绝。
+</Aside>
+
+## 两种管理方式
+
+### 方式一：在「设置 → MCP」图形化管理
+
+打开左侧栏 **设置 → MCP**，可以在可视化页面完成日常运维：
+
+- **创建与编辑**：支持新建本地命令（`stdio`）或远程服务（`HTTP`），逐条增删与排序启动参数，并用「插入凭据」快速填入 `${credential:REF}`。
+- **高级连接选项**：按需调整工作目录、启动超时（默认 `30000 ms`）、单次调用超时（默认 `60000 ms`）、关闭清理超时（默认 `5000 ms`），以及断线自动重连的退避延迟与最大重试次数。
+- **实时状态与探测**：服务器卡片实时显示已连接工具数、等待凭据或重连进度。点击「测试」可做一次实时握手并查看发现的工具列表，随时单独「启停」或「重启」。
+
+若需要配置 `toolLoading: on-demand` 或原生 `oauth` 对象，推荐使用下方的对话辅助配置或助手脚本写入，保存后同样会实时同步到本页。
+
+### 方式二：在会话中让伙伴代为配置
+
+点击 **设置 → MCP → 在会话中创建**，或在任务模式（`apsis-task`）/ 创造模式（`apsis-creator`）中直接说出要接入的服务命令、地址或官方文档链接，伙伴会走完安全配置闭环：
+
+1. 自动加载内置的 `apsis-doc` 技能。
+2. 调用随附的 `apsis-config-helper.mjs` 执行 **YAML AST 合并**：写入前自动加锁并生成 `cordis.patch.yml.bak` 备份，只更新目标条目，完整保留文件注释、其他插件行与 `!!js` 表达式，同时硬拦截误指向 `~/.dsh` 的路径。
+3. 落盘后由热重载模块自动拉起服务，引导你在 **设置 → MCP** 中填入对应的 `${credential:REF}` 密钥。
+
+> 请勿手动整文件覆写 `cordis.patch.yml`。在 Cordis 补丁语法中，重新声明 `- id: mcp-manager` 会整块替换该节点的 `config`，直接手改容易冲掉已有服务器或破坏动态表达式。
+
+```bash
+# 校验现有配置语法与结构（在 Apsis 会话内会自动读取当前 $DSH_HOME，无需传 --home）
+node "$HELPER" --json validate
+
+# 新增或合并一个 stdio MCP 服务器
+node "$HELPER" --json mcp upsert \
+  --name my-stdio-mcp \
+  --transport stdio \
+  --command npx \
+  --arg -y \
+  --arg @example/mcp-server \
+  --env 'SERVICE_API_KEY=${credential:MY_SERVICE_KEY}'
+
+# 新增带原生 OAuth 2.1 且按需加载的 streamable-http 服务器
+node "$HELPER" --json mcp upsert \
+  --name my-native-oauth-mcp \
+  --transport streamable-http \
+  --url https://oauth-mcp.example.com/mcp \
+  --oauth-credential-key mcp-client/my-native-oauth-mcp \
+  --oauth-scope read:all \
+  --tool-loading on-demand
+
+# 一键写入 mcp-remote 浏览器 OAuth 桥接（预留 60 秒冷启与登录超时）
+node "$HELPER" --json mcp upsert-oauth-bridge \
+  --name my-oauth-mcp \
+  --url https://oauth-mcp.example.com/mcp \
+  --startup-timeout-ms 60000
+```
+
+### 上线前的三步核验
+
+`mcp list` 只读取静态配置文件，不能证明服务进程已连通。新增或修改服务器后，建议按以下三步确认：
+
+1. **静态校验**：确认配置文件结构、传输字段与 `${credential:REF}` 语法通过检查。
+2. **实时连通探测**：在 **设置 → MCP** 中确认卡片进入「已连接」并显示工具数量，或点击「测试」执行实时握手。
+3. **端到端调用**：开启新会话（或刷新工具列表）后，发起一次轻量只读的 `mcp__<serverName>__*` 调用确认返回正常。
+
+<details>
+<summary>底层机制说明：全局 <code>mcp-manager</code> 与局部 Bundle 挂载的区别</summary>
+
+- **默认选 `mcp-manager`**：写入 `$DSH_HOME/profiles/apsis/cordis.patch.yml` 的服务器由宿主统一托管，在 **设置 → MCP** 拥有完整状态流、测试、启停与凭据管理，并支持热重载。
+- **局部静态 `dsh-mcp-client`**：仅当你希望某个 MCP 服务器严格限定在**单个自定义模式预设**内部、不对其他模式开放时，才将其写入自定义本地 Bundle。这类插件托管条目不在 **设置 → MCP** 中编辑。
+- **命名与键名约束**：服务器名须为 1–32 位字母、数字、下划线或连字符（`/^[A-Za-z0-9_-]{1,32}$/`）。服务器名、`env` 与 `headers` 均禁止使用 `__proto__` 与 `__jsExpr` 等保留键。
+
+</details>
+
+## 延伸阅读
+
+- [技能、工坊与自定义模式](/docs/advanced/skills-and-presets/) — 了解局部自定义 Bundle 与按需加载的 `apsis-doc` 技能
+- [隐私边界、本地数据与安全模型](/docs/reference/privacy-and-security/) — 查看 `$DSH_HOME/.credentials.yaml` 与本地凭据隔离说明
+- [数据目录、隔离模式与文件结构](/docs/reference/data-and-storage/) — 查阅 `cordis.patch.yml` 所在的完整目录布局

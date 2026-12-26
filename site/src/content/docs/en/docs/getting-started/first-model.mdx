@@ -1,0 +1,69 @@
+---
+title: Connect Your First Model
+description: Connect a working model in Apsis in under three minutes via DeepSeek account sign-in, provider API keys, or local Ollama.
+---
+
+import { Aside, LinkCard, Steps } from '@astrojs/starlight/components';
+
+When you launch Apsis for the first time with no models configured, **Home** displays a **Connect your first model** setup card. If you dismiss it, you can reopen it anytime from **Connect your first model** in the left rail, or open **Settings → Models** for the full configuration view.
+
+Pick any of the three routes below. Once configured, you can start chatting right away.
+
+## Route 1: One-click DeepSeek account sign-in
+
+This is the fastest way to get started, with no API key required.
+
+<Steps>
+1. Select **DeepSeek account** on the setup card and click the sign-in button.
+2. The desktop app automatically opens your default browser to the authorization page. If you are accessing Apsis in a browser, you can also click **Copy link** to open it manually.
+3. Once authorization finishes, the Apsis window returns to the foreground and you can start chatting immediately.
+</Steps>
+
+### How the three DeepSeek channels differ
+
+If you later combine a DeepSeek account with the official API or a third-party relay, they will not interfere with each other. Apsis stores all three channels separately so nothing gets overwritten:
+
+| Channel | Best for | Key details |
+| :--- | :--- | :--- |
+| **DeepSeek (Account)** | Keyless direct access with your personal DeepSeek account | Fastest setup; consumes account quota; cannot be reused as web search for other providers' models |
+| **DeepSeek (API Key)** | Official key from the DeepSeek open platform | Automatically syncs the official model list and can be shared for official web search by other models |
+| **DeepSeek (Relay)** | Third-party compatible API relays | Uses its own base URL and separate key without overwriting your official API key |
+
+## Route 2: Major provider API keys and custom endpoints
+
+If you already have an API key from a model provider:
+
+1. Switch to the **API Key** tab on the setup card and select **DeepSeek**, **OpenAI**, **Anthropic**, **Gemini**, or **OpenRouter**.
+2. Paste your key, confirm the default model, and save. It takes effect immediately.
+
+To add another provider (Apsis ships with presets for dozens of commercial, open-weight aggregator, and coding-plan providers) or connect a self-hosted proxy, click **Full model settings** at the bottom of the card or go to **Settings → Models**.
+
+Custom endpoints support OpenAI-, Anthropic-, and Google-compatible protocols. After entering the URL and key, you can probe the endpoint for available models and select only the ones you use most so the model picker stays clean.
+
+<Aside type="note" title="Keys stay on your machine">
+Every API key you enter is saved in a dedicated local credentials file rather than written in plain text to general configuration files, and the UI never displays it in plain text again.
+</Aside>
+
+## Route 3: Local Ollama with no API key
+
+If you prefer running models locally on your own hardware, you need neither a cloud account nor an API key:
+
+1. Make sure Ollama is running on your machine with at least one model pulled.
+2. Switch to **Local Ollama** on the setup card. Apsis probes `http://127.0.0.1:11434/v1` by default and automatically lists your installed models.
+3. Check the models you want to use and start chatting offline.
+
+If Ollama uses a custom port, or if you run LM Studio, vLLM, or another local inference server, go to **Settings → Models**, add a custom endpoint, enter the local URL, and check **Allow keyless connection (local endpoint)**.
+
+## About Auxiliary Models: skip it when starting out
+
+Under **Settings → Models**, next to the default primary model, you will see an **Auxiliary Models** slot. It handles lightweight background work: generating titles for new conversations, consolidating long-term memory while idle, choosing which Partner speaks in a Lounge group chat, and summarizing context when handing off a chat to a task session.
+
+**When left blank, it automatically follows your default primary model**, so you do not need to configure it up front. Later on, if you want to cut costs or speed up background tasks, assign a fast, lightweight model there.
+
+## Next step
+
+<LinkCard
+  title="Your First Session"
+  description="Pick a Partner and mode, and learn how workspaces, the permission shield, and drag-and-drop files work."
+  href="/en/docs/getting-started/first-session/"
+/>

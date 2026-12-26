@@ -1,0 +1,165 @@
+---
+title: 子智能体团队、ACP 与代码智能（LSP）
+description: 使用内置子智能体与团队并行拆解工程任务，按需挂载 Codex、Claude Code 与通用 ACP 外部代理，并零配置启用自动探测 LSP。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+面对大型代码库或可并行拆分的任务，单线程对话既慢又容易堆满上下文。Apsis 在工程模式中内置了子智能体与多代理团队，同时预留了外部编码子代理（Codex、Claude Code、通用 ACP）与自动探测 LSP，保持「按需启用、平时零后台开销」。
+
+## 内置子智能体与团队（Agent Team）
+
+在工程类模式预设（`apsis-task`、`apsis-creator` 与兼容基准 `apsis`）中，系统自动挂载 `delegation` 能力组，包含四类协作工具：
+
+- **`subagent`（派生）**：在进程内启动带有独立上下文的子智能体，适合并行检索资料、审查多个模块或隔离重型调研输出。
+- **`subagent_fork`（分叉）**：从父会话最新已完成轮次分叉出子智能体，直接复用父会话的 Prefix KV Cache，适合需要完整上文背景的并行探索。
+- **`send_message`（续控）**：向可延续的后台子智能体追加指令或调整方向。
+- **Agent Team（`team_task_*`）与 `workflow`**：为子智能体树提供共享任务依赖板（DAG），让多个子智能体协作认领与汇报阶段产出。
+
+根层全局默认禁用 `tool-agent-team`，因此 **对话模式（`apsis-chat`）** 与 **多伙伴客厅群聊** 不会加载团队工具或相关提示词。
+
+### 配置跨模型派活白名单
+
+默认状态下，子智能体固定继承父会话的主模型（`enabled: false`）。如果你想让伙伴按任务轻重挑选不同模型（例如主会话用深度推理模型，派发给子智能体的批量读取改用快速模型）：
+
+1. 打开左侧栏 **工坊 → 插件 → Subagents**（对应底层行 `subagent-model-selection-settings`）。
+2. 开启跨模型选模，并在允许列表中勾选至少一个可用模型。
+3. **开启新会话**生效（白名单在顶层新会话启动时采样）。
+
+## 外部编码子代理
+
+除了内置子智能体，Apsis 支持把成熟的外部编码代理接入对话，由主伙伴在当前工作目录派发隔离的一次性任务并收回最终答复。
+
+### 官方实验性插件：Codex 与 Claude Code
+
+打开左侧栏 **工坊 → 插件 → 实验性插件**（若未展开可点击「更多」），按需安装以下两个官方扩展包：
+
+| 扩展包 | 全局工具名 | 支持的 `permissionMode` 选项 |
+| :--- | :--- | :--- |
+| `@deepseek-ai/dsh-subagent-codex` | `subagent_codex` | `never` · `approve-for-me` · `dangerously-bypass-approvals-and-sandbox` |
+| `@deepseek-ai/dsh-subagent-claude-code` | `subagent_claude_code` | `plan` · `dontAsk` · `acceptEdits` · `auto` · `bypassPermissions` |
+
+- **运行与登录方式**：两者自带对应平台的固定运行时，直接读取你在本机 Codex / Claude Code 中的原生登录态与配置，无需把令牌复制到 Apsis。
+- **权限模式取舍**：日常协作建议优先选用受控挡位（如 `plan` 只读规划、`acceptEdits` 放行编辑，或 Codex 的 `never` / `approve-for-me`）。`dangerously-bypass-approvals-and-sandbox` 与 `bypassPermissions` 会跳过审批与沙箱约束，仅适合隔离测试环境。
+
+### 通用 ACP 外部子代理（`@deepseek-ai/dsh-subagent-acp`）
+
+Apsis 已预装 `@deepseek-ai/dsh-subagent-acp` 依赖，但**默认不挂载**，未配置时零空闲进程、零冗余工具。任何支持通过 stdio NDJSON 运行 Agent Client Protocol（ACP）的外部 CLI 代理，都可以在 `$DSH_HOME/profiles/apsis/cordis.patch.yml` 中成对挂载并自动热重载。
+
+#### 成对 `- insert:` 配置结构
+
+每接入一个 ACP 代理，必须成对声明两条条目：一条 Provider 注册进程命令，一条 Tool 暴露给模型调用，且 **Tool 行必须显式声明 `maxDepth: provider-managed`**（进程外 ACP 代理不汇报本地递归深度限制，省略会在挂载时报错）。
+
+```yaml
+- insert:
+    - id: subagent-acp-my-acp-agent
+      name: '@deepseek-ai/dsh-subagent-acp'
+      config:
+        providerName: my-acp-agent
+        command: my-acp-cli
+        args: ['acp']
+        permission: reject
+    - id: tool-subagent-acp-my-acp-agent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: my-acp-agent
+        toolName: subagent_my_acp_agent
+        maxDepth: provider-managed
+```
+
+- **无人值守权限策略（`permission`）**：ACP 子进程后台运行时不会弹出人工审批框。默认 `'reject'` 会拒绝所有权限请求；仅在信任该 CLI 与工作目录时设为 `'allow'`（自动选用子代理提供的首个允许项）。
+- **宿主凭据自动擦除**：启动 ACP 子进程前，Apsis 会先剥离宿主环境中匹配 `KEY`、`PASSWORD`、`SECRET`、`TOKEN`（不区分大小写）的变量以及全部 `DSH_*` 变量，保留 `PATH`、`HOME`、语言与代理设置，随后再合并你在 `config.env` 里显式传入的变量。这样既能防宿主 API Key 意外泄露，也支持为嵌套 ACP 实例传入独立的 `DSH_HOME`（不可指向 `~/.dsh`）。建议沿用外部 CLI 自身登录态，不在配置中写明文密钥。
+
+#### 通过安全助手脚本管理 ACP 条目
+
+在任务或创造模式中，可以直接让伙伴借助内置 `apsis-doc` 与 `apsis-config-helper.mjs` 安全增删（自动加锁、保留注释与 `.bak` 备份，且拒绝覆盖 `spawn`、`fork`、`codex`、`claude-code` 等保留名）：
+
+```bash
+# 查看已配置的 ACP 子代理对（敏感环境变量自动脱敏）
+node "$HELPER" --json acp list
+
+# 成对挂载通用 ACP CLI（slug 允许连字符，默认 toolName 自动转为下划线）
+node "$HELPER" --json acp upsert \
+  --name my-acp-agent \
+  --command my-acp-cli \
+  --arg acp \
+  --permission reject
+
+# 成对移除指定 ACP 子代理
+node "$HELPER" --json acp remove --name my-acp-agent
+```
+
+## 自动探测 PATH 的零配置代码智能（Auto LSP）
+
+在工程模式下，仅靠文本正则搜符号容易混入注释与同名变量。Apsis 通过 `apsis-lsp-auto` 自动发现你本机 `PATH` 中已安装的语言服务器，向伙伴暴露只读的 `lsp` 工具（支持跳转定义 `goToDefinition`、查找引用 `findReferences`、查找实现 `goToImplementation` 与悬停类型信息 `hover`）。
+
+与子智能体团队一样，对话模式（`apsis-chat`）与客厅群聊严格排除 `tool-lsp`。
+
+### 内置支持的 8 个语言组与探测顺序
+
+每个语言组按优先级顺序探测 `PATH`，命中第一个可执行命令即采用，同组内不会相互冲突：
+
+| 语言组 | 探测候选命令（按优先级） | 覆盖文件扩展名 |
+| :--- | :--- | :--- |
+| `typescript` | 1. `vtsls --stdio`<br />2. `typescript-language-server --stdio` | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` |
+| `python` | 1. `basedpyright-langserver --stdio`<br />2. `pyright-langserver --stdio`<br />3. `pylsp` | `.py`, `.pyi` |
+| `rust` | `rust-analyzer` | `.rs` |
+| `go` | `gopls` | `.go` |
+| `cpp` | `clangd` | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx` |
+| `lua` | `lua-language-server` | `.lua` |
+| `java` | `jdtls` | `.java` |
+| `zig` | `zls` | `.zig` |
+
+### 零阻塞与懒启动保障
+
+- **启动零阻塞**：宿主启动后在后台并发探测 `PATH`（单轮上限 `5000 ms`），未安装的语言静默记录为未检测到，不弹警告弹窗。
+- **按需懒启动**：探测到命令后并不会立即常驻后台进程，直到伙伴在某个工作区首次调用匹配扩展名的 `lsp` 查询时才拉起进程（按工作区复用单实例）。
+- **查看实时状态**：打开 **设置 → 系统 → 代码智能（自动 LSP）**，即可实时查看 8 个语言组的探测结果（已启用、未检测到、已禁用、手动接管、探测超时或异常）。
+
+### 禁用内置组或手动接入其他语言
+
+如需关闭特定语言组、停用自动探测，或给 8 组之外的语言手动挂载语言服务器，直接告诉伙伴即可，也可以通过助手脚本管理：
+
+```bash
+# 查看静态自动 LSP 覆写配置
+node "$HELPER" --json lsp show
+
+# 禁用或重新启用单个语言组
+node "$HELPER" --json lsp disable --server typescript
+node "$HELPER" --json lsp enable --server typescript
+
+# 全局关闭或开启自动探测
+node "$HELPER" --json lsp set-enabled false
+```
+
+若要新增 8 组之外的语言（如 Ruby）或为内置语言传入自定义启动参数，在 `$DSH_HOME/profiles/apsis/cordis.patch.yml` 中通过 `- insert:` 声明 `@deepseek-ai/dsh-lsp-stdio`：
+
+```yaml
+- insert:
+    - id: lsp-custom-ruby
+      name: '@deepseek-ai/dsh-lsp-stdio'
+      config:
+        servers:
+          ruby:
+            command: solargraph
+            args: ['stdio']
+            extensionToLanguage:
+              '.rb': ruby
+```
+
+<Aside type="tip" title="热重载覆盖已激活的内置语言组">
+  宿主启动时，手动配置的 `dsh-lsp-stdio` 会自动预留对应扩展名，重叠的内置组会标记为「手动接管」，不会抢占。如果你在应用运行期间热替换一个**已经激活**的内置组，建议先执行 `lsp disable --server <组名>` 等热重载释放扩展名，再插入手动条目。
+</Aside>
+
+<details>
+<summary>底层机制说明：实时探测快照查询</summary>
+
+在任务模式或创造模式下，伙伴可以直接调用 `cordis_inspect` 查询宿主只读服务 `ApsisLspAuto` 的 `snapshot` 方法（传入 `{ "wait": true }` 等待首轮探测完成），以区分「静态配置里启用」与「运行期真正命中本机 `PATH`」。设置页中的状态卡片同样实时轮询 `GET /api/apsis/lsp-auto/snapshot`。
+
+</details>
+
+## 延伸阅读
+
+- [MCP 服务器与凭据管理](/docs/advanced/mcp-servers/) — 了解 `apsis-config-helper.mjs` 的安全合并机制
+- [技能、工坊与自定义模式](/docs/advanced/skills-and-presets/) — 探索工坊入口与工程类模式边界
+- [隐私边界、本地数据与安全模型](/docs/reference/privacy-and-security/) — 查看执行权限挡位与子进程环境隔离边界

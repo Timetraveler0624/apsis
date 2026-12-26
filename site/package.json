@@ -1,0 +1,22 @@
+{
+  "name": "apsis-site",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Apsis bilingual landing and documentation site built with Astro 5 and Starlight.",
+  "scripts": {
+    "dev": "astro dev",
+    "start": "astro dev",
+    "build": "astro build && node scripts/generate-llms.mjs",
+    "preview": "astro preview",
+    "astro": "astro",
+    "gen:llms": "node scripts/generate-llms.mjs",
+    "check:links": "node scripts/check-links.mjs",
+    "verify:truth": "node scripts/verify-docs-truth.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.37.7",
+    "astro": "^5.18.2",
+    "sharp": "^0.34.5"
+  }
+}

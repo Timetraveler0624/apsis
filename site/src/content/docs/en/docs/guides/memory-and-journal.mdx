@@ -1,0 +1,138 @@
+---
+title: Long-Term Memory & Journal
+description: Understand private memory, Shared Memory, and Journal boundaries, plain-text storage with external indexes, Dreaming consolidation, session memory modes, instant forgetting, and local memory audits.
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Apsis stores long-term memory as plain-text Markdown on disk as its single source of truth. After conversations go idle, background consolidation distills lasting facts, preferences, and experiences into organized files, then recalls only the most relevant items on future turns.
+
+## Three memory layers
+
+Memory is divided into three layers by visibility scope and time grain:
+
+| Layer | Scope | Disk location | Role |
+| :--- | :--- | :--- | :--- |
+| **Private Partner memory** | Single Partner | `$DSH_HOME/memory/agents/<agentId>/` | Stores **Core memory** (`CORE.md`) and **Handoff digest** (`HANDOFF.md`) loaded at session start, alongside facts & preferences, experiences, observations, people (`passersby.md`), and cognition notes. Strictly isolated per Partner. |
+| **Shared Memory** | All Partners | `$DSH_HOME/memory/shared/facts.md` | Stores general facts every Partner should know, such as your tech stack, time zone, or preferred name. Managed under **Partners → Shared Memory**. |
+| **Journal** | Single Partner, daily | `$DSH_HOME/memory/agents/<agentId>/journal/YYYY-MM-DD.md` | Daily narrative log of interactions and ongoing context. **Rolls over at 04:00 by default** (configurable from `0` to `12` in `Settings → Memory`), so late-night conversations at 2 or 3 a.m. still belong to the same day. |
+
+When background consolidation observes gradual shifts in how you collaborate or how a Partner sees its role, it writes one-way **Growth proposals** into `inbox/growth_proposals.md`. Proposals take effect only after your explicit approval—Apsis never rewrites `SOUL.md` unprompted, and automatically backs up the prior persona before applying an accepted change.
+
+## Plain-text source of truth vs. external cache
+
+On disk, Apsis separates canonical memory data from search caches:
+
+- **100% plain-text source (`$DSH_HOME/memory/`)**: Contains only Markdown files and lightweight JSON metadata, with **zero binary SQLite databases**. You can sync the entire `memory/` folder over Git, iCloud, OneDrive, or Syncthing without database lock conflicts or binary corruption.
+- **Rebuildable external cache (`$DSH_HOME/cache/`)**:
+  - Shadow search index at `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite`.
+  - Local embedding model cache at `$DSH_HOME/cache/models/`.
+
+Deleting the entire `cache/` directory never loses a single memory entry. Restarting Apsis or running a rebuild regenerates the index from your plain-text files.
+
+### Local semantic search and non-blocking fallback
+
+Recall combines local ONNX multilingual embeddings with SQLite FTS5 keyword matching. The default local model is `Xenova/paraphrase-multilingual-MiniLM-L12-v2`, downloaded from `https://huggingface.co` on first use.
+
+- **Mirror setup for restricted networks**: Apsis never switches to third-party mirrors behind the scenes. If direct access to HuggingFace is slow or blocked, enter a mirror address (such as `https://hf-mirror.com`) in `Settings → Memory → HuggingFace endpoint / mirror`. You can also switch to an OpenAI-compatible endpoint (including local Ollama), Gemini embeddings, or pure keyword search.
+- **Never blocks chat**: While the model is downloading, warming up, or waiting in retry backoff, foreground recall falls back to SQLite FTS5 keyword search in under 5 ms so sending messages never stalls.
+
+<details>
+<summary>Under the hood: worker isolation, hybrid scoring, and download backoff</summary>
+
+- Each Partner maintains its SQLite FTS5 and vector index in an isolated Node `worker_thread` (up to 3 workers kept alive concurrently, reclaimed after 5 minutes idle).
+- Foreground recall enforces a hard timeout of `800 ms` by default (configurable from `100–5000 ms`) and injects up to `3` items per turn by default (configurable `1–8`).
+- Hybrid ranking combines Reciprocal Rank Fusion (`RRF_K = 60`), a 90-day recency decay half-life, corroboration weighting, Maximal Marginal Relevance re-ranking (`MMR_LAMBDA = 0.78`), and a `0.88` near-duplicate threshold.
+- The model downloader supports `.part` HTTP Range resume, captive-portal HTML interception, cross-worker `.download.lock` coordination, and a `0s → 15s → 60s → 180s` retry backoff sequence.
+
+</details>
+
+## Dreaming: background consolidation that yields to chat
+
+With automatic consolidation enabled, you do not have to save details by hand after every conversation. Dreaming operates on a restrained background schedule:
+
+- **30-minute idle trigger**: Consolidation waits for **30 minutes** of inactivity after a conversation stops before folding new details into memory files and updating the Journal. On cold start, Apsis also checks after **15 seconds** for unconsolidated sessions left over from an earlier run.
+- **Foreground priority**: Consolidation runs inside a preemptible queue. Sending a message—or having an active turn on the target Partner—immediately yields and re-queues background work so it never competes with active chat.
+- **Cost and backlog circuit breakers**: Each run processes at most `3` sessions and caps usage at `24,000` tokens. You can also set a daily background token budget under `Settings → Usage` or `Settings → Memory`. Invalidated entries are automatically archived to `items/archive/` after `30` days by default.
+
+Dreaming shares `Settings → Models → Auxiliary Models` with automatic session titling (falling back to the default primary model when left blank). Periodic self-cognition notes and **Growth proposals** use the self-cognition model slot in `Settings → Memory` (which follows each Partner's primary model by default).
+
+To consolidate an important conversation right away, run **Manual consolidation** under `Settings → Memory` or type `/memory dream`. Earlier sessions can be caught up through **Historical backfill**, and cross-device moves are supported via **Bundle migration** on the same page.
+
+## Three session memory modes and turn-one lock
+
+Before sending the first message in a blank session, use the memory pill next to the composer to choose how that session interacts with long-term memory:
+
+| Mode | Pill label | Reads memory | Writes memory & Journal | Typical use |
+| :--- | :--- | :--- | :--- | :--- |
+| **On** | `Memory · On` | Yes | Yes | Everyday default for continuous context and memory growth |
+| **Read-only** | `Memory · Read-only` | Yes | No | Dry runs, brainstorming, or one-off explorations |
+| **Off** | `Memory · Off` | No | No | Incognito chat with full read and write isolation |
+
+<Aside type="note" title="Turn-one lock and monotonic downgrade">
+The memory mode locks permanently once the first message is sent and cannot be changed mid-thread. Branched conversations, `/btw` **Side question** threads, and Multi-Partner Lounge rooms enforce **monotonic downgrade**: they can only run as **Read-only** or **Off**, preventing experimental branches and group chats from polluting private memory.
+</Aside>
+
+## Inline recall inspection and two-step forgetting
+
+Memory recall stays transparent throughout every thread. Whenever a Partner draws on long-term memory for a reply, a collapsible recall card appears above the message, and the right-hand **This conversation** panel lists startup context, recalled items, and newly saved entries—complete with source label (`past session`, `imported`, `manual note`, or `consolidated`), category, and date.
+
+To remove an outdated or unwanted item without leaving the conversation:
+
+1. Expand the entry in the inline recall card or in **This conversation**.
+2. Click **Forget**, then click again to confirm.
+
+Confirming performs three actions together: removes the entry from its Markdown source file, appends an anti-resurrection tombstone fingerprint to `.forgotten.jsonl`, and scrubs matching records from `memory-trace.jsonl`. Even if older sessions are re-consolidated later, forgotten items will not resurface.
+
+- **Concurrent edit protection**: If an entry was manually edited on disk after the card rendered, inline forgetting is blocked so you do not overwrite fresh edits.
+- **Journal read-only boundary**: **Journal** excerpts recalled inside chat are read-only; edit or delete them from **Partners → Memories**.
+
+## Auditing local memory in Task mode
+
+Because both memory files and operational traces are stored locally as readable plain text, you can switch to **Task mode** (`apsis-task`) anytime and have a Partner audit duplicates, reconcile conflicting preferences, or investigate why a specific memory was not recalled.
+
+Two paths cover most audits:
+
+- **`$DSH_HOME/memory/agents/<agentId>/`**: Inspect `CORE.md`, `HANDOFF.md`, and Markdown files under `items/`. Ask the Partner to spot duplicates, stale records, or contradictions and propose edits before modifying files.
+- **`$DSH_HOME/logs/memory-trace.jsonl`**: Structured log of every recall, Dreaming run, and governance action—recording latency, scores, candidate counts, and filter reasons. Each file caps at 2 MiB before rotating to `memory-trace.prev.jsonl`, and **never records raw user queries** (only integer `queryLength`, with automatic credential redaction).
+
+Example prompt to run in a Task mode session:
+
+```text
+Read the current Partner's memory directory at $DSH_HOME/memory/agents/<agentId>/items/
+and the recent entries in $DSH_HOME/logs/memory-trace.jsonl:
+1. List semantically duplicate or outdated entries in facts_and_prefs.md and propose cleanup edits for my review before changing anything.
+2. Check the last 20 recall records for any timeout, gated_out, or near-threshold misses and explain what caused them.
+```
+
+<details>
+<summary>Under the hood: common diagnostic fields in memory-trace.jsonl</summary>
+
+Each line is an independent JSON object with envelope fields `ts`, `kind` (`recall` / `dreaming` / `governance` / `error`), `agentId`, `sessionId`, `action`, `outcome`, `queryLength`, `elapsedMs`, and `details`.
+
+- **Debugging recall (`kind: "recall"`)**: Check `outcome` (`hit` / `timeout` / `greeting_shortcircuit` / `deduped_in_session` / `gated_out`) alongside `details.diagnostics` (`ftsCandidates`, `vecCandidates`, `vectorReady`, and `topNearMissVec`).
+- **Debugging consolidation (`kind: "dreaming"`)**: Check `outcome` (`completed` / `stopped_by_budget` / `stopped_by_daily_budget`) and `details` (`processedSessions`, `addedCount`, `blockedByTombstoneCount`, and `remainingBacklogSessions`).
+
+See [Data Directory, Isolation Modes & File Layout](/en/docs/reference/data-and-storage/) for the complete directory tree and full schema reference.
+
+</details>
+
+## Further reading
+
+<CardGrid>
+  <LinkCard
+    title="Partners & Personas"
+    description="Manage Partner profiles, linked external Markdown personas, and Idle Memories recovery."
+    href="/en/docs/guides/partners-and-persona/"
+  />
+  <LinkCard
+    title="Data Directory, Isolation Modes & File Layout"
+    description="Browse the full $DSH_HOME directory tree and memory-trace.jsonl schema reference."
+    href="/en/docs/reference/data-and-storage/"
+  />
+  <LinkCard
+    title="Privacy, Local Data & Security Model"
+    description="Review incognito sessions, automatic redaction rules, and the complete outbound network list."
+    href="/en/docs/reference/privacy-and-security/"
+  />
+</CardGrid>

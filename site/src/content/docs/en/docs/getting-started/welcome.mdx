@@ -1,0 +1,51 @@
+---
+title: Welcome to Apsis
+description: Learn what Apsis is, who it is built for, and how independent Partners, persistent memory, modes, Lounge, and Star Atlas work together.
+---
+
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+**Apsis** is a local-first, modular AI desktop workspace built on the open-source DeepSeek Harness (DSH). It brings lightweight chat, long-term memory, and a local workbench into one window, so you can talk through everyday thoughts or let an AI read code, edit documents, research online, and run automations right on your computer.
+
+Your conversation history, memory files, and model keys stay on your machine. Telemetry is off by default, and nothing ties you to a single cloud provider. Connect DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, or a local Ollama instance, then mix and match models to fit what you are doing.
+
+## Who it is for
+
+- **People building ongoing context with AI**: You want an AI that remembers your habits, past discussions, and preferences naturally, so you never have to reintroduce yourself in every new thread.
+- **Developers and creators working on local files**: You want an AI that reads folders of code or drafts directly on disk, edits files, shows diffs, runs terminal commands, and previews generated pages or diagrams in the side panel.
+- **Thinkers who want multiple perspectives**: You want to bring Partners with different personalities, specialties, or underlying models into the same room and compare how each responds.
+
+## How everyday use looks
+
+The left rail has six main entries (**Home**, **Lounge**, **Atlas**, **Workshop**, **Partners**, and **Settings**) built around the tasks you reach for every day:
+
+### Independent AI Partners
+
+Create as many Partners as you want on the **Partners** page, each with its own name, avatar, persona profile, and preferred model. Keep one for daily conversation, another for writing code, and a third for reviewing drafts. Each Partner maintains its own memory so contexts stay separate.
+
+### Memory that grows over time
+
+In sessions with memory enabled, Apsis quietly distills useful preferences, experiences, and milestones into plaintext memories and narrative journals while your machine is idle, then brings relevant context into future threads. Whenever a memory is recalled during chat, the interface shows exactly which entries were pulled in. If something looks off or you would rather drop it, forget it on the spot with a click.
+
+### Modes tailored to the task
+
+Casual conversation and hands-on file work have very different needs, so Apsis splits them into **Chat**, **Task**, and **Creator** modes. Use **Chat mode** for clean conversation without tool clutter. Switch to **Task mode** to edit files, inspect repositories, open a browser, or run extension tools. Open **Creator mode** when you want to work with plugins and build your own workflows.
+
+### Multi-Partner Lounge and 3D Star Atlas
+
+Beyond one-on-one chats, open **Lounge** to bring multiple Partners into a shared room. Call on specific Partners with `@`, or let Apsis choose who should speak based on context, and send a new message anytime to jump in and interrupt. As your threads and projects grow, switch to **Atlas** to explore everything as an interactive 3D starfield you can orbit and zoom: tile multiple sessions in floating windows for side-by-side work, or drag finished threads into the Archive Black Hole to keep your workspace clear.
+
+## Ready to start
+
+<CardGrid>
+  <LinkCard
+    title="Download & Install"
+    description="Get the Windows, macOS, or Linux installer and launch the desktop app in two minutes."
+    href="/en/docs/getting-started/install/"
+  />
+  <LinkCard
+    title="Connect Your First Model"
+    description="Choose a connection method and start your first conversation right away."
+    href="/en/docs/getting-started/first-model/"
+  />
+</CardGrid>

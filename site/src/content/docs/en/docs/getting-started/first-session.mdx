@@ -1,0 +1,72 @@
+---
+title: Your First Session
+description: Pick a Partner, choose between Chat, Task, and Creator modes, and work with workspaces, the permission shield, and drag-and-drop media files.
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+With a model connected, return to **Home** in the left rail to start your first conversation. Before you send your first message, take half a minute to get familiar with the controls around the input box.
+
+## 1. Pick a Partner
+
+Switch the active Partner from the top of **Home** or from the left rail. Apsis comes with a default Partner ready to go, so you can start typing right away.
+
+To separate different roles (for example, one Partner for conversation and reading, and another dedicated to coding), open **Partners** in the left rail to create more. Each Partner can have its own avatar, name, persona, and preferred model.
+
+## 2. Choose between Chat, Task, and Creator modes
+
+Near the input box, choose the mode preset that matches what you want to do:
+
+| Mode | Best for | Key behavior |
+| :--- | :--- | :--- |
+| **Chat mode** | Conversation, brainstorming, working through ideas, web lookup | Keeps only lightweight tools like memory and web reading; never touches local files, keeping context clean |
+| **Task mode** (default) | Writing code, editing documents, inspecting projects, running commands, browsing the web | Mounts the full workbench: local files, terminal, code analysis, and browser tools for hands-on work |
+| **Creator mode** | Exploring plugins and building custom workflows | Includes core Task mode capabilities plus the Plugin Market and custom mode authoring |
+
+<Aside type="tip" title="Partner and mode lock after the first message">
+Before sending your first message, you can freely switch Partners, change modes, or set the memory pill to **On**, **Read-only**, or **Off**. Once the first message is sent, the Partner, mode, and memory level lock for that session so context stays consistent.
+
+If a thread in **Chat mode** turns into hands-on work where you want your Partner to edit files or write code, you do not have to copy anything over manually. Open the session menu and click **Hand off to task** (or type `/mode task` in the input box). Apsis summarizes the discussion so far and opens a new Task session with your original memory setting preserved. You can jump back to the original chat anytime from **This conversation** in the right sidebar.
+</Aside>
+
+## 3. When to attach a workspace and how to use the permission shield
+
+- **Skip the workspace for casual chat**: Just send a message. The thread automatically goes under **Daily Chat**.
+- **Attach a workspace when editing local files**: When you want a Partner to read a codebase, organize local files, or edit documents on disk, attach that local folder as the workspace in **Task mode**. Once attached, the Partner can read and write inside that directory, and the right sidebar gives you a file tree, terminal, and file diff view.
+
+### Choosing a permission level
+
+Next to the input box in Task mode, the permission shield offers three levels: **Read-only**, **Workspace write**, and **Full access**.
+
+Task mode defaults to **Full access** for two practical reasons:
+
+1. Writing code, running builds, and executing tests stay fast without a confirmation dialog interrupting every command.
+2. On Windows, running terminal commands under **Workspace write** applies a persistent low-integrity security label to the target directory that is not removed when you exit. If you attach a general folder like Desktop or Documents by mistake, Windows may start popping up security warnings whenever new files are created there.
+
+If you only want a Partner to read code, review changes, or investigate an issue and want to be sure it **does not modify any files on disk**, click the permission shield and switch to **Read-only**. Switch back whenever you are ready to make changes.
+
+## 4. Drag and drop images, documents, and media
+
+To share an error screenshot, review a draft, or send an audio clip or screen recording, drag the file straight into the chat input box (or click the attach button).
+
+Beyond images, text files, and documents, Apsis supports uploading and streaming individual audio and video files up to **100 MiB** across common formats:
+
+- **Audio**: MP3, WAV, M4A, OGG, FLAC, AAC
+- **Video**: MP4, WebM, MOV
+
+Once sent, clips play directly inside the chat bubble, with no need to open an external player.
+
+## Next steps
+
+<CardGrid>
+  <LinkCard
+    title="Partners & Personas"
+    description="Create custom Partners, link external Markdown personas, and recover idle memories."
+    href="/en/docs/guides/partners-and-persona/"
+  />
+  <LinkCard
+    title="Long-Term Memory & Journal"
+    description="See how Partners remember your preferences and how to inspect or forget recalled entries anytime."
+    href="/en/docs/guides/memory-and-journal/"
+  />
+</CardGrid>

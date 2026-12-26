@@ -1,0 +1,200 @@
+---
+title: Skills, Workshop & Custom Modes
+description: Organize layered skill directories, configure Chat mode skill allowlists, manage Workshop extensions, and build custom mode bundles in Creator mode.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+In Apsis, **Skills** package reusable procedures and helper scripts, **Workshop** centralizes plugins, the marketplace, and automations, and **Custom mode presets** bundle a specific tool set and rule set into a standalone session mode. Everyday chat stays lightweight while specialized workflows load only when you ask for them.
+
+## Skill directory layers and discovery
+
+Apsis discovers skills from two user directories and attaches built-in system skills in engineering modes.
+
+| Layer | Path | Scope and purpose |
+| :--- | :--- | :--- |
+| **Global shared directory** | `~/.agents/skills` (controlled by `DSH_AGENTS_HOME`) | Shared across `prod`, `dev`, and other compatible agent tools; isolated automatically in `clean` mode or with `--isolate-agents` |
+| **Environment-scoped directory** | `$DSH_HOME/skills` | Active only in the current Apsis data directory; suited for environment-specific private skills |
+| **Built-in system skills** | Bundled with the app, mounted in `apsis-task` and `apsis-creator` | Includes `dsh-doc` (runtime reference) and `apsis-doc` (Apsis config guide, architecture notes, and safe helper scripts); read on demand with zero idle tool overhead |
+
+### Minimal local skill structure
+
+Create a kebab-case folder inside `~/.agents/skills/` or `$DSH_HOME/skills/` with a `SKILL.md` file containing YAML frontmatter (standalone `.md` files are also discovered):
+
+```text
+~/.agents/skills/
+└─ release-notes/
+   ├─ SKILL.md          # Required: name and description frontmatter plus instructions
+   ├─ references/       # Optional: reference docs loaded on demand
+   └─ scripts/          # Optional: supporting scripts
+```
+
+```markdown
+---
+name: release-notes
+description: Turn commit history into concise release notes for pre-release review.
+---
+
+# Release notes procedure
+
+1. Group changes under Added, Changed, and Fixed.
+2. Describe only user-visible behavior; omit raw internal commit hashes.
+```
+
+### Why Chat mode (`apsis-chat`) hides global skills by default
+
+`~/.agents/skills` often fills up with build tools, code workflows, and file converters. **Chat mode (`apsis-chat`)** targets lightweight conversation: by default it exposes only 10 core chat, memory, web, and utility tools, and hides global and local engineering skill directories. Keeping bulky `<available_skills>` lists out of Chat mode saves context tokens and keeps prompt prefix caching stable.
+
+If you want a specific Partner to access a few lightweight skills inside Chat mode (such as a writing style card or note template), opt them in through that Partner's skill allowlist.
+
+### Per-Partner skill visibility
+
+Each Partner entry in `$DSH_HOME/agents/profiles.json` accepts an optional `skillFilter` block for granular control (ask a Partner in Task or Creator mode to update it, or edit it directly):
+
+```json
+{
+  "agentId": "editor",
+  "skillFilter": {
+    "chatAllowedSkills": ["release-notes"],
+    "blockedSkills": ["legacy-deploy-script"]
+  }
+}
+```
+
+- **`chatAllowedSkills` (`apsis-chat` only)**: Allowlist for Chat mode. When omitted or empty, the `skill` tool is omitted entirely in Chat mode. Adding skill names exposes only those listed skills. Multi-Partner Lounge chats never enable the Chat skill allowlist.
+- **`blockedSkills` (all modes)**: Denylist enforced at both the skill registry and tool execution layers, hiding skills that a Partner should never invoke in any mode.
+
+<Aside type="note" title="Session-start freeze and inspection">
+  When the first message is sent, the Partner's `chatAllowedSkills` and `blockedSkills` freeze and persist for that session so mid-session edits never break prompt caching. Start a new session after updating filters; check active skills for the current chat under **This conversation → Enabled skills** in the right sidebar.
+</Aside>
+
+## The Workshop sidebar
+
+Click **Workshop** in the left navigation rail to switch between three extension views (press `Esc` anytime to return to chat):
+
+- **Plugins**: Inspect mounted extensions, toggle plugins on or off, and change plugin settings—for example, configuring the cross-model subagent allowlist in **Workshop → Plugins → Subagents**, or installing external Codex and Claude Code subagents under **Experimental Plugins**.
+- **Plugin Market**: Browse and install official and community extension packages.
+- **Automations**: Create and manage all 6 background trigger types, run history, and notification channels. See [Automations, Web Search & Workbench Tools](/en/docs/advanced/automations-and-web/).
+
+## Building custom modes in Creator mode (`apsis-creator`)
+
+Built-in presets (`apsis-chat`, `apsis-task`, `apsis-creator`) are protected—do not edit core application packages directly. When you want a reusable mode with fixed tool boundaries and instructions (such as read-only code review, literature review, or distraction-free writing), package it as a standalone local bundle at:
+
+```text
+$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/
+```
+
+**Creator mode (`apsis-creator`)** is built for this workflow. It mounts runtime introspection (`cordis_inspect`), bundle management (`plugin_manager`), `tool-plugin-market`, and the built-in `apsis-doc` / `dsh-doc` skills so you can design and install modes through conversation.
+
+<Steps>
+
+1. **Start a new session in Creator mode**
+
+   Select **Creator (`apsis-creator`)** on the Home screen and describe the goal of your new mode, which tools to keep, and which capabilities to exclude.
+
+2. **Inspect the runtime and generate a two-file local bundle**
+
+   Your Partner calls `cordis_inspect` to verify available plugins and schemas, then writes an isolated `package.json` and `cordis.patch.yml` in `$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/` with a new `custom-*` preset ID—leaving all built-in presets untouched.
+
+3. **Register and verify with `plugin_manager`**
+
+   Your Partner calls `plugin_manager` (`action: "install_bundle"`) to register the directory, then runs `list_plugins` to confirm the new preset activates cleanly with no errors.
+
+4. **Start a new session to use the mode**
+
+   Session modes lock on the first message. Once installed, **open a new session** and pick your preset from the **Custom** menu in the Home mode selector, or type `/mode <custom-preset-id>` in a blank session.
+
+</Steps>
+
+### Minimal two-file bundle example
+
+This read-only Literature Review preset (`custom-lit-review`) keeps web search, page fetching, and read-only workspace inspection while disabling terminal and file-write tools:
+
+**`$DSH_HOME/profiles/apsis/custom-bundles/custom-lit-review/package.json`**
+
+```json
+{
+  "name": "@local/apsis-custom-lit-review",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
+```
+
+**`$DSH_HOME/profiles/apsis/custom-bundles/custom-lit-review/cordis.patch.yml`**
+
+```yaml
+- insert:
+    - id: preset-custom-lit-review
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: custom-lit-review
+        name: Literature Review
+        description: Web search, page fetching, and read-only workspace inspection without terminal or file-write tools.
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a helpful AI assistant powered by the {{model}} model.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+```
+
+### Updating, disabling, and uninstalling
+
+Back up an existing local bundle outside its directory—or track it in Git—before editing:
+
+- **In-place updates**: Calling `install_bundle` on an already registered bundle returns `already-installed`. Edit files directly in the bundle folder; hot-reload or a host restart picks up the changes.
+- **Temporary disable**: Ask your Partner to call `plugin_manager` with `set_bundle` and set `enabled: false` for that package name.
+- **Uninstall**: Call `plugin_manager` with `remove_bundle` to unregister it. Built-in Chat, Task, and Creator modes remain intact regardless of custom bundle changes.
+
+<details>
+<summary>Under the hood: How <code>persona.config.prefix</code> combines with Partner personas</summary>
+
+When `persona.config.prefix` in a custom preset matches a built-in boilerplate sentence verbatim (such as `You are a helpful AI assistant powered by the {{model}} model.` or `You are a helpful AI assistant.`), Apsis replaces it automatically with the active Partner's `SOUL.md` or linked external Markdown persona.
+
+If `prefix` contains your own domain instructions instead, Apsis preserves both the Partner's persona and your custom guidance without either overwriting the other.
+
+</details>
+
+## Further reading
+
+- [Your First Session](/en/docs/getting-started/first-session/) — Compare the built-in Chat, Task, and Creator modes
+- [Partners & Personas](/en/docs/guides/partners-and-persona/) — Learn about Partner profiles, dual-mode personas, and session-start locking
+- [MCP Servers & Credentials](/en/docs/advanced/mcp-servers/) — Add external tools safely through chat-assisted setup
+- [Data Directories, Isolation Modes & Layout](/en/docs/reference/data-and-storage/) — Review the full `custom-bundles/` and `$DSH_HOME` layout

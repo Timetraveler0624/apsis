@@ -1,0 +1,100 @@
+---
+title: Chat Workflow
+description: Keep long conversations clean with /btw side questions, side-effect-aware prompt editing and branching, turn regeneration, streaming playback for 9 media formats, and transparent /feedback reporting.
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Long conversations usually lose focus for two reasons: a quick tangential question derails the main thread, or revising an earlier prompt tangles the context that followed. Apsis isolates those detours with side questions, safe branching, and persistent version snapshots so you can course-correct without losing momentum or prompt cache hits.
+
+## `/btw` Side questions and promoting to a session
+
+When a quick side question—an unfamiliar term, a command flag, or a sanity check—comes up mid-thread, type `/btw your question` in the main composer or open the **Side question** tab in the right sidebar.
+
+- **No interruption, intact prompt cache**: `/btw` opens a multi-turn side thread anchored to the parent session's latest completed turn, reachable from a compact pill in the top bar. The main conversation timeline and prompt prefix stay untouched so model prefix caching stays warm.
+- **Automatic memory downgrade**: Side threads automatically drop to **Read-only** or **Off** memory mode, keeping passing detours out of long-term memory.
+- **One-click Promote to session**: When a side question turns into a topic worth pursuing on its own, click **Promote to session** on the card. It becomes an independent top-level conversation, retains its locked memory mode, and decouples from parent cascade deletion.
+
+<Aside type="note" title="Where /btw is available">
+`/btw` works in active 1-on-1 primary sessions that already have at least one turn. It is unavailable inside blank sessions, subagent sessions, Multi-Partner Lounge rooms, or unpromoted `/btw` threads.
+</Aside>
+
+If a **Chat mode** (`apsis-chat`) conversation grows to require file inspection or terminal commands, select **Hand off to task** from the session menu or type `/mode task [optional note]`. Apsis summarizes the discussion into a linked task session, with a direct link back to the original conversation in **This conversation**.
+
+## Smart Edit prompt and branching
+
+To revise a prompt you already sent, click **Edit prompt** on the message to edit inline (`Enter` / `Ctrl+Enter` / `⌘+Enter` to submit; `Shift+Enter` for a newline). On submit, Apsis selects the safe execution path based on whether the turn already triggered external side effects:
+
+| Condition | Automatic strategy | Behavior and data preservation |
+| :--- | :--- | :--- |
+| Editing the **latest regular user message**, while idle, and that turn ran no tools with disk or external side effects | **Save & resend** (in-place) | Replaces and re-runs the turn in place. The prior prompt and reply are saved as a switchable version snapshot, and existing image or file attachments remain attached. |
+| Editing an **earlier turn**, or the latest turn already ran file-writing, shell, or other side-effect tools | **Branch & send** (auto-fork) | Leaves the original thread and its execution record untouched, forks a new branch, and sends the revised prompt there. The new branch's memory mode automatically downgrades to **Read-only** or **Off**. |
+
+You can also branch deliberately at any point by opening any past message's menu and selecting **Branch from here** to explore parallel directions from the same context.
+
+## Regenerate and version switching
+
+When you simply want a fresh take on the latest response in an idle 1-on-1 session, click **Regenerate** to re-run that turn in place.
+
+- **Persistent version switching**: Every in-place edit or regeneration records a durable version snapshot (`Version X / Y`). You can read older versions side by side or restore any earlier version as active to continue from it.
+- **Side-effect guardrail**: If a turn called any tool that writes to disk or mutates external state, in-place regeneration is automatically disabled so irreversible actions are never re-triggered. Turns that only invoked read-only internal lookup tools still allow in-place editing and regeneration.
+
+Two keyboard habits help navigate longer threads: press `Alt+↑` / `Alt+↓` to jump turn by turn along the right-edge outline, and press `Esc` twice while a response is streaming to stop generation immediately.
+
+## Streaming playback for 9 large audio and video formats
+
+Chat bubbles support local audio and video attachments up to **100 MiB** per file. Uploads are validated via server-side magic-byte sniffing and served over a streaming route so you can play and scrub inline without waiting for a full load or opening an external player.
+
+Supported formats (**9 total**):
+
+- **Audio (6)**: `mp3`, `wav`, `m4a`, `ogg`, `flac`, `aac`
+- **Video (3)**: `mp4`, `webm`, `mov`
+
+## Transparent built-in `/feedback`
+
+Report bugs, rough edges, or feature requests directly from inside Apsis. The reporting flow is transparent, redacted by default, and usable offline.
+
+### Four entry points
+
+1. Type `/feedback [summary]` in the composer.
+2. Click the report action on an inline error card.
+3. Open `Settings → General → Feedback` and click **Open feedback**.
+4. Let a Partner draft a report while troubleshooting: Apsis only opens an editable review modal (drafts expire after 5 minutes) and **never submits automatically**. A Partner can propose a draft at most once per conversation, and you can disable proactive suggestions in settings.
+
+### Plain-text preview and automatic redaction
+
+- **Inspect the full JSON before sending**: Open the payload preview to verify every field leaving your machine. Attaching basic diagnostics is opt-in; even when checked, diagnostics include only app version, OS platform and architecture, locale, interface mode, active preset, model name, and error summary—never conversation text or local secrets.
+- **Automatic credential and path redaction**: Before submission, Apsis masks URL-embedded credentials, `Bearer` tokens, common key prefixes (`sk-`, `sk-ant-`, `sk-or-`, `ghp_`, `github_pat_`, `AIza`, `xox*`), and `api_key` / `token` / `password` / `secret` fields. Your home directory path and OS username are replaced with `<HOME>` and `<USER>` (the optional contact field stays intact so maintainers can follow up).
+
+### Offline fallback and GitHub Issues
+
+When you are offline or the feedback endpoint is unreachable, you do not have to rewrite your report: click **Export diagnostics** to save a local `apsis-feedback.json` bundle, or jump directly to a pre-filled GitHub Issue (with your contact field stripped automatically).
+
+<details>
+<summary>Under the hood: read-only regeneration allowlist, media routing, and feedback relay</summary>
+
+- **Read-only tool allowlist for in-place edit and regeneration**: `memory_search`, `memory_read_origin`, and `session_history_lookup`. Turns invoking any write or external tool disable in-place regeneration and route prompt edits to a new branch.
+- **Large media streaming**: Served through `/api/apsis/media` with magic-byte sniffing (`sniffMedia`) and a hard `100 MiB` per-file ceiling.
+- **Feedback submission spec**: Categories are `bug`, `feature`, `ux`, and `other`; length limits are 120 characters for title, 6,000 for description, and 200 for contact. The host relays reports via HTTPS `POST` with no cookies, redirects disabled, and a 12-second timeout to `https://feedback.dangolab.com/v1/apsis` (overridable via `APSIS_FEEDBACK_ENDPOINT`).
+
+</details>
+
+## Further reading
+
+<CardGrid>
+  <LinkCard
+    title="Long-Term Memory & Journal"
+    description="Review monotonic memory downgrade rules for branches and /btw, plus inline forgetting."
+    href="/en/docs/guides/memory-and-journal/"
+  />
+  <LinkCard
+    title="Shortcuts & Slash Commands"
+    description="Reference all slash commands, editing hotkeys, and turn navigation shortcuts."
+    href="/en/docs/reference/shortcuts-and-commands/"
+  />
+  <LinkCard
+    title="Privacy, Local Data & Security Model"
+    description="Inspect credential isolation, automatic redaction rules, and outbound network requests."
+    href="/en/docs/reference/privacy-and-security/"
+  />
+</CardGrid>

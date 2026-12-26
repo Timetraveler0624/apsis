@@ -1,6 +1,6 @@
 ---
 name: apsis-doc
-description: Use whenever a task asks about Apsis (星回) architecture, @apsis-ai/* runtime services, Agent profiles, external Markdown personas, long-term memory layout, Chat/Task/Creator session modes, or when the user asks to configure or troubleshoot MCP servers (stdio, streamable-http, remote OAuth via mcp-remote, ${credential:REF}), external coding subagents (Codex, Claude Code, ACP, subagent model allowlist), auto-detected LSP code intelligence, or custom presets and local bundles. Loading this skill grants no permission to mutate files unless requested by the user.
+description: Use whenever a task asks about Apsis (星回) architecture, @apsis-ai/* runtime services, Agent profiles, external Markdown personas, long-term memory layout, memory-trace.jsonl diagnostics, local memory health audits or index rebuilds, Chat/Task/Creator session modes, or when the user asks to configure or troubleshoot MCP servers (stdio, streamable-http, remote OAuth via mcp-remote, ${credential:REF}), external coding subagents (Codex, Claude Code, ACP, subagent model allowlist), auto-detected LSP code intelligence, or custom presets and local bundles. Loading this skill grants no permission to mutate files unless requested by the user.
 ---
 
 # Apsis Customization, Configuration & Architecture Guide
@@ -41,6 +41,7 @@ Resolve paths relative to this skill's base directory reported by the `skill` to
 | Topic | File |
 |---|---|
 | `@apsis-ai/*` package topology, Cordis services, presets, and `$DSH_HOME` storage layout | `references/architecture-and-services.md` |
+| Local plaintext memory layout, external `index.sqlite` cache, `memory-trace.jsonl` schema, and Task-mode health audit / rebuild runbook | `references/memory-diagnostics.md` |
 | Configuring MCP servers (`stdio`, `streamable-http`, remote OAuth via `mcp-remote`) and `${credential:REF}` templates | `references/mcp-and-credentials.md` |
 | Built-in subagents, Codex / Claude Code experimental subagents, generic ACP subagents, and auto-detected PATH LSP | `references/subagents-and-lsp.md` |
 | Step-by-step recipe to create, install, verify, and roll back custom mode presets & local bundles | `references/custom-presets-and-bundles.md` |

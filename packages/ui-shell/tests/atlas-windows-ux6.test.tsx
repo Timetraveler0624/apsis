@@ -3176,6 +3176,20 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasInspector Parity & Hardening', () 
       expect(receivedA[0]!.name).toBe('win-a.mp3')
       expect(receivedStaleB).toHaveLength(0)
 
+      // P2-06 ordinary file parity: PNG & TXT pasted in window A's non-editable area after focusing B
+      // MUST ALSO route to window A (never bubble to DSH's document handler targeting stale B)!
+      let switchPngEv!: FakeEvent
+      await act(async () => {
+        switchPngEv = dispatchPaste(
+          winABody,
+          [new File([new Uint8Array([137, 80, 78, 71])], 'win-a.png', { type: 'image/png' })],
+        )
+        await new Promise<void>(r => setTimeout(r, 20))
+      })
+      expect(switchPngEv.defaultPrevented).toBe(true)
+      expect(receivedA.map(f => f.name)).toEqual(['win-a.mp3', 'win-a.png'])
+      expect(receivedStaleB).toHaveLength(0)
+
       // 9. P2-06 unmounted composer guard: when focused window A failed to load (no composer mounted),
       // pasting inside A (or on document outside) MUST NOT route back to stale unfocused window B!
       await act(async () => {

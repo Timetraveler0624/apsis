@@ -603,7 +603,11 @@ function installGlobalDropTracker(): (() => void) | null {
       }
       return
     }
-    if (!isMediaOrOversize) {
+    // Inside a composer card, let DSH's own editor paste handler process ordinary non-media files
+    // (preserving native Lexical mixed text+image handling); for non-editable document-level pastes
+    // outside a card, route ALL files (PNG/TXT/media) directly to the resolved target window so DSH's
+    // document fallback never misdelivers them to a stale previously-focused sibling window (`P2-06`).
+    if (!isMediaOrOversize && insideCard) {
       instance.clearError()
       return
     }

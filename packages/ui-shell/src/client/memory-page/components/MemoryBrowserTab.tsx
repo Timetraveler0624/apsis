@@ -679,9 +679,17 @@ export function MemoryBrowserTab({
     !isLoading &&
     displayedItems.length === 0 &&
     !hasAnyStoredMemories
-  const categoryOptions: readonly CategoryFilter[] = isFreshEmpty
-    ? ['all', 'journal']
-    : ['all', 'facts_and_prefs', 'experiences', 'observations', 'passersby', 'journal']
+  const atomicCategoryOptions: readonly CategoryFilter[] = isFreshEmpty
+    ? ['all']
+    : ['all', 'facts_and_prefs', 'experiences', 'observations', 'passersby']
+  const selectCategory = (next: CategoryFilter): void => {
+    if (next === categoryFilter) return
+    listReqRef.current++
+    setItems([])
+    setHasMore(false)
+    setConfirmingForget(null)
+    setCategoryFilter(next)
+  }
 
   return (
     <div className={css.root} data-testid="memory-browser-tab">
@@ -761,26 +769,29 @@ export function MemoryBrowserTab({
                 value={categoryFilter}
                 disabled={journalActive || editingItem !== null || addBusy}
                 ariaLabel={t('memoryPage.memories.addCategory')}
-                options={categoryOptions.map(value => ({
+                options={atomicCategoryOptions.map(value => ({
                   value,
                   label: t(value === 'all' ? 'memoryPage.memories.filterAll' : memoryCategoryLabelKey(value)),
                 }))}
-                onChange={next => {
-                  if (next === categoryFilter) return
-                  listReqRef.current++
-                  setItems([])
-                  setHasMore(false)
-                  setConfirmingForget(null)
-                  setCategoryFilter(next)
-                }}
+                onChange={selectCategory}
+              />
+              <span className={css.filterDivider} aria-hidden="true" />
+              <SettingsSegment<CategoryFilter>
+                compact
+                value={categoryFilter}
+                disabled={journalActive || editingItem !== null || addBusy}
+                ariaLabel={t('memoryPage.memories.category.journal')}
+                data-testid="memory-filter-journal"
+                options={[
+                  { value: 'journal', label: t('memoryPage.memories.category.journal') },
+                ]}
+                onChange={selectCategory}
               />
             </div>
           )}
 
           {!isFreshEmpty && !journalView && (
             <>
-              {!isSearchMode && <span className={css.filterDivider} aria-hidden="true" />}
-
               <div
                 className={css.filterOverlayGroup}
                 role="group"

@@ -12,6 +12,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: You are a capable, honest AI assistant in Apsis, powered by the {{model}} model.
+              includeRuntimeContext: false
           # Mirror upstream `preset-chat` (DSH 0.3.0-rc.2 `chat-tools`): omit the routine
           # `Current working directory` runtime line in pure conversational sessions.
           - id: optional-working-directory-context

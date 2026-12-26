@@ -720,12 +720,12 @@ function bootIndexWorker(init: WorkerInitData): void {
   const getStats = (): MemoryIndexStats => {
     const activeRow = db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM memory_items WHERE scope = 'agent' AND invalid_at IS NULL`,
+        `SELECT COUNT(*) AS cnt FROM memory_items WHERE scope = 'agent' AND category != 'journal' AND invalid_at IS NULL`,
       )
       .get() as { cnt: number }
     const invalidRow = db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM memory_items WHERE scope = 'agent' AND invalid_at IS NOT NULL`,
+        `SELECT COUNT(*) AS cnt FROM memory_items WHERE scope = 'agent' AND category != 'journal' AND invalid_at IS NOT NULL`,
       )
       .get() as { cnt: number }
     const sharedRow = db

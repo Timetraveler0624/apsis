@@ -54,6 +54,8 @@
   .filterPrimaryGroup {
     display: flex;
     align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
     flex: 0 1 auto;
     min-width: 0;
   }

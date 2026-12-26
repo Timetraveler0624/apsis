@@ -42,14 +42,6 @@
     gap: var(--apsis-space-4);
   }
 
-  .options input {
-    margin: 0;
-    width: var(--apsis-space-4);
-    height: var(--apsis-space-4);
-    accent-color: var(--apsis-link);
-    cursor: pointer;
-  }
-
   .field, .category {
     font-size: var(--apsis-type-sm);
     color: var(--apsis-text);

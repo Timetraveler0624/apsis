@@ -261,10 +261,12 @@ describe('native-path-picker', () => {
       )
       expect(unauthRes.getStatus()).toBe(401)
 
+      const { tmpdir } = await import('node:os')
+      const { join } = await import('node:path')
       const missingRes = createMockRes()
       await openHandler!(
         createMockReq({
-          body: { path: 'D:/__apsis_definitely_missing_dir_xyz_999999__' },
+          body: { path: join(tmpdir(), '__apsis_definitely_missing_dir_xyz_999999__') },
         }),
         missingRes.res,
       )

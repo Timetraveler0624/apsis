@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -748,7 +748,7 @@ describe('session_history_lookup', () => {
   })
 
   it('strictly isolates concurrent sessions sharing the same cwd and rejects cross-session parameters or missing agent context', async () => {
-    const sharedCwd = 'D:/workspace/shared-project'
+    const sharedCwd = resolve('/workspace/shared-project')
     const sessionA = createTestSession('sess-iso-A', { cwd: sharedCwd })
     const sessionB = createTestSession('sess-iso-B', { cwd: sharedCwd })
 

@@ -337,7 +337,18 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
         '# Shared Facts\n\n- 公共事实多角色联动刷新测试\n',
         'utf8',
       )
-      await sleep(1900)
+      // Wait for 1500ms watcher debounce + sequential worker SQLite reconcile across both agents (tolerant of busy 2-vCPU CI).
+      const deadline = Date.now() + 8_000
+      while (Date.now() < deadline) {
+        const snap = mem.getSnapshot()
+        if (
+          snap.agents.lyra?.indexStats.sharedFactCount === 1 &&
+          snap.agents.celia?.indexStats.sharedFactCount === 1
+        ) {
+          break
+        }
+        await sleep(100)
+      }
 
       const finalSnap = mem.getSnapshot()
       expect(finalSnap.agents.lyra?.indexStats.sharedFactCount).toBe(1)

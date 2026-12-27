@@ -136,6 +136,7 @@ contextBridge.exposeInMainWorld(
     },
     checkForUpdates: () => ipcRenderer.invoke(UPDATE_CHANNEL + 'check'),
     setAutoCheckUpdates: (enabled) => ipcRenderer.invoke(UPDATE_CHANNEL + 'auto', enabled),
+    setUpdateSource: (source) => ipcRenderer.invoke(UPDATE_CHANNEL + 'source', source),
     restartAndInstallUpdate: () => {
       // Synchronously persist all live composers before Chromium flushes localStorage.
       const saved = window.dispatchEvent(new Event('apsis:before-update', { cancelable: true }))

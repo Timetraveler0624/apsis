@@ -30,7 +30,7 @@ const MAX_WEATHER_POST_BYTES = 16 * 1024
 const MAX_CITY_LENGTH = 160
 
 /** Mandatory descriptive User-Agent for MET Norway & OSM Nominatim ToS compliance. */
-export const REAL_WEATHER_USER_AGENT = 'Apsis-UI-Shell/0.1 (+https://github.com/apsis-ai/apsis)'
+export const REAL_WEATHER_USER_AGENT = 'Apsis-UI-Shell/0.1 (+https://github.com/Timetraveler0624/apsis)'
 
 export const MET_NORWAY_ATTRIBUTION = 'MET Norway (CC BY 4.0)'
 export const OPEN_METEO_ATTRIBUTION = 'Open-Meteo (CC BY 4.0, non-commercial free tier)'

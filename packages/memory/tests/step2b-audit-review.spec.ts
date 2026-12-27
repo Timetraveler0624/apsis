@@ -751,6 +751,7 @@ describe('Phase 2B Celia Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
           'content-type': 'application/json',
           'content-length': String(slice.byteLength),
           'content-range': `bytes ${String(start)}-${String(validJsonBytes.byteLength - 1)}/${String(validJsonBytes.byteLength)}`,
+          etag: '"tok-v1"',
         })
         res.end(slice)
         return
@@ -759,6 +760,7 @@ describe('Phase 2B Celia Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
         res.writeHead(200, {
           'content-type': 'application/json',
           'content-length': String(validJsonBytes.byteLength),
+          etag: '"tok-v1"',
         })
         res.end(validJsonBytes)
         return
@@ -790,9 +792,17 @@ describe('Phase 2B Celia Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       expect(existsSync(join(modelDir, 'tokenizer.json'))).toBe(false)
       expect(engine.getRuntimeStatus(cfg).state).toBe('failed')
 
-      // Seed a 12-byte `.part` file and switch server to valid Range mode -> verifies HTTP 206 resume!
+      // Seed a 12-byte `.part` file + matching RFC 9110 provenance sidecar and switch server to valid Range mode -> verifies HTTP 206 resume!
       mkdirSync(modelDir, { recursive: true })
       writeFileSync(join(modelDir, 'tokenizer.json.part'), validJsonBytes.subarray(0, 12))
+      writeFileSync(
+        join(modelDir, 'tokenizer.json.part.meta.json'),
+        JSON.stringify({
+          url: `http://127.0.0.1:${String(port)}/synthetic/html-guard/resolve/main/tokenizer.json`,
+          etag: '"tok-v1"',
+        }),
+        'utf8',
+      )
       serveHtmlGate = false
       await engine.embedBatch(['测试续传'], cfg, { allowDownloadWait: true }).catch(() => null)
       expect(sawRangeHeader).toBe('bytes=12-')

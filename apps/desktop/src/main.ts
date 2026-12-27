@@ -86,7 +86,6 @@ import {
 import { resolveDesktopRuntime } from './packaged-runtime.js'
 import { DesktopUpdateCoordinator } from './update-coordinator.js'
 import { checkDesktopUpdate } from './electron-updates.js'
-import { RELEASES_URL } from './update-source.js'
 
 export {
   DEFAULT_DESKTOP_DEV_HOTKEY,
@@ -1094,14 +1093,17 @@ async function bootstrapDesktop(recoveredUpdates?: DesktopUpdateCoordinator): Pr
   }
   app.on('before-quit', handleBeforeQuit)
 
+  const initialUpdatePrefs = readDesktopPrefs(app.getPath('userData'))
   const updates = recoveredUpdates ?? new DesktopUpdateCoordinator({
     isPackaged: app.isPackaged,
     mode: flags.mode,
     smoke: flags.smoke,
     currentVersion: app.getVersion(),
-    autoCheck: readDesktopPrefs(app.getPath('userData')).autoCheckUpdates,
+    autoCheck: initialUpdatePrefs.autoCheckUpdates,
+    source: initialUpdatePrefs.updateSource,
     persist: enabled => patchDesktopPrefs(app.getPath('userData'), { autoCheckUpdates: enabled }),
-    check: checkDesktopUpdate,
+    persistSource: source => patchDesktopPrefs(app.getPath('userData'), { updateSource: source }),
+    check: source => checkDesktopUpdate({ source, locale: app.getLocale() }),
     notify: state => {
       try {
         if (!mainWindow || mainWindow.isDestroyed()) return
@@ -1146,10 +1148,11 @@ async function bootstrapDesktop(recoveredUpdates?: DesktopUpdateCoordinator): Pr
     get: () => updates.snapshot,
     check: () => updates.check(),
     auto: (enabled: unknown) => updates.setAutoCheck(enabled),
+    source: (source: unknown) => updates.setUpdateSource(source),
     install: installUpdate,
     open: async () => {
       if (!['manual-download', 'install-error'].includes(updates.snapshot.status)) return false
-      await shell.openExternal(RELEASES_URL)
+      await shell.openExternal(updates.downloadUrl)
       return true
     },
   }

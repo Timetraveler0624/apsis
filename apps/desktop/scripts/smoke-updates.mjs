@@ -60,6 +60,17 @@ let corrupt = true
 let differential = false
 const ranges = []
 const requests = []
+const mirrorRequests = []
+let mirrorUnavailable = false
+const brokenMirrorServer = createServer((req, res) => {
+  const path = new URL(req.url, 'http://127.0.0.1/').pathname
+  mirrorRequests.push(path)
+  if (mirrorUnavailable) {
+    res.writeHead(502).end('mirror unavailable')
+    return
+  }
+  res.writeHead(503).end('mirror standby')
+})
 const server = createServer((req, res) => {
   const path = new URL(req.url, 'http://127.0.0.1/').pathname
   requests.push(path)
@@ -99,8 +110,13 @@ async function exercise(portable) {
   const hostPort = probe.address().port
   await new Promise(ready => probe.close(ready))
   requests.length = 0
+  mirrorRequests.length = 0
+  mirrorUnavailable = true
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     !/^(?:node_|npm_|pnpm_|apsis_|dsh_|electron_|(?:http|https|all|no)_proxy$|portable_executable_)/i.test(key)))
+  const feedPair = portable
+    ? 'http://127.0.0.1:' + server.address().port
+    : 'http://127.0.0.1:' + brokenMirrorServer.address().port + ',http://127.0.0.1:' + server.address().port
   desktop = await electron.launch({
     executablePath, cwd: scratch, timeout: 45_000,
     args: ['--mode=prod', '--home=' + home, '--port=' + hostPort, '--user-data-dir=' + userData, '--no-hotkey', '--quit-on-close'],
@@ -109,7 +125,8 @@ async function exercise(portable) {
       // agents, browser data, roaming settings and the update cache all use explicit roots.
       ...env, TEMP: scratch, TMP: scratch, HOME: scratch,
       LOCALAPPDATA: local, APPDATA: roaming, APSIS_ISOLATE_AGENTS: '1',
-      APSIS_UPDATE_TEST: '1', APSIS_UPDATE_TEST_FEED_URL: 'http://127.0.0.1:' + server.address().port,
+      APSIS_UPDATE_TEST: '1', APSIS_UPDATE_TEST_FEED_URL: feedPair,
+      APSIS_UPDATE_TEST_LOCALE: 'zh-CN',
       ...(portable && { PORTABLE_EXECUTABLE_DIR: scratch }),
     },
   })
@@ -163,9 +180,9 @@ async function exercise(portable) {
     await capture('manual')
     await panel.getByText('Manual download required for this build').waitFor()
     await panel.getByRole('button', { name: 'Download update' }).click()
-    assert.equal(await desktop.evaluate(({ app }) => app.testDownload), 'https://github.com/Timetraveler0624/apsis/releases/latest')
+    assert.equal(await desktop.evaluate(({ app }) => app.testDownload), 'https://dl.dangolab.com/apsis/' + filename)
     assert.deepEqual(requests, ['/latest.yml'])
-    console.log('PASS English manual-download build, fixed HTTPS link and metadata-only request')
+    console.log('PASS English manual-download build, source-matched trusted HTTPS link and metadata-only request')
     return
   }
   await page.getByTestId('settings-nav-search').fill('应用更新')
@@ -181,14 +198,34 @@ async function exercise(portable) {
       ?.getAttribute('aria-checked') === String(value), expected)
     assert.deepEqual(JSON.parse(readFileSync(prefs)), { globalHotkey: null, autoCheckUpdates: expected })
   }
+  // Verify 3-way update source selector persistence, explicit source locking, and auto failover.
+  const sourceControl = page.getByTestId('settings-update-source')
+  await sourceControl.locator('[data-segment-value="mirror"]').click()
+  await page.waitForFunction(() => document.querySelector('[data-testid="settings-update-source"] [data-segment-value="mirror"]')
+    ?.getAttribute('aria-checked') === 'true')
+  assert.deepEqual(JSON.parse(readFileSync(prefs)), { globalHotkey: null, autoCheckUpdates: false, updateSource: 'mirror' })
   await page.getByTestId('settings-update-action').click()
   await page.waitForFunction(() => window.updateHistory.includes('check-error'))
-  assert(requests.includes('/' + filename), 'Did not request the local package')
+  assert(mirrorRequests.includes('/latest.yml'), 'Locked mirror did not hit mirror server')
+  assert.equal(requests.length, 0, 'Locked mirror must not fail over to GitHub feed')
+
+  // Switch back to auto: clears check-error to idle and fails over from 502 mirror to healthy fallback.
+  await sourceControl.locator('[data-segment-value="auto"]').click()
+  await page.waitForFunction(() => document.querySelector('[data-testid="settings-update-source"] [data-segment-value="auto"]')
+    ?.getAttribute('aria-checked') === 'true')
+  assert.equal((await state()).status, 'idle')
+  assert.deepEqual(JSON.parse(readFileSync(prefs)), { globalHotkey: null, autoCheckUpdates: false, updateSource: 'auto' })
+  await page.evaluate(() => { window.updateHistory = [] })
+  mirrorRequests.length = 0
+  await page.getByTestId('settings-update-action').click()
+  await page.waitForFunction(() => window.updateHistory.includes('check-error'))
+  assert(mirrorRequests.includes('/latest.yml'), 'Auto mode on zh-CN did not try mirror first')
+  assert(requests.includes('/' + filename), 'Auto mode did not fail over to secondary feed')
   assert(requests.includes('/' + filename + '.blockmap'))
   assert.deepEqual(ranges, [undefined], 'Expected a full download when the block map is missing')
   assert.equal(await icon.count(), 0)
   assert(!existsSync(cache))
-  console.log('PASS isolated preferences, manual check and corrupt download rejection')
+  console.log('PASS isolated preferences, dual-source lock/failover, manual check and corrupt download rejection')
 
   corrupt = false
   differential = true
@@ -309,18 +346,23 @@ async function exercise(portable) {
 }
 
 try {
-  await new Promise((ready, fail) => server.once('error', fail).listen(0, '127.0.0.1', ready))
+  await Promise.all([
+    new Promise((ready, fail) => brokenMirrorServer.once('error', fail).listen(0, '127.0.0.1', ready)),
+    new Promise((ready, fail) => server.once('error', fail).listen(0, '127.0.0.1', ready)),
+  ])
   await exercise(false)
   await desktop.close()
   desktop = undefined
   await exercise(true)
 } catch (error) {
-  console.error('Requested paths:', requests)
+  console.error('Requested paths:', { mirrorRequests, requests })
   throw error
 } finally {
   try {
     if (desktop) await desktop.close()
   } finally {
+    brokenMirrorServer.close()
+    brokenMirrorServer.closeAllConnections()
     server.close()
     server.closeAllConnections()
     rmSync(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })

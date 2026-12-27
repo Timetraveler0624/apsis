@@ -19,6 +19,7 @@ import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isDesktopUpdateSource, type DesktopUpdateSource } from './update-source.js'
 
 export const DESKTOP_APP_NAME = 'Apsis'
 export const DESKTOP_DEV_USER_DATA_DIR_NAME = 'Apsis-Dev'
@@ -157,6 +158,7 @@ export type DesktopPickFileResult = DesktopPickDirectoryResult
 export interface DesktopPrefs {
   readonly globalHotkey?: string | null
   readonly autoCheckUpdates?: boolean
+  readonly updateSource?: DesktopUpdateSource
 }
 
 export interface DesktopHotkeyState {
@@ -443,7 +445,10 @@ interface ExtractedDesktopPrefsResult {
 function extractValidatedDesktopPrefsFromObject(
   obj: Record<string, unknown>,
 ): ExtractedDesktopPrefsResult {
-  const prefs: DesktopPrefs = typeof obj.autoCheckUpdates === 'boolean' ? { autoCheckUpdates: obj.autoCheckUpdates } : {}
+  const prefs: DesktopPrefs = {
+    ...(typeof obj.autoCheckUpdates === 'boolean' ? { autoCheckUpdates: obj.autoCheckUpdates } : {}),
+    ...(isDesktopUpdateSource(obj.updateSource) ? { updateSource: obj.updateSource } : {}),
+  }
   if (!Object.prototype.hasOwnProperty.call(obj, 'globalHotkey') || obj.globalHotkey === undefined) {
     return { prefs }
   }

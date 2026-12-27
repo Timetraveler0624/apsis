@@ -1,0 +1,205 @@
+name: CI & Cross-Platform Smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_package_matrix:
+        description: 'Run 3-OS desktop packaging, smoke tests, and real UI screenshot capture'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Typecheck, Token Lint & Unit Tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all packages
+        run: pnpm run build
+
+      - name: Typecheck all packages
+        run: pnpm run typecheck
+
+      - name: Lint design tokens
+        run: pnpm run lint:tokens
+
+      - name: Verify pi-ai provider catalog drift
+        run: pnpm --filter @apsis-ai/llm-pi run gen-provider-data:check
+
+      - name: Run unit test suites (core, memory, ui-shell, desktop, host)
+        run: |
+          pnpm --filter @apsis-ai/core-infra run test
+          pnpm --filter @apsis-ai/llm-pi run test
+          pnpm --filter @apsis-ai/agent-profile run test
+          pnpm --filter @apsis-ai/memory run test
+          pnpm --filter @apsis-ai/group-chat run test
+          pnpm --filter @apsis-ai/ui-shell run test
+          pnpm --filter @apsis-ai/desktop exec vitest run \
+            tests/electron-updates.test.ts \
+            tests/update-coordinator.test.ts \
+            tests/desktop-bridge.test.ts \
+            tests/node-runtime.test.ts \
+            tests/runtime-file-policy.test.ts \
+            tests/icon.test.ts
+          pnpm --filter @apsis-ai/host exec vitest run \
+            tests/i18n-contract.spec.ts \
+            tests/host-isolation-and-lifecycle.spec.ts \
+            tests/lsp-and-acp.spec.ts \
+            tests/office-runtime.spec.ts
+
+  package-matrix:
+    name: Package & Smoke (${{ matrix.os }})
+    needs: verify
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_package_matrix != false)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-x64
+            runner: windows-latest
+          - os: linux-x64
+            runner: ubuntu-latest
+          - os: macos-arm64-x64
+            runner: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: 'pnpm'
+
+      - name: Install Linux Electron runtime dependencies
+        if: matrix.runner == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils \
+            libatspi2.0-0 libuuid1 libsecret-1-0 libasound2t64 libgbm1 libfuse2
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package Windows x64 installer
+        if: matrix.runner == 'windows-latest'
+        shell: pwsh
+        run: pnpm --filter @apsis-ai/desktop run package:win
+
+      - name: Verify Windows packaged runtime & capture screenshots
+        if: matrix.runner == 'windows-latest'
+        shell: pwsh
+        run: pnpm --filter @apsis-ai/desktop run smoke:packaged -- --screenshots "${{ github.workspace }}/apps/desktop/.packaging/ci-screens"
+
+      - name: Verify Windows dual-source differential updates
+        if: matrix.runner == 'windows-latest'
+        shell: pwsh
+        run: pnpm --filter @apsis-ai/desktop run smoke:updates -- --screenshots
+
+      - name: Package Linux x64 AppImage
+        if: matrix.runner == 'ubuntu-latest'
+        run: pnpm --filter @apsis-ai/desktop run package:linux
+
+      - name: Verify Linux packaged runtime & capture screenshots under Xvfb
+        if: matrix.runner == 'ubuntu-latest'
+        env:
+          APSIS_SMOKE_NO_SANDBOX: '1'
+        run: |
+          xvfb-run -a --server-args="-screen 0 1440x900x24" \
+            pnpm --filter @apsis-ai/desktop run smoke:packaged -- --screenshots "${{ github.workspace }}/apps/desktop/.packaging/ci-screens"
+
+      - name: Verify real Linux AppImage self-extraction cold boot
+        if: matrix.runner == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          APPIMAGE="$(ls apps/desktop/release/apsis-*-linux-*.AppImage | head -n 1)"
+          test -x "$APPIMAGE"
+          SCRATCH="$(mktemp -d /tmp/apsis-appimage-smoke.XXXXXX)"
+          trap 'rm -rf "$SCRATCH"' EXIT
+          OUTPUT="$(xvfb-run -a --server-args="-screen 0 1440x900x24" \
+            env HOME="$SCRATCH/home" TMPDIR="$SCRATCH/tmp" APSIS_USER_DATA_DIR="$SCRATCH/chromium" \
+            "$APPIMAGE" --appimage-extract-and-run --mode=clean --smoke --no-sandbox)"
+          printf '%s\n' "$OUTPUT" | grep -q '__APSIS_DESKTOP_SMOKE__'
+
+      - name: Package unsigned macOS arm64 + x64 DMG/ZIP
+        if: matrix.runner == 'macos-latest'
+        run: pnpm --filter @apsis-ai/desktop run package:mac:unsigned
+
+      - name: Verify macOS arm64 mounted DMG cold boot & x64 DMG runtime layout
+        if: matrix.runner == 'macos-latest'
+        run: |
+          set -euo pipefail
+          ARM_DMG="$(ls apps/desktop/release/apsis-*-mac-arm64.dmg | head -n 1)"
+          X64_DMG="$(ls apps/desktop/release/apsis-*-mac-x64.dmg | head -n 1)"
+          ARM_MNT="$(mktemp -d /tmp/apsis-dmg-arm64.XXXXXX)"
+          X64_MNT="$(mktemp -d /tmp/apsis-dmg-x64.XXXXXX)"
+          cleanup() {
+            hdiutil detach "$ARM_MNT" -force >/dev/null 2>&1 || true
+            hdiutil detach "$X64_MNT" -force >/dev/null 2>&1 || true
+            rmdir "$ARM_MNT" "$X64_MNT" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          hdiutil attach "$ARM_DMG" -nobrowse -readonly -mountpoint "$ARM_MNT"
+          pnpm --filter @apsis-ai/desktop run smoke:packaged -- \
+            --source "$ARM_MNT/Apsis.app" \
+            --screenshots "${{ github.workspace }}/apps/desktop/.packaging/ci-screens"
+          # Verify x64 DMG runtime metadata, ASAR integrity, and Intel-pinned native binaries.
+          hdiutil attach "$X64_DMG" -nobrowse -readonly -mountpoint "$X64_MNT"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            import { join } from "node:path";
+            import { verifyRuntime } from "./apps/desktop/scripts/verify-runtime.mjs";
+            const resources = join(process.argv[1], "Apsis.app/Contents/Resources");
+            const versions = JSON.parse(readFileSync(join(resources, "runtime/versions.json"), "utf8"));
+            assert.equal(versions.platform, "darwin");
+            assert.equal(versions.arch, "x64");
+            verifyRuntime(resources, versions, { packaged: true });
+            console.log("PASS macOS x64 DMG runtime layout verified:", versions);
+          ' "$X64_MNT"
+
+      - name: Upload real OS UI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-screens-${{ matrix.os }}
+          path: |
+            apps/desktop/.packaging/ci-screens/*.png
+            apps/desktop/.packaging/update-screens/*.png
+          if-no-files-found: ignore
+          retention-days: 14

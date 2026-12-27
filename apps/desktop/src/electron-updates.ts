@@ -1,13 +1,28 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { constants, createReadStream, existsSync } from 'node:fs'
+import { constants, createReadStream, existsSync, readFileSync } from 'node:fs'
 import { access, lstat } from 'node:fs/promises'
 import { Server } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import type { AppUpdater, ProgressInfo, UpdateDownloadedEvent, UpdateInfo } from 'electron-updater'
-import type { UpdateCandidate } from './update-coordinator.js'
-import { updateFeed } from './update-source.js'
+import type {
+  AppUpdater,
+  ProgressInfo,
+  UpdateCheckResult,
+  UpdateDownloadedEvent,
+  UpdateInfo,
+} from 'electron-updater'
+import type { DownloadedUpdate, DownloadProgressCallback, UpdateCandidate } from './update-coordinator.js'
+import {
+  parseCustomBuildFeedFromAppUpdateYaml,
+  resolveManualDownloadUrl,
+  resolveUpdateFeedPlan,
+  type DesktopUpdateSource,
+  type UpdateFeedConfig,
+  type UpdateFeedPlanEntry,
+} from './update-source.js'
+
+export const UPDATE_CHECK_SOURCE_TIMEOUT_MS = 15_000
 
 /** Ad-hoc and unsigned macOS bundles cannot use Squirrel. Probe the installed app, not a build-machine variable. */
 export async function supportsInPlaceUpdate(
@@ -56,6 +71,31 @@ export async function verifyDownload(file: string, checksums: readonly string[])
   const hash = createHash('sha512')
   for await (const chunk of createReadStream(file)) hash.update(chunk)
   if (!checksums.includes(hash.digest('base64'))) throw new Error('Unexpected update checksum')
+}
+
+export function extractVerifiedChecksums(info: UpdateInfo, allowLoopback: boolean): readonly string[] {
+  const files = info.files?.length ? info.files : [{ url: info.path, sha512: info.sha512 }]
+  return files.map(file => {
+    // The generated feeds use relative names. Reject unexpected schemes, credentials and network paths.
+    const url = new URL(file.url, 'https://updates.invalid/')
+    if (!file.sha512 || !/^[A-Za-z0-9+/]{86}==$/.test(file.sha512)
+      || url.username || url.password || /^[\\/]{2}/.test(file.url)
+      || (url.protocol !== 'https:' && !(allowLoopback && url.protocol === 'http:' && url.hostname === '127.0.0.1'))) {
+      throw new Error('Invalid update metadata')
+    }
+    return file.sha512
+  })
+}
+
+function extractFeedFileNames(info: UpdateInfo): readonly string[] {
+  const files = info.files?.length ? info.files : [{ url: info.path }]
+  const names: string[] = []
+  for (const file of files) {
+    if (typeof file?.url === 'string' && file.url.trim().length > 0) {
+      names.push(file.url.trim())
+    }
+  }
+  return names
 }
 
 interface Installer extends Pick<AppUpdater, 'quitAndInstall'> {
@@ -144,80 +184,504 @@ export function startInstaller(updater: Installer, app: QuitEvents, mac?: { nati
   })
 }
 
-export async function checkDesktopUpdate(): Promise<UpdateCandidate | null> {
-  // Keep the updater entirely out of unpackaged, development, clean and smoke sessions.
-  const { default: electronUpdater } = await import('electron-updater')
-  const { app, autoUpdater: nativeUpdater } = await import('electron')
-  // The in-memory download helper only checks existence for a same-session retry.
-  // A fresh helper revalidates the pending file on disk and repairs a corrupt cache.
-  // Squirrel must retain a single native listener on macOS.
-  const updater = process.platform === 'win32' ? new electronUpdater.NsisUpdater()
-    : process.platform === 'linux' ? new electronUpdater.AppImageUpdater() : electronUpdater.autoUpdater
-  updater.logger = null
-  updater.autoDownload = false
-  updater.autoInstallOnAppQuit = false
-  updater.disableWebInstaller = true
-  updater.allowDowngrade = false
-  const hasConfig = existsSync(join(process.resourcesPath, 'app-update.yml'))
-  const test = process.env.APSIS_UPDATE_TEST === '1'
-  if (test && process.env.APSIS_UPDATE_TEST_FEED_URL) {
-    updater.setFeedURL(updateFeed(process.env.APSIS_UPDATE_TEST_FEED_URL, true))
-  } else if (!hasConfig) {
-    // Directory-only builds may lack builder's publish metadata.
-    updater.setFeedURL(updateFeed())
-  }
-  const canInstall = hasConfig && await supportsInPlaceUpdate()
-  if (!canInstall && process.platform === 'linux') {
-    // Allow AppImageUpdater to read metadata even outside a mounted AppImage. No download is exposed.
-    updater.forceDevUpdateConfig = true
-  }
-  const result = await updater.checkForUpdates()
-  if (!result) throw new Error('No update provider')
-  if (!result.isUpdateAvailable) return null
-  const info = result.updateInfo
-  const details = { version: info.version, notes: releaseNotes(info.releaseNotes) }
-  if (!canInstall) return details
+interface CancellableTokenLike {
+  cancel?: () => void
+}
 
-  const files = info.files?.length ? info.files : [{ url: info.path, sha512: info.sha512 }]
-  const checksums = files.map(file => {
-    // The generated feeds use relative names. Reject unexpected schemes, credentials and network paths.
-    const url = new URL(file.url, 'https://updates.invalid/')
-    if (!file.sha512 || !/^[A-Za-z0-9+/]{86}==$/.test(file.sha512)
-      || url.username || url.password || /^[\\/]{2}/.test(file.url)
-      || (url.protocol !== 'https:' && !(test && url.protocol === 'http:' && url.hostname === '127.0.0.1'))) {
-      throw new Error('Invalid update metadata')
+interface RequestLike {
+  abort?: () => void
+  once?: (event: string, listener: () => void) => void
+  emit?: (event: string, ...args: unknown[]) => boolean
+}
+
+export interface UpdaterLike extends Installer {
+  logger: AppUpdater['logger']
+  autoDownload: boolean
+  autoInstallOnAppQuit: boolean
+  disableWebInstaller: boolean
+  allowDowngrade: boolean
+  forceDevUpdateConfig: boolean
+  setFeedURL(options: UpdateFeedConfig): void
+  checkForUpdates(): Promise<UpdateCheckResult | null>
+  downloadUpdate(cancellationToken?: UpdateCheckResult['cancellationToken']): Promise<string[]>
+  on(event: 'download-progress', listener: (info: ProgressInfo) => void): void
+  on(event: 'update-downloaded', listener: (event: UpdateDownloadedEvent) => void): void
+  on(event: 'error', listener: (error: Error) => void): void
+  off(event: 'download-progress', listener: (info: ProgressInfo) => void): void
+  off(event: 'update-downloaded', listener: (event: UpdateDownloadedEvent) => void): void
+  off(event: 'error', listener: (error: Error) => void): void
+  httpExecutor?: {
+    request?: (
+      options: Record<string, unknown>,
+      cancellationToken?: CancellableTokenLike,
+      data?: unknown,
+    ) => Promise<unknown>
+    doApiRequest?: (
+      options: Record<string, unknown>,
+      cancellationToken: CancellableTokenLike,
+      requestProcessor: unknown,
+      redirectCount?: number,
+    ) => Promise<unknown>
+    createRequest?: (options: Record<string, unknown>, callback: (response: unknown) => void) => RequestLike
+  }
+}
+
+interface PendingSingletonAttempt {
+  readonly settled: Promise<void>
+  readonly cancel: () => void
+  isSettled: boolean
+}
+
+const activeUpdaterChecks = new WeakMap<UpdaterLike, PendingSingletonAttempt>()
+
+/**
+ * Bound a single feed check and guarantee its underlying HTTP request, retry loop, and
+ * `CancellationToken` cannot bleed a late/stale response into a subsequent fallback source
+ * (critical on macOS where `MacUpdater` is a singleton and `AppUpdater.checkForUpdates()`
+ * returns the cached `checkForUpdatesPromise` until it settles).
+ */
+async function runCheckWithTimeout(
+  updater: UpdaterLike,
+  timeoutMs: number,
+  configureFeed?: () => void,
+): Promise<UpdateCheckResult | null> {
+  let effectiveTimeoutMs = timeoutMs
+  const existing = activeUpdaterChecks.get(updater)
+  if (existing && !existing.isSettled) {
+    existing.cancel()
+    // Give an aborting upstream retry backoff (1s–2s in GenericProvider) or late stagingUserId
+    // a bounded window to settle cleanly so failover succeeds in the same check without risking
+    // cross-source response bleed (`D3-R3-05`). Permanently wedged checks still fail closed.
+    const settleStart = Date.now()
+    const settleBudgetMs = Math.min(timeoutMs, 3_500)
+    await Promise.race([
+      existing.settled,
+      new Promise<void>(resolve => {
+        const wait = setTimeout(resolve, settleBudgetMs)
+        wait.unref?.()
+      }),
+    ])
+    if (!existing.isSettled) {
+      throw new Error('Previous update check on singleton updater is still settling')
     }
-    return file.sha512
-  })
+    const elapsed = Date.now() - settleStart
+    effectiveTimeoutMs = Math.max(Math.min(timeoutMs, 1_000), timeoutMs - elapsed)
+  }
+  configureFeed?.()
+
+  const executor = updater.httpExecutor
+  const originalRequest = executor && typeof executor.request === 'function'
+    ? executor.request
+    : undefined
+  const originalDoApiRequest = executor && typeof executor.doApiRequest === 'function'
+    ? executor.doApiRequest
+    : undefined
+  const originalCreateRequest = executor && typeof executor.createRequest === 'function'
+    ? executor.createRequest
+    : undefined
+  const activeTokens = new Set<CancellableTokenLike>()
+  const activeRequests = new Set<RequestLike>()
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let restored = false
+
+  const timeoutError = () => new Error(`Update source timed out after ${String(effectiveTimeoutMs)}ms`)
+
+  const restoreExecutor = () => {
+    if (restored) return
+    restored = true
+    if (executor && originalRequest) executor.request = originalRequest
+    if (executor && originalDoApiRequest) executor.doApiRequest = originalDoApiRequest
+    if (executor && originalCreateRequest) executor.createRequest = originalCreateRequest
+  }
+
+  if (executor && originalRequest) {
+    executor.request = function wrappedRequest(
+      options: Record<string, unknown>,
+      cancellationToken?: CancellableTokenLike,
+      data?: unknown,
+    ) {
+      // Immediately terminate GenericProvider's retryOnServerError backoff loop after timeout.
+      if (timedOut) {
+        return Promise.reject(timeoutError())
+      }
+      if (cancellationToken && typeof cancellationToken.cancel === 'function') {
+        activeTokens.add(cancellationToken)
+      }
+      const nextOptions = {
+        ...options,
+        timeout: typeof options.timeout === 'number'
+          ? Math.min(options.timeout, effectiveTimeoutMs)
+          : effectiveTimeoutMs,
+      }
+      return originalRequest.call(this, nextOptions, cancellationToken, data).finally(() => {
+        if (cancellationToken) activeTokens.delete(cancellationToken)
+      })
+    }
+  }
+
+  if (executor && originalDoApiRequest) {
+    executor.doApiRequest = function wrappedDoApiRequest(
+      options: Record<string, unknown>,
+      cancellationToken: CancellableTokenLike,
+      requestProcessor: unknown,
+      redirectCount?: number,
+    ) {
+      if (timedOut) {
+        return Promise.reject(timeoutError())
+      }
+      if (cancellationToken && typeof cancellationToken.cancel === 'function') {
+        activeTokens.add(cancellationToken)
+      }
+      const nextOptions = {
+        ...options,
+        timeout: typeof options.timeout === 'number'
+          ? Math.min(options.timeout, effectiveTimeoutMs)
+          : effectiveTimeoutMs,
+      }
+      const promise = originalDoApiRequest.call(this, nextOptions, cancellationToken, requestProcessor, redirectCount)
+      return promise.finally(() => {
+        activeTokens.delete(cancellationToken)
+      })
+    }
+  }
+
+  if (executor && originalCreateRequest) {
+    executor.createRequest = function wrappedCreateRequest(
+      options: Record<string, unknown>,
+      callback: (response: unknown) => void,
+    ) {
+      const nextOptions = {
+        ...options,
+        timeout: typeof options.timeout === 'number'
+          ? Math.min(options.timeout, effectiveTimeoutMs)
+          : effectiveTimeoutMs,
+      }
+      const req = originalCreateRequest.call(this, nextOptions, callback)
+      if (req && typeof req.abort === 'function') {
+        activeRequests.add(req)
+        const detach = () => { activeRequests.delete(req) }
+        req.once?.('close', detach)
+        req.once?.('error', detach)
+        req.once?.('abort', detach)
+        if (timedOut) {
+          try {
+            req.abort()
+          } catch {
+            // Ignore abort races
+          }
+        }
+      }
+      return req
+    }
+  }
+
+  const abortAll = () => {
+    timedOut = true
+    const err = timeoutError()
+    for (const token of Array.from(activeTokens)) {
+      try {
+        token.cancel?.()
+      } catch {
+        // Ignore cancel races
+      }
+    }
+    activeTokens.clear()
+    for (const req of Array.from(activeRequests)) {
+      try {
+        req.abort?.()
+        // Fallback for custom executors without CancellationToken wrapping: ensure error-only listeners settle.
+        if (!originalDoApiRequest) {
+          req.emit?.('error', err)
+        }
+      } catch {
+        // Ignore abort races
+      }
+    }
+    activeRequests.clear()
+  }
+
+  const checkPromise = updater.checkForUpdates()
+  const attemptRecord: PendingSingletonAttempt = {
+    isSettled: false,
+    cancel: abortAll,
+    settled: Promise.resolve(),
+  }
+  const settled = checkPromise.then(
+    () => {
+      attemptRecord.isSettled = true
+      if (activeUpdaterChecks.get(updater) === attemptRecord) {
+        activeUpdaterChecks.delete(updater)
+      }
+      restoreExecutor()
+    },
+    () => {
+      attemptRecord.isSettled = true
+      if (activeUpdaterChecks.get(updater) === attemptRecord) {
+        activeUpdaterChecks.delete(updater)
+      }
+      restoreExecutor()
+    },
+  )
+  ;(attemptRecord as { settled: Promise<void> }).settled = settled
+  activeUpdaterChecks.set(updater, attemptRecord)
+
+  try {
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        abortAll()
+        const grace = setTimeout(() => {
+          reject(timeoutError())
+        }, Math.min(effectiveTimeoutMs, 150))
+        grace.unref?.()
+        void settled.then(() => {
+          clearTimeout(grace)
+          reject(timeoutError())
+        })
+      }, effectiveTimeoutMs)
+      timer.unref?.()
+    })
+    return await Promise.race([checkPromise, timeoutPromise])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (attemptRecord.isSettled) {
+      restoreExecutor()
+    }
+  }
+}
+
+export interface CheckDesktopUpdateOptions {
+  readonly source?: DesktopUpdateSource
+  readonly locale?: string
+  readonly test?: boolean
+  readonly testFeedUrl?: string
+  readonly checkTimeoutMs?: number
+}
+
+export interface CheckDesktopUpdateDeps {
+  readonly platform: NodeJS.Platform
+  readonly arch?: string
+  readonly canInstall: boolean
+  readonly allowLoopback: boolean
+  readonly checkTimeoutMs: number
+  readonly createUpdater: () => UpdaterLike
+  readonly verifyFile: (file: string, checksums: readonly string[]) => Promise<void>
+  readonly createInstallHandoff: (updater: UpdaterLike) => Pick<DownloadedUpdate, 'quitAndInstall' | 'dispose'>
+}
+
+export async function checkDesktopUpdateWithPlan(
+  plan: readonly UpdateFeedPlanEntry[],
+  deps: CheckDesktopUpdateDeps,
+): Promise<UpdateCandidate | null> {
+  if (plan.length === 0) throw new Error('No update source configured')
+
+  const configureAndCheck = async (entry: UpdateFeedPlanEntry) => {
+    const updater = deps.createUpdater()
+    const result = await runCheckWithTimeout(updater, deps.checkTimeoutMs, () => {
+      updater.logger = null
+      updater.autoDownload = false
+      updater.autoInstallOnAppQuit = false
+      updater.disableWebInstaller = true
+      updater.allowDowngrade = false
+      updater.setFeedURL(entry.feed)
+      if (!deps.canInstall && deps.platform === 'linux') {
+        // Allow AppImageUpdater to read metadata even outside a mounted AppImage. No download is exposed.
+        updater.forceDevUpdateConfig = true
+      }
+    })
+    if (!result) throw new Error('No update provider')
+    return { updater, result }
+  }
+
+  const downloadUrlFor = (entry: UpdateFeedPlanEntry, info: UpdateInfo): string => {
+    const customMirrorUrl = entry.feed.provider === 'generic' && !deps.allowLoopback
+      ? entry.feed.url
+      : undefined
+    return resolveManualDownloadUrl({
+      resolvedSource: entry.source,
+      version: info.version,
+      platform: deps.platform,
+      arch: deps.arch ?? process.arch,
+      fileNames: extractFeedFileNames(info),
+      ...(customMirrorUrl ? { customMirrorUrl } : {}),
+    })
+  }
+
+  let matchedIndex = -1
+  let matchedEntry: UpdateFeedPlanEntry | undefined
+  let matchedUpdater: UpdaterLike | undefined
+  let matchedResult: UpdateCheckResult | undefined
+  let lastError: unknown
+
+  for (let i = 0; i < plan.length; i += 1) {
+    const entry = plan[i]!
+    try {
+      const { updater, result } = await configureAndCheck(entry)
+      if (!result.isUpdateAvailable) return null
+      // Validate release metadata before accepting the source so a malformed/tampered feed fails over cleanly.
+      if (deps.canInstall) {
+        extractVerifiedChecksums(result.updateInfo, deps.allowLoopback)
+      }
+      matchedIndex = i
+      matchedEntry = entry
+      matchedUpdater = updater
+      matchedResult = result
+      break
+    } catch (error) {
+      lastError = error
+    }
+  }
+
+  if (!matchedEntry || !matchedUpdater || !matchedResult) {
+    throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'Update check failed'))
+  }
+
+  const primaryInfo = matchedResult.updateInfo
+  const details = {
+    version: primaryInfo.version,
+    notes: releaseNotes(primaryInfo.releaseNotes),
+    resolvedSource: matchedEntry.source,
+    downloadUrl: downloadUrlFor(matchedEntry, primaryInfo),
+  }
+  if (!deps.canInstall) return details
+
+  const primaryChecksums = extractVerifiedChecksums(primaryInfo, deps.allowLoopback)
+  const fallbackEntries = plan.slice(matchedIndex + 1)
+
+  const downloadFromSource = async (
+    entry: UpdateFeedPlanEntry,
+    updater: UpdaterLike,
+    result: UpdateCheckResult,
+    checksums: readonly string[],
+    progress: DownloadProgressCallback,
+    onVerifying: ((source?: UpdateFeedPlanEntry['source']) => void) | undefined,
+    isFallback: boolean,
+  ): Promise<DownloadedUpdate> => {
+    if (isFallback) {
+      progress(0, entry.source, true)
+    }
+    const handoff = deps.createInstallHandoff(updater)
+    let file: string | undefined
+    const onDownload = (event: UpdateDownloadedEvent) => {
+      if (event.version === details.version) file = event.downloadedFile
+    }
+    const onProgress = (event: ProgressInfo) => progress(event.percent, entry.source, false)
+    updater.on('download-progress', onProgress)
+    updater.on('update-downloaded', onDownload)
+    try {
+      // electron-updater validates the feed's digest and, where configured, the signing identity.
+      await updater.downloadUpdate(result.cancellationToken)
+      if (!file) throw new Error('No downloaded update')
+      const downloadedPath = file
+      // Run the single post-download verifying pass inside the per-source attempt so a corrupted
+      // primary payload fails over to the backup source without double-hashing large installers.
+      onVerifying?.(entry.source)
+      await deps.verifyFile(downloadedPath, checksums)
+      return {
+        resolvedSource: entry.source,
+        downloadUrl: downloadUrlFor(entry, result.updateInfo),
+        verify: () => deps.verifyFile(downloadedPath, checksums),
+        quitAndInstall: handoff.quitAndInstall,
+        dispose: handoff.dispose,
+      }
+    } catch (error) {
+      handoff.dispose?.()
+      throw error
+    } finally {
+      updater.off('download-progress', onProgress)
+      updater.off('update-downloaded', onDownload)
+    }
+  }
 
   return {
     ...details,
-    async download(progress) {
-      const mac = process.platform === 'darwin' ? createMacInstallSession(updater, app, nativeUpdater) : undefined
-      let file: string | undefined
-      const onDownload = (event: UpdateDownloadedEvent) => {
-        if (event.version === details.version) file = event.downloadedFile
-      }
-      const onProgress = (event: ProgressInfo) => progress(event.percent)
-      updater.on('download-progress', onProgress)
-      updater.on('update-downloaded', onDownload)
+    async download(progress, onVerifying) {
       try {
-        // electron-updater validates the feed's digest and, where configured, the signing identity.
-        await updater.downloadUpdate(result.cancellationToken)
-        if (!file) throw new Error('No downloaded update')
-        const path = file
-        return {
-          verify: () => verifyDownload(path, checksums),
-          quitAndInstall: mac?.quitAndInstall ?? (() => startInstaller(updater, app)),
-          dispose: mac?.dispose,
+        return await downloadFromSource(
+          matchedEntry,
+          matchedUpdater,
+          matchedResult,
+          primaryChecksums,
+          progress,
+          onVerifying,
+          false,
+        )
+      } catch (primaryError) {
+        let downloadError: unknown = primaryError
+        for (const fallbackEntry of fallbackEntries) {
+          try {
+            const { updater: fallbackUpdater, result: fallbackResult } = await configureAndCheck(fallbackEntry)
+            if (!fallbackResult.isUpdateAvailable || fallbackResult.updateInfo.version !== details.version) {
+              throw new Error('Fallback update source version mismatch')
+            }
+            const fallbackChecksums = extractVerifiedChecksums(fallbackResult.updateInfo, deps.allowLoopback)
+            return await downloadFromSource(
+              fallbackEntry,
+              fallbackUpdater,
+              fallbackResult,
+              fallbackChecksums,
+              progress,
+              onVerifying,
+              true,
+            )
+          } catch (fallbackError) {
+            downloadError = fallbackError
+          }
         }
-      } catch (error) {
-        mac?.dispose()
-        throw error
-      } finally {
-        updater.off('download-progress', onProgress)
-        updater.off('update-downloaded', onDownload)
+        throw downloadError instanceof Error ? downloadError : new Error(String(downloadError))
       }
     },
   }
+}
+
+export async function checkDesktopUpdate(options?: CheckDesktopUpdateOptions): Promise<UpdateCandidate | null> {
+  // Keep the updater entirely out of unpackaged, development, clean and smoke sessions.
+  const { default: electronUpdater } = await import('electron-updater')
+  const { app, autoUpdater: nativeUpdater } = await import('electron')
+  const appUpdatePath = join(process.resourcesPath, 'app-update.yml')
+  const hasConfig = existsSync(appUpdatePath)
+  let customBuildFeed: UpdateFeedConfig | undefined
+  if (hasConfig) {
+    try {
+      customBuildFeed = parseCustomBuildFeedFromAppUpdateYaml(readFileSync(appUpdatePath, 'utf8'))
+    } catch {
+      customBuildFeed = undefined
+    }
+  }
+  const test = options?.test ?? process.env.APSIS_UPDATE_TEST === '1'
+  const testFeedUrl = options?.testFeedUrl ?? process.env.APSIS_UPDATE_TEST_FEED_URL
+  const effectiveLocale = (test && process.env.APSIS_UPDATE_TEST_LOCALE)
+    ? process.env.APSIS_UPDATE_TEST_LOCALE
+    : (options?.locale ?? app.getLocale())
+  const plan = resolveUpdateFeedPlan(options?.source ?? 'auto', {
+    locale: effectiveLocale,
+    test,
+    testFeedUrl,
+    ...(customBuildFeed ? { customBuildFeed } : {}),
+  })
+  const canInstall = hasConfig && await supportsInPlaceUpdate()
+
+  return checkDesktopUpdateWithPlan(plan, {
+    platform: process.platform,
+    arch: process.arch,
+    canInstall,
+    allowLoopback: test,
+    checkTimeoutMs: options?.checkTimeoutMs ?? UPDATE_CHECK_SOURCE_TIMEOUT_MS,
+    createUpdater: () => (
+      process.platform === 'win32'
+        ? new electronUpdater.NsisUpdater()
+        : process.platform === 'linux'
+          ? new electronUpdater.AppImageUpdater()
+          : electronUpdater.autoUpdater
+    ) as unknown as UpdaterLike,
+    verifyFile: verifyDownload,
+    createInstallHandoff: (updater) => {
+      if (process.platform === 'darwin') {
+        return createMacInstallSession(updater, app, nativeUpdater)
+      }
+      return {
+        quitAndInstall: () => startInstaller(updater, app),
+      }
+    },
+  })
 }

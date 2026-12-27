@@ -274,7 +274,10 @@ function doesEmbeddingStatusMatch(
   return false
 }
 
-function resolveEmbeddingBadgeMeta(status: ApsisMemoryEmbeddingRuntimeStatusLike): {
+function resolveEmbeddingBadgeMeta(
+  status: ApsisMemoryEmbeddingRuntimeStatusLike,
+  selectedMode: SettingsEmbeddingMode,
+): {
   readonly tone: SettingsBadgeProps['tone']
   readonly labelKey: ApsisShellLocaleKey
   readonly percent?: number
@@ -294,7 +297,10 @@ function resolveEmbeddingBadgeMeta(status: ApsisMemoryEmbeddingRuntimeStatusLike
       }
     }
     case 'failed':
-      return { tone: 'danger', labelKey: 'settings.memory.embedding.status.failed' }
+      return {
+        tone: selectedMode === 'local' ? 'warn' : 'danger',
+        labelKey: 'settings.memory.embedding.status.failed',
+      }
     case 'disabled':
       return { tone: 'neutral', labelKey: 'settings.memory.embedding.status.disabled' }
     default:
@@ -1094,7 +1100,7 @@ export function MemoryDefaultsSection({
     if (!embeddingStatus || !statusMatches) {
       return { tone: 'neutral', labelKey: 'settings.memory.embedding.status.idle' }
     }
-    return resolveEmbeddingBadgeMeta(embeddingStatus)
+    return resolveEmbeddingBadgeMeta(embeddingStatus, selectedMode)
   }
 
   const showStatusStrip =
@@ -1550,14 +1556,16 @@ export function MemoryDefaultsSection({
 
             {showFailedBanner && embeddingStatus && (
               <SettingsBanner
-                tone="danger"
+                tone={selectedMode === 'local' ? 'warn' : 'danger'}
                 action={
                   <SettingsButton size="sm" onClick={() => void runUnqueuedRefresh()}>
-                    {t('settings.common.retry')}
+                    {t('settings.common.refresh')}
                   </SettingsButton>
                 }
               >
-                {embeddingStatus.errorMessage || t('settings.memory.embedding.status.failed')}
+                {selectedMode === 'local'
+                  ? t('settings.memory.embedding.status.localFallbackHint')
+                  : embeddingStatus.errorMessage || t('settings.memory.embedding.status.failed')}
               </SettingsBanner>
             )}
 

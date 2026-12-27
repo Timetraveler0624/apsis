@@ -1,0 +1,298 @@
+name: Release Desktop (Draft GitHub Release)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (must match v<apps/desktop/package.json version>, e.g. v0.1.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    name: Build & Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-x64
+            runner: windows-latest
+          - os: linux-x64
+            runner: ubuntu-latest
+          - os: macos-arm64-x64
+            runner: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+          cache: 'pnpm'
+
+      - name: Install Linux Electron runtime dependencies
+        if: matrix.runner == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils \
+            libatspi2.0-0 libuuid1 libsecret-1-0 libasound2t64 libgbm1 libfuse2
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package Windows x64 installer
+        if: matrix.runner == 'windows-latest'
+        shell: pwsh
+        run: pnpm --filter @apsis-ai/desktop run package:win
+
+      - name: Verify Windows packaged runtime & screenshots
+        if: matrix.runner == 'windows-latest'
+        shell: pwsh
+        run: pnpm --filter @apsis-ai/desktop run smoke:packaged -- --screenshots "${{ github.workspace }}/apps/desktop/.packaging/ci-screens"
+
+      - name: Verify Windows dual-source differential updates
+        if: matrix.runner == 'windows-latest'
+        shell: pwsh
+        run: pnpm --filter @apsis-ai/desktop run smoke:updates
+
+      - name: Package Linux x64 AppImage
+        if: matrix.runner == 'ubuntu-latest'
+        run: pnpm --filter @apsis-ai/desktop run package:linux
+
+      - name: Verify Linux packaged runtime & screenshots under Xvfb
+        if: matrix.runner == 'ubuntu-latest'
+        env:
+          APSIS_SMOKE_NO_SANDBOX: '1'
+        run: |
+          xvfb-run -a --server-args="-screen 0 1440x900x24" \
+            pnpm --filter @apsis-ai/desktop run smoke:packaged -- --screenshots "${{ github.workspace }}/apps/desktop/.packaging/ci-screens"
+
+      - name: Verify real Linux AppImage self-extraction cold boot
+        if: matrix.runner == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          APPIMAGE="$(ls apps/desktop/release/apsis-*-linux-*.AppImage | head -n 1)"
+          test -x "$APPIMAGE"
+          SCRATCH="$(mktemp -d /tmp/apsis-appimage-smoke.XXXXXX)"
+          trap 'rm -rf "$SCRATCH"' EXIT
+          OUTPUT="$(xvfb-run -a --server-args="-screen 0 1440x900x24" \
+            env HOME="$SCRATCH/home" TMPDIR="$SCRATCH/tmp" APSIS_USER_DATA_DIR="$SCRATCH/chromium" \
+            "$APPIMAGE" --appimage-extract-and-run --mode=clean --smoke --no-sandbox)"
+          printf '%s\n' "$OUTPUT" | grep -q '__APSIS_DESKTOP_SMOKE__'
+
+      - name: Package unsigned macOS arm64 + x64 DMG/ZIP
+        if: matrix.runner == 'macos-latest'
+        run: pnpm --filter @apsis-ai/desktop run package:mac:unsigned
+
+      - name: Verify macOS arm64 mounted DMG cold boot & x64 DMG runtime layout
+        if: matrix.runner == 'macos-latest'
+        run: |
+          set -euo pipefail
+          ARM_DMG="$(ls apps/desktop/release/apsis-*-mac-arm64.dmg | head -n 1)"
+          X64_DMG="$(ls apps/desktop/release/apsis-*-mac-x64.dmg | head -n 1)"
+          ARM_MNT="$(mktemp -d /tmp/apsis-dmg-arm64.XXXXXX)"
+          X64_MNT="$(mktemp -d /tmp/apsis-dmg-x64.XXXXXX)"
+          cleanup() {
+            hdiutil detach "$ARM_MNT" -force >/dev/null 2>&1 || true
+            hdiutil detach "$X64_MNT" -force >/dev/null 2>&1 || true
+            rmdir "$ARM_MNT" "$X64_MNT" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          hdiutil attach "$ARM_DMG" -nobrowse -readonly -mountpoint "$ARM_MNT"
+          pnpm --filter @apsis-ai/desktop run smoke:packaged -- \
+            --source "$ARM_MNT/Apsis.app" \
+            --screenshots "${{ github.workspace }}/apps/desktop/.packaging/ci-screens"
+          hdiutil attach "$X64_DMG" -nobrowse -readonly -mountpoint "$X64_MNT"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            import { join } from "node:path";
+            import { verifyRuntime } from "./apps/desktop/scripts/verify-runtime.mjs";
+            const resources = join(process.argv[1], "Apsis.app/Contents/Resources");
+            const versions = JSON.parse(readFileSync(join(resources, "runtime/versions.json"), "utf8"));
+            assert.equal(versions.platform, "darwin");
+            assert.equal(versions.arch, "x64");
+            verifyRuntime(resources, versions, { packaged: true });
+            console.log("PASS macOS x64 DMG runtime layout verified:", versions);
+          ' "$X64_MNT"
+
+      - name: Stage & strictly assert required platform artifacts
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "require('./apps/desktop/package.json').version")"
+          mkdir -p dist-upload
+          require_file() {
+            local f="apps/desktop/release/$1"
+            if [ ! -s "$f" ]; then
+              echo "ERROR: Required release artifact missing or empty: $f" >&2
+              exit 1
+            fi
+            cp -f "$f" dist-upload/
+          }
+          case "$TARGET_OS" in
+            windows-x64)
+              require_file "apsis-${PKG_VER}-win-x64.exe"
+              require_file "apsis-${PKG_VER}-win-x64.exe.blockmap"
+              require_file "latest.yml"
+              ;;
+            linux-x64)
+              # electron-builder names Linux x64 AppImage as x86_64 or x64 depending on target metadata
+              APPIMAGE_FILE="$(cd apps/desktop/release && ls "apsis-${PKG_VER}-linux-"*.AppImage | head -n 1)"
+              require_file "$APPIMAGE_FILE"
+              require_file "latest-linux.yml"
+              ;;
+            macos-arm64-x64)
+              require_file "apsis-${PKG_VER}-mac-arm64.dmg"
+              require_file "apsis-${PKG_VER}-mac-x64.dmg"
+              require_file "apsis-${PKG_VER}-mac-arm64.zip"
+              require_file "apsis-${PKG_VER}-mac-x64.zip"
+              require_file "apsis-${PKG_VER}-mac-arm64.zip.blockmap"
+              require_file "apsis-${PKG_VER}-mac-x64.zip.blockmap"
+              require_file "latest-mac.yml"
+              ;;
+            *)
+              echo "ERROR: Unknown matrix target $TARGET_OS" >&2
+              exit 1
+              ;;
+          esac
+          ls -lh dist-upload/
+
+      - name: Upload platform release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files-${{ matrix.os }}
+          path: dist-upload/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload verification screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-screens-${{ matrix.os }}
+          path: apps/desktop/.packaging/ci-screens/*.png
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish-draft-release:
+    name: Create Draft GitHub Release
+    needs: build-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform release bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-files-*
+          path: release-stage
+          merge-multiple: true
+
+      - name: Validate tag/version/manifest integrity & compute SHA256SUMS.txt
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(node -p "require('./apps/desktop/package.json').version")"
+          EXPECTED_TAG="v${PKG_VER}"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$EXPECTED_TAG"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+          if [ "$TAG" != "$EXPECTED_TAG" ]; then
+            echo "ERROR: Release tag ($TAG) does not match apps/desktop/package.json version ($EXPECTED_TAG)" >&2
+            exit 1
+          fi
+          # Verify all 3 platform manifests, platform/arch completeness, and streaming SHA-512 digests.
+          node apps/desktop/scripts/verify-release-manifests.mjs release-stage "$PKG_VER"
+          (cd release-stage && sha256sum apsis-* > SHA256SUMS.txt)
+          node apps/desktop/scripts/verify-release-manifests.mjs release-stage "$PKG_VER" --check-sha256sums
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "build_sha=${BUILD_SHA}" >> "$GITHUB_OUTPUT"
+          ls -lh release-stage/
+          cat release-stage/SHA256SUMS.txt
+
+      - name: Create or update Draft GitHub Release (verify commit SHA & refuse overwriting published releases)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_SHA: ${{ steps.meta.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          # If the tag already exists in Git, peel annotated tags and verify it points to BUILD_SHA.
+          # Fail closed on non-404 API errors so transient failures cannot bypass tag-commit verification.
+          TAG_REF_OUT=""
+          if TAG_REF_OUT="$(gh api "repos/${REPO}/git/ref/tags/${RELEASE_TAG}" 2>&1)"; then
+            OBJ_TYPE="$(node -p "JSON.parse(process.argv[1]).object.type" "$TAG_REF_OUT")"
+            OBJ_SHA="$(node -p "JSON.parse(process.argv[1]).object.sha" "$TAG_REF_OUT")"
+            hops=0
+            while [ "$OBJ_TYPE" = "tag" ]; do
+              hops=$((hops + 1))
+              if [ "$hops" -gt 8 ]; then
+                echo "ERROR: Tag ${RELEASE_TAG} exceeded annotated tag peel limit." >&2
+                exit 1
+              fi
+              TAG_OBJ_JSON="$(gh api "repos/${REPO}/git/tags/${OBJ_SHA}")"
+              OBJ_TYPE="$(node -p "JSON.parse(process.argv[1]).object.type" "$TAG_OBJ_JSON")"
+              OBJ_SHA="$(node -p "JSON.parse(process.argv[1]).object.sha" "$TAG_OBJ_JSON")"
+            done
+            if [ "$OBJ_TYPE" != "commit" ] || [ "$OBJ_SHA" != "$BUILD_SHA" ]; then
+              echo "ERROR: Existing tag ${RELEASE_TAG} points to ${OBJ_TYPE}:${OBJ_SHA}, not build commit ${BUILD_SHA}." >&2
+              exit 1
+            fi
+          elif ! printf '%s' "$TAG_REF_OUT" | grep -q 'HTTP 404'; then
+            echo "ERROR: Failed to inspect git tag ${RELEASE_TAG}: ${TAG_REF_OUT}" >&2
+            exit 1
+          fi
+
+          if RELEASE_JSON="$(gh release view "$RELEASE_TAG" --json isDraft,targetCommitish,url 2>/dev/null)"; then
+            IS_DRAFT="$(node -p "JSON.parse(process.argv[1]).isDraft === true" "$RELEASE_JSON")"
+            TARGET_COMMITISH="$(node -p "String(JSON.parse(process.argv[1]).targetCommitish || '')" "$RELEASE_JSON")"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "ERROR: Release $RELEASE_TAG is already published; refusing to overwrite published assets." >&2
+              exit 1
+            fi
+            if [ "$TARGET_COMMITISH" != "$BUILD_SHA" ]; then
+              echo "ERROR: Existing draft ${RELEASE_TAG} targets '${TARGET_COMMITISH}', not build commit ${BUILD_SHA}. Delete or align the stale draft before re-uploading." >&2
+              exit 1
+            fi
+            gh release upload "$RELEASE_TAG" release-stage/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-stage/* \
+              --draft \
+              --target "$BUILD_SHA" \
+              --title "Apsis ${RELEASE_TAG}" \
+              --generate-notes
+          fi

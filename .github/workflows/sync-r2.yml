@@ -1,0 +1,195 @@
+name: Sync Published Release to R2 Mirror
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published release tag to mirror to dl.dangolab.com/apsis/ (e.g. v0.1.0)'
+        required: true
+        type: string
+      backfill_only:
+        description: 'Only upload versioned immutable artifacts without touching public latest*.yml pointers'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  # Isolate backfill-only and prerelease uploads from stable latest-pointer promotions, AND enable
+  # multi-run queuing (`queue: max`) so overlapping stable/manual runs never evict a pending release.
+  group: >-
+    ${{
+      (github.event_name == 'workflow_dispatch' && inputs.backfill_only == true && format('r2-mirror-backfill-{0}', inputs.tag))
+      || (github.event_name == 'release' && github.event.release.prerelease == true && format('r2-mirror-prerelease-{0}', github.event.release.tag_name))
+      || 'r2-mirror-sync-latest'
+    }}
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  sync-r2:
+    name: Mirror GitHub Release to Cloudflare R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout manifest verification script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: apps/desktop/scripts/verify-release-manifests.mjs
+
+      - name: Resolve tag, verify R2 S3 credentials & inspect release status
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG_EVENT: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          BACKFILL_ONLY: ${{ inputs.backfill_only }}
+          REPO: ${{ github.repository }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            echo "R2 S3 credentials (CLOUDFLARE_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY) not configured; skipping R2 mirror sync."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$RELEASE_TAG_EVENT"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: Invalid release tag format: $TAG" >&2
+            exit 1
+          fi
+          RELEASE_JSON="$(gh release view "$TAG" --repo "$REPO" --json isDraft,isPrerelease,tagName)"
+          IS_DRAFT="$(node -p "JSON.parse(process.argv[1]).isDraft === true" "$RELEASE_JSON")"
+          IS_PRERELEASE="$(node -p "JSON.parse(process.argv[1]).isPrerelease === true" "$RELEASE_JSON")"
+          if [ "$IS_DRAFT" = "true" ]; then
+            echo "ERROR: Refusing to mirror unpublished draft release $TAG." >&2
+            exit 1
+          fi
+
+          query_latest_tag() {
+            local attempt resp status
+            for attempt in 1 2 3; do
+              if resp="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2>&1)"; then
+                printf '%s' "$resp"
+                return 0
+              fi
+              if printf '%s' "$resp" | grep -q 'HTTP 404'; then
+                printf ''
+                return 0
+              fi
+              echo "WARN: releases/latest query failed (attempt ${attempt}/3): ${resp}" >&2
+              sleep 3
+            done
+            echo "ERROR: Failed to determine GitHub latest stable release after 3 attempts." >&2
+            return 1
+          }
+
+          PROMOTE_LATEST="false"
+          LATEST_TAG=""
+          if [ "$BACKFILL_ONLY" != "true" ] && [ "$IS_PRERELEASE" != "true" ]; then
+            LATEST_TAG="$(query_latest_tag)"
+            if [ "$TAG" = "$LATEST_TAG" ]; then
+              PROMOTE_LATEST="true"
+            fi
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "promote_latest=${PROMOTE_LATEST}" >> "$GITHUB_OUTPUT"
+          echo "Tag=${TAG}, isPrerelease=${IS_PRERELEASE}, backfillOnly=${BACKFILL_ONLY}, GitHubLatest=${LATEST_TAG}, promoteLatest=${PROMOTE_LATEST}"
+
+      - name: Download & strictly verify release assets and manifests
+        if: steps.meta.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p mirror-stage
+          gh release download "$SYNC_TAG" --repo "$REPO" --dir mirror-stage
+          ls -lh mirror-stage/
+          if [ ! -s mirror-stage/SHA256SUMS.txt ]; then
+            echo "ERROR: SHA256SUMS.txt is required for R2 mirror verification." >&2
+            exit 1
+          fi
+          (cd mirror-stage && sha256sum -c SHA256SUMS.txt)
+          EXPECTED_VER="${SYNC_TAG#v}"
+          node apps/desktop/scripts/verify-release-manifests.mjs mirror-stage "$EXPECTED_VER" --check-sha256sums
+
+      - name: Upload versioned installers (multipart S3 API) & conditionally update latest pointers
+        if: steps.meta.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SYNC_TAG: ${{ steps.meta.outputs.tag }}
+          PROMOTE_LATEST: ${{ steps.meta.outputs.promote_latest }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ vars.APSIS_R2_BUCKET || 'dangolab-dl' }}
+          R2_PREFIX: ${{ vars.APSIS_R2_PREFIX || 'apsis' }}
+        run: |
+          set -euo pipefail
+          ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          # Upload versioned installers & blockmaps via S3 multipart upload (supports >300 MiB Linux AppImage / macOS DMG).
+          count=0
+          for f in mirror-stage/apsis-*; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f")"
+            aws s3 cp "$f" "s3://${R2_BUCKET}/${R2_PREFIX}/${name}" \
+              --endpoint-url "$ENDPOINT" \
+              --cache-control "public, max-age=31536000, immutable"
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "ERROR: No apsis-* artifacts found to upload." >&2
+            exit 1
+          fi
+          if [ "$PROMOTE_LATEST" != "true" ]; then
+            echo "Historical, pre-release, or backfill-only tag ${SYNC_TAG}: uploaded ${count} versioned artifacts without overwriting latest*.yml."
+            exit 0
+          fi
+
+          # Re-verify GitHub latest stable release with retry (never silently skip on transient API error).
+          CURRENT_LATEST=""
+          ok=false
+          for attempt in 1 2 3; do
+            if CURRENT_LATEST="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name' 2>&1)"; then
+              ok=true
+              break
+            fi
+            echo "WARN: Re-check releases/latest failed (attempt ${attempt}/3): ${CURRENT_LATEST}" >&2
+            sleep 3
+          done
+          if [ "$ok" != "true" ]; then
+            echo "ERROR: Could not re-verify latest release before updating public R2 pointers." >&2
+            exit 1
+          fi
+          if [ "$CURRENT_LATEST" != "$SYNC_TAG" ]; then
+            echo "Latest release changed to ${CURRENT_LATEST} during upload; skipping latest*.yml overwrite for ${SYNC_TAG}."
+            exit 0
+          fi
+
+          aws s3 cp "mirror-stage/SHA256SUMS.txt" "s3://${R2_BUCKET}/${R2_PREFIX}/SHA256SUMS.txt" \
+            --endpoint-url "$ENDPOINT" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "no-cache, max-age=0"
+          for manifest in latest.yml latest-linux.yml latest-mac.yml; do
+            aws s3 cp "mirror-stage/${manifest}" "s3://${R2_BUCKET}/${R2_PREFIX}/${manifest}" \
+              --endpoint-url "$ENDPOINT" \
+              --content-type "application/yaml; charset=utf-8" \
+              --cache-control "no-cache, max-age=0"
+          done
+          echo "PASS mirrored ${SYNC_TAG} (${count} artifacts + 3 manifests) to s3://${R2_BUCKET}/${R2_PREFIX}/"

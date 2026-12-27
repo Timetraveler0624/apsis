@@ -11,11 +11,19 @@ const zh = createShellTranslator('zh')
 const en = createShellTranslator('en')
 
 function fixture(status: DesktopUpdateStatus) {
-  const state = { currentVersion: '0.1.0', autoCheck: status !== 'disabled', status, version: '0.2.0', percent: 67 }
+  const state: DesktopUpdateState = {
+    currentVersion: '0.1.0',
+    autoCheck: status !== 'disabled',
+    source: 'auto',
+    status,
+    version: '0.2.0',
+    percent: 67,
+  }
   const bridge: DesktopUpdateBridge = {
     getUpdateState: vi.fn(async () => state),
     checkForUpdates: vi.fn(async () => state),
     setAutoCheckUpdates: vi.fn(async () => state),
+    setUpdateSource: vi.fn(async () => state),
     restartAndInstallUpdate: vi.fn(async () => state),
     openUpdateDownload: vi.fn(async () => true),
     onUpdateState: vi.fn(() => () => {}),
@@ -110,14 +118,37 @@ describe('system update settings', () => {
     expect(html).toContain('当前版本')
     expect(html).toContain('>v0.1.0</span>')
     expect(html).toContain('自动检查更新')
+    expect(html).toContain('更新源')
+    expect(html).toContain('自动')
+    expect(html).toContain('国内镜像')
+    expect(html).toContain('GitHub')
     expect(html).toContain('检查更新')
     expect(html).not.toContain('已是最新版本')
   })
 
+  it('renders localized update source labels and reflects the active selection', () => {
+    const updates = fixture('idle')
+    const mirrorUpdates = {
+      ...updates,
+      state: { ...updates.state, source: 'mirror' as const },
+    }
+    const zhHtml = renderToStaticMarkup(createElement(AppUpdatesCard, { t: zh, updates: mirrorUpdates }))
+    expect(zhHtml).toContain('data-testid="settings-update-source"')
+    expect(zhHtml).toContain('data-segment-value="mirror"')
+    expect(zhHtml).toContain('aria-checked="true" data-segment-value="mirror"')
+    const enHtml = renderToStaticMarkup(createElement(AppUpdatesCard, { t: en, updates: mirrorUpdates }))
+    expect(enHtml).toContain('Update source')
+    expect(enHtml).toContain('Auto')
+    expect(enHtml).toContain('Mirror')
+    expect(enHtml).toContain('GitHub')
+  })
+
   it.each(['v0.1.0', 'V0.1.0', '0.1.0'])('keeps a single version prefix for %s', currentVersion => {
     const updates = fixture('idle')
-    updates.state.currentVersion = currentVersion
-    const html = renderToStaticMarkup(createElement(AppUpdatesCard, { t: en, updates }))
+    const html = renderToStaticMarkup(createElement(AppUpdatesCard, {
+      t: en,
+      updates: { ...updates, state: { ...updates.state, currentVersion } },
+    }))
     expect(html).toContain('>v0.1.0</span>')
   })
 

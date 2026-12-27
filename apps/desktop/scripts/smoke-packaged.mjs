@@ -9,10 +9,25 @@ import { verifyRuntime } from './verify-runtime.mjs'
 
 const windows = process.platform === 'win32'
 const mac = process.platform === 'darwin'
+const noSandbox = !windows && process.env.APSIS_SMOKE_NO_SANDBOX === '1'
+const argv = process.argv.slice(2)
+function readArgValue(flag) {
+  const eqPrefix = `${flag}=`
+  for (let i = 0; i < argv.length; i += 1) {
+    const item = argv[i]
+    if (item === flag && argv[i + 1]) return argv[i + 1]
+    if (item.startsWith(eqPrefix)) return item.slice(eqPrefix.length)
+  }
+  return undefined
+}
 const release = resolve(import.meta.dirname, '../release')
-const sourceUnpacked = mac
-  ? join(release, process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Apsis.app')
-  : join(release, windows ? 'win-unpacked' : 'linux-unpacked')
+const customSource = readArgValue('--source')
+const screenshotsDir = readArgValue('--screenshots')
+const sourceUnpacked = customSource
+  ? resolve(customSource)
+  : mac
+    ? join(release, process.arch === 'arm64' ? 'mac-arm64' : 'mac', 'Apsis.app')
+    : join(release, windows ? 'win-unpacked' : 'linux-unpacked')
 assert(existsSync(sourceUnpacked), `Missing packaged output at ${sourceUnpacked}. Run package:dir or package:win first.`)
 
 // Copy the unpacked app OUTSIDE the monorepo so ESM/CJS resolution cannot climb into dev node_modules (P2-02).
@@ -176,7 +191,7 @@ try {
   const userDataDir = join(scratch, 'chromium')
   const desktopStdout = await run(
     executable,
-    ['--mode=clean', '--smoke'],
+    ['--mode=clean', '--smoke', ...(noSandbox ? ['--no-sandbox'] : [])],
     { ...guiEnv, APSIS_USER_DATA_DIR: userDataDir },
   )
   const marker = '__APSIS_DESKTOP_SMOKE__'
@@ -190,6 +205,7 @@ try {
   assert.equal(result.apsisUiMounted, true)
   assert.equal(result.apsisDesktopProbe.exposed, true)
   assert.equal(result.apsisDesktopProbe.updateState.status, 'disabled')
+  assert.equal(result.apsisDesktopProbe.updateState.source, 'auto')
   assert.equal(result.apsisDesktopProbe.updateCheck.status, 'disabled')
   assert.equal(result.apsisDesktopProbe.updateState.currentVersion, versions.apsisVersion)
   const assets = result.apsisDesktopProbe.assets
@@ -468,6 +484,47 @@ try {
   )
   assert(nativeOut.includes('NATIVE_ALL_OK'))
   console.log('PASS native modules (FTS5, ONNX, tokenizers, koffi, flock, sharp PNG, ripgrep, PTY) + zero dev-dep leakage')
+
+  // 4. Optional cross-platform real Electron UI screenshots (Windows / Linux xvfb / macOS CI)
+  if (screenshotsDir) {
+    const { _electron: electron } = await import('playwright-core')
+    const outDir = resolve(screenshotsDir)
+    mkdirSync(outDir, { recursive: true })
+    const shotUserData = join(scratch, 'chromium-screenshots')
+    mkdirSync(shotUserData, { recursive: true })
+    const pageErrors = []
+    let appInstance
+    try {
+      appInstance = await electron.launch({
+        executablePath: executable,
+        cwd: scratch,
+        timeout: 60_000,
+        args: [
+          '--mode=clean',
+          '--no-hotkey',
+          '--quit-on-close',
+          `--user-data-dir=${shotUserData}`,
+          ...(noSandbox ? ['--no-sandbox'] : []),
+        ],
+        env: { ...guiEnv, APSIS_USER_DATA_DIR: shotUserData },
+      })
+      const page = await appInstance.firstWindow({ timeout: 60_000 })
+      page.setDefaultTimeout(25_000)
+      page.on('pageerror', err => pageErrors.push(err instanceof Error ? err.message : String(err)))
+      await page.locator('[data-apsis-left-rail]').waitFor()
+      const prefix = `${process.platform}-${process.arch}`
+      await page.screenshot({ path: join(outDir, `${prefix}-home.png`), animations: 'disabled' })
+      await page.locator('[data-apsis-rail-id="settings"]').click()
+      await page.locator('[data-apsis-settings-nav-item="system"]').click()
+      await page.getByTestId('settings-app-updates').waitFor()
+      await page.getByTestId('settings-update-source').waitFor()
+      await page.screenshot({ path: join(outDir, `${prefix}-settings-system.png`), animations: 'disabled' })
+      assert.deepEqual(pageErrors, [], `Renderer page errors during packaged screenshot pass: ${pageErrors.join('; ')}`)
+      console.log(`PASS packaged UI screenshots saved to ${outDir} (${prefix}-home.png, ${prefix}-settings-system.png)`)
+    } finally {
+      if (appInstance) await appInstance.close()
+    }
+  }
 } catch (err) {
   primaryError = err
 } finally {

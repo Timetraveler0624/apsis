@@ -58,12 +58,12 @@ Run `pnpm install --frozen-lockfile` at the repository root on the target OS. Us
 
 ### Desktop updates / 桌面更新
 
-Packaged production sessions check GitHub Releases after 30 seconds and every four hours. Settings → System controls automatic checks and manual checks. Downloads are verified in the background. Restart from the update card to install. Builds that cannot self-update open the HTTPS release page on request. Development, clean, custom and smoke sessions do not check for releases.
+Packaged production sessions check for updates after 30 seconds and every four hours using a single unified binary with dual trusted sources: GitHub Releases and the Cloudflare R2 mirror (`https://dl.dangolab.com/apsis/`). In `Auto` mode (default), Chinese locales prefer the mirror and non-Chinese locales prefer GitHub, automatically failing over to the other source on error or timeout. Settings → System controls automatic checks, manual checks, and source selection (`Auto` / `Mirror` / `GitHub`). Downloads are verified in the background, and restarting from the update card installs them safely. Builds that cannot self-update open the matching trusted HTTPS download URL on request. Development, clean, custom and smoke sessions do not check for releases.
 
-正式版默认后台检查并校验新版。可在「设置 → 系统 → 应用更新」关闭自动检查或手动检查。点「稍后」会收起提示，仍可从左轨重新打开。覆盖安装和静默更新保留用户数据。手动卸载时，删除正式版数据的选项默认关闭。工作区、开发版和外部链接目标保留。
+正式版采用统一单包内置双可信源（GitHub Releases 与国内镜像 `https://dl.dangolab.com/apsis/`），默认「自动」按系统语言择优并在失败或超时时互为热备。可在「设置 → 系统 → 应用更新」管理自动检查、手动检查与更新源（自动 / 国内镜像 / GitHub）。点「稍后」会收起提示，仍可从左轨重新打开。覆盖安装和静默更新保留用户数据。手动卸载时，删除正式版数据的选项默认关闭。工作区、开发版和外部链接目标保留。
 
-- Keep the installer, `.blockmap` and `latest.yml` together for Windows releases. Set `APSIS_UPDATE_FEED_URL` to an HTTPS directory at build time for a generic mirror. Do not include credentials, query strings or fragments.
-- Run `pnpm --filter @apsis-ai/desktop run smoke:updates` after `package:win` for a disposable loopback test of the real desktop, UI, cache integrity and failed-install recovery. The test replaces the final OS installer launch with a controlled failure. The runtime feed override `APSIS_UPDATE_TEST_FEED_URL` is read only with `APSIS_UPDATE_TEST=1`. HTTP is restricted to literal `127.0.0.1` under that test flag.
+- Keep installers, `.blockmap` files and `latest*.yml` manifests together for each release. Setting `APSIS_UPDATE_FEED_URL` at build time to a custom non-official HTTPS directory overrides the built-in dual sources for self-hosted builds. Do not include credentials, query strings or fragments.
+- Run `pnpm --filter @apsis-ai/desktop run smoke:updates` after `package:win` for a disposable loopback test of the real desktop, UI, dual-source failover, cache integrity and failed-install recovery. The test replaces the final OS installer launch with a controlled failure. The runtime feed override `APSIS_UPDATE_TEST_FEED_URL` is read only with `APSIS_UPDATE_TEST=1` (accepting one loopback URL or a `mirror,github` pair). HTTP is restricted to literal `127.0.0.1` under that test flag.
 
 ## Environment Isolation / 目录隔离说明
 

@@ -1,18 +1,38 @@
-import type { DesktopUpdateState, DesktopUpdateStatus } from '../../../packages/ui-shell/src/desktop-updates.js'
+import type {
+  DesktopResolvedUpdateSource,
+  DesktopUpdateSource,
+  DesktopUpdateState,
+  DesktopUpdateStatus,
+} from '../../../packages/ui-shell/src/desktop-updates.js'
 import type { DesktopRunMode } from './desktop-bridge.js'
+import { isDesktopUpdateSource, RELEASES_URL } from './update-source.js'
 
 export interface DownloadedUpdate {
+  readonly resolvedSource?: DesktopResolvedUpdateSource
+  readonly downloadUrl?: string
   verify(): Promise<void>
   quitAndInstall(): Promise<void>
   /** Release resources owned by this download, including the Squirrel.Mac proxy. */
   dispose?(): void
 }
 
+export type DownloadProgressCallback = (
+  percent: number,
+  source?: DesktopResolvedUpdateSource,
+  reset?: boolean,
+) => void
+
 export interface UpdateCandidate {
   readonly version: string
   readonly notes?: string
+  readonly resolvedSource?: DesktopResolvedUpdateSource
+  /** Trusted HTTPS manual download URL derived strictly in main process (never from IPC). */
+  readonly downloadUrl?: string
   /** Omitted for builds on which the user must install a new release manually. */
-  download?(progress: (percent: number) => void): Promise<DownloadedUpdate>
+  download?(
+    progress: DownloadProgressCallback,
+    onVerifying?: (source?: DesktopResolvedUpdateSource) => void,
+  ): Promise<DownloadedUpdate>
 }
 
 interface UpdateOptions {
@@ -21,8 +41,10 @@ interface UpdateOptions {
   readonly smoke: boolean
   readonly currentVersion: string
   readonly autoCheck?: boolean
-  readonly check: () => Promise<UpdateCandidate | null>
+  readonly source?: DesktopUpdateSource
+  readonly check: (source: DesktopUpdateSource) => Promise<UpdateCandidate | null>
   readonly persist: (autoCheck: boolean) => void
+  readonly persistSource?: (source: DesktopUpdateSource) => void
   readonly notify: (state: DesktopUpdateState) => void
 }
 
@@ -35,14 +57,17 @@ export class DesktopUpdateCoordinator {
   private state: DesktopUpdateState
   private timer?: ReturnType<typeof setTimeout>
   private installer?: DownloadedUpdate
+  private manualDownloadUrl = RELEASES_URL
   private disposed = false
 
   constructor(options: UpdateOptions) {
     this.options = options
     const enabled = options.isPackaged && options.mode === 'prod' && !options.smoke
+    const source: DesktopUpdateSource = isDesktopUpdateSource(options.source) ? options.source : 'auto'
     this.state = Object.freeze({
       currentVersion: options.currentVersion,
       autoCheck: enabled && (options.autoCheck ?? true),
+      source,
       status: enabled ? 'idle' : 'disabled',
     })
     this.schedule(START_DELAY)
@@ -52,10 +77,18 @@ export class DesktopUpdateCoordinator {
     return this.state
   }
 
-  private publish(status: DesktopUpdateStatus, fields: Partial<Pick<DesktopUpdateState, 'version' | 'notes' | 'percent'>> = {}) {
+  /** Trusted HTTPS manual download URL (source-matched for manual-download; Releases fallback for install-error). */
+  get downloadUrl(): string {
+    return this.state.status === 'manual-download' ? this.manualDownloadUrl : RELEASES_URL
+  }
+
+  private publish(
+    status: DesktopUpdateStatus,
+    fields: Partial<Pick<DesktopUpdateState, 'version' | 'notes' | 'percent' | 'resolvedSource'>> = {},
+  ) {
     if (!this.disposed) {
-      const { currentVersion, autoCheck } = this.state
-      this.state = Object.freeze({ currentVersion, autoCheck, status, ...fields })
+      const { currentVersion, autoCheck, source } = this.state
+      this.state = Object.freeze({ currentVersion, autoCheck, source, status, ...fields })
       this.options.notify(this.state)
     }
     return this.state
@@ -88,33 +121,93 @@ export class DesktopUpdateCoordinator {
     return this.state
   }
 
+  setUpdateSource(source: unknown) {
+    if (!isDesktopUpdateSource(source)) throw new TypeError('Expected update source: auto | mirror | github')
+    if (this.disposed || this.state.status === 'disabled' || source === this.state.source) return this.state
+    if (['checking', 'downloading', 'verifying', 'installing'].includes(this.state.status)) return this.state
+    this.options.persistSource?.(source)
+    if (
+      this.state.status === 'check-error' ||
+      this.state.status === 'up-to-date' ||
+      this.state.status === 'manual-download'
+    ) {
+      this.manualDownloadUrl = RELEASES_URL
+      const { currentVersion, autoCheck } = this.state
+      this.state = Object.freeze({ currentVersion, autoCheck, source, status: 'idle' })
+      this.options.notify(this.state)
+      this.schedule(START_DELAY)
+      return this.state
+    }
+    this.state = Object.freeze({ ...this.state, source })
+    this.options.notify(this.state)
+    return this.state
+  }
+
   async check(): Promise<DesktopUpdateState> {
     if (this.disposed || !this.canCheck()) return this.state
     clearTimeout(this.timer)
+    const requestedSource = this.state.source
+    this.manualDownloadUrl = RELEASES_URL
     this.publish('checking')
     try {
-      const candidate = await this.options.check()
+      const candidate = await this.options.check(requestedSource)
       if (this.disposed) return this.state
       if (!candidate) return this.publish('up-to-date')
-      const details = { version: candidate.version, notes: candidate.notes }
-      if (!candidate.download) return this.publish('manual-download', details)
-      this.publish('downloading', { ...details, percent: 0 })
-      const installer = await candidate.download(percent => {
-        if (this.state.status !== 'downloading' || !Number.isFinite(percent)) return
-        const next = Math.min(100, Math.max(0, Math.floor(percent)))
-        if (next > (this.state.percent ?? 0)) this.publish('downloading', { ...details, percent: next })
+      this.manualDownloadUrl = candidate.downloadUrl || RELEASES_URL
+      let activeSource = candidate.resolvedSource
+      const detailsFor = (source = activeSource) => ({
+        version: candidate.version,
+        notes: candidate.notes,
+        ...(source ? { resolvedSource: source } : {}),
       })
+      if (!candidate.download) return this.publish('manual-download', detailsFor())
+      let attemptPercent = 0
+      let verifiedInsideDownload = false
+      this.publish('downloading', { ...detailsFor(), percent: 0 })
+      const installer = await candidate.download(
+        (percent, nextSource, reset) => {
+          if (!Number.isFinite(percent)) return
+          const bounded = Math.min(100, Math.max(0, Math.floor(percent)))
+          const sourceChanged = nextSource !== undefined && nextSource !== activeSource
+          if (reset || sourceChanged) {
+            if (this.state.status !== 'downloading' && this.state.status !== 'verifying') return
+            if (nextSource !== undefined) activeSource = nextSource
+            verifiedInsideDownload = false
+            attemptPercent = bounded
+            this.publish('downloading', { ...detailsFor(), percent: attemptPercent })
+            return
+          }
+          if (this.state.status !== 'downloading') return
+          if (bounded > attemptPercent) {
+            attemptPercent = bounded
+            this.publish('downloading', { ...detailsFor(), percent: attemptPercent })
+          }
+        },
+        nextSource => {
+          if (this.disposed) return
+          if (nextSource !== undefined) activeSource = nextSource
+          verifiedInsideDownload = true
+          this.publish('verifying', detailsFor())
+        },
+      )
       if (this.disposed) {
         installer.dispose?.()
         return this.state
       }
+      if (installer.downloadUrl) {
+        this.manualDownloadUrl = installer.downloadUrl
+      }
+      const verifiedDetails = detailsFor(installer.resolvedSource ?? activeSource)
       this.installer = installer
-      this.publish('verifying', details)
-      await installer.verify()
-      if (this.disposed) return this.state
-      return this.publish('ready', details)
+      if (!verifiedInsideDownload) {
+        this.publish('verifying', verifiedDetails)
+        await installer.verify()
+        if (this.disposed) return this.state
+      }
+      return this.publish('ready', verifiedDetails)
     } catch {
       this.releaseInstaller()
+      this.manualDownloadUrl = RELEASES_URL
       return this.publish('check-error')
     } finally {
       this.schedule(CHECK_INTERVAL)
@@ -123,8 +216,8 @@ export class DesktopUpdateCoordinator {
 
   async install(draftsSaved: boolean, shutdown: () => Promise<void>): Promise<DesktopUpdateState> {
     if (this.disposed || !['ready', 'install-error'].includes(this.state.status)) return this.state
-    const { version, notes } = this.state
-    const details = { version, notes }
+    const { version, notes, resolvedSource } = this.state
+    const details = { version, notes, ...(resolvedSource ? { resolvedSource } : {}) }
     if (!draftsSaved) return this.publish('install-error', details)
     const installer = this.installer
     if (!installer) {

@@ -1,0 +1,30 @@
+name: Feature Request / 功能建议
+description: Propose a new feature or UX improvement / 提出新功能想法或体验优化建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提出想法！Apsis 坚持克制、低干扰的设计取向，会认真阅读每一条建议，但不会承诺实现所有需求。若计划亲自提交大功能 PR，请务必先在这里对齐方向。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case & Problem / 使用场景与痛点
+      description: What workflow or problem are you trying to solve? / 你在什么实际场景下遇到了什么不便？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 期望的体验或方案
+      description: Describe how you imagine it working cleanly without cluttering the interface. / 描述你期望的交互方式或解决思路。
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Extra Context (Optional) / 备选方案或补充说明（可选）

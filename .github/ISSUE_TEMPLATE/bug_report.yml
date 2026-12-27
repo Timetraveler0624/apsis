@@ -1,0 +1,72 @@
+name: Bug Report / 问题反馈
+description: Report a reproducible bug or crash in Apsis / 报告可复现的 Bug 或崩溃
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先确认：
+        - **macOS 未签名首次打开拦截**或**网络镜像问题**的常见解法见 [排障手册 / Troubleshooting](https://apsis.dangolab.com/docs/reference/troubleshooting/)。
+        - 如果问题涉及私密对话或需要自动脱敏环境信息，也可以直接在 Apsis 内输入 `/feedback` 提交。
+        - **安全漏洞请勿在此公开提交**，请走 [私密漏洞报告 / Private Vulnerability Reporting](https://github.com/Timetraveler0624/apsis/security/advisories/new)。
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / 操作系统
+      options:
+        - Windows (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Linux (x64 AppImage)
+        - From source / 源码运行
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Apsis Version / Apsis 版本
+      placeholder: "e.g. v0.1.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 发生了什么问题？
+      description: Clear and concise summary of the bug. / 简明描述遇到的现象。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior / 预期行为
+      description: What did you expect to happen instead? / 你原本期望发生什么？
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots (Optional) / 日志或截图（可选）
+      description: Paste redacted error output or attach screenshots. Never paste API keys or private memories. / 请务必先脱敏，切勿粘贴 API Key、凭据文件或私密记忆原文。
+
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Privacy Check / 隐私确认
+      options:
+        - label: I have checked that this report contains no API keys, tokens, credentials, or private personal data. / 我已确认本反馈不含 API 密钥、凭据或私密个人数据。
+          required: true

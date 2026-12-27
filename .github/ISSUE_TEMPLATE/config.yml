@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Official Documentation & Troubleshooting / 官方文档与排障手册
+    url: https://apsis.dangolab.com/docs/reference/troubleshooting/
+    about: Check setup guides, shortcuts, FAQ, and troubleshooting steps first. / 优先查阅上手指南、快捷键、双源更新与常见问题排障。
+  - name: Report a Security Vulnerability / 报告安全漏洞（私密渠道）
+    url: https://github.com/Timetraveler0624/apsis/security/advisories/new
+    about: Privately report security vulnerabilities without public disclosure. / 通过私密通道报告安全隐患，请勿在公开 Issue 披露。

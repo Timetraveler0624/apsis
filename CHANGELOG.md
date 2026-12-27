@@ -1,0 +1,22 @@
+# Changelog / 更新日志
+
+All notable changes to **Apsis (星回)** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+- Add community governance files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, Issue/PR templates) and wire `verify-docs-truth` into CI.
+
+## [0.1.0] - 2026-12-27
+
+First public release of **Apsis (星回)**.
+
+### Added
+
+- **Plaintext-First Long-Term Memory & Narrative Journal**: Markdown source of truth (`$DSH_HOME/memory/`) with externalized worker-thread SQLite FTS5 + local multilingual ONNX hybrid recall (`huggingface.co` / `hf-mirror.com` automatic failover and `<5ms` FTS5 fallback), 30-minute idle background Dreaming consolidation, two-step forgetting tombstones, and chronological daily journals.
+- **Independent Partners & Multi-Partner Lounge**: Immutable `agentId` partner profiles (managed `SOUL.md` with version history or external Markdown files), user identities, idle-memory recovery, and multi-partner Lounge rooms with strict cross-agent private memory isolation.
+- **Custom Rain-Night UI Shell & 3D Star Atlas**: Scheme B root-slot takeover UI (`@apsis-ai/ui-shell`) with 10 dark themes, adaptive high-refresh rain-night window, 3D Star Atlas global session view, `/btw` zero-KV-cache-break side questions, prompt editing with turn branching, large media streaming playback, and reversible one-click escape back to the native DSH interface (`/ui-mode`).
+- **Extensible Local Agent Workflows**: Session-locked `apsis-chat`, `apsis-task`, and `apsis-creator` modes; multi-provider LLM adapter (`@apsis-ai/llm-pi`) + DeepSeek account login; unified `apsis-auto` web search grounding; visual MCP server & isolated `${credential:REF}` management; zero-config PATH Auto LSP; Agent Team & pre-wired ACP subagent support; background automation triggers; standalone CDP browser tool with human handoff; Artifact Canvas; and transparent `/feedback`.
+- **Self-Contained Desktop Installers & Dual-Source Updates**: Zero-dependency Windows (NSIS), macOS (arm64 + x64 DMG/ZIP), and Linux (`AppImage`) installers bundling Electron's embedded Node.js runtime and private `pnpm`, with unified dual-source auto-updates (China R2 mirror + GitHub Releases) and dual SHA-512 verification.
+- **Bilingual Website, Docs & LLM Index**: Official website and Simplified Chinese / English documentation at `https://apsis.dangolab.com` with Pagefind offline search and `/llms.txt` / `/llms-full.txt`.

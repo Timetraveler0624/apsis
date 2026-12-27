@@ -53,6 +53,9 @@ jobs:
       - name: Verify pi-ai provider catalog drift
         run: pnpm --filter @apsis-ai/llm-pi run gen-provider-data:check
 
+      - name: Verify docs & landing source-of-truth
+        run: node site/scripts/verify-docs-truth.mjs --mode=all
+
       - name: Run unit test suites (core, memory, ui-shell, desktop, host)
         run: |
           pnpm --filter @apsis-ai/core-infra run test

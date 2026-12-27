@@ -54,5 +54,8 @@ export function keepRuntimeFile(path, { platform, arch }) {
   for (const prefix of ['@koromix/koffi-', '@vscode/ripgrep-', '@deepseek-ai/node-addon-system-']) {
     if (name.startsWith(prefix)) return name === prefix + target
   }
+  // Linux Electron links system GLib globally, colliding with sharp's bundled libvips GLib
+  // (SharpElectronLinux SIGSEGV). Packaged Linux builds ship @img/sharp-wasm32 instead.
+  if (platform === 'linux' && /^@img\/sharp-(?:libvips-)?linux(?:musl)?-/.test(name)) return false
   return true
 }

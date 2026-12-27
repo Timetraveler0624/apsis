@@ -74,10 +74,11 @@ SOFTWARE.
 
 ---
 
-## 3. ONNX Runtime & HuggingFace Tokenizers
+## 3. ONNX Runtime, HuggingFace Tokenizers & Sharp
 
 - **`onnxruntime-node@1.31.1`** (Intel macOS builds use **`1.23.2`**) — MIT License (`Copyright (c) Microsoft Corporation`)
 - **`@huggingface/tokenizers@0.2.0`**: Apache License 2.0 (`Copyright (c) Hugging Face`) — full Apache License 2.0 text reproduced in [Section 12](#12-apache-license-version-20-full-text).
+- **`sharp@0.35.5`** (`https://sharp.pixelplumbing.com`, Apache-2.0) — Packaged Linux desktop builds use **`@img/sharp-wasm32@0.35.5`** (`Apache-2.0 AND LGPL-3.0-or-later AND MIT`, `Copyright (c) Lovell Fuller` and libvips contributors) instead of `@img/sharp-linux-x64` to avoid GLib symbol collisions with Electron on Linux; its full `LICENSE` ships inside `resources/app.asar` at `host/node_modules/@img/sharp-wasm32/LICENSE`.
 
 ---
 

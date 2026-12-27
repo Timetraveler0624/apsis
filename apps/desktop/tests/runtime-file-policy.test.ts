@@ -49,6 +49,10 @@ describe('desktop production files', () => {
     expect(keepRuntimeFile('@mixmark-io/domino/test/w3c.js', target)).toBe(false)
     expect(keepRuntimeFile('@mixmark-io/domino/.yarn/releases/yarn.cjs', target)).toBe(false)
     expect(keepRuntimeFile('@mixmark-io/domino/lib/index.js', target)).toBe(true)
+    // Linux Electron builds replace native sharp-linux-* with @img/sharp-wasm32 to avoid GLib SIGSEGV.
+    expect(keepRuntimeFile('@img/sharp-linux-x64/sharp.node', target)).toBe(target !== linux)
+    expect(keepRuntimeFile('@img/sharp-libvips-linux-x64/lib/libvips-cpp.so.42', target)).toBe(target !== linux)
+    expect(keepRuntimeFile('@img/sharp-wasm32/lib/sharp-wasm32-0.35.5.node.wasm', target)).toBe(true)
   })
 
   it('preserves ConPTY beside its native modules and drops foreign ONNX directories before descent', () => {

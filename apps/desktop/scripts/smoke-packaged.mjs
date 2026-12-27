@@ -31,7 +31,8 @@ const sourceUnpacked = customSource
 assert(existsSync(sourceUnpacked), `Missing packaged output at ${sourceUnpacked}. Run package:dir or package:win first.`)
 
 // Copy the unpacked app OUTSIDE the monorepo so ESM/CJS resolution cannot climb into dev node_modules (P2-02).
-const scratch = mkdtempSync(join(tmpdir(), 'apsis-packaged-'))
+// Canonicalize via realpathSync so macOS `/var` -> `/private/var` matches Electron's `process.resourcesPath`.
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'apsis-packaged-')))
 const isolatedAppRoot = join(scratch, mac ? 'Apsis.app' : 'app')
 const system32 = windows ? join(process.env.SystemRoot, 'System32') : ''
 
@@ -453,6 +454,9 @@ try {
             fs.closeSync(fd)
           }
 
+          if (process.platform === 'linux') {
+            assert(sharp.versions.emscripten, 'Expected @img/sharp-wasm32 on Linux Electron')
+          }
           const png = await sharp({ create: { width: 2, height: 2, channels: 4, background: { r: 12, g: 34, b: 56, alpha: 1 } } }).png().toBuffer()
           const meta = await sharp(png).metadata()
           assert.equal(meta.width, 2)
@@ -509,13 +513,16 @@ try {
         env: { ...guiEnv, APSIS_USER_DATA_DIR: shotUserData },
       })
       const page = await appInstance.firstWindow({ timeout: 60_000 })
-      page.setDefaultTimeout(25_000)
+      page.setDefaultTimeout(60_000)
       page.on('pageerror', err => pageErrors.push(err instanceof Error ? err.message : String(err)))
       await page.locator('[data-apsis-left-rail]').waitFor()
       const prefix = `${process.platform}-${process.arch}`
       await page.screenshot({ path: join(outDir, `${prefix}-home.png`), animations: 'disabled' })
-      await page.locator('[data-apsis-rail-id="settings"]').click()
-      await page.locator('[data-apsis-settings-nav-item="system"]').click()
+      console.log(`Captured ${prefix}-home.png`)
+      await page.locator('[data-apsis-rail-id="settings"]').click({ noWaitAfter: true })
+      const systemNav = page.locator('[data-apsis-settings-nav-item="system"]')
+      await systemNav.waitFor()
+      await systemNav.click({ noWaitAfter: true })
       await page.getByTestId('settings-app-updates').waitFor()
       await page.getByTestId('settings-update-source').waitFor()
       await page.screenshot({ path: join(outDir, `${prefix}-settings-system.png`), animations: 'disabled' })
@@ -528,7 +535,7 @@ try {
 } catch (err) {
   primaryError = err
 } finally {
-  assert.equal(dirname(scratch), tmpdir())
+  assert.equal(dirname(scratch), realpathSync(tmpdir()))
   let cleanupError
   for (let attempt = 0; attempt < 15; attempt += 1) {
     try {

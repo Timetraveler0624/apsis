@@ -1,0 +1,8 @@
+{
+  "name": "apsis-linux-sharp-runtime",
+  "private": true,
+  "packageManager": "pnpm@11.28.5",
+  "dependencies": {
+    "@img/sharp-wasm32": "0.35.5"
+  }
+}

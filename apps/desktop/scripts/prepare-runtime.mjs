@@ -15,6 +15,7 @@ const repo = resolve(desktop, '../..')
 const host = join(repo, 'apps', 'host')
 const staging = join(desktop, '.packaging')
 const intelMac = join(import.meta.dirname, 'macos-x64')
+const linuxSharp = join(import.meta.dirname, 'linux-sharp')
 const manifestCache = new Map()
 const manifest = dir => {
   let cached = manifestCache.get(dir)
@@ -51,22 +52,31 @@ function createEdgeResolver(target) {
     if (cached) return cached
     const pkg = manifest(fromSource)
     const local = createRequire(join(fromSource, 'package.json'))
-    const names = Object.keys({ ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies }).sort()
+    const rawNames = Object.keys({ ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies })
+    if (pkg.name === 'sharp' && target.platform === 'linux') rawNames.push('@img/sharp-wasm32')
+    const names = [...new Set(rawNames)].sort()
     const edges = []
     for (const name of names) {
       if (!keepRuntimeFile(name, target)) continue
       // ONNX 1.31 ships only Apple Silicon binaries on macOS. Resolve the entire Intel
       // package and its matching JS dependencies together, without mixing binary versions.
+      // Linux Electron links system GLib globally, causing native sharp-linux-x64 to SIGSEGV;
+      // resolve the matching @img/sharp-wasm32 backend and its @emnapi/runtime dependency instead.
       const link = name === 'onnxruntime-node' && target.platform === 'darwin' && target.arch === 'x64'
         ? join(intelMac, 'node_modules', name)
-        : local.resolve.paths(name)?.filter(dir => dir.startsWith(repo + sep))
-            .map(dir => join(dir, name)).find(dir => existsSync(join(dir, 'package.json')))
+        : name === '@img/sharp-wasm32' && pkg.name === 'sharp' && target.platform === 'linux'
+          ? join(linuxSharp, 'node_modules', name)
+          : local.resolve.paths(name)?.filter(dir => dir.startsWith(repo + sep))
+              .map(dir => join(dir, name)).find(dir => existsSync(join(dir, 'package.json')))
       if (!link) {
         if (pkg.optionalDependencies?.[name] || pkg.peerDependenciesMeta?.[name]?.optional) continue
         throw new Error(`Missing ${name} required by ${pkg.name}. Run pnpm install for the target architecture.`)
       }
       const source = realpathSync.native(link)
       const childPkg = manifest(source)
+      if (name === '@img/sharp-wasm32' && pkg.name === 'sharp') {
+        assert.equal(childPkg.version, pkg.version, `Pinned @img/sharp-wasm32 (${childPkg.version}) must match sharp (${pkg.version})`)
+      }
       if (!supportsTarget(childPkg, target)) continue
       edges.push({ name, source, pkg: childPkg })
     }
@@ -293,8 +303,8 @@ const targets = { '--win': ['win32', 'x64'], '--linux': ['linux', 'x64'], '--mac
 const flag = process.argv[2]
 const [platform, ...arches] = flag ? targets[flag] ?? [] : [process.platform, process.arch]
 assert(platform && platform === process.platform, 'Build on the target OS with the corresponding native dependencies')
+const cli = join(pnpm, 'bin/pnpm.mjs')
 if (platform === 'darwin') {
-  const cli = join(pnpm, 'bin/pnpm.mjs')
   if (arches.length > 1) {
     // pnpm normally links optional packages only for the build machine's CPU.
     execFileSync(process.execPath, [cli, 'install', '--frozen-lockfile', ...arches.map(arch => '--cpu=' + arch)],
@@ -304,5 +314,8 @@ if (platform === 'darwin') {
     execFileSync(process.execPath, [cli, '--ignore-workspace', 'install', '--frozen-lockfile', '--ignore-scripts'],
       { cwd: intelMac, stdio: 'inherit' })
   }
+} else if (platform === 'linux') {
+  execFileSync(process.execPath, [cli, '--ignore-workspace', 'install', '--frozen-lockfile', '--ignore-scripts'],
+    { cwd: linuxSharp, stdio: 'inherit' })
 }
 for (const arch of arches) prepare({ platform, arch })

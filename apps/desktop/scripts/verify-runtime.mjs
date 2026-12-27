@@ -103,7 +103,13 @@ export function verifyRuntime(root, target, { packaged = false, stagingDir } = {
     '@deepseek-ai/libreoffice-kit-' + tag + (platform === 'linux' ? '-glibc' : '') + '/prebuilds.json',
     '@koromix/koffi-' + tag + '/package.json', '@vscode/ripgrep-' + tag + '/package.json',
   ]
-  if (platform === 'linux') files.push('@deepseek-ai/node-addon-system-' + tag + '/bin/landlock-run')
+  if (platform === 'linux') {
+    files.push(
+      '@deepseek-ai/node-addon-system-' + tag + '/bin/landlock-run',
+      '@img/sharp-wasm32/package.json',
+      '@img/sharp-wasm32/index.cjs',
+    )
+  }
   if (platform !== 'win32') files.push('@deepseek-ai/node-addon-system-' + tag + '/package.json')
   // Linux node-pty uses forkpty() and ships only pty.node; spawn-helper exists on darwin only.
   const pty = platform === 'win32'
@@ -128,6 +134,11 @@ export function verifyRuntime(root, target, { packaged = false, stagingDir } = {
   for (const name of workspace) files.push('@apsis-ai/' + name + '/lib/index.js')
   for (const file of [...expected, ...files.map(name => 'host/node_modules/' + name)]) {
     assert(inventory.has(file), 'Missing runtime file ' + file)
+  }
+  if (platform === 'linux') {
+    const sharpPkg = JSON.parse(read(modules + 'sharp/package.json'))
+    const sharpWasmPkg = JSON.parse(read(modules + '@img/sharp-wasm32/package.json'))
+    assert.equal(sharpWasmPkg.version, sharpPkg.version, 'Mismatched @img/sharp-wasm32 and sharp versions')
   }
   // Verify POSIX shims never depend on external PATH utilities such as `dirname` (D1-R2-01).
   for (const shim of ['runtime/bin/node', 'runtime/bin/pnpm', 'runtime/bin/dsh']) {

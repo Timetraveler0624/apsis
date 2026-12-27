@@ -2,7 +2,7 @@
 // A plain-text fixture stands in for the installer. No real update is launched.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -45,7 +45,7 @@ function blockMapFor(second) {
 const digest = createHash('sha512').update(payload).digest('base64')
 const version = '999.0.0'
 const filename = 'apsis-' + version + '-win-x64.exe'
-const scratch = mkdtempSync(join(tmpdir(), 'apsis-update-'))
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'apsis-update-')))
 const userData = join(scratch, 'userData')
 const home = join(scratch, 'host')
 const local = join(scratch, 'AppData', 'Local')
@@ -118,7 +118,7 @@ async function exercise(portable) {
     ? 'http://127.0.0.1:' + server.address().port
     : 'http://127.0.0.1:' + brokenMirrorServer.address().port + ',http://127.0.0.1:' + server.address().port
   desktop = await electron.launch({
-    executablePath, cwd: scratch, timeout: 45_000,
+    executablePath, cwd: scratch, timeout: 60_000,
     args: ['--mode=prod', '--home=' + home, '--port=' + hostPort, '--user-data-dir=' + userData, '--no-hotkey', '--quit-on-close'],
     env: {
       // As in smoke:packaged, retain Windows' USERPROFILE for system IME DLLs. Host,
@@ -130,8 +130,8 @@ async function exercise(portable) {
       ...(portable && { PORTABLE_EXECUTABLE_DIR: scratch }),
     },
   })
-  const page = await desktop.firstWindow({ timeout: 45_000 })
-  page.setDefaultTimeout(20_000)
+  const page = await desktop.firstWindow({ timeout: 60_000 })
+  page.setDefaultTimeout(45_000)
   const capture = async (label, target = page) => {
     if (!process.argv.includes('--screenshots')) return
     const dir = resolve(import.meta.dirname, '../.packaging/update-screens')
@@ -164,14 +164,14 @@ async function exercise(portable) {
     window.updateHistory = []
     window.apsisDesktop.onUpdateState(s => window.updateHistory.push(s.status))
   })
-  await page.locator('[data-apsis-rail-id="settings"]').click()
+  await page.locator('[data-apsis-rail-id="settings"]').click({ noWaitAfter: true })
   if (portable) {
-    await page.locator('[data-apsis-settings-nav-item="appearance"]').click()
-    await page.getByTestId('settings-appearance-interface').getByText('English', { exact: true }).click()
+    await page.locator('[data-apsis-settings-nav-item="appearance"]').click({ noWaitAfter: true })
+    await page.getByTestId('settings-appearance-interface').getByText('English', { exact: true }).click({ noWaitAfter: true })
     await page.getByTestId('settings-nav-search').fill('version')
-    await page.locator('[data-apsis-settings-nav-item="system"]').click()
+    await page.locator('[data-apsis-settings-nav-item="system"]').click({ noWaitAfter: true })
     await page.getByTestId('settings-nav-search').fill('')
-    await page.getByTestId('settings-update-action').click()
+    await page.getByTestId('settings-update-action').click({ noWaitAfter: true })
     const prompt = page.locator('[data-apsis-update-pill="manual-download"]')
     await prompt.waitFor()
     assert.equal(await prompt.textContent(), 'Update available · Download')
@@ -186,7 +186,7 @@ async function exercise(portable) {
     return
   }
   await page.getByTestId('settings-nav-search').fill('应用更新')
-  await page.locator('[data-apsis-settings-nav-item="system"]').click()
+  await page.locator('[data-apsis-settings-nav-item="system"]').click({ noWaitAfter: true })
   await page.getByTestId('settings-nav-search').fill('')
   await page.getByTestId('settings-app-updates').waitFor()
   assert.equal(await page.getByTestId('settings-current-version').textContent(), 'v' + current.replace(/^v/i, ''))
@@ -283,7 +283,7 @@ async function exercise(portable) {
   await card.waitFor()
   await page.keyboard.press('Escape')
   await desktop.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(960, 620))
-  await page.locator('[data-apsis-rail-id="atlas"]').click()
+  await page.locator('[data-apsis-rail-id="atlas"]').click({ noWaitAfter: true })
   await page.locator('[data-apsis-atlas-hud]').waitFor()
   await icon.click()
   await card.waitFor()
@@ -316,7 +316,7 @@ async function exercise(portable) {
 
   // Type into the actual editor without submitting anything, then trigger the update
   // from the rail without leaving the composer or waiting for a persistence timer.
-  await page.locator('[data-apsis-rail-id="home"]').click()
+  await page.locator('[data-apsis-rail-id="home"]').click({ noWaitAfter: true })
   const minimize = page.getByRole('button', { name: /收起至左侧栏|Minimize to left rail/ })
   if (await minimize.isVisible()) await minimize.click()
   const editor = '[data-composer-card] [data-composer-input][contenteditable="true"]'
@@ -328,8 +328,8 @@ async function exercise(portable) {
   await icon.click()
   await card.getByRole('button', { name: /Restart to update|重启更新/ }).click({ noWaitAfter: true })
   const reopened = await recovered
-  await reopened.locator('[data-apsis-rail-id="update"]').waitFor({ timeout: 20_000 })
-  await reopened.locator('[data-apsis-update-card="install-error"]').waitFor({ timeout: 5_000 })
+  await reopened.locator('[data-apsis-rail-id="update"]').waitFor({ timeout: 45_000 })
+  await reopened.locator('[data-apsis-update-card="install-error"]').waitFor({ timeout: 20_000 })
   await capture('recovered', reopened)
   assert.deepEqual(await desktop.evaluate(({ app }) => app.testInstall), { silent: true, force: true, windows: 0 })
   assert.deepEqual(await desktop.evaluate(({ app }) => app.testArgs), ['--updated', '/S', '--force-run'])

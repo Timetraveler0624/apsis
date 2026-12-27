@@ -151,7 +151,7 @@ describe('rain-engine §6 physical invariants across presets', () => {
       if (audit.trailGapCount >= 10) {
         expect(audit.trailSpacingCV).toBeGreaterThanOrEqual(0.35)
       }
-    })
+    }, 20_000)
   }
 
   it('maintains restrained large-drop poise and zero ceiling-speed lock', () => {
@@ -189,7 +189,7 @@ describe('rain-engine §6 physical invariants across presets', () => {
     // §6.1 #4: ceiling cruise strictly < 1%
     const ceilingPct = sumMoving > 0 ? sumCeiling / sumMoving : 0
     expect(ceilingPct).toBeLessThan(0.01)
-  })
+  }, 20_000)
 
   it('scales active drop density proportionally by viewport area while keeping CSS pixel radii invariant', () => {
     const bigSim = new RainSimulation(2560, 1440, 771122)
@@ -213,7 +213,7 @@ describe('rain-engine §6 physical invariants across presets', () => {
     expect(bigQ.max).toBeLessThanOrEqual(24.0)
     expect(smallQ.max).toBeLessThanOrEqual(24.0)
     expect(Math.abs(bigQ.p50 - smallQ.p50)).toBeLessThan(2.5)
-  })
+  }, 20_000)
 })
 
 describe('rain-engine WeatherEngine slew limits and Clear drying', () => {

@@ -2,6 +2,8 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
 const siteUrl = (process.env.SITE_URL || 'https://apsis.dangolab.com').replace(/\/+$/, '');
+const socialImage = `${siteUrl}/showcase/og.jpg`;
+const socialImageAlt = 'Apsis · 星回 — 有长期记忆的开源桌面 AI / Open-source desktop AI with long-term memory';
 
 export default defineConfig({
   site: siteUrl,
@@ -40,6 +42,13 @@ export default defineConfig({
         },
       ],
       head: [
+        { tag: 'meta', attrs: { property: 'og:image', content: socialImage } },
+        { tag: 'meta', attrs: { property: 'og:image:type', content: 'image/jpeg' } },
+        { tag: 'meta', attrs: { property: 'og:image:width', content: '1200' } },
+        { tag: 'meta', attrs: { property: 'og:image:height', content: '630' } },
+        { tag: 'meta', attrs: { property: 'og:image:alt', content: socialImageAlt } },
+        { tag: 'meta', attrs: { name: 'twitter:image', content: socialImage } },
+        { tag: 'meta', attrs: { name: 'twitter:image:alt', content: socialImageAlt } },
         {
           tag: 'link',
           attrs: {

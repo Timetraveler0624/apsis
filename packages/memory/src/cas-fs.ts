@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   rmSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
   type FSWatcher,
 } from 'node:fs'
-import { dirname, extname, resolve } from 'node:path'
+import { dirname, extname, relative, resolve } from 'node:path'
 import {
   readUtf8SyncWithRetry,
   renameSyncWithRetry,
@@ -364,6 +365,7 @@ export interface MemoryFileWatcherOptions {
 
 export class MemoryFileWatcher {
   private readonly watchers: FSWatcher[] = []
+  private readonly linuxDirWatchers = new Map<string, FSWatcher>()
   private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly debounceMs: number
   private disposed = false
@@ -374,7 +376,7 @@ export class MemoryFileWatcher {
   }
 
   get isActive(): boolean {
-    return !this.disposed && this.watchSupported && this.watchers.length > 0
+    return !this.disposed && this.watchSupported && (this.watchers.length > 0 || this.linuxDirWatchers.size > 0)
   }
 
   private seedExistingBaselines(rootDir: string): void {
@@ -408,8 +410,89 @@ export class MemoryFileWatcher {
     walk(rootDir)
   }
 
+  /**
+   * On Linux, avoid Node's JS `fs.watch(..., { recursive: true })` polyfill (`node:internal/fs/recursive_watch`),
+   * which throws uncaught `ENOTDIR` exceptions under rapid snapshot/file mutations. Instead watch real
+   * non-`.snapshots` directories individually with `{ recursive: false }` and attach new subdirs dynamically.
+   */
+  private watchLinuxDirectoryTree(rootDir: string, dirPath: string, notifyExistingFiles = false): void {
+    if (this.disposed || this.linuxDirWatchers.has(dirPath)) return
+    const relDir = relative(rootDir, dirPath)
+    if (relDir.split('/').includes('.snapshots')) return
+
+    let watcher: FSWatcher
+    try {
+      watcher = watch(dirPath, { recursive: false }, (_eventType, rawName) => {
+        if (this.disposed || !rawName) return
+        const name = String(rawName)
+        if (!name || name === '.snapshots' || name.endsWith('.tmp')) return
+        const targetAbs = resolve(dirPath, name)
+        const relFromRoot = relative(rootDir, targetAbs)
+        if (relFromRoot.split('/').includes('.snapshots')) return
+
+        try {
+          const st = lstatSync(targetAbs)
+          if (st.isDirectory()) {
+            this.watchLinuxDirectoryTree(rootDir, targetAbs, true)
+            return
+          }
+        } catch {
+          // Entry vanished (deleted file or directory)
+          this.pruneLinuxWatchersPrefix(targetAbs)
+        }
+
+        if (extname(name).toLowerCase() === '.md' || name.endsWith('.forgotten.jsonl')) {
+          this.scheduleCheck(targetAbs, relFromRoot)
+        }
+      })
+    } catch (err) {
+      this.options.onError?.('memory:watcher-start', err)
+      return
+    }
+    watcher.on('error', err => {
+      this.options.onError?.('memory:watcher-stream', err)
+      this.pruneLinuxWatchersPrefix(dirPath)
+    })
+    this.linuxDirWatchers.set(dirPath, watcher)
+
+    let entries: import('node:fs').Dirent[]
+    try {
+      entries = readdirSync(dirPath, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.name === '.snapshots' || entry.name.endsWith('.tmp')) continue
+      const childAbs = resolve(dirPath, entry.name)
+      if (entry.isDirectory()) {
+        this.watchLinuxDirectoryTree(rootDir, childAbs, notifyExistingFiles)
+      } else if (
+        notifyExistingFiles &&
+        entry.isFile() &&
+        (extname(entry.name).toLowerCase() === '.md' || entry.name.endsWith('.forgotten.jsonl'))
+      ) {
+        this.scheduleCheck(childAbs, relative(rootDir, childAbs))
+      }
+    }
+  }
+
+  private pruneLinuxWatchersPrefix(dirPath: string): void {
+    const normalizedRoot = resolve(dirPath)
+    const prefix = normalizedRoot.endsWith('/') ? normalizedRoot : `${normalizedRoot}/`
+    for (const [watchedDir, watcher] of [...this.linuxDirWatchers.entries()]) {
+      if (watchedDir === normalizedRoot || watchedDir.startsWith(prefix)) {
+        this.linuxDirWatchers.delete(watchedDir)
+        try {
+          watcher.close()
+        } catch {
+          // Ignore close errors
+        }
+      }
+    }
+  }
+
   start(): void {
-    if (this.disposed || this.watchers.length > 0) return
+    if (this.disposed || this.watchers.length > 0 || this.linuxDirWatchers.size > 0) return
 
     let succeeded = 0
     for (const dir of this.options.watchDirs) {
@@ -417,6 +500,13 @@ export class MemoryFileWatcher {
       try {
         mkdirSync(absDir, { recursive: true })
         this.seedExistingBaselines(absDir)
+        if (process.platform === 'linux') {
+          this.watchLinuxDirectoryTree(absDir, absDir, false)
+          if (this.linuxDirWatchers.has(absDir)) {
+            succeeded += 1
+          }
+          continue
+        }
         const watcher = watch(absDir, { recursive: true }, (_eventType, relFilename) => {
           if (this.disposed || !relFilename) return
           const relStr = String(relFilename)
@@ -447,6 +537,9 @@ export class MemoryFileWatcher {
    * (prevents post-purge OS deletion events from triggering stale index reconciliation).
    */
   cancelPendingPrefix(dirPath: string): void {
+    if (this.linuxDirWatchers.size > 0) {
+      this.pruneLinuxWatchersPrefix(dirPath)
+    }
     const isWin = process.platform === 'win32'
     const normalizedRoot = isWin ? resolve(dirPath).toLowerCase() : resolve(dirPath)
     const sep = isWin ? '\\' : '/'
@@ -468,6 +561,14 @@ export class MemoryFileWatcher {
       clearTimeout(timer)
     }
     this.pendingTimers.clear()
+    for (const watcher of this.linuxDirWatchers.values()) {
+      try {
+        watcher.close()
+      } catch {
+        // Ignore close errors
+      }
+    }
+    this.linuxDirWatchers.clear()
     while (this.watchers.length > 0) {
       try {
         this.watchers.pop()?.close()

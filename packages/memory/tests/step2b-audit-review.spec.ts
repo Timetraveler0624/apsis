@@ -489,16 +489,20 @@ describe('Phase 2B Celia Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       // W-01: Resident idle agents are deletable; `isLive` is true only when `agent.status === 'running'`.
       expect(preview.isLive).toBe(false)
 
-      chmodSync(celiaFacts, 0o444)
+      // On Windows, `chmod 0o444` blocks atomic rename over the target file; on POSIX,
+      // atomic rename checks parent directory write permission (`0o555`), not target file mode.
+      const lockTarget = process.platform === 'win32' ? celiaFacts : dirname(celiaFacts)
+      chmodSync(lockTarget, process.platform === 'win32' ? 0o444 : 0o555)
       let firstErr: unknown = null
       try {
         await mem.deleteSessionCascade('probe-del-celia')
       } catch (e) {
         firstErr = e
+      } finally {
+        chmodSync(lockTarget, process.platform === 'win32' ? 0o666 : 0o755)
       }
       expect(firstErr).toBeTruthy()
 
-      chmodSync(celiaFacts, 0o666)
       const retryRes = await mem.deleteSessionCascade('probe-del-celia')
       expect(retryRes.agentId).toBe('celia')
       expect(retryRes.deletedItemIds).toContain('m_probeplant')

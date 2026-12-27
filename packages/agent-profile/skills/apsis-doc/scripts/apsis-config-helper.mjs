@@ -1124,6 +1124,23 @@ function safeUnlinkOwnedFile(filePath, expectedIdentity, expectedCanonicalDir, u
     if (lst.dev !== expectedIdentity.dev || lst.ino !== expectedIdentity.ino) {
       return false
     }
+    if (typeof expectedIdentity.content === 'string') {
+      const readFlags =
+        fsConstants.O_RDONLY | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+      const fd = openSync(filePath, readFlags)
+      try {
+        const fst = fstatSync(fd, { bigint: true })
+        if (!fst.isFile() || fst.dev !== expectedIdentity.dev || fst.ino !== expectedIdentity.ino) {
+          return false
+        }
+        const actual = readFileSync(fd, 'utf8')
+        if (actual !== expectedIdentity.content) {
+          return false
+        }
+      } finally {
+        closeSync(fd)
+      }
+    }
     unlinkSync(filePath)
     return true
   } catch {
@@ -1176,7 +1193,7 @@ export function createExclusiveFileWithIdentity(
     }
     closeFn(fd)
     closed = true
-    return identity
+    return { ...identity, content }
   } catch (error) {
     if (!closed) {
       try {

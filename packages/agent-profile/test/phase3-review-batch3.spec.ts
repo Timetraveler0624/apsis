@@ -241,22 +241,24 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     expect(bigRead.content).not.toContain('\uFFFD')
     expect(bigRead.status.warning).toContain('64 KiB')
 
-    // Explicit UNC toggle: reading unreachable UNC never blocks event loop synchronously
-    const uncStore = new AgentProfileStore({
-      dshHomeDir: join(root, 'dsh-unc'),
-      userHomeDir: home,
-      getAllowUncExternalPersona: () => true,
-    })
-    const t0 = Date.now()
-    uncStore.createProfile({
-      agentId: 'unc-test',
-      displayName: 'UNC',
-      personaSource: { kind: 'external', filePath: '\\\\127.0.0.2\\nonexistent\\persona.md' },
-    })
-    const uncRead = uncStore.readPersonaPrompt('unc-test')
-    const elapsedMs = Date.now() - t0
-    expect(elapsedMs).toBeLessThan(500)
-    expect(uncRead.status.state).toBe('missing_empty')
+    // Explicit UNC toggle (Windows SMB paths only): reading unreachable UNC never blocks event loop synchronously
+    if (process.platform === 'win32') {
+      const uncStore = new AgentProfileStore({
+        dshHomeDir: join(root, 'dsh-unc'),
+        userHomeDir: home,
+        getAllowUncExternalPersona: () => true,
+      })
+      const t0 = Date.now()
+      uncStore.createProfile({
+        agentId: 'unc-test',
+        displayName: 'UNC',
+        personaSource: { kind: 'external', filePath: '\\\\127.0.0.2\\nonexistent\\persona.md' },
+      })
+      const uncRead = uncStore.readPersonaPrompt('unc-test')
+      const elapsedMs = Date.now() - t0
+      expect(elapsedMs).toBeLessThan(500)
+      expect(uncRead.status.state).toBe('missing_empty')
+    }
   })
 
   it('A-P1-03 / A-P2-01: rejects cold/phantom binds, persists binding on default turn/start, and preserves frozen persona across fork & agent recreation', async () => {

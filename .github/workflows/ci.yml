@@ -154,7 +154,7 @@ jobs:
           OUTPUT="$(xvfb-run -a --server-args="-screen 0 1440x900x24" \
             env HOME="$SCRATCH/home" TMPDIR="$SCRATCH/tmp" APSIS_USER_DATA_DIR="$SCRATCH/chromium" \
             "$APPIMAGE" --appimage-extract-and-run --mode=clean --smoke --no-sandbox)"
-          printf '%s\n' "$OUTPUT" | grep -q '__APSIS_DESKTOP_SMOKE__'
+          grep -q '__APSIS_DESKTOP_SMOKE__' <<< "$OUTPUT"
 
       - name: Package unsigned macOS arm64 + x64 DMG/ZIP
         if: matrix.runner == 'macos-latest'

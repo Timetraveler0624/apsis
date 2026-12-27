@@ -317,11 +317,20 @@ async function exercise(portable) {
   // Type into the actual editor without submitting anything, then trigger the update
   // from the rail without leaving the composer or waiting for a persistence timer.
   await page.locator('[data-apsis-rail-id="home"]').click({ noWaitAfter: true })
-  const minimize = page.getByRole('button', { name: /收起至左侧栏|Minimize to left rail/ })
-  if (await minimize.isVisible()) await minimize.click()
   const editor = '[data-composer-card] [data-composer-input][contenteditable="true"]'
+  const minimize = page.getByRole('button', { name: /收起至左侧栏|Minimize to left rail/ })
+  const quickStart = page.locator('[data-apsis-quick-start-chat="true"]')
+  await page.locator(editor).or(minimize).or(quickStart).first().waitFor()
+  if (await minimize.isVisible()) {
+    await minimize.click({ noWaitAfter: true })
+    await minimize.waitFor({ state: 'hidden' })
+  }
+  await page.locator(editor).or(quickStart).first().waitFor()
+  if (await quickStart.isVisible()) {
+    await quickStart.click({ noWaitAfter: true })
+  }
   const draft = 'Unsent update smoke draft'
-  await page.locator(editor).first().click()
+  await page.locator(editor).first().click({ noWaitAfter: true })
   await page.keyboard.insertText(draft)
   await page.locator(editor).filter({ hasText: draft }).first().waitFor()
   const recovered = desktop.waitForEvent('window', { timeout: 60_000 })

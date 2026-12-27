@@ -293,7 +293,13 @@ export const ApsisTurnProcessView = memo(function ApsisTurnProcessView({
   lang,
   className,
 }: ApsisTurnProcessViewProps): ReactNode {
-  const effectiveLang = lang ?? detectDocumentLocale()
+  const effectiveLang: 'zh' | 'en' =
+    lang ??
+    (providedT
+      ? /[\u4e00-\u9fff]/.test(providedT('chat.process.step.thinkingDone'))
+        ? 'zh'
+        : 'en'
+      : detectDocumentLocale())
   const fallbackT = useMemo(() => createShellTranslator(effectiveLang), [effectiveLang])
   const t = providedT ?? fallbackT
 

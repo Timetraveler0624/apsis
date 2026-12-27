@@ -837,7 +837,7 @@ function panelHarness(
         return () => { listeners.delete(off) }
       },
     },
-  }, { storage: null, ...options })
+  }, { storage: null, resolveT: () => tZh, ...options })
 
   function Outlets({ runtime, ids }: { runtime: PanelRuntime; ids: string[] }) {
     useSyncExternalStore(revision.subscribe, revision.getSnapshot)

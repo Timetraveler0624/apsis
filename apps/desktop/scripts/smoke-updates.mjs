@@ -132,6 +132,9 @@ async function exercise(portable) {
   })
   const page = await desktop.firstWindow({ timeout: 60_000 })
   page.setDefaultTimeout(45_000)
+  // On GPU-less CI VMs, continuous 60fps software WebGL2 rain/aurora rendering saturates all vCPUs
+  // and can starve Chromium's Network Service beyond the 15s update-source timeout.
+  if (process.env.CI) await page.emulateMedia({ reducedMotion: 'reduce' })
   const capture = async (label, target = page) => {
     if (!process.argv.includes('--screenshots')) return
     const dir = resolve(import.meta.dirname, '../.packaging/update-screens')
@@ -141,8 +144,23 @@ async function exercise(portable) {
   // Test double for the final OS handoff only. The packaged app has no test installation IPC.
   await desktop.evaluate(({ app, BrowserWindow, shell }) => {
     shell.openExternal = async url => { app.testDownload = url }
+    app.testCheckLog = []
     const load = process.getBuiltinModule('node:module').createRequire(app.getAppPath() + '/package.json')
     const { NsisUpdater } = load('electron-updater')
+    const check = NsisUpdater.prototype.checkForUpdates
+    NsisUpdater.prototype.checkForUpdates = function (...args) {
+      const started = Date.now()
+      return Promise.resolve(check.apply(this, args)).then(
+        res => {
+          app.testCheckLog.push({ ok: true, ms: Date.now() - started, version: res?.updateInfo?.version ?? null })
+          return res
+        },
+        err => {
+          app.testCheckLog.push({ ok: false, ms: Date.now() - started, error: err instanceof Error ? err.message : String(err) })
+          throw err
+        },
+      )
+    }
     const install = NsisUpdater.prototype.quitAndInstall
     NsisUpdater.prototype.quitAndInstall = function (silent, force) {
       app.testInstall = { silent, force, windows: BrowserWindow.getAllWindows().length }
@@ -195,31 +213,31 @@ async function exercise(portable) {
   await capture('settings')
   const toggle = page.getByTestId('settings-auto-check-updates')
   for (const expected of [true, false]) {
-    await toggle.click()
+    await toggle.click({ noWaitAfter: true })
     await page.waitForFunction(value => document.querySelector('[data-testid="settings-auto-check-updates"]')
       ?.getAttribute('aria-checked') === String(value), expected)
     assert.deepEqual(JSON.parse(readFileSync(prefs)), { globalHotkey: null, autoCheckUpdates: expected })
   }
   // Verify 3-way update source selector persistence, explicit source locking, and auto failover.
   const sourceControl = page.getByTestId('settings-update-source')
-  await sourceControl.locator('[data-segment-value="mirror"]').click()
+  await sourceControl.locator('[data-segment-value="mirror"]').click({ noWaitAfter: true })
   await page.waitForFunction(() => document.querySelector('[data-testid="settings-update-source"] [data-segment-value="mirror"]')
     ?.getAttribute('aria-checked') === 'true')
   assert.deepEqual(JSON.parse(readFileSync(prefs)), { globalHotkey: null, autoCheckUpdates: false, updateSource: 'mirror' })
-  await page.getByTestId('settings-update-action').click()
+  await page.getByTestId('settings-update-action').click({ noWaitAfter: true })
   await page.waitForFunction(() => window.updateHistory.includes('check-error'))
   assert(mirrorRequests.includes('/latest.yml'), 'Locked mirror did not hit mirror server')
   assert.equal(requests.length, 0, 'Locked mirror must not fail over to GitHub feed')
 
   // Switch back to auto: clears check-error to idle and fails over from 502 mirror to healthy fallback.
-  await sourceControl.locator('[data-segment-value="auto"]').click()
+  await sourceControl.locator('[data-segment-value="auto"]').click({ noWaitAfter: true })
   await page.waitForFunction(() => document.querySelector('[data-testid="settings-update-source"] [data-segment-value="auto"]')
     ?.getAttribute('aria-checked') === 'true')
   assert.equal((await state()).status, 'idle')
   assert.deepEqual(JSON.parse(readFileSync(prefs)), { globalHotkey: null, autoCheckUpdates: false, updateSource: 'auto' })
   await page.evaluate(() => { window.updateHistory = [] })
   mirrorRequests.length = 0
-  await page.getByTestId('settings-update-action').click()
+  await page.getByTestId('settings-update-action').click({ noWaitAfter: true })
   await page.waitForFunction(() => window.updateHistory.includes('check-error'))
   assert(mirrorRequests.includes('/latest.yml'), 'Auto mode on zh-CN did not try mirror first')
   assert(requests.includes('/' + filename), 'Auto mode did not fail over to secondary feed')
@@ -233,7 +251,7 @@ async function exercise(portable) {
   differential = true
   writeFileSync(join(updaterCache, 'installer.exe'), Buffer.concat([shared, previous]))
   ranges.length = 0
-  await page.getByTestId('settings-update-action').click()
+  await page.getByTestId('settings-update-action').click({ noWaitAfter: true })
   const pill = page.locator('[data-apsis-update-pill="ready"]')
   await pill.waitFor()
   const pillBox = await pill.boundingBox()
@@ -339,6 +357,7 @@ async function exercise(portable) {
   await icon.click()
   await card.getByRole('button', { name: /Restart to update|重启更新/ }).click({ noWaitAfter: true })
   const reopened = await recovered
+  if (process.env.CI) await reopened.emulateMedia({ reducedMotion: 'reduce' })
   await reopened.locator('[data-apsis-rail-id="update"]').waitFor({ timeout: 45_000 })
   await reopened.locator('[data-apsis-update-card="install-error"]').waitFor({ timeout: 20_000 })
   await capture('recovered', reopened)
@@ -366,7 +385,13 @@ try {
   desktop = undefined
   await exercise(true)
 } catch (error) {
-  console.error('Requested paths:', { mirrorRequests, requests })
+  let checkLog
+  try {
+    if (desktop) checkLog = await desktop.evaluate(({ app }) => app.testCheckLog)
+  } catch {
+    // Ignore diagnostics failure if Electron already exited
+  }
+  console.error('Requested paths:', { mirrorRequests, requests, checkLog })
   throw error
 } finally {
   try {

@@ -6,10 +6,10 @@
 
 English | [简体中文](./README.zh-CN.md) · [Website](https://apsis.dangolab.com/?lang=en) · [Docs](https://apsis.dangolab.com/en/docs/) · [Download](https://github.com/Timetraveler0624/apsis/releases/latest) · [llms.txt](https://apsis.dangolab.com/llms.txt)
 
-[![Release](https://img.shields.io/github/v/release/Timetraveler0624/apsis?style=flat&color=d8be92)](https://github.com/Timetraveler0624/apsis/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/Timetraveler0624/apsis/ci.yml?branch=main&style=flat&label=CI)](https://github.com/Timetraveler0624/apsis/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-9ccce0?style=flat)](./LICENSE)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-55697e?style=flat)](https://apsis.dangolab.com/?lang=en#download)
+[![Release](./.github/badges/release.svg)](https://github.com/Timetraveler0624/apsis/releases/latest)
+[![CI](https://github.com/Timetraveler0624/apsis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Timetraveler0624/apsis/actions/workflows/ci.yml)
+[![License: MIT](./.github/badges/license.svg)](./LICENSE)
+[![Platforms](./.github/badges/platforms.svg)](https://apsis.dangolab.com/?lang=en#download)
 
 </div>
 

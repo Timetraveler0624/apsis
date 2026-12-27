@@ -25,9 +25,61 @@ jobs:
     name: Build, Typecheck, Token Lint & Unit Tests (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    outputs:
+      run_package_matrix: ${{ steps.scope.outputs.run_package_matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine whether desktop packaging smoke is required
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RUN_MATRIX: ${{ inputs.run_package_matrix }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_RUN_MATRIX" = "false" ]; then
+              echo "run_package_matrix=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "run_package_matrix=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          if [ "$EVENT_NAME" != "push" ]; then
+            echo "run_package_matrix=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            echo "No comparable base commit; defaulting run_package_matrix=true."
+            echo "run_package_matrix=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA")"
+          if [ -z "$CHANGED" ]; then
+            echo "No changed files detected; skipping desktop packaging smoke."
+            echo "run_package_matrix=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NEED_PACKAGE="false"
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              README.md|README.zh-CN.md|CHANGELOG.md|CONTRIBUTING.md|SECURITY.md) ;;
+              site/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|.github/badges/*|.github/workflows/ci.yml) ;;
+              *)
+                echo "Product/packaging file changed ($file) -> enabling desktop packaging smoke."
+                NEED_PACKAGE="true"
+                break
+                ;;
+            esac
+          done <<< "$CHANGED"
+          echo "run_package_matrix=${NEED_PACKAGE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved run_package_matrix=${NEED_PACKAGE}"
 
       - name: Enable pnpm
         uses: pnpm/action-setup@v4
@@ -80,9 +132,7 @@ jobs:
   package-matrix:
     name: Package & Smoke (${{ matrix.os }})
     needs: verify
-    if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.run_package_matrix != false)
+    if: needs.verify.outputs.run_package_matrix == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:

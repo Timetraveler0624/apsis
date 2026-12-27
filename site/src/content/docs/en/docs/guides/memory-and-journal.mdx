@@ -32,10 +32,10 @@ Deleting the entire `cache/` directory never loses a single memory entry. Restar
 
 ### Local semantic search and non-blocking fallback
 
-Recall combines local ONNX multilingual embeddings with SQLite FTS5 keyword matching. The default local model is `Xenova/paraphrase-multilingual-MiniLM-L12-v2`, downloaded from `https://huggingface.co` on first use.
+Recall combines local ONNX multilingual embeddings with SQLite FTS5 keyword matching. The default local model is `Xenova/paraphrase-multilingual-MiniLM-L12-v2`, downloaded automatically on first use into `$DSH_HOME/cache/models/`.
 
-- **Mirror setup for restricted networks**: Apsis never switches to third-party mirrors behind the scenes. If direct access to HuggingFace is slow or blocked, enter a mirror address (such as `https://hf-mirror.com`) in `Settings → Memory → HuggingFace endpoint / mirror`. You can also switch to an OpenAI-compatible endpoint (including local Ollama), Gemini embeddings, or pure keyword search.
-- **Never blocks chat**: While the model is downloading, warming up, or waiting in retry backoff, foreground recall falls back to SQLite FTS5 keyword search in under 5 ms so sending messages never stalls.
+- **Out-of-the-box mirror failover**: The default `https://huggingface.co` endpoint automatically pairs with **`https://hf-mirror.com`** for proxy-free resilience—Chinese system locales try `hf-mirror.com` first while other locales try HuggingFace first, failing over automatically on network timeouts or errors. If you configure a custom URL under `Settings → Memory → HuggingFace endpoint / mirror` (or set the `HF_ENDPOINT` environment variable), Apsis honors your explicit endpoint strictly. You can also switch to an OpenAI-compatible endpoint (including local Ollama), Gemini embeddings, or pure keyword search.
+- **Never blocks chat**: While the model is downloading, warming up, or temporarily unreachable, foreground recall falls back to SQLite FTS5 keyword search in under 5 ms with a clear status notice so sending messages never stalls.
 
 <details>
 <summary>Under the hood: worker isolation, hybrid scoring, and download backoff</summary>

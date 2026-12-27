@@ -1,0 +1,300 @@
+.planetarium {
+  position: relative;
+  margin: 0 -8%;
+  min-width: 0;
+}
+#system {
+  position: relative;
+  aspect-ratio: 1.33;
+  width: 100%;
+  max-height: 72vh;
+  user-select: none;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: pan-y pinch-zoom;
+  isolation: isolate;
+}
+#system.turning {
+  cursor: grabbing;
+}
+#map {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  -webkit-mask-image:
+    linear-gradient(to right, transparent, #000 7%, #000 93%, transparent),
+    linear-gradient(transparent, #000 9%, #000 91%, transparent);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(to right, transparent, #000 7%, #000 93%, transparent),
+    linear-gradient(transparent, #000 9%, #000 91%, transparent);
+  mask-composite: intersect;
+}
+#orbit-readout {
+  position: absolute;
+  left: 6%;
+  bottom: 4.5%;
+  z-index: 2;
+  pointer-events: none;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: clamp(11px, 0.72vw, 13px);
+  letter-spacing: 0.04em;
+  color: #a4bad2;
+  text-shadow: 0 1px 8px #0a1424;
+  white-space: nowrap;
+  opacity: 0.86;
+  transition: opacity 0.25s var(--speed);
+}
+#satellites {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+.sat-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.44em;
+  padding: 0.24em 0.62em;
+  border-radius: 999px;
+  font-size: clamp(11.5px, 0.78vw, 13.5px);
+  line-height: 1.35;
+  letter-spacing: 0.025em;
+  color: #dbe5f2;
+  background: rgba(18, 30, 46, 0.78);
+  border: 1px solid rgba(226, 212, 184, 0.24);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  box-shadow: 0 6px 18px rgba(6, 12, 22, 0.32);
+  white-space: nowrap;
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: opacity 0.22s var(--speed);
+}
+.sat-tag i {
+  display: block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--sat-color, #ead5af);
+  box-shadow: 0 0 8px var(--sat-color, #ead5af);
+  flex-shrink: 0;
+}
+.sat-tag.primary {
+  color: #f6e7c9;
+  border-color: rgba(242, 217, 174, 0.42);
+}
+.sessions {
+  display: flex;
+  align-items: flex-start;
+  gap: 0;
+  flex-direction: column;
+  margin-top: 1.48em;
+}
+.sessions button {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.92em;
+  font-size: clamp(14px, 1.04vw, 21px);
+  letter-spacing: 0.034em;
+  color: #c6d3e2;
+  transition:
+    color 0.24s,
+    padding 0.42s var(--speed);
+}
+.sessions i {
+  display: block;
+  width: 0.59em;
+  height: 0.59em;
+  border-radius: 50%;
+  background: radial-gradient(circle at 33% 17%, #f4f8fd, #9bc6e6 45%, #2e4158 95%);
+  box-shadow: 0 0 12px #88b8dc72;
+}
+.sessions button:nth-child(2) i {
+  background: radial-gradient(circle at 33% 17%, #fff5cf, #e3b280 45%, #604e49);
+  box-shadow: 0 0 12px #e8b8786e;
+}
+.sessions button:nth-child(3) i {
+  background: radial-gradient(circle at 33% 17%, #d4e0ff, #90a4c8 45%, #2d3947);
+}
+.sessions button:is(:hover, .lit, [aria-pressed='true']) {
+  color: #f5deb5;
+}
+.sessions button[aria-pressed='true'] {
+  padding-left: 9px;
+}
+.body-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  text-shadow:
+    0 1px 6px #0c192f,
+    0 0 12px #0c192f;
+  letter-spacing: 0.07em;
+  font-size: clamp(13px, 0.95vw, 18px);
+  color: #cfdef2;
+  will-change: transform;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+button.body-label {
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  touch-action: pan-y pinch-zoom;
+}
+.body-label span {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  padding: 0.25em 0.48em;
+  transform: translate(calc(-50% + var(--labelX, 0px)), calc(-50% + var(--labelY, 0px)));
+  border-radius: 9px;
+  transition:
+    background 0.32s,
+    color 0.32s;
+  pointer-events: auto;
+}
+#star-name {
+  transition: opacity 0.2s;
+  color: #f7ddb7;
+  font-weight: 460;
+  pointer-events: none;
+}
+.body-label:is(:hover, .lit, [aria-pressed='true']) span {
+  color: #f9e8ca;
+  background: #1c293abb;
+}
+.atlas-controls {
+  justify-content: center;
+  white-space: nowrap;
+  gap: 2em;
+  font-size: clamp(14px, 1.01vw, 19px);
+  min-height: 44px;
+}
+#overview {
+  color: #c5d6e8;
+  font-size: 1em;
+}
+#overview .ico {
+  transform: rotate(180deg);
+}
+#map-hint {
+  color: #aabacf;
+}
+#map-result .ico {
+  transform: rotate(-90deg);
+}
+#map-result[href='#desk'] .ico {
+  transform: rotate(90deg);
+}
+#moon-link {
+  position: absolute;
+  gap: 0.57em;
+  align-items: center;
+  display: flex;
+  pointer-events: auto;
+  bottom: 11%;
+  left: 50%;
+  transform: translateX(-50%);
+  line-height: 1.5;
+  padding: 0.48em 0.86em 0.48em 0.58em;
+  border-radius: 0.94em;
+  font-size: 0.88em;
+  color: var(--pearl);
+  border: 1px solid #f7e5c02e;
+  background: #152336c9;
+  backdrop-filter: blur(10px);
+  max-width: 85%;
+  min-height: 44px;
+  white-space: nowrap;
+  z-index: 3;
+}
+#moon-link .ico {
+  width: 1em;
+  height: 1em;
+}
+#moon-link img {
+  width: 3.18em;
+  height: auto;
+  aspect-ratio: 1.6;
+  display: block;
+  border-radius: 0.47em;
+}
+#moon-link > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 840px), (orientation: portrait) {
+  .planetarium {
+    margin: 0 -4%;
+  }
+  #atlas {
+    gap: 4px;
+  }
+  #system {
+    aspect-ratio: 1.08;
+    max-height: none;
+  }
+  #orbit-readout {
+    left: 4%;
+    top: 3%;
+    bottom: auto;
+    font-size: 10.5px;
+    opacity: 0.78;
+  }
+  .sat-tag {
+    font-size: 11px;
+    padding: 0.18em 0.5em;
+  }
+  .sessions {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 1.2em;
+    gap: 3px;
+  }
+  .sessions button {
+    gap: 0.49em;
+    font-size: 14px;
+    letter-spacing: 0;
+  }
+  .sessions button[aria-pressed='true'] {
+    padding-left: 0;
+  }
+  .body-label {
+    font-size: 12px;
+  }
+  .atlas-controls {
+    font-size: 13px;
+    gap: 1.04em;
+  }
+  #moon-link {
+    bottom: 4%;
+    font-size: 13px;
+    max-width: 86%;
+  }
+}
+@media (max-width: 400px) {
+  .sessions button {
+    font-size: 13px;
+    gap: 0.41em;
+  }
+  html[lang='en'] .sessions button {
+    font-size: 12px;
+    line-height: 1.42;
+    text-align: left;
+  }
+  .atlas-controls {
+    font-size: 12px;
+    letter-spacing: 0;
+    gap: 0.72em;
+  }
+}

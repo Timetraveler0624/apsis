@@ -27,17 +27,17 @@ Reproducible diagnostics and fixes organized by **Symptom**, **Root cause**, and
 
 - **Symptom**: Semantic memory recall stays inactive, embedding model status remains stuck downloading or failed, or `vectorReady` is `false` in diagnostic traces.
 - **Root cause**:
-  - Local embeddings default to `Xenova/paraphrase-multilingual-MiniLM-L12-v2` (cached in `$DSH_HOME/cache/models/`) downloaded from `https://huggingface.co`. **The current release does not auto-switch mirrors.**
-  - On restricted networks or captive-portal/HTML hijack responses, the downloader rejects invalid payloads and retries with exponential backoff (`0s → 15s → 60s → 180s`).
+  - Local embeddings default to `Xenova/paraphrase-multilingual-MiniLM-L12-v2` (cached in `$DSH_HOME/cache/models/`). The default `https://huggingface.co` endpoint automatically pairs with **`https://hf-mirror.com`** by system locale (Chinese locales try `hf-mirror.com` first; other locales try HuggingFace first, failing over automatically on error or timeout). Downloads only fall into backoff if both endpoints are blocked on the current network or if an unreachable custom mirror was configured.
+  - On restricted networks or captive-portal/HTML hijack responses, the downloader rejects invalid payloads, retries with exponential backoff (`0s → 15s → 60s → 180s`), and logs a clear status warning rather than raw stack traces.
   - **Foreground chat is never blocked**: while the model is unavailable or backing off, recall falls back in `<5ms` to local **SQLite FTS5 keyword search**.
 - **Resolution**:
   <Steps>
-  1. Open **Settings → Memory → HuggingFace endpoint / mirror** and enter an accessible mirror URL, for example:
+  1. To use an internal or custom mirror, open **Settings → Memory → HuggingFace endpoint / mirror** (or set `HF_ENDPOINT`) and enter an accessible mirror URL, for example:
      ```text
      https://hf-mirror.com
      ```
   2. Save and let the background download complete (uses `.part` resumable downloads and a cross-worker `.download.lock`).
-  3. To bypass local ONNX downloads entirely, switch the embedding backend on the same page to `openai_compatible` (such as a local Ollama `/v1` endpoint), `gemini`, or `disabled` (FTS5 keyword-only mode).
+  3. To bypass local ONNX downloads or stay fully offline, switch the embedding backend on the same page to `openai_compatible` (such as a local Ollama `/v1` endpoint), `gemini`, or `disabled` (FTS5 keyword-only mode).
   4. Send a test turn, then open `$DSH_HOME/logs/memory-trace.jsonl` and verify that the latest `kind: "recall"` entry reports `details.diagnostics.vectorReady` as `true`.
   </Steps>
 
@@ -47,11 +47,11 @@ Reproducible diagnostics and fixes organized by **Symptom**, **Root cause**, and
 - **Root cause**:
   - **Mode requirement**: Auto-update activates only in packaged builds running with `--mode prod` and without `--smoke`. Source builds and `dev`, `clean`, or `custom` modes stay `disabled`.
   - **Package format limits**: Windows portable builds (detected via `PORTABLE_EXECUTABLE_DIR`), unsigned macOS builds, and Linux `.AppImage` files whose parent directory or binary is not writable fall back to `manual-download`.
-  - **Network and integrity verification**: The default update source is GitHub Releases (`https://github.com/Timetraveler0624/apsis/releases/latest`, first check 30 seconds after launch, then every 4 hours). Both download completion and pre-restart installation enforce **dual SHA-512 verification**; interrupted downloads or altered cache files abort installation.
+  - **Dual-source networking and integrity checks**: Production builds ship with both the **China mirror (`https://dl.dangolab.com/apsis/`)** and **GitHub Releases (`https://github.com/Timetraveler0624/apsis/releases/latest`)** (first check 30 seconds after launch, then every 4 hours). Pinning a single source disables automatic cross-source failover. Both download completion and pre-restart installation enforce **dual SHA-512 verification**; interrupted downloads or altered cache files abort installation.
 - **Resolution**:
-  1. Confirm you are running a packaged `prod` build and enable **Check for updates automatically** (or click **Check now**) under **Settings → System → Updates**.
+  1. Confirm you are running a packaged `prod` build and check **Update source** under **Settings → System → Updates**—keep **Auto** enabled for automatic failover, or switch explicitly between **Mirror** and **GitHub** and click **Check now**.
   2. On Linux, move the `.AppImage` into a user-writable directory (such as `~/Applications/`) with execute permissions enabled.
-  3. If direct GitHub access is unreliable, click **Open releases** to download and over-install manually (all local data is preserved).
+  3. If both automated feeds are blocked by a corporate firewall, download the latest installer directly from the [official website](https://apsis.dangolab.com) or **Open releases** and install over the existing app (all local data is preserved).
   4. For self-hosted update mirrors, configure a credential-free `https://` generic feed directory via the build-time env var `APSIS_UPDATE_FEED_URL`. On SHA-512 verification failure, click **Check now** to download a fresh package.
 
 ## 4. Port conflict or `~/.dsh` hard-guard exit

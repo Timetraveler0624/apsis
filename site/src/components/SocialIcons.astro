@@ -1,0 +1,74 @@
+---
+import { Icon } from '@astrojs/starlight/components';
+
+const isEn = Astro.locals.starlightRoute?.locale === 'en' || Astro.url.pathname.startsWith('/en/');
+const homeHref = isEn ? '/?lang=en' : '/?lang=zh';
+const downloadHref = isEn ? '/?lang=en#download' : '/?lang=zh#download';
+const homeLabel = isEn ? 'Home' : '官网';
+const downloadLabel = isEn ? 'Download' : '下载';
+---
+
+<div class="apsis-header-links sl-flex">
+  <a class="apsis-nav-pill" href={homeHref}>{homeLabel}</a>
+  <a class="apsis-nav-pill apsis-nav-download" href={downloadHref}>{downloadLabel}</a>
+  <a
+    class="apsis-social-icon sl-flex"
+    href="https://github.com/Timetraveler0624/apsis"
+    rel="noopener noreferrer"
+    target="_blank"
+    aria-label="GitHub"
+  >
+    <span class="sr-only">GitHub</span>
+    <Icon name="github" />
+  </a>
+</div>
+
+<style>
+  .apsis-header-links {
+    align-items: center;
+    gap: 0.85rem;
+  }
+
+  .apsis-nav-pill {
+    font-size: 0.875rem;
+    font-weight: 450;
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+    white-space: nowrap;
+    position: relative;
+    padding: 0.25rem 0.15rem;
+    transition: color 160ms ease;
+  }
+
+  .apsis-nav-pill:hover,
+  .apsis-nav-pill:focus-visible {
+    color: var(--sl-color-white);
+  }
+
+  .apsis-nav-download {
+    color: var(--sl-color-text-accent);
+  }
+
+  .apsis-nav-download:hover,
+  .apsis-nav-download:focus-visible {
+    color: var(--sl-color-white);
+  }
+
+  .apsis-social-icon {
+    color: var(--sl-color-gray-2);
+    padding: 0.35rem;
+    margin: -0.35rem;
+    transition: color 160ms ease;
+  }
+
+  .apsis-social-icon:hover,
+  .apsis-social-icon:focus-visible {
+    color: var(--sl-color-white);
+  }
+
+  @media (max-width: 68rem) {
+    .apsis-nav-pill {
+      display: none;
+    }
+  }
+</style>

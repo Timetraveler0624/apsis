@@ -1,7 +1,9 @@
 # Self-contained workspace boundary so pnpm never traverses into the parent Apsis monorepo.
 packages:
   - '.'
+  - 'landing'
 
 allowBuilds:
   esbuild: true
   sharp: true
+  workerd: true

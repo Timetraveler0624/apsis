@@ -72,20 +72,21 @@ Switching calls `POST /api/apsis/ui-mode` to atomically toggle the `disabled` fl
 
 ## App updates
 
-Manage updates under `Settings → System → Updates`, where you can toggle **Check for updates automatically**, view your **Current version**, and click **Check now**, **Download update**, **Restart to update**, **Later**, or **Open releases**.
+Manage updates under `Settings → System → Updates`, where you can inspect your **Current version**, toggle **Check for updates automatically**, choose an **Update source** (`Auto / Mirror / GitHub`), and click **Check now**, **Restart to update**, **Later**, **Retry**, or **Open releases**.
 
 ### Check cadence and double SHA-512 verification
 
 - **When self-updates are enabled**: In-app updates activate only in packaged `prod` builds. Isolated `dev`, `clean`, and `custom` modes automatically disable in-place updates so development environments stay untouched.
 - **Polling cadence**: With automatic checks enabled, Apsis runs its first check **30 seconds after launch** and polls every **4 hours** afterward.
-- **Manual confirmation and double SHA-512 checks**: Finding a new release never triggers a silent download or forced restart—every step requires your confirmation. Downloaded packages undergo **two SHA-512 hash verifications**, once upon download completion and again right before **Restart to update**, protecting against local cache corruption or tampering even if you click **Later** and install days later.
+- **Background differential download and dual SHA-512 verification**: On platforms that support in-place updates, Apsis silently downloads differential blocks and runs a first **SHA-512 integrity check** in the background, then surfaces a quiet **Update ready · Restart** pill near the bottom of the left rail. It **never restarts automatically mid-task**. When you click **Restart to update**, Apsis saves unsent drafts and runs a second SHA-512 verification right before installing, protecting against local cache corruption or tampering even if you click **Later** and install days later.
 
-### Update feed and platform fallbacks
+### Dual update sources and platform fallbacks
 
-- **Default update source**: The current release checks **GitHub Releases** (`https://github.com/Timetraveler0624/apsis/releases/latest`) for update manifests and installers.
-- **Build-time custom mirror**: For internal team distribution or self-hosted release servers, set the build-time environment variable `APSIS_UPDATE_FEED_URL` (accepting only an `https://` directory URL without credentials, query parameters, or fragments) so packaged builds pull directly from your custom feed.
-- **Automatic fallback to manual download**: In the following cases, Apsis skips in-place self-updates and prompts you to click **Open releases** to download and install over the existing app (over-the-top installs always preserve all local memories, sessions, and settings):
-  - GitHub Releases is currently unreachable on your network.
+- **Built-in dual trusted sources**: A single unified production binary checks both the **China mirror (`https://dl.dangolab.com/apsis/`)** and **GitHub Releases (`https://github.com/Timetraveler0624/apsis/releases/latest`)**:
+  - **Auto** (default): Chinese locales prefer the mirror while other locales prefer GitHub Releases; if the primary source times out, fails, or fails verification, Apsis automatically fails over to the backup source.
+  - **Mirror / GitHub**: Pinning either source honors your choice exclusively with no cross-source failover.
+- **Build-time custom mirror**: For internal team distribution or self-hosted release servers, set the build-time environment variable `APSIS_UPDATE_FEED_URL` (accepting only an `https://` directory URL without credentials, query parameters, or fragments) so packaged builds override the built-in sources and pull from your custom feed.
+- **Automatic fallback to manual download**: In the following cases, Apsis skips in-place self-updates and prompts you to click **Download update** or **Open releases** to open the trusted HTTPS download URL matching the active source (over-the-top installs always preserve all local memories, sessions, and settings):
   - Windows portable builds (detected via portable executable directory).
   - macOS builds not signed with an official Apple Developer ID certificate.
   - Linux AppImages located in a read-only directory or non-regular file path.

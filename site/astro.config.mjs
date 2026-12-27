@@ -12,6 +12,7 @@ export default defineConfig({
         'zh-CN': 'Apsis · 星回',
         en: 'Apsis',
       },
+      disable404Route: true,
       description:
         'Apsis（星回）开源模块化 AI Agent Harness 与伙伴桌面空间官方文档 / Official documentation for Apsis, an open-source modular AI Agent Harness and partner workspace.',
       favicon: '/favicon.svg',
@@ -49,8 +50,14 @@ export default defineConfig({
           },
         },
       ],
-      customCss: ['./src/styles/apsis-theme.css'],
+      customCss: [
+        '@fontsource-variable/manrope',
+        '@fontsource-variable/inter',
+        './src/styles/apsis-theme.css',
+      ],
       components: {
+        SiteTitle: './src/components/SiteTitle.astro',
+        SocialIcons: './src/components/SocialIcons.astro',
         ThemeProvider: './src/components/ThemeProvider.astro',
         ThemeSelect: './src/components/ThemeSelect.astro',
       },

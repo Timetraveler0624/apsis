@@ -4,6 +4,8 @@
 
 **Apsis（星回）** 是基于开源 DeepSeek Harness (`DSH`) 与 Cordis 微内核构建的模块化通用 AI Agent Harness。
 
+[Website 官网](https://apsis.dangolab.com) · [Documentation 中文文档](https://apsis.dangolab.com/docs/) · [English Docs](https://apsis.dangolab.com/en/docs/) · [Releases 下载](https://github.com/Timetraveler0624/apsis/releases/latest) · [llms.txt](https://apsis.dangolab.com/llms.txt)
+
 ## Highlights / 核心特性
 
 - **Plugin-First Microkernel**: Non-invasive monorepo architecture (`@apsis-ai/*`) strictly decoupled via Cordis services and standard `DSH` bundles.

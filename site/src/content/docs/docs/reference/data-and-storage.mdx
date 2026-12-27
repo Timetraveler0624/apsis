@@ -73,7 +73,8 @@ Apsis 与上游独立 DSH 的 `~/.dsh` 目录彻底隔离。启动校验（`asse
 | `APSIS_LOCALE` | 运行期 | 宿主侧斜杠命令提示与报错语言的环境变量回退 |
 | `APSIS_FEEDBACK_ENDPOINT` | 运行期 | 覆盖 `/feedback` 上报目标地址（默认 `https://feedback.dangolab.com/v1/apsis`） |
 | `APSIS_MODELS_CACHE_DIR` | 运行期 | 覆盖本地 ONNX 向量模型缓存目录（默认 `$DSH_HOME/cache/models`） |
-| `APSIS_UPDATE_FEED_URL` | 构建期 | 自定义自动更新通用源（仅接受无凭据、无查询参数、无锚点的 `https://` 目录 URL） |
+| `HF_ENDPOINT` | 运行期 | 为默认本地 ONNX 向量模型下载追加优先 HuggingFace 镜像源（未设置且保持默认源时自动在 `huggingface.co` 与 `hf-mirror.com` 间按语言择优互备） |
+| `APSIS_UPDATE_FEED_URL` | 构建期 | 自定义自动更新通用源（覆盖内置双源，仅接受无凭据、无查询参数、无锚点的 `https://` 目录 URL） |
 | `APSIS_DESKTOP_UNSIGNED` | 构建期 | macOS 未签名打包开关（置 `1` 时 `identity: null`） |
 | `APSIS_UPDATE_TEST` | 测试期 | 与 `APSIS_UPDATE_TEST_FEED_URL` 同时设置时启用自动更新回环烟测 |
 | `APSIS_UPDATE_TEST_FEED_URL` | 测试期 | 仅在 `APSIS_UPDATE_TEST=1` 时生效，且仅放行字面量 `http://127.0.0.1[:port]/...` |

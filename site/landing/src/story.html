@@ -1,0 +1,111 @@
+<section class="story" id="experience" aria-label="互动示例" data-en-label="Interactive example">
+  <nav id="chapters" class="chapters" aria-label="功能" data-en-label="Features">
+    <a href="#memory" data-chapter="memory"><span data-en="Memory">记忆</span></a>
+    <a href="#lounge" data-chapter="lounge"><span data-en="Lounge">客厅</span></a>
+    <a href="#atlas" data-chapter="atlas"><span data-en="Atlas">星图</span></a>
+    <a href="#desk" data-chapter="desk"><span data-en="Desktop">桌面</span></a>
+  </nav>
+
+  <article class="chapter" id="memory" aria-labelledby="memory-name">
+    <div class="copy">
+      <svg class="story-icon" viewBox="0 0 54 36" aria-hidden="true">
+        <path d="M4 22.5C4 12 29 5 43 11S49 29 31 31C17 33 4 30 4 22.5Z" opacity=".35"/>
+        <path d="M7 26c-2-6 10-16 22-20S49 3 49 9c0 5-8 12-16 16S9 33 7 26Z"/>
+        <circle cx="24" cy="15" r="6.6" class="orb"/><circle cx="42" cy="18" r="2.5" class="anchor"/>
+      </svg>
+      <h2 id="memory-name" data-en="Long-term memory">长期记忆</h2>
+      <p data-en="Each companion has its own memories and journal. Start a new chat and pick up where you left off. You can review, edit or delete any memory.">每位伙伴都有独立的记忆和日记。新开一段对话，也能接着上次聊。记住了什么，你随时可以查看、修改，或让它忘掉。</p>
+      <a href="#lounge" class="next"><span data-en="Visit the lounge">接着去客厅</span><svg class="ico"><use href="#arrow"/></svg></a>
+    </div>
+    <div class="keepsake">
+      <div class="example"><span data-en="Try it">亲手试一试</span><i></i><span data-en="A postcard from Apsis">星回明信片</span></div>
+      <p class="question" id="which" data-en="Pick a view for your postcard.">选一幅窗景，一起做张明信片。</p>
+      <div class="skies" role="group" aria-labelledby="which">
+        <button class="sky-choice" data-light="dawn" aria-pressed="false">
+          <span class="print"><img data-src="/sky/slip-dawn.webp" alt="" width="560" height="838" loading="lazy"><span data-en="Dawn">清晨</span><svg class="ico"><use href="#check"/></svg></span>
+        </button>
+        <button class="sky-choice" data-light="twilight" aria-pressed="false">
+          <span class="print"><img data-src="/sky/slip-twilight.webp" alt="" width="560" height="838" loading="lazy"><span data-en="Dusk">黄昏</span><svg class="ico"><use href="#check"/></svg></span>
+        </button>
+        <button class="sky-choice" data-light="night" aria-pressed="false">
+          <span class="print"><img data-src="/sky/slip-night.webp" alt="" width="560" height="838" loading="lazy"><span data-en="Rainy night">雨夜</span><svg class="ico"><use href="#check"/></svg></span>
+        </button>
+      </div>
+      <div class="memory-state">
+        <span id="memory-log" role="status"></span><a id="revisit" hidden href="#home"><span data-en="See the window">回窗前看看</span><svg class="ico"><use href="#arrow"/></svg></a><button type="button" id="forget" hidden data-en="Forget">忘掉它</button>
+      </div>
+    </div>
+  </article>
+
+  <article class="chapter" id="lounge" aria-labelledby="lounge-name">
+    <div class="copy">
+      <svg class="story-icon" viewBox="0 0 54 36" aria-hidden="true">
+        <ellipse cx="27" cy="19" rx="24" ry="9" transform="rotate(-17 27 19)"/>
+        <ellipse cx="27" cy="19" rx="20" ry="13" transform="rotate(27 27 19)" opacity=".4"/>
+        <circle cx="17" cy="15" r="6.2" class="orb"/><circle cx="35" cy="25" r="4.3" class="orb"/><circle cx="44" cy="8.5" r="2.5" class="anchor"/>
+      </svg>
+      <h2 id="lounge-name" data-en="A shared lounge">多伙伴客厅</h2>
+      <p data-en="Invite several companions into one room. Call on anyone by name or let them respond to each other. They share the conversation and keep their private memories separate.">请几位伙伴围坐一桌。你可以点名，也可以让他们自由接话。讨论大家都看得见，各自的私密记忆依然分开。</p>
+      <a href="#atlas" class="next"><span data-en="See this thread in the atlas">去星图看这段对话</span><svg class="ico"><use href="#arrow"/></svg></a>
+    </div>
+    <div class="lounge-view crystal" data-sheen>
+      <div class="room-line"><div class="example"><span data-en="Lounge">多伙伴客厅</span><i></i><span data-en="A postcard from Apsis">星回明信片</span></div><span data-en="Demo">示例</span></div>
+      <div class="ask"><span id="brief"></span><img id="attachment" loading="lazy" width="64" height="42" alt=""></div>
+      <div id="voices" role="group" aria-labelledby="pick-voice">
+        <button class="voice" type="button" aria-pressed="true" data-writer="0">
+          <span class="portrait amber"></span>
+          <span><b data-en="Lin">林间</b><span class="line"></span></span>
+          <span class="pick"><svg class="ico"><use href="#check"/></svg></span>
+        </button>
+        <button class="voice" type="button" aria-pressed="false" data-writer="1">
+          <span class="portrait silver"></span>
+          <span><b data-en="Tide">潮生</b><span class="line"></span></span>
+          <span class="pick"><svg class="ico"><use href="#check"/></svg></span>
+        </button>
+      </div>
+      <div class="room-foot"><span id="pick-voice" data-en="Pick a line for your postcard">点选一句，印到明信片上</span><a class="tiny-link" href="#desk"><span data-en="Preview">预览</span><svg class="ico"><use href="#arrow"/></svg></a></div>
+    </div>
+  </article>
+
+  <!--atlas-->
+
+  <article class="chapter" id="desk" aria-labelledby="desk-name">
+    <div class="copy">
+      <svg class="story-icon" viewBox="0 0 54 36" aria-hidden="true">
+        <rect x="6" y="5" width="41" height="25" rx="5"/><path d="M11 26 41 9M19 34h15" opacity=".6"/><circle class="orb" cx="27" cy="17.5" r="7"/><circle cx="40" cy="10" r="2.5" class="anchor"/>
+      </svg>
+      <h2 id="desk-name" data-en="Desktop workspace">桌面工作区</h2>
+      <p data-en="Your companions can edit local files, run scripts in the terminal and look things up in a browser. Review changes and preview the result right beside your chat.">伙伴能读写本地文件，在终端运行脚本，打开浏览器查资料。对话旁边，随时可以看改动、预览作品。</p>
+      <details>
+        <summary><span data-en="Local privacy and offline use">本地隐私与离线使用</span><svg class="ico"><use href="#down"/></svg></summary>
+        <p data-en="Chats, memories and journals are stored on your computer. Run a local model with Ollama to chat offline. When you use a cloud model, the context it needs goes to your chosen provider.">会话、记忆和日记保存在本机。用 Ollama 在本机运行模型，可以离线聊天。使用云端模型时，对话所需的上下文会发给你选择的服务商。</p>
+      </details>
+    </div>
+    <div class="proof">
+      <div class="room-line"><div class="example"><span data-en="Preview">预览</span><i></i><span id="filename"></span></div>
+        <button id="freeze" type="button" aria-controls="print" aria-pressed="false" disabled>
+          <svg class="ico" aria-hidden="true"><use href="#pause"/></svg><span data-en="Freeze">定格</span><span data-en="Resume">继续</span>
+        </button>
+        <span id="format">PNG</span>
+      </div>
+      <div class="postcard" data-sheen>
+        <canvas id="print" width="560" height="350" role="img" aria-label="星回明信片" data-en-label="A postcard from Apsis"></canvas>
+        <img id="proof-background" loading="lazy" width="416" height="260" alt="">
+      </div>
+      <div class="proof-foot">
+        <button id="write" type="button" aria-expanded="false" aria-controls="edit"><svg class="ico"><use href="#pen"/></svg><span data-en="Write your own">自己写一句</span></button>
+        <button class="tiny-link" id="save"><svg class="ico"><use href="#get"/></svg><span data-en="Save PNG">保存明信片</span></button>
+      </div>
+      <div id="edit" hidden>
+        <input id="custom" type="text" autocomplete="off" maxlength="54" aria-label="自定义明信片题词" data-en-label="Custom postcard message">
+        <button type="button" id="restore" data-en="Reset">还原</button>
+        <button type="button" id="finish" data-en="Done">完成</button>
+      </div>
+      <div id="print-status" role="status"></div>
+    </div>
+  </article>
+</section>
+<dialog id="save-sheet" aria-label="保存图片" data-en-label="Save image">
+  <img alt="Apsis">
+  <div><span data-en="Press and hold to save the image">长按图片保存</span><button data-en="Done">完成</button></div>
+</dialog>

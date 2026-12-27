@@ -1,9 +1,12 @@
 # Build artifacts
 dist/
+dist-landing/
 .astro/
+.wrangler/
 
 # Dependencies
 node_modules/
+landing/node_modules/
 
 # Logs & environment
 *.log

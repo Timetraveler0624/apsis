@@ -297,7 +297,7 @@ function verifySourceTruth() {
     pass(`Source APSIS_THEME_CATALOG verified (${sourceThemeIds.length} themes)`);
   }
 
-  // --- 1e. Update source: GitHub owner/repo ---
+  // --- 1e. Update source: GitHub owner/repo, mirror URL & landing release parity ---
   const updateSourceFile = path.join(REPO_ROOT, 'apps', 'desktop', 'src', 'update-source.ts');
   const updateSourceSrc = readText(updateSourceFile);
   const ownerMatch = extractRequiredMatch(
@@ -312,11 +312,56 @@ function verifySourceTruth() {
     relPath(updateSourceFile),
     'update-source repo',
   );
+  const mirrorUrlMatch = extractRequiredMatch(
+    updateSourceSrc,
+    /MIRROR_UPDATE_URL\s*=\s*'([^']+)'/,
+    relPath(updateSourceFile),
+    'MIRROR_UPDATE_URL',
+  );
   const githubRepoSlug = `${ownerMatch?.[1] ?? ''}/${repoMatch?.[1] ?? ''}`;
+  const mirrorUpdateUrl = mirrorUrlMatch?.[1] ?? '';
   if (githubRepoSlug === 'Timetraveler0624/apsis') {
     pass(`Source update-source.ts GitHub repo verified (${githubRepoSlug})`);
   } else {
     fail('Source update-source.ts GitHub repo', `Extracted "${githubRepoSlug}"`);
+  }
+  if (mirrorUpdateUrl === 'https://dl.dangolab.com/apsis/') {
+    pass(`Source update-source.ts mirror URL verified (${mirrorUpdateUrl})`);
+  } else {
+    fail('Source update-source.ts mirror URL', `Extracted "${mirrorUpdateUrl}"`);
+  }
+
+  const embeddingIndexFile = path.join(REPO_ROOT, 'packages', 'memory', 'src', 'embedding', 'index.ts');
+  const embeddingIndexSrc = readText(embeddingIndexFile);
+  const hfMirrorMatch = extractRequiredMatch(
+    embeddingIndexSrc,
+    /DEFAULT_HF_MIRROR_ENDPOINT\s*=\s*'([^']+)'/,
+    relPath(embeddingIndexFile),
+    'DEFAULT_HF_MIRROR_ENDPOINT',
+  );
+  const hfMirrorUrl = hfMirrorMatch?.[1] ?? '';
+  if (hfMirrorUrl === 'https://hf-mirror.com') {
+    pass(`Source memory embedding HF mirror verified (${hfMirrorUrl})`);
+  } else {
+    fail('Source memory embedding HF mirror', `Extracted "${hfMirrorUrl}"`);
+  }
+
+  const desktopPkgFile = path.join(REPO_ROOT, 'apps', 'desktop', 'package.json');
+  const desktopVersion = JSON.parse(readText(desktopPkgFile)).version;
+  const landingReleaseFile = path.join(SITE_ROOT, 'landing', 'src', 'release.ts');
+  if (!fs.existsSync(landingReleaseFile)) {
+    fail('Landing release.ts exists', `Missing ${relPath(landingReleaseFile)}`);
+  } else {
+    const landingReleaseSrc = readText(landingReleaseFile);
+    assertTokensPresent('Landing release.ts parity with desktop version, mirror & CI filenames', landingReleaseSrc, [
+      `VERSION = 'v${desktopVersion}'`,
+      `MIRROR = '${mirrorUpdateUrl}'`,
+      `https://github.com/${githubRepoSlug}`,
+      "file: 'win-x64.exe'",
+      "file: 'mac-arm64.dmg'",
+      "file: 'mac-x64.dmg'",
+      "file: 'linux-x86_64.AppImage'",
+    ]);
   }
 
   // --- 1f. Core slash commands exist in source ---
@@ -382,8 +427,10 @@ function verifySourceTruth() {
     'dreaming',
     'governance',
   ]);
-  assertTokensPresent('Reference docs: GitHub repo slug', refTroubleshoot, [
+  assertTokensPresent('Reference docs: GitHub repo slug & dual-source mirror', refTroubleshoot, [
     githubRepoSlug,
+    mirrorUpdateUrl,
+    hfMirrorUrl,
     prodPort,
     devPort,
     forbiddenDsh,
@@ -393,10 +440,20 @@ function verifySourceTruth() {
     'vectorReady',
     'topNearMissVec',
   ]);
-  assertTokensPresent('Reference privacy doc: GitHub repo & isolation', refPrivacy, [
+  assertTokensPresent('Reference privacy doc: GitHub repo, mirror & isolation', refPrivacy, [
     githubRepoSlug,
+    mirrorUpdateUrl,
+    hfMirrorUrl,
     forbiddenDsh,
     'DSH_TELEMETRY_DISABLED',
+  ]);
+  assertTokensPresent('ZH guides/appearance-and-updates.mdx: dual-source mirror', readText(path.join(ZH_DOCS_DIR, 'guides', 'appearance-and-updates.mdx')), [
+    mirrorUpdateUrl,
+    githubRepoSlug,
+  ]);
+  assertTokensPresent('EN guides/appearance-and-updates.mdx: dual-source mirror', readText(path.join(EN_DOCS_DIR, 'guides', 'appearance-and-updates.mdx')), [
+    mirrorUpdateUrl,
+    githubRepoSlug,
   ]);
   assertTokensPresent('Site astro.config.mjs: GitHub repo slug', readText(path.join(SITE_ROOT, 'astro.config.mjs')), [
     githubRepoSlug,
@@ -438,8 +495,10 @@ function verifySourceTruth() {
     'dreaming',
     'governance',
   ]);
-  assertTokensPresent('EN Reference docs: troubleshooting & GitHub repo slug', enRefTroubleshoot, [
+  assertTokensPresent('EN Reference docs: troubleshooting, mirror & GitHub repo slug', enRefTroubleshoot, [
     githubRepoSlug,
+    mirrorUpdateUrl,
+    hfMirrorUrl,
     prodPort,
     devPort,
     forbiddenDsh,
@@ -449,8 +508,10 @@ function verifySourceTruth() {
     'vectorReady',
     'topNearMissVec',
   ]);
-  assertTokensPresent('EN Reference privacy doc: GitHub repo & isolation', enRefPrivacy, [
+  assertTokensPresent('EN Reference privacy doc: GitHub repo, mirror & isolation', enRefPrivacy, [
     githubRepoSlug,
+    mirrorUpdateUrl,
+    hfMirrorUrl,
     forbiddenDsh,
     'DSH_TELEMETRY_DISABLED',
   ]);
@@ -600,6 +661,12 @@ function verifySanitizationAndHygiene() {
     ...walkFiles(path.join(SITE_ROOT, 'src'), (_full, name) =>
       /\.(mdx?|astro|ts|tsx|js|mjs|css|json|ya?ml|txt)$/i.test(name),
     ),
+    ...walkFiles(path.join(SITE_ROOT, 'landing', 'src'), (_full, name) =>
+      /\.(html|ts|tsx|js|mjs|css|frag|vert|json|txt)$/i.test(name),
+    ),
+    ...(fs.existsSync(path.join(SITE_ROOT, 'landing', 'index.html'))
+      ? [path.join(SITE_ROOT, 'landing', 'index.html')]
+      : []),
     ...walkFiles(APSIS_DOC_DIR, (_full, name) =>
       /\.(mdx?|ts|js|mjs|json|ya?ml|txt)$/i.test(name),
     ),

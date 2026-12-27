@@ -20,6 +20,11 @@ import { Icon } from '@astrojs/starlight/components';
 
 		document.documentElement.dataset.theme = effectiveTheme;
 
+		try {
+			const docLang = window.location.pathname.startsWith('/en/') ? 'en' : 'zh';
+			localStorage.setItem('apsis.site.lang', docLang);
+		} catch {}
+
 		return {
 			updatePickers(theme = resolvedPreference) {
 				document.querySelectorAll('starlight-theme-select').forEach((picker) => {

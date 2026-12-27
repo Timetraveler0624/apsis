@@ -3,20 +3,31 @@
   "type": "module",
   "version": "0.1.0",
   "private": true,
-  "description": "Apsis bilingual landing and documentation site built with Astro 5 and Starlight.",
+  "description": "Apsis bilingual landing and documentation site built with Astro 5, Starlight, and Vite.",
   "scripts": {
     "dev": "astro dev",
+    "dev:landing": "pnpm --filter apsis-landing run dev",
     "start": "astro dev",
-    "build": "astro build && node scripts/generate-llms.mjs",
-    "preview": "astro preview",
+    "build:docs": "astro build",
+    "build:landing": "pnpm --filter apsis-landing run build",
+    "build": "pnpm run build:docs && pnpm run build:landing && node scripts/merge-landing.mjs && node scripts/generate-llms.mjs",
+    "preview": "node scripts/preview-dist.mjs",
     "astro": "astro",
     "gen:llms": "node scripts/generate-llms.mjs",
     "check:links": "node scripts/check-links.mjs",
-    "verify:truth": "node scripts/verify-docs-truth.mjs"
+    "test:landing": "pnpm --filter apsis-landing run test",
+    "verify:truth": "node scripts/verify-docs-truth.mjs --mode=all",
+    "verify": "pnpm run test:landing && pnpm run verify:truth && pnpm run build && pnpm run check:links",
+    "deploy": "pnpm run build && pnpm exec wrangler deploy"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.37.7",
+    "@fontsource-variable/inter": "6.0.0",
+    "@fontsource-variable/manrope": "6.0.0",
     "astro": "^5.18.2",
     "sharp": "^0.34.5"
+  },
+  "devDependencies": {
+    "wrangler": "^4.56.0"
   }
 }

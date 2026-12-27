@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+  <style>
+    :root {
+      --a-body-0: #161F2D;
+      --a-body-1: #3F4E63;
+      --a-tail: #99A7BA;
+      --a-orb-0: #243144;
+      --a-orb-1: #8493A8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --a-body-0: #9DA9BA;
+        --a-body-1: #F4F7FC;
+        --a-tail: #F8D38E;
+        --a-orb-0: #B4C0D1;
+        --a-orb-1: #F8D38E;
+      }
+    }
+  </style>
+  <defs>
+    <linearGradient id="f-body" x1="8" y1="7" x2="26" y2="29" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="var(--a-body-1)" />
+      <stop offset="55%" stop-color="var(--a-body-0)" />
+      <stop offset="100%" stop-color="var(--a-body-1)" />
+    </linearGradient>
+    <linearGradient id="f-tail" x1="23.4" y1="18.2" x2="27.2" y2="26.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="var(--a-body-0)" />
+      <stop offset="44%" stop-color="var(--a-body-1)" />
+      <stop offset="100%" stop-color="var(--a-tail)" />
+    </linearGradient>
+    <linearGradient id="f-orb" x1="3.5" y1="26.5" x2="32.2" y2="9.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="var(--a-orb-0)" />
+      <stop offset="58%" stop-color="var(--a-body-1)" />
+      <stop offset="100%" stop-color="var(--a-orb-1)" />
+    </linearGradient>
+    <mask id="f-back-mask">
+      <rect width="36" height="36" fill="white" />
+      <circle cx="16.47" cy="17.62" r="7.60" stroke="black" stroke-width="5.4" />
+      <path d="M 24.07 17.62 L 24.07 22.84 A 3.44 3.44 0 0 0 26.81 26.21" stroke="black" stroke-width="5.4" stroke-linecap="round" />
+    </mask>
+    <mask id="f-ring-mask">
+      <rect width="36" height="36" fill="white" />
+      <g transform="rotate(-31.8 17.83 17.92)">
+        <path d="M 2.64 17.92 A 15.19 3.65 0 0 1 17.83 14.27" stroke="black" stroke-width="3.5" stroke-linecap="round" />
+      </g>
+      <path d="M 24.07 19.6 L 24.07 22.84 A 3.44 3.44 0 0 0 26.81 26.21" stroke="black" stroke-width="4.5" stroke-linecap="round" />
+    </mask>
+  </defs>
+  <g transform="translate(18 18) scale(1.24) translate(-18 -18)">
+    <g transform="rotate(-31.8 17.83 17.92)" mask="url(#f-back-mask)">
+      <path d="M 14.5 14.36 A 15.19 3.65 0 0 1 33.02 17.92 A 15.19 3.65 0 0 1 28.4 20.58" stroke="url(#f-orb)" stroke-width="2.0" stroke-linecap="round" />
+      <path d="M 2.64 17.92 A 15.19 3.65 0 0 0 11.4 21.25" stroke="var(--a-orb-0)" stroke-opacity="0.65" stroke-width="1.65" stroke-linecap="round" />
+    </g>
+    <circle cx="16.47" cy="17.62" r="7.60" stroke="url(#f-body)" stroke-width="3.95" mask="url(#f-ring-mask)" />
+    <g transform="rotate(-31.8 17.83 17.92)">
+      <path d="M 2.64 17.92 A 15.19 3.65 0 0 1 17.83 14.27" stroke="url(#f-orb)" stroke-width="2.0" stroke-linecap="round" />
+    </g>
+    <path d="M 23.56 14.88 A 7.60 7.60 0 0 1 24.07 17.62 L 24.07 22.84 A 3.44 3.44 0 0 0 26.81 26.21" stroke="url(#f-tail)" stroke-width="3.90" stroke-linecap="round" stroke-linejoin="round" />
+  </g>
+</svg>

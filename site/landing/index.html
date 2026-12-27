@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#142233">
+  <title>Apsis · 星回 — 有长期记忆的开源桌面 AI</title>
+  <meta name="description" content="和有长期记忆的 AI 伙伴聊天、创作、处理桌面工作。星回是一款开源应用，提供多伙伴客厅、3D 星图和本地存储，支持 Windows、macOS 和 Linux。">
+  <meta property="og:title" content="Apsis · 星回">
+  <meta property="og:description" content="有记忆的 AI 伙伴，住在你的桌面上。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://apsis.dangolab.com/">
+  <link rel="canonical" href="https://apsis.dangolab.com/">
+  <link rel="alternate" type="text/plain" href="/llms.txt" title="Apsis Documentation Index for LLMs">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/src/style.css">
+  <noscript>
+    <style>
+      #language,#more,.ambience,.chapters,.chapter > div:not(.copy),.sessions,.next {display:none!important}
+      .chapter {display:block!important;min-height:0!important;padding-block:3.2em!important}
+      .chapter .copy {max-width:42em;margin-inline:auto}
+      .story {padding-block:5vh}
+      .fallback a {display:block;padding:10px;color:#f6deb7}
+    </style>
+  </noscript>
+</head>
+<body>
+<!--symbols-->
+<a href="#experience" class="skip" data-en="Explore Apsis">跳到功能介绍</a>
+<div id="window" aria-hidden="true">
+  <picture>
+    <source media="(orientation:portrait)" srcset="/sky/pocket.webp">
+    <img id="poster" src="/sky/still.webp" alt="" fetchpriority="high">
+  </picture>
+  <canvas id="sky"></canvas>
+  <canvas id="mist"></canvas><div id="glow"></div>
+</div>
+<header class="mast">
+  <div class="inset">
+    <a class="brand" href="#home" aria-label="Apsis · 星回">
+      <img src="/mark.svg" alt="" width="37" height="37">Apsis
+    </a>
+    <nav class="main-nav" aria-label="主导航" data-en-label="Main navigation">
+      <button id="silence" aria-label="关闭雨声" data-en-label="Mute rain"><svg class="ico"><use href="#quiet"/></svg></button>
+      <a href="#experience" class="nav-item optional" data-en="Explore">体验</a>
+      <a href="#download" class="nav-item optional quick" data-en="Download">下载</a>
+      <a href="{{DOCS}}" class="nav-item" data-docs-link data-en="Docs">文档</a>
+      <a href="{{GITHUB}}" target="_blank" rel="noopener noreferrer" class="nav-item git" aria-label="GitHub">
+        <svg class="ico"><use href="#github"/></svg><span class="git-label">GitHub</span><svg class="ico out"><use href="#ext"/></svg>
+      </a>
+      <button id="language" aria-label="EN · Switch to English" data-en-label="中文 · 切换到中文">
+        <svg class="ico"><use href="#globe"/></svg><span data-en="中文">EN</span>
+      </button>
+    </nav>
+  </div>
+</header>
+<main>
+  <section class="hero" id="home" aria-labelledby="apsis">
+    <div class="hero-intro">
+      <h1 id="apsis" aria-label="Apsis · 星回"><span class="latin">Aps<span class="letter">i</span>s</span><span class="cn" lang="zh-CN"><i></i>星回</span></h1>
+      <p class="intro" data-en="Open-source AI companions that remember you, right on your desktop.">有记忆的 AI 伙伴，住在你的桌面上。</p>
+      <div class="calls">
+        <div class="cta">
+          <a id="primary" href="#download"><svg class="ico"><use href="#get"/></svg><span>获取桌面版</span></a>
+          <button id="more" aria-label="所有平台与下载源" data-en-label="All platforms and download sources" aria-haspopup="dialog">
+            <svg class="ico"><use href="#down"/></svg>
+          </button>
+        </div>
+        <a class="doc-link" href="{{DOCS}}" data-docs-link><svg class="ico"><use href="#book"/></svg><span class="regular-docs" data-en="Read the docs">阅读文档</span><span class="compact-docs" data-en="Docs">文档</span></a>
+      </div>
+      <div class="sub"><span>{{VERSION}}</span><i></i><span id="chip" hidden></span><i id="chip-divider" hidden></i><span id="source" data-en="Open source">开源</span><i></i><a href="{{RELEASES}}" target="_blank" rel="noopener noreferrer">GitHub Releases <svg class="ico out"><use href="#ext"/></svg></a></div>
+    </div>
+    <button type="button" id="turn" class="globe-pos" aria-label="旋转星球" aria-pressed="false" hidden>
+      <span data-en="Drag to rotate · Click for full view">拖动旋转 · 轻点赏景</span>
+    </button>
+    <button type="button" id="return" hidden><svg class="ico"><use href="#arrow"/></svg><span data-en="Back">返回</span></button>
+    <div class="horizon inset">
+      <a href="#experience" class="scroll-link">
+        <span class="compass"><svg width="22" height="32" viewBox="0 0 22 32" fill="none">
+          <path d="M11 2v25M4 20l7 7 7-7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg></span>
+        <span data-en="Explore Apsis">认识星回</span>
+      </a>
+      <div class="ambience">
+        <button id="sound" aria-pressed="false">
+          <span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+          <span data-en="Rain">雨声</span>
+        </button>
+        <button id="motion" aria-label="暂停动效" data-en-label="Pause animation"><svg class="ico"><use href="#pause"/></svg></button>
+      </div>
+    </div>
+  </section>
+  <!--experience-->
+  <!--download-->
+</main>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

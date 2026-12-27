@@ -32,10 +32,10 @@ Apsis 在磁盘布局上把「记忆真源」与「检索缓存」彻底拆开�
 
 ### 本地语义检索与无阻塞降级
 
-默认检索采用「本地 ONNX 多语言语义向量 + SQLite FTS5 关键词」混合召回。默认本地模型为 `Xenova/paraphrase-multilingual-MiniLM-L12-v2`，首次启用时从 `https://huggingface.co` 下载。
+默认检索采用「本地 ONNX 多语言语义向量 + SQLite FTS5 关键词」混合召回。默认本地模型为 `Xenova/paraphrase-multilingual-MiniLM-L12-v2`，首次启用时自动拉取并缓存于 `$DSH_HOME/cache/models/`。
 
-- **受限网络镜像配置**：系统不会在后台擅自切换第三方镜像源。如果直连 HuggingFace 较慢，请前往 `设置 → 记忆 → HuggingFace 下载源 / 镜像` 手动填入镜像地址（例如 `https://hf-mirror.com`），也可按需改用 OpenAI 兼容端点（含本地 Ollama）、Gemini 向量接口，或切换为纯关键词检索。
-- **绝不卡住对话**：模型尚未下载完毕、正在预热加载或处于下载失败退避期时，前台召回会在 5 毫秒内自动退回 SQLite FTS5 关键词检索，完全不阻塞发送。
+- **开箱即用的双源镜像容灾**：默认配置 `https://huggingface.co` 会自动与 **`https://hf-mirror.com`** 配对互备——中文系统环境下自动优先国内镜像 `hf-mirror.com`，非中文环境优先官方源，任一源超时或受限时自动切换另一源完成拉取。如果你在 `设置 → 记忆 → HuggingFace 下载源 / 镜像` 手动填入了自定义镜像（或设置了 `HF_ENDPOINT` 环境变量），系统会严格尊重你的指定地址；也可以随时改用 OpenAI 兼容端点（含本地 Ollama）、Gemini 向量接口，或切换为纯关键词检索。
+- **绝不卡住对话**：模型尚未下载完毕、正在预热加载或网络暂不可达时，前台召回会在 5 毫秒内自动退回 SQLite FTS5 关键词检索并给出清晰的状态提示，完全不阻塞发送。
 
 <details>
 <summary>底层机制说明：Worker 隔离、混合打分与下载退避</summary>

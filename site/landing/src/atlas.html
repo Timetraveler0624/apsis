@@ -1,0 +1,35 @@
+  <article class="chapter" id="atlas" aria-labelledby="atlas-name">
+    <div class="copy">
+      <svg class="story-icon" viewBox="0 0 54 36" aria-hidden="true">
+        <g transform="rotate(-21,27,18)"><ellipse cx="27" cy="18" rx="26" ry="12"/><ellipse cx="27" cy="18" rx="17" ry="8" opacity=".64"/><circle cx="27" cy="18" r="4.5" class="orb"/><circle cx="36" cy="29" r="2.5" class="anchor"/></g>
+      </svg>
+      <h2 id="atlas-name" data-en="3D star atlas">3D 星图</h2>
+      <p data-en="Browse by companion or workspace. Each planet is a conversation. Select one to see its images, code and other creations orbiting as moons.">按伙伴或工作区，找回聊过的事。每颗行星都是一段会话。点开它，图片、代码和作品就像卫星一样围在旁边。</p>
+      <div class="sessions" role="group" aria-label="示例会话" data-en-label="Example conversations">
+        <button data-node="0"><i></i><span data-en="Window light">挑选天色</span></button>
+        <button data-node="1"><i></i><span data-en="Lounge notes">客厅题词</span></button>
+        <button data-node="2"><i></i><span data-en="Make a postcard">制作明信片</span></button>
+      </div>
+    </div>
+    <div class="planetarium">
+      <div id="system">
+        <canvas id="map" aria-hidden="true"></canvas>
+        <div id="orbit-readout" aria-hidden="true"></div>
+        <div id="satellites" aria-hidden="true">
+          <div class="sat-tag" data-sat="0"><i></i><span></span></div>
+          <div class="sat-tag" data-sat="1"><i></i><span></span></div>
+          <div class="sat-tag" data-sat="2"><i></i><span></span></div>
+        </div>
+        <a id="moon-link" href="#desk" hidden></a>
+        <div class="body-label" id="star-name" data-en="Postcard">星回明信片</div>
+        <button data-body="0" class="body-label"><span data-en="Light">天色</span></button>
+        <button data-body="1" class="body-label"><span data-en="Lounge">客厅</span></button>
+        <button data-body="2" class="body-label"><span data-en="Image">成片</span></button>
+      </div>
+      <div class="atlas-controls">
+        <button type="button" id="overview" hidden><svg class="ico"><use href="#arrow"/></svg><span data-en="All orbits">回到全景</span></button>
+        <p id="map-hint" data-en="Drag to rotate · Select a planet">拖动旋转 · 轻点行星展开卫星</p>
+        <a class="tiny-link" id="map-result" href="#desk"><span data-en="View postcard">查看明信片</span><svg class="ico"><use href="#arrow"/></svg></a>
+      </div>
+    </div>
+  </article>

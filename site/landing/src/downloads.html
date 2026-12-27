@@ -1,0 +1,33 @@
+<section id="download" class="download" aria-labelledby="release-title">
+  <img id="return-city" alt="" loading="lazy" src="/sky/return.webp" width="936" height="1170">
+  <div class="download-inner">
+    <img class="download-symbol" src="/mark.svg" alt="" width="52" height="52" loading="lazy">
+    <h2 id="release-title" data-en="Download Apsis">下载星回</h2>
+    <p class="edition">{{VERSION}} <span></span> <span data-en="Open source under MIT">MIT 开源</span></p>
+    <div class="chooser" data-picker="main">
+      <noscript>
+        <div class="fallback">
+          <p>国内镜像 · China mirror</p>
+          <!--installers-->
+          <a href="{{RELEASES}}">GitHub Releases ↗</a>
+        </div>
+      </noscript>
+    </div>
+  </div>
+</section>
+<footer class="inset">
+  <a href="#home" class="brand" aria-label="Apsis · 星回"><img src="/mark.svg" width="34" height="34" alt="">Apsis</a>
+  <nav aria-label="页脚" data-en-label="Footer">
+    <a href="{{DOCS}}" data-docs-link data-en="Docs">文档</a>
+    <a href="{{GITHUB}}" target="_blank" rel="noopener noreferrer">GitHub <svg class="ico out"><use href="#ext"/></svg></a>
+    <a href="{{AUTHOR}}" target="_blank" rel="noopener noreferrer">Dango <svg class="ico out"><use href="#ext"/></svg></a>
+  </nav>
+</footer>
+<dialog id="picker" aria-labelledby="picker-name">
+  <div class="sheet">
+    <button id="close" class="close" aria-label="关闭" data-en-label="Close"><svg class="ico"><use href="#dismiss"/></svg></button>
+    <h2 id="picker-name" data-en="Download Apsis">下载星回</h2>
+    <p class="edition">{{VERSION}} <span></span> <span data-en="Desktop">桌面版</span></p>
+    <div class="chooser" data-picker="sheet"></div>
+  </div>
+</dialog>

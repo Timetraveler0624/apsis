@@ -27,17 +27,17 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 - **现象**：长期记忆语义检索未启用、模型状态持续显示下载中或失败，或诊断日志中 `vectorReady` 为 `false`。
 - **根因**：
-  - 本地向量模型默认使用 `Xenova/paraphrase-multilingual-MiniLM-L12-v2`（缓存于 `$DSH_HOME/cache/models/`），默认下载地址为 `https://huggingface.co`，**当前版本不会自动切换镜像源**。
-  - 网络受限或命中网关认证/劫持 HTML 页时，下载器会拦截非法响应并按 `0s → 15s → 60s → 180s` 退避重试。
+  - 本地向量模型默认使用 `Xenova/paraphrase-multilingual-MiniLM-L12-v2`（缓存于 `$DSH_HOME/cache/models/`）。默认配置 `https://huggingface.co` 已内置与 **`https://hf-mirror.com`** 的自动按语言择优互备（中文环境优先 `hf-mirror.com`，非中文优先官方源，超时或失败自动切备用源）；但若两个默认源均被当前网络阻断，或手动填写了不可达的自定义镜像，下载仍会进入重试退避。
+  - 遇到网络受限或命中网关认证/劫持 HTML 页时，下载器会拦截非法响应并按 `0s → 15s → 60s → 180s` 退避重试，同时输出友好提示而非报错堆栈。
   - **前台不会阻塞**：在模型未就绪或退避期间，记忆召回自动在 `<5ms` 内降级为本地 **SQLite FTS5 关键词检索**，不影响正常对话。
 - **解决步骤**：
   <Steps>
-  1. 打开 **设置 → 记忆 → HuggingFace 下载源 / 镜像**，手动填入可用的镜像地址，例如：
+  1. 如需指定内网或自建镜像，打开 **设置 → 记忆 → HuggingFace 下载源 / 镜像**（或设置环境变量 `HF_ENDPOINT`），填入可用的镜像地址，例如：
      ```text
      https://hf-mirror.com
      ```
   2. 保存后等待模型后台拉取完成（内置 `.part` 断点续传与跨线程 `.download.lock` 锁）。
-  3. 若希望跳过本地 ONNX 下载，可在同一设置页将向量后端切换为 `openai_compatible`（如本机 Ollama `/v1` 端点）、`gemini`，或设为 `disabled`（纯 FTS5 关键词模式）。
+  3. 若希望完全离线或跳过本地 ONNX 下载，可在同一设置页将向量后端切换为 `openai_compatible`（如本机 Ollama `/v1` 端点）、`gemini`，或设为 `disabled`（纯 FTS5 关键词模式）。
   4. 发起一轮测试对话后，打开 `$DSH_HOME/logs/memory-trace.jsonl` 查看最新一条 `kind: "recall"` 记录，确认 `details.diagnostics.vectorReady` 为 `true`。
   </Steps>
 
@@ -47,12 +47,12 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 - **根因**：
   - **运行模式前置条件**：自动更新仅在打包版且 `--mode prod` 且非 `--smoke` 时激活；源码运行、`dev`、`clean`、`custom` 模式下固定为 `disabled`。
   - **包形态限制**：Windows 便携版（检测到 `PORTABLE_EXECUTABLE_DIR`）、macOS 未签名版，以及 Linux `AppImage` 所在目录不可写或文件不可写时，均自动回退为 `manual-download`。
-  - **网络与完整性校验**：当前默认更新源为 GitHub Releases（`https://github.com/Timetraveler0624/apsis/releases/latest`，启动 30 秒后首检，每 4 小时轮询），下载完成与调用重启安装前会执行**两次 SHA-512 校验**，断网或缓存被篡改均会中止安装。
+  - **双源网络与完整性校验**：正式版内置 **国内镜像（`https://dl.dangolab.com/apsis/`）** 与 **GitHub Releases（`https://github.com/Timetraveler0624/apsis/releases/latest`）** 双可信源（启动 30 秒后首检，每 4 小时轮询）。若在设置中将更新源手动固定为某一个当前不可达的源，不会跨源自动切换；此外，下载完成与调用重启安装前会执行**两次 SHA-512 校验**，断网或缓存被篡改均会中止安装。
 - **解决步骤**：
-  1. 确认使用的是打包版生产模式（`prod`），且已在 **设置 → 系统 → 应用更新** 开启「自动检查更新」或手动点击「检查更新」。
+  1. 确认使用的是打包版生产模式（`prod`），并在 **设置 → 系统 → 应用更新** 检查更新源设置——推荐保持 **自动**（双源互备），或按当前网络环境手动切至 **国内镜像** / **GitHub** 后再点 **检查更新**。
   2. Linux 用户将 `.AppImage` 移动至当前用户拥有读写权限的目录（如 `~/Applications/`）并赋予可执行权限。
-  3. 网络直连 GitHub 困难时，直接点击 **前往发布页** 手动下载新版安装包覆盖安装（保留全部本地数据）。
-  4. 若需自建分发镜像，仅在源码构建阶段通过环境变量 `APSIS_UPDATE_FEED_URL` 指定无凭据的 HTTPS 通用更新目录；若遇 SHA-512 校验失败，重新点击「检查更新」再次下载。
+  3. 若两路自动检查均受公司防火墙拦截，直接访问 [官网](https://apsis.dangolab.com) 或点击 **前往发布页** 手动下载新版安装包覆盖安装（保留全部本地数据）。
+  4. 若需自建分发镜像，可在源码构建阶段通过环境变量 `APSIS_UPDATE_FEED_URL` 指定无凭据的 HTTPS 通用更新目录；若遇 SHA-512 校验失败，重新点击「检查更新」再次下载。
 
 ## 4. 端口占用或误指 `~/.dsh` 被硬拦截
 

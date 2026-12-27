@@ -86,8 +86,8 @@ Apsis 在未配置模型、未主动开启对应功能时不发起后台外连�
 | 1 | **模型推理与远程向量** | 用户所选 LLM 提供商或 Embedding 接口（支持本地 Ollama 免外网） | 仅在用户发起对话、后台整理或启用远程向量时触发 |
 | 2 | **DeepSeek 账号 OAuth** | DeepSeek 官方授权页 | 仅在用户主动点击「DeepSeek 账号登录」时拉起 |
 | 3 | **联网搜索与网页抓取** | DeepSeek Search API、模型原生接地（Google / OpenAI / Anthropic / OpenRouter）、第三方引擎（Bocha / Tavily / Brave / 自托管 SearXNG）及 `web_fetch` 目标地址 | 仅在对话触发搜索或抓取工具时请求；可在 `设置 → 联网` 管理开关与引擎 |
-| 4 | **本地 ONNX 向量模型首次下载** | 默认 `https://huggingface.co`（或用户自填镜像） | 仅在 `local` 向量模式且 `$DSH_HOME/cache/models/` 缺少模型文件时触发；切换 `disabled` 可零外网纯 FTS5 运行 |
-| 5 | **应用自动更新检查** | 默认 GitHub Releases `https://github.com/Timetraveler0624/apsis`（或构建期 `APSIS_UPDATE_FEED_URL`） | 仅打包 `prod` 模式且开启 `设置 → 系统 → 应用更新 → 自动检查更新` 时触发（启动 30 秒首检，每 4 小时轮询） |
+| 4 | **本地 ONNX 向量模型首次下载** | 默认 `https://huggingface.co` 与 `https://hf-mirror.com` 自动互备（或用户自定义镜像 / `HF_ENDPOINT`） | 仅在 `local` 向量模式且 `$DSH_HOME/cache/models/` 缺少模型文件时触发；填写自定义镜像后仅访问该地址；切换 `disabled` 可零外网纯 FTS5 运行 |
+| 5 | **应用自动更新检查** | 内置双可信源：`https://dl.dangolab.com/apsis/`（国内镜像）与 GitHub Releases `https://github.com/Timetraveler0624/apsis`（或构建期 `APSIS_UPDATE_FEED_URL`） | 仅打包 `prod` 模式且开启 `设置 → 系统 → 应用更新 → 自动检查更新` 时触发（启动 30 秒首检，每 4 小时轮询），可在设置页选择 `自动 / 国内镜像 / GitHub` |
 | 6 | **窗景实时天气同步** | `api.met.no`、`api.open-meteo.com`、`geocoding-api.open-meteo.com`、`nominatim.openstreetmap.org` | 默认关闭；仅在 `设置 → 外观 → 实时天气` 主动绑定城市并切至「真实天气」时触发 |
 | 7 | **透明反馈上报** | 默认 `https://feedback.dangolab.com/v1/apsis`（可由 `APSIS_FEEDBACK_ENDPOINT` 覆盖）及可选 GitHub Issues 页面 | 仅在用户确认弹窗并手动点击提交时发送；绝不静默自动上报 |
 | 8 | **用户扩展与网页任务** | 用户自行配置的远程 MCP 服务器、插件市场、浏览器自动化访问的页面，以及产物画布单件手动放行的外部 HTTPS 资源 | 均由用户显式配置或单次操作触发 |
@@ -99,7 +99,7 @@ Apsis 在未配置模型、未主动开启对应功能时不发起后台外连�
 - **链路安全**：前端提交至本地 `POST /api/apsis/feedback/submit`，由 Host 发起 `12` 秒超时、禁止重定向、不携带 Cookie 的 HTTPS `POST`；提交前提供完整的 JSON 透明预览，离线或服务端不可达时可转跳预填 GitHub Issue 或本地导出 `apsis-feedback.json`。
 - **AI 提议限制**：`draft_feedback` 工具仅生成 5 分钟过期的可编辑弹窗草稿，每段对话最多提议一次，可在 `设置 → 通用 → 反馈` 关闭，永不自动发送。
 - **自动脱敏（`redactFeedback`）**：自动遮盖 URL 内嵌凭据、`Bearer` Token、`?key=`、`api_key` / `token` / `password` / `secret` 键值对、常见密钥前缀（`sk-`、`sk-ant-`、`sk-or-`、`ghp_`、`github_pat_`、`AIza`、`xox*`）、本机用户主目录（替换为 `<HOME>`）与操作系统用户名（替换为 `<USER>`，保留用户主动填写的 `contact` 字段）。
-- **诊断字段严格白名单**：仅在用户勾选附带诊断信息时包含 `appVersion`、`platform`、`arch`、`locale`、`uiMode` 以及可选的 `preset`、`modelProvider`、`modelId`、`errorCategory`、`errorCode`、`errorSummary`；**不包含**对话正文、记忆内容或本地凭据。
+- **诊断字段严格白名单**：反馈提交时会附带脱敏后的只读环境诊断信息，仅包含 `appVersion`、`platform`、`arch`、`locale`、`uiMode` 以及可选的 `preset`、`modelProvider`、`modelId`、`errorCategory`、`errorCode`、`errorSummary`；**不包含**对话正文、记忆内容、API 密钥或本机用户名，提交前可在弹窗展开全文逐字核对。
 
 ### 产物画布离线沙箱
 

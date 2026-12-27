@@ -5,8 +5,9 @@ description: Download, install, update, and uninstall Apsis on Windows, macOS, a
 
 import { Aside, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
 
-Download the latest desktop installer from the official releases page:
+Download the latest desktop installer from the official website or releases page:
 
+- **Official Website (auto-detects your OS + China mirror)**: [https://apsis.dangolab.com](https://apsis.dangolab.com)
 - **GitHub Releases**: [Download the latest release](https://github.com/Timetraveler0624/apsis/releases/latest)
 
 The Apsis desktop app bundles its own complete runtime. Just install and launch it. You do **not** need Node.js, pnpm, or any other command-line tools on your computer.
@@ -23,7 +24,7 @@ The Apsis desktop app bundles its own complete runtime. Just install and launch 
 **Upgrades and automatic updates**
 
 - Running a newer installer over an existing copy, or installing an in-app update, **preserves all conversations, memories, and settings**.
-- Production builds check for updates automatically by default (first check 30 seconds after launch, then every 4 hours) and verify file integrity both after download and before restarting to install. You can also open **Settings → System → Updates** anytime and click **Check now**.
+- Production builds check for updates automatically by default (first check 30 seconds after launch, then every 4 hours) using built-in dual trusted sources: **China mirror (`dl.dangolab.com`)** and **GitHub Releases**, with automatic failover when one source is unreachable. Updates download differentially and pass dual SHA-512 verification in the background, and never restart until you click **Restart to update**. Open **Settings → System → Updates** anytime to switch **Update source** (`Auto / Mirror / GitHub`) or click **Check now**.
 
 **Data retention on uninstall**
 
@@ -52,24 +53,24 @@ The Apsis desktop app bundles its own complete runtime. Just install and launch 
 </TabItem>
 <TabItem label="Linux (x64)">
 
-1. Download the Linux `.AppImage` package from the releases page.
+1. Download the Linux `.AppImage` package from the website or releases page (for example, `apsis-0.1.0-linux-x86_64.AppImage`).
 2. Make the file executable and run it:
 
 ```bash
-chmod +x apsis-*.AppImage
-./apsis-*.AppImage
+chmod +x apsis-*-linux-x86_64.AppImage
+./apsis-*-linux-x86_64.AppImage
 ```
 
 **In-place update requirements**
 
 - Keep the AppImage in a fixed directory where your user has write permissions to check for and apply updates inside the app.
-- If the file lives in a read-only mount or lacks write permissions, Apsis prompts you to open the releases page and replace it manually instead.
+- If the file lives in a read-only mount or lacks write permissions, Apsis prompts you to open the matching trusted download URL and replace it manually instead.
 
 </TabItem>
 </Tabs>
 
-<Aside type="note" title="Update source and offline upgrades">
-Current production builds check for and distribute updates through GitHub Releases, and always wait for you to confirm **Download update** and **Restart to update** so the app never restarts mid-task. If your network has trouble reaching GitHub, download your platform's installer manually and install over the existing copy to keep all data intact. Self-packaged builds also support configuring a custom HTTPS update feed at build time.
+<Aside type="note" title="Dual-source updates and offline upgrades">
+Production builds ship as a single unified binary with both the **China mirror (`https://dl.dangolab.com/apsis/`)** and **GitHub Releases** built in. Under the default **Auto** mode, Apsis selects the best source for your system language and fails over automatically on network errors or timeouts; you can also lock a single source in **Settings → System → Updates**. Downloads and verification run in the background, and Apsis never restarts until you click **Restart to update**. Self-packaged builds also support configuring a custom HTTPS update feed at build time.
 </Aside>
 
 <details>

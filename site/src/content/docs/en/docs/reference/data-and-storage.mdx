@@ -73,7 +73,8 @@ Apsis enforces strict isolation from standalone upstream DSH data at `~/.dsh`. S
 | `APSIS_LOCALE` | Runtime | Environment fallback for host-side slash command messages and errors |
 | `APSIS_FEEDBACK_ENDPOINT` | Runtime | Overrides the `/feedback` submission endpoint (default `https://feedback.dangolab.com/v1/apsis`) |
 | `APSIS_MODELS_CACHE_DIR` | Runtime | Overrides the local ONNX embedding model cache directory (default `$DSH_HOME/cache/models`) |
-| `APSIS_UPDATE_FEED_URL` | Build-time | Custom generic auto-update feed URL (accepts only credential-free `https://` directory URLs without query or fragment) |
+| `HF_ENDPOINT` | Runtime | Prepends an explicit HuggingFace mirror for default local ONNX downloads (when unset on the default endpoint, Apsis automatically pairs `huggingface.co` with `hf-mirror.com` by locale) |
+| `APSIS_UPDATE_FEED_URL` | Build-time | Custom generic auto-update feed URL (overrides built-in dual sources; accepts only credential-free `https://` directory URLs without query or fragment) |
 | `APSIS_DESKTOP_UNSIGNED` | Build-time | Unsigned macOS build switch (sets `identity: null` when `1`) |
 | `APSIS_UPDATE_TEST` | Test-time | Enables loopback auto-update smoke testing when paired with `APSIS_UPDATE_TEST_FEED_URL` |
 | `APSIS_UPDATE_TEST_FEED_URL` | Test-time | Active only when `APSIS_UPDATE_TEST=1`; accepts only literal `http://127.0.0.1[:port]/...` |

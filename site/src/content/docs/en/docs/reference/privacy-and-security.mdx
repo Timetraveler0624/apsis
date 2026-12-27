@@ -1,0 +1,127 @@
+---
+title: Privacy & Security Model
+description: Security contracts for credential isolation, incognito and Lounge memory boundaries, execution permissions vs. directory isolation, disabled telemetry, outbound network access, and feature guardrails.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Specification of Apsis's data ownership, credential storage, memory isolation, execution permission boundaries, outbound network inventory, and feature-level guardrails.
+
+## Credential storage and channel isolation
+
+| Area | Contract behavior |
+| :--- | :--- |
+| **Local credential store** | All LLM API keys and MCP secrets saved in the UI are written to **`$DSH_HOME/.credentials.yaml`**. Saved plaintext values are never echoed back in the UI. Underlying file permissions and persistence are managed by upstream `@deepseek-ai/dsh-credentials`. |
+| **Config reference syntax** | Configuration files such as `cordis.patch.yml` store only `${credential:REF}` reference tokens (`REF` matches `/^[A-Za-z_][A-Za-z0-9_]*$/`), never plaintext secrets. Error diagnostics and tool outputs automatically mask resolved credentials as `[redacted]`. |
+| **Environment fallback** | When an OS environment variable or `.env` file supplies a key, Settings labels its source as **Env var** or **.env file**. Saving a new value in the local credential store immediately overrides the environment fallback. |
+| **Subprocess env scrubbing** | Before spawning `stdio` MCP servers or generic ACP subagents, parent environment variables matching `/KEY\|PASSWORD\|SECRET\|TOKEN/i` or `DSH_*` are stripped; only explicitly declared `config.env` entries are merged in. |
+| **DeepSeek channel isolation** | `deepseek-account` (account OAuth), `deepseek-official` (`DEEPSEEK_API_KEY`), and third-party relays (`DEEPSEEK_RELAY_API_KEY`) use strictly separate credential channels. Account sign-in is never reused for web search API calls. |
+| **Anthropic web search blocks OAuth** | The `claude-web-search` grounding channel accepts API keys only and explicitly rejects OAuth tokens at runtime. |
+| **Google AI Ultra explicit gating** | `google-ai-ultra` is disabled by default and ships with no bundled OAuth client secret; enabling it requires explicit opt-in, terms acceptance, and a user-supplied credential reference. |
+
+## Memory privacy boundaries and irreversible erasure
+
+### Incognito sessions and monotonic downgrade
+
+- Session memory supports three modes—**On (`write`)**, **Read-only (`readonly`)**, and **Off (`incognito`)**—and locks permanently once the first message is sent.
+- **Off (`incognito`)** sessions neither retrieve existing long-term memories nor write atomic items, handoff digests, or journal entries.
+- Session forks and `/btw` side questions may only preserve or monotonically downgrade memory permissions (to `readonly` or `incognito`), preventing derived branches from writing back into primary memory.
+
+### Physical isolation of private memory in Lounge
+
+- Multi-partner Lounge rooms allow only `readonly` or `incognito` memory modes and never write back to private memory.
+- Before each Partner speaks, the pure function `projectMessagesForSpeaker` builds an isolated request context: it **physically removes** all private memory recall blocks where `visibleTo !== speaker.agentId`, along with other Partners' reasoning and tool-call blocks, ensuring zero cross-Partner leakage.
+
+### Two-step forgetting tombstones and synchronized log scrubbing
+
+- Triggering **Forget → Confirm forget?** on a recall citation card or running `/memory forget <itemId>` atomically performs three steps:
+  1. Removes the target entry from its plain-text Markdown file (if the text was manually modified after display, the operation aborts with `APSIS_MEMORY_FORGET_TEXT_MISMATCH` to prevent accidental deletion).
+  2. Appends an anti-resurrection tombstone to `.forgotten.jsonl` containing source-session anchors and stopword-stripped token fingerprints; a dual gate (anchor overlap plus `>= 0.72` token fingerprint similarity) blocks Dreaming from re-adding the same fact.
+  3. Runs `scrubItems` to purge matching entries from both `memory-trace.jsonl` and `memory-trace.prev.jsonl`.
+- Cascade session deletion (`scrubSessions`) and full Partner memory purges (`scrubAgent`) likewise scrub both diagnostic trace segments. All memory directory reads and writes verify every path segment and reject symlinks or Windows junctions with `403 APSIS_MEMORY_PERMISSION_DENIED`.
+
+### Local files and uninstall safeguards
+
+- **Windows installer and uninstaller**: Over-installs and silent auto-updates always preserve user data. Both the installer and uninstaller hard-block `--delete-app-data` on the command line. Interactive manual uninstall displays an unchecked-by-default data-removal checkbox; when checked, it removes only `%USERPROFILE%\.apsis`, `%APPDATA%\Apsis`, and `%LOCALAPPDATA%\@apsis-aidesktop-updater`, while hard-skipping reparse points, `.apsis-dev`, `.dsh`, `.agents`, `workspaces`, `projects`, and any directory containing `.git`, `.hg`, `.svn`, or `*.code-workspace`.
+- **3D Star Atlas Singularity deletion**: Dragging a workspace star into the Archive Black Hole's center **Singularity** removes only Apsis's workspace record and linked sessions; it never deletes or modifies local code directories or files on disk.
+
+## Execution permissions vs. directory isolation
+
+<Aside type="caution" title="Directory isolation is not an OS sandbox">
+`--mode` (`prod` / `dev` / `clean` / `custom`) isolates only Apsis's own data, configuration, memory, and Electron shell directories (while hard-blocking `~/.dsh`). It does **not** create an OS-level filesystem or command execution sandbox.
+</Aside>
+
+| Setting | Apsis default | Options & behavior |
+| :--- | :--- | :--- |
+| **`sandbox-policy.mode`** | `danger-full-access` (UI: **Full access**) | `read-only` (**Read-only**), `workspace-write` (**Workspace write**), `danger-full-access` (**Full access**) |
+| **`approval.policy`** | `never` when mode is `danger-full-access`; `ask` for all other modes | Automatically synchronized with the permission mode |
+| **Control points** | Composer permission shield, `/permission` command, or `DSH_PERMISSION_MODE` env var | Can be tightened on demand at any time |
+
+- **Why `danger-full-access` is the default**: On Windows, upstream DSH's `workspace-write` policy stamps a persistent Low Mandatory Level integrity label and custom ACL entries onto the working directory when executing terminal commands, and does not revoke them on exit. If invoked against everyday folders such as Desktop, Downloads, or Documents, newly created files subsequently trigger Windows security warnings. Manually switching to `workspace-write` in Apsis displays an explicit confirmation prompt explaining this behavior.
+- **Minimal tool surface in Chat mode**: The `apsis-chat` preset removes filesystem, terminal, browser, LSP, and subagent tools at the configuration layer, retaining only lightweight memory, web, and question tools.
+
+## Disabled upstream telemetry and reporting
+
+Apsis disables upstream product telemetry, session log uploads, and message feedback reporting by default:
+
+1. Startup injects **`DSH_TELEMETRY_DISABLED=1`** into the runtime environment.
+2. `@apsis-ai/bundle-app/cordis.patch.yml` explicitly disables **9 upstream plugins**:
+   - `ui-message-feedback`
+   - `message-feedback`
+   - `command-feedback`
+   - `session-log-deepseek`
+   - `ui-settings-session-log`
+   - `plugin-package-inventory-deepseek`
+   - `session-telemetry-otel`
+   - `desktop-product-telemetry`
+   - `product-analytics`
+3. Upstream Computer Use (`ui-cua`) is set to `enabled: false` by default so native desktop automation helpers are not loaded unless explicitly enabled in Workshop.
+
+## Outbound network access inventory (on-demand)
+
+When no model is configured and optional online features are off, Apsis initiates no background external connections. Every possible outbound connection is listed below:
+
+| # | Category | Target endpoints / domains | Trigger & user control |
+| :--- | :--- | :--- | :--- |
+| 1 | **Model inference & remote embeddings** | User-configured LLM or embedding endpoint (supports fully local Ollama) | Triggered only on chat turns, Dreaming consolidation, or remote embedding requests |
+| 2 | **DeepSeek account OAuth** | Official DeepSeek authorization page | Triggered only when the user clicks DeepSeek account sign-in |
+| 3 | **Web search & web fetch** | DeepSeek Search API, provider-native grounding (Google / OpenAI / Anthropic / OpenRouter), third-party search engines (Bocha / Tavily / Brave / self-hosted SearXNG), and `web_fetch` target URLs | Triggered only when a session invokes search or fetch tools; configured in **Settings → Web Search** |
+| 4 | **Initial local ONNX model download** | Default `https://huggingface.co` (or user-configured mirror) | Triggered only in `local` embedding mode when `$DSH_HOME/cache/models/` lacks the model files; switch to `disabled` for zero-network FTS5-only recall |
+| 5 | **Auto-update checks** | Default GitHub Releases `https://github.com/Timetraveler0624/apsis` (or build-time `APSIS_UPDATE_FEED_URL`) | Active only in packaged `prod` builds when **Settings → System → Updates → Check for updates automatically** is enabled (first check 30s after launch, then every 4 hours) |
+| 6 | **Live window weather sync** | `api.met.no`, `api.open-meteo.com`, `geocoding-api.open-meteo.com`, `nominatim.openstreetmap.org` | Off by default; triggered only after configuring a reference city in **Settings → Appearance → Live Weather** and switching Home weather to **Real** |
+| 7 | **Transparent feedback submission** | Default `https://feedback.dangolab.com/v1/apsis` (overridable via `APSIS_FEEDBACK_ENDPOINT`) and optional GitHub Issues page | Sent only after the user reviews the dialog and explicitly confirms submission; never sent silently |
+| 8 | **User extensions & web tasks** | User-configured remote MCP servers, Plugin Market, pages visited by browser automation, and external HTTPS static assets explicitly allowed per artifact in Artifact Canvas | Triggered strictly by explicit user configuration or per-item action |
+
+## Feature-level security guardrails
+
+### `/feedback` auto-redaction and diagnostics allowlist
+
+- **Transport security**: The UI submits to local `POST /api/apsis/feedback/submit`; Host sends an HTTPS `POST` with a `12`-second timeout, redirects disabled, and no cookies. Users get a full JSON preview before sending, and can fall back to a prefilled GitHub Issue or local `apsis-feedback.json` export when offline or unreachable.
+- **AI suggestion limits**: The `draft_feedback` tool creates an editable draft modal expiring after `5` minutes, limited to once per conversation. It can be disabled in **Settings → General → Feedback** and never auto-submits.
+- **Automatic redaction (`redactFeedback`)**: Automatically masks embedded URL credentials, `Bearer` tokens, `?key=` query values, `api_key` / `token` / `password` / `secret` key-value pairs, common secret prefixes (`sk-`, `sk-ant-`, `sk-or-`, `ghp_`, `github_pat_`, `AIza`, `xox*`), the local home directory (replaced with `<HOME>`), and OS usernames (replaced with `<USER>`, while preserving the user-entered `contact` field).
+- **Strict diagnostics allowlist**: When attached, diagnostics include only `appVersion`, `platform`, `arch`, `locale`, `uiMode`, plus optional `preset`, `modelProvider`, `modelId`, `errorCategory`, `errorCode`, and `errorSummary`. Conversation transcripts, memory contents, and local credentials are **excluded**.
+
+### Artifact Canvas offline sandbox
+
+- The right-panel **Artifact Canvas** (HTML / SVG / Mermaid / React / Markdown preview) runs in a strict offline sandbox by default, blocking all outbound network requests.
+- Users may explicitly allow external HTTPS static assets on a **per-artifact** basis; even when allowed, loopback addresses and local file access remain hard-blocked.
+
+### Browser automation guardrails
+
+- Mounted only in **Task mode** (`apsis-task`), launched lazily on demand, and automatically closed after `15` minutes of inactivity by default.
+- **Protocol and network blocking**: Rejects non-`http:`/`https:` schemes, cloud metadata IPs/hostnames, and Apsis's own loopback listen port.
+- **Password and credential field protection**: Traverses Shadow DOM trees to inspect focused and target elements, hard-blocking `type` and `press` actions on password or sensitive credential inputs and blocking `eval` whenever a populated password field is present on the page.
+- **Workspace-scoped uploads**: `upload` verifies physical paths via `realpathSync` and permits only files located inside the current session's workspace.
+- **Human handoff (`handoff`)**: Login flows, 2FA prompts, and CAPTCHAs open a visible browser window for the user to complete directly and hand back in one click.
+
+### Local webhook loopback and token authentication
+
+- The automation trigger webhook endpoint `/api/apsis/triggers/hooks` accepts requests exclusively from loopback origins (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`), rejecting LAN and public network connections.
+- Every request must authenticate via `Authorization: Bearer <token>` or `x-apsis-hook-token`. Tokens can be inspected or rotated anytime in **Workshop → Automations**.
+- Request payload size is hard-capped at **`64 KiB`**.
+
+## Further reading
+
+- [Data Directory, Isolation Modes & File Layout](/en/docs/reference/data-and-storage/)
+- [Troubleshooting](/en/docs/reference/troubleshooting/)
+- [MCP Servers & Credentials](/en/docs/advanced/mcp-servers/)

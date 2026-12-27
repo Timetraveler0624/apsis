@@ -1,0 +1,165 @@
+---
+title: Subagent Teams, ACP & Code Intelligence (LSP)
+description: Parallelize work with built-in subagent teams, mount Codex, Claude Code, and generic ACP coding agents, and enable zero-config Auto LSP.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Large codebases and parallelizable tasks quickly crowd a single conversation thread. In engineering modes, Apsis includes built-in subagents and multi-agent teams, optional hooks for external coding agents (Codex, Claude Code, and generic ACP CLIs), and zero-config Auto LSP—all loaded on demand with zero idle background overhead.
+
+## Built-in subagents and Agent Teams
+
+Engineering presets (`apsis-task`, `apsis-creator`, and the legacy baseline `apsis`) automatically mount the `delegation` group with four collaboration tools:
+
+- **`subagent` (spawn)**: Starts an in-process subagent with an isolated context window—well suited for parallel searches, multi-module reviews, or isolating bulky research output.
+- **`subagent_fork` (fork)**: Branches a subagent from the parent session's latest completed turn, reusing the parent's Prefix KV Cache for parallel exploration that needs full prior context.
+- **`send_message` (continue)**: Sends follow-up instructions or redirects a running background subagent.
+- **Agent Team (`team_task_*`) and `workflow`**: Gives a subagent tree a shared task dependency board (DAG) so multiple subagents can claim tasks and report stage results.
+
+`tool-agent-team` is disabled globally at the root layer, so **Chat mode (`apsis-chat`)** and **Lounge group chats** never load team tools or team prompts.
+
+### Configuring a cross-model allowlist
+
+By default, subagents inherit the parent session's primary model (`enabled: false`). To let a Partner route lighter or heavier tasks to different models (such as keeping a reasoning model in the main thread while delegating bulk file reads to a faster model):
+
+1. Open **Workshop → Plugins → Subagents** (backing config row: `subagent-model-selection-settings`).
+2. Enable cross-model selection and select at least one allowed model.
+3. **Start a new session** for the change to take effect (the allowlist is sampled when a top-level session starts).
+
+## External coding subagents
+
+Alongside built-in subagents, Apsis can delegate isolated, one-shot tasks inside your working directory to external coding agents and return the final answer to your main Partner.
+
+### Official experimental plugins: Codex and Claude Code
+
+Open **Workshop → Plugins → Experimental Plugins** (click **More** if collapsed) and install either official package on demand:
+
+| Package | Global tool name | Supported `permissionMode` options |
+| :--- | :--- | :--- |
+| `@deepseek-ai/dsh-subagent-codex` | `subagent_codex` | `never` · `approve-for-me` · `dangerously-bypass-approvals-and-sandbox` |
+| `@deepseek-ai/dsh-subagent-claude-code` | `subagent_claude_code` | `plan` · `dontAsk` · `acceptEdits` · `auto` · `bypassPermissions` |
+
+- **Runtime and authentication**: Both packages include pinned platform runtimes and read your existing local Codex or Claude Code sign-in state and config—no token copying needed.
+- **Choosing a permission mode**: For everyday work, prefer constrained modes such as `plan` (read-only planning), `acceptEdits` (approve edits), or Codex's `never` / `approve-for-me`. `dangerously-bypass-approvals-and-sandbox` and `bypassPermissions` skip approvals and sandboxing; reserve them for isolated test environments.
+
+### Generic ACP external subagents (`@deepseek-ai/dsh-subagent-acp`)
+
+Apsis pre-installs `@deepseek-ai/dsh-subagent-acp` but leaves it **unmounted by default**, keeping idle processes and unused tools at zero. Any external CLI implementing the Agent Client Protocol (ACP) over stdio NDJSON can be mounted as a pair in `$DSH_HOME/profiles/apsis/cordis.patch.yml` with automatic hot-reload.
+
+#### Paired `- insert:` structure
+
+Each ACP agent requires two paired entries: a provider entry registering the CLI command, and a tool entry exposing it to the model. The tool entry **must explicitly set `maxDepth: provider-managed`** (out-of-process ACP agents do not report local recursion depth, and omitting it fails at mount time).
+
+```yaml
+- insert:
+    - id: subagent-acp-my-acp-agent
+      name: '@deepseek-ai/dsh-subagent-acp'
+      config:
+        providerName: my-acp-agent
+        command: my-acp-cli
+        args: ['acp']
+        permission: reject
+    - id: tool-subagent-acp-my-acp-agent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: my-acp-agent
+        toolName: subagent_my_acp_agent
+        maxDepth: provider-managed
+```
+
+- **Unattended permission policy (`permission`)**: Background ACP child processes cannot show interactive approval prompts. The default `'reject'` declines all permission requests; set `'allow'` only when you trust the CLI and working directory (it automatically picks the first allow option offered by the subagent).
+- **Host credential scrubbing**: Before launching an ACP child process, Apsis strips host environment variables matching `KEY`, `PASSWORD`, `SECRET`, or `TOKEN` (case-insensitive) plus all `DSH_*` variables, keeps `PATH`, `HOME`, locale, and proxy variables, and then merges your explicit `config.env` entries. This prevents accidental host API key leakage while allowing nested ACP instances to use a dedicated `DSH_HOME` (never `~/.dsh`). Rely on the external CLI's native login state instead of storing plaintext secrets in config.
+
+#### Managing ACP entries with the config helper
+
+In Task or Creator mode, ask your Partner to add or remove ACP agents through the built-in `apsis-doc` skill and `apsis-config-helper.mjs` (which locks the file, preserves comments, writes `.bak` backups, and blocks reserved names such as `spawn`, `fork`, `codex`, and `claude-code`):
+
+```bash
+# List configured ACP subagent pairs (sensitive env vars are redacted automatically)
+node "$HELPER" --json acp list
+
+# Mount a generic ACP CLI pair (hyphens allowed in slug; default toolName converts them to underscores)
+node "$HELPER" --json acp upsert \
+  --name my-acp-agent \
+  --command my-acp-cli \
+  --arg acp \
+  --permission reject
+
+# Remove a configured ACP subagent pair
+node "$HELPER" --json acp remove --name my-acp-agent
+```
+
+## Zero-config code intelligence via PATH discovery (Auto LSP)
+
+Plain text regex searches mix symbol definitions with comments and identically named variables. In engineering modes, `apsis-lsp-auto` discovers language servers already installed on your `PATH` and exposes a read-only `lsp` tool supporting `goToDefinition`, `findReferences`, `goToImplementation`, and `hover`.
+
+Like Agent Teams, `tool-lsp` is strictly excluded from **Chat mode (`apsis-chat`)** and **Lounge group chats**.
+
+### 8 built-in language groups and probe order
+
+Each language group checks `PATH` in priority order and adopts the first matching executable, avoiding conflicts within the group:
+
+| Language group | Candidate commands (in priority order) | File extensions |
+| :--- | :--- | :--- |
+| `typescript` | 1. `vtsls --stdio`<br />2. `typescript-language-server --stdio` | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` |
+| `python` | 1. `basedpyright-langserver --stdio`<br />2. `pyright-langserver --stdio`<br />3. `pylsp` | `.py`, `.pyi` |
+| `rust` | `rust-analyzer` | `.rs` |
+| `go` | `gopls` | `.go` |
+| `cpp` | `clangd` | `.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx` |
+| `lua` | `lua-language-server` | `.lua` |
+| `java` | `jdtls` | `.java` |
+| `zig` | `zls` | `.zig` |
+
+### Non-blocking discovery and lazy startup
+
+- **Zero startup blocking**: The host probes `PATH` concurrently in the background (`5000 ms` per-pass ceiling). Uninstalled languages are recorded silently as not detected with no warning popups.
+- **Lazy process startup**: Detecting a binary does not spawn a resident process. The language server starts only when a Partner issues the first matching `lsp` query in a workspace and reuses a single instance per workspace.
+- **Live status**: Open **Settings → System → Code intelligence (Auto LSP)** to view live status across all 8 language groups (enabled, not detected, disabled, manual override, probe timeout, or error).
+
+### Disabling built-in groups or adding custom languages
+
+To disable a built-in group, turn off auto-discovery, or mount a server for a language outside the 8 built-in groups, ask your Partner or use the helper script:
+
+```bash
+# Inspect static Auto LSP overrides
+node "$HELPER" --json lsp show
+
+# Disable or re-enable a single language group
+node "$HELPER" --json lsp disable --server typescript
+node "$HELPER" --json lsp enable --server typescript
+
+# Disable or enable Auto LSP discovery globally
+node "$HELPER" --json lsp set-enabled false
+```
+
+To add a language outside the 8 built-in groups (such as Ruby) or supply custom launch flags for a built-in language, declare `@deepseek-ai/dsh-lsp-stdio` via `- insert:` in `$DSH_HOME/profiles/apsis/cordis.patch.yml`:
+
+```yaml
+- insert:
+    - id: lsp-custom-ruby
+      name: '@deepseek-ai/dsh-lsp-stdio'
+      config:
+        servers:
+          ruby:
+            command: solargraph
+            args: ['stdio']
+            extensionToLanguage:
+              '.rb': ruby
+```
+
+<Aside type="tip" title="Hot-reloading over an active built-in language group">
+  At startup, manual `dsh-lsp-stdio` entries reserve their extensions automatically and mark overlapping built-in groups as manual overrides without conflict. If you hot-replace an **already active** built-in group while the app is running, run `lsp disable --server <group>` first and wait for hot-reload to release those extensions before inserting your manual entry.
+</Aside>
+
+<details>
+<summary>Under the hood: Querying live discovery snapshots</summary>
+
+In Task or Creator mode, a Partner can call `cordis_inspect` against the read-only host service `ApsisLspAuto`'s `snapshot` method (passing `{ "wait": true }` to wait for the initial probe pass) to distinguish static config enablement from binaries actually resolved on `PATH`. The status card in Settings polls `GET /api/apsis/lsp-auto/snapshot` for the same live view.
+
+</details>
+
+## Further reading
+
+- [MCP Servers & Credentials](/en/docs/advanced/mcp-servers/) — Learn how `apsis-config-helper.mjs` performs safe YAML AST merging
+- [Skills, Workshop & Custom Modes](/en/docs/advanced/skills-and-presets/) — Explore Workshop entries and engineering preset boundaries
+- [Privacy, Local Data & Security Model](/en/docs/reference/privacy-and-security/) — Review execution permission levels and child-process environment isolation

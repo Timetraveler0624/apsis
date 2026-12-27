@@ -1,0 +1,93 @@
+---
+title: Download & Install
+description: Download, install, update, and uninstall Apsis on Windows, macOS, and Linux, including install path safeguards and user data retention.
+---
+
+import { Aside, LinkCard, TabItem, Tabs } from '@astrojs/starlight/components';
+
+Download the latest desktop installer from the official releases page:
+
+- **GitHub Releases**: [Download the latest release](https://github.com/Timetraveler0624/apsis/releases/latest)
+
+The Apsis desktop app bundles its own complete runtime. Just install and launch it. You do **not** need Node.js, pnpm, or any other command-line tools on your computer.
+
+## Install, update, and uninstall by platform
+
+<Tabs syncKey="os">
+<TabItem label="Windows (x64)">
+
+1. Download the Windows installer (`.exe`) from the releases page and double-click to run it.
+2. The setup wizard supports Simplified Chinese and English, installs under your current user directory by default without administrator privileges, and lets you choose a different install folder.
+3. **Install path safeguard**: If your chosen path does not end in `\Apsis` (and does not already contain `Apsis.exe`), the installer automatically creates an `\Apsis` subfolder so program files never scatter across a drive root or shared folder. If the target directory already holds an older Apsis installation, it reuses that path directly.
+
+**Upgrades and automatic updates**
+
+- Running a newer installer over an existing copy, or installing an in-app update, **preserves all conversations, memories, and settings**.
+- Production builds check for updates automatically by default (first check 30 seconds after launch, then every 4 hours) and verify file integrity both after download and before restarting to install. You can also open **Settings → System → Updates** anytime and click **Check now**.
+
+**Data retention on uninstall**
+
+- During a manual uninstall, the wizard shows an **"Also remove Apsis user data (memories, conversations, and settings — cannot be undone)"** checkbox, which is **unchecked by default**.
+- Leaving it unchecked removes only the app itself. Reinstalling later restores all of your memories and history.
+- Only checking this box removes Apsis's own user data, desktop configuration, and update cache directories. Your local workspace folders and Git repositories remain protected and untouched.
+
+</TabItem>
+<TabItem label="macOS (Apple Silicon / Intel)">
+
+1. Check your Mac's chip architecture first:
+   - **Apple Silicon (M1 / M2 / M3 / M4, etc.)**: download the `arm64` `.dmg`.
+   - **Intel**: download the `x64` `.dmg`.
+2. Double-click the `.dmg` and drag **Apsis** into your **Applications** folder.
+
+**Opening an unsigned build for the first time**
+
+- If you downloaded an open-source unsigned build, macOS may block the first launch with an unverified developer warning.
+- In **Applications**, Control-click **Apsis** and select **Open**, or open **System Settings → Privacy & Security** and click **Open Anyway** near the bottom. After allowing it once, you can launch Apsis normally by double-clicking.
+
+**How updates work**
+
+- Builds signed with an Apple Developer ID support in-app update checks and updates.
+- Unsigned builds cannot self-update in place due to macOS signature checks. When a new release is available, Apsis prompts you to click **Open releases**, download the new `.dmg`, and drag it into **Applications** to replace the old app. All existing memories and settings are preserved.
+
+</TabItem>
+<TabItem label="Linux (x64)">
+
+1. Download the Linux `.AppImage` package from the releases page.
+2. Make the file executable and run it:
+
+```bash
+chmod +x apsis-*.AppImage
+./apsis-*.AppImage
+```
+
+**In-place update requirements**
+
+- Keep the AppImage in a fixed directory where your user has write permissions to check for and apply updates inside the app.
+- If the file lives in a read-only mount or lacks write permissions, Apsis prompts you to open the releases page and replace it manually instead.
+
+</TabItem>
+</Tabs>
+
+<Aside type="note" title="Update source and offline upgrades">
+Current production builds check for and distribute updates through GitHub Releases, and always wait for you to confirm **Download update** and **Restart to update** so the app never restarts mid-task. If your network has trouble reaching GitHub, download your platform's installer manually and install over the existing copy to keep all data intact. Self-packaged builds also support configuring a custom HTTPS update feed at build time.
+</Aside>
+
+<details>
+<summary>Run from source (for developers)</summary>
+
+If you want to debug from source, modify the interface, or package your own builds, clone the open-source repository:
+
+- Repository: `https://github.com/Timetraveler0624/apsis`
+- Requirements: Node.js `^24.22.3 || >=26.13.1` and `pnpm@11.28.5`
+
+Local development supports isolated `--mode dev` runs (default data directory `~/.apsis-dev`, port `3180`), keeping dev state separate from your daily production data. See `README.md` at the repository root for dependency installation, dev startup, and platform packaging commands.
+
+</details>
+
+## Next step
+
+<LinkCard
+  title="Connect Your First Model"
+  description="Finish initial setup with a DeepSeek account, major provider API keys, or local Ollama."
+  href="/en/docs/getting-started/first-model/"
+/>

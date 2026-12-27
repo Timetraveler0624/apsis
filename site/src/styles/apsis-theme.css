@@ -1,0 +1,429 @@
+/*
+ * Apsis Rain-Night Orbit Theme for Starlight (Decoupled Skin Layer)
+ *
+ * Isolates all visual tokens and surface overrides from the Markdown/MDX content layer.
+ * Dark mode (default) aligns with Apsis's Nord rain-night palette (#2e3440 + champagne #d2c5ac).
+ * Light mode provides a calm warm-paper palette (#f6f5f2 + burnished bronze #8c6d3f) with WCAG AA+ contrast.
+ */
+
+:root,
+:root[data-theme='dark'],
+::backdrop {
+  /* Apsis Rain-Night Orbit palette tokens */
+  --apsis-base: #2e3440;
+  --apsis-base-deep: #242933;
+  --apsis-base-sidebar: #282d38;
+  --apsis-surface: #333a47;
+  --apsis-surface-raised: #3b4252;
+  --apsis-crystal-line: rgba(255, 255, 255, 0.09);
+  --apsis-crystal-line-strong: rgba(255, 255, 255, 0.16);
+  --apsis-crystal-fill: rgba(255, 255, 255, 0.04);
+  --apsis-crystal-hover: rgba(255, 255, 255, 0.07);
+  --apsis-nav-glass: rgba(36, 41, 51, 0.84);
+
+  --apsis-ink: #ebe9e3;
+  --apsis-ink-strong: #f4f2ec;
+  --apsis-ink-dim: #d4d3ce;
+  --apsis-ink-muted: #a3abba;
+
+  --apsis-warm: #d2c5ac;
+  --apsis-warm-soft: rgba(210, 197, 172, 0.14);
+  --apsis-warm-border: rgba(210, 197, 172, 0.36);
+  --apsis-on-warm: #1a1612;
+
+  --apsis-link: #88c0d0;
+  --apsis-link-hover: #a6d4e0;
+  --apsis-link-underline: rgba(136, 192, 208, 0.42);
+
+  /* Typography */
+  --sl-font: 'Inter', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', system-ui, sans-serif;
+  --sl-font-mono: 'JetBrains Mono', 'Cascadia Code', 'SF Mono', Consolas, ui-monospace, monospace;
+  --sl-line-height: 1.75;
+
+  /* Starlight core color mapping (dark) */
+  --sl-color-white: var(--apsis-ink-strong);
+  --sl-color-gray-1: var(--apsis-ink);
+  --sl-color-gray-2: var(--apsis-ink-dim);
+  --sl-color-gray-3: var(--apsis-ink-muted);
+  --sl-color-gray-4: #6a7486;
+  --sl-color-gray-5: #3d4554;
+  --sl-color-gray-6: var(--apsis-base-sidebar);
+  --sl-color-black: var(--apsis-base);
+
+  /* Single warm champagne accent */
+  --sl-color-accent-low: #3a352c;
+  --sl-color-accent: #c3b293;
+  --sl-color-accent-high: var(--apsis-warm);
+
+  --sl-color-text: var(--apsis-ink);
+  --sl-color-text-accent: var(--apsis-warm);
+  --sl-color-text-invert: var(--apsis-on-warm);
+
+  --sl-color-bg: var(--apsis-base);
+  --sl-color-bg-nav: var(--apsis-base-deep);
+  --sl-color-bg-sidebar: var(--apsis-base-sidebar);
+  --sl-color-bg-inline-code: rgba(255, 255, 255, 0.075);
+  --sl-color-bg-accent: var(--apsis-warm);
+
+  --sl-color-hairline-light: var(--apsis-crystal-line);
+  --sl-color-hairline: var(--apsis-crystal-line);
+  --sl-color-hairline-shade: rgba(14, 17, 23, 0.55);
+  --sl-color-backdrop-overlay: rgba(22, 26, 33, 0.72);
+
+  /* Callout / Aside semantic tones calibrated to Nord */
+  --sl-color-blue-low: rgba(136, 192, 208, 0.12);
+  --sl-color-blue: #88c0d0;
+  --sl-color-blue-high: #cde6ee;
+
+  --sl-color-purple-low: rgba(210, 197, 172, 0.12);
+  --sl-color-purple: #d2c5ac;
+  --sl-color-purple-high: #efe7d8;
+
+  --sl-color-green-low: rgba(163, 190, 140, 0.12);
+  --sl-color-green: #a3be8c;
+  --sl-color-green-high: #d7e6cb;
+
+  --sl-color-orange-low: rgba(235, 203, 139, 0.13);
+  --sl-color-orange: #ebcb8b;
+  --sl-color-orange-high: #f6e6c5;
+
+  --sl-color-red-low: rgba(191, 97, 106, 0.14);
+  --sl-color-red: #bf616a;
+  --sl-color-red-high: #e8b8bd;
+
+  --sl-content-width: 47rem;
+}
+
+:root[data-theme='light'],
+[data-theme='light'] ::backdrop {
+  /* Warm paper-gray palette with WCAG AA+ contrast */
+  --apsis-base: #f6f5f2;
+  --apsis-base-deep: #ece9e2;
+  --apsis-base-sidebar: #efede8;
+  --apsis-surface: #fbfaf8;
+  --apsis-surface-raised: #ffffff;
+  --apsis-crystal-line: rgba(31, 36, 45, 0.1);
+  --apsis-crystal-line-strong: rgba(31, 36, 45, 0.18);
+  --apsis-crystal-fill: rgba(31, 36, 45, 0.03);
+  --apsis-crystal-hover: rgba(31, 36, 45, 0.06);
+  --apsis-nav-glass: rgba(246, 245, 242, 0.88);
+
+  --apsis-ink: #1f242d;
+  --apsis-ink-strong: #151920;
+  --apsis-ink-dim: #363e4a;
+  --apsis-ink-muted: #555e6d;
+
+  --apsis-warm: #8c6d3f;
+  --apsis-warm-text: #73572f;
+  --apsis-warm-soft: rgba(140, 109, 63, 0.11);
+  --apsis-warm-border: rgba(140, 109, 63, 0.34);
+  --apsis-on-warm: #faf9f6;
+
+  --apsis-link: #2b6778;
+  --apsis-link-hover: #1f4f5d;
+  --apsis-link-underline: rgba(43, 103, 120, 0.38);
+
+  --sl-color-white: var(--apsis-ink-strong);
+  --sl-color-gray-1: var(--apsis-ink);
+  --sl-color-gray-2: var(--apsis-ink-dim);
+  --sl-color-gray-3: var(--apsis-ink-muted);
+  --sl-color-gray-4: #76808f;
+  --sl-color-gray-5: #d9d5cc;
+  --sl-color-gray-6: var(--apsis-base-sidebar);
+  --sl-color-gray-7: var(--apsis-base);
+  --sl-color-black: var(--apsis-base);
+
+  --sl-color-accent-low: #efe7da;
+  --sl-color-accent: var(--apsis-warm);
+  --sl-color-accent-high: var(--apsis-warm-text);
+
+  --sl-color-text: var(--apsis-ink);
+  --sl-color-text-accent: var(--apsis-warm-text);
+  --sl-color-text-invert: var(--apsis-on-warm);
+
+  --sl-color-bg: var(--apsis-base);
+  --sl-color-bg-nav: var(--apsis-base-deep);
+  --sl-color-bg-sidebar: var(--apsis-base-sidebar);
+  --sl-color-bg-inline-code: #e8e5dd;
+  --sl-color-bg-accent: var(--apsis-warm);
+
+  --sl-color-hairline-light: var(--apsis-crystal-line);
+  --sl-color-hairline: var(--apsis-crystal-line);
+  --sl-color-hairline-shade: rgba(31, 36, 45, 0.12);
+  --sl-color-backdrop-overlay: rgba(31, 36, 45, 0.42);
+
+  --sl-color-blue-low: #e3eff3;
+  --sl-color-blue: #2b6778;
+  --sl-color-blue-high: #1c4754;
+
+  --sl-color-purple-low: #f0e8da;
+  --sl-color-purple: #8c6d3f;
+  --sl-color-purple-high: #5e4725;
+
+  --sl-color-green-low: #e6f0e3;
+  --sl-color-green: #467248;
+  --sl-color-green-high: #2a4b2c;
+
+  --sl-color-orange-low: #f5ebd8;
+  --sl-color-orange: #9c6b21;
+  --sl-color-orange-high: #664512;
+
+  --sl-color-red-low: #f5e3e5;
+  --sl-color-red: #a33e47;
+  --sl-color-red-high: #6c242b;
+}
+
+/* Global smoothness & selection */
+html {
+  background-color: var(--sl-color-bg);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  background-color: var(--sl-color-bg);
+  color: var(--sl-color-text);
+  overflow-x: clip;
+}
+
+::selection {
+  background: var(--apsis-warm-soft);
+  color: var(--sl-color-white);
+}
+
+/* Subtle rain-night atmosphere vignette in dark mode only */
+:root:not([data-theme='light']) body {
+  background-image:
+    radial-gradient(60% 42% at 80% 0%, rgba(136, 192, 208, 0.055), transparent 72%),
+    radial-gradient(45% 32% at 15% 100%, rgba(210, 197, 172, 0.045), transparent 70%);
+  background-attachment: fixed;
+}
+
+/* Frosted crystal top navigation bar */
+header.header {
+  background-color: var(--apsis-nav-glass);
+  border-bottom: 1px solid var(--apsis-crystal-line);
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+}
+
+.site-title {
+  color: var(--sl-color-white);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  gap: 0.625rem;
+}
+
+.site-title img {
+  height: 1.75rem;
+  width: 1.75rem;
+}
+
+/* Sidebar & right TOC */
+.sidebar-pane {
+  background-color: var(--sl-color-bg-sidebar);
+  border-inline-end: 1px solid var(--apsis-crystal-line);
+}
+
+.sidebar-content a {
+  border-radius: 0.5rem;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.sidebar-content a:hover,
+.sidebar-content a:focus-visible {
+  background-color: var(--apsis-crystal-hover);
+  color: var(--sl-color-white);
+}
+
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:hover,
+.sidebar-content a[aria-current='page']:focus-visible {
+  background-color: var(--apsis-warm-soft);
+  color: var(--sl-color-text-accent);
+  font-weight: 600;
+  border: 1px solid var(--apsis-warm-border);
+}
+
+/* Right Table of Contents */
+starlight-toc a[aria-current='true'] {
+  color: var(--sl-color-text-accent);
+  font-weight: 600;
+}
+
+/* Prose typography & links */
+.sl-markdown-content {
+  color: var(--sl-color-text);
+}
+
+.sl-markdown-content a:not(.sl-anchor-link):not([class*='action']):not([class*='card']) {
+  color: var(--apsis-link);
+  text-decoration: underline;
+  text-decoration-color: var(--apsis-link-underline);
+  text-underline-offset: 0.22em;
+  transition: color 150ms ease, text-decoration-color 150ms ease;
+}
+
+.sl-markdown-content a:not(.sl-anchor-link):not([class*='action']):not([class*='card']):hover {
+  color: var(--apsis-link-hover);
+  text-decoration-color: currentColor;
+}
+
+.sl-markdown-content :not(pre) > code {
+  border: 1px solid var(--apsis-crystal-line);
+  border-radius: 0.35rem;
+  padding: 0.12em 0.42em;
+  font-size: 0.875em;
+}
+
+.sl-markdown-content blockquote {
+  border-inline-start: 3px solid var(--apsis-warm-border);
+  background-color: var(--apsis-crystal-fill);
+  padding: 0.75rem 1rem;
+  border-radius: 0 0.5rem 0.5rem 0;
+}
+
+.sl-markdown-content table {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+@media (min-width: 50rem) {
+  .sl-markdown-content table {
+    display: table;
+    table-layout: auto;
+  }
+}
+
+.sl-markdown-content th {
+  background-color: var(--apsis-crystal-fill);
+  color: var(--sl-color-white);
+  white-space: nowrap;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+  border-color: var(--apsis-crystal-line);
+  vertical-align: top;
+}
+
+.sl-markdown-content td code,
+.sl-markdown-content th code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Starlight LinkCard & Card refinement */
+.sl-link-card,
+article.card {
+  background-color: var(--apsis-crystal-fill);
+  border: 1px solid var(--apsis-crystal-line);
+  border-radius: 0.75rem;
+  transition: border-color 180ms ease, background-color 180ms ease, transform 180ms ease;
+}
+
+.sl-link-card:hover {
+  border-color: var(--apsis-warm-border);
+  background-color: var(--apsis-crystal-hover);
+  transform: translateY(-1px);
+}
+
+.sl-link-card .title {
+  color: var(--sl-color-white);
+}
+
+.sl-link-card .description {
+  color: var(--sl-color-gray-3);
+}
+
+.sl-link-card .icon {
+  color: var(--sl-color-text-accent);
+}
+
+/* Pagination links */
+.pagination-links a {
+  background-color: var(--apsis-crystal-fill);
+  border: 1px solid var(--apsis-crystal-line);
+  border-radius: 0.75rem;
+  transition: border-color 180ms ease, background-color 180ms ease;
+}
+
+.pagination-links a:hover {
+  border-color: var(--apsis-warm-border);
+  background-color: var(--apsis-crystal-hover);
+}
+
+/* Search button & Pagefind modal polish */
+site-search button[data-open-modal] {
+  background-color: var(--apsis-crystal-fill);
+  border: 1px solid var(--apsis-crystal-line);
+  border-radius: 0.5rem;
+  color: var(--sl-color-gray-3);
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease;
+}
+
+site-search button[data-open-modal]:hover {
+  border-color: var(--apsis-crystal-line-strong);
+  background-color: var(--apsis-crystal-hover);
+  color: var(--sl-color-white);
+}
+
+site-search dialog {
+  border: 1px solid var(--apsis-crystal-line-strong);
+  border-radius: 0.875rem;
+  background-color: var(--sl-color-bg-sidebar);
+}
+
+/* Language & Theme select clarity */
+starlight-lang-select label {
+  --sl-select-width: 8.5em !important;
+}
+
+starlight-theme-select label {
+  --sl-select-width: 7em !important;
+}
+
+starlight-lang-select select,
+starlight-theme-select select {
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  border-radius: 0.45rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+}
+
+starlight-lang-select select:focus-visible,
+starlight-theme-select select:focus-visible {
+  outline: 2px solid var(--apsis-warm);
+  outline-offset: 2px;
+}
+
+/* Responsive safety for narrow mobile viewports (390x844) */
+@media (max-width: 49.99rem) {
+  .site-title {
+    font-size: 1rem;
+    gap: 0.45rem;
+  }
+
+  .site-title img {
+    height: 1.5rem;
+    width: 1.5rem;
+  }
+
+  .main-pane {
+    min-width: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

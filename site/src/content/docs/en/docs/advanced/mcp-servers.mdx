@@ -1,0 +1,189 @@
+---
+title: MCP Servers & Credentials
+description: Connect local stdio, remote streamable-http, and OAuth 2.1 MCP servers in Apsis with on-demand tool loading and credential references.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+MCP (Model Context Protocol) lets your Partners call external tools and read external data sources. In Apsis, the host-level `mcp-manager` owns all global MCP servers, reading its configuration from `$DSH_HOME/profiles/apsis/cordis.patch.yml`. Saving the file hot-reloads servers and updates the UI automatically with no app restart.
+
+Every tool exposed by a server is namespaced under that server's name as `mcp__<serverName>__<rawName>`.
+
+## Three connection modes
+
+Choose a connection mode based on where the server runs and how it authenticates.
+
+<Tabs>
+  <TabItem label="Local command (stdio)">
+    Best for local command-line servers launched with `npx`, `uvx`, `node`, or a compiled binary.
+
+    - Each item in `args` is passed directly to the process as an array element with no shell splitting, safely preserving spaces, empty strings, and newlines.
+    - Before spawning the child process, the host strips sensitive environment variables (names matching `KEY`, `PASSWORD`, `SECRET`, or `TOKEN`) and all `DSH_*` variables, then merges your explicit `env` entries.
+
+    ```yaml
+    - id: mcp-manager
+      config:
+        servers:
+          my-stdio-mcp:
+            transport: stdio
+            command: npx
+            args: ['-y', '@example/mcp-server']
+            env:
+              API_TOKEN: '${credential:MY_SERVICE_TOKEN}'
+            cwd: ''
+            enabled: true
+            startupTimeoutMs: 30000
+    ```
+  </TabItem>
+  <TabItem label="Remote server (streamable-http)">
+    Connects directly to a remote `http://` or `https://` MCP endpoint. Supports **static request headers** or **native OAuth 2.1** (pick one per server—never combine `oauth` with a static `Authorization` header).
+
+    ```yaml
+    - id: mcp-manager
+      config:
+        servers:
+          # Option A: Static Bearer token via credential placeholder
+          my-remote-mcp:
+            transport: streamable-http
+            url: https://mcp.example.com/mcp
+            headers:
+              Authorization: 'Bearer ${credential:MY_REMOTE_MCP_TOKEN}'
+            toolLoading: eager
+            enabled: true
+
+          # Option B: Native OAuth 2.1 (host manages browser sign-in and token refresh)
+          my-native-oauth-mcp:
+            transport: streamable-http
+            url: https://oauth-mcp.example.com/mcp
+            oauth:
+              credentialKey: mcp-client/my-native-oauth-mcp
+              scope: read:all
+              requestTimeoutMs: 10000
+              authorizationTimeoutMs: 600000
+            toolLoading: on-demand
+            enabled: true
+    ```
+  </TabItem>
+  <TabItem label="Browser OAuth bridge (mcp-remote)">
+    When a remote server relies on a custom browser OAuth flow that does not fit native `oauth`, bridge it over `stdio` using local `mcp-remote`.
+
+    - First-time `npx` installation plus browser sign-in often exceeds the default `30000 ms` limit; raise `startupTimeoutMs` to `60000`.
+    - Once authorized, `mcp-remote` caches refresh tokens in `~/.mcp-auth` and renews them automatically on future launches.
+    - If you switch to native `streamable-http` OAuth later, keep the same server name so every `mcp__<serverName>__*` tool name stays unchanged.
+
+    ```yaml
+    - id: mcp-manager
+      config:
+        servers:
+          my-oauth-mcp:
+            transport: stdio
+            command: npx
+            args: ['-y', 'mcp-remote', 'https://oauth-mcp.example.com/mcp']
+            startupTimeoutMs: 60000
+            enabled: true
+    ```
+  </TabItem>
+</Tabs>
+
+## Tool loading: `eager` vs. `on-demand`
+
+Each server entry supports a `toolLoading` setting that controls when its tool schemas enter the conversation context.
+
+| Strategy | Behavior | Best for |
+| :--- | :--- | :--- |
+| `eager` (default) | Injects all tools into every turn's tool catalog as soon as the server connects | Frequently used core servers with a small tool surface |
+| `on-demand` | Defers schema expansion until a Partner explicitly requests the server's tools | Servers exposing dozens of endpoints or used only occasionally, reducing prompt token overhead |
+
+## Credential references and secret isolation
+
+Apsis enforces **zero plaintext secrets** in configuration files. Across `env`, `headers`, `url`, `command`, `args`, and `cwd`, write every API key or token as a credential placeholder:
+
+```text
+${credential:REF}
+```
+
+`REF` must start with a letter or underscore and contain only letters, digits, and underscores (for example, `${credential:GITHUB_TOKEN}`).
+
+### How credentials are stored and resolved
+
+1. **Config and secret separation**: `cordis.patch.yml` stores only the `${credential:REF}` reference. Actual secrets are saved via the UI into `$DSH_HOME/.credentials.yaml` and never appear in plaintext in configs or logs.
+2. **Automatic reconnect from `waiting-credentials`**: If a server references an unset credential, it enters a quiet **Waiting for credentials** state instead of crash-looping or burning retries. Open **Settings → MCP**, find the credential badge, and enter the secret—the client detects the update, resolves the template, connects, and syncs tools automatically.
+3. **Automatic redaction and global scope**: Connection errors and tool failure logs replace resolved secrets with `[redacted]`. Updating or clearing a credential applies globally to every MCP server and model provider referencing that name. Credentials read from system environment variables are labeled **Environment variable (read-only)**.
+
+<Aside type="caution" title="Never store plaintext tokens in config files">
+  When editing configs by hand or via scripts, always use `${credential:REF}` instead of raw secrets. Malformed `${...}` placeholders are rejected at validation time before anything is written.
+</Aside>
+
+## Managing MCP servers
+
+### Visual setup in Settings → MCP
+
+Open **Settings → MCP** from the left rail to handle day-to-day server management:
+
+- **Create and edit**: Add local command (`stdio`) or remote (`HTTP`) servers, add/remove/reorder launch arguments individually, and insert `${credential:REF}` placeholders with the credential picker.
+- **Advanced connection options**: Tune working directory, startup timeout (default `30000 ms`), per-call timeout (default `60000 ms`), shutdown cleanup timeout (default `5000 ms`), plus reconnect backoff delay and max retries.
+- **Live status and probing**: Each server card shows connected tool counts, missing credentials, and reconnect progress in real time. Click **Test** to run a live handshake and inspect discovered tools, or toggle and restart servers individually.
+
+To set `toolLoading: on-demand` or a native `oauth` block, use chat-assisted setup or the helper script below; saved changes sync straight back to this page.
+
+### Chat-assisted setup with a Partner
+
+Click **Settings → MCP → Create in chat**, or in **Task mode** (`apsis-task`) / **Creator mode** (`apsis-creator`) share the server command, endpoint URL, or docs link. Your Partner handles the full safe-config workflow:
+
+1. Loads the built-in `apsis-doc` skill automatically.
+2. Runs the bundled `apsis-config-helper.mjs` for **YAML AST merging**: acquires a file lock, writes a `cordis.patch.yml.bak` backup, updates only the target entry while preserving comments, other plugin lines, and `!!js` expressions, and blocks any path resolving to `~/.dsh`.
+3. Lets hot-reload start the server, then guides you to enter the corresponding `${credential:REF}` secret in **Settings → MCP**.
+
+> Do not overwrite `cordis.patch.yml` as a whole file by hand. In Cordis patch syntax, redeclaring `- id: mcp-manager` replaces the entire `config` object for that node, wiping out existing servers or breaking dynamic expressions.
+
+```bash
+# Validate config syntax and structure (inside an Apsis session, $DSH_HOME is detected automatically—no --home needed)
+node "$HELPER" --json validate
+
+# Add or merge a stdio MCP server
+node "$HELPER" --json mcp upsert \
+  --name my-stdio-mcp \
+  --transport stdio \
+  --command npx \
+  --arg -y \
+  --arg @example/mcp-server \
+  --env 'SERVICE_API_KEY=${credential:MY_SERVICE_KEY}'
+
+# Add a streamable-http server with native OAuth 2.1 and on-demand tool loading
+node "$HELPER" --json mcp upsert \
+  --name my-native-oauth-mcp \
+  --transport streamable-http \
+  --url https://oauth-mcp.example.com/mcp \
+  --oauth-credential-key mcp-client/my-native-oauth-mcp \
+  --oauth-scope read:all \
+  --tool-loading on-demand
+
+# Register an mcp-remote browser OAuth bridge (60 s budget for cold start and sign-in)
+node "$HELPER" --json mcp upsert-oauth-bridge \
+  --name my-oauth-mcp \
+  --url https://oauth-mcp.example.com/mcp \
+  --startup-timeout-ms 60000
+```
+
+### Three-step verification before use
+
+`mcp list` reads only the static configuration file and does not verify that the server process is reachable. After adding or editing a server, run these three checks:
+
+1. **Static validation**: Confirm the config structure, transport fields, and `${credential:REF}` syntax pass validation.
+2. **Live connectivity check**: Verify the card in **Settings → MCP** enters the connected state with a tool count, or click **Test** for a live handshake.
+3. **End-to-end call**: Start a new session (or refresh the tool list) and run a lightweight read-only `mcp__<serverName>__*` call to confirm a valid response.
+
+<details>
+<summary>Under the hood: Global <code>mcp-manager</code> vs. bundle-scoped MCP clients</summary>
+
+- **Default to `mcp-manager`**: Servers in `$DSH_HOME/profiles/apsis/cordis.patch.yml` are host-managed, support hot-reload, and get full status tracking, testing, toggles, and credential management in **Settings → MCP**.
+- **Bundle-scoped `dsh-mcp-client`**: Place an MCP server inside a local custom bundle only when it must stay strictly scoped to a **single custom mode preset** and hidden from all other modes. Plugin-scoped entries cannot be edited in **Settings → MCP**.
+- **Naming and reserved keys**: Server names must match `/^[A-Za-z0-9_-]{1,32}$/` (1–32 ASCII letters, digits, underscores, or hyphens). Reserved keys such as `__proto__` and `__jsExpr` are rejected in server names, `env`, and `headers`.
+
+</details>
+
+## Further reading
+
+- [Skills, Workshop & Custom Modes](/en/docs/advanced/skills-and-presets/) — Explore local custom bundles and the on-demand `apsis-doc` skill
+- [Privacy & Security Model](/en/docs/reference/privacy-and-security/) — Read how `$DSH_HOME/.credentials.yaml` and local secret isolation work
+- [Data Directory, Isolation Modes & File Layout](/en/docs/reference/data-and-storage/) — Inspect the full directory layout containing `cordis.patch.yml`

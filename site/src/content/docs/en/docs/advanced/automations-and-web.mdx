@@ -1,0 +1,126 @@
+---
+title: Automations, Web Search & Workbench Tools
+description: Configure 6 background automation triggers, route web search with apsis-auto, use the Task-mode browser with handoff guardrails, and work in the right-pane workbench.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Apsis can wake your Partners in the background on schedules, script probes, or local events—while routing web searches to the best available provider and bringing terminals, file trees, an offline artifact canvas, and live browser previews into the right-hand workbench.
+
+## Background automations (Workshop → Automations)
+
+Open **Workshop → Automations** from the left rail to create, toggle, test-run, and inspect run history for all background tasks. You can also ask a Partner in chat to create rules for you using the `trigger_control` tool.
+
+### 6 trigger types
+
+| Trigger type | Best for | Key options and behavior |
+| :--- | :--- | :--- |
+| **Schedule** (`schedule`) | Daily digests and fixed-time checks | Supports daily, weekday, weekly, fixed intervals, and standard 5-field cron expressions |
+| **Heartbeat** (`heartbeat`) | Periodic light check-ins and proactive greetings | Configurable min/max random interval, plus quiet avoidance after recent conversations |
+| **Script probe** (`script_probe`) | Watching APIs, Git updates, or local metrics | Runs a local `node` or `python` script on an interval (default 15 s timeout); no-change runs log `probe_noop` at **0 token cost**, waking the model only on a match |
+| **File watch** (`file_watch`) | Reacting to new docs or output changes in a folder | Watches local files or directories with `1500 ms` default debounce, ignore rules, and output-directory exclusion to prevent self-triggering loops |
+| **Local webhook** (`webhook`) | Triggering from local scripts, CI, or local tools | Dedicated endpoint `/api/apsis/triggers/hooks/<hookId>` accepting loopback requests only |
+| **Return after time away** (`presence_return`) | Picking up context when you return to the window | Configurable minimum away time and cooldown; wakes once when you return |
+
+#### Local webhook specification
+
+Local webhooks accept **`POST` requests from loopback addresses only** (`127.0.0.1` / `::1`) with a `64 KiB` body limit. Authenticate using either `Authorization: Bearer <token>` or the `X-Apsis-Hook-Token` header. Use the exact port shown on the rule card (`3181` by default in production mode), where you can reveal or rotate the token anytime:
+
+```bash
+curl -X POST http://127.0.0.1:3181/api/apsis/triggers/hooks/<hookId> \
+  -H "Authorization: Bearer <your-hook-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"event":"build_done","summary":"Local build finished"}'
+```
+
+### Context modes, notification channels, and guardrails
+
+Every rule lets you pick its execution model and anti-interruption boundaries:
+
+- **Two context modes**:
+  - **Continuous (`continuous`)**: Reuses a dedicated session for the rule—ideal for recurring checks that build on earlier runs.
+  - **Stateless (`stateless`)**: Executes fresh each time (optionally attaching recent run summaries) to save tokens and prevent history buildup.
+- **Three built-in notification channels**: **Dedicated session dot** (`session`), Home screen **"While you were away"** (`home-away`), and **OS desktop notifications** (`desktop-os`).
+- **Safety and cost guardrails**: Global one-click pause, 24-hour quiet hours (for example, `23:00`–`07:30`), daily run caps, per-run cooldown, global concurrency cap (default `3`, range `1–16`), and three guardrail profiles (`convenient` / `strict` / `custom`). Text coming from external files, scripts, or webhooks is isolated as untrusted data before prompt injection.
+
+## Smart web search (`apsis-auto`) and local page fetch
+
+Open **Settings → Web Search** to toggle web search, check which channel is active for your current model, and click **Test search** to verify live sources and latency.
+
+Apsis routes searches through the `apsis-auto` smart router in priority order and falls back automatically when a native channel fails:
+
+1. **DeepSeek official search (`deepseek-search-api`)**: DeepSeek sessions use the official search API directly. If you configure `DEEPSEEK_API_KEY` in **Settings → Models** and turn on **Cross-model reuse** in Web Search settings, any other model can reuse this channel (only the generated search query is sent—never transcripts from other providers). DeepSeek account login alone cannot be reused across models.
+2. **Route-A native model grounding** (**Prefer native model search** is enabled by default): When chatting with any of these four providers using a configured API key, Apsis reuses that key for native search grounding without third-party engine setup:
+   - **Gemini** (`gemini-grounding`)
+   - **OpenAI** (`openai-web-search`, excluding ChatGPT OAuth channels)
+   - **Anthropic** (`claude-web-search`, **standard API keys only**—explicitly rejects OAuth tokens)
+   - **OpenRouter** (`openrouter-online`)
+3. **4 third-party engines and runtime fallback**: Configure **Bocha**, **Tavily**, **Brave Search**, or a **self-hosted SearXNG** (`http://` or `https://` URL). When a model has no native search (including the other 40+ built-in providers and custom endpoints), or a native channel fails at runtime with `401`, `403`, `404`, or an unsupported-tool error, Apsis falls back automatically to your preferred or next ready third-party engine.
+
+<Aside type="tip" title="Local web_fetch stays available">
+  Page content fetching runs through the built-in free local `http` provider. Even when you disable **Enable web search** in **Settings → Web Search**, your Partner can still read public URLs you send directly in chat.
+</Aside>
+
+## Dedicated browser automation (Task mode only)
+
+When static page fetching cannot handle dynamic rendering, form interactions, or logged-in pages, **Task mode (`apsis-task`)** provides a dedicated CDP browser tool. It leaves zero resident processes idle and cold-starts only when first invoked.
+
+### Launch modes and parameters (Settings → Browser)
+
+- **Local headless lazy launch (default)**: Auto-detects local Chrome, Edge, or Brave (or accepts a custom binary path), runs headless in the background (`1280×800` viewport), and exits automatically after an idle period (default `15` minutes, range `1–240`) to free memory.
+- **Attach to remote CDP**: To reuse a browser started with remote debugging enabled, enter a **Custom remote CDP URL** (`http://`, `https://`, `ws://`, or `wss://`, such as `http://127.0.0.1:9222`) and click **Test connection**.
+
+### All 17 browser actions
+
+| Category | Actions |
+| :--- | :--- |
+| Navigation & reading | `open` · `snapshot` · `read` · `screenshot` · `tabs` |
+| Interaction | `click` · `type` · `press` · `scroll` · `wait` · `upload` |
+| Debugging & downloads | `eval` · `downloads` · `console` · `network` |
+| Handoff & teardown | `handoff` · `close` |
+
+### Live preview and human handoff
+
+Open the browser preview tab in the right pane to watch the live page. When a workflow hits an account login, QR code, or CAPTCHA:
+
+- Your Partner can call `handoff` to pause and ask you to step in. You can also click, drag, scroll, and type directly on the live preview canvas anytime, or pop out a full visible browser window.
+- During human handoff, the AI will not fight over page control. Once sign-in or verification is complete, click **Done & hand back to AI** to resume from the current page immediately.
+
+<Aside type="caution" title="Hard browser security guardrails">
+  The dedicated browser enforces three hard protections across the tool and network layers:
+
+  1. **Protocol and address filtering**: Permits only `http:`, `https:`, and `about:blank`. Blocks cloud metadata endpoints and Apsis's own loopback port (without blocking your own local dev servers).
+  2. **Password-field protection**: Hard-blocks `type` and `press` into password or credential fields (checking focus across Shadow DOM boundaries) and disables `eval` whenever a page contains a filled password field. Always enter passwords yourself during human handoff.
+  3. **Workspace upload boundary**: `upload` resolves real paths and permits uploading files strictly inside the active workspace.
+</Aside>
+
+## Right-pane workbench: Terminal, file tree, Artifact Canvas & document preview
+
+Click the panel buttons at the top of **This conversation** in the right sidebar to open tools as tabs, and drag tabs into split panes to view them side by side.
+
+<Tabs>
+  <TabItem label="Native multi-shell terminal">
+    Auto-detects installed shells (such as PowerShell, Git Bash, zsh, and bash). Switch shells from the dropdown and run builds, tests, or Git commands directly inside the current session's workspace.
+  </TabItem>
+  <TabItem label="File tree & diff review">
+    Browse workspace directories and click files to preview them in the right pane. Every file modified by your Partner in the current session is listed under **This conversation → Workspace changes**, with direct access to the code Diff review view.
+  </TabItem>
+  <TabItem label="Artifact Canvas">
+    Automatically detects and renders **HTML**, **SVG**, **Mermaid**, **React (JSX/TSX)**, and **Markdown** artifacts produced in chat:
+
+    - Switch across versions, preview desktop / tablet (`768 px`) / mobile (`390 px`) viewports, toggle dark or light canvas backgrounds, and inspect source code alongside the preview.
+    - Export SVG, PNG, or HTML in one click, copy source, or save directly to the workspace.
+    - **Strict offline sandbox**: Artifacts run in **Offline only** mode by default, blocking all outbound network traffic. If a demo needs external static assets, toggle **Allow external links** for that single artifact to permit external HTTPS requests while keeping local ports and local files blocked.
+  </TabItem>
+  <TabItem label="Markdown & local document preview">
+    - **Markdown & Mermaid**: Opening `.md` or `.markdown` files in the workspace activates the built-in `apsis-markdown-mermaid` extension, rendering inline Mermaid diagrams and resolving relative image paths.
+    - **Local document preview & conversion**: Task mode mounts upstream document tools (`document_render`, `document_convert`, `document_recalculate`) and the document preview panel, backed by a managed or local Python runtime for common office files. Exact directly previewable Office extensions depend on your runtime environment and upstream component support.
+  </TabItem>
+</Tabs>
+
+## Further reading
+
+- [Chat Workflow & Productivity](/en/docs/guides/chat-workflow/) — Explore side questions (`/btw`), streaming large media attachments, and prompt re-editing
+- [MCP Servers & Credentials](/en/docs/advanced/mcp-servers/) — Connect additional external tools and data sources
+- [Shortcuts & Slash Commands](/en/docs/reference/shortcuts-and-commands/) — Look up keyboard shortcuts for the right-pane file tree, terminal, and more
+- [Privacy, Local Data & Security Model](/en/docs/reference/privacy-and-security/) — Review the full outbound network inventory and offline security boundaries

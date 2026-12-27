@@ -1,0 +1,127 @@
+---
+title: 隐私边界、本地数据与安全模型
+description: Apsis 的凭据隔离、无痕会话与客厅记忆边界、执行权限与目录隔离界定、遥测禁用清单、外网访问清单与功能级安全围栏。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+本页说明 Apsis（星回）的数据归属、凭据存储、记忆隔离、执行权限边界、网络访问范围与各功能模块的安全围栏。
+
+## 凭据管理与渠道隔离
+
+| 维度 | 契约行为 |
+| :--- | :--- |
+| **本地凭据库** | 所有经界面保存的模型 API Key 与 MCP 密钥存入 **`$DSH_HOME/.credentials.yaml`**；界面不回显已保存的明文值。底层落盘权限与存储实现由上游 `@deepseek-ai/dsh-credentials` 管理。 |
+| **配置引用语法** | `cordis.patch.yml` 等配置文件仅保留 `${credential:REF}` 占位符（`REF` 匹配 `/^[A-Za-z_][A-Za-z0-9_]*$/`），不写入明文密钥；错误诊断与工具输出自动将已解析凭据遮盖为 `[redacted]`。 |
+| **环境变量回退** | 若操作系统环境变量或 `.env` 文件已设置对应密钥，设置页标注来源为「环境变量 / .env 文件」；在本地凭据库保存新值后立即覆盖环境变量回退。 |
+| **子进程凭据擦除** | 启动 `stdio` MCP 服务器与通用 ACP 子代理前，自动从父进程环境剥离匹配 `/KEY\|PASSWORD\|SECRET\|TOKEN/i` 与 `DSH_*` 的变量，仅合并显式声明的 `config.env`。 |
+| **DeepSeek 三通道隔离** | `deepseek-account`（账号）、`deepseek-official`（`DEEPSEEK_API_KEY`）与第三方中转（独立 `DEEPSEEK_RELAY_API_KEY`）凭据严格隔离；账号登录不可跨模型复用于联网搜索 API。 |
+| **Anthropic 联网禁 OAuth** | `claude-web-search` 联网接地通道仅接受 API Key 凭据，运行期显式拦截 OAuth Token。 |
+| **Google AI Ultra 显式门控** | `google-ai-ultra` 默认关闭且仓库无内置 OAuth 客户端密钥，须同时满足显式启用、接受条款与用户自备凭据引用。 |
+
+## 记忆隐私边界与不可逆擦除
+
+### 无痕会话与单调降级
+
+- 会话记忆模式提供三档：**开启（`write`）**、**只读（`readonly`）**、**关闭（`incognito`）**，首条消息发送后永久锁定。
+- **无痕会话（`incognito`）**既不检索注入已有长期记忆，也不会写入任何原子记忆、衔接摘要或叙事日记。
+- 会话分支（Fork）与 `/btw` 旁路追问只允许保持或单调降级记忆权限（落至 `readonly` 或 `incognito`），防止派生分支向主记忆回写污染。
+
+### 客厅私密记忆物理隔离
+
+- 多伙伴客厅房间仅允许 `readonly` 或 `incognito` 记忆模式，绝不反向写入私有记忆。
+- 每次轮到某位伙伴发言前，纯函数 `projectMessagesForSpeaker` 独立投影请求上下文：**物理剔除**所有 `visibleTo !== speaker.agentId` 的私有记忆召回块，以及其余伙伴的思考过程与工具调用块，确保跨伙伴私有记忆零泄露。
+
+### 二步遗忘墓碑与日志同步擦除
+
+- 在聊天流溯源卡二步点击「遗忘 → 确认遗忘？」或执行 `/memory forget <itemId>` 时，系统原子执行三步操作：
+  1. 从纯文本 Markdown 文件中删除目标条目（若展示后已被手动编辑，以 `APSIS_MEMORY_FORGET_TEXT_MISMATCH` 拦截防误删）；
+  2. 向 `.forgotten.jsonl` 写入防复生墓碑记录（包含源会话锚点与去停用词后的词元指纹，通过锚点重叠 + `>= 0.72` 词元指纹双闸门阻止后台整理再次写回同一事实）；
+  3. 自动调用 `scrubItems` 擦除 `memory-trace.jsonl` 与 `memory-trace.prev.jsonl` 中关联条目。
+- 级联删除会话（`scrubSessions`）与彻底清理伙伴记忆（`scrubAgent`）同样同步清理诊断日志；记忆目录读写全程校验路径组件，遇符号链接或 Windows Junction 一律返回 `403 APSIS_MEMORY_PERMISSION_DENIED`。
+
+### 本地文件与卸载安全保护
+
+- **Windows 安装与卸载**：覆盖安装与自动更新静默安装均保留全部用户数据；安装器与卸载器硬拦截 `--delete-app-data` 命令行参数；仅交互式手动卸载显示默认不勾选的数据清除复选框，勾选后也仅删除 `%USERPROFILE%\.apsis`、`%APPDATA%\Apsis`、`%LOCALAPPDATA%\@apsis-aidesktop-updater`，并硬保护跳过重解析点、`.apsis-dev`、`.dsh`、`.agents`、`workspaces`、`projects` 及含 `.git`/`.hg`/`.svn`/`*.code-workspace` 的目录。
+- **3D 星图奇点删除**：将工作区恒星拖入归档黑洞中心奇点仅移除 Apsis 内的工作区记录与关联会话，绝不删除或修改本地磁盘上的代码目录与文件。
+
+## 执行权限与目录隔离界定
+
+<Aside type="caution" title="目录隔离不等于操作系统沙箱">
+`--mode`（`prod` / `dev` / `clean` / `custom`）只隔离 Apsis 自身的数据、配置、记忆与浏览器壳目录（并硬拦截 `~/.dsh`），**不构成**操作系统级文件系统或命令行沙箱。
+</Aside>
+
+| 配置项 | Apsis 默认值 | 可选值与切换方式 |
+| :--- | :--- | :--- |
+| **`sandbox-policy.mode`** | `danger-full-access`（界面：**完全放行**） | `read-only`（**只读检查**）、`workspace-write`（**工作区写入**）、`danger-full-access`（**完全放行**） |
+| **`approval.policy`** | 当权限为 `danger-full-access` 时为 `never`；其余模式为 `ask` | 随权限模式自动联动 |
+| **调整入口** | 会话输入区权限盾牌、`/permission` 指令或 `DSH_PERMISSION_MODE` 环境变量 | 随时按需收紧权限 |
+
+- **采用 `danger-full-access` 为默认值的原因**：上游 DSH 的 `workspace-write` 策略在 Windows 上执行终端命令时，会向当前工作区目录写入常驻的 Low 完整性标签（Low Mandatory Level）与专用 ACL，且进程退出后不撤销；若误在桌面、下载或文档目录使用，会导致后续新建文件触发系统安全警告。在 Apsis 中手动切至 `workspace-write` 时，界面会弹出显式二次确认提醒。
+- **对话模式最小工具面**：`apsis-chat` 预设在源头移除文件系统、终端、浏览器、LSP 与子代理工具，仅保留记忆、联网与提问类轻量工具。
+
+## 默认关闭的上游遥测与上报清单
+
+Apsis 默认关闭上游产品遥测、会话日志上传与消息反馈上报：
+
+1. 启动环境默认注入 **`DSH_TELEMETRY_DISABLED=1`**。
+2. 在 `@apsis-ai/bundle-app/cordis.patch.yml` 中显式禁用以下 **9 个上游插件**：
+   - `ui-message-feedback`
+   - `message-feedback`
+   - `command-feedback`
+   - `session-log-deepseek`
+   - `ui-settings-session-log`
+   - `plugin-package-inventory-deepseek`
+   - `session-telemetry-otel`
+   - `desktop-product-telemetry`
+   - `product-analytics`
+3. 上游 Computer Use 插件（`ui-cua`）默认置为 `enabled: false`，不加载桌面自动化原生辅助程序，用户可按需在工坊手动开启。
+
+## 完整外网访问清单（按需触发）
+
+Apsis 在未配置模型、未主动开启对应功能时不发起后台外连。全部可能产生的外网请求如下：
+
+| # | 请求类别 | 目标端点 / 域名 | 触发条件与用户控制 |
+| :--- | :--- | :--- | :--- |
+| 1 | **模型推理与远程向量** | 用户所选 LLM 提供商或 Embedding 接口（支持本地 Ollama 免外网） | 仅在用户发起对话、后台整理或启用远程向量时触发 |
+| 2 | **DeepSeek 账号 OAuth** | DeepSeek 官方授权页 | 仅在用户主动点击「DeepSeek 账号登录」时拉起 |
+| 3 | **联网搜索与网页抓取** | DeepSeek Search API、模型原生接地（Google / OpenAI / Anthropic / OpenRouter）、第三方引擎（Bocha / Tavily / Brave / 自托管 SearXNG）及 `web_fetch` 目标地址 | 仅在对话触发搜索或抓取工具时请求；可在 `设置 → 联网` 管理开关与引擎 |
+| 4 | **本地 ONNX 向量模型首次下载** | 默认 `https://huggingface.co`（或用户自填镜像） | 仅在 `local` 向量模式且 `$DSH_HOME/cache/models/` 缺少模型文件时触发；切换 `disabled` 可零外网纯 FTS5 运行 |
+| 5 | **应用自动更新检查** | 默认 GitHub Releases `https://github.com/Timetraveler0624/apsis`（或构建期 `APSIS_UPDATE_FEED_URL`） | 仅打包 `prod` 模式且开启 `设置 → 系统 → 应用更新 → 自动检查更新` 时触发（启动 30 秒首检，每 4 小时轮询） |
+| 6 | **窗景实时天气同步** | `api.met.no`、`api.open-meteo.com`、`geocoding-api.open-meteo.com`、`nominatim.openstreetmap.org` | 默认关闭；仅在 `设置 → 外观 → 实时天气` 主动绑定城市并切至「真实天气」时触发 |
+| 7 | **透明反馈上报** | 默认 `https://feedback.dangolab.com/v1/apsis`（可由 `APSIS_FEEDBACK_ENDPOINT` 覆盖）及可选 GitHub Issues 页面 | 仅在用户确认弹窗并手动点击提交时发送；绝不静默自动上报 |
+| 8 | **用户扩展与网页任务** | 用户自行配置的远程 MCP 服务器、插件市场、浏览器自动化访问的页面，以及产物画布单件手动放行的外部 HTTPS 资源 | 均由用户显式配置或单次操作触发 |
+
+## 功能级安全围栏
+
+### `/feedback` 自动脱敏与诊断白名单
+
+- **链路安全**：前端提交至本地 `POST /api/apsis/feedback/submit`，由 Host 发起 `12` 秒超时、禁止重定向、不携带 Cookie 的 HTTPS `POST`；提交前提供完整的 JSON 透明预览，离线或服务端不可达时可转跳预填 GitHub Issue 或本地导出 `apsis-feedback.json`。
+- **AI 提议限制**：`draft_feedback` 工具仅生成 5 分钟过期的可编辑弹窗草稿，每段对话最多提议一次，可在 `设置 → 通用 → 反馈` 关闭，永不自动发送。
+- **自动脱敏（`redactFeedback`）**：自动遮盖 URL 内嵌凭据、`Bearer` Token、`?key=`、`api_key` / `token` / `password` / `secret` 键值对、常见密钥前缀（`sk-`、`sk-ant-`、`sk-or-`、`ghp_`、`github_pat_`、`AIza`、`xox*`）、本机用户主目录（替换为 `<HOME>`）与操作系统用户名（替换为 `<USER>`，保留用户主动填写的 `contact` 字段）。
+- **诊断字段严格白名单**：仅在用户勾选附带诊断信息时包含 `appVersion`、`platform`、`arch`、`locale`、`uiMode` 以及可选的 `preset`、`modelProvider`、`modelId`、`errorCategory`、`errorCode`、`errorSummary`；**不包含**对话正文、记忆内容或本地凭据。
+
+### 产物画布离线沙箱
+
+- 右栏产物画布（HTML / SVG / Mermaid / React / Markdown 预览）默认处于严格离线沙箱，阻断全部外部网络请求。
+- 用户可针对**单个产物**显式点击放行外部 HTTPS 静态资源；即使放行，依然硬阻断本机回环地址与本地文件访问。
+
+### 浏览器自动化硬围栏
+
+- 仅挂载于任务模式（`apsis-task`），按需懒启动本机浏览器，空闲默认 `15` 分钟自动关闭。
+- **网络与协议拦截**：拒绝非 `http:`/`https:` 协议、拒绝云元数据 IP/主机、拒绝访问 Apsis 自身监听回环端口。
+- **密码框与凭据保护**：跨 Shadow DOM 深度检测当前焦点与目标元素，工具层硬拒绝向密码框或敏感凭据输入框执行填表（`type`）与击键（`press`）；当页面存在已填内容的密码框时禁止执行 `eval`。
+- **工作区上传限定**：`upload` 动作经 `realpathSync` 严格校验物理路径，仅允许上传当前会话工作区内的文件。
+- **人工接管（`handoff`）**：登录、双因素认证与验证码场景交由用户弹出可见窗口亲自完成，完成后一键交还。
+
+### 本地 Webhook 严格回环鉴权
+
+- 自动化触发器的本地 Webhook 端点 `/api/apsis/triggers/hooks` 严格限定仅接受本机回环源地址（`127.0.0.1`、`::1`、`::ffff:127.0.0.1`），拒绝来自局域网或公网的连接。
+- 每次调用均强制校验 `Authorization: Bearer <token>` 或 `x-apsis-hook-token` 请求头，令牌可在 `工坊 → 自动化` 随时查看或轮换。
+- 请求体硬上限为 **`64 KiB`**。
+
+## 延伸阅读
+
+- [数据目录、隔离模式与文件结构](/docs/reference/data-and-storage/)
+- [常见问题与排障手册](/docs/reference/troubleshooting/)
+- [连接外部工具（MCP）](/docs/advanced/mcp-servers/)

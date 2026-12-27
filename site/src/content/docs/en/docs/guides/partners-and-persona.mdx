@@ -1,0 +1,107 @@
+---
+title: Partners & Personas
+description: Create and reorder independent AI Partners, manage built-in SOUL.md or linked external Markdown personas, configure My Identities, and recover Idle Memories after deleting a Partner.
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Each **Partner** in Apsis maintains its own persona, long-term memory, default model, and conversation history. You can keep a code-review Partner, a writing editor, and an everyday chat Partner side by side without their personalities or memories bleeding into one another.
+
+## Creating, identifying, and reordering Partners
+
+Open **Partners** from the left navigation rail to create or manage Partners. A profile holds a display name, avatar (PNG / JPEG / WebP, built-in icon, or Emoji), accent color, short bio, home greeting, and an optional dedicated primary model. If left unset, the Partner inherits the default primary model from `Settings → Models`.
+
+### Immutable `agentId`
+
+Every Partner is assigned a unique `agentId` at creation (starts with a lowercase letter or digit; accepts lowercase letters, digits, `-`, and `_`; up to 48 characters). Leave it blank to generate one from the display name—Chinese names are transliterated to pinyin automatically.
+
+- `agentId` maps directly to the Partner's configuration and memory folders on disk and **cannot be changed after creation**.
+- Display name, avatar, bio, model, and persona text can be updated anytime without affecting existing memory links.
+
+### Reordering Partners
+
+Drag Partner avatars directly in the left navigation rail to change their display order. With keyboard focus on a Partner avatar in the left rail, press `Alt+↑` / `Alt+↓` to move it up or down.
+
+### Flexible before turn one, locked after sending
+
+In a blank session, you can switch the Partner, mode preset, and memory mode freely before sending your first message. Once the first message is sent, the session locks its Partner, persona snapshot, active **My Identities** profile, and mode preset. This keeps the system prompt prefix constant for the life of the thread so model prompt caching stays intact.
+
+If a casual chat turns into hands-on engineering work, select **Hand off to task** from the session menu or type `/mode task`. Apsis summarizes the current context and opens a linked task session.
+
+## Dual-track persona management
+
+Switch to the **Settings** tab on a Partner's detail page to choose between two persona modes: **Custom** and **Link external Markdown**.
+
+### Custom (managed `SOUL.md`)
+
+Best when you want to author and tune a Partner's character directly inside Apsis. Each Partner gets its own local `SOUL.md` file (up to 64 KiB).
+
+- **20-snapshot history**: Every save records a historical version, keeping up to **20 snapshots**. Consecutive manual edits within 3 minutes merge into a single snapshot so minor phrasing tweaks do not clutter the history.
+- **Preview and roll back anytime**: If a revision pushes the tone in the wrong direction, compare earlier snapshots and restore a previous version in one click.
+
+### Link external Markdown
+
+If you already maintain character prompts or behavioral guidelines in an Obsidian vault, Git repository, or local notes folder, switch to **Link external Markdown** and point directly to a local `.md` file.
+
+- **Offline read-only cache**: On every sync, Apsis stores a local read-only copy. If an external drive is unplugged, cloud sync lags, or the path is temporarily unreachable, chat falls back to that cached copy instead of blocking messages.
+- **Lossless unlinking**: When detaching from an external file later, the unlink dialog offers an option to copy the external file's contents so the latest text converts cleanly into a managed `SOUL.md`.
+- **Path safeguards and overlap warnings**: To prevent recursive memory pollution, external paths cannot point inside `~/.dsh` or `$DSH_HOME/memory`, and UNC network paths are blocked by default. If the linked file overlaps with a workspace `AGENTS.md`, Apsis warns you so the same instructions are not injected twice.
+
+<details>
+<summary>Under the hood: storage paths, optimistic locking, and cache fallback</summary>
+
+- Managed personas are stored at `$DSH_HOME/agents/<agentId>/SOUL.md`, with snapshots in `$DSH_HOME/agents/<agentId>/.soul-history/` (up to 20 versions, 180-second merge window for consecutive edits). Writes use `expectedBaseSha256` optimistic locking and return HTTP `409` on concurrent conflicts.
+- The local read-only cache for external personas lives at `$DSH_HOME/agents/<agentId>/.external-persona.cache.md`. Sync reads time out after 4 seconds and fall back to `cached_fallback` when missing or timed out.
+- Slash commands also manage Partners and persona bindings—including `/agent create`, `/agent link`, `/agent unlink`, and `/agent model`. See [Shortcuts & Slash Commands](/en/docs/reference/shortcuts-and-commands/) for full syntax.
+
+</details>
+
+## Multiple profiles with My Identities
+
+Open **Partners → My Identities** to create multiple user profiles, each with its own name, avatar, and short bio—for example, a developer identity for engineering sessions and a separate identity for writing or everyday chat.
+
+- At session start, the active identity is attached to context so Partners naturally use the right name and background.
+- In the [Lounge](/en/docs/guides/lounge-and-atlas/), you can assign a different identity per room while keeping a single set of local data.
+
+<details>
+<summary>Under the hood: where identity data is stored</summary>
+
+Identity metadata is persisted in `$DSH_HOME/agents/user-personas.json`, with avatars and assets under `$DSH_HOME/agents/_user-personas/<personaId>/`. At session initialization, the selected profile is injected into context as a `<user-profile>` block.
+
+</details>
+
+## Deleting Partners and recovering Idle Memories
+
+When you no longer need a Partner, you can delete it from its **Settings** tab or through the [3D Star Atlas](/en/docs/guides/lounge-and-atlas/). Deletion enforces three safeguards:
+
+1. **Active-state protection**: The default Partner cannot be deleted. If the target Partner has a running 1-on-1 turn, is speaking in a Lounge room, or is running background consolidation or an automation, deletion is blocked until that work finishes.
+2. **Lounge rooms and Shared Memory stay intact**: Deleting any Partner never deletes Lounge group chats or removes cross-Partner **Shared Memory**.
+3. **Explicit control over memory retention**: The confirmation dialog includes the checkbox **Also permanently delete long-term memory and local index**, which is **checked by default**.
+
+<Aside type="tip" title="Want to shelve a Partner and bring them back later?">
+Uncheck **Also permanently delete long-term memory and local index** in the deletion dialog. Apsis preserves the Partner's memory directory and managed `SOUL.md`, and moves the archive into **Partners → Idle Memories**.
+
+From **Idle Memories**, click **Restore partner** anytime to reconnect all preserved memories and persona text, or click **Purge permanently** once you are sure the local files and index are no longer needed.
+</Aside>
+
+Leaving the checkbox checked permanently removes the Partner's memory directory and external local index, and scrubs matching entries from `memory-trace.jsonl`. This cannot be undone.
+
+## Further reading
+
+<CardGrid>
+  <LinkCard
+    title="Long-Term Memory & Journal"
+    description="Learn how private memory, Shared Memory, and Journal work alongside Dreaming consolidation and instant forgetting."
+    href="/en/docs/guides/memory-and-journal/"
+  />
+  <LinkCard
+    title="Lounge & 3D Star Atlas"
+    description="Invite multiple Partners into one Lounge room and navigate every session in the 3D Star Atlas."
+    href="/en/docs/guides/lounge-and-atlas/"
+  />
+  <LinkCard
+    title="Data Directory, Isolation Modes & File Layout"
+    description="Inspect the full directory tree for Partners, personas, and memory under $DSH_HOME."
+    href="/en/docs/reference/data-and-storage/"
+  />
+</CardGrid>

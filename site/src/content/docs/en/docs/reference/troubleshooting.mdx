@@ -1,0 +1,131 @@
+---
+title: Troubleshooting
+description: Symptom, root cause, and resolution runbook for macOS Gatekeeper, local ONNX embedding mirrors, auto-updates, port and ~/.dsh guards, UI mode recovery, long-term memory, and MCP diagnostics.
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+Reproducible diagnostics and fixes organized by **Symptom**, **Root cause**, and **Resolution**.
+
+## 1. Unsigned macOS build blocked on first launch or unable to auto-update in place
+
+- **Symptom**: macOS Gatekeeper blocks launching an unsigned `.dmg` / `.zip` build, or **Settings → System → Updates** indicates manual download is required.
+- **Root cause**:
+  - Unsigned builds (`APSIS_DESKTOP_UNSIGNED=1`) lack Apple Developer ID signing and notarization, triggering the macOS quarantine gate on first launch.
+  - The macOS auto-updater runs `/usr/bin/codesign --verify` against the Apple Developer ID certificate chain (`certificate leaf[field.1.2.840.113635.100.6.1.13]`). Unsigned or ad-hoc signed builds intentionally fall back to `manual-download` instead of attempting an in-place Squirrel replacement.
+- **Resolution**:
+  <Steps>
+  1. When blocked on first launch, open macOS **System Settings → Privacy & Security** and click **Open Anyway**, or strip the quarantine attribute in Terminal:
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/Apsis.app
+     ```
+  2. To upgrade, click **Open releases** inside the app or download the matching architecture package (`arm64` or `x64`) from [GitHub Releases](https://github.com/Timetraveler0624/apsis/releases/latest) and replace the app bundle.
+  3. Overwriting the app preserves all Partners, memories, and settings under `~/.apsis`.
+  </Steps>
+
+## 2. Local ONNX embedding model downloads slowly or fails on restricted networks
+
+- **Symptom**: Semantic memory recall stays inactive, embedding model status remains stuck downloading or failed, or `vectorReady` is `false` in diagnostic traces.
+- **Root cause**:
+  - Local embeddings default to `Xenova/paraphrase-multilingual-MiniLM-L12-v2` (cached in `$DSH_HOME/cache/models/`) downloaded from `https://huggingface.co`. **The current release does not auto-switch mirrors.**
+  - On restricted networks or captive-portal/HTML hijack responses, the downloader rejects invalid payloads and retries with exponential backoff (`0s → 15s → 60s → 180s`).
+  - **Foreground chat is never blocked**: while the model is unavailable or backing off, recall falls back in `<5ms` to local **SQLite FTS5 keyword search**.
+- **Resolution**:
+  <Steps>
+  1. Open **Settings → Memory → HuggingFace endpoint / mirror** and enter an accessible mirror URL, for example:
+     ```text
+     https://hf-mirror.com
+     ```
+  2. Save and let the background download complete (uses `.part` resumable downloads and a cross-worker `.download.lock`).
+  3. To bypass local ONNX downloads entirely, switch the embedding backend on the same page to `openai_compatible` (such as a local Ollama `/v1` endpoint), `gemini`, or `disabled` (FTS5 keyword-only mode).
+  4. Send a test turn, then open `$DSH_HOME/logs/memory-trace.jsonl` and verify that the latest `kind: "recall"` entry reports `details.diagnostics.vectorReady` as `true`.
+  </Steps>
+
+## 3. Update checks fail or in-place auto-update is unavailable
+
+- **Symptom**: **Settings → System → Updates** shows auto-update unavailable, reports a check error, or prompts to re-download / open releases after downloading.
+- **Root cause**:
+  - **Mode requirement**: Auto-update activates only in packaged builds running with `--mode prod` and without `--smoke`. Source builds and `dev`, `clean`, or `custom` modes stay `disabled`.
+  - **Package format limits**: Windows portable builds (detected via `PORTABLE_EXECUTABLE_DIR`), unsigned macOS builds, and Linux `.AppImage` files whose parent directory or binary is not writable fall back to `manual-download`.
+  - **Network and integrity verification**: The default update source is GitHub Releases (`https://github.com/Timetraveler0624/apsis/releases/latest`, first check 30 seconds after launch, then every 4 hours). Both download completion and pre-restart installation enforce **dual SHA-512 verification**; interrupted downloads or altered cache files abort installation.
+- **Resolution**:
+  1. Confirm you are running a packaged `prod` build and enable **Check for updates automatically** (or click **Check now**) under **Settings → System → Updates**.
+  2. On Linux, move the `.AppImage` into a user-writable directory (such as `~/Applications/`) with execute permissions enabled.
+  3. If direct GitHub access is unreliable, click **Open releases** to download and over-install manually (all local data is preserved).
+  4. For self-hosted update mirrors, configure a credential-free `https://` generic feed directory via the build-time env var `APSIS_UPDATE_FEED_URL`. On SHA-512 verification failure, click **Check now** to download a fresh package.
+
+## 4. Port conflict or `~/.dsh` hard-guard exit
+
+- **Symptom**: Startup exits with `EADDRINUSE` or aborts with `Refusing to use ... upstream personal "~/.dsh" is strictly off-limits`.
+- **Root cause**:
+  - `prod` prefers port `3181` and automatically falls back to a random free port when occupied. `dev` pins port `3180` to preserve browser `localStorage` and does not silently drift on conflict.
+  - Apsis runs fail-closed validation against both logical paths and `realpathSync` physical paths (including symlinks and Windows junctions), aborting any launch targeting `~/.dsh` or any subpath inside it.
+- **Resolution**:
+  1. **Port conflict**: Stop the stale process holding the port, or pass an explicit free port on launch:
+     ```bash
+     # Example: assign an explicit port in dev or custom mode
+     --mode dev --port 3190
+     ```
+  2. **`~/.dsh` guard triggered**: Unset `~/.dsh` from `DSH_HOME` or `--home` and use the default `~/.apsis` (`prod`), `~/.apsis-dev` (`dev`), `--mode clean`, or a separate directory. Inspect the target path and its ancestors for symlinks or Windows junctions pointing into `~/.dsh`.
+
+## 5. UI display issues or accessing underlying DSH settings
+
+- **Symptom**: The interface enters an unexpected state, or you need to inspect raw plugin forms and configuration not surfaced in Apsis's visual Settings pages.
+- **Root cause**: Apsis wraps the interface in its own shell while keeping native DSH `ui-layout` hot-switching and the classic settings panel intact.
+- **Resolution**:
+  1. **Inspect raw settings without leaving Apsis**: Open **Settings → System → Diagnostics** and click **Classic DSH Settings**, or inspect `$DSH_HOME/profiles/apsis/cordis.patch.yml` directly.
+  2. **Hot-switch back to the native DSH UI** via any of these entry points:
+     - Shortcut: `Ctrl+Alt+Shift+U` (macOS: `⌘+⌥+⇧+U`)
+     - Slash command: `/ui-mode`
+     - Settings: **Settings → System → Interface Mode → Switch to native DSH UI**
+  3. After troubleshooting, click **Return to Apsis UI** at the bottom of the native left sidebar.
+
+## 6. Memory not recalled, duplicate items, or Dreaming not triggering
+
+- **Symptom**: Expected memories do not appear in recall citation cards, the same fact duplicates repeatedly, or no new journal/consolidation outputs appear over time.
+- **Root cause**:
+  - The session is running in `incognito` (**Off**) mode; the similarity score fell below the default vector threshold `0.62` (`gated_out`); the item was already injected in the same session (`deduped_in_session`); or local embeddings are not ready so recall relied solely on keywords.
+  - Dreaming debounces for **`30` minutes** of post-conversation idle time (a cold-start sweep runs after `15` seconds for leftover backlog) and always yields to active foreground chat. Hitting the daily background token cap logs `stopped_by_daily_budget`; previously forgotten facts are suppressed by `.forgotten.jsonl` tombstones (`blockedByTombstoneCount`).
+  - The external SQLite shadow index `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite` drifted from plain-text Markdown or became corrupted (`hydration_failed`).
+- **Resolution**:
+  <Steps>
+  1. Open a new **Task mode** session and ask the Partner to perform a **read-only** inspection of `$DSH_HOME/memory/agents/<agentId>/` and `$DSH_HOME/logs/memory-trace.jsonl` (never edit `index.sqlite` directly).
+  2. Check key diagnostic trace fields:
+     - `kind: "recall"`: inspect `outcome` (`hit` / `gated_out` / `deduped_in_session` / `timeout` / `hydration_failed`), `details.diagnostics.vectorReady`, and `details.diagnostics.topNearMissVec`.
+     - `kind: "dreaming"`: inspect `outcome` (`completed` / `stopped_by_budget` / `stopped_by_daily_budget` / `aborted_or_failed`), `remainingBacklogSessions`, `blockedByTombstoneCount`, and `consumedTokens`.
+  3. To run consolidation immediately, open **Settings → Memory → Manual consolidation** or run `/memory dream` in a `write`-mode session. If capped by daily budget, adjust the daily background token cap in **Settings → Usage** (`0` = unlimited).
+  4. Apply deduplication or correction edits exclusively to plain-text Markdown files under `$DSH_HOME/memory/agents/<agentId>/` (respect `.forgotten.jsonl` tombstones; keep `pinned:true` attributes and `<!-- pinned -->` blocks intact), then run `/memory rebuild` to reconstruct `index.sqlite`.
+  </Steps>
+
+<Aside type="note" title="Preserve metadata comments">
+When editing plain-text atomic memory items by hand, keep trailing `<!-- id:m_... src:... since:... -->` comments intact to preserve provenance and deduplication anchors. To permanently remove a memory, use `/memory forget <itemId>` or two-step forgetting in chat so tombstones and trace log scrubbing stay synchronized.
+</Aside>
+
+## 7. MCP server stuck in `waiting-credentials`, connection failures, or exporting diagnostics
+
+- **Symptom**: An MCP server card stays in `waiting-credentials` (**Waiting for credentials**), `reconnecting`, or `failed`, or its tools are missing from the active session.
+- **Root cause**:
+  - A `${credential:REF}` reference in the server config has no stored value yet (the client intentionally parks at `waiting-credentials` instead of burning reconnect attempts).
+  - The `stdio` executable is missing from `PATH`, or `mcp-remote` cold startup plus browser OAuth exceeds the default `30000` ms timeout.
+  - A `streamable-http` entry defines both an `oauth` object and a static `Authorization` header, failing schema validation.
+  - The session already sent its first turn, locking the tool catalog so newly connected servers are not hot-injected mid-session.
+- **Resolution**:
+  1. **Supply missing credentials**: Open **Settings → MCP**, store the missing secret under its credential reference (saved to `$DSH_HOME/.credentials.yaml`), and wait for automatic reconnect.
+  2. **Check timeouts and config validation**:
+     - Increase `startupTimeoutMs` to `60000` for remote OAuth bridges (`mcp-remote`).
+     - In **Task mode** or **Creator mode**, ask a Partner using the built-in `apsis-doc` skill to run `apsis-config-helper.mjs --json validate` against `cordis.patch.yml` to verify YAML syntax and credential references, then click **Test** in **Settings → MCP** to inspect redacted probe errors.
+     - Once status reaches `Connected`, start a **new session** to invoke `mcp__<serverName>__*` tools.
+  3. **Export diagnostics and collect local files**:
+     - Open feedback via `/feedback`, the **Report this issue** button on error cards, or **Settings → General → Feedback**.
+     - Expand **Preview what will be sent** to inspect redacted fields. Beyond online submission, click **Export diagnostics** to save `apsis-feedback.json` locally or open a prefilled [GitHub Issue](https://github.com/Timetraveler0624/apsis/issues/new).
+     - Key local paths for manual troubleshooting:
+       - Memory trace logs: `$DSH_HOME/logs/memory-trace.jsonl` and `memory-trace.prev.jsonl`
+       - Profile overrides: `$DSH_HOME/profiles/apsis/cordis.patch.yml` (and `.bak` backup)
+       - Plain-text memory source: `$DSH_HOME/memory/agents/<agentId>/`
+       - External index cache: `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite`
+
+## Further reading
+
+- [Data Directory, Isolation Modes & File Layout](/en/docs/reference/data-and-storage/)
+- [Privacy & Security Model](/en/docs/reference/privacy-and-security/)
+- [Shortcuts & Slash Commands](/en/docs/reference/shortcuts-and-commands/)

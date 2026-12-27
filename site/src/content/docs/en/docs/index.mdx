@@ -1,0 +1,121 @@
+---
+title: Documentation Overview
+description: Official Apsis documentation organized into Getting Started, Guides & Advanced, and Reference, with /llms.txt and /en/llms-full.txt indexes for AI tools.
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Welcome to the official **Apsis** documentation. The docs are organized into three layers so you can jump straight to the depth you need:
+
+- **Getting Started**: Install the app, connect your first model, and run your first chat or local task in about three minutes.
+- **Guides & Advanced**: Explore everyday workflows, Partners, memory, and extensibility. Each page introduces the mental model first, then covers practical usage and boundaries.
+- **Reference**: Look up shortcuts, slash commands, data directories, privacy boundaries, and troubleshooting steps in dictionary-style tables.
+
+<Aside type="tip" title="Reading the docs with AI tools">
+Want an AI assistant or coding agent to learn Apsis directly? Give it [`/llms.txt`](/llms.txt) for a plain-text index of titles, summaries, and links across the site, or [`/en/llms-full.txt`](/en/llms-full.txt) for the full single-file English corpus.
+</Aside>
+
+## Getting Started
+
+<CardGrid>
+  <LinkCard
+    title="Welcome to Apsis"
+    description="Learn what Apsis is, who it is built for, and how its core workspace fits together."
+    href="/en/docs/getting-started/welcome/"
+  />
+  <LinkCard
+    title="Download & Install"
+    description="Installers for Windows, macOS, and Linux, plus updates and uninstall data retention."
+    href="/en/docs/getting-started/install/"
+  />
+  <LinkCard
+    title="Connect Your First Model"
+    description="Sign in with a DeepSeek account, add major provider API keys, or connect local Ollama."
+    href="/en/docs/getting-started/first-model/"
+  />
+  <LinkCard
+    title="Your First Session"
+    description="Pick a Partner, choose between Chat, Task, and Creator modes, and use workspaces, permissions, and attachments."
+    href="/en/docs/getting-started/first-session/"
+  />
+</CardGrid>
+
+## Daily Guides & Partners
+
+<CardGrid>
+  <LinkCard
+    title="Partners & Personas"
+    description="Create and reorder Partners, manage custom or external Markdown personas, and restore idle memories."
+    href="/en/docs/guides/partners-and-persona/"
+  />
+  <LinkCard
+    title="Long-Term Memory & Journal"
+    description="Understand core memory, Shared Memory, narrative journals, and background dreaming, plus recall inspection and forgetting."
+    href="/en/docs/guides/memory-and-journal/"
+  />
+  <LinkCard
+    title="Multi-Partner Lounge & 3D Star Atlas"
+    description="Bring multiple Partners into one Lounge discussion and browse, tile, or archive sessions in the 3D Star Atlas."
+    href="/en/docs/guides/lounge-and-atlas/"
+  />
+  <LinkCard
+    title="Everyday Chat Workflow"
+    description="Use side questions (/btw), prompt editing and branching, large media playback, and transparent feedback."
+    href="/en/docs/guides/chat-workflow/"
+  />
+  <LinkCard
+    title="Ambience, Themes & Updates"
+    description="Switch across ten built-in themes, adjust rain-window ambience and motion levels, and manage updates or interface modes."
+    href="/en/docs/guides/appearance-and-updates/"
+  />
+</CardGrid>
+
+## Advanced & Ecosystem
+
+<CardGrid>
+  <LinkCard
+    title="MCP Servers & Credentials"
+    description="Connect local stdio and remote HTTP MCP servers with isolated local credential references."
+    href="/en/docs/advanced/mcp-servers/"
+  />
+  <LinkCard
+    title="Skills, Plugins & Custom Modes"
+    description="Browse the Workshop Plugin Market, install local skills, and build custom modes in Creator mode."
+    href="/en/docs/advanced/skills-and-presets/"
+  />
+  <LinkCard
+    title="Subagent Teams, ACP & Code Intelligence"
+    description="Coordinate multi-agent teams, connect external coding agents via ACP, and use zero-config Auto LSP."
+    href="/en/docs/advanced/subagents-and-lsp/"
+  />
+  <LinkCard
+    title="Automations, Web & Terminal/Office"
+    description="Configure six background trigger types, model web search routing, standalone browser previews, and the right workbench panel."
+    href="/en/docs/advanced/automations-and-web/"
+  />
+</CardGrid>
+
+## Reference
+
+<CardGrid>
+  <LinkCard
+    title="Shortcuts & Slash Commands"
+    description="Complete lookup table for global desktop hotkeys, in-app shortcuts, and all slash commands."
+    href="/en/docs/reference/shortcuts-and-commands/"
+  />
+  <LinkCard
+    title="Data Directory, Isolation Modes & File Layout"
+    description="Runtime isolation modes, port separation, plaintext memory directory tree, and diagnostic logs."
+    href="/en/docs/reference/data-and-storage/"
+  />
+  <LinkCard
+    title="Privacy, Local Data & Security Model"
+    description="Local credential isolation, off-the-record sessions, permission vs. directory boundaries, and every on-demand network call."
+    href="/en/docs/reference/privacy-and-security/"
+  />
+  <LinkCard
+    title="Troubleshooting"
+    description="Fixes for install permissions, model and update fallbacks, local embedding mirrors, and common errors."
+    href="/en/docs/reference/troubleshooting/"
+  />
+</CardGrid>

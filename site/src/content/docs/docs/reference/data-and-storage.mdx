@@ -1,0 +1,203 @@
+---
+title: 数据目录、隔离模式与文件结构
+description: Apsis 四种运行隔离模式、CLI 启动参数、环境变量、$DSH_HOME 纯文本与外置缓存目录树，以及 memory-trace.jsonl 精确 Schema。
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+本页定义 Apsis（星回）的目录隔离契约、启动参数、环境变量、磁盘文件拓扑，以及记忆诊断日志 `memory-trace.jsonl` 的完整字段规范。
+
+## 运行模式与隔离对照
+
+通过 `--mode <prod|dev|clean|custom>` 切换运行隔离域。所有模式均默认将服务监听在本地回环 `127.0.0.1`。
+
+| 模式 (`--mode`) | 默认 `DSH_HOME` | 默认端口 | 桌面 `userData` 目录 | `DSH_AGENTS_HOME` | 桌面全局热键默认 | 特殊行为 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`prod`**（默认） | `~/.apsis` | `3181`（被占时自动回退至随机空闲端口 `0`） | `appData/Apsis` | 共享 `~/.agents`（可隔离） | `Alt+Shift+S` | 打包版自动更新仅在此模式激活 |
+| **`dev`** | `~/.apsis-dev` | `3180`（固定绑定，便于保留 `localStorage`） | `appData/Apsis-Dev` | 共享 `~/.agents`（可隔离） | `Alt+Shift+D` | 日常开发隔离环境 |
+| **`clean`** | 临时目录 `apsis-clean-*` | `0`（随机空闲端口） | 临时目录 | 强制隔离 `<temp>/.agents` | 禁用（`null`） | 启动前自动剥离 60+ 个宿主环境 LLM API Key 变量，零配置纯净启动（设 `APSIS_CLEAN_KEEP_ENV=1` 可保留） |
+| **`custom`** | 必须显式传 `--home <dir>` | `0`（除非显式传 `--port`） | `appData/Apsis-Custom-<hash12>` | 共享 `~/.agents`（可隔离） | `Alt+Shift+D` | 按路径 SHA-256 前 12 位隔离浏览器壳数据 |
+
+### 上游 `~/.dsh` 物理路径硬拦截规则
+
+Apsis 与上游独立 DSH 的 `~/.dsh` 目录彻底隔离。启动校验（`assertNotUpstreamDshHome` 与 `assertIsolatedHostTargetPath`）执行以下 fail-closed 规则：
+
+1. 同时校验**逻辑解析路径**与 `realpathSync.native` 规范化后的**物理路径**，防止通过符号链接、Windows 目录联接（Junction）或 8.3 短文件名间接落入 `~/.dsh`。
+2. 逐级追踪悬空符号链接（上限 `40` 跳），拦截指向尚不存在的 `~/.dsh` 子路径的链接别名。
+3. 任何路径解析出错（符号链接循环 `ELOOP`、无权访问祖先目录 `EACCES`）或逻辑/物理路径等于或位于 `~/.dsh` 之下，均直接报错退出，绝不静默降级或读写 `~/.dsh`。
+4. 隔离模式下的 `<DSH_HOME>/.agents` 亦受同级校验，确保逻辑与物理路径均严格停留在 `DSH_HOME` 内部。
+
+## CLI 启动参数全表
+
+### Host CLI（`apps/host`）
+
+| 参数 | 取值 / 默认 | 说明 |
+| :--- | :--- | :--- |
+| `--mode` | `prod` \| `dev` \| `clean` \| `custom`（默认 `prod`） | 选择运行隔离模式 |
+| `--home` | `<dir>` | 指定 `DSH_HOME`（`custom` 模式必填；禁指 `~/.dsh`） |
+| `--isolate-agents` | 布尔开关 | 在 `prod` / `dev` / `custom` 模式下将 `DSH_AGENTS_HOME` 隔离至 `<DSH_HOME>/.agents` |
+| `--host` | `<addr>`（默认 `127.0.0.1`） | Host HTTP 监听地址 |
+| `--port` | `<num>` | 显式覆盖默认监听端口 |
+| `--no-open` | 布尔开关 | 启动后不自动打开系统浏览器 |
+| `--smoke` | 布尔开关 | 启动烟测模式（禁用自动更新） |
+
+### Desktop CLI（`apps/desktop`）
+
+| 参数 | 取值 / 默认 | 说明 |
+| :--- | :--- | :--- |
+| `--mode` | `prod` \| `dev` \| `clean` \| `custom`（默认 `prod`） | 选择桌面端隔离模式 |
+| `--home` | `<dir>` | 显式指定 `DSH_HOME`（禁指 `~/.dsh`） |
+| `--port` | `<num>` | 指定内嵌 Host 端口 |
+| `--user-data-dir` | `<dir>` | 覆盖 Electron `userData` 目录 |
+| `--hotkey` | `<accelerator>` | 临时覆盖全局呼出热键（至少包含 1 个修饰键） |
+| `--no-hotkey` | 布尔开关 | 本次启动禁用全局呼出热键 |
+| `--quit-on-close` | 布尔开关 | 关闭主窗口时直接退出进程，不驻留系统托盘 |
+| `--smoke` | 布尔开关 | 桌面端烟测模式 |
+
+## 运行期与构建期环境变量全表
+
+| 变量名 | 生效阶段 | 默认 / 说明 |
+| :--- | :--- | :--- |
+| `DSH_HOME` | 运行期 | Apsis 数据根目录（默认 `~/.apsis` 或 `~/.apsis-dev`；硬禁 `~/.dsh`） |
+| `DSH_AGENTS_HOME` | 运行期 | 全局共享技能根目录（默认 `~/.agents`；`clean` 与隔离模式下位于 `<DSH_HOME>/.agents`） |
+| `DSH_TELEMETRY_DISABLED` | 运行期 | 启动时默认置为 `1`，关闭上游遥测 |
+| `DSH_PERMISSION_MODE` | 运行期 | 覆盖默认执行权限模式（默认 `danger-full-access`；设为其他值时 `approval.policy` 自动切为 `ask`） |
+| `DSH_PRIMARY_RUNTIME` | 运行期 | 桌面端托管 Python 运行时绝对路径（供 `workspace-dependencies` 与 `skill-office` 使用） |
+| `DSH_WEB_SEARCH_PROVIDER` | 运行期 | 读取或覆写联网搜索提供方（默认固定由 `apsis-auto` 路由） |
+| `DSH_WEB_FETCH_PROVIDER` | 运行期 | 读取或覆写网页抓取提供方（默认本地 `http`） |
+| `APSIS_DESKTOP_SHELL` | 运行期 | 置 `1` 标识运行于 Electron 桌面壳内，联动 DeepSeek 账号平台与托管运行时 |
+| `APSIS_ISOLATE_AGENTS` | 运行期 | 置 `1` 时在 `prod` / `dev` / `custom` 下隔离 `DSH_AGENTS_HOME` |
+| `APSIS_CLEAN_KEEP_ENV` | 运行期 | 置 `1` 时 `clean` 模式保留宿主 LLM API Key 环境变量而不剥离 |
+| `APSIS_PRINT_ENTRY_URL` | 运行期 | 置 `0` 禁止桌面 IPC worker 向 stdout 打印含一次性令牌的入口 URL |
+| `APSIS_USER_DATA_DIR` | 运行期 | 覆盖桌面壳 Electron `userData` 目录 |
+| `APSIS_LOCALE` | 运行期 | 宿主侧斜杠命令提示与报错语言的环境变量回退 |
+| `APSIS_FEEDBACK_ENDPOINT` | 运行期 | 覆盖 `/feedback` 上报目标地址（默认 `https://feedback.dangolab.com/v1/apsis`） |
+| `APSIS_MODELS_CACHE_DIR` | 运行期 | 覆盖本地 ONNX 向量模型缓存目录（默认 `$DSH_HOME/cache/models`） |
+| `APSIS_UPDATE_FEED_URL` | 构建期 | 自定义自动更新通用源（仅接受无凭据、无查询参数、无锚点的 `https://` 目录 URL） |
+| `APSIS_DESKTOP_UNSIGNED` | 构建期 | macOS 未签名打包开关（置 `1` 时 `identity: null`） |
+| `APSIS_UPDATE_TEST` | 测试期 | 与 `APSIS_UPDATE_TEST_FEED_URL` 同时设置时启用自动更新回环烟测 |
+| `APSIS_UPDATE_TEST_FEED_URL` | 测试期 | 仅在 `APSIS_UPDATE_TEST=1` 时生效，且仅放行字面量 `http://127.0.0.1[:port]/...` |
+| `APSIS_SMOKE_PERSIST_WRITE` | 测试期 | 桌面端持久化烟测辅助标记 |
+| 各模型提供商标准 Key 变量 | 运行期 | 如 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_API_KEY` 等，作为本地 `.credentials.yaml` 未录入时的回退来源 |
+
+## `$DSH_HOME` 完整目录树
+
+Apsis 严格将**纯文本真源**（`$DSH_HOME/memory/`）与**可随时删除重建的外置缓存及诊断日志**（`$DSH_HOME/cache/`、`$DSH_HOME/logs/`）物理分离。
+
+```text
+$DSH_HOME/
+├─ .credentials.yaml                       # 经 UI 保存的凭据库（配置中以 ${credential:REF} 引用）
+├─ agents/
+│  ├─ profiles.json                        # 已注册伙伴元数据与默认 activeAgentId
+│  ├─ user-personas.json                   # 「我的身份」多套用户人设定义
+│  ├─ _user-personas/<personaId>/          # 用户身份上传头像资产
+│  └─ <agentId>/
+│     ├─ SOUL.md                           # 托管人设 Markdown（上限 64 KiB，409 CAS 保护）
+│     ├─ .soul-history/                    # 最多 20 份历史快照（3 分钟内同源手动编辑自动合并）
+│     ├─ avatar-<ts>-<rand4>.<ext>         # 可选伙伴上传头像（.png / .jpg / .webp）
+│     ├─ .external-persona.cache.md        # 关联外部 Markdown 的离线只读兜底缓存
+│     └─ .archived-profile.json            # 删除伙伴但保留记忆时写入的归档元数据（供闲置记忆恢复）
+├─ memory/                                 # 100% 纯文本真源（适合 Git / 网盘同步，不含二进制 SQLite）
+│  ├─ memory.config.json                   # 记忆治理元数据与配置
+│  ├─ .session-lineage.json                # 会话记忆模式与父子分支谱系账本
+│  ├─ shared/
+│  │  ├─ facts.md                          # 跨伙伴共享公共事实
+│  │  └─ .forgotten.jsonl                  # 公共事实显式遗忘墓碑
+│  └─ agents/<agentId>/                    # 按伙伴严格隔离的私有记忆分区
+│     ├─ CORE.md                           # 核心记忆摘要（开场带入，含 <!-- pinned --> 保护块）
+│     ├─ HANDOFF.md                        # 跨会话衔接摘要（开场带入）
+│     ├─ .forgotten.jsonl                  # 私有记忆显式遗忘墓碑（源锚点 + 词元指纹防复生）
+│     ├─ items/
+│     │  ├─ facts_and_prefs.md             # 事实与偏好
+│     │  ├─ experiences.md                 # 经历
+│     │  ├─ observations.md                # 观察
+│     │  ├─ passersby.md                   # 关联人
+│     │  └─ archive/                       # 过期失效条目自动归档目录（默认 30 天）
+│     ├─ cognition/
+│     │  ├─ self.md                        # 自我认知
+│     │  ├─ worldview.md                   # 世界观笔记
+│     │  └─ relations/                     # 关系笔记目录
+│     ├─ journal/
+│     │  └─ YYYY-MM-DD.md                  # 叙事日记（默认凌晨 04:00 换日）
+│     ├─ inbox/
+│     │  ├─ growth_proposals.md            # 单向成长建议（Dreaming 生成，须用户审批采纳）
+│     │  └─ quick_notes.md                 # 随手记 / 手动速记收件箱
+│     └─ .snapshots/
+│        ├─ baseline/                      # 基线快照
+│        ├─ persona-versions/              # 采纳成长建议前的自动备份版本
+│        ├─ suppressed_derived.json        # 派生抑制记录
+│        └─ dreaming_state.json            # Dreaming 水位与处理状态
+├─ sessions/                               # 仅追加 JSONL 会话日志（含场景与群聊路由元数据）
+├─ storages/                               # 持久 JSON KV 存储与按需创建的 session-query.sqlite
+├─ cache/                                  # 外置可重建缓存（随时可删，绝不放入 memory/ 内）
+│  ├─ memory-index/
+│  │  └─ <agentId>/
+│  │     └─ index.sqlite                   # 外置 SQLite 影子索引（FTS5 + 向量，Schema user_version = 5）
+│  └─ models/
+│     └─ <sanitized-model-slug>/           # 本地 ONNX 模型缓存（tokenizer、model_quantized.onnx、锁与退避状态）
+├─ logs/
+│  ├─ memory-trace.jsonl                   # 记忆召回、Dreaming 与治理诊断日志（单段上限 2 MiB）
+│  └─ memory-trace.prev.jsonl              # 轮转归档旧段（双段合计上限 4 MiB）
+├─ skills/                                 # 当前隔离环境专属技能目录（可选）
+└─ profiles/apsis/
+   ├─ package.json                         # Profile 扩展清单（由 plugin_manager 维护）
+   ├─ cordis.patch.yml                     # 用户级 Cordis 覆写配置（由 dsh-hmr 监听热重载）
+   ├─ cordis.patch.yml.bak                 # apsis-config-helper.mjs 改写前自动创建的备份
+   └─ custom-bundles/<bundleId>/           # 本地自定义模式预设与扩展 Bundle
+```
+
+<Aside type="tip" title="同步与重建规则">
+使用 Git、OneDrive、坚果云或 iCloud 同步长期记忆时，**只同步 `$DSH_HOME/memory/` 纯文本目录**，将 `$DSH_HOME/cache/` 与 `$DSH_HOME/logs/` 排除在同步范围之外。外置索引 `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite` 损坏或缺失时，直接在会话中执行 `/memory rebuild` 即可由纯文本无损重建。
+</Aside>
+
+## `$DSH_HOME/logs/memory-trace.jsonl` 精确 Schema
+
+`memory-trace.jsonl` 是记忆系统的静默诊断飞行记录仪，用于排查召回未命中、向量就绪状态、后台整理（Dreaming）预算熔断与治理动作。
+
+### 轮转与脱敏契约
+
+- **格式与轮转**：每行一条独立 JSON 对象（NDJSON）。当 `memory-trace.jsonl` 大小达到 `2 MiB`（`2,097,152` 字节）时，原子重命名为 `memory-trace.prev.jsonl` 并新建当前段；双段合计磁盘占用上限 `4 MiB`。
+- **零明文查询**：仅记录用户检索文本的整数字符数 `queryLength`，绝不落盘原始查询文本；读取与擦除过程也会剥离任何历史遗留的 `queryPreview` 字段。
+- **凭据脱敏与同步擦除**：`details` 对象执行递归脱敏（最大深度 `4`，数组上限 `32` 项），自动遮盖凭据模式；执行遗忘条目、级联删除会话或清理伙伴记忆时，自动同步擦除两段日志中的关联记录。
+- **非阻塞写入**：日志写入异常被静默捕获，绝不中断前台对话或记忆落盘。
+
+### 基础信封字段（`MemoryTraceEntry`）
+
+| 字段名 | 类型 | 必填 | 含义 |
+| :--- | :--- | :--- | :--- |
+| `ts` | `string` (ISO-8601) | 是 | 事件时间戳 |
+| `kind` | `'recall' \| 'dreaming' \| 'governance' \| 'error'` | 是 | 事件大类 |
+| `agentId` | `string` | 否 | 所属伙伴标识（全局事件省略） |
+| `sessionId` | `string` | 否 | 会话 ID（已去除 `s_` 前缀） |
+| `action` | `string` | 是 | 具体操作标识 |
+| `outcome` | `string` | 是 | 执行结果状态 |
+| `queryLength` | `number` | 否 | 检索查询文本字符长度（不存原文） |
+| `elapsedMs` | `number` | 否 | 执行耗时毫秒数（保留两位小数） |
+| `details` | `Record<string, unknown>` | 否 | 结构化诊断明细（随事件类型变化） |
+
+### 全量事件类型与 `details` 字段矩阵
+
+| `kind` | `action` | `outcome` 取值 | `details` 关键字段与类型 |
+| :--- | :--- | :--- | :--- |
+| `recall` | `pre_step` | `hydration_failed` | `{ mode: string, turn: number, step: number }` |
+| `recall` | `pre_step` | `hit` / `timeout` / `greeting_shortcircuit` / `deduped_in_session` / `gated_out` | `{ mode: string, turn: number, step: number, hitCount: number, dedupedAlreadyInSessionCount?: number, hits: Array<{ itemId: string, score: number, channel: string, category: string }>, diagnostics?: { ftsCandidates: number, vecCandidates: number, vectorReady: boolean, crossCheckDropped: number, distinctCandidates?: number, excludedAlreadyInSessionCount?: number, topNearMissVec?: { itemId: string, similarity: number } } }` |
+| `dreaming` | `run_dreaming` | `completed` / `stopped_by_budget` | `{ organizerModel?: string, organizerModelSource?: string, candidateSessionIds: string[], processedSessions: number, skippedSecondaryOnlySessions: number, skippedTrivialGreetingSessions: number, addedCount: number, supersededCount: number, proofIncrementedCount: number, promotedCount: number, journalAppendedCount: number, growthProposalsCount: number, blockedByTombstoneCount: number, droppedInvalidOpCount: number, failedParseCount: number, consumedTokens: number, remainingBacklogSessions: number, affectedItemIds: string[], affectedItemIdsTotal?: number, affectedItemIdsTruncated?: boolean }` |
+| `dreaming` | `run_dreaming` | `stopped_by_daily_budget` | `{ usedTokens: number, budgetTokens: number }` |
+| `dreaming` | `run_dreaming` | `aborted_or_failed` | `{ reason: string }` |
+| `dreaming` | `consolidate_historical_sessions` | `stopped_by_daily_budget` | `{ usedTokens: number, budgetTokens: number }` |
+| `governance` | `fork_readonly_locked` / `fork_incognito_locked` / `fork_mode_locked` / `btw_session_promoted` | `readonly` / `incognito` | 分支与 `/btw` 转正时的单调记忆模式锁定记录 |
+| `governance` | `memory_remember` | `saved` / `deduplicated` 或拒写原因 | `{ category: string, source: string, textLength: number, itemId?: string, supersededItemId?: string, redactedSecrets?: boolean }` |
+| `governance` | `update_memory_item` | `updated` / `updated_degraded` | `{ itemId: string, scope: string, fileRelPath: string, pinned: boolean, derivedRefreshDegraded?: boolean, redactedSecrets?: boolean }` |
+| `governance` | `update_journal_entry` / `delete_journal_entry` | `updated` / `deleted` | `{ itemId: string }` |
+| `governance` | `forget_item` | `tombstoned` | `{ itemId: string, tombstoneId: string, removedFromRelPath: string }` |
+| `governance` | `delete_session_cascade` | `purged` / `purged_preserve_memory` | `{ cascadedCount: number, deletedItemCount: number, prunedMultiSourceCount: number, purgedPersistedSessionLogs: number, preserveMemory?: boolean }` |
+| `governance` | `purge_agent_memory` | `purged` | `{ memoryDirRemoved: boolean, sqliteIndexRemoved: boolean }` |
+| `governance` | `memory_export_bundle` | `exported` | `{ exportedFileCount: number, overwrite: boolean }` |
+| `governance` | `memory_import_bundle` | `imported` / `imported_with_reconcile_errors` | `{ modeUsed: string, includeShared: boolean, importedFileCount: number, hasSnapshot: boolean, reconcileErrorCount?: number }` |
+| `error` | `<模块或方法名>` | `error` | `{ message: string }` |
+
+## 延伸阅读
+
+- [隐私边界、本地数据与安全模型](/docs/reference/privacy-and-security/)
+- [常见问题与排障手册](/docs/reference/troubleshooting/)
+- [长期记忆与叙事日记](/docs/guides/memory-and-journal/)

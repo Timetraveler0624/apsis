@@ -1,0 +1,138 @@
+---
+title: 长期记忆与叙事日记
+description: 理解私密记忆、公共记忆与叙事日记的分工，掌握纯文本存储与外置索引分离、后台整理（Dreaming）、三档记忆模式、即时遗忘与本地记忆体检。
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+Apsis 的长期记忆以本地纯文本 Markdown 作为唯一真源。对话结束进入空闲后，系统在后台把值得留下的事实、偏好与经历整理归档，并在下一次开聊时精准召回最相关的几条，把检索和归纳留在幕后。
+
+## 三种记忆的分工边界
+
+记忆按可见范围与时间维度分为三层，各自承担清晰职责：
+
+| 类型 | 归属范围 | 存放位置 | 核心用途 |
+| :--- | :--- | :--- | :--- |
+| **伙伴私密记忆** | 单一伙伴独占 | `$DSH_HOME/memory/agents/<agentId>/` | 存放开场带入的 **核心记忆**（`CORE.md`）与 **衔接摘要**（`HANDOFF.md`），以及事实与偏好、经历、观察、关联人与认知笔记。不同伙伴之间严格隔离。 |
+| **公共记忆** | 跨伙伴共享 | `$DSH_HOME/memory/shared/facts.md` | 存放你希望所有伙伴共同知晓的通用事实，如常用技术栈、时区或基本称呼。可在 **伙伴 → 公共记忆** 集中管理。 |
+| **叙事日记** | 单一伙伴按天归档 | `$DSH_HOME/memory/agents/<agentId>/journal/YYYY-MM-DD.md` | 以日期为单位沉淀互动经过与日常脉络。**默认在凌晨 04:00 换日**（可在 `设置 → 记忆` 中调整为 `0–12` 点），聊到深夜两三点仍归入同一天。 |
+
+此外，后台整理若观察到相处方式或伙伴自我定位出现阶段性演进，会向收件箱生成单向的 **成长建议**（`inbox/growth_proposals.md`）。这类建议必须经你手动审批才会生效，系统绝不会擅自改写 `SOUL.md`，采纳前也会自动备份旧版人设。
+
+## 纯文本目录与外置索引物理分离
+
+Apsis 在磁盘布局上把「记忆真源」与「检索缓存」彻底拆开：
+
+- **100% 纯文本真源（`$DSH_HOME/memory/`）**：目录内只放 Markdown 与轻量 JSON 配置，**不存放任何二进制 SQLite 数据库文件**。你可以直接用 Git、iCloud、OneDrive 或 Syncthing 同步整个 `memory/` 目录，避免数据库文件锁冲突与二进制损坏。
+- **可随时重建的外置缓存（`$DSH_HOME/cache/`）**：
+  - 影子索引位于 `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite`。
+  - 本地向量模型缓存位于 `$DSH_HOME/cache/models/`。
+
+删除整个 `cache/` 目录也不会损失任何一条记忆正文，重新启动或触发重建即可从纯文本目录完整恢复索引。
+
+### 本地语义检索与无阻塞降级
+
+默认检索采用「本地 ONNX 多语言语义向量 + SQLite FTS5 关键词」混合召回。默认本地模型为 `Xenova/paraphrase-multilingual-MiniLM-L12-v2`，首次启用时从 `https://huggingface.co` 下载。
+
+- **受限网络镜像配置**：系统不会在后台擅自切换第三方镜像源。如果直连 HuggingFace 较慢，请前往 `设置 → 记忆 → HuggingFace 下载源 / 镜像` 手动填入镜像地址（例如 `https://hf-mirror.com`），也可按需改用 OpenAI 兼容端点（含本地 Ollama）、Gemini 向量接口，或切换为纯关键词检索。
+- **绝不卡住对话**：模型尚未下载完毕、正在预热加载或处于下载失败退避期时，前台召回会在 5 毫秒内自动退回 SQLite FTS5 关键词检索，完全不阻塞发送。
+
+<details>
+<summary>底层机制说明：Worker 隔离、混合打分与下载退避</summary>
+
+- 每位伙伴在独立的 Node `worker_thread` 中维护 SQLite FTS5 与向量索引（同时最多保活 3 个 worker，空闲 5 分钟自动回收）。
+- 前台每轮召回硬超时默认 `800 ms`（可调 `100–5000 ms`），单轮默认最多注入 `3` 条记忆（可调 `1–8` 条）。
+- 混合打分采用倒数排名融合（`RRF_K = 60`）、90 天近因衰减半衰期、印证次数加权、MMR 多样性重排（`MMR_LAMBDA = 0.78`）与 `0.88` 近重复去重阈值。
+- 模型下载器内置 `.part` 断点续传、网关认证页拦截、跨 worker `.download.lock` 锁，以及 `0s → 15s → 60s → 180s` 失败退避序列。
+
+</details>
+
+## 后台整理（Dreaming）的节奏与礼让
+
+开启自动整理后，对话不需要你逐条手动保存。Apsis 用一套克制的后台调度机制完成归纳：
+
+- **空闲 30 分钟触发**：对话停止并空闲 **30 分钟**后，后台整理才会防抖启动，把近期对话中的新信息合并进记忆文件并更新日记。应用冷启动 **15 秒**后也会静默巡检上次退出前遗留的未整理会话。
+- **前台对话绝对礼让**：后台整理运行在可抢占队列中。只要你在前台发起新消息，或目标伙伴正有未完成的回复轮次，整理任务会立刻让出资源暂停并重新排队，不与前台对话争抢模型并发。
+- **成本与积压熔断**：单次整理默认最多处理 `3` 个会话、单次消耗上限 `24,000` tokens；你还可以在 `设置 → 用量` 或 `设置 → 记忆` 中设置每日后台 Token 预算。已失效的旧条目默认在 `30` 天后自动归档至 `items/archive/`。
+
+后台整理与会话起标题共用 `设置 → 模型 → 辅助模型`（留空时回退默认主模型）；阶段性自我认知与成长建议则使用 `设置 → 记忆 → 自我认知模型`（默认跟随当前伙伴主模型）。
+
+如果想立刻整理刚结束的重要长对话，可以前往 `设置 → 记忆 → 手动整理` 一键执行，或在聊天框键入 `/memory dream`。旧版历史会话可通过同页的 **历史补录** 补齐，跨设备迁移则可使用 **记忆包迁移** 导出和导入纯文本包。
+
+## 会话记忆三档与首轮锁定
+
+在每段空白会话开始前，可以通过输入框附近的记忆胶囊选择本段对话的记忆策略：
+
+| 挡位 | 胶囊标识 | 读取已有记忆 | 回写新记忆与日记 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **开启** | `记忆 · 开启` | 是 | 是 | 日常默认，完整延续与沉淀记忆 |
+| **只读** | `记忆 · 只读` | 是 | 否 | 临时演练、头脑风暴或一次性方案推演 |
+| **关闭** | `记忆 · 关闭` | 否 | 否 | 无痕对话，完全隔离记忆读取与写入 |
+
+<Aside type="note" title="首轮锁定与派生单调降级">
+记忆挡位在发出第一条消息后即永久锁定，中途不可切换。从已有对话分叉出的新分支、`/btw` 旁路追问以及多伙伴客厅群聊均执行**单调降级**：最高只能设为 **只读** 或 **关闭**，确保试验性支线与群聊内容不会写脏主记忆库。
+</Aside>
+
+## 聊天流内实时查看与二步一键遗忘
+
+记忆召回全程透明可见。每当伙伴在某轮回复中引用了长期记忆，聊天气泡上方会出现可折叠的溯源卡片，右侧栏 **这段对话** 也会同步列出开场带入、本轮召回与本轮新记下的全部条目，并标明来源标签（`历史会话`、`导入记录`、`手动记下`、`独立整理`）、分类与记录日期。
+
+发现某条过时或不想保留的记忆时，无需切走页面：
+
+1. 在聊天气泡上方的溯源卡或右侧栏 **这段对话** 中展开该条记忆。
+2. 点击 **遗忘**，再点击 **确认遗忘？** 完成二步确认。
+
+执行遗忘后，系统会同步完成三件事：从对应的 Markdown 源文件移除该条目、向 `.forgotten.jsonl` 写入一条**防复生墓碑指纹**，并自动擦除 `memory-trace.jsonl` 中的关联日志。日后即使再次整理历史会话，已遗忘的内容也不会重新浮现。
+
+- **并发编辑保护**：如果该条记忆在卡片展示之后已经被你手动修改过，直接点遗忘会被系统拦截，避免误删你刚更新的内容。
+- **叙事日记只读边界**：聊天气泡中召回的 **叙事日记** 片段为只读视图，需要编辑或删除请前往 **伙伴 → 记忆** 页面处理。
+
+## 在任务模式下让伙伴做本地记忆体检
+
+因为所有记忆正文与运行日志都以开放的纯文本保存在本地，每当你想清理冗余条目、合并前后矛盾的偏好，或排查「某段经历为什么没有被召回」时，可以直接切到 **任务模式（Task）**，让伙伴自己读取本地目录帮你体检和纠偏。
+
+体检时最常用到两处文件：
+
+- **`$DSH_HOME/memory/agents/<agentId>/`**：直接检查 `CORE.md`、`HANDOFF.md` 与 `items/` 下的 Markdown 条目，请伙伴找出重复、过期或互相冲突的记录，给出合并方案后再动手修改。
+- **`$DSH_HOME/logs/memory-trace.jsonl`**：结构化记录每次召回、后台整理与记忆治理的耗时、命中分数、候选数与过滤原因。日志单段上限 2 MiB，满后自动轮转至 `memory-trace.prev.jsonl`，且**绝不记录用户明文提问**（只记录字符长度 `queryLength` 并自动脱敏敏感凭据）。
+
+你可以直接在任务模式会话中这样交代伙伴：
+
+```text
+请读取当前伙伴的记忆目录 $DSH_HOME/memory/agents/<agentId>/items/，
+以及最近的 $DSH_HOME/logs/memory-trace.jsonl：
+1. 列出 facts_and_prefs.md 中语义重复或已过期的条目，先给我整理建议，等我确认后再改；
+2. 检查最近 20 条 recall 记录里有没有 timeout、gated_out 或接近阈值但未命中的条目，帮我分析原因。
+```
+
+<details>
+<summary>底层机制说明：memory-trace.jsonl 常见诊断字段速查</summary>
+
+每行是一条独立 JSON 对象，基础字段包括 `ts`、`kind`（`recall` / `dreaming` / `governance` / `error`）、`agentId`、`sessionId`、`action`、`outcome`、`queryLength`、`elapsedMs` 与 `details`。
+
+- **排查召回（`kind: "recall"`）**：关注 `outcome`（`hit` / `timeout` / `greeting_shortcircuit` / `deduped_in_session` / `gated_out`）以及 `details.diagnostics` 里的 `ftsCandidates`、`vecCandidates`、`vectorReady` 与 `topNearMissVec`。
+- **排查整理（`kind: "dreaming"`）**：关注 `outcome`（`completed` / `stopped_by_budget` / `stopped_by_daily_budget`）及 `details` 里的 `processedSessions`、`addedCount`、`blockedByTombstoneCount`、`remainingBacklogSessions`。
+
+完整磁盘目录树与全量 Schema 字段表请查阅 [数据目录、隔离模式与文件结构](/docs/reference/data-and-storage/)。
+
+</details>
+
+## 延伸阅读
+
+<CardGrid>
+  <LinkCard
+    title="AI 伙伴与人设"
+    description="管理伙伴档案、外部 Markdown 人设与删除后的闲置记忆恢复。"
+    href="/docs/guides/partners-and-persona/"
+  />
+  <LinkCard
+    title="数据目录、隔离模式与文件结构"
+    description="查阅完整 $DSH_HOME 目录树与 memory-trace.jsonl 字段手册。"
+    href="/docs/reference/data-and-storage/"
+  />
+  <LinkCard
+    title="隐私边界、本地数据与安全模型"
+    description="了解无痕会话、本地脱敏规则与外网请求清单。"
+    href="/docs/reference/privacy-and-security/"
+  />
+</CardGrid>

@@ -1,0 +1,203 @@
+---
+title: Data Directory, Isolation Modes & File Layout
+description: Specification for Apsis isolation modes, CLI flags, environment variables, $DSH_HOME plain-text and cache layout, and the memory-trace.jsonl schema.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Contract reference for Apsis directory isolation, CLI flags, environment variables, on-disk file layout, and the `memory-trace.jsonl` diagnostic schema.
+
+## Isolation modes
+
+Select an isolation domain with `--mode <prod|dev|clean|custom>`. All modes bind the local server to loopback `127.0.0.1` by default.
+
+| Mode (`--mode`) | Default `DSH_HOME` | Default port | Desktop `userData` directory | `DSH_AGENTS_HOME` | Default global hotkey | Mode-specific behavior |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`prod`** (default) | `~/.apsis` | `3181` (falls back to random free port `0` if occupied) | `appData/Apsis` | Shared `~/.agents` (isolatable) | `Alt+Shift+S` | Packaged auto-updates activate in this mode only |
+| **`dev`** | `~/.apsis-dev` | `3180` (pinned to preserve browser `localStorage`) | `appData/Apsis-Dev` | Shared `~/.agents` (isolatable) | `Alt+Shift+D` | Isolated development environment |
+| **`clean`** | Temp directory `apsis-clean-*` | `0` (random free port) | Temp directory | Forced isolated `<temp>/.agents` | Disabled (`null`) | Strips 60+ host LLM API key env vars before launch for a zero-config cold start (set `APSIS_CLEAN_KEEP_ENV=1` to retain them) |
+| **`custom`** | Requires explicit `--home <dir>` | `0` (unless `--port` is specified) | `appData/Apsis-Custom-<hash12>` | Shared `~/.agents` (isolatable) | `Alt+Shift+D` | Isolates Electron shell state using the first 12 hex chars of the path SHA-256 hash |
+
+### Hard guard against upstream `~/.dsh`
+
+Apsis enforces strict isolation from standalone upstream DSH data at `~/.dsh`. Startup guards (`assertNotUpstreamDshHome` and `assertIsolatedHostTargetPath`) apply fail-closed validation:
+
+1. Validates both the **logically resolved path** and the **canonical physical path** via `realpathSync.native`, blocking indirect access into `~/.dsh` through symlinks, Windows directory junctions, or 8.3 short names.
+2. Follows dangling symlinks step by step (up to `40` hops) to reject link aliases targeting non-existent paths beneath `~/.dsh`.
+3. Any path resolution failure (symlink loop `ELOOP`, unreadable ancestor `EACCES`) or any logical/physical path equal to or nested under `~/.dsh` aborts startup immediately rather than falling back or touching `~/.dsh`.
+4. Under isolated agent mode, `<DSH_HOME>/.agents` undergoes the same verification to guarantee both logical and physical paths stay strictly inside `DSH_HOME`.
+
+## CLI flags
+
+### Host CLI (`apps/host`)
+
+| Flag | Value / Default | Behavior |
+| :--- | :--- | :--- |
+| `--mode` | `prod` \| `dev` \| `clean` \| `custom` (default `prod`) | Selects the runtime isolation mode |
+| `--home` | `<dir>` | Overrides `DSH_HOME` (required for `custom`; rejects `~/.dsh`) |
+| `--isolate-agents` | Boolean | Isolates `DSH_AGENTS_HOME` to `<DSH_HOME>/.agents` in `prod`, `dev`, or `custom` mode |
+| `--host` | `<addr>` (default `127.0.0.1`) | HTTP listen address for Host |
+| `--port` | `<num>` | Overrides the default listen port |
+| `--no-open` | Boolean | Prevents automatically opening the system browser on launch |
+| `--smoke` | Boolean | Runs in smoke-test mode (disables auto-updates) |
+
+### Desktop CLI (`apps/desktop`)
+
+| Flag | Value / Default | Behavior |
+| :--- | :--- | :--- |
+| `--mode` | `prod` \| `dev` \| `clean` \| `custom` (default `prod`) | Selects the desktop isolation mode |
+| `--home` | `<dir>` | Overrides `DSH_HOME` (rejects `~/.dsh`) |
+| `--port` | `<num>` | Sets the embedded Host listen port |
+| `--user-data-dir` | `<dir>` | Overrides Electron's `userData` directory |
+| `--hotkey` | `<accelerator>` | Temporarily overrides the global summon hotkey (requires at least one modifier key) |
+| `--no-hotkey` | Boolean | Disables the global summon hotkey for this launch |
+| `--quit-on-close` | Boolean | Exits the process on main window close instead of staying in the system tray |
+| `--smoke` | Boolean | Runs desktop smoke-test mode |
+
+## Environment variables
+
+| Variable | Stage | Default / Behavior |
+| :--- | :--- | :--- |
+| `DSH_HOME` | Runtime | Apsis root data directory (defaults to `~/.apsis` or `~/.apsis-dev`; hard-blocks `~/.dsh`) |
+| `DSH_AGENTS_HOME` | Runtime | Global shared skills root (defaults to `~/.agents`; `<DSH_HOME>/.agents` in `clean` or isolated mode) |
+| `DSH_TELEMETRY_DISABLED` | Runtime | Set to `1` by default at launch to disable upstream telemetry |
+| `DSH_PERMISSION_MODE` | Runtime | Overrides default execution permission mode (default `danger-full-access`; any other value switches `approval.policy` to `ask`) |
+| `DSH_PRIMARY_RUNTIME` | Runtime | Absolute path to the desktop-managed Python runtime (used by `workspace-dependencies` and `skill-office`) |
+| `DSH_WEB_SEARCH_PROVIDER` | Runtime | Reads or overrides the web search provider (routed by `apsis-auto` by default) |
+| `DSH_WEB_FETCH_PROVIDER` | Runtime | Reads or overrides the web fetch provider (default local `http`) |
+| `APSIS_DESKTOP_SHELL` | Runtime | Set to `1` inside the Electron desktop shell to integrate DeepSeek account flows and managed runtimes |
+| `APSIS_ISOLATE_AGENTS` | Runtime | Set to `1` to isolate `DSH_AGENTS_HOME` under `prod`, `dev`, or `custom` |
+| `APSIS_CLEAN_KEEP_ENV` | Runtime | Set to `1` so `clean` mode retains host LLM API key variables instead of stripping them |
+| `APSIS_PRINT_ENTRY_URL` | Runtime | Set to `0` to suppress printing the one-time-token entry URL to stdout from the desktop IPC worker |
+| `APSIS_USER_DATA_DIR` | Runtime | Overrides Electron's `userData` directory |
+| `APSIS_LOCALE` | Runtime | Environment fallback for host-side slash command messages and errors |
+| `APSIS_FEEDBACK_ENDPOINT` | Runtime | Overrides the `/feedback` submission endpoint (default `https://feedback.dangolab.com/v1/apsis`) |
+| `APSIS_MODELS_CACHE_DIR` | Runtime | Overrides the local ONNX embedding model cache directory (default `$DSH_HOME/cache/models`) |
+| `APSIS_UPDATE_FEED_URL` | Build-time | Custom generic auto-update feed URL (accepts only credential-free `https://` directory URLs without query or fragment) |
+| `APSIS_DESKTOP_UNSIGNED` | Build-time | Unsigned macOS build switch (sets `identity: null` when `1`) |
+| `APSIS_UPDATE_TEST` | Test-time | Enables loopback auto-update smoke testing when paired with `APSIS_UPDATE_TEST_FEED_URL` |
+| `APSIS_UPDATE_TEST_FEED_URL` | Test-time | Active only when `APSIS_UPDATE_TEST=1`; accepts only literal `http://127.0.0.1[:port]/...` |
+| `APSIS_SMOKE_PERSIST_WRITE` | Test-time | Auxiliary flag for desktop persistence smoke tests |
+| Standard LLM provider key vars | Runtime | `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, etc.; used as fallback when no local entry exists in `.credentials.yaml` |
+
+## `$DSH_HOME` directory layout
+
+Apsis physically separates **plain-text sources of truth** (`$DSH_HOME/memory/`) from **disposable, rebuildable caches and diagnostic logs** (`$DSH_HOME/cache/`, `$DSH_HOME/logs/`).
+
+```text
+$DSH_HOME/
+├─ .credentials.yaml                       # Local credential store saved via UI (referenced as ${credential:REF})
+├─ agents/
+│  ├─ profiles.json                        # Registered Partner metadata and default activeAgentId
+│  ├─ user-personas.json                   # "My Identities" user persona definitions
+│  ├─ _user-personas/<personaId>/          # Uploaded avatar assets for user identities
+│  └─ <agentId>/
+│     ├─ SOUL.md                           # Managed persona Markdown (64 KiB cap, 409 CAS protection)
+│     ├─ .soul-history/                    # Up to 20 snapshots (same-source manual edits within 3 min coalesce)
+│     ├─ avatar-<ts>-<rand4>.<ext>         # Optional uploaded Partner avatar (.png / .jpg / .webp)
+│     ├─ .external-persona.cache.md        # Offline read-only fallback cache for linked external Markdown
+│     └─ .archived-profile.json            # Preserved metadata when deleting a Partner while keeping Idle Memories
+├─ memory/                                 # 100% plain-text source of truth (Git / cloud-sync safe, no binary SQLite)
+│  ├─ memory.config.json                   # Memory governance metadata and settings
+│  ├─ .session-lineage.json                # Session memory mode and parent-child branch lineage ledger
+│  ├─ shared/
+│  │  ├─ facts.md                          # Cross-Partner Shared Memory facts
+│  │  └─ .forgotten.jsonl                  # Explicit-forget tombstones for shared facts
+│  └─ agents/<agentId>/                    # Strictly isolated private memory partition per Partner
+│     ├─ CORE.md                           # Core memory digest (loaded at session start; supports <!-- pinned --> blocks)
+│     ├─ HANDOFF.md                        # Cross-session Handoff digest (loaded at session start)
+│     ├─ .forgotten.jsonl                  # Private forget tombstones (source anchors + token fingerprints)
+│     ├─ items/
+│     │  ├─ facts_and_prefs.md             # Facts and preferences
+│     │  ├─ experiences.md                 # Experiences
+│     │  ├─ observations.md                # Observations
+│     │  ├─ passersby.md                   # Associated people
+│     │  └─ archive/                       # Auto-archived superseded/expired items (default 30 days)
+│     ├─ cognition/
+│     │  ├─ self.md                        # Self-cognition
+│     │  ├─ worldview.md                   # Worldview notes
+│     │  └─ relations/                     # Relationship notes directory
+│     ├─ journal/
+│     │  └─ YYYY-MM-DD.md                  # Narrative Journal entries (day rolls over at 04:00 by default)
+│     ├─ inbox/
+│     │  ├─ growth_proposals.md            # One-way Growth proposals generated by Dreaming (requires user approval)
+│     │  └─ quick_notes.md                 # Quick notes / manual inbox
+│     └─ .snapshots/
+│        ├─ baseline/                      # Baseline snapshots
+│        ├─ persona-versions/              # Automatic backups taken before accepting growth proposals
+│        ├─ suppressed_derived.json        # Derived suppression records
+│        └─ dreaming_state.json            # Dreaming watermark and processing state
+├─ sessions/                               # Append-only JSONL session transcripts (with scenario & Lounge routing metadata)
+├─ storages/                               # Persistent JSON KV storage and on-demand session-query.sqlite
+├─ cache/                                  # External rebuildable cache (safe to delete; never stored inside memory/)
+│  ├─ memory-index/
+│  │  └─ <agentId>/
+│  │     └─ index.sqlite                   # External SQLite shadow index (FTS5 + vectors, schema user_version = 5)
+│  └─ models/
+│     └─ <sanitized-model-slug>/           # Local ONNX model cache (tokenizer, model_quantized.onnx, lock & backoff state)
+├─ logs/
+│  ├─ memory-trace.jsonl                   # Recall, Dreaming, and governance diagnostic log (2 MiB cap per segment)
+│  └─ memory-trace.prev.jsonl              # Rotated previous segment (4 MiB combined cap)
+├─ skills/                                 # Optional skills scoped to this isolated environment
+└─ profiles/apsis/
+   ├─ package.json                         # Profile extension manifest (maintained by plugin_manager)
+   ├─ cordis.patch.yml                     # User-level Cordis overrides (hot-reloaded by dsh-hmr)
+   ├─ cordis.patch.yml.bak                 # Automatic backup written by apsis-config-helper.mjs before edits
+   └─ custom-bundles/<bundleId>/           # Local custom mode presets and extension bundles
+```
+
+<Aside type="tip" title="Sync and rebuild rules">
+When syncing long-term memory through Git, OneDrive, iCloud, or another file-sync tool, **sync only the plain-text `$DSH_HOME/memory/` directory** and exclude `$DSH_HOME/cache/` and `$DSH_HOME/logs/`. If `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite` is missing or corrupted, run `/memory rebuild` in any session to reconstruct it losslessly from plain text.
+</Aside>
+
+## `$DSH_HOME/logs/memory-trace.jsonl` schema
+
+`memory-trace.jsonl` is the memory subsystem's silent diagnostic log for inspecting recall misses, vector readiness, Dreaming budget stops, and governance operations.
+
+### Rotation and redaction contract
+
+- **Format and rotation**: One JSON object per line (NDJSON). When `memory-trace.jsonl` reaches `2 MiB` (`2,097,152` bytes), it is atomically renamed to `memory-trace.prev.jsonl` and a fresh segment is created; combined disk usage is capped at `4 MiB`.
+- **Zero raw query persistence**: Only the integer character count `queryLength` is logged. Raw search queries are never persisted, and readers/scrubbers strip any legacy `queryPreview` field.
+- **Credential redaction and synchronized scrubbing**: `details` is recursively redacted (max depth `4`, max array length `32`) to mask credential patterns. Forgetting an item, cascade-deleting a session, or purging a Partner's memory automatically scrubs matching entries from both log segments.
+- **Non-blocking writes**: Log I/O failures are caught silently and never interrupt foreground chat or memory persistence.
+
+### Base envelope fields (`MemoryTraceEntry`)
+
+| Field | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `ts` | `string` (ISO-8601) | Yes | Event timestamp |
+| `kind` | `'recall' \| 'dreaming' \| 'governance' \| 'error'` | Yes | Top-level event category |
+| `agentId` | `string` | No | Partner identifier (omitted on global events) |
+| `sessionId` | `string` | No | Session ID (with `s_` prefix stripped) |
+| `action` | `string` | Yes | Specific operation name |
+| `outcome` | `string` | Yes | Execution outcome status |
+| `queryLength` | `number` | No | Character length of the recall query (raw query text is not stored) |
+| `elapsedMs` | `number` | No | Elapsed execution duration in milliseconds (rounded to 2 decimal places) |
+| `details` | `Record<string, unknown>` | No | Structured per-event diagnostics payload |
+
+### Event kinds and `details` matrix
+
+| `kind` | `action` | `outcome` values | Key `details` fields and types |
+| :--- | :--- | :--- | :--- |
+| `recall` | `pre_step` | `hydration_failed` | `{ mode: string, turn: number, step: number }` |
+| `recall` | `pre_step` | `hit` / `timeout` / `greeting_shortcircuit` / `deduped_in_session` / `gated_out` | `{ mode: string, turn: number, step: number, hitCount: number, dedupedAlreadyInSessionCount?: number, hits: Array<{ itemId: string, score: number, channel: string, category: string }>, diagnostics?: { ftsCandidates: number, vecCandidates: number, vectorReady: boolean, crossCheckDropped: number, distinctCandidates?: number, excludedAlreadyInSessionCount?: number, topNearMissVec?: { itemId: string, similarity: number } } }` |
+| `dreaming` | `run_dreaming` | `completed` / `stopped_by_budget` | `{ organizerModel?: string, organizerModelSource?: string, candidateSessionIds: string[], processedSessions: number, skippedSecondaryOnlySessions: number, skippedTrivialGreetingSessions: number, addedCount: number, supersededCount: number, proofIncrementedCount: number, promotedCount: number, journalAppendedCount: number, growthProposalsCount: number, blockedByTombstoneCount: number, droppedInvalidOpCount: number, failedParseCount: number, consumedTokens: number, remainingBacklogSessions: number, affectedItemIds: string[], affectedItemIdsTotal?: number, affectedItemIdsTruncated?: boolean }` |
+| `dreaming` | `run_dreaming` | `stopped_by_daily_budget` | `{ usedTokens: number, budgetTokens: number }` |
+| `dreaming` | `run_dreaming` | `aborted_or_failed` | `{ reason: string }` |
+| `dreaming` | `consolidate_historical_sessions` | `stopped_by_daily_budget` | `{ usedTokens: number, budgetTokens: number }` |
+| `governance` | `fork_readonly_locked` / `fork_incognito_locked` / `fork_mode_locked` / `btw_session_promoted` | `readonly` / `incognito` | Monotonic memory-mode lock event recorded during session branching or `/btw` promotion |
+| `governance` | `memory_remember` | `saved` / `deduplicated` or rejection reason | `{ category: string, source: string, textLength: number, itemId?: string, supersededItemId?: string, redactedSecrets?: boolean }` |
+| `governance` | `update_memory_item` | `updated` / `updated_degraded` | `{ itemId: string, scope: string, fileRelPath: string, pinned: boolean, derivedRefreshDegraded?: boolean, redactedSecrets?: boolean }` |
+| `governance` | `update_journal_entry` / `delete_journal_entry` | `updated` / `deleted` | `{ itemId: string }` |
+| `governance` | `forget_item` | `tombstoned` | `{ itemId: string, tombstoneId: string, removedFromRelPath: string }` |
+| `governance` | `delete_session_cascade` | `purged` / `purged_preserve_memory` | `{ cascadedCount: number, deletedItemCount: number, prunedMultiSourceCount: number, purgedPersistedSessionLogs: number, preserveMemory?: boolean }` |
+| `governance` | `purge_agent_memory` | `purged` | `{ memoryDirRemoved: boolean, sqliteIndexRemoved: boolean }` |
+| `governance` | `memory_export_bundle` | `exported` | `{ exportedFileCount: number, overwrite: boolean }` |
+| `governance` | `memory_import_bundle` | `imported` / `imported_with_reconcile_errors` | `{ modeUsed: string, includeShared: boolean, importedFileCount: number, hasSnapshot: boolean, reconcileErrorCount?: number }` |
+| `error` | `<module or method name>` | `error` | `{ message: string }` |
+
+## Further reading
+
+- [Privacy & Security Model](/en/docs/reference/privacy-and-security/)
+- [Troubleshooting](/en/docs/reference/troubleshooting/)
+- [Long-Term Memory & Journal](/en/docs/guides/memory-and-journal/)

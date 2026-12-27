@@ -1,0 +1,134 @@
+---
+title: Shortcuts & Slash Commands
+description: Reference for Apsis desktop global hotkeys, window zoom, page-level shortcuts, and all built-in and upstream slash commands.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Complete contract for desktop global hotkeys, page-level shortcuts, and slash commands in the current Apsis release.
+
+## Desktop global hotkeys and window zoom
+
+Applies to the desktop app only. In web mode, window-level shortcuts are managed by the browser.
+
+| Action | Scope | Default binding | Override & configuration |
+| :--- | :--- | :--- | :--- |
+| **Show / hide main window** | System-wide | `prod`: `Alt+Shift+S`<br />`dev` / `custom`: `Alt+Shift+D`<br />`clean`: Disabled (`null`) | Record, disable, or reset in **Settings → Shortcuts**; override for a single launch with `--hotkey <accelerator>` (requires at least one modifier key) or `--no-hotkey` |
+| **Zoom in** | Desktop window | `Ctrl` / `Cmd` + `=` or `+` | Scale range `0.5x – 2.0x`, step `0.1` |
+| **Zoom out** | Desktop window | `Ctrl` / `Cmd` + `-` | Scale range `0.5x – 2.0x`, step `0.1` |
+| **Reset zoom** | Desktop window | `Ctrl` / `Cmd` + `0` | Resets zoom scale to `1.0x` |
+
+## Apsis page-level shortcuts
+
+Shortcuts registered or intercepted by the Apsis shell.
+
+| Action | Command ID / Area | Windows & Linux | macOS | Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| **Toggle left sidebar** | `sidebar.left.toggle` | Desktop: `Ctrl+B`<br />Web: `Ctrl+Alt+B` (`Ctrl+B` accepted) | Desktop: `⌘+B`<br />Web: `⌘+⌥+B` (`⌘+B` accepted) | Expands or collapses the left session drawer |
+| **Open / close Settings** | `apsis.settings.open` | Desktop: `Ctrl+Shift+,`<br />Web: `Ctrl+,` | Desktop: `⌘+⇧+,`<br />Web: `⌘+,` | Toggles the full-viewport Apsis Settings page |
+| **Toggle Apsis / native DSH UI** | `apsis.ui.toggle` | `Ctrl+Alt+Shift+U` | `⌘+⌥+⇧+U` | Hot-switches between the Apsis UI and the native DSH UI across desktop and web |
+| **Focus session search** | Intercepts `session.search` | `Ctrl+K` | `⌘+K` | Opens the left drawer and focuses the session search input (follows custom `session.search` rebinding) |
+| **Toggle right-panel file tree / terminal** | Right-panel guidance shortcuts | Files: `Ctrl+P`<br />Terminal: `` Ctrl+` `` | Files: `⌘+P`<br />Terminal: `` Ctrl+` `` | Reads active bindings dynamically from the upstream shortcut registry at runtime |
+| **Jump turns in conversation outline** | Right-edge conversation outline | `Alt+↑` / `Alt+↓` | `⌥+↑` / `⌥+↓` | Navigates upward or downward turn by turn in long conversations |
+| **Stop streaming generation** | Composer | Press `Esc` twice | Press `Esc` twice | First press displays "Press Esc again to stop"; second press within the confirmation window stops generation |
+| **Submit edited prompt** | Inline message editor | `Enter` / `Ctrl+Enter` | `Enter` / `⌘+Enter` | Submits edits to resend or branch; `Shift+Enter` inserts a newline |
+| **Reorder Partners in left rail** | Left navigation rail | `Alt+↑` / `Alt+↓` | `⌥+↑` / `⌥+↓` | Reorders Partner display order while a Partner avatar is focused |
+| **Reorder Lounge members** | Lounge room drawer | `Alt+↑` / `Alt+↓` | `⌥+↑` / `⌥+↓` | Reorders default speaking sequence while a member card is focused |
+| **Focus Atlas search** | 3D Star Atlas | `/` | `/` | Focuses the Atlas search box when not typing and no modifier key is pressed |
+| **Tile / restore Atlas windows** | 3D Star Atlas | `Alt+T` | `⌥+T` | Toggles smart tiling and original layout for all visible floating windows |
+| **Reset Atlas camera** | 3D Star Atlas | `R` or `0` | `R` or `0` | Flies back to **Galaxy** view and resets the camera when not typing and no modifier key is pressed |
+| **Close overlay / step back** | Atlas / Workshop / Drawers | `Esc` | `Esc` | In Atlas, sequentially dismisses modals, floating window tray, and satellite inspector before stepping up view levels; also closes Workshop, floating drawers, and confirmation dialogs |
+
+<Aside type="note" title="Upstream built-in shortcuts">
+General application shortcuts and fixed system bindings are supplied dynamically at runtime by upstream DSH across four groups (**Application**, **Input**, **Menus**, and **Approval**), with custom rebinding and conflict detection. Refer to **Settings → Shortcuts** and **View fixed system shortcuts** inside the app for the live directory.
+</Aside>
+
+## Slash commands
+
+Type `/` in the chat composer to open the command menu. Slash commands are grouped into three categories by visibility and origin.
+
+### A. Visible by default in the Apsis `/` menu
+
+| Command | Syntax | Scope & behavior |
+| :--- | :--- | :--- |
+| **`/btw`** | `/btw <question>` | Starts a **Side question** branch anchored to the latest completed turn of the current parent session without invalidating parent prompt caching. Memory mode monotonically downgrades to `readonly` or `incognito`. Available only in active 1v1 parent sessions; disabled in empty sessions, subagent sessions, Lounge rooms, and unpromoted `/btw` branches. |
+| **`/feedback`** | `/feedback [summary]` | Opens the transparent **Feedback** form to submit bug reports or suggestions, or to export diagnostics. Disabled in subagent sessions. |
+| **`/ui-mode`** | `/ui-mode` | Hot-switches between the Apsis UI and the native DSH UI without restarting. Available in any session. |
+
+### B. Retained CLI-style Apsis commands
+
+The four command groups below are hidden from the Apsis `/` dropdown because their controls are exposed in the graphical interface. Typing any command in full in the Apsis composer—or executing it in the native DSH UI—works directly.
+
+#### `/agent` (Partner management)
+
+| Subcommand | Syntax | Behavior |
+| :--- | :--- | :--- |
+| `list` | `/agent list` | Lists all registered Partners and marks the active default |
+| `status` | `/agent status` | Shows the Partner bound to the current session and its lock state |
+| `use` | `/agent use <id>` | Binds an empty session to the specified Partner before the first turn (locked after first send) |
+| `active` | `/agent active <id>` | Sets the global default Partner |
+| `create` | `/agent create <id> <name>` | Creates a Partner (`id` must match `/^[a-z0-9][a-z0-9_-]{0,47}$/`) |
+| `link` | `/agent link <id> <path.md>` | Links a local external Markdown persona file to a Partner (rejects paths inside `~/.dsh` and `$DSH_HOME/memory`) |
+| `unlink` | `/agent unlink <id>` | Unlinks a Partner's external Markdown persona file |
+| `model` | `/agent model <id> <provider>/<model>` | Assigns a dedicated primary model override to a Partner |
+| `clear` | `/agent clear` | Clears the Partner's dedicated model override and restores the global default primary model |
+
+#### `/mode` (Mode presets and task handoff)
+
+| Subcommand | Syntax | Behavior |
+| :--- | :--- | :--- |
+| `status` | `/mode status` | Shows the active mode preset and lock state for the current session |
+| `chat` | `/mode chat` | Switches an empty session to **Chat mode** (`apsis-chat`) |
+| `task` | `/mode task [handoff note]` | Switches an empty session to **Task mode** (`apsis-task`); in an active Chat session, summarizes context and opens a new Task session |
+| `creator` | `/mode creator` | Switches an empty session to **Creator mode** (`apsis-creator`) |
+| `<customPresetId>` | `/mode <customPresetId>` | Switches an empty session to an installed custom mode preset |
+
+#### `/group` (Multi-partner Lounge)
+
+| Subcommand | Syntax | Behavior |
+| :--- | :--- | :--- |
+| `list` | `/group list` | Lists all Lounge rooms |
+| `create` | `/group create <id1> <id2> [title]` | Creates a Lounge room (minimum 2 Partners) |
+| `mode` | `/group mode <mention_and_judge\|mention_only\|round_robin>` | Switches the room's routing mode (**Contextual** / **@Mention only** / **Everyone replies**) |
+| `roster` | `/group roster <id1> <id2...>` | Updates the room's member list and speaking order |
+| `stop` | `/group stop` | Stops the active reply stream immediately and clears the queued speaker list |
+| `compact` | `/group compact` | Triggers manual neutral third-person context compaction for the current Lounge room |
+
+#### `/memory` (All 14 long-term memory subcommands)
+
+| # | Syntax | Permission / Precondition | Behavior |
+| :--- | :--- | :--- | :--- |
+| 1 | `/memory status` | Any (default subcommand) | Displays the active Partner's memory mode, active item count, index state, and embedding model status |
+| 2 | `/memory search <q>` | Any (non-`incognito`) | Runs hybrid FTS5 + vector retrieval and returns matched item IDs and sources |
+| 3 | `/memory note <text>` | Requires `write` mode | Writes a quick note / memory entry |
+| 4 | `/memory forget <itemId> [reason]` | Requires `write` mode | Deletes the specified item, writes a `.forgotten.jsonl` tombstone, and scrubs matching diagnostic trace records |
+| 5 | `/memory delete-session <sid>` | Requires `write` mode | Cascade-deletes a historical session and its derived memories (blocks deleting the current active session) |
+| 6 | `/memory proposals` | Any | Lists pending **Growth proposals** in `inbox/growth_proposals.md` |
+| 7 | `/memory proposal-accept <id> [targetRelPath]` | Requires `write` mode | Approves and applies a growth proposal after creating an automatic backup of the target file |
+| 8 | `/memory proposal-reject <id>` | Requires `write` mode | Rejects a pending growth proposal |
+| 9 | `/memory handoff` | Any | Prints the active Partner's cross-session **Handoff digest** (`HANDOFF.md`) |
+| 10 | `/memory dream` | Requires `write` mode | Manually triggers background consolidation (**Dreaming**) immediately |
+| 11 | `/memory history-preview` | Any | Previews the count of unconsolidated historical sessions and estimated token cost for the active Partner |
+| 12 | `/memory history-import [max]` | Requires `write` mode | Batches unconsolidated historical sessions into consolidation up to the optional limit |
+| 13 | `/memory mode <write\|readonly\|incognito>` | Empty sessions only | Sets the session memory mode (**On** / **Read-only** / **Off**) before the first message |
+| 14 | `/memory rebuild` | Any | Rebuilds the external `$DSH_HOME/cache/memory-index/<agentId>/index.sqlite` index from plain-text `$DSH_HOME/memory/` |
+
+### C. Explicitly mounted or disabled upstream commands
+
+| Command | Status | Presets & behavior |
+| :--- | :--- | :--- |
+| **`/plan`** (`plan-mode`) | Mounted per preset | Enabled in `apsis-task`, `apsis-creator`, and `apsis` (removed from `apsis-chat`). Enters read-only planning mode and presents a plan for approval while keeping the tool catalog stable. |
+| **`/compact`** (`command-compact`) | Mounted in all presets | Available in `apsis-chat`, `apsis-task`, `apsis-creator`, and `apsis`. Triggers manual context compaction. |
+| **`/goal`** (`command-goal` + `tool-goal`) | Mounted per preset | Enabled in `apsis-task`, `apsis-creator`, and `apsis` (removed from `apsis-chat`). |
+| **`/permission`** | Globally available | Switches session-level execution permission policy (`read-only` / `workspace-write` / `danger-full-access`). |
+| **Upstream `command-feedback`** | **Explicitly disabled** | Disabled in `@apsis-ai/bundle-app` and replaced by Apsis's `/feedback` command. |
+
+<Aside type="tip" title="Additional upstream commands">
+Basic utility commands such as screen clearing or session controls are supplied by upstream DSH packages by version. Check the live dropdown shown when typing `/` in the composer for the exact commands active in your build.
+</Aside>
+
+## Further reading
+
+- [Data Directory, Isolation Modes & File Layout](/en/docs/reference/data-and-storage/)
+- [Troubleshooting](/en/docs/reference/troubleshooting/)
+- [Chat Workflow](/en/docs/guides/chat-workflow/)

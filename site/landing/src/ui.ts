@@ -50,6 +50,11 @@ export function initLanguage() {
     zh: node.getAttribute('aria-label')!,
     en: node.dataset.enLabel!,
   }))
+  const alts = $$('[data-en-alt]').map((node) => ({
+    node,
+    zh: node.getAttribute('alt')!,
+    en: node.dataset.enAlt!,
+  }))
   const docsLinks = $$<HTMLAnchorElement>('a[data-docs-link]')
   const meta = $<HTMLMetaElement>('meta[name=description]')
   const title = $('title')
@@ -67,6 +72,7 @@ export function initLanguage() {
     )
     for (const f of fragments) f.node.textContent = t(f.zh, f.en)
     for (const a of labels) a.node.setAttribute('aria-label', t(a.zh, a.en))
+    for (const a of alts) a.node.setAttribute('alt', t(a.zh, a.en))
     for (const link of docsLinks) link.setAttribute('href', t(DOCS, DOCS_EN))
     btn.setAttribute('lang', t('en', 'zh-CN'))
     for (const callback of listeners) callback()

@@ -23,6 +23,38 @@
   <link rel="alternate" type="text/plain" href="/llms.txt" title="Apsis Documentation Index for LLMs">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Apsis",
+    "alternateName": "星回",
+    "description": "Open-source local-first AI Agent Harness and desktop companion workspace with plaintext long-term memory, multi-agent lounge, 3D Star Atlas, and MCP tools.",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Windows, macOS, Linux",
+    "softwareVersion": "{{VERSION}}",
+    "url": "https://apsis.dangolab.com/",
+    "downloadUrl": "https://apsis.dangolab.com/#download",
+    "codeRepository": "{{GITHUB}}",
+    "license": "https://github.com/Timetraveler0624/apsis/blob/main/LICENSE",
+    "image": "https://apsis.dangolab.com/showcase/og.jpg",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "author": {
+      "@type": "Person",
+      "name": "Dango",
+      "alternateName": "团子",
+      "url": "{{AUTHOR}}",
+      "image": "https://dangolab.com/cat.png",
+      "sameAs": [
+        "https://github.com/Timetraveler0624"
+      ]
+    }
+  }
+  </script>
   <link rel="stylesheet" href="/src/style.css">
   <noscript>
     <style>
@@ -57,6 +89,9 @@
       <a href="{{DOCS}}" class="nav-item" data-docs-link data-en="Docs">文档</a>
       <a href="{{GITHUB}}" target="_blank" rel="noopener noreferrer" class="nav-item git" aria-label="GitHub">
         <svg class="ico"><use href="#github"/></svg><span class="git-label">GitHub</span><svg class="ico out"><use href="#ext"/></svg>
+      </a>
+      <a href="{{AUTHOR}}" target="_blank" rel="noopener noreferrer" class="nav-item author" aria-label="团子的个人主页" data-en-label="Dango's homepage">
+        <img src="/dango-cat.png" alt="团子的个人主页" width="28" height="28">
       </a>
       <button id="language" aria-label="EN · Switch to English" data-en-label="中文 · 切换到中文">
         <svg class="ico"><use href="#globe"/></svg><span data-en="中文">EN</span>

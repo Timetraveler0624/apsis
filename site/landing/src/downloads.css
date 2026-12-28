@@ -261,6 +261,19 @@ footer nav a {
 footer nav a:hover {
   color: white;
 }
+footer nav a.author-badge img {
+  width: 1.72em;
+  height: 1.72em;
+  object-fit: contain;
+  transition:
+    transform 0.34s var(--speed),
+    filter 0.34s var(--speed);
+}
+footer nav a.author-badge:hover img,
+footer nav a.author-badge:focus-visible img {
+  transform: translateY(-1.5px) rotate(-4deg) scale(1.06);
+  filter: drop-shadow(0 0 8px rgba(234, 213, 175, 0.42));
+}
 footer .brand {
   font-size: clamp(21px, 1.51vw, 29px);
 }

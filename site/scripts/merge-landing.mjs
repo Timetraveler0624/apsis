@@ -11,7 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SITE_ROOT = path.resolve(__dirname, '..');
 const DOCS_DIST = path.join(SITE_ROOT, 'dist');
 const LANDING_DIST = path.join(SITE_ROOT, 'dist-landing');
-const ALLOWED_SHARED = new Set(['favicon.svg']);
+const ALLOWED_SHARED = new Set(['favicon.svg', 'dango-cat.png']);
 
 if (!fs.existsSync(DOCS_DIST)) {
   console.error('[merge-landing] dist/ not found. Run astro build first.');

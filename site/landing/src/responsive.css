@@ -387,6 +387,11 @@ html[lang='en'] :is(h2, h3) {
     height: 20px;
     width: 20px;
   }
+  .nav-item.author img,
+  footer nav a.author-badge img {
+    width: 26px;
+    height: 26px;
+  }
   .horizon {
     bottom: max(18px, env(safe-area-inset-bottom));
     font-size: 13px;

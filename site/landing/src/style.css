@@ -236,6 +236,22 @@ a:hover .out {
   margin-left: -0.26em;
   opacity: 0.74;
 }
+.nav-item.author {
+  padding-inline: 2px;
+}
+.nav-item.author img {
+  width: 1.72em;
+  height: 1.72em;
+  object-fit: contain;
+  transition:
+    transform 0.34s var(--speed),
+    filter 0.34s var(--speed);
+}
+.nav-item.author:hover img,
+.nav-item.author:focus-visible img {
+  transform: translateY(-1.5px) rotate(-4deg) scale(1.06);
+  filter: drop-shadow(0 0 8px rgba(234, 213, 175, 0.42));
+}
 #language {
   font-weight: 480;
   font-size: 0.93em;

@@ -6,6 +6,7 @@ const homeHref = isEn ? '/?lang=en' : '/?lang=zh';
 const downloadHref = isEn ? '/?lang=en#download' : '/?lang=zh#download';
 const homeLabel = isEn ? 'Home' : '官网';
 const downloadLabel = isEn ? 'Download' : '下载';
+const authorLabel = isEn ? "Dango's homepage" : '团子的个人主页';
 ---
 
 <div class="apsis-header-links sl-flex">
@@ -20,6 +21,15 @@ const downloadLabel = isEn ? 'Download' : '下载';
   >
     <span class="sr-only">GitHub</span>
     <Icon name="github" />
+  </a>
+  <a
+    class="apsis-author-icon sl-flex"
+    href="https://dangolab.com"
+    rel="noopener noreferrer"
+    target="_blank"
+    aria-label={authorLabel}
+  >
+    <img src="/dango-cat.png" alt={authorLabel} width="26" height="26" />
   </a>
 </div>
 
@@ -64,6 +74,42 @@ const downloadLabel = isEn ? 'Download' : '下载';
   .apsis-social-icon:hover,
   .apsis-social-icon:focus-visible {
     color: var(--sl-color-white);
+  }
+
+  .apsis-author-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.2rem;
+    margin: -0.2rem;
+    border-radius: 999px;
+  }
+
+  .apsis-author-icon img {
+    display: block;
+    width: 1.625rem;
+    height: 1.625rem;
+    object-fit: contain;
+    transition:
+      transform 220ms cubic-bezier(0.22, 0.68, 0.33, 1),
+      filter 220ms ease;
+  }
+
+  .apsis-author-icon:hover img,
+  .apsis-author-icon:focus-visible img {
+    transform: translateY(-1px) rotate(-4deg) scale(1.07);
+    filter: drop-shadow(0 0 6px rgba(234, 213, 175, 0.48));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .apsis-author-icon img {
+      transition: none;
+    }
+
+    .apsis-author-icon:hover img,
+    .apsis-author-icon:focus-visible img {
+      transform: none;
+    }
   }
 
   @media (max-width: 68rem) {

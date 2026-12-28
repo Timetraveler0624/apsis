@@ -58,3 +58,52 @@ for (const srcFile of files) {
 
 fs.rmSync(LANDING_DIST, { recursive: true, force: true });
 console.log(`[merge-landing] Merged ${files.length} landing asset(s) into dist/ cleanly.`);
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function patchSitemap() {
+  const sitemapPath = path.join(DOCS_DIST, 'sitemap-0.xml');
+  if (!fs.existsSync(sitemapPath)) {
+    console.error('[merge-landing] Expected dist/sitemap-0.xml to exist after astro build.');
+    process.exit(1);
+  }
+
+  const siteUrl = (process.env.SITE_URL || 'https://apsis.dangolab.com').replace(/\/+$/, '');
+  const rootLoc = `${siteUrl}/`;
+  const enRedirectLoc = `${siteUrl}/en/`;
+
+  let xml = fs.readFileSync(sitemapPath, 'utf8');
+
+  // Remove the client-side /en/ redirect shim from the sitemap.
+  const enEntryPattern = new RegExp(
+    `<url>\\s*<loc>${escapeRegex(enRedirectLoc)}</loc>[\\s\\S]*?</url>`,
+    'g',
+  );
+  xml = xml.replace(enEntryPattern, '');
+
+  // Ensure the merged landing homepage `/` is listed first in sitemap-0.xml.
+  const rootEntry = `<url><loc>${rootLoc}</loc></url>`;
+  if (!xml.includes(`<loc>${rootLoc}</loc>`)) {
+    const urlsetOpen = xml.match(/<urlset\b[^>]*>/);
+    if (!urlsetOpen) {
+      console.error('[merge-landing] Malformed dist/sitemap-0.xml: missing <urlset> tag.');
+      process.exit(1);
+    }
+    xml = xml.replace(urlsetOpen[0], `${urlsetOpen[0]}${rootEntry}`);
+  }
+
+  if (!xml.includes(`<loc>${rootLoc}</loc>`) || xml.includes(`<loc>${enRedirectLoc}</loc>`)) {
+    console.error('[merge-landing] Sitemap post-check failed.');
+    process.exit(1);
+  }
+
+  fs.writeFileSync(sitemapPath, xml, 'utf8');
+  const totalUrls = (xml.match(/<url>/g) || []).length;
+  console.log(
+    `[merge-landing] Patched dist/sitemap-0.xml (${totalUrls} URLs; includes ${rootLoc}, excludes ${enRedirectLoc}).`,
+  );
+}
+
+patchSitemap();

@@ -21,6 +21,11 @@ The Apsis desktop app bundles its own complete runtime. Just install and launch 
 2. The setup wizard supports Simplified Chinese and English, installs under your current user directory by default without administrator privileges, and lets you choose a different install folder.
 3. **Install path safeguard**: If your chosen path does not end in `\Apsis` (and does not already contain `Apsis.exe`), the installer automatically creates an `\Apsis` subfolder so program files never scatter across a drive root or shared folder. If the target directory already holds an older Apsis installation, it reuses that path directly.
 
+**Running an unsigned installer for the first time**
+
+- Open-source builds are not commercially code-signed yet. When launching a downloaded `.exe` for the first time, Windows Defender SmartScreen may show a "Windows protected your PC (Unknown publisher)" prompt.
+- Click **More info → Run anyway** to continue installation. You can also verify the installer checksum against `SHA256SUMS.txt` on the release page.
+
 **Upgrades and automatic updates**
 
 - Running a newer installer over an existing copy, or installing an in-app update, **preserves all conversations, memories, and settings**.

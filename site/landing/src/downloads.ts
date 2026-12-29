@@ -169,6 +169,7 @@ export function downloads() {
         '<input class="manual-copy" readonly hidden aria-label="' +
         t('下载链接', 'Download link') +
         '">' +
+        '<p class="os-note" hidden></p>' +
         '<details class="mac-help" hidden><summary>' +
         t('怎么选 Mac 版本？', 'Which Mac build do I need?') +
         '</summary><p>' +
@@ -188,7 +189,24 @@ export function downloads() {
       const mirror = $<HTMLAnchorElement>('.mirror', root)
       const copy = $<HTMLButtonElement>('.copy-link', root)
       const label = $('.file-label', root)
+      const note = $<HTMLParagraphElement>('.os-note', root)
       const help = $<HTMLDetailsElement>('.mac-help', root)
+      if (selected === 'win') {
+        note.hidden = false
+        note.textContent = t(
+          '未签名开源安装包，首次运行若遇 Windows 提醒，点「更多信息 → 仍要运行」。',
+          'Unsigned open-source installer — if Windows prompts, choose "More info → Run anyway".',
+        )
+      } else if (selected === 'arm' || selected === 'intel') {
+        note.hidden = false
+        note.textContent = t(
+          '未签名开源版本，首次打开若被拦截，右键选「打开」或在隐私设置中放行。',
+          'Unsigned open-source build — Control-click and choose Open if macOS prompts.',
+        )
+      } else {
+        note.hidden = true
+        note.textContent = ''
+      }
       help.hidden = !(selected === 'arm' || selected === 'intel' || (!selected && detected === 'mac'))
       if (help.hidden) help.open = false
       $('.manual-copy', root).setAttribute('hidden', '')

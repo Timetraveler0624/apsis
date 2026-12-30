@@ -152,7 +152,7 @@ export function downloads() {
         '<div class="sources"><a class="mirror" target="_blank" rel="noopener noreferrer">' +
         icon('get') +
         '<span>' +
-        t('国内镜像下载', 'China mirror') +
+        t('下载', 'Download') +
         '</span></a>' +
         '<a href="' +
         RELEASES +
@@ -222,7 +222,7 @@ export function downloads() {
       if (selected) {
         const { url, filename } = installer(selected)
         mirror.href = url
-        mirror.setAttribute('aria-label', t('国内镜像下载', 'China mirror') + ' · ' + description(selected))
+        mirror.setAttribute('aria-label', t('下载', 'Download') + ' · ' + description(selected))
         label.textContent = filename
       } else {
         mirror.removeAttribute('href')

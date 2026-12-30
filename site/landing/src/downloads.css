@@ -200,6 +200,23 @@ html {
   text-shadow: 0 1px 8px rgba(8, 16, 28, 0.78);
   text-wrap: balance;
 }
+.guide-note {
+  margin: 0.45em auto 0.25em;
+  max-width: 44em;
+  font-size: 0.78em;
+  line-height: 1.65;
+  color: #b7c6d7;
+  text-shadow: 0 1px 8px rgba(8, 16, 28, 0.78);
+  text-wrap: balance;
+}
+.guide-note a {
+  color: var(--gold);
+  text-underline-offset: 3px;
+}
+.guide-note a:hover,
+.guide-note a:focus-visible {
+  text-decoration: underline;
+}
 .mac-help {
   margin: 0 auto;
   font-size: 0.85em;

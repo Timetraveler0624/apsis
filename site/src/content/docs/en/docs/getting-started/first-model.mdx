@@ -7,20 +7,30 @@ import { Aside, LinkCard, Steps } from '@astrojs/starlight/components';
 
 When you launch Apsis for the first time with no models configured, **Home** displays a **Connect your first model** setup card. If you dismiss it, you can reopen it anytime from **Connect your first model** in the left rail, or open **Settings → Models** for the full configuration view.
 
+<Aside type="tip" title="Zero-setup 2-minute start: no API key knowledge needed">
+  **Apsis itself is completely free and open source**—only the underlying AI model usage is billed by your chosen model provider. For your first chat, **you do not need to know what an API key is**:
+
+  1. Ignore all the provider tabs and key boxes below, and click the top **DeepSeek Account → Sign in** button.
+  2. Your browser opens the DeepSeek Open Platform login page labeled **`deepseek HARNESS`** (this is expected, as Apsis is built on open-source DeepSeek Harness). Sign in via **WeChat QR code**, **phone verification** (auto-registers new numbers), password, or Apple ID.
+  3. Eligible first-time accounts typically receive a starter trial credit from DeepSeek so you can chat right away; if you see an insufficient balance message later, top up as needed at the [DeepSeek Open Platform](https://platform.deepseek.com/top_up).
+
+  **Not sure how to use a feature after setup? You don't have to read these docs manually.** Apsis ships with its built-in `apsis-doc` handbook—just ask the AI directly in chat how to create Partners, inspect memory, change themes, or configure MCP tools, and it will guide you step by step.
+</Aside>
+
 Pick any of the three routes below. Once configured, you can start chatting right away.
 
 ![First-launch Connect your first model setup card](/showcase/onboarding-en.webp)
 
 *First-launch setup card supporting DeepSeek account sign-in, provider API keys, and local Ollama.*
 
-## Route 1: One-click DeepSeek account sign-in
+## Route 1: One-click DeepSeek account sign-in (easiest for beginners)
 
 This is the fastest way to get started, with no API key required.
 
 <Steps>
-1. Select **DeepSeek account** on the setup card and click the sign-in button.
-2. The desktop app automatically opens your default browser to the authorization page. If you are accessing Apsis in a browser, you can also click **Copy link** to open it manually.
-3. Once authorization finishes, the Apsis window returns to the foreground and you can start chatting immediately.
+1. Click **Sign in** on the top **DeepSeek Account** row of the setup card.
+2. The desktop app automatically opens your default browser to the DeepSeek Open Platform page labeled **`deepseek HARNESS`** (if using Apsis in a browser, you can click **Copy link** to open it manually). Sign in with WeChat QR code, phone verification, password, or Apple ID to authorize.
+3. Once authorization finishes, the Apsis window returns to the foreground and you can start chatting immediately. If your first message reports insufficient balance, sign in to [platform.deepseek.com/top_up](https://platform.deepseek.com/top_up) with the same account to check balance or top up, then retry in Apsis.
 </Steps>
 
 ### How the three DeepSeek channels differ
@@ -35,7 +45,7 @@ If you later combine a DeepSeek account with the official API or a third-party r
 
 ## Route 2: Major provider API keys and custom endpoints
 
-If you already have an API key from a model provider:
+Think of an API key as a pay-as-you-go access key issued by a model provider (usually a string starting with `sk-`). If you already have an API key or want to use OpenAI, Anthropic, Gemini, OpenRouter, or other models:
 
 1. Switch to the **API Key** tab on the setup card and select **DeepSeek**, **OpenAI**, **Anthropic**, **Gemini**, or **OpenRouter**.
 2. Paste your key, confirm the default model, and save. It takes effect immediately.

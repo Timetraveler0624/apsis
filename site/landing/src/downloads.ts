@@ -170,6 +170,12 @@ export function downloads() {
         t('下载链接', 'Download link') +
         '">' +
         '<p class="os-note" hidden></p>' +
+        '<p class="guide-note">' +
+        t(
+          '不懂 API Key？看 <a href="/docs/getting-started/first-model/">2 分钟零基础上手 →</a> · 装好后不会用，直接问里面的 AI 就行',
+          'New to API keys? <a href="/en/docs/getting-started/first-model/">2-minute quick start →</a> · Once set up, just ask the AI anything',
+        ) +
+        '</p>' +
         '<details class="mac-help" hidden><summary>' +
         t('怎么选 Mac 版本？', 'Which Mac build do I need?') +
         '</summary><p>' +

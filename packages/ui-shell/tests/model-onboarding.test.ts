@@ -21,6 +21,7 @@ import {
   type OnboardingAccountSnapshotLike,
   type QuickModelProviderId,
 } from '../src/client/onboarding/index.js'
+import { prefillFirstChat } from '../src/client/onboarding/FirstChatStarters.js'
 import { ApsisModelEffortPicker } from '../src/client/prism/ApsisModelEffortPicker.js'
 import {
   createAppearanceStore,
@@ -217,6 +218,79 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
     controller.dispose()
   })
 
+  it.each([
+    ['first', true],
+    ['history', false],
+    ['known model', false],
+    ['hidden card', false],
+    ['failed selection', false],
+    ['unavailable history', false],
+    ['left during selection', false],
+  ] as const)('only grants starters to a confirmed first connection (%s)', async (scenario, expected) => {
+    let current = 'original'
+    const group = { id: 'ollama', name: 'Ollama', models: [{ id: 'local', name: 'local' }] }
+    const ready = makeModelsState({ catalogGroups: [group] })
+    const fake = createFakeModelsAdapter(scenario === 'known model' ? ready : makeModelsState())
+    fake.spies.discoverModels.mockResolvedValue(group.models)
+    fake.spies.addCustomProvider.mockImplementation(async () => { fake.store.set(ready) })
+    const startFirstChat = vi.fn(async () => {
+      if (scenario === 'unavailable history') throw new Error('offline')
+      return scenario !== 'history'
+    })
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      getActiveSessionId: () => current,
+      startFirstChat,
+      getModelDirectory: () => ({
+        store: createMutableStore({ current: null, groups: [group], status: 'ready' }),
+        load: async () => {},
+        select: async () => {
+          if (scenario === 'left during selection') current = 'other'
+          return { ok: scenario !== 'failed selection' }
+        },
+      }),
+      pollCatalogDelayMs: 0,
+    })
+    if (scenario === 'hidden card') controller.collapse()
+    if (scenario === 'known model') fake.store.set(makeModelsState())
+    const result = await controller.detectAndEnableOllama()
+    expect(result.ok).toBe(scenario !== 'failed selection')
+    expect(startFirstChat).toHaveBeenCalledTimes(
+      ['first', 'history', 'unavailable history'].includes(scenario) ? 1 : 0,
+    )
+    const first = () => controller.store.getSnapshot().firstChatSessionId
+    expect(first()).toBe(expected ? 'original' : undefined)
+    controller.dismissFirstChat('other')
+    expect(first()).toBe(expected ? 'original' : undefined)
+    controller.dismissFirstChat('original')
+    expect(first()).toBeUndefined()
+    if (expected) {
+      fake.store.set(makeModelsState())
+      await controller.detectAndEnableOllama()
+      expect(startFirstChat).toHaveBeenCalledTimes(1)
+      expect(first()).toBeUndefined()
+    }
+    controller.dispose()
+  })
+
+  it('focuses and inserts an editable draft without submitting or replacing another draft', () => {
+    const span = { start: 0, end: 0, draftRev: 17 }
+    const editor = { focus: vi.fn() }
+    const actions = {
+      captureInsertion: vi.fn(() => span),
+      insertText: vi.fn(() => true),
+      submit: vi.fn(),
+    }
+    const question = tZh('onboarding.starters.intro')
+    expect(prefillFirstChat(question, actions, editor)).toBe(true)
+    expect(actions.insertText).toHaveBeenCalledWith(question, span)
+    expect(editor.focus).toHaveBeenCalledOnce()
+    actions.captureInsertion.mockReturnValue({ ...span, end: 3 })
+    expect(prefillFirstChat(question, actions, editor)).toBe(false)
+    expect(actions.insertText).toHaveBeenCalledOnce()
+    expect(actions.submit).not.toHaveBeenCalled()
+  })
+
   it('saves API key, activates preferred model on active session, and hides onboarding', async () => {
     const fake = createFakeModelsAdapter(
       makeModelsState({
@@ -331,6 +405,48 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
     controller.dispose()
   })
 
+  it('grants first chat once for our own account sign-in even if the catalog becomes ready first', async () => {
+    const fake = createFakeModelsAdapter(makeModelsState())
+    let notify: ((snap: OnboardingAccountSnapshotLike) => void) | undefined
+    const group = { id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'flash', name: 'Flash' }] }
+    const select = vi.fn(async () => ({ ok: true }))
+    const startFirstChat = vi.fn(async () => true)
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      isDesktopShell: () => true,
+      getActiveSessionId: () => 'welcome',
+      startFirstChat,
+      getRemoteAccount: () => ({
+        startSignIn: async () => ({
+          ok: true, value: { status: 'signed-out', attempt: { id: 'ours', phase: 'waiting-browser' } },
+        }),
+      }),
+      subscribeAccountChange(listener) {
+        notify = listener
+        return () => { notify = undefined }
+      },
+      getRemoteModels: () => ({ catalog: async () => ({ ok: true, value: { groups: [group] } }) }),
+      getModelDirectory: () => ({
+        store: createMutableStore({ current: null, groups: [group], status: 'ready' }),
+        load: async () => {},
+        select,
+      }),
+      pollCatalogDelayMs: 0,
+    })
+    await controller.startDeepSeekSignIn()
+    notify?.({ view: { status: 'credential-stored', attempt: { id: 'older', phase: 'committing' } } })
+    expect(controller.store.getSnapshot().accountPhase).toBe('waiting')
+    fake.store.set(makeModelsState({ catalogGroups: [group] }))
+    notify?.({ view: { status: 'credential-stored' } })
+    notify?.({ view: { status: 'credential-stored' } })
+    await vi.waitFor(() => expect(controller.store.getSnapshot().firstChatSessionId).toBe('welcome'))
+    expect(select).toHaveBeenCalledOnce()
+    expect(startFirstChat).toHaveBeenCalledOnce()
+    fake.store.set(makeModelsState())
+    expect(controller.store.getSnapshot().firstChatSessionId).toBeUndefined()
+    controller.dispose()
+  })
+
   it('handles DeepSeek account desktop OAuth start, cancel, and credential-stored default model init', async () => {
     const fake = createFakeModelsAdapter(makeModelsState({ catalogGroups: [] }))
     let accountListener: ((snap: OnboardingAccountSnapshotLike) => void) | undefined
@@ -400,6 +516,17 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
     expect(cardHtmlZh).toContain('data-apsis-model-onboarding="true"')
     expect(cardHtmlZh).toContain(tZh('onboarding.title'))
     expect(cardHtmlZh).toContain(tZh('onboarding.deepseek.signIn'))
+    expect(cardHtmlZh).toContain('新手推荐')
+    expect(cardHtmlZh).toContain('deepseek HARNESS')
+    expect(cardHtmlZh).toContain('aria-expanded="false"')
+    expect(cardHtmlZh).toContain('hidden=""')
+    expect(cardHtmlZh).toContain('href="https://apsis.dangolab.com/docs/getting-started/first-model/"')
+    const cardHtmlEn = renderToStaticMarkup(
+      createElement(ApsisModelOnboardingCard, { controller, t: tEn }),
+    )
+    expect(cardHtmlEn).toContain('Recommended')
+    expect(cardHtmlEn).toContain('Have an API key or local model? Show options')
+    expect(cardHtmlEn).toContain('href="https://apsis.dangolab.com/en/docs/getting-started/first-model/"')
     expect(cardHtmlZh).toContain('OpenRouter')
     expect(cardHtmlZh).toContain('Gemini')
     expect(cardHtmlZh).toContain('Anthropic')
@@ -461,6 +588,18 @@ describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
     )
     expect(pickerHtmlEn).toContain(tEn('onboarding.picker.setup'))
 
+    controller.dispose()
+  })
+
+  it('keeps API key and Ollama visible when account sign-in is unavailable', () => {
+    const fake = createFakeModelsAdapter(makeModelsState({ catalogGroups: [] }))
+    const controller = createApsisOnboardingController({ modelsAdapter: fake.adapter })
+    const html = renderToStaticMarkup(createElement(ApsisModelOnboardingCard, { controller, t: tZh }))
+    expect(html).not.toContain('data-apsis-onboarding-options')
+    expect(html).not.toContain(' hidden=')
+    expect(html).toContain('data-apsis-onboarding-tab="apiKey"')
+    expect(html).toContain('data-apsis-onboarding-tab="ollama"')
+    expect(html).toContain('什么是 API Key？')
     controller.dispose()
   })
 

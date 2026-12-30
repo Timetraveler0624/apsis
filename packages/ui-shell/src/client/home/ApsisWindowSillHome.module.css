@@ -1223,6 +1223,21 @@
     flex: 0 1 auto;
   }
 
+  /* The hero already scrolls. Keep the whole first-chat stack in flow on short windows. */
+  .heroFrameHoc[data-apsis-hero-chat-mode='true'] .heroFrameBody:has([data-apsis-first-chat]) {
+    flex-shrink: 0;
+  }
+
+  @media (max-height: 48rem) {
+    .heroFrameHoc[data-apsis-hero-chat-mode='true']:has([data-apsis-first-chat]) .stageFramed {
+      padding-block: var(--apsis-space-2);
+    }
+
+    .heroFrameHoc[data-apsis-hero-chat-mode='true']:has([data-apsis-first-chat]) .content {
+      gap: var(--apsis-space-3);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .presenceItem,
     .presenceCountBtn,

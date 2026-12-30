@@ -329,7 +329,9 @@ function getHostSessionFace(
     ): { binding?(sid: string): { readonly session?: unknown } | undefined } | undefined
     sessions?: { binding?(sid: string): { readonly session?: unknown } | undefined }
   }
-  const svc = sessionsCarrier.sessions ?? sessionsCarrier.get?.('sessions')
+  // The slot is registered outside a sessions injection scope. Direct property
+  // access on a live Cordis context throws before a nullish fallback can run.
+  const svc = sessionsCarrier.get ? sessionsCarrier.get('sessions') : sessionsCarrier.sessions
   const binding = svc?.binding?.(sessionId)
   return binding?.session as HostSessionFaceLike | undefined
 }
@@ -682,6 +684,14 @@ export function registerUx3ChatSlots(
     const t = resolveT()
     const { sessionId, canContinueFromProjection, hasAssistantReplyInTurn, userPromptSeq, userPromptText } =
       recovery
+    if (recovery.retryBalance) {
+      const profile = getClients().agentProfile
+      if (!profile?.invokeAction || recovery.endSeq === undefined) {
+        throw new Error(t('chat.error.noRetryableTarget'))
+      }
+      await profile.invokeAction({ action: 'retry_balance_turn', sessionId, endSeq: recovery.endSeq })
+      return
+    }
     const session = getHostSessionFace(ctx, sessionId)
 
     // 1. Only use DSH empty-queue continuation when `conversationContinuation` projection authorizes it.

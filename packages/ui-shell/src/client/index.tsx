@@ -1987,6 +1987,11 @@ export function apply(ctx: ClientContextLike): void {
     const onboardingController = createApsisOnboardingController({
       modelsAdapter: settingsAdapter.models,
       getActiveSessionId: getMainSessionId,
+      startFirstChat: async sessionId => {
+        const profile = readApsisClients(ctx).agentProfile
+        if (!profile?.invokeAction || getMainSessionId() !== sessionId) return false
+        return (await profile.invokeAction({ action: 'start_first_chat', sessionId })) === true
+      },
       getModelDirectory: sessionId => {
         const directories = safeGetService<{
           directoryFor?(id: string): PrismModelDirectoryLike | null | undefined
@@ -2865,6 +2870,7 @@ export function apply(ctx: ClientContextLike): void {
         atlasMinimizeBridge.requestMinimize({ sessionId, isGroup: false }),
       draftStore,
       modelSetupGate: {
+        getController: () => onboardingControllerRef.current,
         needsSetup: () => Boolean(onboardingControllerRef.current?.store.getSnapshot().needsModel),
         requestSetup: () => {
           onboardingControllerRef.current?.requestSetup()

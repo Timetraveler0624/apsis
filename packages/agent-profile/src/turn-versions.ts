@@ -802,6 +802,16 @@ export function applyTurnVersionsFoldEvent(
     }
   }
 
+  // Reuse the existing superseded-row view for an empty failed attempt. The
+  // original user node stays active, with no edit or synthetic answer version.
+  if (event.type === 'agent/inbox/spliced' && event.data.target === 'next-turn' &&
+      !state.turnOpen && state.currentTurn > 0 && event.data.inserted.some(({ source }) =>
+        source.kind === REGENERATE_SENTINEL_SOURCE_KIND && source.retryEmptyTurn === state.currentTurn,
+      )) {
+    const supersededTurns = mergeSupersededTurns(state.supersededTurns, [state.currentTurn])
+    return { ...state, supersededTurns, view: { ...state.view, supersededTurns } }
+  }
+
   const pluginRec = pluginRecordOf(event)
   if (pluginRec?.type === TURN_VERSIONS_PROJECTION_KEY) {
     const parsed = parseTurnVersionRecord(pluginRec.data)

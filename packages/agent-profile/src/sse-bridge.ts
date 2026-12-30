@@ -281,6 +281,12 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       mode: z.string().required(),
     }),
   },
+  start_first_chat: {
+    schema: z.object({
+      action: z.const('start_first_chat').required(),
+      sessionId: z.string().required(),
+    }),
+  },
   handoff_to_task: {
     schema: z.object({
       action: z.const('handoff_to_task').required(),
@@ -288,6 +294,13 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       summary: z.string(),
       note: z.string(),
       cwd: z.string(),
+    }),
+  },
+  retry_balance_turn: {
+    schema: z.object({
+      action: z.const('retry_balance_turn').required(),
+      sessionId: z.string().required(),
+      endSeq: z.number().required(),
     }),
   },
   regenerate_last_turn: {

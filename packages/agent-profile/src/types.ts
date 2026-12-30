@@ -551,11 +551,20 @@ export type AgentProfileClientActionRequest =
       readonly mode: string
     }
   | {
+      readonly action: 'start_first_chat'
+      readonly sessionId: string
+    }
+  | {
       readonly action: 'handoff_to_task'
       readonly fromSessionId: string
       readonly summary?: string
       readonly note?: string
       readonly cwd?: string
+    }
+  | {
+      readonly action: 'retry_balance_turn'
+      readonly sessionId: string
+      readonly endSeq: number
     }
   | {
       readonly action: 'regenerate_last_turn'

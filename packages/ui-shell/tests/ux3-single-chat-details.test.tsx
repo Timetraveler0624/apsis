@@ -35,6 +35,7 @@ import {
   type TurnRecoveryContext,
 } from '../src/client/chat/index.js'
 import { createApsisComposerFxBridge } from '../src/client/chat/ComposerFxBridge.js'
+import { inspectTurnAssistantPresence } from '../src/client/chat/ApsisTurnStatusNodes.js'
 import { APSIS_SHELL_LOCALE_NS, createShellTranslator } from '../src/client/i18n.js'
 import {
   ApsisContextVial,
@@ -472,6 +473,59 @@ describe('UX-3 Turn Error, Max-Tokens & Model-Retry Recovery Nodes', () => {
     expect(sanitizeApsisDiagnosticText('Another dsh web / DSH process')).toBe(
       'Another Apsis / Apsis process',
     )
+  })
+
+  it('requires a finalized assistant message rather than a failed footer to regenerate', () => {
+    const footer = { kind: 'turn-tail', data: { turn: 2, closing: null } }
+    const pending = { kind: 'assistant-step', data: { turn: 2 } }
+    const done = { kind: 'assistant-step', data: { turn: 2, finalNode: { seq: 17 } } }
+    expect(inspectTurnAssistantPresence({
+      locations: { getTurn: () => ['step', 'tail'] },
+      nodes: { get: key => key === 'step' ? pending : footer },
+    }, 2)).toBe(false)
+    expect(inspectTurnAssistantPresence({ nodes: { values: () => [done, footer] } }, 2)).toBe(true)
+    expect(inspectTurnAssistantPresence({ nodes: { values: () => [done, footer] } }, 3)).toBe(false)
+  })
+
+  it('binds localized billing actions to the terminal turn, event sequence and confirmed route', () => {
+    const render = (billing: unknown, code = 'QUOTA', t = tZh, tail = 2) => {
+      const Slot = createApsisTurnErrorNodeSlot({
+        resolveT: () => t,
+        onRetryTurn: vi.fn(),
+        onOpenModelSettings: vi.fn(),
+      })
+      return renderToStaticMarkup(createElement(Slot, {
+        sessionId: 's1',
+        node: { kind: 'turn-error', data: {
+          turn: 2, seq: 17, code, message: 'DeepSeek 402 Insufficient Balance',
+        } },
+        useChat: select => select({ timeline: { turnOrder: [1, 2, tail] } }),
+        useProjection: (key, select) => {
+          const value = key === 'plugin:apsis-agent-profile/deepseek-balance' ? billing : null
+          return (select ? select(value) : value) as never
+        },
+      }))
+    }
+    const apiKey = { billing: 'api-key', turn: 2, endSeq: 17 }
+    const account = { ...apiKey, billing: 'account' }
+    const zh = render(account, 'ACCOUNT_QUOTA')
+    expect(zh).toContain('DeepSeek 账号余额不足，暂时无法继续对话')
+    expect(zh).toContain('充完值回到这里直接重发即可，刚才的话已为你保留。')
+    expect(zh).toContain('href="https://platform.deepseek.com/top_up"')
+    for (const text of ['前往充值 ↗', '重新发送', '切换模型']) expect(zh).toContain(text)
+    expect(render(apiKey)).toContain('DeepSeek 余额不足，暂时无法继续对话')
+    const en = render(apiKey, 'QUOTA', tEn)
+    for (const text of ['Insufficient DeepSeek balance to continue', 'Your message is kept—top up and resend anytime.', 'Top up ↗', 'Resend', 'Switch model']) {
+      expect(en).toContain(text)
+    }
+    for (const html of [
+      render(null), render(undefined), render(account), render(apiKey, 'ACCOUNT_QUOTA'),
+      render(apiKey, 'RATE_LIMIT'), render(apiKey, 'QUOTA', tEn, 3),
+      render({ ...apiKey, endSeq: 18 }), render({ ...apiKey, turn: 1 }),
+    ]) {
+      expect(html).not.toContain('platform.deepseek.com')
+      expect(html).not.toContain('data-apsis-balance')
+    }
   })
 
   it('renders one-click recovery buttons for context overflow, auth, max-tokens, and model-retry', () => {

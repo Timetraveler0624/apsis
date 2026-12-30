@@ -48,6 +48,7 @@ import type { SkillCatalogSnapshot, SkillDefinition, SkillSummary, SkillViewOpti
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
+import { applyBalanceEvent, balanceProjection, createBalanceTracker, type DeepSeekRoutes } from './deepseek-balance.js'
 import {
   buildTaskHandoffNoticeMessage,
   summarizeSessionForTaskHandoff,
@@ -135,6 +136,8 @@ export interface ApsisRegenerateSentinelMessageSource {
   readonly kind: 'apsis:regenerate-sentinel'
   readonly sessionId: string
   readonly token: string
+  /** Only a failed, output-free model call can be folded away on resend. */
+  readonly retryEmptyTurn?: number
 }
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -1557,9 +1560,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     return { sid, session, liveAgent }
   }
 
-  const selectSessionMode: ApsisAgentProfileService['selectSessionMode'] = async (
-    sessionOrId,
-    modeInput,
+  const selectSessionMode = async (
+    sessionOrId: Session | string,
+    modeInput: string,
+    rememberPreference = true,
   ) => {
     const targetPresetId = normalizeModeToPresetId(modeInput)
     const { sid, session, liveAgent } = requireOpenBlankLiveSession(sessionOrId)
@@ -1572,7 +1576,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const initialBoundAgentId = isGroup ? null : resolveAgentIdForSession(session)
 
     const persistModeForSessionAgent = (modeKind: SessionModeKind): void => {
-      if (isGroup || !initialBoundAgentId) return
+      if (!rememberPreference || isGroup || !initialBoundAgentId) return
       if (modeKind !== 'chat' && modeKind !== 'task') return
       try {
         if (resolveAgentIdForSession(session) !== initialBoundAgentId) return
@@ -4847,19 +4851,19 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     ).sessionProjections
     if (!projSvc || typeof projSvc.register !== 'function') return
-    child.effect(() => {
-      const reg = projSvc.register!(turnVersionsProjectionDefinition)
-      if (reg && typeof (reg as PromiseLike<unknown>).then === 'function') {
-        void Promise.resolve(reg).catch(err => {
-          reportError('agent-profile:turn-versions-projection', err)
-        })
-      }
-      return () => {
-        if (typeof reg === 'function') {
-          void (reg as () => unknown)()
+    for (const definition of [turnVersionsProjectionDefinition, balanceProjection]) {
+      child.effect(() => {
+        const reg = projSvc.register!(definition)
+        if (reg && typeof (reg as PromiseLike<unknown>).then === 'function') {
+          void Promise.resolve(reg).catch(err => {
+            reportError(definition.key, err)
+          })
         }
-      }
-    })
+        return () => {
+          if (typeof reg === 'function') void (reg as () => unknown)()
+        }
+      })
+    }
   })
 
   // M5: Track whether `agentPreset` was explicitly supplied vs omitted on `sessionController.create` / `agents.create`
@@ -5612,6 +5616,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
+  const balanceTracker = createBalanceTracker(() =>
+    ctx.get('deepseekAuth' as never) as DeepSeekRoutes | undefined,
+  )
+  ctx.on('agent/request-error', async (payload, next) => {
+    const recovery = await next()
+    if (!recovery && !payload.signal.aborted) {
+      try {
+        balanceTracker.failed(payload)
+      } catch {
+        // Optional recovery guidance must never replace the original request failure.
+      }
+    }
+    return recovery
+  })
+
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
@@ -5628,6 +5647,13 @@ export function apply(ctx: Context, config: Config = {}): void {
         return stripped > 0 ? { ...decision, startsRequestSeries: true } : decision
       }
 
+      try {
+        if (!isSharedGroupSession(currentAgent.session)) {
+          balanceTracker.begin(payload, payload.modelSelection.provider)
+        }
+      } catch {
+        // Optional route metadata is unavailable in some hosts.
+      }
       const sid = String(payload.agent.session.id).replace(/^s_/, '')
       if (!startedSessions.has(sid)) {
         startedSessions.add(sid)
@@ -6090,6 +6116,26 @@ export function apply(ctx: Context, config: Config = {}): void {
           })
         case 'select_session_mode':
           return selectSessionMode(payload.sessionId, payload.mode)
+        case 'start_first_chat': {
+          // The visible workspace can be empty while other workspaces have cold history.
+          // Check the whole corpus once, on explicit first connection only. Fail closed
+          // for unavailable history, imported/forked sessions and explicit presets.
+          const query = ctx.get('sessionQuery')
+          if (!query?.listSessions) return false
+          const records = await query.listSessions()
+          const session = lookupLiveSession(payload.sessionId)
+          if (
+            !session || records.length !== 1 || !records[0]?.live ||
+            records[0].header.id !== session.id || session.header.parentSession || session.header.isSeeded ||
+            session.header.origin === 'subagent' || isSharedGroupSession(session) ||
+            hasSessionStarted(session) || sessionHasPriorConversationHistory(session) ||
+            session.snapshotEvents().some(ev => ev.type === 'agent-preset/selected')
+          ) return false
+          const preset = resolvePresetForSession(session, lookupLiveAgent(session))
+          if (preset && preset !== 'apsis-task' && preset !== 'apsis-chat') return false
+          const mode = await selectSessionMode(session, 'chat', false)
+          return mode.modeKind === 'chat'
+        }
         case 'handoff_to_task':
           return handoffToTaskSession({
             fromSessionId: payload.fromSessionId,
@@ -6097,6 +6143,43 @@ export function apply(ctx: Context, config: Config = {}): void {
             ...(payload.note ? { note: payload.note } : {}),
             ...(payload.cwd ? { cwd: payload.cwd } : {}),
           })
+        case 'retry_balance_turn': {
+          const sid = payload.sessionId.trim().replace(/^s_/, '')
+          const agent = await resolveOrResumeLiveAgent(payload.sessionId, sid)
+          if (!isForegroundAgent(agent) || isSharedGroupSession(agent.session)) {
+            throw new AgentProfileError('Single-chat session required.', 'APSIS_AGENT_BAD_REQUEST', 400)
+          }
+          return agent.runMaintenance(async () => {
+            const events = readSessionEventsSafe(agent.session)
+            const marker = events.reduce<ReturnType<typeof applyBalanceEvent>>(applyBalanceEvent, null)
+            const surface = new Set(resolveActiveSurfaceNodes(agent.session, events))
+            const prompt = events.findLast(e =>
+              e.type === 'user/message' && e.data.source.kind === 'user' && surface.has(e.seq),
+            )
+            if (!Number.isSafeInteger(payload.endSeq) || marker?.endSeq !== payload.endSeq ||
+                !isOrdinaryUserSurfaceEvent(prompt) || Number(prompt.seq) >= payload.endSeq) {
+              throw new AgentProfileError('The failed turn is no longer current.', 'APSIS_AGENT_CONFLICT', 409)
+            }
+            if (agent.inbox.nextTurn.length || agent.inbox.nextStep.some(m => m.source.kind === 'user')) {
+              throw new AgentProfileError('Queued input is waiting to run.', 'APSIS_AGENT_SESSION_BUSY', 409)
+            }
+            // Wake the model over the existing surface. Never edit, duplicate or
+            // flatten the question, attachments or previously completed tool calls.
+            const start = events.findLastIndex(e => e.type === 'turn/start')
+            const hasOutput = start === -1 || events.slice(start).some(e =>
+              e.type === 'assistant/message' || e.type.startsWith('tool/') ||
+              (e.type === 'step/start' && e.data.step > 1),
+            )
+            agent.followup(createUserMessage({
+              content: [],
+              source: {
+                kind: REGENERATE_SENTINEL_SOURCE_KIND, sessionId: sid, token: randomUUID(),
+                ...(hasOutput ? {} : { retryEmptyTurn: marker.turn }),
+              },
+            }))
+            return true
+          })
+        }
         case 'regenerate_last_turn':
           return regenerateLastTurn(payload.sessionId)
         case 'edit_user_prompt':

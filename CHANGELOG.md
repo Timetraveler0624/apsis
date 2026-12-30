@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Improve first-time onboarding: highlight DeepSeek Account one-click sign-in as the recommended path with a HARNESS sign-in notice, collapse API Key / local Ollama options by default (auto-expanding when account sign-in is unavailable), and add an inline "What's an API key?" docs link.
+- Add dedicated DeepSeek official insufficient-balance recovery: bind guidance strictly to verified official DeepSeek routes and HTTP 402 quota errors (without falsely triggering on third-party relays), preserve the user's message, and provide Top up, Resend (folding empty failed attempts cleanly), and Switch model actions.
+- Land confirmed first-time users in Chat mode after initial model setup with three click-to-prefill daily starter prompts (without altering returning users' saved mode or history).
 - Fix Artifact Canvas HTML/SVG sanitization falsely stripping JavaScript `<base` comparisons (e.g. `j<base-1.2*u`) by switching navigation-tag removal to AST offset slicing with `parse5` while preserving strict CSP and `<base>` / `<meta http-equiv="refresh">` guards.
 - Add community governance files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, Issue/PR templates) and wire `verify-docs-truth` into CI.
 

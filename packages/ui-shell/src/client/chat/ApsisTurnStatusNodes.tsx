@@ -42,6 +42,8 @@ export interface TurnStatusChatNodeLike {
     readonly turn?: number
     readonly seq?: number
     readonly content?: readonly unknown[]
+    readonly finalNode?: unknown
+    readonly closing?: { readonly finalNode?: unknown } | null
     readonly source?: { readonly kind?: string; readonly principal?: unknown } | null
   }
 }
@@ -63,6 +65,7 @@ export interface TurnRecoveryContext {
   readonly sessionId: string
   readonly turn?: number
   readonly endSeq?: number
+  readonly retryBalance?: boolean
   readonly canContinueFromProjection: boolean
   readonly hasAssistantReplyInTurn: boolean
   readonly userPromptSeq?: number
@@ -373,7 +376,14 @@ function isTurnCurrentTail(
   return true
 }
 
-function inspectTurnAssistantPresence(
+// Every failed turn also publishes a turn-tail. A footer or a streamed attempt
+// without a committed assistant/message is not a regenerable answer.
+function hasCommittedAssistant(node: TurnStatusChatNodeLike): boolean {
+  return (node.kind === 'assistant-step' && node.data?.finalNode != null) ||
+    (node.kind === 'turn-tail' && node.data?.closing?.finalNode != null)
+}
+
+export function inspectTurnAssistantPresence(
   snapshot: TurnStatusChatSnapshotLike | undefined,
   nodeTurn: number | undefined,
 ): boolean {
@@ -382,14 +392,14 @@ function inspectTurnAssistantPresence(
   if (Array.isArray(turnKeys) && typeof snapshot.nodes?.get === 'function') {
     for (const key of turnKeys) {
       const n = snapshot.nodes.get(key)
-      if (n && (n.kind === 'assistant-step' || n.kind === 'turn-tail')) return true
+      if (n && hasCommittedAssistant(n)) return true
     }
     return false
   }
   const allNodes = snapshot.nodes?.values?.()
   if (Array.isArray(allNodes)) {
     for (const n of allNodes) {
-      if (n.kind !== 'assistant-step' && n.kind !== 'turn-tail') continue
+      if (!hasCommittedAssistant(n)) continue
       const t = readTurnNumberFromNode(n)
       if (t === nodeTurn) return true
     }
@@ -431,6 +441,31 @@ function resolveTurnUserPromptInfo(
     }
   }
   return best
+}
+
+// The host binds this marker to the failed request and terminal event. Never infer
+// a billing destination from a model label, a provider message, or the current picker.
+function balanceForTurn(
+  marker: unknown,
+  turn: number | undefined,
+  endSeq: number | undefined,
+  code: string | undefined,
+): 'account' | 'api-key' | undefined {
+  if (!marker || typeof marker !== 'object' || turn === undefined || endSeq === undefined) return
+  const data = marker as { billing?: unknown; turn?: unknown; endSeq?: unknown }
+  if (data.turn !== turn || data.endSeq !== endSeq) return
+  if (data.billing === 'account' && code === 'ACCOUNT_QUOTA') return 'account'
+  if (data.billing === 'api-key' && code === 'QUOTA') return 'api-key'
+}
+
+function openSessionPicker(source: HTMLElement, sessionId: string | undefined, fallback: () => void) {
+  const shell = source.closest('[data-apsis-root-shell]')
+  const picker = Array.from(shell?.querySelectorAll<HTMLButtonElement>('[data-apsis-model-picker]') ?? [])
+    .find(el => sessionId && el.dataset.apsisModelPickerSession === sessionId &&
+      !el.disabled && el.getClientRects().length > 0)
+  if (!picker) return fallback()
+  picker.focus()
+  if (picker.getAttribute('aria-expanded') !== 'true') picker.click()
 }
 
 export interface ApsisTurnStatusActionDeps {
@@ -515,6 +550,10 @@ export function createApsisTurnErrorNodeSlot(
         ? props.useProjection<unknown>('conversationContinuation', v => v)
         : undefined
     const canContinueFromProjection = continuationSeq !== null && continuationSeq !== undefined
+    const marker = props.useProjection?.('plugin:apsis-agent-profile/deepseek-balance', v => v)
+    const billing = isTailTurn && sessionId
+      ? balanceForTurn(marker, nodeTurn, nodeEndSeq, props.node.data.code)
+      : undefined
 
     const [showDetails, setShowDetails] = useState(false)
     const [busyAction, setBusyAction] = useState<'retry' | 'compact' | null>(null)
@@ -531,6 +570,7 @@ export function createApsisTurnErrorNodeSlot(
         sessionId,
         ...(typeof nodeTurn === 'number' ? { turn: nodeTurn } : {}),
         ...(typeof nodeEndSeq === 'number' ? { endSeq: nodeEndSeq } : {}),
+        ...(billing ? { retryBalance: true } : {}),
         canContinueFromProjection,
         hasAssistantReplyInTurn,
         ...(typeof userPromptSeq === 'number' ? { userPromptSeq } : {}),
@@ -540,6 +580,7 @@ export function createApsisTurnErrorNodeSlot(
       sessionId,
       nodeTurn,
       nodeEndSeq,
+      billing,
       canContinueFromProjection,
       hasAssistantReplyInTurn,
       userPromptSeq,
@@ -593,6 +634,7 @@ export function createApsisTurnErrorNodeSlot(
       <div
         className={classified.isStopped ? `${styles.card} ${styles.cardNeutral}` : styles.card}
         data-apsis-turn-error="true"
+        data-apsis-balance={billing}
         data-error-category={classified.category}
         data-apsis-historical-turn={!isTailTurn ? 'true' : undefined}
         role="status"
@@ -604,14 +646,29 @@ export function createApsisTurnErrorNodeSlot(
           />
           <div className={styles.copy}>
             <span className={styles.title}>
-              {classified.isStopped ? t('chat.error.stoppedTitle') : t('chat.error.title')}
+              {billing
+                ? t(billing === 'account' ? 'chat.error.balance.account' : 'chat.error.balance.apiKey')
+                : classified.isStopped ? t('chat.error.stoppedTitle') : t('chat.error.title')}
             </span>
-            <span className={styles.message}>{classified.humanMessage}</span>
+            <span className={styles.message}>
+              {billing ? t('chat.error.balance.kept') : classified.humanMessage}
+            </span>
           </div>
         </div>
 
         <div className={styles.actionsRow}>
-          {classified.showCompactAndRetry && canMutateTurn && deps.onCompactAndRetry ? (
+          {billing ? (
+            <a
+              className={`${styles.actionBtn} ${styles.actionBtnPrimary}`}
+              data-apsis-error-action="top-up"
+              href="https://platform.deepseek.com/top_up"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t('chat.error.balance.topUp')}
+            </a>
+          ) : null}
+          {!billing && classified.showCompactAndRetry && canMutateTurn && deps.onCompactAndRetry ? (
             <button
               type="button"
               className={`${styles.actionBtn} ${styles.actionBtnPrimary}`}
@@ -625,7 +682,7 @@ export function createApsisTurnErrorNodeSlot(
             </button>
           ) : null}
 
-          {classified.showOpenModels && deps.onOpenModelSettings ? (
+          {!billing && classified.showOpenModels && deps.onOpenModelSettings ? (
             <button
               type="button"
               className={`${styles.actionBtn} ${styles.actionBtnPrimary}`}
@@ -636,7 +693,7 @@ export function createApsisTurnErrorNodeSlot(
             </button>
           ) : null}
 
-          {classified.showRetry && canMutateTurn && deps.onRetryTurn ? (
+          {(billing || classified.showRetry) && canMutateTurn && deps.onRetryTurn ? (
             <button
               type="button"
               className={
@@ -650,7 +707,19 @@ export function createApsisTurnErrorNodeSlot(
                 void handleRetry()
               }}
             >
-              {t('chat.error.retryBtn')}
+              {billing ? t('chat.error.balance.resend') : t('chat.error.retryBtn')}
+            </button>
+          ) : null}
+
+          {billing && deps.onOpenModelSettings ? (
+            <button
+              type="button"
+              className={styles.actionBtn}
+              data-apsis-error-action="switch-model"
+              disabled={disabled}
+              onClick={event => openSessionPicker(event.currentTarget, sessionId, deps.onOpenModelSettings!)}
+            >
+              {t('chat.error.balance.switch')}
             </button>
           ) : null}
 

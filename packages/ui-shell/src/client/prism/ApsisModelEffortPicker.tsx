@@ -1014,6 +1014,7 @@ export function ApsisModelEffortPicker({
         type="button"
         className={triggerClass}
         data-apsis-model-picker="true"
+        data-apsis-model-picker-session={sessionId}
         data-apsis-model-unconfigured={isUnconfiguredModel ? 'true' : undefined}
         data-has-effort={showEffortInTrigger ? 'true' : 'false'}
         data-status={status}

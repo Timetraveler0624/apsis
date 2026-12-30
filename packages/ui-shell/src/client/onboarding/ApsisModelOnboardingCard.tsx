@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -140,6 +141,9 @@ export function ApsisModelOnboardingCard({
     controller.store.getSnapshot,
   )
 
+  const optionsId = useId()
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  const showOptions = !state.accountAvailable || optionsOpen
   const [tab, setTab] = useState<MethodTab>('apiKey')
   const [selectedProvider, setSelectedProvider] = useState<QuickModelProviderId>('deepseek-official')
   const [apiKeyDraft, setApiKeyDraft] = useState('')
@@ -188,6 +192,9 @@ export function ApsisModelOnboardingCard({
     if (!state.needsModel) {
       cancelAllWaapi()
       setActiveFlight(null)
+      setOptionsOpen(false)
+      setShowKey(false)
+      setApiKeyDraft('')
     }
   }, [state.needsModel, cancelAllWaapi])
 
@@ -202,7 +209,9 @@ export function ApsisModelOnboardingCard({
     if (state.attentionPulseSeq === prevAttentionSeqRef.current) return
     prevAttentionSeqRef.current = state.attentionPulseSeq
     if (!shouldShowCard) return
-    if (tab === 'apiKey') {
+    if (!showOptions) {
+      cardRef.current?.querySelector<HTMLButtonElement>('[data-apsis-onboarding-deepseek-signin]')?.focus()
+    } else if (tab === 'apiKey') {
       keyInputRef.current?.focus()
     }
     if (!allowFlight) return
@@ -218,7 +227,7 @@ export function ApsisModelOnboardingCard({
       }
       clearTimeout(timer)
     }
-  }, [state.attentionPulseSeq, shouldShowCard, tab, allowFlight])
+  }, [state.attentionPulseSeq, shouldShowCard, showOptions, tab, allowFlight])
 
   // Clear copy badge after a brief confirmation window.
   useEffect(() => {
@@ -561,12 +570,16 @@ export function ApsisModelOnboardingCard({
             {state.accountAvailable ? (
               <div className={css.accountRow} data-apsis-onboarding-deepseek-account="true">
                 <div className={css.accountMeta}>
-                  <span className={css.accountTitle}>{t('onboarding.deepseek.title')}</span>
+                  <span className={css.accountTitle}>
+                    {t('onboarding.deepseek.title')}
+                    <span className={css.recommended}>{t('onboarding.deepseek.recommended')}</span>
+                  </span>
                   <span className={css.accountDesc}>
                     {accountWaiting
                       ? t('onboarding.deepseek.waiting')
                       : t('onboarding.deepseek.desc')}
                   </span>
+                  <span className={css.accountHint}>{t('onboarding.deepseek.harness')}</span>
                 </div>
                 <div className={css.accountActions}>
                   {accountWaiting ? (
@@ -620,36 +633,68 @@ export function ApsisModelOnboardingCard({
               </p>
             ) : null}
 
-            <div className={css.methodSection}>
-              <div className={css.tabRow} role="tablist" aria-label={t('onboarding.title')}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'apiKey'}
-                  data-selected={tab === 'apiKey' ? 'true' : 'false'}
-                  data-apsis-onboarding-tab="apiKey"
-                  className={css.tabBtn}
-                  onClick={() => {
-                    setTab('apiKey')
-                    setOllamaError(null)
-                  }}
-                >
-                  {t('onboarding.tab.apiKey')}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'ollama'}
-                  data-selected={tab === 'ollama' ? 'true' : 'false'}
-                  data-apsis-onboarding-tab="ollama"
-                  className={css.tabBtn}
-                  onClick={() => {
-                    setTab('ollama')
-                    setKeyError(null)
-                  }}
-                >
-                  {t('onboarding.tab.ollama')}
-                </button>
+            {state.accountAvailable ? (
+              <button
+                type="button"
+                className={css.optionsToggle}
+                aria-expanded={showOptions}
+                aria-controls={optionsId}
+                data-apsis-onboarding-options="true"
+                onClick={() => {
+                  setShowKey(false)
+                  setOptionsOpen(!showOptions)
+                }}
+              >
+                {t(showOptions ? 'onboarding.options.hide' : 'onboarding.options.show')}
+                <svg className={css.collapseIcon} aria-hidden="true" viewBox="0 0 20 20">
+                  <path d={showOptions ? 'M5 12l5-5 5 5' : 'M5 8l5 5 5-5'} />
+                </svg>
+              </button>
+            ) : null}
+
+            <div className={css.methodSection} id={optionsId} hidden={!showOptions}>
+              <div className={css.methodHeader}>
+                <div className={css.tabRow} role="tablist" aria-label={t('onboarding.title')}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === 'apiKey'}
+                    data-selected={tab === 'apiKey' ? 'true' : 'false'}
+                    data-apsis-onboarding-tab="apiKey"
+                    className={css.tabBtn}
+                    onClick={() => {
+                      setTab('apiKey')
+                      setOllamaError(null)
+                    }}
+                  >
+                    {t('onboarding.tab.apiKey')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === 'ollama'}
+                    data-selected={tab === 'ollama' ? 'true' : 'false'}
+                    data-apsis-onboarding-tab="ollama"
+                    className={css.tabBtn}
+                    onClick={() => {
+                      setTab('ollama')
+                      setKeyError(null)
+                    }}
+                  >
+                    {t('onboarding.tab.ollama')}
+                  </button>
+                </div>
+                {tab === 'apiKey' ? (
+                  <a
+                    className={css.inlineLinkBtn}
+                    data-apsis-onboarding-key-help="true"
+                    href={t('onboarding.apiKey.docs')}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {t('onboarding.apiKey.learn')}
+                  </a>
+                ) : null}
               </div>
 
               {tab === 'apiKey' ? (

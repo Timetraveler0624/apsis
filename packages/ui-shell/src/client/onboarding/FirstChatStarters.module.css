@@ -1,0 +1,63 @@
+@layer apsis-base {
+  .starters {
+    display: none;
+    order: -1;
+    flex: none;
+    width: 100%;
+    max-width: var(--dsh-composer-card-max-width, var(--apsis-home-max-w));
+    margin: 0 auto var(--apsis-space-3);
+    overflow: hidden;
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-home-pill-fill);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-home-card-ring);
+  }
+
+  [data-apsis-hero-chat-mode='true'] .starters {
+    display: grid;
+  }
+
+  .starter {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-2) var(--apsis-space-4);
+    appearance: none;
+    border: 0;
+    background: transparent;
+    text-align: start;
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text);
+    cursor: pointer;
+    transition: background var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .starter + .starter {
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .starter svg {
+    flex: none;
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    color: var(--apsis-warm);
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    fill: none;
+  }
+
+  .starter:hover,
+  .starter:focus-visible {
+    background: var(--apsis-selected-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .starter:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: calc(-1 * var(--apsis-focus-ring-width));
+  }
+}

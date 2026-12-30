@@ -82,6 +82,8 @@ export interface ApsisOnboardingState {
   readonly needsModel: boolean
   readonly presentation: OnboardingPresentation
   readonly attentionPulseSeq: number
+  /** Ephemeral, granted only to the originating blank session. */
+  readonly firstChatSessionId?: string | undefined
   readonly accountAvailable: boolean
   readonly accountPhase: DeepSeekSignInPhase
   readonly accountAuthorizeUrl: string | null
@@ -156,6 +158,8 @@ export interface OnboardingRemoteModelsLike {
 export interface ApsisOnboardingControllerDeps {
   readonly modelsAdapter: ApsisSettingsAdapter['models']
   readonly getActiveSessionId?: () => string | undefined
+  /** Host checks the complete session corpus before changing the live preset. */
+  readonly startFirstChat?: (sessionId: string) => Promise<boolean>
   readonly getModelDirectory?: (sessionId: string) => PrismModelDirectoryLike | null | undefined
   readonly getAccountUi?: () => OnboardingAccountUiServiceLike | undefined
   readonly getRemoteAccount?: () => OnboardingRemoteAccountLike | undefined
@@ -175,6 +179,7 @@ export interface ApsisOnboardingControllerDeps {
 export interface ApsisOnboardingController {
   readonly store: HostObservable<ApsisOnboardingState>
   refresh(): Promise<void>
+  dismissFirstChat(sessionId: string): void
   /** Report live session model-directory truth so onboarding never contradicts the active picker. */
   reportDirectoryModels?(hasModels: boolean | null): void
   open(): void
@@ -289,7 +294,8 @@ export function createApsisOnboardingController(
   let ownAttemptId: string | null = null
   let signInSeq = 0
   let cancelledSignInSeq = 0
-  let activeSignInOriginSessionId: string | undefined
+  let activeSignInOrigin: ActivationOrigin | undefined
+  let activationSeq = 0
   let activeSignInOwned = false
   let popupWindow: Window | null = null
   let popupNavigated = false
@@ -353,6 +359,15 @@ export function createApsisOnboardingController(
     state = next
     emit()
   }
+
+  // Model/credential notifications often arrive before select() resolves. Capture
+  // eligibility at the user's click, never infer it from the later ready snapshot.
+  type ActivationOrigin = { sessionId: string | undefined; first: boolean; seq: number }
+  const captureOrigin = (): ActivationOrigin => ({
+    sessionId: deps.getActiveSessionId?.(),
+    first: state.needsModel && state.presentation === 'open' && !everHadUsableModel,
+    seq: ++activationSeq,
+  })
 
   const syncFromModelsSnapshot = (snap: SettingsModelsState): void => {
     if (disposed) return
@@ -435,6 +450,7 @@ export function createApsisOnboardingController(
       status: 'ready',
       hasUsableModel: false,
       needsModel: true,
+      firstChatSessionId: undefined,
       presentation: reopenedFromDeletion ? 'open' : prev.presentation,
       accountAvailable,
     }))
@@ -451,11 +467,18 @@ export function createApsisOnboardingController(
         ? attempt.authorizeUrl
         : null
 
+    const isForeignAttempt =
+      activeSignInOwned &&
+      ownAttemptId !== null &&
+      attemptId !== null &&
+      attemptId !== ownAttemptId
+    if (isForeignAttempt) return
+
     if (view?.status === 'credential-stored') {
       const wasOnboardingSignIn = activeSignInOwned || ownAttemptId !== null
-      const originSid = activeSignInOriginSessionId
+      const origin = activeSignInOrigin
       activeSignInOwned = false
-      activeSignInOriginSessionId = undefined
+      activeSignInOrigin = undefined
       if (wasOnboardingSignIn) {
         if (!popupNavigated) closePopup()
         else {
@@ -484,7 +507,7 @@ export function createApsisOnboardingController(
           if (disposed) return
           await deps.modelsAdapter.load()
           if (disposed) return
-          await activatePreferredModel('deepseek-account', originSid)
+          await activatePreferredModel('deepseek-account', origin)
         })()
       }
       return
@@ -501,20 +524,12 @@ export function createApsisOnboardingController(
       }
     }
 
-    // Ignore stale terminal snapshots from an older attempt while a newer onboarding sign-in is in flight.
-    const isForeignAttempt =
-      activeSignInOwned &&
-      ownAttemptId !== null &&
-      attemptId !== null &&
-      attemptId !== ownAttemptId
-
     if (failed || phase === 'failed') {
-      if (isForeignAttempt) return
       if (isTracked || activeSignInOwned) {
         closePopup()
         ownAttemptId = null
         activeSignInOwned = false
-        activeSignInOriginSessionId = undefined
+        activeSignInOrigin = undefined
       }
       setState(prev => ({
         ...prev,
@@ -528,12 +543,11 @@ export function createApsisOnboardingController(
     }
 
     if (phase === 'expired') {
-      if (isForeignAttempt) return
       if (isTracked || activeSignInOwned) {
         closePopup()
         ownAttemptId = null
         activeSignInOwned = false
-        activeSignInOriginSessionId = undefined
+        activeSignInOrigin = undefined
       }
       setState(prev => ({
         ...prev,
@@ -547,12 +561,11 @@ export function createApsisOnboardingController(
     }
 
     if (phase === 'cancelled') {
-      if (isForeignAttempt) return
       if (isTracked || activeSignInOwned) {
         closePopup()
         ownAttemptId = null
         activeSignInOwned = false
-        activeSignInOriginSessionId = undefined
+        activeSignInOrigin = undefined
       }
       setState(prev => ({
         ...prev,
@@ -571,7 +584,6 @@ export function createApsisOnboardingController(
       phase === 'exchanging' ||
       phase === 'committing'
     ) {
-      if (isForeignAttempt) return
       setState(prev => ({
         ...prev,
         accountAvailable,
@@ -611,10 +623,11 @@ export function createApsisOnboardingController(
   }
 
   const activatePreferredModel = async (
-    preferredProviderId?: string,
-    originSessionId?: string,
+    preferredProviderId: string,
+    origin: ActivationOrigin | undefined,
     strictProvider = false,
   ): Promise<boolean> => {
+    const originSessionId = origin?.sessionId
     const groups = await waitForCatalogProvider(preferredProviderId)
     if (disposed) return false
     const selection = pickPreferredCatalogModel(groups, preferredProviderId, strictProvider)
@@ -639,6 +652,24 @@ export function createApsisOnboardingController(
           const selectRes = await dir.select(selection)
           if (selectRes && typeof selectRes === 'object' && selectRes.ok === false) {
             return false
+          }
+          if (
+            origin?.first && origin.sessionId === targetSid && origin.seq === activationSeq &&
+            selection.provider === preferredProviderId && !disposed &&
+            deps.getActiveSessionId?.() === targetSid && deps.startFirstChat
+          ) {
+            // A failed history lookup must not invalidate a working connection.
+            try {
+              const started = await deps.startFirstChat(targetSid)
+              if (
+                started && !disposed && origin.seq === activationSeq && state.hasUsableModel &&
+                deps.getActiveSessionId?.() === targetSid
+              ) {
+                setState(prev => ({ ...prev, firstChatSessionId: targetSid }))
+              }
+            } catch {
+              // Preserve the original mode when onboarding cannot prove a clean slate.
+            }
           }
         }
       } catch {
@@ -685,6 +716,12 @@ export function createApsisOnboardingController(
       if (disposed) return
       await deps.modelsAdapter.load()
       syncFromModelsSnapshot(deps.modelsAdapter.state.getSnapshot())
+    },
+
+    dismissFirstChat(sessionId) {
+      setState(prev => prev.firstChatSessionId === sessionId
+        ? { ...prev, firstChatSessionId: undefined }
+        : prev)
     },
 
     reportDirectoryModels(hasModels) {
@@ -769,7 +806,7 @@ export function createApsisOnboardingController(
 
       const mySeq = ++signInSeq
       activeSignInOwned = true
-      activeSignInOriginSessionId = deps.getActiveSessionId?.()
+      activeSignInOrigin = captureOrigin()
       ownAttemptId = null
 
       setState(prev => ({
@@ -791,10 +828,13 @@ export function createApsisOnboardingController(
           }
           return
         }
+        // A live account event can finish before the startSignIn RPC returns.
+        // A stale waiting response must not reopen the attempt or activate twice.
+        if (!activeSignInOwned) return
         if (!res.ok) {
           closePopup()
           activeSignInOwned = false
-          activeSignInOriginSessionId = undefined
+          activeSignInOrigin = undefined
           setState(prev => ({
             ...prev,
             accountPhase: 'failed',
@@ -820,7 +860,7 @@ export function createApsisOnboardingController(
         }
         closePopup()
         activeSignInOwned = false
-        activeSignInOriginSessionId = undefined
+        activeSignInOrigin = undefined
         setState(prev => ({
           ...prev,
           accountPhase: 'failed',
@@ -835,7 +875,7 @@ export function createApsisOnboardingController(
       closePopup()
       ownAttemptId = null
       activeSignInOwned = false
-      activeSignInOriginSessionId = undefined
+      activeSignInOrigin = undefined
       setState(prev => ({
         ...prev,
         accountPhase: 'idle',
@@ -861,7 +901,7 @@ export function createApsisOnboardingController(
       if (!spec) {
         return { ok: false, errorCode: 'error', errorMessage: `Unknown provider "${providerId}"` }
       }
-      const originSessionId = deps.getActiveSessionId?.()
+      const origin = captureOrigin()
 
       try {
         // Ensure the models snapshot is loaded so `setApiKey` finds the target row and binds `apiKeyEnv`.
@@ -948,7 +988,7 @@ export function createApsisOnboardingController(
           }
         }
 
-        const activated = await activatePreferredModel(providerId, originSessionId, true)
+        const activated = await activatePreferredModel(providerId, origin, true)
         if (!activated) {
           return { ok: false, errorCode: 'no-models' }
         }
@@ -964,7 +1004,7 @@ export function createApsisOnboardingController(
 
     async detectAndEnableOllama(rawBaseUrl?: string) {
       const endpoint = normalizeOllamaBaseUrl(rawBaseUrl)
-      const originSessionId = deps.getActiveSessionId?.()
+      const origin = captureOrigin()
       try {
         const discovered = await deps.modelsAdapter.discoverModels('llm-pi-ai', {
           provider: 'ollama',
@@ -1016,7 +1056,7 @@ export function createApsisOnboardingController(
           return { ok: false, endpoint, errorCode: 'failed', errorMessage: 'disposed' }
         }
 
-        const activated = await activatePreferredModel(targetProviderId, originSessionId, true)
+        const activated = await activatePreferredModel(targetProviderId, origin, true)
         if (!activated) {
           return { ok: false, endpoint, errorCode: 'not-found' }
         }
@@ -1043,7 +1083,7 @@ export function createApsisOnboardingController(
       disposed = true
       cancelledSignInSeq = signInSeq
       activeSignInOwned = false
-      activeSignInOriginSessionId = undefined
+      activeSignInOrigin = undefined
       clearPendingTimers()
       closePopup()
       unsubModels()

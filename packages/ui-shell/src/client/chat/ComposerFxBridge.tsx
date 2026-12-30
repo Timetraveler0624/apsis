@@ -22,6 +22,8 @@ import {
   type ApsisMetalSendMode,
 } from '../fx/index.js'
 import type { ShellTranslate } from '../i18n.js'
+import { FirstChatStarters, type StarterEditor } from '../onboarding/FirstChatStarters.js'
+import type { ApsisOnboardingController } from '../onboarding/onboarding-store.js'
 import {
   getSessionMemoryError,
   hasPendingSessionMemorySwitch,
@@ -159,7 +161,7 @@ export interface InputSlotInputSnapshotLike {
   readonly phase?: string
 }
 
-export interface InputSlotActionsLike {
+export interface InputSlotActionsLike extends StarterEditor {
   setDraft?(text: string): void
   persistDraft?(): void
 }
@@ -175,6 +177,7 @@ export interface ComposerSlotRuntimeProps {
 }
 
 export interface ComposerModelSetupGate {
+  readonly getController?: () => ApsisOnboardingController | null
   readonly needsSetup: () => boolean
   readonly requestSetup: () => void
 }
@@ -1520,6 +1523,7 @@ export function createApsisComposerFxBridge(
       ? !proxyDisabled
       : hasSendableText && !proxyDisabled && !isSending
 
+    const onboarding = modelSetupGate?.getController?.()
     const proxyTitle =
       nativeBtnState.ariaLabel ||
       (running && hasSendableText && !isStopMode ? t('chat.composer.queueHint') : undefined)
@@ -1528,6 +1532,18 @@ export function createApsisComposerFxBridge(
       <>
         <span ref={anchorRef} className={styles.anchor} aria-hidden="true" />
         <ApsisMetalContextKeeper />
+        {onboarding && sessionId && cardEl && props.inputActions?.captureInsertion && props.inputActions.insertText ? (
+          <FirstChatStarters
+            controller={onboarding}
+            sessionId={sessionId}
+            blank={sessionBlank}
+            running={running}
+            occupied={draft.length > 0 || attachmentCount > 0 || isComposerBusyPhase(inputPhase)}
+            card={cardEl}
+            actions={props.inputActions}
+            t={t}
+          />
+        ) : null}
         {draftDeps ? (
           <ApsisComposerDraftSync
             sessionId={sessionId}

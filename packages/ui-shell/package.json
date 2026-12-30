@@ -74,6 +74,7 @@
     "lucide-react": "^1.91.0",
     "mermaid": "catalog:",
     "metal-fx": "catalog:",
+    "parse5": "8.1.1",
     "playwright-core": "catalog:",
     "sucrase": "catalog:",
     "thinking-orbs": "catalog:",

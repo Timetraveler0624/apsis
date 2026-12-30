@@ -1,10 +1,9 @@
+import { defaultTreeAdapter, parse } from 'parse5'
 import { escapeHtml, renderMarkdownToSafeHtml } from './markdown-lite.js'
 import type { ArtifactKind, ArtifactRuntimeBundle, ArtifactThemePalette } from './types.js'
 
 const SCRIPT_CLOSE_RE = /<\/(script)/gi
 const HTML_COMMENT_OPEN_RE = /<!--/g
-const BASE_TAG_RE = /<base\b[^>]*>/gi
-const META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*(['"]?)refresh\1[^>]*>/gi
 const LEADING_BOM_WS_RE = /^\uFEFF?\s*/
 const LEADING_DOCTYPE_RE = /^<!doctype\b[^>]*>\s*/i
 const FULL_DOC_HINT_RE = /(?:^<!doctype\b|<html\b|<head\b)/i
@@ -135,6 +134,38 @@ function buildThemeBaseStyle(palette: ArtifactThemePalette, lightBackdrop = fals
 }
 
 /**
+ * Remove only actual navigation start tags. Offsets from a non-executing HTML
+ * parser keep script comparisons, raw text, comments and quoted attributes intact.
+ * Never reserialize user markup or attach it to the host document.
+ */
+function stripNavigationTags(source: string): string {
+  if (!/<base(?=[\s/>])|http-equiv/i.test(source)) return source
+
+  const parts: string[] = []
+  let cursor = 0
+  parse(source, {
+    sourceCodeLocationInfo: true,
+    treeAdapter: {
+      ...defaultTreeAdapter,
+      setNodeSourceCodeLocation(node, location) {
+        defaultTreeAdapter.setNodeSourceCodeLocation(node, location)
+        const tag = location?.startTag
+        if (!tag || !defaultTreeAdapter.isElementNode(node)) return
+        const refresh =
+          node.tagName === 'meta' &&
+          node.attrs.some(a => a.name === 'http-equiv' && a.value.trim().toLowerCase() === 'refresh')
+        if (node.tagName !== 'base' && !refresh) return
+        parts.push(source.slice(cursor, tag.startOffset))
+        cursor = tag.endOffset
+      },
+    },
+  })
+  if (cursor === 0) return source
+  parts.push(source.slice(cursor))
+  return parts.join('')
+}
+
+/**
  * Emit HTML with `<meta http-equiv="Content-Security-Policy">` strictly at byte 0 right after
  * `<!DOCTYPE html>` — BEFORE any artifact bytes, HTML comments (`<!-- <head> -->`), or early
  * `<img>`/`<link>` tags — so HTML5 parsers & preload scanners enforce CSP prior to every byte.
@@ -146,13 +177,13 @@ function buildHtmlSandboxDoc(
   palette: ArtifactThemePalette,
   lightBackdrop = false,
 ): string {
-  const withoutBase = code.replace(BASE_TAG_RE, '').replace(META_REFRESH_RE, '')
-  let remainder = withoutBase.replace(LEADING_BOM_WS_RE, '')
+  const sanitized = stripNavigationTags(code)
+  let remainder = sanitized.replace(LEADING_BOM_WS_RE, '')
   while (LEADING_DOCTYPE_RE.test(remainder)) {
     remainder = remainder.replace(LEADING_DOCTYPE_RE, '')
   }
 
-  const isFullDoc = FULL_DOC_HINT_RE.test(withoutBase)
+  const isFullDoc = FULL_DOC_HINT_RE.test(sanitized)
   if (!isFullDoc) {
     return [
       '<!DOCTYPE html>',
@@ -186,7 +217,7 @@ function buildSvgSandboxDoc(
   palette: ArtifactThemePalette,
   lightBackdrop = false,
 ): string {
-  const sanitizedSvg = code.replace(BASE_TAG_RE, '').replace(META_REFRESH_RE, '')
+  const sanitizedSvg = stripNavigationTags(code)
   return [
     '<!DOCTYPE html>',
     '<html lang="en">',

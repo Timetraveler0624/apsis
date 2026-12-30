@@ -2,7 +2,7 @@
 
 `@apsis-ai/*` (`Apsis · 星回`) is released under the MIT License (`LICENSE`).
 
-Portions of Apsis interoperate with, bundle, or draw algorithmic and prompt design inspiration from the following open-source MIT, ISC, BSD-3-Clause, Apache-2.0, and SIL OFL 1.1 projects. Standalone distributions of `@apsis-ai/ui-shell` carry complete verbatim upstream `LICENSE` and `NOTICE` texts for every bundled package in `packages/ui-shell/LICENSES/BUNDLED_THIRD_PARTY_LICENSES.txt` (alongside individual license/notice files under `packages/ui-shell/LICENSES/` and the full bundle inventory in `packages/ui-shell/THIRD_PARTY_NOTICES.md`).
+Portions of Apsis interoperate with, bundle, or draw algorithmic and prompt design inspiration from the following open-source MIT, ISC, BSD-2-Clause, BSD-3-Clause, Apache-2.0, and SIL OFL 1.1 projects. Standalone distributions of `@apsis-ai/ui-shell` carry complete verbatim upstream `LICENSE` and `NOTICE` texts for every bundled package in `packages/ui-shell/LICENSES/BUNDLED_THIRD_PARTY_LICENSES.txt` (alongside individual license/notice files under `packages/ui-shell/LICENSES/` and the full bundle inventory in `packages/ui-shell/THIRD_PARTY_NOTICES.md`).
 
 ---
 
@@ -309,6 +309,8 @@ SOFTWARE.
 ---
 
 ## 8. Offline Artifact Preview Runtimes (`mermaid`, `sucrase`, `react` / `react-dom` Local IIFE)
+
+HTML and SVG preview preparation in `lib/client.browser.js` uses **`parse5@8.1.1`** (MIT, Ivan Nikulin) and **`entities@9.0.0`** (BSD-2-Clause, Felix Böhm). Both license texts are included in [the UI bundle license inventory](packages/ui-shell/LICENSES/BUNDLED_THIRD_PARTY_LICENSES.txt).
 
 `@apsis-ai/ui-shell` builds standalone offline browser IIFE runtimes under `lib/artifact-runtimes/` via `packages/ui-shell/scripts/prepare-artifact-runtimes.mjs` for local Mermaid diagram pre-rendering and isolated sandboxed JSX/TSX preview without external CDN requests. Every bundled third-party package discovered from the Rolldown module graph has its full verbatim upstream `LICENSE` / `NOTICE` text compiled into `packages/ui-shell/LICENSES/BUNDLED_THIRD_PARTY_LICENSES.txt` (and indexed in `packages/ui-shell/THIRD_PARTY_NOTICES.md`):
 

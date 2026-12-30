@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Fix Artifact Canvas HTML/SVG sanitization falsely stripping JavaScript `<base` comparisons (e.g. `j<base-1.2*u`) by switching navigation-tag removal to AST offset slicing with `parse5` while preserving strict CSP and `<base>` / `<meta http-equiv="refresh">` guards.
 - Add community governance files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, Issue/PR templates) and wire `verify-docs-truth` into CI.
 
 ## [0.1.0] - 2026-12-27

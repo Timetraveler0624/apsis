@@ -3661,11 +3661,42 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(dom!.container.querySelector('[data-apsis-atlas-window="s-hib"]')).not.toBeNull()
   })
 
-  it('Step 2/6: WebGL renderer defers skyDirectProg compilation when cubemap FBO succeeds and checks framebuffer completeness once per bake', () => {
+  it('releases all queued programs when a core pass fails to link', () => {
+    const failed = {}
+    const gl = {
+      createShader: () => ({}),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      deleteShader: vi.fn(),
+      createProgram: vi.fn(() => ({})).mockReturnValueOnce(failed),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: (p: object) => p !== failed,
+      deleteProgram: vi.fn(),
+    }
+    const canvas = {
+      getContext: (kind: string) => (kind === 'webgl2' ? gl : null),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLCanvasElement
+    const renderer = createAtlasCosmosRenderer(canvas)
+    expect(renderer.isWebGLReady()).toBe(false)
+    renderer.dispose()
+    expect(gl.deleteShader).toHaveBeenCalledTimes(12)
+    expect(gl.deleteProgram).toHaveBeenCalledTimes(6)
+    expect(new Set(gl.deleteProgram.mock.calls.map(([p]) => p))).toEqual(
+      new Set(gl.createProgram.mock.results.map(r => r.value)),
+    )
+  })
+
+  it('reuses the stellar field and sky across camera motion, rebaking on palette change and latching FBO failure', () => {
     const linkSpy = vi.fn()
     const checkFboSpy = vi.fn().mockReturnValue(0x8cd5) // FRAMEBUFFER_COMPLETE
     const drawArraysSpy = vi.fn()
     const fakeGl = {
+      TEXTURE_2D: 0x0de1,
+      TEXTURE1: 0x84c1,
+      REPEAT: 0x2901,
       VERTEX_SHADER: 0x8b31,
       FRAGMENT_SHADER: 0x8b30,
       COMPILE_STATUS: 0x8b81,
@@ -3703,11 +3734,11 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       createProgram: () => ({}),
       attachShader: vi.fn(),
       linkProgram: linkSpy,
-      getProgramParameter: () => true,
+      getProgramParameter: vi.fn(() => true),
       deleteProgram: vi.fn(),
-      getUniformLocation: () => ({}),
+      getUniformLocation: (_: object, name: string) => ({ name }),
       getAttribLocation: () => 0,
-      createTexture: () => ({}),
+      createTexture: vi.fn(() => ({})),
       bindTexture: vi.fn(),
       texImage2D: vi.fn(),
       texParameteri: vi.fn(),
@@ -3754,10 +3785,24 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     const renderer = createAtlasCosmosRenderer(fakeCanvas)
     // Only 6 programs compiled on boot (bh, body, dust, orbit, skyBake, skySample); heavy skyDirectProg is deferred!
     expect(linkSpy).toHaveBeenCalledTimes(6)
+    expect(linkSpy.mock.invocationCallOrder[5]).toBeLessThan(fakeGl.getProgramParameter.mock.invocationCallOrder[0]!)
     expect(renderer.hasOrbitPass()).toBe(true)
+    const field = fakeGl.createTexture.mock.results[1]!.value
+    expect(fakeGl.bindTexture).toHaveBeenCalledWith(fakeGl.TEXTURE_2D, field)
+    expect(fakeGl.activeTexture).toHaveBeenLastCalledWith(fakeGl.TEXTURE0)
+    const samplers = () => fakeGl.uniform1i.mock.calls.filter(([loc, unit]) => loc?.name === 'uField' && unit === 1)
+    expect(samplers()).toHaveLength(3) // sky bake, star and disk
+    const data = fakeGl.texImage2D.mock.calls.find(([target]) => target === fakeGl.TEXTURE_2D)![8] as Uint8Array
+    expect(data.byteLength).toBe(256 * 256 * 4)
+    // BA must be the next z slice of RG, including at both texture seams.
+    for (const [x, y] of [[0, 0], [255, 255], [31, 254], [253, 9]] as const) {
+      const i = (y * 256 + x) * 4
+      const j = (((y + 17) % 256) * 256 + ((x + 37) % 256)) * 4
+      expect(data.slice(i + 2, i + 4)).toEqual(data.slice(j, j + 2))
+    }
 
     const gCam = computeGalaxyCam(1280)
-    const ok = renderer.render({
+    const frame = {
       pixelWidth: 1280,
       pixelHeight: 720,
       cssWidth: 1280,
@@ -3772,13 +3817,30 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       bhDanger: 0,
       drawList: [],
       dustInstances: [],
-    })
-    expect(ok).toBe(true)
+    } as const
+    expect(renderer.render(frame)).toBe(true)
     // Framebuffer completeness checked once on face 0 (not 6 times) while baking all 6 faces + 1 sky sample draw
     expect(checkFboSpy).toHaveBeenCalledTimes(1)
     expect(drawArraysSpy).toHaveBeenCalledTimes(7)
+    renderer.render({ ...frame, timeSec: 15, camBasis: computeCameraBasis({ ...gCam, yaw: 2 }) })
+    expect(drawArraysSpy).toHaveBeenCalledTimes(8)
+    renderer.render({ ...frame, skyPalette: resolveAtlasSkyPalette('blue-hour') })
+    expect(drawArraysSpy).toHaveBeenCalledTimes(15)
+    expect(checkFboSpy).toHaveBeenCalledTimes(2)
     expect(linkSpy).toHaveBeenCalledTimes(6)
+    checkFboSpy.mockReturnValueOnce(0x8cdd) // FRAMEBUFFER_UNSUPPORTED
+    renderer.render(frame)
+    renderer.render(frame)
+    expect(checkFboSpy).toHaveBeenCalledTimes(3)
+    expect(linkSpy).toHaveBeenCalledTimes(7)
+    expect(samplers()).toHaveLength(4)
+    expect(drawArraysSpy).toHaveBeenCalledTimes(17)
+    expect(fakeGl.texImage2D).toHaveBeenCalledTimes(7) // six faces + one field, independent of frame count
     renderer.dispose()
+    renderer.dispose()
+    expect(fakeGl.deleteTexture).toHaveBeenCalledTimes(2)
+    expect(fakeGl.deleteTexture).toHaveBeenCalledWith(field)
+    expect(fakeGl.deleteProgram).toHaveBeenCalledTimes(7)
   })
 
   it('clips 3D orbit segments strictly to viewport bounds during extreme close zoom and renders all orbits in 1 GPU instanced pass', () => {
@@ -6033,6 +6095,13 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
         return loc
       },
       getAttribLocation: () => 0,
+      // No framebuffer support: direct sky, disk and body still share a 2D field.
+      createTexture: () => ({}),
+      activeTexture: () => {},
+      bindTexture: () => {},
+      texImage2D: () => {},
+      texParameteri: () => {},
+      deleteTexture: () => {},
       createBuffer: () => ({}),
       deleteBuffer: () => {},
       bindBuffer: () => {},
@@ -6093,6 +6162,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       dustInstances: alphaPlan.dustInstances,
     })
     expect(rendered).toBe(true)
+    expect(boundUniforms.has('uField')).toBe(true)
     expect(boundUniforms.has('uStarParams')).toBe(true)
     expect(boundUniforms.has('uCamRight')).toBe(true)
     expect(boundUniforms.has('uCamUp')).toBe(true)

@@ -539,11 +539,17 @@ export interface AtlasStarFrameParams {
   readonly onScreen: boolean
 }
 
+// Shared by the limb and its HUD caption. Once the corona quad is capped,
+// the photosphere can still grow with perspective inside that fixed quad.
+function stellarBodyRadius(pxR: number, pxPerUnit: number): number {
+  return clamp((ATLAS_STAR_BODY_WORLD_R * pxPerUnit) / Math.max(pxR, 1), ATLAS_STAR_BODY_LOCAL_R, 0.56)
+}
+
 /**
  * Computes physical volumetric star framing and LOD parameters.
  * - Distant stars and Galaxy overview keep `volBlend = 0` so faraway stars stay clean, crisp, and spike-lit.
  * - Focused stars (System / Planet tiers or close wheel zoom) smoothly bloom into true-volume 3D spheres
- *   with physical world-scale perspective (`ATLAS_STAR_BODY_WORLD_R = 1.42`) nested cleanly inside `r = 6.8`.
+ *   with physical world-scale perspective (`ATLAS_STAR_BODY_WORLD_R = 1.32`) nested cleanly inside `r = 6.8`.
  */
 export function computeStarFrameParams(input: {
   readonly pr: AtlasProjectedPoint
@@ -609,14 +615,10 @@ export function computeStarFrameParams(input: {
   }
 
   const rawQuadPx = ATLAS_STAR_QUAD_WORLD_R * pr.pxPerUnit
-  const rawBodyPx = ATLAS_STAR_BODY_WORLD_R * pr.pxPerUnit
   const maxQuadPx = Math.round(clamp(Math.min(viewportW, viewportH) * 0.64, 180, 560))
   const pxR = clamp(rawQuadPx, 34, maxQuadPx)
   // Allow true perspective growth of the photosphere even at ultra-close wheel zoom while reserving >=44% for soft corona falloff
-  const bodyR =
-    rawQuadPx > maxQuadPx
-      ? clamp(rawBodyPx / Math.max(pxR, 1), ATLAS_STAR_BODY_LOCAL_R, 0.56)
-      : ATLAS_STAR_BODY_LOCAL_R
+  const bodyR = stellarBodyRadius(pxR, pr.pxPerUnit)
 
   const tDist = clamp((140 - distCam) / 76, 0, 1)
   const sDist = tDist * tDist * (3 - 2 * tDist)
@@ -3356,10 +3358,10 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         : labels.systemCenterSessions(sys.name, count)
       const tw = measureTextCached(ctx, fontLabel12_5Med, tag)
       const yOff = sys.isBlackHole
-        ? clamp(lastPxR * 0.54, 78, 148)
+        ? clamp(lastPxR * 0.52, 78, Math.max(78, h - pr.y - 126))
         : input.starStyle === 'classic'
           ? 34
-          : clamp(lastPxR * ATLAS_STAR_BODY_LOCAL_R + 22, 36, 148)
+          : clamp(lastPxR * stellarBodyRadius(lastPxR, pr.pxPerUnit) + 26, 36, Math.max(36, h - pr.y - 62))
       const lx = clampLabelX(pr.x - tw * 0.5, tw)
       const ly = pr.y + yOff
       canPlaceLabel(lx - 6, ly - 14, tw + 12, 18)

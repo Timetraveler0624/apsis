@@ -71,6 +71,14 @@ import {
   type AtlasVec3,
 } from './atlasTypes.js'
 
+/** Stable even if the session moves, gets renamed, pinned, archived or changes partner. */
+export function atlasSurfaceSeed(sessionId: string): number {
+  // Mix the high and low bits before splitting the seed into longitude and tilt.
+  const h = hashString32(sessionId)
+  const mixed = Math.imul(h ^ (h >>> 16), 0x7feb352d)
+  return (mixed ^ (mixed >>> 15)) >>> 0
+}
+
 export interface AtlasDrawItemBody {
   readonly kind: 'body'
   readonly mode: 0 | 1 | 2
@@ -88,6 +96,8 @@ export interface AtlasDrawItemBody {
   readonly stretch?: readonly [number, number]
   /** Optional volumetric star parameters `[volBlend, bodyR, starSeed, detailLod]` (used only for `mode === 0`). */
   readonly starParams?: readonly [number, number, number, number]
+  /** Session identity only. Independent of orbit slot, timestamps, lens and archive state. */
+  readonly surfaceSeed?: number
 }
 
 export const ATLAS_BH_QUAD_RS = 14.8
@@ -1979,6 +1989,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     drawList.push({
       kind: 'body',
       mode: 1,
+      surfaceSeed: atlasSurfaceSeed(s.id),
       vz: dragVis.vz,
       ndcX: dragVis.pr.ndcX,
       ndcY: dragVis.pr.ndcY,
@@ -2137,6 +2148,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       drawList.push({
         kind: 'body',
         mode: 1,
+        surfaceSeed: atlasSurfaceSeed(s.id),
         vz: dragVis.vz,
         ndcX: dragVis.pr.ndcX,
         ndcY: dragVis.pr.ndcY,

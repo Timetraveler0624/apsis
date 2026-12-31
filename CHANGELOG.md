@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Upgrade 3D Star Atlas session planets with procedural coast-night-lights rendering: render crisp day/night terminators and atmospheric blue limbs at distance, progressively reveal terrain relief, clouds, and warm coastline city lights when zoomed in, and derive a stable longitude and axial tilt per session ID via offscreen progressive GPU baking (`+4.15 KiB` gzipped client JS, zero steady-state frame regression).
 - Improve first-time onboarding: highlight DeepSeek Account one-click sign-in as the recommended path with a HARNESS sign-in notice, collapse API Key / local Ollama options by default (auto-expanding when account sign-in is unavailable), and add an inline "What's an API key?" docs link.
 - Add dedicated DeepSeek official insufficient-balance recovery: bind guidance strictly to verified official DeepSeek routes and HTTP 402 quota errors (without falsely triggering on third-party relays), preserve the user's message, and provide Top up, Resend (folding empty failed attempts cleanly), and Switch model actions.
 - Land confirmed first-time users in Chat mode after initial model setup with three click-to-prefill daily starter prompts (without altering returning users' saved mode or history).

@@ -11,6 +11,7 @@ import {
   formatCanvasRgba,
   readLiveAtlasCanvasTheme,
 } from './atlasMath.js'
+import { prepareAtlasPlanetSurface, type AtlasPlanetSurface } from './atlasPlanetSurface.js'
 import type { AtlasCameraBasis, AtlasRgb01, AtlasSkyPalette } from './atlasTypes.js'
 
 const MAX_DUST_INSTANCES = 2400
@@ -1643,6 +1644,9 @@ function disposeGlResources(res: GlResources | null): void {
   if (!res) return
   const { gl } = res
   try {
+    // Deleting a bound program only flags it for later deletion. The last draw may
+    // still be using the analytic fallback if we close during surface warm-up.
+    gl.useProgram(null)
     gl.deleteVertexArray(res.quadVao)
     gl.deleteVertexArray(res.dustVao)
     if (res.orbitVao) gl.deleteVertexArray(res.orbitVao)
@@ -1820,9 +1824,14 @@ export function renderAtlasFallback2D(
  */
 export function createAtlasCosmosRenderer(
   canvas: HTMLCanvasElement,
-  options?: { readonly onContextStateChange?: () => void },
+  options?: {
+    readonly onContextStateChange?: () => void
+    readonly onSurfaceReady?: () => void
+    readonly canBakeSurface?: () => boolean
+  },
 ): AtlasCosmosRenderer {
   let resources: GlResources | null = initGlResources(canvas)
+  let surface: AtlasPlanetSurface | null = null
   let fallback2d: CanvasRenderingContext2D | null =
     resources === null ? canvas.getContext('2d') : null
   let contextLost = false
@@ -1831,6 +1840,8 @@ export function createAtlasCosmosRenderer(
   const onContextLost = (event: Event): void => {
     event.preventDefault()
     contextLost = true
+    surface?.dispose()
+    surface = null
     options?.onContextStateChange?.()
   }
   const onContextRestored = (): void => {
@@ -1991,7 +2002,9 @@ export function createAtlasCosmosRenderer(
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, dustCount)
     }
 
-    // Pass 3: Unified depth-sorted (back-to-front) Black Hole, Stars, Fresnel Planets & Moons
+    // Pass 3: keep the same back-to-front order, including planets above or below the disk.
+    const coast = surface?.ready
+    const dpr = pw / Math.max(w, 1)
     gl.bindVertexArray(quadVao)
     let lastProg: WebGLProgram | null = null
     for (const item of input.drawList) {
@@ -2034,6 +2047,14 @@ export function createAtlasCosmosRenderer(
         if (canLensSky) {
           gl.bindTexture(gl.TEXTURE_CUBE_MAP, null)
         }
+      } else if (item.mode === 1 && coast) {
+        if (lastProg !== coast.program) {
+          gl.useProgram(coast.program)
+          gl.activeTexture(gl.TEXTURE0)
+          gl.bindTexture(gl.TEXTURE_2D, coast.map)
+          lastProg = coast.program
+        }
+        coast.draw(item, halfW, halfH, dpr)
       } else {
         if (lastProg !== bodyProg) {
           gl.useProgram(bodyProg)
@@ -2066,6 +2087,12 @@ export function createAtlasCosmosRenderer(
       }
     }
     gl.bindVertexArray(null)
+    // The first frame never waits on an optional shader, render target or texture upload.
+    if (!surface) {
+      surface = prepareAtlasPlanetSurface(gl, options?.onSurfaceReady, options?.canBakeSurface)
+    } else if (!coast) {
+      surface.resume()
+    }
     return true
   }
 
@@ -2093,6 +2120,8 @@ export function createAtlasCosmosRenderer(
       disposed = true
       canvas.removeEventListener('webglcontextlost', onContextLost)
       canvas.removeEventListener('webglcontextrestored', onContextRestored)
+      surface?.dispose()
+      surface = null
       disposeGlResources(resources)
       resources = null
       fallback2d = null

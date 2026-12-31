@@ -2497,6 +2497,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     cancelFrameRef.current = cancelFrame
 
     const renderer = createAtlasCosmosRenderer(glCanvas, {
+      onSurfaceReady: scheduleFrame,
+      canBakeSurface: () =>
+        pageVisibleRef.current &&
+        stateRef.current.activityMode !== 'hibernated' &&
+        !stateRef.current.anyWindowInteracting,
       onContextStateChange: () => {
         setWebglReady(renderer.isWebGLReady())
         scheduleFrame()

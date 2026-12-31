@@ -3,6 +3,7 @@ import { act, createElement, useEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { atlasSurfaceSeed } from '../src/client/atlas/atlasCameraAndOrbits.js'
 import {
   ATLAS_BH_DISK_OUTER_RS,
   ATLAS_BH_GALAXY_RS,
@@ -5076,6 +5077,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     // Sorted back-to-front: dragged planet (vz = 0.01) draws AFTER corner portal (vz = 0.02)
     expect(plan.drawList.indexOf(draggedBodyItem!)).toBeGreaterThan(plan.drawList.indexOf(portalBhItem!))
     if (draggedBodyItem?.kind === 'body') {
+      expect(draggedBodyItem.surfaceSeed).toBe(atlasSurfaceSeed('s-drag-0'))
       expect(draggedBodyItem.stretch).toBeDefined()
       expect(Math.hypot(draggedBodyItem.stretch![0], draggedBodyItem.stretch![1])).toBeGreaterThan(0.05)
     }
@@ -5511,6 +5513,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     )
     expect(escapedBody).toBeDefined()
     if (escapedBody?.kind === 'body') {
+      expect(escapedBody.surfaceSeed).toBe(atlasSurfaceSeed('s-arch-drag'))
       expect(escapedBody.col).toEqual(cssColorToRgb01('#88C0D0'))
       expect(escapedBody.stretch).toBeUndefined()
     }

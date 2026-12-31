@@ -1,10 +1,12 @@
-import type { AtlasDrawItemBody } from './atlasCameraAndOrbits.js'
+import { ATLAS_PLANET_BODY_LOCAL_R, type AtlasDrawItemBody } from './atlasCameraAndOrbits.js'
 import { seededRand } from './atlasMath.js'
+import type { AtlasCameraBasis } from './atlasTypes.js'
 
 // One map shared by all sessions and themes. No network request, embedded image or per-planet texture.
-const WIDTH = 512
+const WIDTH = 1024
 const HEIGHT = WIDTH / 2
-const STRIP_HEIGHT = 16
+// Keep the same 8,192 texels per slice while resolving coastlines on a 360px disk.
+const STRIP_HEIGHT = 8192 / WIDTH
 
 const QUAD = `vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)) * 2. - 1.`
 const BAKE_VERTEX = `#version 300 es
@@ -12,10 +14,31 @@ void main() { gl_Position = vec4(${QUAD}, 0., 1.); }`
 
 const PLANET_VERTEX = `#version 300 es
 out vec2 vLocal;
+flat out mat3 vGlobe;
+flat out vec3 vSun;
 uniform vec2 uCenterNdc;
 uniform vec2 uHalfSizeNdc;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uLightDir;
+uniform vec4 uSurface;
+
+// Transform camera normals back into the session's world-fixed geography. Keep the
+// longitude and axial rotations on the four vertices, not on every pixel of the disk.
+mat2 rotate(float a) {
+  float c = cos(a), s = sin(a);
+  return mat2(c, s, -s, c);
+}
+vec3 geography(vec3 b) {
+  b.xy = mat2(.913,-.408,.408,.913) * b.xy;
+  b.yz = rotate(uSurface.w) * b.yz;
+  b.xz = rotate(uSurface.z) * b.xz;
+  return b;
+}
 void main() {
   vLocal = ${QUAD};
+  vGlobe = mat3(geography(uCamRight), geography(uCamUp), geography(cross(uCamRight,uCamUp)));
+  vSun = vGlobe * uLightDir;
   gl_Position = vec4(uCenterNdc + vLocal * uHalfSizeNdc, 0., 1.);
 }`
 
@@ -75,6 +98,8 @@ void main() {
 const PLANET = `#version 300 es
 precision highp float;
 in vec2 vLocal;
+flat in mat3 vGlobe;
+flat in vec3 vSun;
 uniform vec3 uColor;
 uniform vec3 uAccent;
 uniform vec3 uLightDir;
@@ -83,11 +108,6 @@ uniform vec3 uState;   // ring, activity, opacity
 uniform vec4 uSurface; // CSS diameter, inverse physical radius, longitude, axial tilt
 uniform sampler2D uMap;
 out vec4 fragColor;
-
-mat2 rotate(float a) {
-  float c = cos(a), s = sin(a);
-  return mat2(c, s, -s, c);
-}
 
 void main() {
   vec2 p = vLocal;
@@ -98,26 +118,29 @@ void main() {
   }
   if (dot(p,p) > 1.) discard;
 
-  vec2 st = p / .42;
+  vec2 st = p / ${ATLAS_PLANET_BODY_LOCAL_R};
   float d = length(st), z = sqrt(max(0.,1.-dot(st,st)));
   float px = uSurface.y;
-  // The atlas light includes a camera fill. Keep a crescent in oblique views.
-  vec3 L = normalize(vec3(uLightDir.xy, uLightDir.z * .73));
+  vec3 L = uLightDir;
   vec3 N = vec3(st,z);
   float mu = dot(N,L);
   float day = smoothstep(-.12,.53,mu), twilight = smoothstep(-.20,.26,mu);
   float detail = smoothstep(37.,79.,uSurface.x);
+  float transit = smoothstep(.42,1.,-L.z);
   float pulse = uState.y;
   vec3 edgeCol = mix(uColor,uAccent,min(1.,pulse*.62));
 
   // A thin blue limb on the sunward side. Activity and the two halves of the
   // tilted ring are independent of terrain, including during a tidal stretch.
   float h = max(0.,d-1.);
-  float sky = exp(-h*h*6.)*(.075+pulse*.125)*(1.-smoothstep(1.47,2.3,d));
-  float arc = exp(-h*(15.+detail*9.))*(.065+.42*twilight);
+  float sky = exp(-h*h*6.)*(.075+pulse*.125)*(1.-smoothstep(1.47,2.3,d))*(1.-.77*transit);
+  // Grazing sunlight: a narrow, cool scattering layer remains visible even on the
+  // stellar disk. Replace some background light rather than adding white on white.
+  float limb = exp(-h/(.010+.85*px))*transit;
+  float arc = exp(-h*(15.+detail*9.))*(.065+.42*twilight)*(1.-.46*transit);
   vec3 air = mix(uColor,vec3(.17,.52,1.),.84);
-  vec3 rgb = edgeCol*sky + air*arc*1.3;
-  float opacity = 0.;
+  vec3 rgb = edgeCol*sky + air*arc*1.3 + vec3(.29,.61,.95)*limb;
+  float opacity = .88*limb;
   vec2 rp = vec2(p.x*.92+p.y*.38,-p.x*.38+p.y*.92);
   float ring = 0.;
   if (uState.x > .3) {
@@ -125,24 +148,24 @@ void main() {
     ring = exp(-delta*delta)*.64;
     if (rp.y > 0.) {
       rgb += mix(uColor,uAccent,.50)*ring*.75;
-      opacity = ring*.45;
+      opacity = max(opacity,ring*.45);
     }
   }
   if (d <= 1.+px) {
     float edge = 1.-smoothstep(1.-px*.76,1.+px*.4,d);
     vec3 rock = mix(vec3(.05,.14,.275),uColor,.58);
     float cities = 0., relief = 0., ocean = 1.;
-    // Regular (<=36.96 px) planets never pay for a texture lookup or projection.
+    // Distant disks below 37 CSS pixels do not need geographic projection or texture reads.
     if (detail > 0.) {
-      vec3 b = N;
-      b.xy = mat2(.913,-.408,.408,.913) * b.xy;
-      b.yz = rotate(uSurface.w) * b.yz;
-      b.xz = rotate(uSurface.z) * b.xz;
+      vec3 b = vGlobe * N;
       vec2 uv = .5 + vec2(atan(b.x,b.z)*.159154943, asin(clamp(b.y,-.99999,.99999))*.318309886);
       // Explicit LOD is continuous across the meridian. Bias down near the limb.
-      float lod = max(0.,log2(70.5*px/max(z,.28)));
+      float lod = max(0.,log2(${(WIDTH * .865 / (2 * Math.PI)).toFixed(2)}*px/max(z,.28)));
       vec4 g = textureLod(uMap,uv,lod);
-      vec4 side = textureLod(uMap,uv+vec2(-.00182,.00364)*exp2(lod),lod);
+      // Sample uphill towards the light. Longitude lines converge near the poles.
+      float lat = max(length(b.xz),.23);
+      vec2 slope = vec2(dot(vSun.xz,vec2(b.z,-b.x))/lat,vSun.y-b.y*mu)/lat;
+      vec4 side = textureLod(uMap,uv+slope*(1.65*exp2(lod))/vec2(${WIDTH}.,${HEIGHT}.),lod);
       float land = smoothstep(.075,.32,g.r);
       float ice = smoothstep(.405,.512,abs(uv.y-.5)+.095*g.g);
       relief = dot(g.rgb-side.rgb,vec3(.7,.22,1.2))*detail;
@@ -157,18 +180,19 @@ void main() {
     float shadow = .72+.28*smoothstep(-.035,.045,mu+relief*.64);
     vec3 night = vec3(.009,.027,.065)+uColor*mix(.135,.016,detail);
     vec3 shaded = night + rock*mix(.11,.98,day*shadow)*mix(vec3(.33,.67,1.09),vec3(1.13,1.08,1.),day);
-    float glitter = pow(max(0.,reflect(-L,N).z),21.);
+    shaded *= 1.-.31*transit;
+    float glitter = pow(max(0.,reflect(-L,N).z),21.)*smoothstep(.0,.19,mu);
     shaded += ocean*glitter*mix(uColor,vec3(.91,.96,1.),.68)*(.23+.31*detail);
     shaded += mix(vec3(1.,.54,.20),vec3(1.,.88,.67),min(1.,cities*.37))*cities;
     float fres = pow(1.-z,2.8);
     shaded += uColor*pow(1.-z,1.85)*(.04+day*.32)+air*fres*(.32+.61*twilight);
-    float edgeGlow = exp(-abs(1.-d)/(.008+.54*px))*(.26+.78*twilight);
-    shaded += mix(air,vec3(.93,.96,1.),.54*day)*edgeGlow;
-    shaded += edgeCol*pulse*(.034+.21*fres);
+    float edgeGlow = exp(-abs(1.-d)/(.005+.62*px));
+    shaded += mix(air,vec3(.89,.97,1.),.54*day+.68*transit)*edgeGlow*(.26+.78*twilight+.93*transit);
+    shaded += edgeCol*pulse*(.034*(1.-.86*transit)+.21*fres);
     vec3 excess = max(shaded-vec3(.7),vec3(0.));
     shaded = min(shaded,vec3(.7))+.30*(1.-exp(-excess*3.3333));
     rgb = mix(rgb,shaded,edge);
-    opacity = max(opacity,edge*.995);
+    opacity = mix(opacity,1.,edge);
   }
   if (rp.y <= 0.) {
     rgb += mix(uColor,uAccent,.55)*ring*.97;
@@ -203,6 +227,7 @@ export interface AtlasPlanetSurface {
   readonly ready: {
     readonly program: WebGLProgram
     readonly map: WebGLTexture
+    setView(camera: AtlasCameraBasis): void
     readonly draw: Draw
   } | null
   resume(): void
@@ -241,7 +266,7 @@ function planetDraw(gl: Gl, program: WebGLProgram): Draw {
   const accent = at('uAccent')
   const light = at('uLightDir')
   return (item, halfW, halfH, dpr) => {
-    const diameter = item.pxR * 0.84
+    const diameter = item.pxR * (2 * ATLAS_PLANET_BODY_LOCAL_R)
     const seed = item.surfaceSeed ?? 0
     gl.uniform2f(center, item.ndcX, item.ndcY)
     gl.uniform2f(half, halfW, halfH)
@@ -342,7 +367,17 @@ export function prepareAtlasPlanetSurface(
     gl.generateMipmap(gl.TEXTURE_2D)
     gl.bindTexture(gl.TEXTURE_2D, null)
     freeScratch()
-    ready = { program, map, draw: planetDraw(gl, program) }
+    const right = gl.getUniformLocation(program, 'uCamRight')
+    const up = gl.getUniformLocation(program, 'uCamUp')
+    ready = {
+      program,
+      map,
+      setView(camera) {
+        gl.uniform3fv(right, camera.camRight)
+        gl.uniform3fv(up, camera.camUp)
+      },
+      draw: planetDraw(gl, program),
+    }
     onReady?.()
   }
 

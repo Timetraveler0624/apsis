@@ -1123,6 +1123,7 @@ describe('UX-6 Phase A — 2D Canvas Theme, Search Visibility, Typography & 2D F
       fillRect: vi.fn(),
       setLineDash: vi.fn(),
       measureText: (txt: string) => ({ width: txt.length * 7 }),
+      strokeText: () => {},
       fillText: (text: string, x: number, y: number) => {
         drawnTexts.push({ text, x, y, font: curFont })
       },

@@ -173,6 +173,8 @@ export type AtlasHitTarget =
       readonly x: number
       readonly y: number
       readonly r: number
+      /** Visible disk, excluding the accessibility hit padding of small planets and dust. */
+      readonly diskR?: number
       readonly vz: number
       readonly data: AtlasSessionNode
       readonly isKuiper: boolean

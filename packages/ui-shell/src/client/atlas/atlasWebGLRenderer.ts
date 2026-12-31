@@ -1,6 +1,7 @@
 import {
   ATLAS_MAX_ORBIT_SEGMENTS,
   ATLAS_ORBIT_SEGMENT_STRIDE,
+  ATLAS_PLANET_BODY_LOCAL_R,
   type AtlasDrawItem,
   type AtlasDustInstance,
 } from './atlasCameraAndOrbits.js'
@@ -886,9 +887,10 @@ void main() {
     }
     if (r > 1.0) discard;
 
-    float bodyR = 0.42;
+    float bodyR = ${ATLAS_PLANET_BODY_LOCAL_R};
     vec2 sp = p / bodyR;
     float sr2 = dot(sp, sp);
+    float edgeWidth = max(0.0001, fwidth(sr2));
 
     vec3 outRgb = vec3(0.0);
     float outA = 0.0;
@@ -912,20 +914,22 @@ void main() {
       float sz = sqrt(max(0.0, 1.0 - sr2));
       vec3 N = normalize(vec3(sp.x, sp.y, sz));
       vec3 V = vec3(0.0, 0.0, 1.0);
-      vec3 L = normalize(uLightDir);
-      float diff = clamp(dot(N, L) * 0.58 + 0.46, 0.14, 1.0);
+      // The analytic planet remains in use while the shared terrain is being baked.
+      vec3 L = uLightDir;
+      float mu = dot(N, L);
+      float diff = smoothstep(-0.12, 0.65, mu);
+      float transit = smoothstep(0.42, 1.0, -L.z);
       float fres = pow(1.0 - max(dot(N, V), 0.0), 2.35);
-      vec3 H = normalize(L + V);
-      float spec = pow(max(dot(N, H), 0.0), 28.0) * 0.72;
+      float spec = pow(max(0.0, reflect(-L, N).z), 14.0) * diff * 0.44;
 
-      vec3 deepCore = uColor * 0.24 + vec3(0.04, 0.06, 0.09);
+      vec3 deepCore = uColor * (0.14 - 0.11 * transit) + vec3(0.009, 0.027, 0.065);
       vec3 litBody = mix(deepCore, uColor * 0.92, diff * 0.78);
-      vec3 rimCol = mix(uColor * 1.28, uAccent * 1.25, 0.32 + uPulse * 0.55);
+      vec3 rimCol = mix(uColor, vec3(0.34, 0.68, 1.0), 0.38 + 0.62 * transit);
       vec3 sphereCol = litBody + rimCol * fres * 0.96 + vec3(0.96, 0.97, 1.0) * spec;
 
-      float edgeAA = 1.0 - smoothstep(0.92, 1.0, sqrt(sr2));
+      float edgeAA = 1.0 - smoothstep(1.0 - edgeWidth, 1.0, sr2);
       outRgb = mix(outRgb, sphereCol, edgeAA);
-      outA = max(outA, edgeAA * 0.94);
+      outA = max(outA, edgeAA);
     }
 
     if (uFlags > 0.3) {
@@ -2050,6 +2054,7 @@ export function createAtlasCosmosRenderer(
       } else if (item.mode === 1 && coast) {
         if (lastProg !== coast.program) {
           gl.useProgram(coast.program)
+          coast.setView(camBasis)
           gl.activeTexture(gl.TEXTURE0)
           gl.bindTexture(gl.TEXTURE_2D, coast.map)
           lastProg = coast.program

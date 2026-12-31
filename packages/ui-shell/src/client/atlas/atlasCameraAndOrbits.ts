@@ -71,6 +71,9 @@ import {
   type AtlasVec3,
 } from './atlasTypes.js'
 
+/** Opaque disk radius in a planet quad. The remaining area holds its ring and atmosphere. */
+export const ATLAS_PLANET_BODY_LOCAL_R = 0.42
+
 /** Stable even if the session moves, gets renamed, pinned, archived or changes partner. */
 export function atlasSurfaceSeed(sessionId: string): number {
   // Mix the high and low bits before splitting the seed into longitude and tilt.
@@ -781,6 +784,28 @@ export function project3D(
   return { visible: true, onScreen, x, y, ndcX, ndcY, vz, pxPerUnit }
 }
 
+/** Same world radius at every focus level. Ease only extreme fly-bys into a viewport safety limit. */
+function projectPlanet(body: AtlasBodyOrbitState, camera: AtlasCameraBasis, w: number, h: number) {
+  const pr = project3D([body.x, body.y, body.z], camera, w, h)
+  const short = Math.max(1, Math.min(w, h))
+  const raw = body.size * pr.pxPerUnit
+  const shoulder = short * 0.24
+  const extra = Math.max(0, raw - shoulder)
+  const radius = Math.min(raw, shoulder) + extra / (1 + extra / (short * 0.08))
+  const pxR = Math.max(body.ringType === 'archive' ? 10 : 11, radius / ATLAS_PLANET_BODY_LOCAL_R)
+  // The normal center cull can drop a near limb or a ring while it still crosses the viewport.
+  if (!pr.onScreen && pr.visible && pr.x > -pxR && pr.x < w + pxR && pr.y > -pxR && pr.y < h + pxR) {
+    return { pr: { ...pr, onScreen: true }, pxR }
+  }
+  return { pr, pxR }
+}
+
+/** In the billboard's local frame positive z points back at the viewer. */
+function planetLight(body: AtlasBodyOrbitState, source: AtlasVec3, camera: AtlasCameraBasis): AtlasVec3 {
+  const ray = sub3(source, [body.x, body.y, body.z])
+  return normalize3([dot3(ray, camera.camRight), dot3(ray, camera.camUp), -dot3(ray, camera.camFwd)])
+}
+
 export function computeGalaxyCam(viewportW: number, maxSystemRadius = 185): AtlasCameraState {
   const scale = maxSystemRadius > 205 ? maxSystemRadius / 185 : 1
   const baseDist = viewportW < 1500 ? 406 : 368
@@ -1157,7 +1182,8 @@ export function stepAtlasPhysics(input: StepPhysicsInput): AtlasCameraBasis {
         targetCam.dist,
         input.hasOpenWindow,
       )
-      const followEase = 1 - Math.exp(-dt * 4.5)
+      // With motion disabled dt is zero. Reframe immediately after a zoom or window close.
+      const followEase = reducedMotion ? 1 : 1 - Math.exp(-dt * 4.5)
       targetCam.target[0] = lerp(targetCam.target[0], framed[0], followEase)
       targetCam.target[1] = lerp(targetCam.target[1], framed[1], followEase)
       targetCam.target[2] = lerp(targetCam.target[2], framed[2], followEase)
@@ -1474,7 +1500,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       const toSinkYUp = -(pullRes.sinkY - drawY)
       const toSinkLen = Math.hypot(toSinkX, toSinkYUp)
       const lightWeight = isEscape ? 0 : clamp(pullRes.pullProgress * 1.12, 0, 0.92)
-      let lightDir = isEscape ? ([-0.25, 0.38, 0.89] as AtlasVec3) : params.origLightDir
+      let lightDir = params.origLightDir
       if (toSinkLen > 2 && lightWeight > 0.02) {
         const sinkLight = normalize3([toSinkX, toSinkYUp, 68])
         lightDir = normalize3([
@@ -1633,7 +1659,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         pxR: drawPxR,
         col: vividCol,
         accent: escapeAccent,
-        lightDir: [-0.25, 0.38, 0.89],
+        lightDir: params.origLightDir,
         alpha: Math.max(params.origAlpha, 0.98) * fadeAlpha,
         pulse: 1.2 * (1 - t * 0.35),
         ...(stretch ? { stretch } : {}),
@@ -1898,12 +1924,12 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     const sysReveal = isInActiveSys ? 1.0 : clamp((128 - sysDist) / 68, 0, 1)
     if (!isDragOrSnap && sysReveal <= 0.02 && !(qActive && matched)) continue
 
-    const pr = project3D([c.x, c.y, c.z], camBasis, viewportW, viewportH)
+    const { pr, pxR: basePxR } = projectPlanet(c, camBasis, viewportW, viewportH)
     if (!isDragOrSnap && (!pr.visible || !pr.onScreen)) continue
 
     const colRgb = cssColorToRgb01(s.partnerColor)
 
-    if (c.ringType === 'kuiper' && !isDragOrSnap) {
+    if (c.ringType === 'kuiper' && !isDragOrSnap && activePlanetId !== s.id) {
       const withinDepth = c.kuiperAgeNorm <= 0.18 + depthNorm * 0.86
       let alpha = sysReveal * (withinDepth ? 0.48 - c.kuiperAgeNorm * 0.24 : 0.11)
       let pSize = c.size * (withinDepth ? 1.25 : 0.82)
@@ -1918,7 +1944,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         }
       }
       const isHov = hovered?.kind === 'planet' && hovered.id === s.id
-      const isSel = activePlanetId === s.id || hoveredDrawerId === s.id
+      const isSel = hoveredDrawerId === s.id
       if (isHov || isSel) {
         alpha = 1.0
         pSize = 0.72
@@ -1952,15 +1978,9 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
           kuiperLabels.push({ s, pr, matched: qActive && matched })
         }
       }
-      if (activePlanetId !== s.id) continue
+      continue
     }
 
-    const starDirWorld = normalize3(sub3(sys.pos, [c.x, c.y, c.z]))
-    const lightView: AtlasVec3 = [
-      dot3(starDirWorld, camBasis.camRight),
-      dot3(starDirWorld, camBasis.camUp),
-      clamp(-dot3(starDirWorld, camBasis.camFwd) * 0.6 + 0.55, 0.15, 0.95),
-    ]
     const isFocusedPlanet = activePlanetId === s.id
     const isHov = hovered?.kind === 'planet' && hovered.id === s.id
     const isDrawerHov = hoveredDrawerId === s.id
@@ -1971,8 +1991,6 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       (qActive && matched ? 0.85 : 0)
     const dim = qActive && !matched ? 0.22 : 1.0
 
-    const worldRadius = c.size * (isFocusedPlanet ? 1.18 : 1.0)
-    const basePxR = clamp(worldRadius * 2.38 * pr.pxPerUnit, 11, isFocusedPlanet ? 112 : 44)
     const baseAlpha = qActive && matched ? Math.max(sysReveal * dim, 0.92) : sysReveal * dim
     const dragVis = applyPlanetDragOverride({
       id: s.id,
@@ -1981,7 +1999,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       origPxR: basePxR,
       origCol: colRgb,
       origAccent: warmRgb,
-      origLightDir: lightView,
+      origLightDir: planetLight(c, sys.pos, camBasis),
       origAlpha: baseAlpha,
       origPulse: pulse,
     })
@@ -2002,12 +2020,14 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       flags: s.pinned || hasOpenWin ? 0.6 : 0.0,
       ...(dragVis.stretch ? { stretch: dragVis.stretch } : {}),
     })
+    const diskR = dragVis.pxR * ATLAS_PLANET_BODY_LOCAL_R
     hitTargets.push({
       kind: 'planet',
       id: s.id,
       x: dragVis.pr.x,
       y: dragVis.pr.y,
-      r: clamp(dragVis.pxR * 0.44, 11, 46),
+      r: Math.max(diskR, 11),
+      diskR,
       vz: dragVis.vz,
       data: s,
       isKuiper: c.ringType === 'kuiper',
@@ -2099,12 +2119,11 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         (draggingPlanet !== null && draggingPlanet.id === s.id) ||
         (activeSnap !== null && activeSnap.id === s.id)
       if (!isDragOrSnap && bhReveal <= 0.02 && !(qActive && matched)) continue
-      const pr = project3D([c.x, c.y, c.z], camBasis, viewportW, viewportH)
+      const { pr, pxR: basePxR } = projectPlanet(c, camBasis, viewportW, viewportH)
       if (!isDragOrSnap && (!pr.visible || !pr.onScreen)) continue
       const colRgb = cssColorToRgb01(s.partnerColor)
       const isSel = activePlanetId === s.id
       const isHov = hovered?.kind === 'planet' && hovered.id === s.id
-      const basePxR = clamp(c.size * 2.2 * pr.pxPerUnit, 10, isSel ? 76 : 34)
       const baseArchivedCol: AtlasRgb01 = [
         colRgb[0] * 0.72 + 0.14,
         colRgb[1] * 0.74 + 0.14,
@@ -2127,8 +2146,8 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         }
       }
       const archDim = qActive && !matched ? 0.24 : 1.0
-      const archAlpha =
-        qActive && matched ? Math.max(bhReveal * 0.9, 0.92) : bhReveal * 0.9 * archDim
+      const archivedOpacity = bhReveal * (isSel ? 1 : 0.9)
+      const archAlpha = qActive && matched ? Math.max(archivedOpacity, 0.92) : archivedOpacity * archDim
       const archPulse = (isHov || isSel ? 0.85 : 0.1) + (qActive && matched ? 0.85 : 0)
       const dragVis = applyPlanetDragOverride({
         id: s.id,
@@ -2140,7 +2159,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         ...(escapeTargetName ? { escapeTargetName } : {}),
         ...(escapeTargetRgb ? { escapeTargetRgb } : {}),
         origAccent: warmRgb,
-        origLightDir: [-0.35, 0.35, 0.85],
+        origLightDir: planetLight(c, universe.blackHoleSystem.pos, camBasis),
         origAlpha: archAlpha,
         origPulse: archPulse,
       })
@@ -2161,12 +2180,14 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         flags: 0.0,
         ...(dragVis.stretch ? { stretch: dragVis.stretch } : {}),
       })
+      const diskR = dragVis.pxR * ATLAS_PLANET_BODY_LOCAL_R
       hitTargets.push({
         kind: 'planet',
         id: s.id,
         x: dragVis.pr.x,
         y: dragVis.pr.y,
-        r: clamp(dragVis.pxR * 0.48, 12, 38),
+        r: Math.max(diskR, 12),
+        diskR,
         vz: dragVis.vz,
         data: s,
         isKuiper: false,
@@ -2225,6 +2246,19 @@ export function hitTest3D(
   for (const t of hitTargets) {
     const d = Math.hypot(sx - t.x, sy - t.y)
     if (d <= t.r + 3) {
+      // A covered centre must not steal a click on a larger, nearer planet's limb.
+      // Match the painter's depth order on solid disks; keep nearest-centre for padded targets.
+      if (best?.kind === 'planet' && t.kind === 'planet') {
+        const solid = t.diskR !== undefined && d <= t.diskR
+        const bestSolid = best.diskR !== undefined && bestDist <= best.diskR
+        if (solid || bestSolid) {
+          if (solid && (!bestSolid || t.vz <= best.vz)) {
+            best = t
+            bestDist = d
+          }
+          continue
+        }
+      }
       if (
         !best ||
         prio[t.kind] > prio[best.kind] ||
@@ -2995,6 +3029,36 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     const maxX = Math.max(minX, w - labelW - rightSafePad)
     return clamp(rawX, minX, maxX)
   }
+  // Reserve and draw against the same visible disk. At an edge, try the other side
+  // before clamping: clamping the preferred position alone puts text on the planet.
+  const planetCaption = (
+    pr: AtlasProjectedPoint, pxR: number, tw: number, focused: boolean, minX = leftSafePx,
+  ): readonly [number, number] => {
+    const radius = pxR * ATLAS_PLANET_BODY_LOCAL_R
+    const gap = radius + 8
+    const below = pr.y + Math.max(26, radius + 21)
+    const above = pr.y - radius - 12
+    const centered = clampLabelX(pr.x - tw * 0.5, tw, minX)
+    const top = 24
+    const bottom = Math.max(top, h - 22)
+    if (focused && below <= bottom) return [centered, Math.max(top, below)]
+    if (focused && above >= top) return [centered, Math.min(above, bottom)]
+    const sideY = clamp(pr.y + 4, top, bottom)
+    if (pr.x + gap + tw <= w - rightSafePad) return [Math.max(minX, pr.x + gap), sideY]
+    if (pr.x - gap - tw >= minX) return [pr.x - gap - tw, sideY]
+    return [centered, clamp(below <= bottom ? below : above, top, bottom)]
+  }
+  // A narrow antialiased keyline keeps fine strokes legible over photospheres and
+  // bright accretion disks without a backing plate or a per-label blur pass.
+  const caption = (text: string, x: number, y: number, opacity = 1): void => {
+    ctx.save()
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = 2.8
+    ctx.strokeStyle = formatCanvasRgba(chrome.deepVoid, 0.88 * opacity)
+    ctx.strokeText(text, x, y)
+    ctx.restore()
+    ctx.fillText(text, x, y)
+  }
 
   const systems = getActiveStarSystems(universe, lens)
   const qActive = searchQuery.trim().length > 0
@@ -3134,7 +3198,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
           const kw = measureTextCached(ctx, fontLabel12, kTag)
           const kx = clampLabelX(kpPt.x - kw * 0.5, kw)
           ctx.fillStyle = formatCanvasRgba(chrome.mutedText, 0.56)
-          ctx.fillText(kTag, kx, kpPt.y + 4)
+          caption(kTag, kx, kpPt.y + 4)
         }
       }
     }
@@ -3150,9 +3214,10 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   } | null = null
   if (activePlanetId) {
     const focusedItem = plan.activePlanetsProj.find(item => item.s.id === activePlanetId)
+      ?? plan.archivedProj.find(item => item.s.id === activePlanetId)
     if (focusedItem) {
       const { s, pr, pxR } = focusedItem
-      const bodyPad = clamp(pxR * 0.45, 16, 48)
+      const bodyPad = Math.max(pxR * ATLAS_PLANET_BODY_LOCAL_R + 3, 16)
       occupiedBoxes.push({
         x: pr.x - bodyPad,
         y: pr.y - bodyPad,
@@ -3162,8 +3227,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       const fLabel = s.title.length > 14 ? `${s.title.slice(0, 13)}…` : s.title
       ctx.font = fontLabel13Med
       const fTw = measureTextCached(ctx, fontLabel13Med, fLabel)
-      const fLx = clampLabelX(pr.x - fTw * 0.5, fTw)
-      const fLy = clamp(pr.y + clamp(pxR * 0.56, 26, 58), 24, Math.max(24, h - 22))
+      const [fLx, fLy] = planetCaption(pr, pxR, fTw, true)
       focusedPlanetLabelBox = { x: fLx - 4, y: fLy - 13, w: fTw + 8, h: 17 }
       occupiedBoxes.push(focusedPlanetLabelBox)
     }
@@ -3222,7 +3286,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         ctx.fillStyle = isHov
           ? formatCanvasRgba(chrome.brightText, 0.96)
           : formatCanvasRgba(chrome.labelText, 0.80 * reveal)
-        ctx.fillText(shortName, lx, ly)
+        caption(shortName, lx, ly, isHov ? 1 : reveal)
       }
     }
   }
@@ -3253,7 +3317,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         isHov || (qActive && matchCount > 0)
           ? formatCanvasRgba(chrome.brightText, 0.98)
           : formatCanvasRgba(chrome.labelText, 0.90)
-      ctx.fillText(label, lx, ly)
+      caption(label, lx, ly)
 
       ctx.font = fontMono12
       const sw = measureTextCached(ctx, fontMono12, sub)
@@ -3261,7 +3325,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       ctx.fillStyle = sys.isBlackHole
         ? formatCanvasRgba(warmRgb, qActive && matchCount > 0 ? 0.94 : 0.78)
         : formatCanvasRgba(chrome.mutedText, 0.72)
-      ctx.fillText(sub, sx, ly + 16)
+      caption(sub, sx, ly + 16)
     } else if (!isFocusedSys) {
       const tag = sys.isBlackHole ? `◎ ${sys.name}` : `✦ ${sys.name}`
       ctx.font = fontLabel12
@@ -3283,7 +3347,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         ctx.fillStyle = isHov
           ? formatCanvasRgba(chrome.brightText, 0.94)
           : formatCanvasRgba(chrome.mutedText, 0.66)
-        ctx.fillText(tag, lx, ly)
+        caption(tag, lx, ly)
       }
     } else if (tier === 'system') {
       ctx.font = fontLabel12_5Med
@@ -3302,7 +3366,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       ctx.fillStyle = sys.isBlackHole
         ? formatCanvasRgba(warmRgb, 0.84)
         : formatCanvasRgba(chrome.labelText, 0.78)
-      ctx.fillText(tag, lx, ly)
+      caption(tag, lx, ly)
     }
   }
 
@@ -3319,7 +3383,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     const dragLabelFade = hideLabelInGravity ? 0.0 : 1.0
 
     if (s.isTrigger) {
-      const tr = clamp(pxR * 0.62, 10, 26)
+      const tr = Math.max(10, pxR * ATLAS_PLANET_BODY_LOCAL_R + 8)
       const ang = reducedMotion ? 0.85 : timeSec * 1.4
       ctx.beginPath()
       ctx.ellipse(pr.x, pr.y, tr, tr * 0.45, -0.45, 0, Math.PI * 2)
@@ -3342,31 +3406,20 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
 
     if (hideLabelInGravity) continue
     if (tier === 'planet' && !isFocused && !isHov && !isThisAnchored) continue
-    if (!isThisAnchored && (pr.x < -16 || pr.x > w + 16)) continue
+    if (!isThisAnchored && (pr.x < -16 || pr.x > w + 16 || pr.y < -16 || pr.y > h + 16)) continue
 
     const label = s.title.length > 14 ? `${s.title.slice(0, 13)}…` : s.title
     const planetFont = isFocused ? fontLabel13Med : fontLabel12
     ctx.font = planetFont
     const tw = measureTextCached(ctx, planetFont, label)
     const minPlanetX = hasOpenWin && !isFocused ? leftSafePx + 10 : leftSafePx
-    const lx = isFocused
-      ? clampLabelX(pr.x - tw * 0.5, tw)
-      : clampLabelX(pr.x + clamp(pxR * 0.48, 10, 22), tw, minPlanetX)
-    const ly = isFocused
-      ? clamp(pr.y + clamp(pxR * 0.56, 26, 58), 24, Math.max(24, h - 22))
-      : pr.y + 4
-    if (
-      isFocused ||
-      isHov ||
-      isThisAnchored ||
-      (qActive && matched) ||
-      canPlaceLabel(lx, ly - 11, tw, 15)
-    ) {
-      ctx.fillStyle =
-        isFocused || isHov || isThisAnchored || (qActive && matched)
-          ? formatCanvasRgba(chrome.brightText, 0.96 * dragLabelFade)
-          : formatCanvasRgba(chrome.labelText, 0.80 * sysReveal)
-      ctx.fillText(label, lx, ly)
+    const [lx, ly] = planetCaption(pr, pxR, tw, isFocused, minPlanetX)
+    const highlighted = isFocused || isHov || isThisAnchored || (qActive && matched)
+    if (highlighted || canPlaceLabel(lx, ly - 11, tw, 15)) {
+      ctx.fillStyle = highlighted
+        ? formatCanvasRgba(chrome.brightText, 0.96)
+        : formatCanvasRgba(chrome.labelText, 0.80 * sysReveal)
+      caption(label, lx, ly, highlighted ? 1 : sysReveal)
       if (hasOpenWin && !isFocused) {
         ctx.fillStyle = formatCanvasRgba(warmRgb, 0.82 * dragLabelFade)
         ctx.fillRect(lx - 8, ly - 7, 4, 4)
@@ -3385,7 +3438,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       ctx.fillStyle = k.matched
         ? formatCanvasRgba(warmRgb, 0.95)
         : formatCanvasRgba(chrome.labelText, 0.85)
-      ctx.fillText(label, lx, k.pr.y + 4)
+      caption(label, lx, k.pr.y + 4)
     }
   }
 
@@ -3401,18 +3454,20 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     ) {
       continue
     }
-    if (!isThisAnchored && (a.pr.x < -16 || a.pr.x > w + 16)) continue
-    const label = a.s.title.length > 15 ? `${a.s.title.slice(0, 14)}…` : a.s.title
-    ctx.font = fontLabel12
-    const tw = measureTextCached(ctx, fontLabel12, label)
-    const lx = clampLabelX(a.pr.x + clamp(a.pxR * 0.46, 12, 22), tw)
-    const ly = a.pr.y + 4
-    if (isHov || isThisAnchored || isSearchMatch || canPlaceLabel(lx, ly - 11, tw, 14)) {
-      ctx.fillStyle =
-        isHov || isThisAnchored || isSearchMatch
-          ? formatCanvasRgba(chrome.brightText, 0.96)
-          : formatCanvasRgba(warmRgb, qActive ? 0.34 : 0.78)
-      ctx.fillText(label, lx, ly)
+    if (!isThisAnchored && (a.pr.x < -16 || a.pr.x > w + 16 || a.pr.y < -16 || a.pr.y > h + 16)) continue
+    const isFocused = activePlanetId === a.s.id
+    const maxChars = isFocused ? 14 : 15
+    const label = a.s.title.length > maxChars ? `${a.s.title.slice(0, maxChars - 1)}…` : a.s.title
+    const planetFont = isFocused ? fontLabel13Med : fontLabel12
+    ctx.font = planetFont
+    const tw = measureTextCached(ctx, planetFont, label)
+    const [lx, ly] = planetCaption(a.pr, a.pxR, tw, isFocused)
+    const highlighted = isFocused || isHov || isThisAnchored || isSearchMatch
+    if (highlighted || canPlaceLabel(lx, ly - 11, tw, 14)) {
+      ctx.fillStyle = highlighted
+        ? formatCanvasRgba(chrome.brightText, 0.96)
+        : formatCanvasRgba(warmRgb, qActive ? 0.34 : 0.78)
+      caption(label, lx, ly, qActive && !highlighted ? 0.34 : 1)
     }
   }
 

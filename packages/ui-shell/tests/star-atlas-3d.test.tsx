@@ -17,6 +17,7 @@ import {
   ATLAS_ORBIT_VIEWPORT_PAD,
   ATLAS_PLANET_CAPTURE_DUR,
   ATLAS_PLANET_ESCAPE_DUR,
+  ATLAS_PLANET_BODY_LOCAL_R,
   ATLAS_STAR_BODY_LOCAL_R,
   ATLAS_STAR_BODY_WORLD_R,
   ATLAS_STAR_QUAD_WORLD_R,
@@ -693,6 +694,134 @@ function makeTestUniverseLabels() {
     partnerDescFallback: 'Partner',
   } as const
 }
+
+describe('Planet phase, projection and HUD use the same disk', () => {
+  function frame(archived: boolean, { yaw = 0, pitch = 0, dist = 4.4, focused = true } = {}) {
+    const universe = buildAtlasUniverseModel({
+      sessions: [makeSession('p', { title: 'Coast', archived })],
+      characters: [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')],
+      labels: makeTestUniverseLabels(),
+    })
+    const bodyPosCache = new Map<string, AtlasBodyOrbitState>()
+    assignSystemOrbits(universe, 'partner', bodyPosCache, true)
+    const body = bodyPosCache.get('p')!
+    const source = archived ? universe.blackHoleSystem : universe.partnerMap.get(body.sysId)!
+    body.x = source.pos[0]
+    body.y = source.pos[1]
+    body.z = source.pos[2] + 7
+    const cam = { target: [body.x, body.y, body.z] as [number, number, number], yaw, pitch, dist }
+    const view = {
+      universe, bodyPosCache, cam, lens: 'partner' as const, camBasis: computeCameraBasis(cam),
+      viewportW: 1680, viewportH: 968, tier: focused ? 'planet' as const : 'system' as const,
+      activeSystemId: body.sysId, activePlanetId: focused ? 'p' : null, activeMoonId: null,
+      hovered: null, hoveredDrawerId: null, openWindowSessionIds: new Set<string>(),
+      searchQuery: '', kuiperDepth: 50, timeSec: 0, moonClock: 0, warmRgb: [0.8, 0.7, 0.65] as const,
+    }
+    const plan = buildAtlasSceneFramePlanFull(view)
+    const item = plan.drawList.find(d => d.kind === 'body' && d.mode === 1)
+    const hit = plan.hitTargets.find(t => t.kind === 'planet' && t.id === 'p')
+    if (item?.kind !== 'body' || hit?.kind !== 'planet') throw new Error('missing test planet')
+    return { view, body, plan, item, hit, radius: item.pxR * ATLAS_PLANET_BODY_LOCAL_R }
+  }
+
+  it('promotes a focused belt session once, without a second dust pick or a stale caption', () => {
+    const { view, body } = frame(false)
+    view.bodyPosCache.set('p', { ...body, ringType: 'kuiper', kuiperAgeNorm: 0 })
+    const focus = buildAtlasSceneFramePlanFull({ ...view, hoveredDrawerId: 'p' })
+    expect(focus.hitTargets.filter(t => t.id === 'p')).toHaveLength(1)
+    expect(focus.activePlanetsProj).toHaveLength(1)
+    expect(focus.kuiperLabels).toHaveLength(0)
+    const belt = buildAtlasSceneFramePlanFull({ ...view, activePlanetId: null, hoveredDrawerId: 'p' })
+    expect(belt.activePlanetsProj).toHaveLength(0)
+    expect(belt.kuiperLabels).toHaveLength(1)
+  })
+
+  for (const archived of [false, true]) {
+    const name = archived ? 'archive' : 'live'
+    it(`${name} follows its own light centre, including full transit, both limbs and dayside`, () => {
+      for (const yaw of [0, Math.PI / 2, Math.PI, -Math.PI / 2]) {
+        for (const pitch of [0, Math.PI / 6]) {
+          const { lightDir: l } = frame(archived, { yaw, pitch }).item
+          expect(Math.hypot(...l)).toBeCloseTo(1, 6)
+          expect(l[0]).toBeCloseTo(Math.sin(yaw), 6)
+          expect(l[1]).toBeCloseTo(Math.cos(yaw) * Math.sin(pitch), 6)
+          expect(l[2]).toBeCloseTo(-Math.cos(yaw) * Math.cos(pitch), 6)
+        }
+      }
+    })
+
+    it(`${name} doubles in size at half distance, with the same disk and picks at either tier`, () => {
+      const near = frame(archived)
+      expect(near.radius).toBeGreaterThan(115)
+      expect(near.radius).toBeCloseTo(frame(archived, { dist: 8.8 }).radius * 2)
+      const limit = frame(archived, { dist: 0.2 }).radius
+      expect(limit).toBeGreaterThan(968 * 0.24)
+      expect(limit).toBeLessThan(968 * 0.32)
+      for (const { hit, plan, radius } of [near, frame(archived, { focused: false })]) {
+        expect(radius).toBeCloseTo(near.radius)
+        expect(hit.r).toBeCloseTo(radius)
+        expect(hitTest3D(plan.hitTargets, hit.x + radius - 1, hit.y)?.id).toBe('p')
+        expect(hitTest3D(plan.hitTargets, hit.x + radius + 5, hit.y)?.id).not.toBe('p')
+        const back = { ...hit, id: 'behind', vz: hit.vz + 2, x: hit.x + radius - 1 }
+        for (const order of [[back, hit], [hit, back]]) {
+          expect(hitTest3D(order, back.x, hit.y)?.id).toBe('p')
+        }
+      }
+    })
+
+    it(`${name} keeps a magnified limb past the normal 260px cull, but rejects a fully hidden planet`, () => {
+      const { view } = frame(archived, { dist: 1 })
+      const project = (offset: number) => {
+        const { cam } = view
+        const basis = computeCameraBasis({ ...cam, target: [cam.target[0] + offset, cam.target[1], cam.target[2]] })
+        const plan = buildAtlasSceneFramePlanFull({ ...view, camBasis: basis, viewportW: 3000, viewportH: 2000 })
+        return plan.hitTargets.find(t => t.kind === 'planet')
+      }
+      const center = project(0)!
+      const offset = (center.x + 300) / (center.x - project(1)!.x)
+      const partial = project(offset)!
+      expect(partial.x).toBeCloseTo(-300)
+      expect(partial.x + partial.r).toBeGreaterThan(0)
+      expect(project(offset + 5)).toBeUndefined()
+      // Move the body behind the eye while keeping the actual view direction.
+      const c = view.bodyPosCache.get('p')!
+      c.z = view.camBasis.camPos[2] + 1
+      expect(buildAtlasSceneFramePlanFull(view).hitTargets.some(t => t.id === 'p')).toBe(false)
+    })
+
+    it(`${name} outlines the title outside the disk and reframes at dt = 0 after a window closes`, () => {
+      const { view, plan, hit, radius, body } = frame(archived)
+      const noop = () => {}
+      const ctx = {
+        save: noop, restore: noop, scale: noop, clearRect: noop, beginPath: noop, moveTo: noop,
+        lineTo: noop, closePath: noop, stroke: noop, fill: noop, arc: noop, ellipse: noop,
+        fillRect: noop, setLineDash: noop, measureText: () => ({ width: 42 }),
+        strokeText: vi.fn(), fillText: vi.fn(),
+      }
+      renderAtlasHud2D({
+        ...view, plan, ctx: ctx as unknown as CanvasRenderingContext2D, dpr: 1,
+        skipOrbitRings: true, draggingPlanet: null, morphFlash: 0,
+        labels: {
+          archivedSub: String, sessionSub: String, systemCenterArchived: String,
+          systemCenterSessions: String, kuiperBeltTag: String, clusterName: n => ({ name: String(n), detail: '' }),
+        },
+      })
+      const i = ctx.fillText.mock.calls.findIndex(([s]) => s === 'Coast')
+      expect(i).toBeGreaterThanOrEqual(0)
+      expect(ctx.fillText.mock.calls[i]![2]).toBeGreaterThan(hit.y + radius + 12)
+      expect(ctx.strokeText.mock.calls[i]).toEqual(ctx.fillText.mock.calls[i])
+      expect(ctx.strokeText.mock.invocationCallOrder[i]).toBeLessThan(ctx.fillText.mock.invocationCallOrder[i]!)
+      const targetCam = structuredClone(view.cam)
+      targetCam.target[0] += 10
+      stepAtlasPhysics({
+        ...view, dt: 0, reducedMotion: true, targetCam, hasOpenWindow: false, hoveredKind: null,
+        inspectingMoon: false, draggingPlanet: null, pointerActive: false,
+        state: { orbitClock: 0, orbitRate: 1, moonClock: 0, moonRate: 1, bhPull: 0, bhDanger: 0, morphFlash: 0 },
+      })
+      expect(view.cam.target).toEqual([body.x, body.y, body.z])
+    })
+  }
+})
 
 describe('Step 5D Star Atlas 3D — math & theme harmony', () => {
   it('resolves valid RGB sky palettes across all 10 Apsis themes and unknown fallbacks', () => {
@@ -3965,6 +4094,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       ellipse: vi.fn(),
       quadraticCurveTo: vi.fn(),
       fillRect: vi.fn(),
+      strokeText: vi.fn(),
       fillText: vi.fn(),
       measureText: () => ({ width: 42 }),
       setLineDash: vi.fn(),
@@ -5397,6 +5527,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       stroke: vi.fn(),
       fill: vi.fn(),
       fillRect: vi.fn(),
+      strokeText: vi.fn(),
       fillText: vi.fn(),
       setLineDash: vi.fn(),
       measureText: () => ({ width: 64 }),
@@ -5577,6 +5708,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       ellipse: (_x: number, _y: number, rx: number) => {
         ellipseCalls.push(rx)
       },
+      strokeText: vi.fn(),
       fillText: (text: string) => {
         fillTexts.push(text)
       },
@@ -6024,6 +6156,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       fill: vi.fn(),
       setLineDash: vi.fn(),
       measureText: (t: string) => ({ width: t.length * 7 }),
+      strokeText: vi.fn(),
       fillText: (text: string, _x: number, y: number) => {
         labelCalls.push({ text, y })
       },
@@ -6111,6 +6244,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     renderAtlasHud2D({
       ctx: {
         ...mockHudCtx,
+        strokeText: vi.fn(),
         fillText: (text: string, _x: number, y: number) => {
           classicLabelCalls.push({ text, y })
         },

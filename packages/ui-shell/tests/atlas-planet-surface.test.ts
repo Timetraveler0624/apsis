@@ -40,10 +40,10 @@ function fixture(fail?: 'link' | 'fbo' | 'texture' | 'pending' | 'no-extension')
     getUniformLocation: (_: unknown, name: string) => name,
     isContextLost: () => false,
     shaderSource: noop, compileShader: noop, attachShader: noop, linkProgram: noop,
-    bindTexture: noop, texImage2D: noop, texStorage2D: noop, texParameteri: noop,
+    bindTexture: noop, texImage2D: noop, texStorage2D: vi.fn(), texParameteri: noop,
     bindFramebuffer: noop, framebufferTexture2D: noop, activeTexture: noop,
     disable: noop, useProgram: noop, viewport: vi.fn(), drawArrays: vi.fn(),
-    generateMipmap: vi.fn(), uniform4f: vi.fn(), uniform2f: vi.fn(), uniform3f: vi.fn(), uniform3fv: noop,
+    generateMipmap: vi.fn(), uniform4f: vi.fn(), uniform2f: vi.fn(), uniform3f: vi.fn(), uniform3fv: vi.fn(),
   }
   const ready = vi.fn()
   const canBake = vi.fn(() => true)
@@ -73,19 +73,26 @@ describe('Star atlas · session coasts', () => {
     expect(ready).toHaveBeenCalledTimes(1)
     expect(fake.generateMipmap).toHaveBeenCalledTimes(1)
     expect(live.size).toBe(2) // one program, one mipmapped texture
+    expect(fake.texStorage2D).toHaveBeenCalledTimes(1)
+    expect(fake.texStorage2D.mock.calls[0]!.slice(3)).toEqual([1024, 512])
     let row = 0
     for (const [x, y, w, h] of fake.viewport.mock.calls) {
-      expect([x, y, w]).toEqual([0, row, 512])
+      expect([x, y, w]).toEqual([0, row, 1024])
+      expect(w * h).toBeLessThanOrEqual(8192)
       row += h
     }
-    expect(row).toBe(256)
+    expect(row).toBe(512)
     const item: AtlasDrawItemBody = {
       kind: 'body', mode: 1, ndcX: 0, ndcY: 0, vz: 1, pxR: 112,
       lightDir: [1, 0, 0], col: [1, 1, 1], accent: [1, .8, .6],
       flags: .6, alpha: .42, pulse: .72, stretch: [.2, .4], surfaceSeed: atlasSurfaceSeed('harbour'),
     }
-    const { draw } = surface.ready!
-    draw(item, .2, .2, 1)
+    const { draw, setView } = surface.ready!
+    setView({ camPos: [10, 0, 0], camRight: [0, 0, -1], camUp: [0, 1, 0], camFwd: [-1, 0, 0] })
+    draw({ ...item, lightDir: [0, 0, -1] }, .2, .2, 1)
+    expect(fake.uniform3fv).toHaveBeenCalledWith('uCamRight', [0, 0, -1])
+    expect(fake.uniform3fv).toHaveBeenCalledWith('uCamUp', [0, 1, 0])
+    expect(fake.uniform3fv).toHaveBeenCalledWith('uLightDir', [0, 0, -1])
     draw({ ...item, pxR: 44 }, .1, .1, 2)
     const [a, b] = fake.uniform4f.mock.calls
     expect(a![1]).toBeCloseTo(94.08)
@@ -141,7 +148,7 @@ describe('Star atlas · session coasts', () => {
     drain()
     expect(ready).toHaveBeenCalledTimes(1)
     expect(fake.createTexture).toHaveBeenCalledTimes(2)
-    expect(fake.viewport).toHaveBeenCalledTimes(16)
+    expect(fake.viewport).toHaveBeenCalledTimes(64)
     surface.dispose()
     expect(live.size).toBe(0)
   })

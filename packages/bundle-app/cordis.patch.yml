@@ -148,8 +148,6 @@
 - insert:
     - id: apsis-core-infra
       name: '@apsis-ai/core-infra'
-      config:
-        version: !!js process.getBuiltinModule('node:module').createRequire(baseUrl)('./package.json').version
     - id: apsis-feedback
       name: '@apsis-ai/core-infra/feedback'
 

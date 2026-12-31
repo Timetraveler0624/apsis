@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import manifest from '../package.json' with { type: 'json' }
 
 vi.mock('@deepseek-ai/dsh-client-store', () => ({
   createSnapshotStore: <T,>(initial: T) => {
@@ -676,6 +677,7 @@ describe('Step B Regressions · @apsis-ai/web-providers (D3-04, W01–W08, D3-16
   it('[D3-16, D3-17, W08, U23] handles invalid braveBaseURL cleanly, unifies claudeMaxUses ceiling, uses neutral UA/default query, and avoids retired budget card copy', async () => {
     // W08: User-Agent has no upstream deepseek-ai GitHub link
     expect(APSIS_WEB_USER_AGENT).not.toContain('deepseek-ai')
+    expect(APSIS_WEB_USER_AGENT).toBe('apsis-web-providers/' + manifest.version)
 
     // D3-17: claudeMaxUses ceiling unified across Config schema and model-grounding runtime
     expect(MAX_CLAUDE_MAX_USES).toBe(10)

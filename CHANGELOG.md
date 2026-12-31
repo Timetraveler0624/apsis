@@ -6,15 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- Upgrade 3D Star Atlas galaxy skybox, volumetric stars, and Black Hole rendering while cutting cold-start first-paint latency by ~89% (`2,162 ms → 234 ms` median): introduce a shared `256×256` RGBA8 procedural field (`atlasStellarField.ts`), render multi-scale tilted Milky Way dust lanes and temperature-tinted star clusters (zero extra per-frame sky cost), upgrade stars to boiling photospheric granulation, flare filaments, Eddington limb darkening, and soft chromospheric coronae, refine Black Hole relativistic Doppler beaming and sharp photon rings without increasing raymarch steps, queue core shader links concurrently, and shrink gzipped client JS by `124 B`.
-- Fix 3D Star Atlas planet lighting, perspective volume, and label legibility: compute true 3D view-space lighting (revealing night-side coastline lights and crisp backlit atmospheric limbs during star transits, and dynamic accretion-disk lighting in the Black Hole archive), remove fixed `112/44 px` planet radius caps with smooth viewport-safe scaling, upgrade world-locked procedural terrain to `1024×512`, refine depth-first disk hit testing, and add subtle dark keylines to HUD labels over bright stars.
-- Fix blank chat transcripts inside 3D Star Atlas floating windows and `/btw` embedded panes under DSH `0.3.0` by retaining the `conversation` facet (`facets: { conversation: true }`), and unify non-human `user/message` source filtering across archived previews and Atlas fallback bridges so injected context (`skill-catalog`, `time-context`, etc.) never renders as user messages.
-- Upgrade 3D Star Atlas session planets with procedural coast-night-lights rendering: render crisp day/night terminators and atmospheric blue limbs at distance, progressively reveal terrain relief, clouds, and warm coastline city lights when zoomed in, and derive a stable longitude and axial tilt per session ID via offscreen progressive GPU baking (`+4.15 KiB` gzipped client JS, zero steady-state frame regression).
-- Improve first-time onboarding: highlight DeepSeek Account one-click sign-in as the recommended path with a HARNESS sign-in notice, collapse API Key / local Ollama options by default (auto-expanding when account sign-in is unavailable), and add an inline "What's an API key?" docs link.
-- Add dedicated DeepSeek official insufficient-balance recovery: bind guidance strictly to verified official DeepSeek routes and HTTP 402 quota errors (without falsely triggering on third-party relays), preserve the user's message, and provide Top up, Resend (folding empty failed attempts cleanly), and Switch model actions.
-- Land confirmed first-time users in Chat mode after initial model setup with three click-to-prefill daily starter prompts (without altering returning users' saved mode or history).
-- Fix Artifact Canvas HTML/SVG sanitization falsely stripping JavaScript `<base` comparisons (e.g. `j<base-1.2*u`) by switching navigation-tag removal to AST offset slicing with `parse5` while preserving strict CSP and `<base>` / `<meta http-equiv="refresh">` guards.
-- Add community governance files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, Issue/PR templates) and wire `verify-docs-truth` into CI.
+## [0.2.0] - 2026-12-31
+
+### Added
+
+- **3D Star Atlas Full Cosmos Upgrade**:
+  - **Procedural Coast-Night-Lights Planets**: Offscreen progressive GPU-baked `1024×512` shared terrain with deterministic world-locked longitude and axial tilt per session ID (returning to an old or restored conversation keeps the exact same coastline). Distant disks render crisp terminators and thin atmospheric limbs with zero texture reads; zoomed-in planets progressively reveal oceans, terrain relief, clouds, and warm coastline city lights.
+  - **True 3D Lighting & Perspective Volume**: Replaced fixed frontal fill lighting with real 3D camera-space starlight (and dynamic accretion-disk lighting in the Black Hole archive) so transiting planets reveal dark night sides with glowing coasts and crisp backlit blue atmospheric rims. Removed fixed `112/44 px` planet radius caps in favor of smooth viewport-safe perspective scaling, paired with depth-first solid-disk hit testing and subtle dark HUD label keylines for legibility over bright stars.
+  - **Galaxy Skybox, Volumetric Stars & Black Hole Polish**: Added a shared `256×256` RGBA8 procedural field powering tilted Milky Way dust lanes and temperature-tinted star clusters (zero extra per-frame sky cost across all 10 themes), boiling photospheric granulation, flare filaments, Eddington limb darkening, and soft chromospheric coronae on volumetric stars, plus refined Black Hole relativistic Doppler beaming and sharp photon rings with zero extra raymarch steps.
+- **First-Time User Experience & DeepSeek Balance Recovery**:
+  - **Friendlier Zero-Model Onboarding**: Highlights **DeepSeek Account** one-click sign-in as the recommended path with a `deepseek HARNESS` sign-in notice, collapses API Key / local Ollama options by default (auto-expanding when account sign-in is unavailable), and adds an inline "What's an API key?" documentation link.
+  - **Guided First Chat**: Lands confirmed first-time users (verified across the full session corpus so returning users' modes and history stay untouched) in lightweight Chat mode with three click-to-prefill daily starter prompts.
+  - **Official DeepSeek Balance Recovery**: Strictly binds insufficient-balance guidance to verified official DeepSeek routes and HTTP `402` quota errors (zero false positives on third-party relays), preserves the user's message, and offers **Top up**, **Resend** (cleanly folding empty failed attempts with serialized concurrency guards), and **Switch model** actions.
+- **Release & Governance Tooling**: Added `scripts/bump-version.mjs` (`pnpm run bump-version` / `--check` with automated tests) to keep all 18 release version references synchronized, added community governance files (`CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, Issue/PR templates), and wired `verify-docs-truth` into CI.
+
+### Changed
+
+- **Star Atlas Cold-Start Speedup (~89%)**: Queued core WebGL2 shader links concurrently and unified procedural 3D noise lookups into a shared texture, cutting cold-start Star Atlas first-paint submission latency from `2,162 ms` to `234 ms` (median on Windows/ANGLE D3D11) while lowering close-up star and Black Hole GPU frame times.
+
+### Fixed
+
+- **Star Atlas Floating Windows & `/btw` Blank Transcripts**: Fixed missing chat messages inside non-primary Star Atlas single-chat floating windows and embedded `/btw` panes under DSH `0.3.0` by retaining `facets: { conversation: true }` and releasing stale session references across client rebinds.
+- **Archived Preview & Atlas Bridge Message Filtering**: Unified non-human `user/message` source filtering (`user-message-source.ts`) so injected internal context (`skill-catalog`, `time-context`, `apsis:memory-recall-redacted`, etc.) no longer appears as user messages while preserving identical user-typed text and legacy sourceless records.
+- **Artifact Canvas `<base` Sanitization Bug**: Switched HTML/SVG navigation-tag removal in `sandbox-builder.ts` to AST offset slicing via `parse5`, preventing JavaScript `<base` comparisons (such as `j<base-1.2*u`) from blanking interactive artifacts while keeping strict CSP and `<base>` / `<meta http-equiv="refresh">` guards intact.
+- **Runtime Version Parity & Windows Single-Instance GPU Cache**: Wired `@apsis-ai/core-infra` snapshot/feedback runtime versions and `@apsis-ai/web-providers` User-Agent directly to package manifests so they never drift behind the desktop version; exited duplicate Windows secondary launches immediately via `app.exit(0)` after waking the primary instance to avoid Chromium GPU disk-cache contention logs.
 
 ## [0.1.0] - 2026-12-27
 

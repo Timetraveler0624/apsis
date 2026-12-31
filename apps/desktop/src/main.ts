@@ -362,7 +362,10 @@ async function bootstrapDesktop(recoveredUpdates?: DesktopUpdateCoordinator): Pr
   if (!flags.smoke && !recoveredUpdates) {
     const gotLock = app.requestSingleInstanceLock()
     if (!gotLock) {
-      app.quit()
+      // The primary already received this launch. On Windows a deferred quit can
+      // initialize Chromium and contend for the primary's GPU cache before exiting.
+      if (process.platform === 'win32') app.exit(0)
+      else app.quit()
       return
     }
     app.on('second-instance', () => {

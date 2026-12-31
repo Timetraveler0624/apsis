@@ -1,6 +1,6 @@
 {
   "name": "@apsis-ai/monorepo",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -9,6 +9,8 @@
     "node": "^24.22.3 || >=26.13.1"
   },
   "scripts": {
+    "bump-version": "node ./scripts/bump-version.mjs",
+    "test:version": "node --test ./scripts/bump-version.test.mjs",
     "dev": "pnpm --filter @apsis-ai/host run dev",
     "dev:clean": "pnpm --filter @apsis-ai/host run dev:clean",
     "dev:desktop": "pnpm --filter @apsis-ai/desktop run dev",
@@ -21,7 +23,7 @@
     "lint:tokens": "pnpm --filter @apsis-ai/ui-shell run lint:tokens",
     "build": "pnpm -r --if-present run build",
     "typecheck": "pnpm -r --if-present run typecheck",
-    "test": "pnpm -r --if-present run test"
+    "test": "pnpm run test:version && pnpm -r --if-present run test"
   },
   "devDependencies": {
     "@types/node": "catalog:",

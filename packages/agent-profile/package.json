@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/agent-profile",
   "description": "Apsis multi-agent profile registry, dual-track persona source (managed SOUL.md + external .md link with offline cache), session-start mode presets, chat skill allowlist filter, task handoff, and bundled apsis-doc customization skill",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

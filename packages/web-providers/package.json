@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/web-providers",
   "description": "Apsis multi-provider web search registry over ctx.web: third-party search engines (Bocha, Tavily, Brave, SearXNG), Route-A model-native grounding (Gemini, OpenAI, Claude API-key-only, OpenRouter :online), background usage ledger tracking, and apsis-auto anti-ambiguity routing",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

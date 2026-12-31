@@ -1,8 +1,9 @@
 import { WebError, type WebSearchSource } from '@deepseek-ai/dsh-web'
+import manifest from '../package.json' with { type: 'json' }
 
 export type FetchLike = typeof fetch
 
-export const APSIS_WEB_USER_AGENT = 'apsis-web-providers/0.1.0'
+export const APSIS_WEB_USER_AGENT = 'apsis-web-providers/' + manifest.version
 
 /** Lowercase authentication / credential-bearing HTTP header names stripped before injecting authoritative auth. */
 export const AUTH_HEADER_NAMES: ReadonlySet<string> = new Set([

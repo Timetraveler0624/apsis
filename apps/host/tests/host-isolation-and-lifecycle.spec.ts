@@ -929,6 +929,15 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           .join('; ')
         expect(authCookie.length, 'expected authenticated session cookie from entryUrl').toBeGreaterThan(0)
 
+        // Check the running profile, including the version a user would attach to feedback.
+        const snapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { headers: { cookie: authCookie } })
+        expect(snapshot.status).toBe(200)
+        const appVersion = requireFromHost('../package.json').version
+        expect(await snapshot.json()).toMatchObject({
+          runtime: { version: appVersion },
+          feedbackEnvironment: { appVersion },
+        })
+
         const feedbackProbe = (headers: Record<string, string>) => fetch(`${host.url}api/apsis/feedback/submit`, {
           method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}',
         })

@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/llm-pi",
   "description": "Apsis pi-ai-backed multi-provider LLM adapter on @earendil-works/pi-ai@^1.12.0 with protocol-gated catalog hot-refresh, zero-patch Gemini thought_signature replay, and opt-in Google AI Ultra custom OAuth seam",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

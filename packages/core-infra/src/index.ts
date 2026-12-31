@@ -1,6 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { join } from 'node:path'
+import manifest from '../package.json' with { type: 'json' }
 import { mountMediaRoutes, type MediaServices } from './media-http.js'
 export * from './media-http.js'
 import { mountFeedbackSubmit } from './feedback-submit.js'
@@ -180,7 +181,7 @@ const ModelRouteSchema = z.object({
 })
 
 export const Config = z.object({
-  version: z.string().default('0.1.0').hidden(),
+  version: z.string().default(manifest.version).hidden(),
   storageDir: z.string().hidden(),
   feedbackProactiveSuggest: z.boolean().default(true).volatile().extra(
     'apsisUi',
@@ -818,7 +819,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   const info: ApsisRuntimeInfo = Object.freeze({
-    version: config.version ?? '0.1.0',
+    version: config.version ?? manifest.version,
     profileName: profileCtx?.name ?? 'apsis',
     startedAt: Date.now(),
   })

@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/core-infra",
   "description": "Shared Apsis infrastructure: foreground-yielding background task scheduler with generation fencing, auxiliary model slots, and background token usage ledger",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

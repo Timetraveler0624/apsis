@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/group-chat",
   "description": "Apsis v1 multi-agent living-room group chat: pure-function per-speaker perspective projection, zero cross-agent private memory leakage, neutral third-party compaction, mention/judge routing, and instant human-interruption braking",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

@@ -10,9 +10,9 @@ When you launch Apsis for the first time with no models configured, **Home** dis
 <Aside type="tip" title="Zero-setup 2-minute start: no API key knowledge needed">
   **Apsis itself is completely free and open source**—only the underlying AI model usage is billed by your chosen model provider. For your first chat, **you do not need to know what an API key is**:
 
-  1. Ignore all the provider tabs and key boxes below, and click the top **DeepSeek Account → Sign in** button.
-  2. Your browser opens the DeepSeek Open Platform login page labeled **`deepseek HARNESS`** (this is expected, as Apsis is built on open-source DeepSeek Harness). Sign in via **WeChat QR code**, **phone verification** (auto-registers new numbers), password, or Apple ID.
-  3. Eligible first-time accounts typically receive a starter trial credit from DeepSeek so you can chat right away; if you see an insufficient balance message later, top up as needed at the [DeepSeek Open Platform](https://platform.deepseek.com/top_up).
+  1. Click the top **DeepSeek Account → Sign in** button marked **Recommended** (API key and local Ollama options are collapsed by default so beginners aren't overwhelmed).
+  2. Your browser opens the DeepSeek Open Platform login page labeled **`deepseek HARNESS`** (noted right on the card as expected, since Apsis is built on open-source DeepSeek Harness). Sign in via **WeChat QR code**, **phone verification** (auto-registers new numbers), password, or Apple ID.
+  3. Eligible first-time accounts typically receive a starter trial credit from DeepSeek so you can chat right away; if you run out of balance later, the error card keeps your message intact and provides direct **Top up ↗** ([platform.deepseek.com/top_up](https://platform.deepseek.com/top_up)) and **Resend** actions.
 
   **Not sure how to use a feature after setup? You don't have to read these docs manually.** Apsis ships with its built-in `apsis-doc` handbook—just ask the AI directly in chat how to create Partners, inspect memory, change themes, or configure MCP tools, and it will guide you step by step.
 </Aside>
@@ -30,7 +30,7 @@ This is the fastest way to get started, with no API key required.
 <Steps>
 1. Click **Sign in** on the top **DeepSeek Account** row of the setup card.
 2. The desktop app automatically opens your default browser to the DeepSeek Open Platform page labeled **`deepseek HARNESS`** (if using Apsis in a browser, you can click **Copy link** to open it manually). Sign in with WeChat QR code, phone verification, password, or Apple ID to authorize.
-3. Once authorization finishes, the Apsis window returns to the foreground and you can start chatting immediately. If your first message reports insufficient balance, sign in to [platform.deepseek.com/top_up](https://platform.deepseek.com/top_up) with the same account to check balance or top up, then retry in Apsis.
+3. Once authorization finishes, the Apsis window returns to the foreground and you can start chatting immediately. If a later message reports insufficient balance, click **Top up ↗** ([platform.deepseek.com/top_up](https://platform.deepseek.com/top_up)) directly on the notice card, then click **Resend**—your original message is kept intact.
 </Steps>
 
 ### How the three DeepSeek channels differ
@@ -47,7 +47,7 @@ If you later combine a DeepSeek account with the official API or a third-party r
 
 Think of an API key as a pay-as-you-go access key issued by a model provider (usually a string starting with `sk-`). If you already have an API key or want to use OpenAI, Anthropic, Gemini, OpenRouter, or other models:
 
-1. Switch to the **API Key** tab on the setup card and select **DeepSeek**, **OpenAI**, **Anthropic**, **Gemini**, or **OpenRouter**.
+1. Expand **Have an API key or local model? Show options** at the bottom of the setup card, then under **API Key** select **DeepSeek**, **OpenAI**, **Anthropic**, **Gemini**, or **OpenRouter**.
 2. Paste your key, confirm the default model, and save. It takes effect immediately.
 
 To add another provider (Apsis ships with presets for dozens of commercial, open-weight aggregator, and coding-plan providers) or connect a self-hosted proxy, click **Full model settings** at the bottom of the card or go to **Settings → Models**.
@@ -63,7 +63,7 @@ Every API key you enter is saved in a dedicated local credentials file rather th
 If you prefer running models locally on your own hardware, you need neither a cloud account nor an API key:
 
 1. Make sure Ollama is running on your machine with at least one model pulled.
-2. Switch to **Local Ollama** on the setup card. Apsis probes `http://127.0.0.1:11434/v1` by default and automatically lists your installed models.
+2. Expand other options on the setup card and switch to **Local Ollama**. Apsis probes `http://127.0.0.1:11434/v1` by default and automatically lists your installed models.
 3. Check the models you want to use and start chatting offline.
 
 If Ollama uses a custom port, or if you run LM Studio, vLLM, or another local inference server, go to **Settings → Models**, add a custom endpoint, enter the local URL, and check **Allow keyless connection (local endpoint)**.
@@ -76,7 +76,7 @@ Under **Settings → Models**, next to the default primary model, you will see a
 
 ## Once a model is connected
 
-Once connected, the setup card closes automatically and you can start messaging right from **Home**. Before sending your first message, you can switch between **Chat**, **Task**, and **Creator** modes right above the composer—Task mode is selected by default, and the permission shield next to the input box shows the active access level (**Full access** by default; click it anytime to switch to **Read-only**).
+Once connected, the setup card closes automatically and you can start messaging right from **Home**. Confirmed first-time users automatically land in lightweight **Chat** mode with three click-to-prefill daily starter prompts above the composer (edit freely before sending), while returning users keep their existing mode preference. Before sending your first message, you can switch between **Chat**, **Task**, and **Creator** modes anytime; in Task and Creator modes, the permission shield next to the input box shows the active access level (**Full access** by default; click it anytime to switch to **Read-only**).
 
 ## Next step
 

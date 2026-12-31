@@ -78,7 +78,7 @@ Switch to **Star Atlas** to view every Partner, workspace, Lounge room, and conv
 
 ![3D Star Atlas displaying sessions orbiting around the Daily Chat system](./site/public/showcase/star-atlas-en.webp)
 
-*3D Star Atlas organized by Partner or workspace, with reversible black-hole archiving and multi-window comparison.*
+*3D Star Atlas organized by Partner or workspace, featuring per-session coastlines with night-side city lights, reversible black-hole archiving, and multi-window comparison.*
 
 ### Modes, Workbench & Extensibility
 

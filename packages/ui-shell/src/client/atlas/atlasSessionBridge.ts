@@ -6,6 +6,7 @@ import {
   type ApsisGroupTimelineMessageLike,
   type ApsisServiceLookupLike,
 } from '../chat/apsis-stores.js'
+import { isHumanUserMessageSource } from '../chat/user-message-source.js'
 import type { HostObservable } from '../shell/layout-store.js'
 import { extractSessionMoonsFromEvents } from './atlasDataAdapter.js'
 import type {
@@ -73,17 +74,6 @@ interface HostRemoteSessionLike {
     readonly beforeSeq?: number
   }): Promise<HostRemoteSessionPageResponseLike>
 }
-
-const INTERNAL_USER_SOURCE_KINDS = new Set<string>([
-  'apsis:memory-recall',
-  'apsis:regenerate-sentinel',
-  'apsis:btw-context',
-  'apsis:btw-promoted',
-  'compact-checkpoint',
-  'runtime-context',
-  'tool-registry',
-  'system-reminder',
-])
 
 const IMAGE_BLOCK_TYPES = new Set<string>(['image', 'image_url', 'input_image'])
 const ATTACHMENT_BLOCK_TYPES = new Set<string>([
@@ -326,8 +316,7 @@ export function extractLiveMessagesFromEventEntries(
     // Durable user message
     if (ev.type === 'user/message' && data) {
       flushPendingToolsIntoLastAssistant()
-      const src = data.source && typeof data.source === 'object' ? (data.source as { readonly kind?: unknown }) : null
-      if (typeof src?.kind === 'string' && INTERNAL_USER_SOURCE_KINDS.has(src.kind)) continue
+      if (!isHumanUserMessageSource(data.source)) continue
       const { text } = extractTextAndReasoningFromContent(data.content, placeholders)
       if (!text) continue
       messages.push({
@@ -1331,6 +1320,7 @@ export function useAtlasLiveSession({
     }
 
     try {
+      // The read-only fallback projects eventSource directly. Only the embedded chat needs conversation.
       ref = sessionsSvc.retain(sessionId, {
         source: 'atlasWindow',
         ...(abortCtrl ? { signal: abortCtrl.signal } : {}),

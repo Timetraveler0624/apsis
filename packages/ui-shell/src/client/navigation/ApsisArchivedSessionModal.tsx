@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { isHumanUserMessageSource } from '../chat/user-message-source.js'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import type { NavigationSessionItem } from './session-model.js'
 import css from './ApsisArchivedSessionModal.module.css'
@@ -43,18 +44,6 @@ export interface ApsisArchivedSessionModalProps {
   readonly portalDialog?: boolean
   readonly t?: ShellTranslate
 }
-
-const INTERNAL_USER_SOURCE_KINDS = new Set<string>([
-  'apsis:memory-recall',
-  'apsis:memory-recall-redacted',
-  'apsis:regenerate-sentinel',
-  'apsis:btw-context',
-  'apsis:btw-promoted',
-  'compact-checkpoint',
-  'runtime-context',
-  'tool-registry',
-  'system-reminder',
-])
 
 const IMAGE_BLOCK_TYPES = new Set<string>(['image', 'image_url', 'input_image'])
 const ATTACHMENT_BLOCK_TYPES = new Set<string>([
@@ -178,13 +167,8 @@ export function extractArchivedMessagesFromRecords(
     const data = event.data
 
     if (event.type === 'user/message' && data && typeof data === 'object') {
-      const payload = data as {
-        readonly source?: { readonly kind?: unknown } | null
-        readonly content?: unknown
-      }
-      const sourceKind =
-        payload.source && typeof payload.source.kind === 'string' ? payload.source.kind : undefined
-      if (sourceKind && INTERNAL_USER_SOURCE_KINDS.has(sourceKind)) continue
+      const payload = data as { readonly source?: unknown; readonly content?: unknown }
+      if (!isHumanUserMessageSource(payload.source)) continue
 
       const text = extractTextFromContentBlocks(payload.content, placeholders)
       if (!text) continue

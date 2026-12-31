@@ -3292,6 +3292,11 @@ describe('UX-4C Docked /btw Rightbar Tab & Subagent Trigger Guard', () => {
         // Skips legacy getMessages polling and renders native embedded chat instead of legacy bottom textarea
         expect(getMessagesSpy).not.toHaveBeenCalled()
         expect(refreshSpy).toHaveBeenCalledTimes(1)
+        expect(retainSpy).toHaveBeenLastCalledWith('btw_emb_1', expect.objectContaining({
+          source: 'apsisBtw',
+          facets: { conversation: true },
+          signal: expect.objectContaining({ aborted: false }),
+        }))
         expect(container.querySelector('[data-fake-session-provider="btw_emb_1"]')).not.toBeNull()
         expect(container.querySelector('[data-fake-native-chat="btw_emb_1"]')?.textContent).toBe('Full Main Chat')
         expect(container.querySelector('[data-apsis-btw-input="true"]')).toBeNull()
@@ -3315,7 +3320,9 @@ describe('UX-4C Docked /btw Rightbar Tab & Subagent Trigger Guard', () => {
         expect(container.querySelector('[data-fake-native-chat="btw_emb_1"]')).not.toBeNull()
       })
       // Unmounting releases the retained session cleanly
-      expect(releaseSpy).toHaveBeenCalled()
+      const acquired = retainSpy.mock.results.filter(result => result.type === 'return')
+      expect(acquired.length).toBeGreaterThan(0)
+      expect(releaseSpy).toHaveBeenCalledTimes(acquired.length)
     } finally {
       resetBtwCardUiForTest()
     }

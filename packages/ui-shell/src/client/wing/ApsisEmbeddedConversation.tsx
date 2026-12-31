@@ -57,7 +57,11 @@ export interface EmbeddedSessionsServiceLike {
   }
   retain?(
     target: string,
-    options: { readonly source: string; readonly signal?: AbortSignal },
+    options: {
+      readonly source: string
+      readonly facets: { readonly conversation: true }
+      readonly signal?: AbortSignal
+    },
   ): EmbeddedSessionReferenceLike
   refresh?(): Promise<void>
 }
@@ -457,7 +461,7 @@ function findEmbeddedScrollContainer(rootEl: Element | null | undefined): HTMLEl
 export interface ApsisEmbeddedConversationProps {
   readonly ctx: ApsisServiceLookupLike
   readonly sessionId: string
-  /** Retention source label forwarded to `ctx.sessions.retain(id, { source })`. */
+  /** Retention source label forwarded to `ctx.sessions.retain`. */
   readonly source: string
   readonly SessionProvider: EmbeddedSessionProviderComponent
   readonly renderConversationSlot: () => ReactNode
@@ -501,6 +505,8 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
   const sessionsSvc = resolveSessionsService(ctx)
   const sessionsSvcRef = useRef(sessionsSvc)
   sessionsSvcRef.current = sessionsSvc
+  // ClientSessions instances share a prototype retain method. The catalog store is stable
+  // per client, unlike its snapshots or the wrappers returned by some ctx.get adapters.
   const sessionsListObs = sessionsSvc?.list
   const retainFn = sessionsSvc?.retain
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -508,6 +514,7 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
   const [retainError, setRetainError] = useState<string | null>(null)
   const [retained, setRetained] = useState<{
     readonly sessionId: string
+    readonly list: EmbeddedSessionsServiceLike['list']
     readonly ref: EmbeddedSessionReferenceLike
   } | null>(null)
 
@@ -524,21 +531,20 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
 
   // Determine exact catalog session id when present in `sessions.list`.
   const resolvedCatalogId = findCatalogSessionId(sessionsSvc, sessionId)
-  const catalogPresenceKey = resolvedCatalogId ?? ''
 
   // Request a list refresh once if the session (e.g. brand-new `/btw` branch) is not yet in `sessions.list`.
-  const refreshedForRef = useRef<string>('')
+  const refreshedForRef = useRef<{ key: string; list: EmbeddedSessionsServiceLike['list'] } | null>(null)
   useEffect(() => {
     void listSnap
     const svc = sessionsSvcRef.current
     if (!sessionId || !svc || resolvedCatalogId) return
     const refreshKey = `${sessionId}:${String(retrySeq)}`
-    if (refreshedForRef.current === refreshKey) return
-    refreshedForRef.current = refreshKey
+    if (refreshedForRef.current?.key === refreshKey && refreshedForRef.current.list === sessionsListObs) return
+    refreshedForRef.current = { key: refreshKey, list: sessionsListObs }
     void svc.refresh?.().catch(() => {
       // Handled gracefully by retry timeout if session truly does not exist.
     })
-  }, [sessionId, resolvedCatalogId, retrySeq, listSnap])
+  }, [sessionId, resolvedCatalogId, retrySeq, sessionsListObs, listSnap])
 
   // Retain target session once present (or directly if host supports retaining uncatalogued IDs) and release cleanly.
   useEffect(() => {
@@ -562,12 +568,14 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
         const ref = retainFn.call(svc, effectiveId, {
           source,
+          // DSH only assembles chat nodes while a view holds this facet, even with a live event feed.
+          facets: { conversation: true },
           ...(controller ? { signal: controller.signal } : {}),
         })
         activeController = controller
         activeRef = ref
         setRetainError(prev => (prev === null ? prev : null))
-        setRetained({ sessionId, ref })
+        setRetained({ sessionId, list: sessionsListObs, ref })
         return true
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
@@ -613,7 +621,7 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
         }
       }
     }
-  }, [sessionId, catalogPresenceKey, resolvedCatalogId, retainFn, source, retrySeq])
+  }, [sessionId, sessionsListObs, resolvedCatalogId, retainFn, source, retrySeq])
 
   const sessionIdRef = useRef(sessionId)
   sessionIdRef.current = sessionId
@@ -710,7 +718,8 @@ export const ApsisEmbeddedConversation = memo(function ApsisEmbeddedConversation
     }
   }, [hideInheritedHistory, active, sessionId, retained, effectiveCutoffSeq, syncInheritedDom])
 
-  const activeReference = retained && retained.sessionId === sessionId ? retained.ref : null
+  const activeReference =
+    retained && retained.sessionId === sessionId && retained.list === sessionsListObs ? retained.ref : null
   const onSessionRef = useContext(ApsisEmbeddedSessionRefContext)
   useEffect(() => {
     if (!onSessionRef) return

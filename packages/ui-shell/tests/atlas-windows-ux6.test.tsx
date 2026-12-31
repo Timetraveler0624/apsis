@@ -33,7 +33,10 @@ import {
   ATLAS_MIN_INSPECTOR_H,
   ATLAS_MIN_INSPECTOR_W,
 } from '../src/client/atlas/ApsisAtlasInspector.js'
-import { ApsisEmbeddedConversation } from '../src/client/wing/ApsisEmbeddedConversation.js'
+import {
+  ApsisEmbeddedConversation,
+  type EmbeddedSessionsServiceLike,
+} from '../src/client/wing/ApsisEmbeddedConversation.js'
 import { LoungeMarkdown } from '../src/client/lounge/markdown.js'
 import {
   APSIS_SCOPED_ATTACHMENTS_SLOT_ID,
@@ -46,6 +49,7 @@ import {
 import { createShellTranslator } from '../src/client/i18n.js'
 
 const PKG_ROOT = resolve(import.meta.dirname, '..')
+type EmbeddedRetainOptions = Parameters<NonNullable<EmbeddedSessionsServiceLike['retain']>>[1]
 const tZh = createShellTranslator('zh')
 
 // ---------------------------------------------------------------------------
@@ -1542,12 +1546,52 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasFloatingWindow Interactive Regress
     expect(openedSessionB.id).toBe('lounge-art-b')
   })
 
+  it('releases the old reference when the session or the client owning the same session changes', async () => {
+    activeDom = createInteractiveDom()
+    activeRoot = createRoot(activeDom.container as unknown as Element)
+    const history: string[] = []
+    const catalog = { byId: { a: { id: 'a' }, b: { id: 'b' } } }
+    class Sessions {
+      constructor(readonly name: string) {}
+      readonly list = { getSnapshot: () => catalog }
+      retain(id: string, options: EmbeddedRetainOptions) {
+        const label = this.name + '/' + id
+        history.push('open ' + label)
+        options.signal?.addEventListener('abort', () => history.push('abort ' + label))
+        return { sessionId: id, release: () => { history.push('close ' + label) } }
+      }
+    }
+    const first = new Sessions('one')
+    const second = new Sessions('two')
+    const show = async (service: Sessions, sessionId: string) => {
+      await act(async () => {
+        activeRoot!.render(createElement(ApsisEmbeddedConversation, {
+          ctx: { get: key => key === 'sessions' ? service : undefined },
+          sessionId,
+          source: 'apsisAtlas',
+          SessionProvider: ({ children }) => createElement('div', null, children),
+          renderConversationSlot: () => null,
+          t: tZh,
+        }))
+      })
+    }
+    await show(first, 'a')
+    await show(first, 'b')
+    await show(second, 'b')
+    await show(second, 'b')
+    await act(async () => { activeRoot!.render(null) })
+    expect(history).toEqual(['one/a', 'one/b', 'two/b'].flatMap(label => [
+      'open ' + label, 'abort ' + label, 'close ' + label,
+    ]))
+  })
+
   it('R4-P1-01: keeps hidden 1v1 ApsisEmbeddedConversation tabs retained (zero release/loading flash, preserves scrollTop) while unmounting slot document.drop listeners', async () => {
     activeDom = createInteractiveDom({ width: 1280, height: 800 })
     activeRoot = createRoot(activeDom.container as unknown as Element)
 
     const retainCalls: string[] = []
     const releaseCalls: string[] = []
+    const retainedOptions: EmbeddedRetainOptions[] = []
     const deliveredDrops: Array<{ readonly sessionId: string; readonly fileName: string }> = []
 
     const listSnapshot = {
@@ -1563,8 +1607,9 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasFloatingWindow Interactive Regress
         subscribe: () => () => {},
         getSnapshot: () => listSnapshot,
       },
-      retain(targetId: string) {
+      retain(targetId: string, options: EmbeddedRetainOptions) {
         retainCalls.push(targetId)
+        retainedOptions.push(options)
         return {
           sessionId: targetId,
           release() {
@@ -1642,6 +1687,11 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasFloatingWindow Interactive Regress
     })
     expect(retainCalls).toEqual(['s-1v1-a', 's-1v1-b'])
     expect(releaseCalls).toEqual([])
+    for (const options of retainedOptions) {
+      expect(options.source).toBe('apsisAtlas')
+      expect(options.facets).toEqual({ conversation: true })
+      expect(options.signal?.aborted).toBe(false)
+    }
     expect(activeDom.container.querySelector('[data-mock-dsh-slot="s-1v1-a"]')).not.toBeNull()
     expect(activeDom.container.querySelector('[data-mock-dsh-slot="s-1v1-b"]')).toBeNull()
 
@@ -1706,6 +1756,11 @@ describe('UX-6 Phase B (Part 1) — ApsisAtlasFloatingWindow Interactive Regress
       { sessionId: 's-1v1-b', fileName: 'beta.pdf' },
       { sessionId: 's-1v1-a', fileName: 'gamma.txt' },
     ])
+    await act(async () => {
+      activeRoot!.render(null)
+    })
+    expect(releaseCalls.sort()).toEqual(['s-1v1-a', 's-1v1-b'])
+    expect(retainedOptions.every(options => options.signal?.aborted)).toBe(true)
   })
 
   it('R5-P1-01: routes document-level DSH ComposerAttachments drops strictly to the scope under the cursor (tiled windows, Lounge, Focus+btw, non-drop picker, late registration & clean dispose)', async () => {

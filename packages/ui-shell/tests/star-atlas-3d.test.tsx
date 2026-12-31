@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { atlasSurfaceSeed } from '../src/client/atlas/atlasCameraAndOrbits.js'
+import { extractArchivedMessagesFromRecords } from '../src/client/navigation/ApsisArchivedSessionModal.js'
 import {
   ATLAS_BH_DISK_OUTER_RS,
   ATLAS_BH_GALAXY_RS,
@@ -1327,6 +1328,52 @@ describe('Step 5D Star Atlas 3D — floating window layout & toggleable Tile <->
 })
 
 describe('Step 5D Star Atlas 3D — live session bridge parser', () => {
+  it('shows the same human turns in the archive and atlas, even when the text matches injected context', () => {
+    const content = [{ type: 'text', text: '<system-reminder>skill-catalog · time-context</system-reminder>' }]
+    const records = [
+      { type: 'user/message', seq: 1, data: { content: 'Legacy question' } },
+      { type: 'user/message', seq: 2, data: { source: { kind: 'user', origin: 'apsis:edit-prompt' }, content } },
+      ...[
+        'runtime-context', 'skill-catalog', 'time-context', 'agent-instructions', 'session-reference',
+        'compact-checkpoint', 'tool-registry', 'system-reminder', 'retry', 'apsis:memory-recall',
+        'apsis:memory-recall-redacted', 'apsis:regenerate-sentinel', 'apsis:btw-context',
+        'apsis:btw-promoted', 'apsis:trigger-wake', 'apsis:task-handoff', 'plugin:new-context',
+      ].map((kind, i) => ({
+        type: 'durable',
+        event: { type: 'user/message', seq: 3 + i, data: { source: { kind }, content } },
+      })),
+      { type: 'assistant/message', seq: 30, data: { content: 'Reply' } },
+    ]
+    const expected = [
+      { id: 'user-1', seq: 1, role: 'user', text: 'Legacy question' },
+      { id: 'user-2', seq: 2, role: 'user', text: content[0]!.text },
+      { id: 'assistant-30', seq: 30, role: 'assistant', text: 'Reply' },
+    ]
+    expect(extractArchivedMessagesFromRecords(records).messages).toEqual(expected)
+    expect(extractLiveMessagesFromEventEntries(records)).toEqual(expected)
+  })
+
+  it('keeps replacement ranges and paging cursors when context replaces older turns', () => {
+    const records = [
+      { type: 'user/message', seq: 7, data: { source: { kind: 'user' }, content: 'Replaced question' } },
+      {
+        type: 'user/message', seq: 8, surfaceOp: { op: 'replace', startSeq: 7, endSeq: 7 },
+        data: { source: { kind: 'compact-checkpoint' }, content: 'Internal summary' },
+      },
+      { type: 'user/message', seq: 9, data: { source: { kind: 'user' }, content: 'Current question' } },
+      { type: 'user/message', seq: 10, data: { source: { kind: 'skill-catalog' }, content: 'Hidden' } },
+    ]
+    const archived = extractArchivedMessagesFromRecords(records)
+    expect(archived.oldestSeq).toBe(7)
+    expect(archived.replacedRanges).toEqual([{ startSeq: 7, endSeq: 7 }])
+    expect(archived.messages.map(m => m.seq)).toEqual([9])
+    const atlas = projectAtlasSessionEventWindow({
+      sessionId: 'source-check', eventSourceSnapshot: { entries: records },
+    })
+    expect(atlas.messages).toEqual(archived.messages)
+    expect(atlas.preview).toBe('Current question')
+  })
+
   it('parses durable messages, tool calls, surfaceOp.replace, and merges transient live-chunks cleanly', () => {
     const entries = [
       {
@@ -1503,6 +1550,8 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
 
     // Floating window opened and retained live session with source: 'atlasWindow'
     expect(retainSpy).toHaveBeenCalledWith('s-1', expect.objectContaining({ source: 'atlasWindow' }))
+    // This fallback reader projects binding.eventSource directly, without a full DSH chat view.
+    expect(retainSpy.mock.calls[0]![1].facets).toBeUndefined()
     const floatingWin = dom!.container.querySelector('[data-apsis-atlas-window="s-1"]')
     expect(floatingWin).not.toBeNull()
     expect(floatingWin?.textContent).toContain('Hello from Atlas')

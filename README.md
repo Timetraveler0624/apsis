@@ -76,7 +76,7 @@ Create multiple AI Partners—each with an immutable `agentId`, a managed `SOUL.
 
 Switch to **Star Atlas** to view every Partner, workspace, Lounge room, and conversation in an interactive 3D starfield. Open multiple sessions simultaneously in draggable, mergeable floating windows, press `Alt+T` to tile and restore layouts, drag planets onto the Archive Black Hole's outer horizon to archive reversibly, or drop into the central singularity to delete internal records and exclusive memories (local folders and source files on disk are never deleted).
 
-![3D Star Atlas displaying sessions orbiting around the Daily Chat system](./site/public/showcase/star-atlas-en.webp)
+![Star Atlas showing a sun, a planet lit by coastal cities and the Dusk stamp chat in a floating window](./site/public/showcase/star-atlas-en.webp)
 
 *3D Star Atlas organized by Partner or workspace, featuring per-session coastlines with night-side city lights, reversible black-hole archiving, and multi-window comparison.*
 

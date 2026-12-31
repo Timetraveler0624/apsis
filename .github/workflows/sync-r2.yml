@@ -143,12 +143,26 @@ jobs:
         run: |
           set -euo pipefail
           ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          retry_s3_cp() {
+            local attempt
+            for attempt in 1 2 3; do
+              if aws s3 cp "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "ERROR: aws s3 cp failed after 3 attempts: $*" >&2
+                return 1
+              fi
+              echo "WARN: aws s3 cp failed (attempt ${attempt}/3), retrying in 5s..." >&2
+              sleep 5
+            done
+          }
           # Upload versioned installers & blockmaps via S3 multipart upload (supports >300 MiB Linux AppImage / macOS DMG).
           count=0
           for f in mirror-stage/apsis-*; do
             [ -f "$f" ] || continue
             name="$(basename "$f")"
-            aws s3 cp "$f" "s3://${R2_BUCKET}/${R2_PREFIX}/${name}" \
+            retry_s3_cp "$f" "s3://${R2_BUCKET}/${R2_PREFIX}/${name}" \
               --endpoint-url "$ENDPOINT" \
               --cache-control "public, max-age=31536000, immutable"
             count=$((count + 1))
@@ -182,12 +196,12 @@ jobs:
             exit 0
           fi
 
-          aws s3 cp "mirror-stage/SHA256SUMS.txt" "s3://${R2_BUCKET}/${R2_PREFIX}/SHA256SUMS.txt" \
+          retry_s3_cp "mirror-stage/SHA256SUMS.txt" "s3://${R2_BUCKET}/${R2_PREFIX}/SHA256SUMS.txt" \
             --endpoint-url "$ENDPOINT" \
             --content-type "text/plain; charset=utf-8" \
             --cache-control "no-cache, max-age=0"
           for manifest in latest.yml latest-linux.yml latest-mac.yml; do
-            aws s3 cp "mirror-stage/${manifest}" "s3://${R2_BUCKET}/${R2_PREFIX}/${manifest}" \
+            retry_s3_cp "mirror-stage/${manifest}" "s3://${R2_BUCKET}/${R2_PREFIX}/${manifest}" \
               --endpoint-url "$ENDPOINT" \
               --content-type "application/yaml; charset=utf-8" \
               --cache-control "no-cache, max-age=0"

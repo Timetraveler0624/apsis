@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/triggers",
   "description": "Apsis multi-partner background triggers, natural jitter heartbeat, 0-token script probes, local file watch, loopback webhooks, and pluggable multi-channel delivery engine",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

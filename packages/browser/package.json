@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/browser",
   "description": "Standalone replaceable lazy-launch CDP browser tool and live-preview handoff plugin for Apsis",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

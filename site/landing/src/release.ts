@@ -1,6 +1,6 @@
 /** One tag controls all four installer names and page labels.
  * The desktop updater resolves them directly beside the mirror feed. */
-export const VERSION = 'v0.2.0'
+export const VERSION = 'v0.2.1'
 export const MIRROR = 'https://dl.dangolab.com/apsis/'
 export const GITHUB = 'https://github.com/Timetraveler0624/apsis'
 export const RELEASES = GITHUB + '/releases/latest'

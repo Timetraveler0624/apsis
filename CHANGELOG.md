@@ -6,9 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
 ### Fixed
 
 - **Star Atlas ↔ Focus Composer Detachment**: Parked the hidden main conversation's effects with React `<Activity>` while 3D Star Atlas is active and released the Atlas floating window's embedded composer in the same commit when expanding back to Focus, preventing DSH's shared per-session Lexical editor from detaching (overlapping placeholder, Enter inserting newlines, disabled send button).
+- **R2 Mirror Upload Resilience**: Added automatic 3-attempt retry around multipart `aws s3 cp` uploads in `sync-r2.yml` to recover cleanly from transient Cloudflare R2 `InvalidPart` errors during release mirroring.
 
 ## [0.2.0] - 2026-12-31
 

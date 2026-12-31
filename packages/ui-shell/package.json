@@ -1,7 +1,7 @@
 {
   "name": "@apsis-ai/ui-shell",
   "description": "Apsis root-slot UI shell plugin (Scheme B takeover over dsh-client-web)",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",

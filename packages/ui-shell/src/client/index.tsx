@@ -3,6 +3,7 @@ import '../../lib/fonts/fonts.css'
 import './theme/host-overrides.css?tail'
 import { mountApsisStyles } from 'virtual:apsis-styles'
 import {
+  Activity,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -1145,6 +1146,13 @@ function ConnectedApsisShellBody({
   // Lazy-mount 3D Star Atlas on first visit and keep WebGL2 + baked cubemap warm at 0fps
   // when inactive so Expand & Shrink transitions start on frame 0 without cold-boot stalls.
   const isAtlasActive = layoutState.posture === 'atlas' && activePanelId === null
+  // DSH owns one Lexical editor per session, with a single DOM root. Inert alone
+  // leaves its binding live. Park the main view's effects while Atlas owns input
+  // so React detaches the old root before attaching the new one in either direction.
+  const mainConversation = useMemo(
+    () => <Activity mode={isAtlasActive ? 'hidden' : 'visible'}>{mainContent}</Activity>,
+    [isAtlasActive, mainContent],
+  )
   const [atlasHasMounted, setAtlasHasMounted] = useState(isAtlasActive)
   if (isAtlasActive && !atlasHasMounted) {
     setAtlasHasMounted(true)
@@ -1214,11 +1222,13 @@ function ConnectedApsisShellBody({
         SessionProvider={SessionProvider}
         renderConversationSlot={() => renderSlot(APSIS_ATLAS_CONVERSATION_SLOT_NAME, {})}
         hideInheritedHistory={false}
-        active={options?.active ?? true}
+        // The outgoing Atlas is still drawn as a backdrop during expansion.
+        // Keep the session retained but release its input in the very same commit.
+        active={isAtlasActive && (options?.active ?? true)}
         t={t}
       />
     )
-  }, [ctx, rootProps.SessionProvider, rootProps.renderSlot, hasSessionsRetain, t])
+  }, [ctx, rootProps.SessionProvider, rootProps.renderSlot, hasSessionsRetain, isAtlasActive, t])
 
   const renderAtlasEmbeddedLounge = useMemo(() => {
     if (!loungeAdapter) return undefined
@@ -1319,7 +1329,7 @@ function ConnectedApsisShellBody({
         drawerPinned={layoutState.drawerPinned}
         floatingDrawerOpen={layoutState.floatingDrawerOpen}
         onCloseFloatingDrawer={handleCloseFloatingDrawer}
-        mainContent={mainContent}
+        mainContent={mainConversation}
         focusOverlayContent={focusOverlayContent}
         pageContent={pageContent}
         pageChromeHeader={spatialBridge.pageChromeHeader}

@@ -775,7 +775,9 @@ describe('UX-6 Phase B (Part 1) — Crystal-Glass, Narrow Chat & Card CSS', () =
     expect(indexSrc).toContain(
       'registerLiveWindowsLayoutGetter={spatialBridge.atlasBridge.registerLiveWindowsLayoutGetter}',
     )
-    expect(indexSrc).toContain('active={options?.active ?? true}')
+    // The Atlas backdrop outlives its interactive tabs during an expand transition.
+    expect(indexSrc).toContain("Activity mode={isAtlasActive ? 'hidden' : 'visible'}")
+    expect(indexSrc).toContain('active={isAtlasActive && (options?.active ?? true)}')
     expect(indexSrc).toContain('buildSessionFileAddress(trimmed, moon.filePath)')
     expect(indexSrc).toContain('sr.openResource(fileAddress)')
   })

@@ -1,7 +1,10 @@
 /// <reference lib="dom" />
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { json as readJson } from 'node:stream/consumers'
 import { fileURLToPath } from 'node:url'
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -1011,6 +1014,99 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
       } finally {
         await host.stop()
         await removeDirWithRetry(patch.dir)
+      }
+    },
+    120_000,
+  )
+
+  it(
+    'keeps one working composer when the same session moves between Focus and Star Atlas',
+    async () => {
+      // A loopback model exercises real editor bindings and submissions with no account or API key.
+      const model = 'atlas-test'
+      const server = createServer(async (req, res) => {
+        if (req.method === 'GET') {
+          res.setHeader('content-type', 'application/json')
+          res.end(JSON.stringify({ object: 'list', data: [{ id: model }], models: [{ name: model }] }))
+          return
+        }
+        // Finish consuming the prompt before closing the response, including long tool catalogs.
+        const body = await readJson(req) as { stream?: boolean }
+        if (!body.stream) {
+          const message = { role: 'assistant', content: '明信片' }
+          res.setHeader('content-type', 'application/json')
+          res.end(JSON.stringify({ id: 'test', model, object: 'chat.completion', choices: [{ index: 0, message }] }))
+          return
+        }
+        const chunk = { id: 'test', model, object: 'chat.completion.chunk' }
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const delta = { role: 'assistant', content: '明信片已寄出' }
+        const choices = [{ index: 0, delta, finish_reason: 'stop' }]
+        res.end(`data: ${JSON.stringify({ ...chunk, choices })}\n\ndata: [DONE]\n\n`)
+      })
+      const host = await bootApsisHost({ mode: 'clean', port: 0, openBrowser: false })
+      try {
+        server.listen(0, '127.0.0.1')
+        await once(server, 'listening')
+        const address = server.address()
+        if (!address || typeof address === 'string') throw new Error('Missing loopback port')
+        const { context, page, pageErrors } = await openTrackedPage(browser, host.entryUrl)
+        try {
+          await page.locator('[data-apsis-onboarding-options][aria-expanded="false"]').click()
+          await page.locator('[data-apsis-onboarding-tab="ollama"]').click()
+          await page.getByRole('button', { name: /修改地址|Edit endpoint/i }).click()
+          await page.locator('[data-apsis-onboarding-ollama-url]').fill(`http://127.0.0.1:${address.port}/v1`)
+          await page.locator('[data-apsis-onboarding-ollama-detect]').click()
+          await page.locator('[data-apsis-rail-id="setup-model"]').waitFor({ state: 'hidden' })
+
+          const main = page.locator('[data-apsis-main-conversation-layer]')
+          const editor = main.locator('[data-composer-input]')
+          const floating = page.locator('[data-apsis-embedded-active="true"] [data-composer-input]')
+          const send = main.locator('[data-apsis-send-proxy] button')
+          const replies = main.locator('[data-chat-flow-kind="assistant-step"]').filter({ hasText: '明信片已寄出' })
+          await main.getByText(model, { exact: true }).first().waitFor()
+          await editor.click()
+          await page.keyboard.insertText('第一张')
+          await editor.press('Enter')
+          await replies.first().waitFor()
+
+          // A detached contenteditable still accepts text. Check both a blank return
+          // and a draft edited in both views all the way through the next reply.
+          for (const [i, submit] of ['enter', 'click'].entries()) {
+            const draft = submit === 'click' ? '草稿' : ''
+            if (draft) {
+              await editor.click()
+              await page.keyboard.insertText(draft)
+            }
+            await main.locator('[data-apsis-minimize-to-atlas]').click()
+            await floating.waitFor()
+            expect(await floating.textContent()).toBe(draft)
+            if (draft) {
+              await floating.press('End')
+              await page.keyboard.insertText('往返')
+            }
+            await page.locator('[data-atlas-win-act="focus"]').click()
+            await page.locator('[data-apsis-atlas-layer-state="hidden"]').waitFor({ state: 'attached' })
+            await editor.waitFor()
+            const prefix = draft ? draft + '往返' : ''
+            expect(await editor.textContent()).toBe(prefix)
+            await editor.press('End')
+            await page.keyboard.insertText(submit)
+            await expect.poll(() => send.isEnabled()).toBe(true)
+            if (submit === 'enter') await editor.press('Enter')
+            else await send.click()
+            await main.getByText(prefix + submit, { exact: true }).waitFor()
+            await replies.nth(i + 1).waitFor()
+            expect(await editor.textContent()).toBe('')
+          }
+          expect(await main.locator('[data-chat-flow-kind="user"]').count()).toBe(3)
+          expect(pageErrors).toEqual([])
+        } finally {
+          await context.close()
+        }
+      } finally {
+        server.close()
+        await host.stop()
       }
     },
     120_000,
